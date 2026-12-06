@@ -19,6 +19,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":cursor",
+        "//jillclimb/bytecode",
         "//jillclimb/environment",
         "//jillclimb/policy",
     ],

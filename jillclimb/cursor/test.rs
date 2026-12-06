@@ -6,8 +6,9 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
+use bytecode::FunctionId;
 use cursor::Cursor;
-use environment::{EnvironmentHost, EnvironmentSlot, Environments};
+use environment::{EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 
 struct Local;
@@ -73,4 +74,79 @@ fn bounded_unwind() {
     assert_eq!(cursor.current, cursor.base);
     cursor.pc.0 = u32::MAX;
     assert_eq!(cursor.advance::<Infallible>(), Err(Fault::Overflow));
+}
+
+fn function(scopes: &mut Environments<Local>, budget: &mut Budget) -> Cursor {
+    ready(scopes.reserve(&Local, budget, 1)).unwrap();
+    let base = scopes.nest(EnvironmentId::GLOBAL).unwrap();
+    Cursor {
+        base,
+        current: base,
+        variable_scope: base,
+        function: Some(FunctionId(0)),
+        ..Cursor::script()
+    }
+}
+
+/// Body entry rejects script frames and unexpected parameter depths.
+/// Unwinding across the body restores the original variable environment.
+#[test]
+fn body_entry() {
+    let mut scopes = Environments::new();
+    let mut budget = Budget::new(&Policy::default());
+    assert_eq!(
+        ready(Cursor::script().enter_body(&Local, &mut budget, &mut scopes, false, false)),
+        Err(Fault::InvalidState)
+    );
+    for strict in [false, true] {
+        let mut cursor = function(&mut scopes, &mut budget);
+        if !strict {
+            assert_eq!(
+                ready(cursor.enter_body(&Local, &mut budget, &mut scopes, strict, true)),
+                Err(Fault::InvalidState)
+            );
+            ready(cursor.enter(&Local, &mut budget, &mut scopes)).unwrap();
+            assert_eq!(
+                ready(cursor.enter_body(&Local, &mut budget, &mut scopes, strict, false)),
+                Err(Fault::InvalidState)
+            );
+        }
+        let parameters = cursor.current;
+        let depth = cursor.depth;
+        ready(cursor.enter_body(&Local, &mut budget, &mut scopes, strict, true)).unwrap();
+        let body = cursor.current;
+        assert_ne!(body, parameters);
+        assert_eq!(cursor.variable_scope, body);
+        assert_eq!(
+            ready(cursor.enter_body(&Local, &mut budget, &mut scopes, strict, true)),
+            Err(Fault::InvalidState)
+        );
+        ready(cursor.enter(&Local, &mut budget, &mut scopes)).unwrap();
+        cursor.unwind(&Local, &mut budget, &scopes, depth).unwrap();
+        assert_eq!(cursor.current, parameters);
+        assert_eq!(cursor.variable_scope, cursor.base);
+    }
+}
+
+/// Failure to reserve the body environment must preserve the parameter
+/// scope and the frame's original variable environment.
+#[test]
+fn body_growth_failure() {
+    let mut policy = Policy::permissive();
+    let bytes = 2 * size_of::<EnvironmentSlot>();
+    policy.set(Resource::MemoryBytes, Limit::Finite(bytes));
+    let mut budget = Budget::new(&policy);
+    let mut scopes = Environments::new();
+    ready(scopes.reserve(&Local, &mut budget, 2)).unwrap();
+    let mut cursor = function(&mut scopes, &mut budget);
+    ready(cursor.enter(&Local, &mut budget, &mut scopes)).unwrap();
+    let parameters = cursor.current;
+    assert_eq!(
+        ready(cursor.enter_body(&Local, &mut budget, &mut scopes, false, true)),
+        Err(Fault::Exhausted(Resource::MemoryBytes))
+    );
+    assert_eq!(cursor.depth, 1);
+    assert_eq!(cursor.current, parameters);
+    assert_eq!(cursor.variable_scope, cursor.base);
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
 }

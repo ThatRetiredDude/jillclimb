@@ -478,8 +478,17 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     *dirty = true;
                     Step::Next
                 }
+                Action::EnterBody(expressions) => {
+                    let id = context.function.ok_or(Fault::InvalidState)?;
+                    let strict = program.function(id).ok_or(Fault::InvalidState)?.strict;
+                    pin!(context.enter_body(host, budget, environments, strict, expressions))
+                        .await?;
+                    *dirty = true;
+                    Step::Next
+                }
                 Action::Clone => {
-                    if context.current == context.base {
+                    if context.current == context.base || context.current == context.variable_scope
+                    {
                         return Err(Fault::InvalidState);
                     }
                     context.current =

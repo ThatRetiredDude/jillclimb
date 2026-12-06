@@ -26,6 +26,7 @@ use vm_reference::{Name, Property};
 pub enum Action {
     Direct(Step),
     Enter,
+    EnterBody(bool),
     Leave,
     Clone,
     Heap(HeapAction),
@@ -45,6 +46,11 @@ impl Action {
     {
         let step = match instruction {
             Instruction::EnterScope => return Ok(Self::Enter),
+            Instruction::EnterBody {
+                parameter_expressions,
+            } => {
+                return Ok(Self::EnterBody(parameter_expressions));
+            }
             Instruction::LeaveScope => return Ok(Self::Leave),
             Instruction::Handler { .. } => Step::Next,
             // TODO(anp) Supply the remaining object and iteration operations.

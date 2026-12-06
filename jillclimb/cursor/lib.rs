@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use bytecode::{FunctionId, Register, Target};
 use environment::{EnvironmentHost, EnvironmentId, Environments};
 use policy::{Budget, Fault, Resource};
@@ -79,6 +81,41 @@ impl Cursor {
         Ok(())
     }
 
+    /// Switch from parameter initialization to body variable declaration.
+    /// Sloppy parameter expressions ran one lexical scope above the base.
+    pub async fn enter_body<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        scopes: &mut Environments<H>,
+        strict: bool,
+        parameter_expressions: bool,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: EnvironmentHost,
+    {
+        if self.function.is_none()
+            || self.base == EnvironmentId::GLOBAL
+            || self.variable_scope != self.base
+        {
+            return Err(Fault::InvalidState);
+        }
+        let valid = if parameter_expressions && !strict {
+            self.depth == 1 && scopes.outer(self.current)? == Some(self.base)
+        } else {
+            self.depth == 0 && self.current == self.base
+        };
+        if !valid {
+            return Err(Fault::InvalidState);
+        }
+        budget.check(host)?;
+        if parameter_expressions {
+            pin!(self.enter(host, budget, scopes)).await?;
+            self.variable_scope = self.current;
+        }
+        Ok(())
+    }
+
     pub fn leave<H>(&mut self, scopes: &Environments<H>) -> Result<(), Fault<H::Error>>
     where
         H: EnvironmentHost,
@@ -90,6 +127,9 @@ impl Cursor {
         let outer = scopes.outer(self.current)?.ok_or(Fault::InvalidState)?;
         if (depth == 0) != (outer == self.base) {
             return Err(Fault::InvalidState);
+        }
+        if self.current == self.variable_scope {
+            self.variable_scope = self.base;
         }
         self.current = outer;
         self.depth = depth;
