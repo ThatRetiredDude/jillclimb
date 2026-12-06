@@ -6,9 +6,8 @@
 
 use core::pin::pin;
 
-use access::Get;
 use bigint_store::BigIntHost;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use duration::Duration;
 use heap::HeapHost;
 use intrinsic::{Builtin, InstantMethod};
@@ -16,7 +15,7 @@ use policy::{Fault, Resource};
 use primitive::Hint;
 use temporal::{Calendar, Date, DateTime, Instant, Slots, Temporal, Time};
 use temporal_object::{Class, Context, Error, Identifier, Instance, Integer};
-use value::Value;
+use value::{ObjectId, Value};
 
 /// A partial list of constructor inputs, or a finished value awaiting its
 /// derived prototype. The original call remains on the guest frame stack.
@@ -166,7 +165,7 @@ where
         Ok(value) => value,
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
-    match resume.0 {
+    let instance = match resume.0 {
         After::Number(input, next) => {
             let step = pin!(primitive::resume(
                 cx.host,
@@ -179,14 +178,24 @@ where
             if let CallStep::Complete(BuiltinStep::Return(v)) = step {
                 return pin!(advance(cx, input, call, Some(v))).await;
             }
-            Ok(step.map_resume(|next| Resume(After::Number(input, next))))
+            return Ok(step.map_resume(|next| Resume(After::Number(input, next))));
         }
-        After::Prototype(t) => pin!(create(cx, Instance::Value(t), value)).await,
+        After::Prototype(t) => Instance::Value(t),
         After::DurationPrototype(fields) => {
-            let duration = Duration::new(fields).ok_or(Fault::InvalidState)?;
-            pin!(create(cx, Instance::Duration(duration), value)).await
+            Instance::Duration(Duration::new(fields).ok_or(Fault::InvalidState)?)
         }
-    }
+    };
+    let target = call.new_target.ok_or(Fault::InvalidState)?;
+    let prototype = constructor_prototype::finish(
+        cx.host,
+        cx.budget,
+        cx.heap,
+        target,
+        value,
+        instance.class().prototype(),
+    )?
+    .ok_or(ErrorKind::Type)?;
+    pin!(create(cx, instance, Some(prototype))).await
 }
 
 async fn advance<H>(
@@ -246,28 +255,26 @@ where
         input.next = input.next.checked_add(1).ok_or(Fault::Overflow)?;
     };
     let prototype = if let Some(target) = call.new_target {
-        match access::named(
+        let step = pin!(constructor_prototype::begin(
             cx.host,
             cx.budget,
             cx.heap,
             target,
-            &b"prototype".map(u16::from),
-        )? {
-            Get::Value(v) => v,
-            Get::Getter(callee) => {
-                return Ok(CallStep::Call {
-                    callee,
-                    receiver: Value::Object(target),
-                    args: Arguments::None,
-                    resume: Resume(match instance {
-                        Instance::Value(t) => After::Prototype(t),
-                        Instance::Duration(d) => After::DurationPrototype(d.fields()),
-                    }),
-                });
+            instance.class().prototype(),
+        ))
+        .await?;
+        match step {
+            constructor_prototype::Step::Ready(id) => Some(id),
+            constructor_prototype::Step::Invoke(step) => {
+                let next = match instance {
+                    Instance::Value(t) => After::Prototype(t),
+                    Instance::Duration(d) => After::DurationPrototype(d.fields()),
+                };
+                return Ok(step.map_resume(|()| Resume(next)));
             }
         }
     } else {
-        Value::Undefined
+        None
     };
     pin!(create(cx, instance, prototype)).await
 }
@@ -275,16 +282,11 @@ where
 async fn create<H>(
     cx: &mut Context<'_, H>,
     instance: Instance,
-    value: Value,
+    prototype: Option<ObjectId>,
 ) -> Result<CallStep<Resume>, Error<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
-    let prototype = if let Value::Object(id) = value {
-        Some(id)
-    } else {
-        None
-    };
     Ok(CallStep::Complete(BuiltinStep::Return(
         cx.create(instance, prototype).await?,
     )))

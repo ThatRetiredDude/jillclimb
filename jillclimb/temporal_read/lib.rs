@@ -6,9 +6,8 @@
 
 use core::pin::pin;
 
-use access::Get;
 use bigint_store::BigIntHost;
-use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::HeapHost;
 use policy::{Fault, Resource};
 use primitive::Hint;
@@ -60,15 +59,14 @@ where
     for (unit, byte) in units.iter_mut().zip(name.bytes()) {
         *unit = u16::from(byte);
     }
-    match access::named(cx.host, cx.budget, cx.heap, object, units)? {
-        Get::Value(value) => pin!(convert(cx, cast, value)).await,
-        Get::Getter(callee) => Ok(CallStep::Call {
-            callee,
-            receiver: Value::Object(object),
-            args: Arguments::None,
-            resume: Resume::Getter(cast),
-        }),
+    let step = pin!(proxy_trap::read_named(
+        cx.host, cx.budget, cx.heap, object, units
+    ))
+    .await?;
+    if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+        return pin!(convert(cx, cast, value)).await;
     }
+    Ok(step.map_resume(|()| Resume::Getter(cast)))
 }
 
 pub async fn resume<H>(

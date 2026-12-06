@@ -1,18 +1,29 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//build:rust.bzl", "host_test", "interpreter_library")
 
 interpreter_library(
     name = "temporal_read",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
-        "//jillclimb/access",
         "//jillclimb/bigint_store",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/operand",
         "//jillclimb/policy",
         "//jillclimb/primitive",
+        "//jillclimb/proxy_trap",
         "//jillclimb/temporal_object",
         "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "temporal_proxy_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+        "//jillclimb/temporal_test",
     ],
 )
