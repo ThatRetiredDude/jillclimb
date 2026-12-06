@@ -378,6 +378,114 @@ fn host_programs(seed: u32) -> Vec<String> {
     inputs
 }
 
+/// Each prefix of the job schedule leaves a different set of parked frames.
+fn generator_programs(seed: u32) -> Vec<String> {
+    let mut seq = Sequence(seed);
+    let mut inputs = Vec::new();
+    for first in ["next", "return", "throw"] {
+        let a = seq.number();
+        let b = seq.number();
+        let c = seq.number();
+        let second = seq.choose(&["next", "return", "throw"]);
+        inputs.push(format!(
+            "const emit = probe; \
+             function* inner(v=0) {{ \
+                 try {{ return yield v; }} \
+                 catch (err) {{ emit(err); return yield err+1; }} \
+                 finally {{ emit(-v); yield v+1; }} \
+             }} \
+             function* outer(v) {{ \
+                 try {{ const out = yield* inner(v); emit(out); return out; }} \
+                 finally {{ emit(v*10); }} \
+             }} \
+             let it = outer({a}); \
+             function step(key,n) {{ \
+                 try {{ const r = it[key](n); emit(r.value); emit(r.done); }} \
+                 catch (err) {{ emit('caught'); emit(err); }} \
+             }} \
+             step('next', 0); \
+             Promise.resolve().then(() => step('{first}', {b})) \
+                 .then(() => step('{second}', {c})).then(() => step('next', 7)); \
+             emit(false)"
+        ));
+        inputs.push(format!(
+            "let obj = {{x: {a}}}, current = obj; \
+             function* g(f) {{ \
+                 current.x += yield f(obj.x); \
+                 {{ let x = obj.x; const read = () => ++x; \
+                    const n = yield read(); return f(n+read()); }} \
+             }} \
+             let it = g(probe); probe(it.next().value); \
+             current = null; obj.x = {c}; \
+             Promise.resolve().then(() => probe(it.next({b}).value)) \
+                 .then(() => {{ probe(obj.x); probe(it.next({c}).value); }}); \
+             probe(-0)"
+        ));
+        inputs.push(format!(
+            "function* g(n=1) {{ let f = () => ++n; yield f; return f(); }} \
+             let it = g({a}), read = it.next().value; \
+             Promise.resolve().then(() => probe(read())) \
+                 .then(() => probe(it.next().value)).then(() => probe(read())); \
+             probe(read())"
+        ));
+        inputs.push(format!(
+            "let api = {{ *g(f,v) {{ yield this === api; \
+             try {{ return f(yield v); }} finally {{ f(v+1); }} }} }}; \
+             let x = api.g(probe,{a}), y = api.g(probe,{b}); \
+             probe(x.next().value); \
+             Promise.resolve().then(() => probe(y.next().value)) \
+                 .then(() => probe(x.next().value)).then(() => probe(y.return({c}).value)) \
+                 .then(() => probe(x.next({b}).value)); \
+             probe(true)"
+        ));
+    }
+    inputs
+}
+
+fn await_programs(seed: u32) -> Vec<String> {
+    let mut seq = Sequence(seed);
+    let mut inputs = Vec::new();
+    for settle in ["resolve", "reject"] {
+        let a = seq.number();
+        let b = seq.number();
+        let c = seq.number();
+        inputs.push(format!(
+            "let finish; \
+             const p = new Promise((resolve,reject) => {{ finish={settle}; }}); \
+             async function f(emit,n) {{ try {{ return emit(await p); }} \
+                 catch(e) {{ return emit(e,true); }} finally {{ emit(await n); }} }} \
+             f(probe,{a}).then(probe,e=>probe(-e)); \
+             Promise.resolve().then(() => finish({b})); probe({c})"
+        ));
+        inputs.push(format!(
+            "const api = {{x:{a}, async sum(n) {{ \
+                 const read = () => this.x; \
+                 try {{ this.x += await n; }} catch(e) {{ probe(e); }} \
+                 return read(); \
+             }} }}; \
+             api.sum(Promise.{settle}({b})).then(n=>probe(n)); \
+             api.x={c}; probe(api.x)"
+        ));
+        inputs.push(format!(
+            "const t = {{then(resolve,reject){{probe(1);{settle}({a});resolve(99);reject(0)}}}}; \
+             const f = async x => {{ probe(x); return await t; }}; \
+             f({b}).then(probe,e=>probe(-e)); \
+             f({c}).then(probe,e=>probe(-e)); \
+             probe(2)"
+        ));
+        inputs.push(format!(
+            "function* g(n,emit) {{ try {{ return emit(yield n); }} finally {{emit(n+1)}} }} \
+             const it=g({a},probe); \
+             async function next() {{ try {{ \
+                 probe(it.next().value); \
+                 return it.next(await Promise.{settle}({b})).value; \
+             }} catch(e) {{return it.return(e).value;}} }} \
+             next().then(probe); probe({c})"
+        ));
+    }
+    inputs
+}
+
 fn observe(source: &str, strict: bool, grant_probe: bool) -> String {
     let policy = Policy::default();
     let options = CompileOptions {
@@ -720,4 +828,38 @@ fn seeded_restores() {
     if let Some(directory) = env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
         fs::write(PathBuf::from(directory).join("restores.tsv"), report).unwrap();
     }
+}
+
+/// Promise jobs interleave generator suspensions and awaits with host effects.
+/// Compare the exact effect order and completion with all three native engines.
+#[test]
+fn seeded_suspensions() {
+    let seed = seed();
+    let mut sources = generator_programs(seed);
+    sources.extend(await_programs(seed));
+    let mut report = String::from("seed\tstrict\tsource\tJILLCLIMB\tNODE\tBUN\tQJS\n");
+    let mut errors = 0;
+    for strict in [false, true] {
+        let [node, bun, qjs] = ENGINES.map(|name| oracle(name, &sources, strict));
+        for (i, source) in sources.iter().enumerate() {
+            let (n, b, q) = (&node[i], &bun[i], &qjs[i]);
+            let observed = observe(source, strict, true);
+            writeln!(
+                report,
+                "{seed}\t{strict}\t{source}\t{observed}\t{n}\t{b}\t{q}"
+            )
+            .unwrap();
+            assert!(n.contains(" normal:f64:") && n.matches("call:").count() > 1);
+            if observed != *n || n != b || n != q {
+                errors += 1;
+                eprintln!(
+                    "{seed}/{i} strict={strict} {source:?}: jillclimb={observed} node={n} bun={b} qjs={q}"
+                );
+            }
+        }
+    }
+    if let Some(directory) = env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
+        fs::write(PathBuf::from(directory).join("suspensions.tsv"), report).unwrap();
+    }
+    assert_eq!(errors, 0, "seed={seed}");
 }
