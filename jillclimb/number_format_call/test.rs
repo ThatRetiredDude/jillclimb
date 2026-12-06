@@ -196,6 +196,22 @@ fn regional_categories() {
     );
 }
 
+/// In CLDR 49, French standard cardinals distinguish 1 from integral
+/// multiples of a million even when the coefficient has 18 trailing zeros.
+#[test]
+fn french_large_million_multiple() {
+    expect_true(
+        r"
+        var fr = new Intl.PluralRules('fr');
+        var padded = new Intl.PluralRules('fr', {minimumFractionDigits: 1});
+        fr.select(1) === 'one' && fr.select(1e6) === 'many' &&
+            fr.select(1e18) === 'many' && fr.select(-1e18) === 'many' &&
+            fr.select(1e18 - 128) === 'other' && fr.select(1e18 + 128) === 'other' &&
+            padded.select(1e18) === 'other';
+        ",
+    );
+}
+
 /// A range may differ from both endpoints, unless rounding gives the
 /// same unsigned decimal string. Canonical filtering preserves extensions.
 #[test]
