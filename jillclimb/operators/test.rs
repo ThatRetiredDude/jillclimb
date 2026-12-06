@@ -65,3 +65,58 @@ fn number_operations() {
         1.0,
     );
 }
+
+/// Equality only coerces unlike, non-nullish primitives. Numeric comparison
+/// treats NaN as unordered and the two signed zeros as equal.
+#[test]
+fn comparisons() {
+    for (left, right, strict, loose) in [
+        (Number(0.0), Number(-0.0), true, true),
+        (Number(f64::NAN), Number(f64::NAN), false, false),
+        (Null, Undefined, false, true),
+        (Null, Boolean(false), false, false),
+        (Boolean(true), Number(1.0), false, true),
+        (Number(0.0), Undefined, false, false),
+    ] {
+        for (op, expected) in [
+            (BinaryOp::StrictEqual, strict),
+            (BinaryOp::StrictNotEqual, !strict),
+            (BinaryOp::Equal, loose),
+            (BinaryOp::NotEqual, !loose),
+        ] {
+            assert_eq!(binary::<()>(op, left, right).unwrap(), Boolean(expected));
+            assert_eq!(binary::<()>(op, right, left).unwrap(), Boolean(expected));
+        }
+    }
+    for op in [
+        BinaryOp::Less,
+        BinaryOp::LessEqual,
+        BinaryOp::Greater,
+        BinaryOp::GreaterEqual,
+    ] {
+        assert_eq!(binary::<()>(op, Undefined, Null).unwrap(), Boolean(false));
+    }
+    assert_eq!(
+        binary::<()>(BinaryOp::LessEqual, Null, Number(-0.0)).unwrap(),
+        Boolean(true)
+    );
+}
+
+/// Shift counts wrap modulo 32, and only unsigned right shift can yield
+/// an unsigned 32-bit result.
+#[test]
+fn bitwise_operations() {
+    for (op, left, right, expected) in [
+        (BinaryOp::LeftShift, 1.0, -1.5, -2_147_483_648.0),
+        (BinaryOp::RightShift, -3.0, 33.0, -2.0),
+        (BinaryOp::UnsignedRightShift, -1.0, 32.0, 4_294_967_295.0),
+        (BinaryOp::BitAnd, -1.0, 5.5, 5.0),
+        (BinaryOp::BitOr, f64::INFINITY, 4_294_967_295.0, -1.0),
+        (BinaryOp::BitXor, -1.0, -1.0, 0.0),
+    ] {
+        check(
+            binary::<()>(op, Number(left), Number(right)).unwrap(),
+            expected,
+        );
+    }
+}

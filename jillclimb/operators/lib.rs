@@ -2,7 +2,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use binary::to_int32;
+use core::mem::discriminant;
+
+use binary::{to_int32, to_uint32};
 use bytecode::{BinaryOp, UnaryOp};
 use policy::Fault;
 use value::Value;
@@ -20,6 +22,25 @@ pub fn unary<E>(op: UnaryOp, value: Value) -> Result<Value, Fault<E>> {
 }
 
 pub fn binary<E>(op: BinaryOp, left: Value, right: Value) -> Result<Value, Fault<E>> {
+    // Value equality is strict equality for canonical string and BigInt IDs
+    // in one realm. In particular, NaN differs from itself and the zeros match.
+    if matches!(op, BinaryOp::StrictEqual | BinaryOp::StrictNotEqual) {
+        return Ok(Value::Boolean(
+            (left == right) == (op == BinaryOp::StrictEqual),
+        ));
+    }
+    if matches!(op, BinaryOp::Equal | BinaryOp::NotEqual) {
+        let equal = if discriminant(&left) == discriminant(&right) {
+            left == right
+        } else if matches!(left, Value::Null | Value::Undefined) {
+            matches!(right, Value::Null | Value::Undefined)
+        } else if matches!(right, Value::Null | Value::Undefined) {
+            false
+        } else {
+            number(to_number(left)?) == number(to_number(right)?)
+        };
+        return Ok(Value::Boolean(equal == (op == BinaryOp::Equal)));
+    }
     let left = to_number(left)?;
     let right = to_number(right)?;
     let result = match op {
@@ -28,23 +49,23 @@ pub fn binary<E>(op: BinaryOp, left: Value, right: Value) -> Result<Value, Fault
         BinaryOp::Multiply => left * right,
         BinaryOp::Divide => left / right,
         BinaryOp::Remainder => left % right,
-        BinaryOp::StrictEqual
-        | BinaryOp::StrictNotEqual
-        | BinaryOp::Equal
-        | BinaryOp::NotEqual
-        | BinaryOp::Less
-        | BinaryOp::LessEqual
-        | BinaryOp::Greater
-        | BinaryOp::GreaterEqual
-        | BinaryOp::BitAnd
-        | BinaryOp::BitOr
-        | BinaryOp::BitXor
-        | BinaryOp::LeftShift
-        | BinaryOp::RightShift
-        | BinaryOp::UnsignedRightShift
-        | BinaryOp::Exponentiate
-        | BinaryOp::In
-        | BinaryOp::InstanceOf => return Err(Fault::Unsupported),
+        BinaryOp::Less => return Ok(Value::Boolean(left < right)),
+        BinaryOp::LessEqual => return Ok(Value::Boolean(left <= right)),
+        BinaryOp::Greater => return Ok(Value::Boolean(left > right)),
+        BinaryOp::GreaterEqual => return Ok(Value::Boolean(left >= right)),
+        BinaryOp::BitAnd => f64::from(to_int32(left) & to_int32(right)),
+        BinaryOp::BitOr => f64::from(to_int32(left) | to_int32(right)),
+        BinaryOp::BitXor => f64::from(to_int32(left) ^ to_int32(right)),
+        // All three shifts mask the count modulo 32.
+        BinaryOp::LeftShift => f64::from(to_int32(left).wrapping_shl(to_uint32(right))),
+        BinaryOp::RightShift => f64::from(to_int32(left).wrapping_shr(to_uint32(right))),
+        BinaryOp::UnsignedRightShift => f64::from(to_uint32(left).wrapping_shr(to_uint32(right))),
+        BinaryOp::StrictEqual | BinaryOp::StrictNotEqual | BinaryOp::Equal | BinaryOp::NotEqual => {
+            return Err(Fault::InvalidState);
+        }
+        BinaryOp::Exponentiate | BinaryOp::In | BinaryOp::InstanceOf => {
+            return Err(Fault::Unsupported);
+        }
         _ => return Err(Fault::InvalidState),
     };
     Ok(number(result))
