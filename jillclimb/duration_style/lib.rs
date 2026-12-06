@@ -1,4 +1,4 @@
-//! Resolved English Intl.DurationFormat options. A numeric subsecond
+//! Resolved Intl.DurationFormat options. A numeric subsecond
 //! unit contributes to the preceding unit and cannot be shown separately.
 
 #![no_std]
@@ -7,8 +7,11 @@
 use duration::Unit;
 use numbering_system::System;
 
+pub use number_locale::Locale;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Options {
+    locale: Locale,
     system: System,
     extension: bool,
     style: Style,
@@ -19,8 +22,9 @@ pub struct Options {
 impl Options {
     /// An omitted options object uses the requested system and default
     /// styles without consulting any inherited properties.
-    pub fn for_locale(extension: Option<System>) -> Self {
+    pub fn for_locale(locale: Locale, extension: Option<System>) -> Self {
         Self {
+            locale,
             system: extension.unwrap_or_default(),
             extension: extension.is_some(),
             ..Self::default()
@@ -31,12 +35,12 @@ impl Options {
         self.system
     }
 
-    pub const fn locale(self) -> &'static str {
-        if self.extension {
-            self.system.locale()
-        } else {
-            "en"
-        }
+    pub const fn locale(self) -> Locale {
+        self.locale
+    }
+
+    pub fn extension(self) -> Option<System> {
+        self.extension.then_some(self.system)
     }
 
     pub const fn style(self) -> Style {
@@ -59,9 +63,10 @@ pub struct Builder {
 }
 
 impl Builder {
-    pub fn new(system: System, extension: bool, style: Style) -> Self {
+    pub fn new(locale: Locale, system: System, extension: bool, style: Style) -> Self {
         Self {
             options: Options {
+                locale,
                 system,
                 extension,
                 style,

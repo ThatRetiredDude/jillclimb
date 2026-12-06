@@ -4,15 +4,15 @@
 #![forbid(unsafe_code)]
 
 use duration::Unit;
-use duration_style::{Builder, Options, Style, UnitStyle, display_name};
+use duration_style::{Builder, Locale, Options, Style, UnitStyle, display_name};
 use numbering_system::System;
 
 /// Omitted options use automatic short labels. Digital defaults show
 /// hours through seconds and pad digits only after a numeric predecessor.
 #[test]
 fn omitted_styles() {
-    let mut short = Builder::new(System::Latn, false, Style::Short);
-    let mut digital = Builder::new(System::Arab, true, Style::Digital);
+    let mut short = Builder::new(Locale::English, System::Latn, false, Style::Short);
+    let mut digital = Builder::new(Locale::English, System::Arab, true, Style::Digital);
     for unit in Unit::ALL {
         assert_eq!(display_name(unit), format!("{}Display", unit.plural()));
         assert_eq!(short.unit(), Some(unit));
@@ -30,7 +30,9 @@ fn omitted_styles() {
     assert_eq!(short.push(None, None), None);
     assert_eq!(short.finish(None), Some(Options::default()));
     assert_eq!(digital.finish(Some(10)), None);
-    assert_eq!(digital.finish(Some(0)).unwrap().locale(), "en-u-nu-arab");
+    let options = digital.finish(Some(0)).unwrap();
+    assert_eq!(options.locale(), Locale::English);
+    assert_eq!(options.extension(), Some(System::Arab));
     assert_eq!(digital.finish(Some(9)).unwrap().digits(), Some(9));
 }
 
@@ -39,7 +41,7 @@ fn omitted_styles() {
 #[test]
 fn numeric_suffix() {
     for first in Unit::ALL {
-        let mut builder = Builder::new(System::Fullwide, false, Style::Long);
+        let mut builder = Builder::new(Locale::English, System::Fullwide, false, Style::Long);
         for unit in Unit::ALL {
             if unit < Unit::Hour {
                 assert!(builder.push(Some(UnitStyle::Numeric), None).is_none());
@@ -63,6 +65,6 @@ fn numeric_suffix() {
                 assert_eq!(next.always, unit <= Unit::Second);
             }
         }
-        assert_eq!(builder.finish(None).unwrap().locale(), "en");
+        assert_eq!(builder.finish(None).unwrap().extension(), None);
     }
 }

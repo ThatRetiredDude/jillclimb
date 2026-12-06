@@ -303,7 +303,7 @@ where
             cx.budget,
             cx.heap,
             call.arg(0),
-            locale_request::Goal::English
+            locale_request::Goal::Available(locale_list::Available::Number)
         ))
         .await
     };
@@ -327,17 +327,20 @@ where
     H: HeapHost + BigIntHost,
 {
     let object = temporal_object::options(value)?;
-    let extension = pin!(locale_list::numbering_system(
-        cx.host, cx.budget, cx.heap, locale
-    ))
-    .await?;
+    let selected = pin!(locale_list::number(cx.host, cx.budget, cx.heap, locale))
+        .await?
+        .unwrap_or_default();
     if let Some(object) = object {
         *task = Task::Read(
-            Action::Configure(purpose, Fields::new(object, extension)),
+            Action::Configure(purpose, Fields::new(object, selected)),
             None,
         );
     } else {
-        task.configure(cx, purpose, Options::for_locale(extension))?;
+        task.configure(
+            cx,
+            purpose,
+            Options::for_locale(selected.locale, selected.extension),
+        )?;
     }
     Ok(())
 }

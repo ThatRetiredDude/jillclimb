@@ -1,4 +1,4 @@
-//! English duration parts. Named units and numeric clock fields share the
+//! Localized duration parts. Named units and numeric clock fields share the
 //! same number patterns, including digit substitution and localized signs.
 
 #![no_std]
@@ -16,6 +16,44 @@ pub use number_localize::Part;
 // IsValidDuration bounds the total at less than 2^53 × 10^9 nanoseconds.
 const DIGITS: usize = 25;
 
+struct Layout {
+    visible: [bool; 10],
+    items: usize,
+}
+
+impl Layout {
+    // A numeric clock occupies one list position. Fold fractional
+    // fields into their parent before determining which items are visible.
+    fn new(duration: Duration, options: Options) -> Option<Self> {
+        let mut visible = [false; 10];
+        let mut items = 0_usize;
+        let mut fraction = false;
+        let mut clock = false;
+        let fields = Unit::ALL.into_iter().zip(options.units());
+        for (((unit, field), value), shown) in fields.zip(duration.fields()).zip(&mut visible).rev()
+        {
+            let numeric = field.style.numeric();
+            if numeric && unit > Unit::Second {
+                fraction |= value != 0.0;
+                continue;
+            }
+            *shown = field.always || value != 0.0 || fraction;
+            fraction = false;
+            if *shown {
+                if !numeric || !clock {
+                    items = items.checked_add(1)?;
+                }
+                clock = numeric;
+            }
+        }
+        let [_, _, _, _, hours, ..] = options.units();
+        let [_, _, _, _, hour, minute, second, ..] = &mut visible;
+        // Keep the intervening zero in a displayed hours-to-seconds clock.
+        *minute |= hours.style.numeric() && *hour && *second;
+        Some(Self { visible, items })
+    }
+}
+
 /// Visit each part in order, with its unit if it belongs to a number.
 /// The caller meters and consumes the part before the next field is built.
 pub fn parts<E>(
@@ -23,23 +61,27 @@ pub fn parts<E>(
     options: Options,
     mut emit: impl FnMut(&'static str, Part<'_>, Option<&'static str>) -> Result<(), Fault<E>>,
 ) -> Result<(), Fault<E>> {
-    let units = options.units();
-    let [_, _, _, _, hours, _, seconds, ..] = units;
-    let [_, _, _, _, hour, _, rest @ ..] = duration.fields();
-    let minutes_required = hours.style.numeric()
-        && (hours.always || hour != 0.0)
-        && (seconds.always || rest.into_iter().any(|v| v != 0.0));
-    let list = match options.style() {
+    let layout = Layout::new(duration, options).ok_or(Fault::Overflow)?;
+    let style = match options.style() {
         Style::Long => list_style::Style::Long,
         Style::Short | Style::Digital => list_style::Style::Short,
         Style::Narrow => list_style::Style::Narrow,
     };
+    let list = list_style::Format::new(list_style::Type::Unit, style).with_locale(options.locale());
     let mut previous = None;
-    let mut fields = Unit::ALL.into_iter().zip(units).peekable();
-    while let Some((unit, field)) = fields.next() {
+    let mut index = 0_usize;
+    let mut fields = Unit::ALL
+        .into_iter()
+        .zip(options.units())
+        .zip(layout.visible)
+        .peekable();
+    while let Some(((unit, field), visible)) = fields.next() {
+        if !visible {
+            continue;
+        }
         let fractional = fields
             .peek()
-            .is_some_and(|(next, u)| *next > Unit::Second && u.style.numeric());
+            .is_some_and(|((next, u), _)| *next > Unit::Second && u.style.numeric());
         let mut value = duration
             .integer(unit)
             .ok_or(Fault::InvalidState)?
@@ -48,7 +90,7 @@ pub fn parts<E>(
         if fractional {
             // Combine unbalanced subsecond fields *before* truncating.
             // All remaining units use fractional style by construction.
-            for (next, _) in fields.by_ref() {
+            for ((next, _), _) in fields.by_ref() {
                 let n = duration
                     .integer(next)
                     .ok_or(Fault::InvalidState)?
@@ -60,17 +102,18 @@ pub fn parts<E>(
                 places = places.checked_add(3).ok_or(Fault::Overflow)?;
             }
         }
-        if value == 0 && !field.always && !(minutes_required && unit == Unit::Minute) {
-            continue;
-        }
         let numeric = field.style.numeric();
         if let Some(prev) = previous {
             let join = if prev && numeric {
-                ":"
+                // All available profiles inherit CLDR's h:mm:ss separators.
+                Some(":")
             } else {
-                list.unit_separator()
+                index = index.checked_add(1).ok_or(Fault::Overflow)?;
+                list.separator(layout.items, index)
             };
-            emit("literal", Part::Text(join), None)?;
+            if let Some(text) = join {
+                emit("literal", Part::Text(text), None)?;
+            }
         }
         // Only the first displayed unit carries the sign, even when zero.
         let negative = previous.is_none() && duration.sign() < 0;
@@ -101,6 +144,7 @@ fn number_options(
         UnitStyle::Numeric | UnitStyle::TwoDigit => None,
     };
     let mut number = number_style::Options {
+        locale: options.locale(),
         system: options.system(),
         mode: RoundingMode::Trunc,
         ..number_style::Options::default()

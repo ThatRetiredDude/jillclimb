@@ -7,9 +7,10 @@ use core::pin::pin;
 use bigint_store::BigIntHost;
 use call::ErrorKind;
 use duration::Unit;
-use duration_style::{Builder, Options, Style, UnitStyle, display_name};
+use duration_style::{Builder, Locale, Options, Style, UnitStyle, display_name};
 use heap::HeapHost;
 use intl_record::{Data, Size};
+use locale_list::Number;
 use numbering_system::System;
 use policy::{Fault, Resource};
 use temporal_object::{Context, Error};
@@ -23,10 +24,10 @@ pub struct Fields {
 }
 
 impl Fields {
-    pub const fn new(object: ObjectId, extension: Option<System>) -> Self {
+    pub const fn new(object: ObjectId, selected: Number) -> Self {
         Self {
             object,
-            field: Field::Matcher(extension),
+            field: Field::Matcher(selected),
         }
     }
 
@@ -56,17 +57,17 @@ impl Fields {
     {
         let absent = matches!(value, Value::Undefined);
         self.field = match self.field {
-            Field::Matcher(extension) => {
+            Field::Matcher(selected) => {
                 locale_list::parse_matcher(
                     cx.host,
                     cx.budget,
                     cx.heap,
                     (!absent).then_some(value),
                 )??;
-                Field::System(extension)
+                Field::System(selected)
             }
-            Field::System(extension) => {
-                let mut system = extension.unwrap_or_default();
+            Field::System(selected) => {
+                let mut system = selected.extension.unwrap_or_default();
                 if !absent {
                     let Value::String(id) = value else {
                         return Err(Fault::InvalidState.into());
@@ -81,15 +82,15 @@ impl Fields {
                         system = request;
                     }
                 }
-                Field::Style(system, Some(system) == extension)
+                Field::Style(selected.locale, system, Some(system) == selected.extension)
             }
-            Field::Style(system, extension) => {
+            Field::Style(locale, system, extension) => {
                 let style = if absent {
                     Style::Short
                 } else {
                     cx.keyword(value, &Style::ALL.map(|s| (s.name(), s)))?
                 };
-                Field::Unit(Builder::new(system, extension, style), Unit::Year)
+                Field::Unit(Builder::new(locale, system, extension, style), Unit::Year)
             }
             Field::Unit(builder, unit) => {
                 let style = if absent {
@@ -135,9 +136,9 @@ impl Fields {
 
 #[derive(Clone, Copy, Debug)]
 enum Field {
-    Matcher(Option<System>),
-    System(Option<System>),
-    Style(System, bool),
+    Matcher(Number),
+    System(Number),
+    Style(Locale, System, bool),
     Unit(Builder, Unit),
     Display(Builder, Unit, Option<UnitStyle>),
     Digits(Builder),
@@ -150,19 +151,24 @@ pub async fn resolved<H>(
 where
     H: HeapHost + BigIntHost,
 {
+    let mut name = [0; Locale::WIDTH];
+    let name = options
+        .locale()
+        .spell(options.extension(), &mut name)
+        .ok_or(Fault::InvalidState)?;
     let mut size = Size::default();
-    size.record(fields(options))?;
+    size.record(fields(options, name))?;
     pin!(cx.heap.reserve(cx.host, cx.budget, size.slots, size.units)).await?;
     let mut batch = cx.heap.batch();
-    let value = intl_record::record(cx.host, cx.budget, &mut batch, fields(options))?;
+    let value = intl_record::record(cx.host, cx.budget, &mut batch, fields(options, name))?;
     cx.budget.check(cx.host)?;
     batch.commit();
     Ok(value)
 }
 
-fn fields(options: Options) -> impl Iterator<Item = (&'static str, Data<'static>)> {
+fn fields(options: Options, name: &[u16]) -> impl Iterator<Item = (&'static str, Data<'_>)> {
     let first = [
-        ("locale", Data::String(options.locale())),
+        ("locale", Data::Units(name)),
         ("numberingSystem", Data::String(options.system().name())),
         ("style", Data::String(options.style().name())),
     ];

@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/duration",
+        "//jillclimb/number_locale",
         "//jillclimb/numbering_system",
     ],
 )

@@ -27,6 +27,60 @@ fn text_and_parts() {
     }
 }
 
+/// All three entry points use the first available canonical locale.
+/// One digital clock occupies one list position and keeps its inner zero.
+#[test]
+fn locale_and_clock() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(&realm, "
+        const tags = ['zz', 'DE-at-u-ca-buddhist-nu-thai', 'ja'];
+        const options = {style:'digital', minutesDisplay:'auto', secondsDisplay:'auto', fractionalDigits:3};
+        const f = new Intl.DurationFormat(tags, options);
+        const d = Temporal.Duration.from({ years:-1, months:-2, hours:-1, milliseconds:-125 });
+        const text = '-๑ J, ๒ Mon. und ๑:๐๐:๐๐,๑๒๕';
+        const parts = f.formatToParts(d);
+        const gaps = parts.filter(p => !('unit' in p));
+        Intl.DurationFormat.supportedLocalesOf(tags).join() === 'de-AT-u-ca-buddhist-nu-thai,ja' &&
+            f.resolvedOptions().locale === 'de-u-nu-thai' &&
+            f.format(d) === text && d.toLocaleString(tags, options) === text &&
+            parts.map(p => p.value).join('') === text &&
+            gaps.map(p => p.value).join('|') === ', | und |:|:' &&
+            new Intl.DurationFormat(tags, {numberingSystem:'latn'}).resolvedOptions().locale === 'de'
+    ");
+}
+
+/// When zero hours and minutes are omitted, the first numeric field
+/// joins the label list normally. Fractional values remain exact.
+#[test]
+fn omitted_clock_fields() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(&realm, "
+        const f = new Intl.DurationFormat('de', {style:'digital',
+            hoursDisplay:'auto', minutesDisplay:'auto', secondsDisplay:'auto'});
+        const g = new Intl.DurationFormat('de', {minutes:'numeric', minutesDisplay:'auto'});
+        f.format({years:1, days:1, milliseconds:17}) === '1 J, 1 Tg. und 00,017' &&
+            f.format({seconds:2, milliseconds:1, microseconds:8226040, nanoseconds:2}) === '10,227040002' &&
+            g.format({hours:1, seconds:1}) === '1 Std., 01'
+    ");
+}
+
+/// Adjacent list elements have no literal. Regional grouping and
+/// fractional digits come from the same profiles as `NumberFormat`.
+#[test]
+fn regional_parts() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(&realm, "
+        const f = new Intl.DurationFormat('zh-CN');
+        const parts = f.formatToParts({days:3, hours:1, minutes:3, seconds:4});
+        const india = new Intl.DurationFormat('en-IN', {style:'long'});
+        const portuguese = new Intl.DurationFormat('pt-PT', {style:'digital', fractionalDigits:3});
+        parts.map(p => p.value).join('') === '3天1小时3分钟4秒' &&
+            parts.every(p => 'unit' in p) &&
+            india.format({hours:12345678}) === '1,23,45,678 hours' &&
+            portuguese.format({years:1, months:2, milliseconds:125}) === '1 ano, 2 meses e 0:00:00,125'
+    ");
+}
+
 /// Resolved fields are fresh and ordered. Branded durations and their
 /// locale method consult internal slots and the original constructor.
 #[test]
@@ -207,6 +261,7 @@ fn snapshot() {
             "
             const f=new Intl.DurationFormat('en-u-nu-mathbold',{style:'digital'});
             const a=f;
+            const regional = new Intl.DurationFormat('de-AT-u-nu-thai');
             const d=Temporal.Duration.from('PT1S');
             true
         ",
@@ -224,6 +279,7 @@ fn snapshot() {
             check(
                 instance,
                 "
+                regional.resolvedOptions().locale==='de-u-nu-thai' && regional.format(d)==='๑ Sek.' &&
                 a===f && f instanceof Intl.DurationFormat &&
                 f.resolvedOptions().locale==='en-u-nu-mathbold' && f.format(d)==='𝟎:𝟎𝟎:𝟎𝟏' &&
                 a.formatToParts(d)[4].value==='𝟎𝟏' && d.toLocaleString('en')==='1 sec'

@@ -4,12 +4,12 @@
 
 use duration::{Duration, Unit};
 use duration_format::{Part, parts};
-use duration_style::{Builder, Options, Style, UnitStyle};
+use duration_style::{Builder, Locale, Options, Style, UnitStyle};
 use numbering_system::System;
 use policy::Fault;
 
 fn formatter(system: System, style: Style, numeric: Option<Unit>, digits: Option<u8>) -> Options {
-    let mut builder = Builder::new(system, false, style);
+    let mut builder = Builder::new(Locale::English, system, false, style);
     for unit in Unit::ALL {
         builder
             .push((Some(unit) == numeric).then_some(UnitStyle::Numeric), None)
@@ -49,7 +49,7 @@ fn format(options: Options, values: &[(Unit, f64)]) -> String {
 /// zero minutes. Negative zero and the padded digits carry field units.
 #[test]
 fn numeric_fields() {
-    let mut builder = Builder::new(System::Latn, false, Style::Digital);
+    let mut builder = Builder::new(Locale::English, System::Latn, false, Style::Digital);
     for unit in Unit::ALL {
         builder
             .push(None, (unit == Unit::Minute).then_some(false))
