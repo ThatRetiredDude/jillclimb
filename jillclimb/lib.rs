@@ -37,9 +37,10 @@ pub use jillclimb_parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, Patte
 pub use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};
 pub use jillclimb_programs::{ProgramHost, ProgramSlot};
 pub use jillclimb_snapshot::{
-    Atom, Checkpoint, MigrationError as SnapshotMigrationError,
+    Atom, Checkpoint, LayoutError as SnapshotLayoutError, MigrationError as SnapshotMigrationError,
     MigrationIssue as SnapshotMigrationIssue, Reader as SnapshotReader, Section as SnapshotSection,
-    SnapshotError, SnapshotOrigin, SnapshotRecordError, SnapshotVersion, Writer as SnapshotWriter,
+    SnapshotError, SnapshotOrigin, SnapshotRecordError, SnapshotVersion, Store,
+    Writer as SnapshotWriter, WriterLayout,
 };
 pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionHost};
 pub use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};

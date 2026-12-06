@@ -930,11 +930,7 @@ impl<H: Runtime> State<H> {
             return Err(SnapshotRecordError::RealmFlag.into());
         }
         pin!(self.restore_links(host, &mut input)).await?;
-        for &resource in Resource::ALL {
-            if self.budget.used(resource) != checkpoint.budget().used(resource) {
-                return Err(SnapshotRecordError::Usage(resource).into());
-            }
-        }
+        input.reconcile(&self.budget)?;
         input.finish()?;
         if secondary {
             // Host storage and the reader's EOF check may revoke a grant.

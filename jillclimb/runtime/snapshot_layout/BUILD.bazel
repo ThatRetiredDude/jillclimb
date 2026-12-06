@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = [
         "//jillclimb/runtime/snapshot:__pkg__",
+        "//jillclimb/runtime/snapshot_schema:__pkg__",
         "//tests/suites/snapshot_layout:__pkg__",
     ],
 )

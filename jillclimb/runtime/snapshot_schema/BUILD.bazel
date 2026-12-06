@@ -7,4 +7,5 @@ interpreter_library(
         "//jillclimb:__subpackages__",
         "//tests/suites/snapshot_schema:__pkg__",
     ],
+    deps = ["//jillclimb/runtime/snapshot_layout"],
 )

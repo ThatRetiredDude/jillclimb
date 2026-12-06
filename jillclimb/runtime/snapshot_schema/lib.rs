@@ -6,6 +6,8 @@ use core::error::Error;
 use core::fmt;
 use core::num::NonZeroU16;
 
+use jillclimb_snapshot_layout::LayoutError;
+
 /// Identifies the layout of every section, including changes made within a
 /// single realm version. A known origin does not imply every record migrates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +137,10 @@ pub enum Section {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationError {
     UnknownWriter,
+    Layout {
+        at: u16,
+        cause: LayoutError,
+    },
     HeaderMismatch {
         expected: SnapshotVersion,
     },
@@ -154,6 +160,7 @@ pub enum MigrationError {
 impl fmt::Display for MigrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Layout { at, cause } => write!(f, "snapshot storage at writer {at}: {cause}"),
             Self::UnknownWriter => f.write_str("unknown snapshot writer"),
             Self::HeaderMismatch { expected } => write!(f, "expected snapshot {expected:?}"),
             Self::Incompatible { section, from } => {
@@ -166,7 +173,17 @@ impl fmt::Display for MigrationError {
     }
 }
 
-impl Error for MigrationError {}
+impl Error for MigrationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Layout { cause, .. } => Some(cause),
+            Self::UnknownWriter
+            | Self::HeaderMismatch { .. }
+            | Self::Incompatible { .. }
+            | Self::Record { .. } => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationIssue {

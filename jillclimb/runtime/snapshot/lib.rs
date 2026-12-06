@@ -2,12 +2,15 @@
 //! embedder state. It must never be reconstructed from untrusted guest data.
 #![no_std]
 
+use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
 
 use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
+use jillclimb_snapshot_layout::Ledger;
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
+pub use jillclimb_snapshot_layout::{LayoutError, Store, WriterLayout};
 pub use jillclimb_snapshot_schema::{
     MigrationError, MigrationIssue, Section, SnapshotOrigin, SnapshotVersion,
 };
@@ -36,6 +39,7 @@ pub struct Checkpoint {
     budget: Budget,
     bytes: usize,
     origin: SnapshotOrigin,
+    layout: WriterLayout,
 }
 
 impl Checkpoint {
@@ -62,7 +66,30 @@ impl Checkpoint {
             budget: saved,
             bytes,
             origin: SnapshotOrigin::CURRENT,
+            layout: WriterLayout::empty(),
         })
+    }
+
+    /// Recover authenticated historical metadata. The embedder binds the
+    /// writer, its Rust element widths, the policy and the complete image.
+    /// Never derive these authorizations from the guest stream.
+    pub fn from_historical_parts<H>(
+        host: &H,
+        budget: &Budget,
+        bytes: usize,
+        origin: SnapshotOrigin,
+        layout: WriterLayout,
+    ) -> Result<Self, SnapshotError<H::Error, Infallible>>
+    where
+        H: Host,
+    {
+        if origin.writer().is_none() {
+            return Err(MigrationError::UnknownWriter.into());
+        }
+        let mut saved = Self::from_trusted_parts(host, budget, bytes)?;
+        saved.origin = origin;
+        saved.layout = layout;
+        Ok(saved)
     }
 
     pub const fn origin(&self) -> SnapshotOrigin {
@@ -212,6 +239,7 @@ pub struct Decoder<'a, H, R> {
     meter: Budget,
     remaining: usize,
     checkpoint: &'a Checkpoint,
+    memory: Ledger<'a>,
 }
 
 impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
@@ -224,6 +252,13 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         ceiling: &Policy,
         version: u32,
     ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
+        if checkpoint.origin.writer().is_some() {
+            return Err(MigrationError::Incompatible {
+                section: Section::Realm,
+                from: checkpoint.origin.version(),
+            }
+            .into());
+        }
         let budget = inherit(host, &checkpoint.budget, ceiling)?;
         let mut meter = Budget::new(budget.policy());
         meter.charge(host, Resource::SnapshotBytes, checkpoint.bytes)?;
@@ -233,6 +268,10 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             meter,
             remaining: checkpoint.bytes,
             checkpoint,
+            memory: Ledger::new(
+                &checkpoint.layout,
+                checkpoint.budget.used(Resource::MemoryBytes),
+            ),
         };
         if stream.u32()? != version {
             return Err(SnapshotError::Version);
@@ -282,12 +321,91 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         budget: &Budget,
         additional: usize,
     ) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        if let Some(at) = self.origin().writer() {
+            // A section must identify historical storage explicitly using
+            // require_store or require_bytes. Unported readers fail closed.
+            if additional == 0 {
+                return Ok(());
+            }
+            return Err(MigrationError::Record {
+                section: Section::Realm,
+                at,
+                issue: MigrationIssue::Schema,
+            }
+            .into());
+        }
         let total = budget
             .used(Resource::MemoryBytes)
             .checked_add(additional)
             .ok_or(SnapshotRecordError::Size)?;
         if total > self.expected(Resource::MemoryBytes) {
             return Err(SnapshotRecordError::Usage(Resource::MemoryBytes).into());
+        }
+        Ok(())
+    }
+
+    /// Preflight typed retained storage before the host is asked to supply it.
+    /// Only a checked local upgrade may derive a different receiving capacity.
+    pub fn require_store<T>(
+        &mut self,
+        budget: &Budget,
+        store: Store,
+        old_count: usize,
+        new_count: usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        if let Some(at) = self.origin().writer() {
+            self.work(1)?;
+            self.memory
+                .store::<T>(store, old_count, new_count)
+                .map_err(|cause| MigrationError::Layout { at, cause })?;
+        } else {
+            if old_count != new_count {
+                return Err(SnapshotRecordError::Usage(Resource::MemoryBytes).into());
+            }
+            let bytes = new_count
+                .checked_mul(size_of::<T>())
+                .ok_or(SnapshotRecordError::Size)?;
+            self.require_memory(budget, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Preflight packed data with host-independent element widths.
+    pub fn require_bytes(
+        &mut self,
+        budget: &Budget,
+        original: usize,
+        current: usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        if let Some(at) = self.origin().writer() {
+            self.work(1)?;
+            self.memory
+                .bytes(original, current)
+                .map_err(|cause| MigrationError::Layout { at, cause })?;
+        } else {
+            if original != current {
+                return Err(SnapshotRecordError::Usage(Resource::MemoryBytes).into());
+            }
+            self.require_memory(budget, current)?;
+        }
+        Ok(())
+    }
+
+    /// Compare every live and cumulative resource before exposing a realm.
+    /// Only retained memory can change when local representations change.
+    pub fn reconcile(&mut self, budget: &Budget) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        for &resource in Resource::ALL {
+            let actual = budget.used(resource);
+            if resource == Resource::MemoryBytes
+                && let Some(at) = self.origin().writer()
+            {
+                self.work(1)?;
+                self.memory
+                    .reconcile(actual)
+                    .map_err(|cause| MigrationError::Layout { at, cause })?;
+            } else if actual != self.expected(resource) {
+                return Err(SnapshotRecordError::Usage(resource).into());
+            }
         }
         Ok(())
     }

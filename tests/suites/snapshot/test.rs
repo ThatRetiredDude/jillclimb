@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
-    Atom, Checkpoint, Decoder, Encoder, MigrationError, Reader, SnapshotError, SnapshotOrigin,
-    SnapshotRecordError, Writer,
+    Atom, Checkpoint, Decoder, Encoder, LayoutError, MigrationError, Reader, Section,
+    SnapshotError, SnapshotOrigin, SnapshotRecordError, SnapshotVersion, Store, Writer,
+    WriterLayout,
 };
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
@@ -385,5 +386,112 @@ fn migration_cause() {
     assert_eq!(
         error.source().unwrap().downcast_ref::<MigrationError>(),
         Some(&cause)
+    );
+}
+
+/// The authenticated writer comes from the embedder. A custom codec
+/// cannot reinterpret historical authority by choosing its own header.
+#[test]
+fn custom_envelopes_reject_history() {
+    let host = TestHost::default();
+    let origin = SnapshotOrigin::historical(595).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut saved = Budget::new(&policy);
+        saved.charge(&host, Resource::Fuel, 453_689).unwrap();
+        assert!(matches!(
+            Checkpoint::from_historical_parts(
+                &host,
+                &saved,
+                4,
+                SnapshotOrigin::CURRENT,
+                WriterLayout::empty()
+            ),
+            Err(SnapshotError::Migration(MigrationError::UnknownWriter))
+        ));
+        host.0.store(true, Relaxed);
+        assert!(matches!(
+            Checkpoint::from_historical_parts(&host, &saved, 4, origin, WriterLayout::empty()),
+            Err(SnapshotError::Fault(Fault::Cancelled))
+        ));
+        host.0.store(false, Relaxed);
+        let checkpoint =
+            Checkpoint::from_historical_parts(&host, &saved, 4, origin, WriterLayout::empty())
+                .unwrap();
+        assert_eq!(checkpoint.budget().used(Resource::Fuel), 453_689);
+        for version in [4, SnapshotOrigin::CURRENT.version().number()] {
+            let mut input = Fields::default();
+            input.0.push_back(Atom::U32(version));
+            assert!(matches!(
+                Decoder::new(&host, &mut input, &checkpoint, &policy, version),
+                Err(SnapshotError::Migration(MigrationError::Incompatible {
+                    section: Section::Realm,
+                    from: SnapshotVersion::V4,
+                }))
+            ));
+            assert_eq!(input.0.len(), 1);
+        }
+    }
+}
+
+/// A current decoder permits no migration of capacities. Checked size
+/// arithmetic, saved memory and every live counter still constrain restore.
+#[test]
+fn current_store_boundaries() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let mut saved = Budget::new(&policy);
+    saved.charge(&host, Resource::MemoryBytes, 8).unwrap();
+    let mut fields = Fields::default();
+    let checkpoint = Encoder::new(&host, &mut fields, &saved, VERSION)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let (mut input, mut restored) =
+        Decoder::new(&host, &mut fields, &checkpoint, &policy, VERSION).unwrap();
+    let invalid = SnapshotError::Record(SnapshotRecordError::Usage(Resource::MemoryBytes));
+    assert_eq!(
+        input
+            .require_store::<u32>(&restored, Store::Heap, 3, 3)
+            .unwrap_err(),
+        invalid
+    );
+    assert_eq!(
+        input
+            .require_store::<u32>(&restored, Store::Heap, 1, 2)
+            .unwrap_err(),
+        invalid
+    );
+    assert_eq!(input.require_bytes(&restored, 7, 8).unwrap_err(), invalid);
+    assert_eq!(
+        input.require_store::<u32>(&restored, Store::Heap, usize::MAX, usize::MAX),
+        Err(SnapshotError::Record(SnapshotRecordError::Size))
+    );
+    assert_eq!(input.reconcile(&restored).unwrap_err(), invalid);
+    input
+        .require_store::<u32>(&restored, Store::Heap, 1, 1)
+        .unwrap();
+    restored.charge(&host, Resource::MemoryBytes, 4).unwrap();
+    input.require_bytes(&restored, 4, 4).unwrap();
+    restored.charge(&host, Resource::MemoryBytes, 4).unwrap();
+    input.reconcile(&restored).unwrap();
+    input.finish().unwrap();
+}
+
+/// A memory migration error retains the failing writer and local cause
+/// through the public error without exposing data from the guest stream.
+#[test]
+fn layout_error_chain() {
+    let cause = LayoutError::MissingWidth(Store::Heap);
+    let error: SnapshotError<Infallible, Infallible> =
+        MigrationError::Layout { at: 595, cause }.into();
+    let step = error.source().unwrap();
+    assert!(step.is::<MigrationError>());
+    assert_eq!(
+        step.source().unwrap().downcast_ref::<LayoutError>(),
+        Some(&cause)
+    );
+    assert_eq!(
+        error.to_string(),
+        "snapshot storage at writer 595: missing historical Heap width"
     );
 }
