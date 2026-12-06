@@ -6,9 +6,10 @@ use std::convert::Infallible;
 use number_localize::Localized;
 use number_round::{Magnitude, WIDTH};
 use number_style::{
-    CompactDisplay, DigitOptions, Grouping, Notation, Options, Precision, Range, RoundingMode,
-    Sign, Style,
+    CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, Options,
+    Precision, Range, RoundingMode, Sign, Style, UnitDisplay,
 };
+use number_unit::{Currency, Unit, available_units};
 use policy::Fault;
 
 fn render(localized: &Localized<'_>) -> String {
@@ -160,4 +161,94 @@ fn compact_percent() {
         })
         .unwrap();
     assert!(expected.next().is_none());
+}
+
+/// Currency patterns distinguish accounting parentheses from minus signs.
+/// Visible fraction digits affect English singular versus plural selection.
+#[test]
+fn currency_display() {
+    let usd = Currency::parse(&b"USD".map(u16::from)).unwrap();
+    let digits = DigitOptions::new(1, Precision::Fraction(Range { min: 2, max: 2 }), 1).unwrap();
+    let options = |display| Options {
+        style: Style::Currency {
+            code: usd,
+            display,
+            sign: CurrencySign::Accounting,
+        },
+        digits,
+        ..Options::default()
+    };
+    assert_eq!(format(-0.0, options(CurrencyDisplay::Symbol)), "($0.00)");
+    assert_eq!(
+        format(-10.0, options(CurrencyDisplay::Code)),
+        "(USD\u{a0}10.00)"
+    );
+    let names = options(CurrencyDisplay::Name);
+    assert_eq!(format(-1.0, names), "-1.00 US dollars");
+    assert_eq!(
+        format(
+            1.0,
+            Options {
+                digits: DigitOptions::default(),
+                ..names
+            }
+        ),
+        "1 US dollar"
+    );
+    let unknown = Options {
+        style: Style::Currency {
+            code: Currency::parse(&b"zzz".map(u16::from)).unwrap(),
+            display: CurrencyDisplay::NarrowSymbol,
+            sign: CurrencySign::Standard,
+        },
+        digits,
+        ..Options::default()
+    };
+    assert_eq!(format(2.0, unknown), "ZZZ\u{a0}2.00");
+    assert_eq!(format(f64::NEG_INFINITY, unknown), "-ZZZ∞");
+}
+
+fn unit_options(name: &str, display: UnitDisplay) -> Options {
+    let unit = Unit::parse(&name.encode_utf16().collect::<Vec<_>>()).unwrap();
+    Options {
+        style: Style::Unit { unit, display },
+        ..Options::default()
+    }
+}
+
+/// Direct and composed ratios preserve pattern spacing and unit boundaries.
+#[test]
+fn ratios() {
+    for (name, width, expected) in [
+        ("mile-per-hour", UnitDisplay::Short, "2 mph"),
+        ("foot-per-meter", UnitDisplay::Long, "2 feet per meter"),
+        ("foot-per-meter", UnitDisplay::Narrow, "2′/m"),
+        ("hour-per-second", UnitDisplay::Short, "2 hr/s"),
+        ("percent", UnitDisplay::Short, "2%"),
+    ] {
+        assert_eq!(format(2.0, unit_options(name, width)), expected);
+    }
+    for first in available_units() {
+        for last in available_units() {
+            let name = format!("{first}-per-{last}");
+            for width in [UnitDisplay::Short, UnitDisplay::Narrow, UnitDisplay::Long] {
+                let options = unit_options(&name, width);
+                for value in [1.0, 2.0] {
+                    let mut buffer = [0; WIDTH];
+                    let localized = Localized::number(value, options, &mut buffer).unwrap();
+                    let mut count = 0;
+                    localized
+                        .parts::<Infallible>(|kind, label| {
+                            if kind == "unit" {
+                                count += 1;
+                                assert!(!label.is_empty() && !label.starts_with(' '));
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert_eq!(count, 1);
+                }
+            }
+        }
+    }
 }

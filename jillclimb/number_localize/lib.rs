@@ -4,8 +4,12 @@
 
 use core::str;
 
+use number_data::{LABEL_WIDTH, Patterns};
 use number_round::{Invalid, Magnitude, Rounded, WIDTH};
-use number_style::{CompactDisplay, Notation, Options, Sign, Style};
+use number_style::{
+    CompactDisplay, CurrencyDisplay, CurrencySign, Notation, Options, Sign, Style, UnitDisplay,
+};
+use number_unit::{UNIT_WIDTH, Unit};
 use policy::Fault;
 
 /// No guest storage is borrowed. Both the sizing and emission passes use
@@ -66,6 +70,7 @@ impl<'a> Localized<'a> {
         &self,
         mut emit: impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
+        let style = self.options.style;
         let zero = match self.amount {
             Amount::Nan => true,
             Amount::Infinity => false,
@@ -78,11 +83,38 @@ impl<'a> Localized<'a> {
             Sign::Never => false,
             Sign::ExceptZero => !zero,
         };
+        let parentheses = show_sign
+            && self.negative
+            && matches!(
+                style,
+                Style::Currency { sign: CurrencySign::Accounting, display, .. }
+                if display != CurrencyDisplay::Name
+            );
         if show_sign {
-            if self.negative {
+            if parentheses {
+                emit("literal", "(")?;
+            } else if self.negative {
                 emit("minusSign", "-")?;
             } else {
                 emit("plusSign", "+")?;
+            }
+        }
+        if let Style::Currency { code, display, .. } = style
+            && display != CurrencyDisplay::Name
+        {
+            let code = code.code().ok_or(Fault::InvalidState)?;
+            let symbol = match (display, number_data::Currency::get(code)) {
+                (CurrencyDisplay::Symbol, Some(data)) => data.symbol,
+                (CurrencyDisplay::NarrowSymbol, Some(data)) => data.narrow,
+                _ => code,
+            };
+            emit("currency", symbol)?;
+            // English currency spacing separates alphabetic prefixes
+            // from digits, including a code used for an unknown symbol.
+            if matches!(self.amount, Amount::Finite(_))
+                && symbol.chars().next_back().is_some_and(char::is_alphabetic)
+            {
+                emit("literal", "\u{a0}")?;
             }
         }
         match self.amount {
@@ -90,8 +122,40 @@ impl<'a> Localized<'a> {
             Amount::Infinity => emit("infinity", "∞")?,
             Amount::Finite(n) => self.finite(n, &mut emit)?,
         }
-        if self.options.style == Style::Percent {
-            emit("percentSign", "%")?;
+        let one = matches!(self.amount, Amount::Finite(n)
+            if n.digits == b"1" && n.exponent == 0 && n.power == 0 && n.fraction == 0);
+        match style {
+            Style::Percent => emit("percentSign", "%")?,
+            Style::Currency {
+                code,
+                display: CurrencyDisplay::Name,
+                ..
+            } => {
+                let code = code.code().ok_or(Fault::InvalidState)?;
+                let label = match number_data::Currency::get(code) {
+                    Some(data) if one => data.one,
+                    Some(data) => data.other,
+                    None => code,
+                };
+                emit("literal", " ")?;
+                emit("currency", label)?;
+            }
+            Style::Unit { unit, display } => {
+                let mut buffer = [0; LABEL_WIDTH];
+                let label =
+                    unit_label(unit, display, one, &mut buffer).ok_or(Fault::InvalidState)?;
+                let text = if let Some(word) = label.strip_prefix(' ') {
+                    emit("literal", " ")?;
+                    word
+                } else {
+                    label
+                };
+                emit("unit", text)?;
+            }
+            Style::Decimal | Style::Currency { .. } => {}
+        }
+        if parentheses {
+            emit("literal", ")")?;
         }
         Ok(())
     }
@@ -179,6 +243,47 @@ enum Amount<'a> {
     Nan,
     Infinity,
     Finite(Rounded<'a>),
+}
+
+fn unit_label(
+    unit: Unit,
+    display: UnitDisplay,
+    one: bool,
+    output: &mut [u8; LABEL_WIDTH],
+) -> Option<&str> {
+    let patterns = |name: &str| -> Option<&'static Patterns> {
+        let data = number_data::Unit::get(name)?;
+        Some(match display {
+            UnitDisplay::Short => &data.short,
+            UnitDisplay::Narrow => &data.narrow,
+            UnitDisplay::Long => &data.long,
+        })
+    };
+    let label = |p: &Patterns| if one { p.one } else { p.other };
+    let mut name = [0; UNIT_WIDTH];
+    if let Some(complete) = patterns(unit.identifier(&mut name)?) {
+        return Some(label(complete));
+    }
+    let (first, last) = unit.names()?;
+    let first = label(patterns(first)?);
+    let last = patterns(last?)?;
+    let (separator, denominator) = if let Some(per) = last.per {
+        ("", per)
+    } else {
+        let separator = if display == UnitDisplay::Long {
+            " per "
+        } else {
+            "/"
+        };
+        (separator, last.one.trim_start())
+    };
+    let mut end = 0_usize;
+    for text in [first, separator, denominator] {
+        let start = end;
+        end = end.checked_add(text.len())?;
+        output.get_mut(start..end)?.copy_from_slice(text.as_bytes());
+    }
+    str::from_utf8(output.get(..end)?).ok()
 }
 
 fn exponent<E>(power: i32, output: &mut [u8; 3]) -> Result<&str, Fault<E>> {

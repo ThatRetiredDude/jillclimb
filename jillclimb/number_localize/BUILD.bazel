@@ -6,8 +6,10 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/number",
+        "//jillclimb/number_data",
         "//jillclimb/number_round",
         "//jillclimb/number_style",
+        "//jillclimb/number_unit",
         "//jillclimb/policy",
     ],
 )
@@ -19,6 +21,7 @@ host_test(
         ":number_localize",
         "//jillclimb/number_round",
         "//jillclimb/number_style",
+        "//jillclimb/number_unit",
         "//jillclimb/policy",
     ],
 )

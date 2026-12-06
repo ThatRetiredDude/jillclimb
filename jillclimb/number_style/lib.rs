@@ -5,6 +5,8 @@
 use core::error::Error;
 use core::fmt;
 
+use number_unit::{Currency, Unit};
+
 /// Defaults for a standard decimal formatter. Style/notation-dependent
 /// defaults must be resolved before installing custom options.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -120,6 +122,39 @@ pub enum Style {
     #[default]
     Decimal,
     Percent,
+    Currency {
+        code: Currency,
+        display: CurrencyDisplay,
+        sign: CurrencySign,
+    },
+    Unit {
+        unit: Unit,
+        display: UnitDisplay,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CurrencyDisplay {
+    #[default]
+    Symbol,
+    NarrowSymbol,
+    Code,
+    Name,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CurrencySign {
+    #[default]
+    Standard,
+    Accounting,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UnitDisplay {
+    #[default]
+    Short,
+    Narrow,
+    Long,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
