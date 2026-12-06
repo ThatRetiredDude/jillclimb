@@ -317,3 +317,94 @@ fn staged_primitive_receiver() {
         assert_eq!(heap.slot_count().unwrap(), before + 1);
     }
 }
+
+/// A super reference can have a proxy on either side. Preserve its
+/// actual receiver and select the original base even after revocation.
+#[test]
+fn distinct_receiver_traps() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let (id, revoke) = proxy(&mut heap, &mut budget);
+        let base = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let symbol = heap.well_known(WellKnownSymbol::ToPrimitive).unwrap();
+        let key = PropertyKey::Symbol(symbol);
+        let name = Value::Symbol(symbol);
+        let value = Value::Number(-0.0);
+        for receiver in [Value::Null, Value::Undefined, Value::Object(base)] {
+            let step = ready(resolved(
+                &Local,
+                &mut budget,
+                &mut heap,
+                receiver,
+                key,
+                Action::GetFrom(id),
+            ))
+            .unwrap();
+            requested(
+                &heap,
+                step,
+                Intrinsic::ReflectGet,
+                &[Value::Object(id), name, receiver],
+            );
+            let action = Action::SetFrom {
+                base: id,
+                value,
+                strict: true,
+            };
+            let step = ready(resolved(
+                &Local,
+                &mut budget,
+                &mut heap,
+                receiver,
+                key,
+                action,
+            ))
+            .unwrap();
+            let token = requested(
+                &heap,
+                step,
+                Intrinsic::ReflectSet,
+                &[Value::Object(id), name, value, receiver],
+            );
+            let BuiltinStep::Return(actual) = complete(
+                ready(resume_resolved(
+                    &Local,
+                    &mut budget,
+                    &mut heap,
+                    token,
+                    Ok(Value::Boolean(true)),
+                ))
+                .unwrap(),
+            ) else {
+                panic!()
+            };
+            assert!(actual.same_value(value));
+        }
+        let receiver = Value::Object(id);
+        let action = Action::SetFrom {
+            base,
+            value,
+            strict: true,
+        };
+        heap.revoke_proxy(&Local, &mut budget, revoke).unwrap();
+        // A setter on the base could accept a revoked receiver.
+        let step = ready(resolved(
+            &Local,
+            &mut budget,
+            &mut heap,
+            receiver,
+            key,
+            action,
+        ))
+        .unwrap();
+        requested(
+            &heap,
+            step,
+            Intrinsic::ReflectSet,
+            &[Value::Object(base), name, value, receiver],
+        );
+    }
+}
