@@ -60,6 +60,11 @@ impl<'a> Action<'a> {
             Instruction::AsyncFromSync { .. }
             | Instruction::YieldResult { .. }
             | Instruction::EnterWith { .. }
+            | Instruction::AddPrivate { .. }
+            | Instruction::SetPrivate { .. }
+            | Instruction::GetPrivate { .. }
+            | Instruction::HasPrivate { .. }
+            | Instruction::ImportMeta { .. }
             | Instruction::StartList { .. }
             | Instruction::AppendList { .. }
             | Instruction::CallList { .. }

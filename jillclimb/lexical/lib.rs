@@ -184,7 +184,8 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                         continue;
                     }
                     Declaration::FunctionName if !global => BindingKind::FunctionName,
-                    Declaration::FunctionName => return Err(Fault::InvalidState),
+                    Declaration::PrivateName if !global => return Err(Fault::Unsupported),
+                    Declaration::FunctionName | Declaration::PrivateName => return Err(Fault::InvalidState),
                     _ => return Err(Fault::Unsupported),
                 };
                 let value = vars.then_some(Value::Undefined);
