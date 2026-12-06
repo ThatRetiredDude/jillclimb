@@ -656,3 +656,165 @@ fn observable_length_assignment() {
     .unwrap();
     assert_eq!(complete(step), BuiltinStep::Error(ErrorKind::Type));
 }
+
+/// Reading from a different base bypasses shadowing properties, while a
+/// writable inherited data property is assigned on the receiver only.
+#[test]
+fn distinct_base_and_receiver() {
+    use access_vm::{Action, begin};
+    use bigint_store::BigInts;
+
+    let (mut budget, mut heap) = realm();
+    let mut integers = BigInts::new();
+    let base = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    let object = Value::Object(base);
+    let receiver = result(ready(new_object(&Local, &mut budget, &mut heap)).unwrap());
+    let big = ready(integers.intern64(&Local, &mut budget, u64::MAX, false)).unwrap();
+    for key in [Value::Number(1234.0), Value::BigInt(big)] {
+        let before = Value::Number(8.0);
+        let value = Value::Number(19.0);
+        for (this, action, expected) in [
+            (
+                receiver,
+                Action::SetFrom {
+                    base,
+                    value,
+                    strict: true,
+                },
+                value,
+            ),
+            (object, Action::Get, Value::Undefined),
+            (object, Action::Define(before), before),
+            (receiver, Action::Get, value),
+            (receiver, Action::GetFrom(base), before),
+            (
+                receiver,
+                Action::SetFrom {
+                    base,
+                    value: Value::Null,
+                    strict: true,
+                },
+                Value::Null,
+            ),
+            (receiver, Action::Get, Value::Null),
+            (object, Action::Get, before),
+        ] {
+            let step = ready(begin(
+                &Local,
+                &mut budget,
+                &mut heap,
+                &integers,
+                this,
+                key,
+                action,
+            ))
+            .unwrap();
+            assert_eq!(complete(step), BuiltinStep::Return(expected));
+        }
+    }
+}
+
+/// Even a nullish receiver may be passed to a getter or setter found on
+/// a distinct base. Without a setter it cannot receive a data property.
+#[test]
+fn nullish_super_receiver() {
+    use access_vm::{Action, begin, resume};
+    use bigint_store::BigInts;
+    use call::CallStep;
+
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let integers = BigInts::new();
+    let callee = heap.intrinsic(Intrinsic::Object).unwrap();
+    let base = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 3, 0)).unwrap();
+    let key = heap.create_symbol(&Local, &mut budget, None).unwrap();
+    let value = Value::Symbol(key);
+    let get = Action::GetFrom(base);
+    let set = Action::SetFrom {
+        base,
+        value,
+        strict: true,
+    };
+    for (action, expected) in [
+        (get, BuiltinStep::Return(Value::Undefined)),
+        (set, BuiltinStep::Error(ErrorKind::Type)),
+        (
+            Action::SetFrom {
+                base,
+                value,
+                strict: false,
+            },
+            BuiltinStep::Return(value),
+        ),
+    ] {
+        let step = ready(begin(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &integers,
+            Value::Null,
+            value,
+            action,
+        ))
+        .unwrap();
+        assert_eq!(complete(step), expected);
+    }
+    let descriptor = Descriptor {
+        kind: Kind::Accessor {
+            get: Some(callee),
+            set: Some(callee),
+        },
+        ..Descriptor::data(Value::Null)
+    };
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            base,
+            PropertyKey::Symbol(key),
+            descriptor.into()
+        )
+        .unwrap()
+    );
+    for (action, this, expected) in [
+        (get, Value::Null, Value::Number(7.0)),
+        (set, Value::Undefined, value),
+    ] {
+        let CallStep::Call {
+            callee: actual,
+            receiver,
+            args,
+            resume: state,
+        } = ready(begin(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &integers,
+            this,
+            value,
+            action,
+        ))
+        .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(actual, callee);
+        assert_eq!(receiver, this);
+        if matches!(action, Action::GetFrom(_)) {
+            assert!(args.as_ref().is_empty());
+        } else {
+            assert_eq!(args.as_ref(), [value]);
+        }
+        let step = ready(resume(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &integers,
+            state,
+            Ok(Value::Number(7.0)),
+        ))
+        .unwrap();
+        assert_eq!(complete(step), BuiltinStep::Return(expected));
+    }
+}

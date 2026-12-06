@@ -33,6 +33,15 @@ pub enum Action {
         value: Value,
         strict: bool,
     },
+    /// Look up the key on this base, preserving a distinct receiver.
+    GetFrom(ObjectId),
+    /// Start [[Set]] on this base. Any resulting own property belongs to
+    /// the receiver, and setters receive it even if it is nullish.
+    SetFrom {
+        base: ObjectId,
+        value: Value,
+        strict: bool,
+    },
     /// Own data definition bypasses any inherited setter.
     Define(Value),
 }
@@ -59,9 +68,20 @@ struct Reference {
 }
 
 impl Reference {
+    const fn base(self) -> Value {
+        match self.action {
+            Action::GetFrom(id) | Action::SetFrom { base: id, .. } => Value::Object(id),
+            Action::ResolveKey
+            | Action::Get
+            | Action::Delete { .. }
+            | Action::Set { .. }
+            | Action::Define(_) => self.receiver,
+        }
+    }
+
     const fn invalid(self) -> bool {
         match self.action {
-            Action::ResolveKey => false,
+            Action::ResolveKey | Action::GetFrom(_) | Action::SetFrom { .. } => false,
             Action::Get | Action::Delete { .. } | Action::Set { .. } => {
                 matches!(self.receiver, Value::Undefined | Value::Null)
             }
@@ -144,8 +164,8 @@ impl Reference {
     where
         H: HeapHost,
     {
-        if matches!(self.action, Action::Get) {
-            let got = pin!(access::named_v(host, budget, heap, self.receiver, name)).await?;
+        if matches!(self.action, Action::Get | Action::GetFrom(_)) {
+            let got = pin!(access::named_v(host, budget, heap, self.base(), name)).await?;
             return Ok(getter(self.receiver, got));
         }
         if let Some(id) = heap.find(host, budget, name)? {
@@ -180,9 +200,13 @@ impl Reference {
         H: HeapHost,
     {
         let slots = match self.action {
-            Action::ResolveKey => 1,
+            Action::ResolveKey | Action::GetFrom(_) => 1,
             Action::Get | Action::Delete { .. } if matches!(self.receiver, Value::Object(_)) => 1,
-            Action::Get | Action::Delete { .. } | Action::Set { .. } | Action::Define(_) => 2,
+            Action::Get
+            | Action::Delete { .. }
+            | Action::Set { .. }
+            | Action::SetFrom { .. }
+            | Action::Define(_) => 2,
         };
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
@@ -194,8 +218,8 @@ impl Reference {
                 batch.commit();
                 return Ok(CallStep::Complete(BuiltinStep::Return(Value::String(name))));
             }
-            Action::Get => {
-                let target = to_object_in(host, budget, &mut batch, self.receiver)?
+            Action::Get | Action::GetFrom(_) => {
+                let target = to_object_in(host, budget, &mut batch, self.base())?
                     .ok_or(Fault::InvalidState)?;
                 let got = access::get(host, budget, &batch, target, key)?;
                 budget.check(host)?;
@@ -221,8 +245,8 @@ impl Reference {
                 };
                 return Ok(assigned(deleted, Value::Boolean(deleted), strict));
             }
-            Action::Set { value, strict } => {
-                let target = to_object_in(host, budget, &mut batch, self.receiver)?
+            Action::Set { value, strict } | Action::SetFrom { value, strict, .. } => {
+                let target = to_object_in(host, budget, &mut batch, self.base())?
                     .ok_or(Fault::InvalidState)?;
                 let decision =
                     access::prepare_set(host, budget, &batch, target, key, value, self.receiver)?;
@@ -292,6 +316,8 @@ where
     if reference.invalid() {
         return Ok(CallStep::Complete(TYPE_ERROR));
     }
+    heap.check_value(reference.base())?;
+    heap.check_value(receiver)?;
     let step = pin!(primitive::begin(host, budget, heap, key, Hint::String)).await?;
     pin!(reference.converted(host, budget, heap, integers, step)).await
 }
@@ -392,7 +418,8 @@ where
     H: HeapHost,
 {
     budget.check(host)?;
-    if (Reference { receiver, action }).invalid() {
+    let reference = Reference { receiver, action };
+    if reference.invalid() {
         return Ok(CallStep::Complete(TYPE_ERROR));
     }
     let (object, update, value, strict) = match action {
@@ -404,8 +431,9 @@ where
             heap.check_value(value)?;
             return Ok(CallStep::Complete(BuiltinStep::Return(value)));
         }
-        Action::Get => {
-            let got = pin!(access::get_v(host, budget, heap, receiver, key)).await?;
+        Action::Get | Action::GetFrom(_) => {
+            heap.check_value(receiver)?;
+            let got = pin!(access::get_v(host, budget, heap, reference.base(), key)).await?;
             return Ok(getter(receiver, got));
         }
         Action::Delete { strict } => {
@@ -420,12 +448,17 @@ where
             };
             return Ok(assigned(deleted, Value::Boolean(deleted), strict));
         }
-        Action::Set { value, strict } => {
-            let decision = pin!(access::prepare_set_v(
-                host, budget, heap, receiver, key, value
-            ))
-            .await?
-            .ok_or(Fault::InvalidState)?;
+        Action::Set { value, strict } | Action::SetFrom { value, strict, .. } => {
+            let decision = if let Action::SetFrom { base, .. } = action {
+                heap.check_value(receiver)?;
+                access::prepare_set(host, budget, heap, base, key, value, receiver)?
+            } else {
+                pin!(access::prepare_set_v(
+                    host, budget, heap, receiver, key, value
+                ))
+                .await?
+                .ok_or(Fault::InvalidState)?
+            };
             match decision {
                 Set::Reject => return Ok(assigned(false, value, strict)),
                 Set::Setter(callee) => return Ok(setter(callee, receiver, value)),
