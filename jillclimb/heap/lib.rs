@@ -4076,25 +4076,7 @@ impl<H: HeapHost> Heap<H> {
                 self.string(id)?;
             }
             ObjectKind::Intl { fallback } => {
-                // Bootstrap creates one fresh symbol immediately before
-                // this realm's Intl object. A second root cannot reuse it.
-                if self.intrinsic_in(object.realm, Intrinsic::Intl)? != ObjectId::new(index)
-                    || fallback.index().checked_add(1) != Some(index)
-                {
-                    return Err(SnapshotError::Invalid);
-                }
-                let Entry::Symbol(Some(description)) = self.slot(fallback.index())? else {
-                    return Err(SnapshotError::Invalid);
-                };
-                input.work(INTL_FALLBACK.len())?;
-                if !self
-                    .string(description)?
-                    .iter()
-                    .copied()
-                    .eq(INTL_FALLBACK.encode_utf16())
-                {
-                    return Err(SnapshotError::Invalid);
-                }
+                return self.check_intl_fallback(input, index, object.realm, fallback);
             }
             ObjectKind::Locale(id) => return self.check_locale(input, id),
             ObjectKind::DateTimeFormat {
@@ -4136,7 +4118,7 @@ impl<H: HeapHost> Heap<H> {
                 self.duration(ObjectId::new(index))?;
             }
             ObjectKind::Arguments { mapped: false } => return self.check_unmapped(input, object),
-            ObjectKind::RawJson => self.check_raw_json(input, object)?,
+            ObjectKind::RawJson => return self.check_raw_json(input, object),
             ObjectKind::Segmenter {
                 granularity,
                 locale,
@@ -4162,7 +4144,7 @@ impl<H: HeapHost> Heap<H> {
                 if !external(object.kind)? {
                     return Err(SnapshotError::Invalid);
                 }
-                self.check_home(input, index, object, home)?;
+                return self.check_home(input, index, object, home);
             }
             ObjectKind::BigInt(_)
             | ObjectKind::Function { home: None, .. }
@@ -4427,6 +4409,38 @@ impl<H: HeapHost> Heap<H> {
             next = property.previous;
         }
         Err(SnapshotError::Invalid)
+    }
+
+    fn check_intl_fallback<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        index: u32,
+        realm: RealmId,
+        fallback: SymbolId,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        // Bootstrap creates one fresh symbol immediately before
+        // this realm's Intl object. A second root cannot reuse it.
+        if self.intrinsic_in(realm, Intrinsic::Intl)? != ObjectId::new(index)
+            || fallback.index().checked_add(1) != Some(index)
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        let Entry::Symbol(Some(description)) = self.slot(fallback.index())? else {
+            return Err(SnapshotError::Invalid);
+        };
+        input.work(INTL_FALLBACK.len())?;
+        if !self
+            .string(description)?
+            .iter()
+            .copied()
+            .eq(INTL_FALLBACK.encode_utf16())
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(())
     }
 
     // Cache entries must be mutual and unique. Function properties and

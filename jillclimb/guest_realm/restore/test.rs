@@ -303,8 +303,8 @@ fn authority_at_admission_and_publication() {
     assert_eq!(host.signals.get(), 0);
 }
 
-/// Parked generators, mapped parameters and poison accessors must retain
-/// their owner, even when another realm existed before the object.
+/// Generators, mapped parameters, poison accessors and Intl fallback
+/// symbols must retain their owner across globals.
 #[test]
 fn malformed_realm_links() {
     let policy = Policy::permissive();
@@ -332,6 +332,7 @@ fn malformed_realm_links() {
     };
     let mut owners = Vec::new();
     let mut argument_owners = Vec::new();
+    let mut fallbacks = Vec::new();
     for (index, record) in fields.windows(6).enumerate() {
         // Secondary object, owning realm, extensibility, prototype, brand.
         if let [
@@ -346,6 +347,7 @@ fn malformed_realm_links() {
             match *brand {
                 40 => owners.push(index + 1),
                 22 => argument_owners.push(index + 1),
+                84 => fallbacks.push(index + 6),
                 _ => {}
             }
         }
@@ -360,7 +362,15 @@ fn malformed_realm_links() {
     };
     assert_ne!(fields[mapped], fields[unmapped]);
 
+    // Immutable symbols with matching descriptions still have distinct owners.
+    let &[left, right] = fallbacks.as_slice() else {
+        panic!("expected two secondary Intl records")
+    };
+    assert_ne!(fields[left], fields[right]);
+
     for (at, value) in [
+        (left, fields[right]),
+        (right, fields[left]),
         (mapped, fields[unmapped]),
         (unmapped, fields[mapped]),
         (0, Atom::U32(version - 1)),
