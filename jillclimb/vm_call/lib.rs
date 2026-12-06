@@ -67,25 +67,32 @@ impl Native {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
-    Promise(promise_builtin::Resume),
+    Method(Method),
     Copy(copy_properties::Resume),
-    Builtin(builtin::Resume),
-    Json(json_builtin::Resume),
     Work {
         next: builtin_work::Resume,
         prepared: bool,
     },
     Forward(vm_forward::Resume),
-    Number(number_builtin::Resume),
     Prototype,
-    BigInt(bigint_builtin::Resume),
-    Collection(collection_builtin::Resume),
     Operand(operand::Resume),
     Property(view_reference::Resume),
     Name {
         typeof_name: bool,
     },
     Dynamic(vm_dynamic::Resume),
+}
+
+/// Handlers that resume within a native call instead of forwarding control
+/// to another activation. Polling them separately bounds dispatch stack use.
+#[derive(Clone, Copy, Debug)]
+pub enum Method {
+    Promise(promise_builtin::Resume),
+    Builtin(builtin::Resume),
+    Json(json_builtin::Resume),
+    Number(number_builtin::Resume),
+    BigInt(bigint_builtin::Resume),
+    Collection(collection_builtin::Resume),
 }
 
 /// Call operands from a guest window, a private list or native continuation.
@@ -473,7 +480,7 @@ where
         if let ObjectKind::Builtin(Builtin::Promise(method)) = kind {
             invoke!(
                 output,
-                Resume::Promise,
+                Method::Promise,
                 promise_builtin::call(
                     host,
                     view.budget,
@@ -487,7 +494,7 @@ where
         } else if let ObjectKind::PromiseFunction(function) = kind {
             invoke!(
                 output,
-                Resume::Promise,
+                Method::Promise,
                 promise_builtin::invoke(
                     host,
                     view.budget,
@@ -523,13 +530,13 @@ where
             builtin::check_call(host, view.budget, self.heap, call)?;
             invoke!(
                 output,
-                Resume::Number,
+                Method::Number,
                 number_builtin::begin(host, view.budget, self.heap, self.integers, method, call)
             );
         } else if let ObjectKind::Builtin(Builtin::Collection(method)) = kind {
             invoke!(
                 output,
-                Resume::Collection,
+                Method::Collection,
                 collection_builtin::begin(
                     host,
                     view.budget,
@@ -542,7 +549,7 @@ where
         } else if let ObjectKind::Builtin(Builtin::BigInt(method)) = kind {
             invoke!(
                 output,
-                Resume::BigInt,
+                Method::BigInt,
                 bigint_builtin::begin(host, view.budget, self.heap, self.integers, method, call)
             );
         } else if let ObjectKind::Builtin(
@@ -559,19 +566,19 @@ where
             let context = json_builtin::Context::new(host, self.integers.view()?);
             invoke!(
                 output,
-                Resume::Json,
+                Method::Json,
                 json_builtin::begin(context, view.budget, self.heap, self.json, method, call)
             );
         } else if let ObjectKind::Builtin(builtin) = kind {
             invoke!(
                 output,
-                Resume::Builtin,
+                Method::Builtin,
                 builtin::begin(host, view.budget, self.heap, builtin, call)
             );
         } else {
             return Err(Fault::Unsupported);
         }
-        advance(self.host, stack, output?)
+        advance(host, stack, output?.map_resume(Resume::Method))
     }
 
     pub async fn job(
@@ -593,7 +600,11 @@ where
         ))
         .await?
         .ok_or(Fault::InvalidState)?;
-        advance(self.host, stack, step.map_resume(Resume::Promise))
+        advance(
+            self.host,
+            stack,
+            step.map_resume(|next| Resume::Method(Method::Promise(next))),
+        )
     }
 
     pub async fn resume(
@@ -615,33 +626,8 @@ where
                 let function = FunctionCall::Resume(next, result);
                 return Ok(Flow::Dynamic(Dynamic::Function(function)));
             }
-            Resume::Builtin(next) => {
-                let call = native.call(view.arguments)?;
-                invoke!(
-                    output,
-                    Resume::Builtin,
-                    builtin::resume(host, view.budget, self.heap, next, call, result)
-                );
-            }
-            Resume::Json(next) => {
-                let call = native.call(view.arguments)?;
-                builtin::check_call(host, view.budget, self.heap, call)?;
-                let (Ok(value) | Err(value)) = result;
-                self.heap.check_value(value)?;
-                let context = json_builtin::Context::new(host, self.integers.view()?);
-                invoke!(
-                    output,
-                    Resume::Json,
-                    json_builtin::resume(
-                        context,
-                        view.budget,
-                        self.heap,
-                        self.json,
-                        next,
-                        call,
-                        result
-                    )
-                );
+            Resume::Method(next) => {
+                return pin!(self.resume_method(stack, next, result)).await;
             }
             Resume::Prototype => match result {
                 Err(reason) => output = Ok(CallStep::Complete(BuiltinStep::Throw(reason))),
@@ -680,45 +666,6 @@ where
                 Resume::Copy,
                 copy_properties::resume(host, view.budget, self.heap, next, result)
             ),
-            Resume::Promise(next) => invoke!(
-                output,
-                Resume::Promise,
-                promise_builtin::resume(
-                    host,
-                    view.budget,
-                    self.heap,
-                    self.jobs,
-                    next,
-                    result,
-                    constructor_check(host, self.programs)
-                )
-            ),
-            Resume::Number(next) => invoke!(
-                output,
-                Resume::Number,
-                number_builtin::resume(host, view.budget, self.heap, self.integers, next, result)
-            ),
-            Resume::Collection(next) => {
-                let call = native.call(view.arguments)?;
-                invoke!(
-                    output,
-                    Resume::Collection,
-                    collection_builtin::resume(
-                        host,
-                        view.budget,
-                        self.heap,
-                        self.collections,
-                        next,
-                        call,
-                        result
-                    )
-                );
-            }
-            Resume::BigInt(next) => invoke!(
-                output,
-                Resume::BigInt,
-                bigint_builtin::resume(host, view.budget, self.heap, self.integers, next, result)
-            ),
             Resume::Property(next) => invoke!(
                 output,
                 Resume::Property,
@@ -750,6 +697,90 @@ where
             ),
         }
         advance(host, stack, output?)
+    }
+
+    async fn resume_method(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        method: Method,
+        result: Result<Value, Value>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        let view = stack.top()?;
+        let Activation::Native(native) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        let mut output = Err(Fault::InvalidState);
+        match method {
+            Method::Builtin(next) => {
+                let call = native.call(view.arguments)?;
+                invoke!(
+                    output,
+                    Method::Builtin,
+                    builtin::resume(host, view.budget, self.heap, next, call, result)
+                );
+            }
+            Method::Json(next) => {
+                let call = native.call(view.arguments)?;
+                builtin::check_call(host, view.budget, self.heap, call)?;
+                let (Ok(value) | Err(value)) = result;
+                self.heap.check_value(value)?;
+                let context = json_builtin::Context::new(host, self.integers.view()?);
+                invoke!(
+                    output,
+                    Method::Json,
+                    json_builtin::resume(
+                        context,
+                        view.budget,
+                        self.heap,
+                        self.json,
+                        next,
+                        call,
+                        result
+                    )
+                );
+            }
+            Method::Promise(next) => invoke!(
+                output,
+                Method::Promise,
+                promise_builtin::resume(
+                    host,
+                    view.budget,
+                    self.heap,
+                    self.jobs,
+                    next,
+                    result,
+                    constructor_check(host, self.programs)
+                )
+            ),
+            Method::Number(next) => invoke!(
+                output,
+                Method::Number,
+                number_builtin::resume(host, view.budget, self.heap, self.integers, next, result)
+            ),
+            Method::Collection(next) => {
+                let call = native.call(view.arguments)?;
+                invoke!(
+                    output,
+                    Method::Collection,
+                    collection_builtin::resume(
+                        host,
+                        view.budget,
+                        self.heap,
+                        self.collections,
+                        next,
+                        call,
+                        result
+                    )
+                );
+            }
+            Method::BigInt(next) => invoke!(
+                output,
+                Method::BigInt,
+                bigint_builtin::resume(host, view.budget, self.heap, self.integers, next, result)
+            ),
+        }
+        advance(host, stack, output?.map_resume(Resume::Method))
     }
 
     /// Only native frames may grow. A guest callback returns through
