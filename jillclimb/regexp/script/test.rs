@@ -133,6 +133,97 @@ fn split_checks_constructor_kind() {
     ));
 }
 
+/// Inherited proxies see the original receiver. Internal property access
+/// keeps working after the guest replaces the public Reflect methods.
+#[test]
+fn split_through_proxies() {
+    check(String::from(
+        r#"
+        let log = "", index = -1;
+        const captures = new Proxy({}, {
+            get(t, key, r) {
+                if (r !== captures) throw 1;
+                log += key;
+                if (key === "length") return 3;
+                if (key === "1") return "cap";
+                throw 2;
+            }
+        });
+        const matcher = Object.create(new Proxy({}, {
+            set(t, key, value, r) {
+                if (r !== matcher || key !== "lastIndex") throw 3;
+                log += value;
+                index = value;
+                return true;
+            },
+            get(t, key, r) {
+                if (r !== matcher) throw 4;
+                if (key === "exec") { log += "X"; return exec; }
+                if (key === "lastIndex") { log += "E"; return index; }
+                throw 5;
+            }
+        }));
+        function exec(s) {
+            if (this !== matcher || s !== "🐛x") throw 6;
+            if (index === 0) return null;
+            index = 3;
+            return captures;
+        }
+        function make(pattern, flags) {
+            if (pattern !== re) throw 7;
+            log += flags;
+            return matcher;
+        }
+        const ctor = new Proxy({}, {
+            get(t, key, r) {
+                if (r !== ctor || key !== Symbol.species) throw 8;
+                log += "S";
+                return make;
+            }
+        });
+        const re = new Proxy({}, {
+            get(t, key, r) {
+                if (r !== re) throw 9;
+                if (key === "constructor") { log += "C"; return ctor; }
+                if (key === "flags") { log += "F"; return "u"; }
+                throw 10;
+            }
+        });
+        const limit = { valueOf() { log += "L"; return 2; } };
+        Reflect.get = Reflect.set = function() { throw 11; };
+        const out = RegExp.prototype[Symbol.split].call(re, "🐛x", limit);
+        log === "CSFuyL0X2XElength1" &&
+            out.length === 2 && out[0] === "🐛" && out[1] === "cap"
+    "#,
+    ));
+}
+
+/// A failed index write stops before exec. A revoked splitter is usable
+/// only when the limit precludes all further observations.
+#[test]
+fn split_with_rejected_writes_and_revocation() {
+    check(String::from(
+        r#"
+        let log = "";
+        const pair = Proxy.revocable({}, {
+            get() { throw 1; },
+            set() { log += "S"; return false; }
+        });
+        const re = {flags: "", constructor: {
+            [Symbol.species]: function() { log += "C"; return pair.proxy; }
+        }};
+        const split = RegExp.prototype[Symbol.split];
+        try { split.call(re, "s"); }
+        catch (e) { if (e instanceof TypeError) log += "T"; }
+        const limit = { valueOf() { log += "L"; pair.revoke(); return 0; } };
+        const empty = split.call(re, "s", limit);
+        try { split.call(re, ""); }
+        catch (e) { if (e instanceof TypeError) log += "R"; }
+        empty.length === 0 && log === "CSTCLCR"
+    "#,
+    ));
+}
+
 /// An aliased match result stays live throughout collection. Overlapping
 /// matches still perform the ordered reads and repeated named conversions.
 #[test]
