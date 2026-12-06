@@ -3097,8 +3097,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::ModuleNamespace { .. }
             | ObjectKind::Await { .. }
             | ObjectKind::Generator(_)
-            | ObjectKind::Arguments { .. }
- => {
+            | ObjectKind::Arguments { .. } => {
                 return Err(SnapshotError::Invalid);
             }
         }

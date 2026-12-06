@@ -62,9 +62,9 @@ impl<'a> Action<'a> {
             Instruction::LeaveScope => Self::Leave,
             Instruction::Handler { .. } => Self::Direct(Step::Next),
             // TODO(anp) Supply the remaining object and iteration operations.
-            Instruction::AsyncFromSync { .. }
-            | Instruction::EnterWith { .. }
-            => return Err(Fault::Unsupported),
+            Instruction::AsyncFromSync { .. } | Instruction::EnterWith { .. } => {
+                return Err(Fault::Unsupported);
+            }
             Instruction::Closure { dst, function } => {
                 return Self::closure(slots, dst, function, None);
             }

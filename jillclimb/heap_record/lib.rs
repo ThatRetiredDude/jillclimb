@@ -545,8 +545,7 @@ where
         ObjectKind::ModuleNamespace { .. }
         | ObjectKind::Arguments { .. }
         | ObjectKind::Await { .. }
-        | ObjectKind::Generator(_)
- => Err(Fault::Unsupported.into()),
+        | ObjectKind::Generator(_) => Err(Fault::Unsupported.into()),
     }
 }
 
