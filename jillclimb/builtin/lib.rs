@@ -18,7 +18,12 @@ pub use json_builtin::{JsonHost, JsonRecord};
 macro_rules! invoke {
     ($family:ident, $handler:expr) => {{
         let mut output = Err(Fault::InvalidState);
-        pin!(wrap(pin!($handler), Next::$family, &mut output)).await;
+        pin!(call::wrap(
+            pin!($handler),
+            |next| Resume(Next::$family(next)),
+            &mut output
+        ))
+        .await;
         output
     }};
 }
@@ -213,18 +218,6 @@ where
             reflect_builtin::resume(host, budget, heap, next, result)
         ),
     }
-}
-
-async fn wrap<R, E>(
-    step: impl Future<Output = Result<CallStep<R>, Fault<E>>>,
-    family: impl FnOnce(R) -> Next,
-    output: &mut Result<CallStep<Resume>, Fault<E>>,
-) where
-    R: Copy,
-{
-    *output = step
-        .await
-        .map(|step| step.map_resume(|next| Resume(family(next))));
 }
 
 fn check_call<H>(
