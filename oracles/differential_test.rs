@@ -76,7 +76,7 @@ impl Sequence {
         values[usize::try_from(self.draw()).unwrap() % values.len()]
     }
 
-    fn expression(&mut self) -> String {
+    fn expression(&mut self, operators: &[&'static str]) -> String {
         let mut value = self.number().to_string();
         for _ in 0..6 {
             let rhs = self.choose(&[
@@ -92,7 +92,7 @@ impl Sequence {
                 "0.1",
                 "1e309",
             ]);
-            let binary = self.choose(&["+", "-", "*", "/", "%"]);
+            let binary = self.choose(operators);
             let unary = self.choose(&["!", "+", "-", "~", "void"]);
             value = match self.draw() % 4 {
                 0 => format!("{unary} ({value})"),
@@ -112,6 +112,7 @@ fn programs(seed: u32) -> Vec<String> {
         let a = seq.number();
         let b = seq.number();
         let c = seq.number();
+        let arithmetic = seq.expression(&["+", "-", "*", "/", "%"]);
         inputs.extend([
             format!("{a} + {b} * {c};"),
             format!("{a} - {b} - {c};"),
@@ -122,10 +123,31 @@ fn programs(seed: u32) -> Vec<String> {
             format!("~(-{a} / {b});"),
             format!("void ({a} * {b});"),
             format!("-{a} ** {b};"),
-            format!("{a}; {{ {}; }} {{ ; }}", seq.expression()),
+            format!("{a}; {{ {arithmetic}; }} {{ ; }}"),
             format!("0x{a:x} + 0o{b:o} * 0b{c:b};"),
             format!("1_{a}.0_1e-1;"),
             format!("0{a:o};"),
+        ]);
+    }
+    // Append domains so prior seeds and case indices remain replayable.
+    for _ in 0..32 {
+        let a = seq.number();
+        let b = seq.number();
+        let c = seq.number();
+        let unit = seq.draw();
+        let scalar = 0x1_0000 + ((a ^ b) & 0xf_ffff);
+        let lead = 0xd800 + ((scalar - 0x1_0000) >> 10);
+        let trail = 0xdc00 + (scalar & 0x3ff);
+        inputs.extend([
+            seq.expression(&[
+                "+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "===", "!==", "&", "|",
+                "^", "<<", ">>", ">>>", "&&", "||",
+            ]),
+            format!("{a} / {b} >>> -{c};"),
+            format!("-{a} >> {c} ^ {b} & ~{c};"),
+            format!("({a} < {b} || {c} == false) && ({a} !== null);"),
+            format!(r"({a} || {b}) && '\uD800\u{unit:04x}\uDC00';"),
+            format!(r"'\u{{{scalar:x}}}' === '\u{lead:04x}\u{trail:04x}';"),
         ]);
     }
     inputs
@@ -154,6 +176,15 @@ fn observe(source: &str, strict: bool) -> String {
         Value::Boolean(value) => value.to_string(),
         Value::Number(value) if value.is_nan() => "NaN".to_owned(),
         Value::Number(value) => format!("f64:{:016x}", value.to_bits()),
+        Value::String(id) => realm
+            .with_string(id, |units| {
+                let mut result = String::from("utf16:");
+                for unit in units {
+                    write!(result, "{unit:04x}").unwrap();
+                }
+                result
+            })
+            .unwrap(),
         unexpected => format!("unexpected:{unexpected:?}"),
     };
     format!("{completion}:{result}")
