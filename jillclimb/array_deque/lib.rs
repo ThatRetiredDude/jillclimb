@@ -7,7 +7,7 @@ use core::pin::pin;
 use array_copy::{Mode, Range};
 use array_write::Action;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{Heap, HeapHost};
+use heap::{Heap, HeapHost, ObjectKind};
 use length::Length;
 use object_receiver::Receiver;
 use policy::{Budget, Fault, Resource};
@@ -317,11 +317,11 @@ where
     let old = length.get();
     let writes = match method {
         Method::Pop => 0,
-        Method::Shift => old.saturating_sub(1),
+        Method::Shift => inherited_moves(host, budget, heap, source, old.saturating_sub(1))?,
         Method::Push | Method::Unshift => {
-            let Some(new) = old.checked_add(args.len()).and_then(Length::new) else {
+            if old.checked_add(args.len()).and_then(Length::new).is_none() {
                 return Ok(TYPE_ERROR);
-            };
+            }
             if method == Method::Push || args.is_empty() || old == 0 {
                 args.len()
             } else if text {
@@ -329,7 +329,9 @@ where
                 // Their inherited setters may see all preceding writes.
                 old.min(args.len())
             } else {
-                new.get()
+                inherited_moves(host, budget, heap, source, old)?
+                    .checked_add(args.len())
+                    .ok_or(Fault::Overflow)?
             }
         }
     };
@@ -353,4 +355,44 @@ where
         batch.commit();
     }
     Ok(step)
+}
+
+/// On a new non-String box only inherited properties can supply the
+/// elements being moved. Both directions read each source before it
+/// is overwritten. Missing sources require no new property storage.
+fn inherited_moves<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    source: Value,
+    limit: usize,
+) -> Result<usize, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if limit == 0 {
+        return Ok(0);
+    }
+    let mut next = to_object::wrapper_prototype(host, budget, heap, source)?;
+    let mut remaining = heap.slot_count()?;
+    let mut count = 0_usize;
+    while let Some(id) = next {
+        budget.charge(host, Resource::Fuel, 1)?;
+        remaining = remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
+        // Intercepted reads exit the batch before their result is written.
+        if matches!(
+            heap.kind(id)?,
+            ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
+        ) {
+            break;
+        }
+        count = count
+            .checked_add(heap.own_key_count(host, budget, id)?)
+            .ok_or(Fault::Overflow)?;
+        if count >= limit {
+            return Ok(limit);
+        }
+        next = heap.prototype(id)?;
+    }
+    Ok(count)
 }
