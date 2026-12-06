@@ -78,7 +78,7 @@ impl<'a> BigInt<'a> {
         if self.negative != other.negative {
             return Ok(other.negative.cmp(&self.negative));
         }
-        let order = self.compare_magnitude(other, tick)?;
+        let order = compare(self.limbs, other.limbs, tick)?;
         Ok(if self.negative {
             order.reverse()
         } else {
@@ -86,21 +86,85 @@ impl<'a> BigInt<'a> {
         })
     }
 
-    fn compare_magnitude<E>(
+    /// Copy into the initialized prefix of a reservation.
+    pub fn copy_into<'b, E>(
         self,
-        other: Self,
+        buffer: &'b mut [u32],
         tick: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Ordering, Error<E>> {
-        if self.limbs.len() != other.limbs.len() {
-            return Ok(self.limbs.len().cmp(&other.limbs.len()));
-        }
-        for (left, right) in self.limbs.iter().zip(other.limbs).rev() {
+    ) -> Result<BigInt<'b>, Error<E>> {
+        tick().map_err(Error::Interrupted)?;
+        let limbs = buffer.get_mut(..self.limbs.len()).ok_or(Error::Capacity)?;
+        for (dest, src) in limbs.iter_mut().zip(self.limbs) {
             tick().map_err(Error::Interrupted)?;
-            if left != right {
-                return Ok(left.cmp(right));
+            *dest = *src;
+        }
+        Ok(BigInt {
+            negative: self.negative,
+            limbs,
+        })
+    }
+
+    fn limb(self, index: usize) -> u32 {
+        self.limbs.get(index).copied().unwrap_or(0)
+    }
+}
+
+/// Arithmetic on `BigInt` values. Division truncates toward zero and the remainder
+/// has the sign of the dividend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Arithmetic {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+}
+
+impl Arithmetic {
+    /// Number of u32 limbs required for both output and temporary storage.
+    pub fn capacity(self, left: BigInt<'_>, right: BigInt<'_>) -> Result<usize, Error> {
+        self.required(left, right)
+    }
+
+    /// Initialize a result at the start of `buffer`. The host must discard
+    /// the buffer on error and commit only the returned prefix on success.
+    pub fn apply<'a, E>(
+        self,
+        left: BigInt<'_>,
+        right: BigInt<'_>,
+        buffer: &'a mut [u32],
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<BigInt<'a>, Error<E>> {
+        tick().map_err(Error::Interrupted)?;
+        let size = self.required(left, right)?;
+        let buffer = buffer.get_mut(..size).ok_or(Error::Capacity)?;
+        match self {
+            Self::Add => add(left, right, buffer, tick),
+            Self::Subtract => add(left, right.negated(), buffer, tick),
+            Self::Multiply => multiply(left, right, buffer, tick),
+            Self::Divide | Self::Remainder => {
+                divide(left, right, self == Self::Divide, buffer, tick)
             }
         }
-        Ok(Ordering::Equal)
+    }
+
+    fn required<E>(self, left: BigInt<'_>, right: BigInt<'_>) -> Result<usize, Error<E>> {
+        let lhs = left.limbs.len();
+        let rhs = right.limbs.len();
+        match self {
+            Self::Add | Self::Subtract => {
+                let same_sign = left.negative == right.negative;
+                let grow = lhs > 0 && rhs > 0 && same_sign == (self == Self::Add);
+                lhs.max(rhs)
+                    .checked_add(usize::from(grow))
+                    .ok_or(Error::SizeOverflow)
+            }
+            Self::Multiply if lhs == 0 || rhs == 0 => Ok(0),
+            Self::Divide | Self::Remainder if rhs == 0 => Err(Error::ZeroDivisor),
+            Self::Divide if lhs < rhs => Ok(0),
+            Self::Remainder => Ok(lhs.min(rhs)),
+            Self::Multiply | Self::Divide => lhs.checked_add(rhs).ok_or(Error::SizeOverflow),
+        }
     }
 }
 
@@ -141,4 +205,127 @@ impl<E: core::error::Error + 'static> core::error::Error for Error<E> {
             None
         }
     }
+}
+
+fn add<'a, 'b, E>(
+    mut left: BigInt<'b>,
+    mut right: BigInt<'b>,
+    buffer: &'a mut [u32],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<BigInt<'a>, Error<E>> {
+    let opposite = left.negative != right.negative;
+    if opposite && compare(left.limbs, right.limbs, tick)? == Ordering::Less {
+        core::mem::swap(&mut left, &mut right);
+    }
+    let mut carry = false;
+    for (index, dest) in buffer.iter_mut().enumerate() {
+        tick().map_err(Error::Interrupted)?;
+        let a = left.limb(index);
+        let b = right.limb(index);
+        (*dest, carry) = if opposite {
+            a.borrowing_sub(b, carry)
+        } else {
+            a.carrying_add(b, carry)
+        };
+    }
+    BigInt::finish(left.negative, buffer, tick)
+}
+
+fn zero<E>(buffer: &mut [u32], tick: &mut impl FnMut() -> Result<(), E>) -> Result<(), Error<E>> {
+    for limb in buffer {
+        tick().map_err(Error::Interrupted)?;
+        *limb = 0;
+    }
+    Ok(())
+}
+
+fn multiply<'a, E>(
+    left: BigInt<'_>,
+    right: BigInt<'_>,
+    buffer: &'a mut [u32],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<BigInt<'a>, Error<E>> {
+    if left.limbs.is_empty() || right.limbs.is_empty() {
+        return Ok(BigInt::ZERO);
+    }
+    zero(buffer, tick)?;
+    for (index, a) in left.limbs.iter().enumerate() {
+        let row = buffer.get_mut(index..).ok_or(Error::Capacity)?;
+        let mut carry = 0;
+        for (dest, b) in row.iter_mut().zip(right.limbs) {
+            tick().map_err(Error::Interrupted)?;
+            (*dest, carry) = a.carrying_mul_add(*b, *dest, carry);
+        }
+        *row.get_mut(right.limbs.len()).ok_or(Error::Capacity)? = carry;
+    }
+    BigInt::finish(left.negative != right.negative, buffer, tick)
+}
+
+fn divide<'a, E>(
+    left: BigInt<'_>,
+    right: BigInt<'_>,
+    want_quotient: bool,
+    buffer: &'a mut [u32],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<BigInt<'a>, Error<E>> {
+    if left.limbs.len() < right.limbs.len() {
+        if want_quotient {
+            return Ok(BigInt::ZERO);
+        }
+        return left.copy_into(buffer, tick);
+    }
+    let quotient_len = if want_quotient { left.limbs.len() } else { 0 };
+    let (quotient, remainder) = buffer
+        .split_at_mut_checked(quotient_len)
+        .ok_or(Error::Capacity)?;
+    zero(remainder, tick)?;
+    for (index, &limb) in left.limbs.iter().enumerate().rev() {
+        let mut dividend = limb;
+        let mut result = 0;
+        for _ in 0..u32::BITS {
+            // The old remainder is smaller than the divisor. Doubling it
+            // and adding the next bit needs at most one extra bit, held in
+            // carry. One subtraction restores the invariant.
+            let mut carry = dividend & 0x8000_0000 != 0;
+            dividend <<= 1;
+            for digit in &mut *remainder {
+                tick().map_err(Error::Interrupted)?;
+                (*digit, carry) = digit.carrying_add(*digit, carry);
+            }
+            result <<= 1;
+            if carry || compare(remainder, right.limbs, tick)? != Ordering::Less {
+                result |= 1;
+                let mut borrow = false;
+                for (digit, divisor) in remainder.iter_mut().zip(right.limbs) {
+                    tick().map_err(Error::Interrupted)?;
+                    (*digit, borrow) = digit.borrowing_sub(*divisor, borrow);
+                }
+            }
+        }
+        if want_quotient {
+            *quotient.get_mut(index).ok_or(Error::Capacity)? = result;
+        }
+    }
+    if want_quotient {
+        BigInt::finish(left.negative != right.negative, quotient, tick)
+    } else {
+        BigInt::finish(left.negative, remainder, tick)
+    }
+}
+
+fn compare<E>(
+    lhs: &[u32],
+    rhs: &[u32],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Ordering, Error<E>> {
+    if lhs.len() != rhs.len() {
+        return Ok(lhs.len().cmp(&rhs.len()));
+    }
+    for (left, right) in lhs.iter().zip(rhs).rev() {
+        tick().map_err(Error::Interrupted)?;
+        if left != right {
+            return Ok(left.cmp(right));
+        }
+    }
+    Ok(Ordering::Equal)
 }

@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::convert::Infallible;
 
-use bigint::{BigInt, Error};
+use bigint::{Arithmetic, BigInt, Error};
 
 /// Stored values require a minimal magnitude and a unique zero.
 #[test]
@@ -39,4 +39,158 @@ fn ordering() {
         smaller.compare(larger, &mut || Err(17)),
         Err(Error::Interrupted(17))
     );
+}
+
+fn integer(value: i128, buffer: &mut [u32; 4]) -> BigInt<'_> {
+    let mut magnitude = value.unsigned_abs();
+    for limb in &mut *buffer {
+        *limb = u32::try_from(magnitude & u128::from(u32::MAX)).unwrap();
+        magnitude >>= 32;
+    }
+    BigInt::finish(value < 0, buffer, &mut || Ok::<_, Infallible>(())).unwrap()
+}
+
+fn check(left: i64, right: i64) {
+    let x = i128::from(left);
+    let y = i128::from(right);
+    let mut lhs = [0; 4];
+    let mut rhs = [0; 4];
+    let mut expected = [0; 4];
+    let a = integer(x, &mut lhs);
+    let b = integer(y, &mut rhs);
+    let mut tick = || Ok::<_, Infallible>(());
+    assert_eq!(a.compare(b, &mut tick).unwrap(), x.cmp(&y));
+    for (op, value) in [
+        (Arithmetic::Add, Some(x + y)),
+        (Arithmetic::Subtract, Some(x - y)),
+        (Arithmetic::Multiply, Some(x * y)),
+        (Arithmetic::Divide, x.checked_div(y)),
+        (Arithmetic::Remainder, x.checked_rem(y)),
+    ] {
+        let Some(value) = value else {
+            assert_eq!(op.capacity(a, b), Err(Error::ZeroDivisor));
+            assert_eq!(
+                op.apply(a, b, &mut [], &mut tick).unwrap_err(),
+                Error::ZeroDivisor
+            );
+            continue;
+        };
+        let mut buffer = vec![u32::MAX; op.capacity(a, b).unwrap()];
+        let result = op.apply(a, b, &mut buffer, &mut tick).unwrap();
+        let wanted = integer(value, &mut expected);
+        assert_eq!(
+            result.negative(),
+            wanted.negative(),
+            "{left} {op:?} {right}"
+        );
+        assert_eq!(result.limbs(), wanted.limbs(), "{left} {op:?} {right}");
+        if buffer.pop().is_some() {
+            assert_eq!(
+                op.apply(a, b, &mut buffer, &mut tick).unwrap_err(),
+                Error::Capacity
+            );
+        }
+    }
+}
+
+/// Exercise carries, borrows, truncation and the signs of zero and remainder
+/// against widened native integer operations at signed and limb boundaries.
+#[test]
+fn arithmetic() {
+    let edge = [
+        i64::MIN,
+        -0x1_0000_0001,
+        -1,
+        0,
+        1,
+        0xffff_ffff,
+        0x1_0000_0000,
+        i64::MAX,
+    ];
+    for left in edge {
+        for right in edge {
+            check(left, right);
+        }
+    }
+    let mut seed = 0x8910_a673_231d_2ab5_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        i64::from_le_bytes(seed.to_le_bytes())
+    };
+    for _ in 0..1024 {
+        check(next(), next());
+    }
+}
+
+/// A 512-bit all-ones input propagates maximal carries in the product and
+/// exercises the extra carry bit in the remainder during long division.
+#[test]
+fn wide_arithmetic() {
+    let mut tick = || Ok::<_, Infallible>(());
+    let a = BigInt::new(true, &[u32::MAX; 16]).unwrap();
+    let mut product = [42; 32];
+    let square = Arithmetic::Multiply
+        .apply(a, a, &mut product, &mut tick)
+        .unwrap();
+    let mut expected = [0; 32];
+    expected[0] = 1;
+    expected[16] = u32::MAX - 1;
+    expected[17..].fill(u32::MAX);
+    assert!(!square.negative());
+    assert_eq!(square.limbs(), expected);
+    let mut buffer = [42; 48];
+    let quotient = Arithmetic::Divide
+        .apply(square, a, &mut buffer, &mut tick)
+        .unwrap();
+    assert!(quotient.negative());
+    assert_eq!(quotient.limbs(), a.limbs());
+    let remainder = Arithmetic::Remainder
+        .apply(square, a, &mut buffer, &mut tick)
+        .unwrap();
+    assert!(remainder.limbs().is_empty());
+}
+
+/// Every failed work charge interrupts the operation and leaves the operands
+/// intact. A retry with the partially written buffer yields the same result.
+#[test]
+fn interruption() {
+    let a = BigInt::new(false, &[0, u32::MAX]).unwrap();
+    let b = BigInt::new(true, &[u32::MAX]).unwrap();
+    for op in [
+        Arithmetic::Add,
+        Arithmetic::Subtract,
+        Arithmetic::Multiply,
+        Arithmetic::Divide,
+        Arithmetic::Remainder,
+    ] {
+        let mut reference = [0; 3];
+        let mut count = 0;
+        let expected = op
+            .apply(a, b, &mut reference, &mut || {
+                count += 1;
+                Ok::<_, Infallible>(())
+            })
+            .unwrap();
+        let mut buffer = [0; 3];
+        for stop in 0..count {
+            let mut used = 0;
+            let error = op
+                .apply(a, b, &mut buffer, &mut || {
+                    if used == stop {
+                        return Err(stop);
+                    }
+                    used += 1;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(error, Error::Interrupted(stop));
+            let result = op
+                .apply(a, b, &mut buffer, &mut || Ok::<_, Infallible>(()))
+                .unwrap();
+            assert_eq!(result.negative(), expected.negative());
+            assert_eq!(result.limbs(), expected.limbs());
+        }
+    }
 }
