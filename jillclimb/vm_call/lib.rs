@@ -195,6 +195,12 @@ impl Resume {
     }
 }
 
+impl From<Method> for Resume {
+    fn from(method: Method) -> Self {
+        Self::Method(method)
+    }
+}
+
 /// Handlers that resume within a native call instead of forwarding control
 /// to another activation. Polling them separately bounds dispatch stack use.
 #[derive(Clone, Copy, Debug)]
@@ -962,7 +968,7 @@ where
         } else {
             return Err(Fault::Unsupported);
         }
-        advance(host, stack, &output?.map_resume(Resume::Method))
+        advance(host, stack, &output?)
     }
 
     fn resume_await(
@@ -1292,7 +1298,7 @@ where
                 );
             }
         }
-        advance(host, stack, &output?.map_resume(Resume::Method))
+        advance(host, stack, &output?)
     }
 
     /// Only native frames may grow. A guest callback returns through
@@ -1423,13 +1429,14 @@ where
 
 /// Save a continuation in its metered frame before returning control to
 /// the VM. Dispatch results never carry a copy of the continuation.
-fn advance<H>(
+fn advance<H, R>(
     host: &H,
     stack: &mut Stack<'_, H, Activation>,
-    step: &CallStep<Resume>,
+    step: &CallStep<R>,
 ) -> Result<Flow, Fault<H::Error>>
 where
     H: FrameHost<Activation>,
+    R: Copy + Into<Resume>,
 {
     let (target, input, resume) = match *step {
         CallStep::Complete(done) => return complete(host, stack, done),
@@ -1469,7 +1476,9 @@ where
     let Activation::Native(native) = stack.top()?.context else {
         return Err(Fault::InvalidState);
     };
-    native.resume = Some(resume);
+    // Convert only the callback stored on the frame. A complete method
+    // can pop without materializing a second, larger call step.
+    native.resume = Some(resume.into());
     Ok(Flow::Invoke(target, Input::Native(input)))
 }
 
