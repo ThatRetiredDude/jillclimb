@@ -13,6 +13,7 @@ use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
+use string_builtin::Wrapper;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -299,24 +300,72 @@ fn constructor_and_brand() {
 #[test]
 fn invalid_wrapper_handles() {
     let mut state = State::new(&Policy::default());
-    let proto = state.object(None, &[]);
+    state.object(None, &[]);
     let memory = state.budget.used(Resource::MemoryBytes);
-    for (source, prototype) in [(Some(StringId::new(1)), proto), (None, ObjectId::new(1))] {
-        assert!(matches!(
-            ready(string_builtin::wrap(
+    let invalid = Some(Value::String(StringId::new(1)));
+    assert!(matches!(
+        Wrapper::new(&state.host, &mut state.budget, &state.heap, invalid),
+        Err(Fault::InvalidState)
+    ));
+    let empty = Wrapper::new(&state.host, &mut state.budget, &state.heap, None)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ready(empty.create(
+            &state.host,
+            &mut state.budget,
+            &mut state.heap,
+            ObjectId::new(1)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
+    assert!(matches!(
+        state.heap.kind(ObjectId::new(1)),
+        Err(Fault::InvalidState)
+    ));
+}
+
+/// Exhaustion while interning or constructing cannot publish only
+/// the converted numeric spelling.
+#[test]
+fn wrapper_publication() {
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut published = false;
+        for remaining in 0..128 {
+            policy.set(Resource::Fuel, Limit::Finite(1000));
+            let mut state = State::new(&policy);
+            let proto = state.object(None, &[]);
+            let spelling = Wrapper::new(
                 &state.host,
                 &mut state.budget,
-                &mut state.heap,
-                source,
-                prototype
-            )),
-            Err(Fault::InvalidState)
-        ));
-        assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
-        assert!(matches!(
-            state.heap.kind(ObjectId::new(1)),
-            Err(Fault::InvalidState)
-        ));
+                &state.heap,
+                Some(Value::Number(132.25)),
+            )
+            .unwrap()
+            .unwrap();
+            let slots = state.heap.slot_count().unwrap();
+            let used = state.budget.used(Resource::Fuel);
+            state
+                .budget
+                .charge(&state.host, Resource::Fuel, 1000 - used - remaining)
+                .unwrap();
+            match ready(spelling.create(&state.host, &mut state.budget, &mut state.heap, proto)) {
+                Err(Fault::Exhausted(Resource::Fuel)) => {
+                    assert_eq!(state.heap.slot_count().unwrap(), slots)
+                }
+                Ok(BuiltinStep::Return(Value::Object(id))) => {
+                    let ObjectKind::String(text) = state.heap.kind(id).unwrap() else {
+                        panic!()
+                    };
+                    assert_eq!(state.heap.string(text).unwrap(), b"132.25".map(u16::from));
+                    published = true;
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(published);
     }
 }
 

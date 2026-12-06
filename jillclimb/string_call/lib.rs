@@ -5,15 +5,16 @@
 
 use core::pin::pin;
 
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
+use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use coerce::{to_number, to_string};
+use constructor_prototype::Step as Prototype;
 use heap::{Heap, HeapHost};
 use intrinsic::{Intrinsic, StringMethod};
 use length::Length;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
-use to_object::Prototype;
-use value::{StringId, Value};
+use string_builtin::Wrapper;
+use value::Value;
 
 const TYPE: WorkStep<Resume> =
     WorkStep::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
@@ -26,7 +27,7 @@ pub struct Resume(Pending);
 #[derive(Clone, Copy, Debug)]
 enum Pending {
     Convert(State, Conversion),
-    Prototype(Option<StringId>),
+    Prototype(Wrapper),
     Replace(string_replace::Resume),
     Case(string_case::Resume),
 }
@@ -379,8 +380,19 @@ where
                 }
                 Ok(value) => value,
             };
-            let prototype = to_object::prototype_value(heap, value, Intrinsic::StringPrototype)?;
-            let wrapper = pin!(string_builtin::wrap(host, budget, heap, source, prototype)).await?;
+            let target = call.new_target.ok_or(Fault::InvalidState)?;
+            let Some(prototype) = constructor_prototype::finish(
+                host,
+                budget,
+                heap,
+                target,
+                value,
+                Intrinsic::StringPrototype,
+            )?
+            else {
+                return Ok(TYPE);
+            };
+            let wrapper = pin!(source.create(host, budget, heap, prototype)).await?;
             Ok(WorkStep::Run(CallStep::Complete(wrapper)))
         }
         Pending::Convert(state, pending) => {
@@ -500,6 +512,10 @@ where
                 return Ok(TYPE);
             };
             Value::Number(number)
+        } else if call.new_target.is_some() {
+            // Wrapper prepares the spelling before the property read and
+            // only interns it once construction can complete.
+            value
         } else {
             let Some(id) = pin!(to_string(host, budget, heap, value)).await? else {
                 return Ok(TYPE);
@@ -525,25 +541,26 @@ where
         if !matches!(state.plan, Plan::Constructor) {
             return Err(Fault::InvalidState);
         }
-        let source = if call.args.is_empty() {
-            None
-        } else if let Value::String(id) = state.args[0] {
-            Some(id)
-        } else {
-            return Err(Fault::InvalidState);
+        let value = (!call.args.is_empty()).then_some(state.args[0]);
+        let Some(source) = Wrapper::new(host, budget, heap, value)? else {
+            return Ok(TYPE);
         };
-        return match to_object::prototype(host, budget, heap, target, Intrinsic::StringPrototype)? {
+        let step = pin!(constructor_prototype::begin(
+            host,
+            budget,
+            heap,
+            target,
+            Intrinsic::StringPrototype
+        ))
+        .await?;
+        return match step {
             Prototype::Ready(prototype) => {
-                let wrapper =
-                    pin!(string_builtin::wrap(host, budget, heap, source, prototype)).await?;
+                let wrapper = pin!(source.create(host, budget, heap, prototype)).await?;
                 Ok(WorkStep::Run(CallStep::Complete(wrapper)))
             }
-            Prototype::Getter(callee) => Ok(WorkStep::Run(CallStep::Call {
-                callee,
-                receiver: Value::Object(target),
-                args: Arguments::None,
-                resume: Resume(Pending::Prototype(source)),
-            })),
+            Prototype::Invoke(step) => Ok(WorkStep::Run(
+                step.map_resume(|()| Resume(Pending::Prototype(source))),
+            )),
         };
     }
     // Variadic built-ins have a separate path for guest conversions.

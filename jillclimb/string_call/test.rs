@@ -2,9 +2,9 @@
 #![cfg(test)]
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
-use intrinsic::{BigIntMethod, Builtin, Intrinsic, StringMethod, WellKnownSymbol};
+use intrinsic::{BigIntMethod, Builtin, Intrinsic, ReflectMethod, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Change, Descriptor, Partial};
 use string_call::Resume;
@@ -391,6 +391,91 @@ fn split_fallback_order() {
     ));
 }
 
+/// A revoked new target cannot supply the fallback realm. A prototype
+/// object or an abrupt return from the trap does not require that lookup.
+#[test]
+fn prototype_after_revocation() {
+    let mut realm = Realm::new();
+    let get = realm
+        .heap
+        .create_object(
+            &Local,
+            &mut realm.budget,
+            ObjectKind::Builtin(Builtin::Reflect(ReflectMethod::Get)),
+            None,
+        )
+        .unwrap();
+    realm
+        .heap
+        .install_intrinsic(Intrinsic::ReflectGet, get)
+        .unwrap();
+    let target = realm
+        .heap
+        .create_object(
+            &Local,
+            &mut realm.budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Constructor,
+                slots: Some(ProxySlots {
+                    target: realm.convert,
+                    handler: get,
+                }),
+            },
+            None,
+        )
+        .unwrap();
+    let revoke = realm
+        .heap
+        .create_object(
+            &Local,
+            &mut realm.budget,
+            ObjectKind::ProxyRevoker(Some(target)),
+            None,
+        )
+        .unwrap();
+    let args = [realm.text("text")];
+    let call = Call {
+        new_target: Some(target),
+        ..invoke(Value::Undefined, &args)
+    };
+    let CallStep::Call {
+        callee,
+        args: request,
+        resume,
+        ..
+    } = realm.begin(StringMethod::Constructor, call)
+    else {
+        panic!()
+    };
+    assert_eq!(callee, get);
+    let name = realm.text("prototype");
+    assert_eq!(
+        request.as_ref(),
+        [Value::Object(target), name, Value::Object(target)]
+    );
+    realm
+        .heap
+        .revoke_proxy(&Local, &mut realm.budget, revoke)
+        .unwrap();
+    let before = realm.heap.slot_count().unwrap();
+    assert_eq!(done(realm.resume(resume, call, Ok(Value::Null))), TYPE);
+    assert_eq!(
+        done(realm.resume(resume, call, Err(args[0]))),
+        BuiltinStep::Throw(args[0])
+    );
+    assert_eq!(realm.heap.slot_count().unwrap(), before);
+    let BuiltinStep::Return(Value::Object(wrapper)) =
+        done(realm.resume(resume, call, Ok(Value::Object(get))))
+    else {
+        panic!()
+    };
+    assert_eq!(realm.heap.prototype(wrapper).unwrap(), Some(get));
+    let ObjectKind::String(id) = realm.heap.kind(wrapper).unwrap() else {
+        panic!()
+    };
+    assert_eq!(Value::String(id), args[0]);
+}
+
 /// Construction converts the argument before invoking an inherited
 /// prototype getter. The getter observes the new target as its receiver.
 #[test]
@@ -452,6 +537,25 @@ fn prototype_after_conversion() {
         panic!()
     };
     assert_eq!(Value::String(id), text);
+
+    let before = realm.heap.slot_count().unwrap();
+    for value in [
+        Value::Number(132.25),
+        Value::Undefined,
+        Value::Boolean(false),
+    ] {
+        let call = Call {
+            args: &[value],
+            ..call
+        };
+        let step = realm.begin(method, call);
+        let pending = realm.called(step, Value::Object(target), &[]);
+        assert_eq!(
+            done(realm.resume(pending, call, Err(text))),
+            BuiltinStep::Throw(text)
+        );
+        assert_eq!(realm.heap.slot_count().unwrap(), before);
+    }
 
     let symbol = realm.heap.well_known(WellKnownSymbol::Match).unwrap();
     assert_eq!(

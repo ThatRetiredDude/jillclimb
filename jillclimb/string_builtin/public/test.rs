@@ -83,6 +83,36 @@ fn check(source: &str) {
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
 
+/// Constructing a String reads an inherited prototype getter after
+/// conversion, with the original bound constructor as receiver.
+#[test]
+fn inherited_constructor_prototype() {
+    check(
+        r#"
+        var target = (function() {}).bind(null);
+        var parent = {}, selected = {}, log = "";
+        Object.setPrototypeOf(target, parent);
+        Object.defineProperty(parent, "prototype", {
+            get: function() {
+                if (this !== target) throw 1;
+                log += "p";
+                return selected;
+            }
+        });
+        var arg = { toString: function(){ log += "s"; return "v"; } };
+        var first = Reflect.construct(String, [arg], target);
+        var custom = Object.getPrototypeOf(first) === selected;
+        selected = 7;
+        var second = Reflect.construct(String, [], target);
+        custom && log === "spp" && String.prototype.valueOf.call(first) === "v" &&
+            Object.getPrototypeOf(second) === String.prototype && second.valueOf() === "" &&
+            (new String(undefined)).valueOf() === "undefined" &&
+            (new String(132.25)).valueOf() === "132.25" &&
+            (new String(425n)).valueOf() === "425"
+        "#,
+    );
+}
+
 /// A predicate converts its subject before reading the pattern's match
 /// property, then requests string and numeric hints in that order.
 #[test]

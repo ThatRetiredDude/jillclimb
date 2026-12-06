@@ -22,6 +22,72 @@ use value::{ObjectId, StringId, SymbolId, Value};
 const TYPE: Action = Action::Error(ErrorKind::Type);
 const RANGE: Action = Action::Error(ErrorKind::Range);
 
+/// The immutable result of converting a String constructor argument.
+/// An inline spelling stays with the guest frame during prototype lookup.
+#[derive(Clone, Copy, Debug)]
+pub struct Wrapper(Option<coerce::Text>);
+
+impl Wrapper {
+    /// An omitted argument means the empty string. A Symbol requests a
+    /// guest `TypeError` before the constructor reads any prototype.
+    pub fn new<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        value: Option<Value>,
+    ) -> Result<Option<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let Some(value) = value else {
+            return Ok(Some(Self(None)));
+        };
+        heap.check_value(value)?;
+        let Some(text) = coerce::Text::new(value)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self(Some(text))))
+    }
+
+    /// Publish the payload and its wrapper in one transaction.
+    pub async fn create<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        prototype: ObjectId,
+    ) -> Result<BuiltinStep, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.check(host)?;
+        heap.kind(prototype)?;
+        let (slots, units) = if let Some(text) = &self.0 {
+            if let Some(inline) = text.inline() {
+                (2, inline.len())
+            } else {
+                text.units(heap.strings()?)?;
+                (1, 0)
+            }
+        } else {
+            (2, 0)
+        };
+        pin!(heap.reserve(host, budget, slots, units)).await?;
+        let mut batch = heap.batch();
+        let string = if let Some(text) = self.0 {
+            text.intern(host, budget, &mut batch)?
+        } else {
+            batch.intern(host, budget, &[])?
+        };
+        let object =
+            batch.create_object(host, budget, ObjectKind::String(string), Some(prototype))?;
+        budget.check(host)?;
+        batch.commit();
+        Ok(BuiltinStep::Return(Value::Object(object)))
+    }
+}
+
 struct Context<'a, H: HeapHost> {
     host: &'a H,
     budget: &'a mut Budget,
@@ -31,13 +97,27 @@ struct Context<'a, H: HeapHost> {
 impl<H: HeapHost> Context<'_, H> {
     fn start(&mut self, method: StringMethod, call: Call<'_>) -> Result<Input, Fault<H::Error>> {
         if method == StringMethod::Constructor {
-            if call.args.is_empty() {
-                return Ok(Input::Ready(self.construct(None, call.new_target)?));
+            let value = call.args.first().copied();
+            if let Some(target) = call.new_target {
+                let Some(source) = Wrapper::new(self.host, self.budget, self.heap, value)? else {
+                    return Ok(Input::Ready(TYPE));
+                };
+                let prototype = get_prototype_from_constructor(
+                    self.host,
+                    self.budget,
+                    self.heap,
+                    target,
+                    Intrinsic::StringPrototype,
+                )?;
+                return Ok(Input::Ready(Action::Wrap { source, prototype }));
             }
-            let value = call.arg(0);
-            if call.new_target.is_none()
-                && let Value::Symbol(id) = value
-            {
+            let Some(value) = value else {
+                return Ok(Input::Ready(Action::Build(Product::String(
+                    0,
+                    Contents::Empty,
+                ))));
+            };
+            if let Value::Symbol(id) = value {
                 return Ok(Input::Symbol(id));
             }
             return Ok(Input::Convert(value));
@@ -72,28 +152,6 @@ impl<H: HeapHost> Context<'_, H> {
             return Err(Fault::Unsupported);
         }
         Ok(Input::Convert(call.receiver))
-    }
-
-    fn construct(
-        &mut self,
-        source: Option<StringId>,
-        new_target: Option<ObjectId>,
-    ) -> Result<Action, Fault<H::Error>> {
-        let Some(target) = new_target else {
-            return Ok(if let Some(source) = source {
-                Action::Return(Value::String(source))
-            } else {
-                Action::Build(Product::String(0, Contents::Empty))
-            });
-        };
-        let prototype = get_prototype_from_constructor(
-            self.host,
-            self.budget,
-            self.heap,
-            target,
-            Intrinsic::StringPrototype,
-        )?;
-        Ok(Action::Wrap { source, prototype })
     }
 
     fn string_value(&self, receiver: Value) -> Result<Action, Fault<H::Error>> {
@@ -413,7 +471,7 @@ impl<H: HeapHost> Context<'_, H> {
                 Ok(Action::make(size, Contents::WellFormed(source)))
             }
             StringMethod::Iterator => Ok(Action::Build(Product::Iterator(source))),
-            StringMethod::Constructor => self.construct(Some(source), call.new_target),
+            StringMethod::Constructor => Ok(Action::Return(Value::String(source))),
             StringMethod::Anchor => self.html(source, "a", Some(("name", arg))),
             StringMethod::Big => self.html(source, "big", None),
             StringMethod::Blink => self.html(source, "blink", None),
@@ -525,7 +583,7 @@ enum Action {
     Error(ErrorKind),
     Build(Product),
     Wrap {
-        source: Option<StringId>,
+        source: Wrapper,
         prototype: ObjectId,
     },
 }
@@ -820,7 +878,7 @@ where
         Action::Return(value) => Ok(BuiltinStep::Return(value)),
         Action::Error(error) => Ok(BuiltinStep::Error(error)),
         Action::Wrap { source, prototype } => {
-            pin!(wrap(host, ctx.budget, ctx.heap, source, prototype)).await
+            pin!(source.create(host, ctx.budget, ctx.heap, prototype)).await
         }
         Action::Build(product) => {
             let (slots, units) = product.storage();
@@ -828,36 +886,4 @@ where
             Ok(BuiltinStep::Return(ctx.finish(product, args)?))
         }
     }
-}
-
-/// Finish String construction after resolving the new target's prototype.
-pub async fn wrap<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    source: Option<StringId>,
-    prototype: ObjectId,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    budget.check(host)?;
-    heap.kind(prototype)?;
-    let slots = if let Some(id) = source {
-        heap.string(id)?;
-        1
-    } else {
-        2
-    };
-    pin!(heap.reserve(host, budget, slots, 0)).await?;
-    let mut batch = heap.batch();
-    let string = if let Some(id) = source {
-        id
-    } else {
-        batch.intern(host, budget, &[])?
-    };
-    let object = batch.create_object(host, budget, ObjectKind::String(string), Some(prototype))?;
-    budget.check(host)?;
-    batch.commit();
-    Ok(BuiltinStep::Return(Value::Object(object)))
 }
