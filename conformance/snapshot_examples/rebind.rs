@@ -49,14 +49,27 @@ impl ExtensionHost for Recorder {
 /// explicit grant restores its effect through aliases, a closure and two jobs.
 #[test]
 fn rebind_saved_callbacks() {
+    check_rebinding(
+        "let alias = record; Promise.resolve(3).then(alias).then(n => alias(n)); alias;",
+        0,
+    );
+}
+
+/// Capturing a host function before a yield never captures its grant.
+/// Resumption without rebinding must fail outside the guest handler.
+#[test]
+fn rebind_parked_callback() {
+    check_rebinding(
+        "function* g(f) { try { return f(yield 0); } catch(e) { return 99; } }
+         let it=g(record); it.next();
+         Promise.resolve(3).then(x=>it.next(x).value).then(record); record;",
+        1,
+    );
+}
+
+fn check_rebinding(source: &str, parked: usize) {
     for policy in [Policy::default(), Policy::permissive()] {
-        let setup = run(compile(
-            &Local,
-            "let alias = record; Promise.resolve(3).then(alias).then(n => alias(n)); alias;",
-            CompileOptions::default(),
-            &policy,
-        ))
-        .unwrap();
+        let setup = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let old = Recorder {
                 service: ExtensionId::new(99),
@@ -72,6 +85,7 @@ fn rebind_saved_callbacks() {
             assert_eq!(run(original.execute(&setup)).unwrap(), Value::Object(id));
             let mut saved = Output::new(encoding);
             let checkpoint = original.snapshot(&mut saved).unwrap();
+            assert_eq!(checkpoint.budget().used(Resource::Frames), parked);
 
             let denied = run(Realm::restore(
                 &old,
