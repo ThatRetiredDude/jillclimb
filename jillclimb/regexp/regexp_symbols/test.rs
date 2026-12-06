@@ -254,3 +254,223 @@ fn metered_iteration() {
     f.budget = Budget::new(&Policy::permissive());
     assert_eq!(f.get(id, "lastIndex"), Value::Number(12.0));
 }
+
+/// matchAll clones the receiver and copies its starting position once.
+/// Iteration remains lazy and returns captures from the independent matcher.
+#[test]
+fn copied_index_and_captures() {
+    let mut f = Fixture::new();
+    let id = f.pattern("(?<letter>a)", "dgu");
+    f.last(id, Value::Number(1.9), true);
+    let input = Value::String(f.string("a🐛a"));
+    let iter = object(f.call(id, RegExpMethod::MatchAll, input).unwrap());
+    assert_eq!(
+        f.heap.prototype(iter).unwrap(),
+        Some(
+            f.heap
+                .intrinsic(Intrinsic::RegExpStringIteratorPrototype)
+                .unwrap()
+        )
+    );
+    let ObjectKind::RegExpStringIterator {
+        regexp,
+        done: false,
+        ..
+    } = f.heap.kind(iter).unwrap()
+    else {
+        panic!()
+    };
+    assert_ne!(regexp, id);
+    assert_eq!(f.get(regexp, "lastIndex"), Value::Number(1.0));
+    f.last(id, Value::Number(-0.0), false);
+    let ignored = Value::Symbol(f.heap.well_known(WellKnownSymbol::Match).unwrap());
+    let first = object(f.call(iter, RegExpMethod::Next, ignored).unwrap());
+    assert_eq!(f.get(first, "done"), Value::Boolean(false));
+    let Value::Object(array) = f.get(first, "value") else {
+        panic!()
+    };
+    assert_eq!(f.get(array, "index"), Value::Number(3.0));
+    assert_eq!(f.get(array, "input"), input);
+    let Value::Object(indices) = f.get(array, "indices") else {
+        panic!()
+    };
+    let Value::Object(groups) = f.get(indices, "groups") else {
+        panic!()
+    };
+    assert_eq!(f.get(groups, "letter"), f.get(indices, "1"));
+    assert_eq!(f.get(regexp, "lastIndex"), Value::Number(4.0));
+    let next = object(f.call(iter, RegExpMethod::Next, ignored).unwrap());
+    assert_eq!(f.get(next, "done"), Value::Boolean(true));
+    assert_eq!(f.get(next, "value"), Value::Undefined);
+    assert!(f.get(regexp, "lastIndex").same_value(Value::Number(0.0)));
+    assert!(f.get(id, "lastIndex").same_value(Value::Number(-0.0)));
+    f.property(
+        regexp,
+        "exec",
+        Descriptor::data(Value::Object(f.heap.intrinsic(Intrinsic::RegExp).unwrap())),
+    );
+    let final_result = object(f.call(iter, RegExpMethod::Next, ignored).unwrap());
+    assert_ne!(next, final_result);
+    assert_eq!(f.get(final_result, "done"), Value::Boolean(true));
+}
+
+/// Empty matches use full Unicode in both modes. Non-global direct
+/// symbol calls yield at most once, including for sticky patterns.
+#[test]
+fn empty_and_single_iterators() {
+    let mut f = Fixture::new();
+    let input = Value::String(f.string("🐛"));
+    for (flags, indices) in [
+        ("g", &[0, 1, 2][..]),
+        ("gu", &[0, 2]),
+        ("gv", &[0, 2]),
+        ("", &[0]),
+        ("y", &[0]),
+    ] {
+        let id = f.pattern("", flags);
+        let iter = object(f.call(id, RegExpMethod::MatchAll, input).unwrap());
+        for &index in indices {
+            let result = object(f.call(iter, RegExpMethod::Next, Value::Undefined).unwrap());
+            assert_eq!(f.get(result, "done"), Value::Boolean(false));
+            let Value::Object(array) = f.get(result, "value") else {
+                panic!()
+            };
+            assert_eq!(f.get(array, "index"), Value::Number(f64::from(index)));
+            assert_eq!(f.get(array, "0"), Value::String(f.string("")));
+        }
+        let result = object(f.call(iter, RegExpMethod::Next, Value::Undefined).unwrap());
+        assert_eq!(f.get(result, "done"), Value::Boolean(true));
+    }
+}
+
+/// next checks the iterator brand and resolves exec at each live step.
+/// The single result of a sticky non-global matcher updates both objects.
+#[test]
+fn lazy_dispatch() {
+    let mut f = Fixture::new();
+    let id = f.pattern("a", "y");
+    let input = Value::String(f.string("aa"));
+    assert_eq!(
+        f.call(id, RegExpMethod::Next, input).unwrap(),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    let iter = object(f.call(id, RegExpMethod::MatchAll, input).unwrap());
+    let initial = f.heap.kind(iter).unwrap();
+    let ObjectKind::RegExpStringIterator {
+        regexp,
+        done: false,
+        ..
+    } = initial
+    else {
+        panic!()
+    };
+    let proto = f.heap.intrinsic(Intrinsic::RegExpPrototype).unwrap();
+    let other = f.heap.intrinsic(Intrinsic::RegExp).unwrap();
+    f.property(proto, "exec", Descriptor::data(Value::Object(other)));
+    assert!(matches!(
+        f.call(iter, RegExpMethod::Next, input),
+        Err(Fault::Unsupported)
+    ));
+    assert_eq!(f.heap.kind(iter).unwrap(), initial);
+    assert_eq!(f.get(regexp, "lastIndex"), Value::Number(0.0));
+    f.property(proto, "exec", Descriptor::data(Value::Null));
+    let step = object(f.call(iter, RegExpMethod::Next, input).unwrap());
+    assert_eq!(f.get(step, "done"), Value::Boolean(false));
+    assert!(matches!(
+        f.heap.kind(iter).unwrap(),
+        ObjectKind::RegExpStringIterator { done: true, .. }
+    ));
+    assert_eq!(f.get(regexp, "lastIndex"), Value::Number(1.0));
+}
+
+/// A failed last write discards the entire iterator step. The same
+/// inclusive fuel boundary permits publication of both state changes.
+#[test]
+fn terminal_step_boundary() {
+    let mut required = 0;
+    for offset in [None, Some(1), Some(0)] {
+        let mut policy = Policy::permissive();
+        if let Some(offset) = offset {
+            policy.set(Resource::Fuel, policy::Limit::Finite(required - offset));
+        }
+        let mut budget = Budget::new(&policy);
+        let heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let mut f = Fixture { heap, budget };
+        let id = f.pattern("(?<namedCapture>bb)", "dy");
+        let input = Value::String(f.string("bbb"));
+        let iter = object(f.call(id, RegExpMethod::MatchAll, input).unwrap());
+        let initial = f.heap.kind(iter).unwrap();
+        let ObjectKind::RegExpStringIterator {
+            regexp,
+            done: false,
+            ..
+        } = initial
+        else {
+            panic!()
+        };
+        let outcome = f.call(iter, RegExpMethod::Next, Value::Undefined);
+        if offset.is_none() {
+            required = f.budget.used(Resource::Fuel);
+        }
+        assert_eq!(f.budget.used(Resource::HostOperations), 0);
+        let mut inspect = Budget::new(&Policy::permissive());
+        let last = regexp_instance::LastIndex::get(&Local, &mut inspect, &f.heap, regexp).unwrap();
+        if offset == Some(1) {
+            assert!(matches!(outcome, Err(Fault::Exhausted(Resource::Fuel))));
+            assert_eq!(f.heap.kind(iter).unwrap(), initial);
+            assert_eq!(last.value, Value::Number(0.0));
+            assert!(
+                f.heap
+                    .find(&Local, &mut inspect, &b"namedCapture".map(u16::from))
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            let result = object(outcome.unwrap());
+            assert_eq!(
+                read(
+                    &Local,
+                    &mut inspect,
+                    &f.heap,
+                    result,
+                    &b"done".map(u16::from)
+                )
+                .unwrap(),
+                Value::Boolean(false)
+            );
+            assert!(matches!(
+                f.heap.kind(iter).unwrap(),
+                ObjectKind::RegExpStringIterator { done: true, .. }
+            ));
+            assert_eq!(last.value, Value::Number(2.0));
+        }
+    }
+}
+
+/// Pattern nesting consumes metered host storage. All native symbol paths
+/// fit on the same small stack even with nested assertions and captures.
+#[test]
+fn constrained_native_stack() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let mut f = Fixture::new();
+            let source = format!("{}(?<c>x){}x", "(?=".repeat(1200), ")".repeat(1200));
+            let id = f.pattern(&source, "dg");
+            let input = Value::String(f.string("!x"));
+            assert_eq!(
+                f.call(id, RegExpMethod::Search, input).unwrap(),
+                BuiltinStep::Return(Value::Number(1.0))
+            );
+            let all = object(f.call(id, RegExpMethod::Match, input).unwrap());
+            assert_eq!(f.get(all, "length"), Value::Number(1.0));
+            let iter = object(f.call(id, RegExpMethod::MatchAll, input).unwrap());
+            for done in [false, true] {
+                let result = object(f.call(iter, RegExpMethod::Next, Value::Undefined).unwrap());
+                assert_eq!(f.get(result, "done"), Value::Boolean(done));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

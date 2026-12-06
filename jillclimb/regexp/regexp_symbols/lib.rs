@@ -1,7 +1,9 @@
-//! Native implementations of the regular expression match and search protocols.
+//! Native regular expression match, search and iteration protocols.
 
 #![forbid(unsafe_code)]
 #![no_std]
+
+use core::pin::pin;
 
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::to_string;
@@ -44,7 +46,7 @@ impl Operation {
                 Self::Search => !read(host, budget, heap, receiver, &b"lastIndex".map(u16::from))?
                     .same_value(ZERO),
             };
-            if write && !reset(host, budget, heap, receiver).await? {
+            if write && !pin!(reset(host, budget, heap, receiver)).await? {
                 return Ok(TYPE_ERROR);
             }
             native_exec(host, budget, heap, receiver)?;
@@ -58,20 +60,20 @@ impl Operation {
         native_exec(host, budget, heap, receiver)?;
         let original = PatternSource::new(heap.string(source)?, heap.string(flags)?)
             .ok_or(Fault::InvalidState)?;
-        let (mut slots, mut guard) = original.reserve(host, budget).await?;
+        let (mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
         let pattern = original
             .parse(host, &mut guard, slots.as_mut())?
             .ok_or(Fault::InvalidState)?;
         let mut stack = None;
         let Self::Collect { unicode } = self else {
-            let found = run(
+            let found = pin!(run(
                 host,
                 &mut guard,
                 &mut stack,
                 heap.string(input)?,
                 pattern,
                 0,
-            )
+            ))
             .await?;
             let position = if let Some(found) = found {
                 let index = found.capture(0).ok_or(Fault::InvalidState)?.start;
@@ -94,8 +96,7 @@ impl Operation {
             pattern,
         };
         let mut size = List::measure(input);
-        scan.run(host, &mut guard, heap, &mut stack, &mut size)
-            .await?;
+        pin!(scan.run(host, &mut guard, heap, &mut stack, &mut size)).await?;
         if size.length() == 0 {
             drop((stack, slots, guard));
             if !last.set(host, budget, heap, receiver, ZERO)? {
@@ -103,11 +104,10 @@ impl Operation {
             }
             return Ok(BuiltinStep::Return(Value::Null));
         }
-        size.reserve(host, &mut guard, heap).await?;
+        pin!(size.reserve(host, &mut guard, heap)).await?;
         let mut batch = heap.batch();
         let (mut writer, array) = size.write(host, &mut guard, &mut batch)?;
-        scan.run(host, &mut guard, &mut batch, &mut stack, &mut writer)
-            .await?;
+        pin!(scan.run(host, &mut guard, &mut batch, &mut stack, &mut writer)).await?;
         if size.length() != writer.length() {
             return Err(Fault::InvalidState);
         }
@@ -140,14 +140,14 @@ impl Collection<'_> {
     {
         let mut index = 0;
         loop {
-            let Some(matched) = run(
+            let Some(matched) = pin!(run(
                 host,
                 guard,
                 stack,
                 heap.string(self.input)?,
                 self.pattern,
                 index,
-            )
+            ))
             .await?
             else {
                 return Ok(());
@@ -179,20 +179,26 @@ where
     let Value::Object(id) = call.receiver else {
         return Ok(TYPE_ERROR);
     };
-    let Some(input) = to_string(host, budget, heap, call.arg(0)).await? else {
+    if method == RegExpMethod::Next {
+        return pin!(regexp_iterator::next(host, budget, heap, id)).await;
+    }
+    let Some(input) = pin!(to_string(host, budget, heap, call.arg(0))).await? else {
         return Ok(TYPE_ERROR);
     };
+    if method == RegExpMethod::MatchAll {
+        return pin!(regexp_iterator::create(host, budget, heap, id, input)).await;
+    }
     let operation = if method == RegExpMethod::Match {
-        let result = get_flags(host, budget, heap, id).await?;
+        let result = pin!(get_flags(host, budget, heap, id)).await?;
         let BuiltinStep::Return(raw) = result else {
             return Ok(result);
         };
-        let Some(flags) = to_string(host, budget, heap, raw).await? else {
+        let Some(flags) = pin!(to_string(host, budget, heap, raw)).await? else {
             return Ok(TYPE_ERROR);
         };
         let modes = Modes::scan(host, budget, heap.string(flags)?)?;
         if !modes.global {
-            return exec(host, budget, heap, id, input).await;
+            return pin!(exec(host, budget, heap, id, input)).await;
         }
         Operation::Collect {
             unicode: modes.unicode,
@@ -202,5 +208,5 @@ where
     } else {
         return Err(Fault::InvalidState);
     };
-    operation.run(host, budget, heap, id, input).await
+    pin!(operation.run(host, budget, heap, id, input)).await
 }

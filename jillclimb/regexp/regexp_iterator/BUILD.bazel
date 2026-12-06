@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_iterator",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/binary",
+        "//jillclimb/call",
+        "//jillclimb/coerce",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/iterator_result",
+        "//jillclimb/length",
+        "//jillclimb/policy",
+        "//jillclimb/regexp/regexp_exec",
+        "//jillclimb/regexp/regexp_index",
+        "//jillclimb/regexp/regexp_instance",
+        "//jillclimb/regexp/regexp_result",
+        "//jillclimb/regexp/regexp_species",
+        "//jillclimb/value",
+    ],
+)
