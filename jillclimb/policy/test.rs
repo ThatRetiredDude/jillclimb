@@ -407,3 +407,21 @@ fn growth_falls_back_to_exact_capacity() {
         Err(Fault::Overflow)
     );
 }
+
+/// Even a permissive resource policy leaves nondeterministic services disabled.
+#[test]
+fn no_ambient_services() {
+    let host = TestHost(false);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        assert_eq!(
+            finish(budget.host_call(&host, || host.utc_millis())),
+            Ok(None)
+        );
+        assert_eq!(
+            finish(budget.host_call(&host, || host.random_bits())),
+            Ok(None)
+        );
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+}

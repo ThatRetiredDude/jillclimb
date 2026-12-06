@@ -4,7 +4,7 @@
 
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};
-use core::future::{Future, poll_fn};
+use core::future::{Future, poll_fn, ready};
 use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 
@@ -60,6 +60,18 @@ pub trait Host {
     /// Polled even when every quota is unlimited. Wake suspended tasks when
     /// requesting cancellation so the interpreter can observe it.
     fn cancelled(&self) -> bool;
+
+    /// Opt into a clock by returning UTC milliseconds since the Unix epoch.
+    /// `None` denies the request. Only the executing realm may ask.
+    fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> {
+        ready(Ok(None))
+    }
+
+    /// Opt into `Math.random` by providing uniform bits for the current
+    /// realm. `None` denies the request. The host owns the random source.
+    fn random_bits(&self) -> impl Future<Output = Result<Option<u64>, Self::Error>> {
+        ready(Ok(None))
+    }
 }
 
 /// Authority supplied by the embedder. The default bounds all resources.
@@ -475,6 +487,7 @@ impl Stop {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Fault<E> {
     Host(E),
+    MissingCapability(Capability),
     Cancelled,
     Exhausted(Resource),
     Capacity,
@@ -487,6 +500,9 @@ impl<E: Display> Display for Fault<E> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Host(error) => write!(f, "host failure: {error}"),
+            Self::MissingCapability(capability) => {
+                write!(f, "missing host capability: {capability:?}")
+            }
             Self::Cancelled => f.write_str("cancelled"),
             Self::Exhausted(resource) => write!(f, "resource exhausted: {resource:?}"),
             Self::Capacity => f.write_str("invalid host storage capacity"),
@@ -505,6 +521,13 @@ impl<E: Error + 'static> Error for Fault<E> {
             None
         }
     }
+}
+
+/// Names a required service in a denial. The name conveys no authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Capability {
+    Clock,
+    Random,
 }
 
 fn storage_bytes<T>(slots: usize) -> Result<usize, Stop> {
