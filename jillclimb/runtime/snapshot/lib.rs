@@ -259,6 +259,33 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             }
             .into());
         }
+        Self::open(host, reader, checkpoint, ceiling, version)
+    }
+
+    /// Admit the exact realm schema authorized by the checkpoint. Section
+    /// readers still have to upgrade and validate every historical record.
+    pub fn realm(
+        host: &'a H,
+        reader: &'a mut R,
+        checkpoint: &'a Checkpoint,
+        ceiling: &Policy,
+    ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
+        Self::open(
+            host,
+            reader,
+            checkpoint,
+            ceiling,
+            checkpoint.origin.version().number(),
+        )
+    }
+
+    fn open(
+        host: &'a H,
+        reader: &'a mut R,
+        checkpoint: &'a Checkpoint,
+        ceiling: &Policy,
+        version: u32,
+    ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
         let budget = inherit(host, &checkpoint.budget, ceiling)?;
         let mut meter = Budget::new(budget.policy());
         meter.charge(host, Resource::SnapshotBytes, checkpoint.bytes)?;
@@ -273,7 +300,19 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
                 checkpoint.budget.used(Resource::MemoryBytes),
             ),
         };
-        if stream.u32()? != version {
+        let header = stream.u32()?;
+        let origin = checkpoint.origin;
+        if origin.writer().is_some() {
+            origin.check_header(header)?;
+            let mut from = origin.version();
+            while from != SnapshotOrigin::CURRENT.version() {
+                stream.work(1)?;
+                from = from.next().ok_or(MigrationError::Incompatible {
+                    section: Section::Realm,
+                    from,
+                })?;
+            }
+        } else if header != version {
             return Err(SnapshotError::Version);
         }
         Ok((stream, budget))

@@ -495,3 +495,60 @@ fn layout_error_chain() {
         "snapshot storage at writer 595: missing historical Heap width"
     );
 }
+
+/// Historical admission charges the header and every real upgrade before
+/// the caller can read a child record. A codec never selects the origin.
+#[test]
+fn bounded_history() {
+    let host = TestHost::default();
+    let saved = Budget::new(&Policy::permissive());
+    for (writer, required) in [
+        (266, 9),
+        (315, 8),
+        (454, 7),
+        (595, 6),
+        (796, 5),
+        (800, 4),
+        (1175, 3),
+        (1325, 2),
+    ] {
+        let origin = SnapshotOrigin::historical(writer).unwrap();
+        let expected = origin.version();
+        let cp = Checkpoint::from_historical_parts(&host, &saved, 4, origin, WriterLayout::empty())
+            .unwrap();
+        for limit in 0..=required {
+            let mut policy = Policy::permissive();
+            policy.set(Resource::SnapshotWork, Limit::Finite(limit));
+            let mut tape = Fields([Atom::U32(expected.number())].into());
+            let result = Decoder::realm(&host, &mut tape, &cp, &policy);
+            if limit == required {
+                let (input, budget) = result.unwrap();
+                assert_eq!(input.origin(), origin);
+                assert_eq!(
+                    budget.policy().limit(Resource::SnapshotWork),
+                    Limit::Finite(limit)
+                );
+                input.finish().unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(SnapshotError::Fault(Fault::Exhausted(
+                        Resource::SnapshotWork
+                    )))
+                ));
+                assert_eq!(tape.0.len(), usize::from(limit == 0));
+            }
+        }
+        for header in [0, 6, 7, 10, 12, u32::MAX] {
+            let mut tape = Fields([Atom::U32(header), Atom::U8(1)].into());
+            let error = Decoder::realm(&host, &mut tape, &cp, saved.policy())
+                .err()
+                .unwrap();
+            assert_eq!(
+                error,
+                SnapshotError::Migration(MigrationError::HeaderMismatch { expected })
+            );
+            assert_eq!(tape.0, [Atom::U8(1)]);
+        }
+    }
+}
