@@ -450,3 +450,28 @@ fn deep_spread() {
         .join()
         .unwrap();
 }
+
+/// Abrupt iterator steps propagate before later arguments or the call.
+/// Spread never looks up the iterator's return method on these paths.
+#[test]
+fn spread_step_errors() {
+    for step in [
+        "throw reason",
+        "return { get done() { throw reason; } }",
+        "return { get value() { throw reason; } }",
+    ] {
+        let source = format!(
+            "let reason={{}}, touched=false, caught=false;
+             function f() {{ touched=true; }}
+             let items={{
+                [Symbol.iterator]() {{ return this; }},
+                next() {{ {step} }},
+                get return() {{ touched=true; }}
+             }};
+             try {{ f(...items, touched=true); }}
+             catch(e) {{ caught=e===reason; }}
+             caught && !touched;"
+        );
+        check(&source, Value::Boolean(true));
+    }
+}
