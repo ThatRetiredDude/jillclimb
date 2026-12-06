@@ -5,10 +5,10 @@
 use call::{Arguments, BuiltinStep, CallStep};
 use heap::{ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
-use intrinsic::{Intrinsic, ReflectMethod};
+use intrinsic::{Intrinsic, ReflectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Policy};
 use property::{Descriptor, Kind};
-use proxy_trap::{Method, descriptor, lookup, method, reflect};
+use proxy_trap::{Method, descriptor, lookup, method, read_key, read_named, reflect};
 use value::{PropertyKey, Value};
 
 /// Own properties precede exotic ancestors. An inherited getter or
@@ -185,4 +185,112 @@ fn own_only_descriptor() {
             ));
         }
     }
+}
+
+/// An absent ordinary property needs no allocation. An inherited proxy
+/// still receives an uninterned key with its exact UTF-16 spelling.
+#[test]
+fn uninterned_name() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 2, 0)).unwrap();
+    let receiver = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let keys = [0xd800, 0x61];
+    let count = heap.slot_count().unwrap();
+    assert!(heap.find(&Local, &mut budget, &keys).unwrap().is_none());
+    assert!(matches!(
+        ready(read_named(&Local, &mut budget, &mut heap, receiver, &keys)).unwrap(),
+        CallStep::Complete(BuiltinStep::Return(Value::Undefined))
+    ));
+    assert_eq!(heap.slot_count().unwrap(), count);
+    let parent = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        heap.set_prototype(&Local, &mut budget, receiver, Some(parent))
+            .unwrap()
+    );
+    let CallStep::Call {
+        callee,
+        args: Arguments::Three([owner, Value::String(key), this]),
+        ..
+    } = ready(read_named(&Local, &mut budget, &mut heap, receiver, &keys)).unwrap()
+    else {
+        panic!("missing inherited Get")
+    };
+    assert_eq!(callee, heap.intrinsic(Intrinsic::ReflectGet).unwrap());
+    assert_eq!(owner, Value::Object(parent));
+    assert_eq!(this, Value::Object(receiver));
+    assert_eq!(heap.string(key).unwrap(), keys);
+}
+
+/// Protected reads preserve the exact symbol on an inherited proxy.
+/// A failed dispatch cannot publish a newly interned string key.
+#[test]
+fn intercepted_keys() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 3, 0)).unwrap();
+    let parent = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: None,
+            },
+            None,
+        )
+        .unwrap();
+    let receiver = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(parent))
+        .unwrap();
+    let symbol = heap.well_known(WellKnownSymbol::ToPrimitive).unwrap();
+    let key = PropertyKey::Symbol(symbol);
+    let this = Value::Number(17.0);
+    let CallStep::Call { callee, args, .. } =
+        read_key(&Local, &mut budget, &heap, receiver, key, this).unwrap()
+    else {
+        panic!("missing protected symbol read")
+    };
+    assert_eq!(callee, heap.intrinsic(Intrinsic::ReflectGet).unwrap());
+    assert_eq!(
+        args.as_ref(),
+        [Value::Object(parent), Value::Symbol(symbol), this]
+    );
+    let own = Descriptor {
+        configurable: true,
+        enumerable: false,
+        kind: Kind::Accessor {
+            get: Some(callee),
+            set: None,
+        },
+    };
+    assert!(
+        heap.define(&Local, &mut budget, receiver, key, own.into())
+            .unwrap()
+    );
+    assert!(matches!(
+        read_key(&Local, &mut budget, &heap, receiver, key, this).unwrap(),
+        CallStep::Call { receiver, args: Arguments::None, .. } if receiver == this
+    ));
+    heap.set_kind(callee, ObjectKind::Ordinary).unwrap();
+    let count = heap.slot_count().unwrap();
+    let units = [0xd800, 0x30];
+    assert!(matches!(
+        ready(read_named(&Local, &mut budget, &mut heap, receiver, &units)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.slot_count().unwrap(), count);
+    assert!(heap.find(&Local, &mut budget, &units).unwrap().is_none());
 }

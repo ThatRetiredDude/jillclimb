@@ -10,7 +10,7 @@ use heap::{Heap, HeapHost, ObjectKind, ProxySlots};
 use intrinsic::{Builtin, ReflectMethod};
 use policy::{Budget, Fault};
 use property::{Descriptor, Kind};
-use value::{ObjectId, Value};
+use value::{ObjectId, PropertyKey, Value};
 
 /// The three outcomes of `GetMethod` after reading the handler property.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,6 +18,32 @@ pub enum Method {
     Absent,
     Trap(ObjectId),
     Invalid,
+}
+
+enum Read {
+    Ordinary(CallStep<()>),
+    Intercepted(ObjectId),
+}
+
+impl Read {
+    const fn selected(selection: Selection, receiver: Value) -> Self {
+        let get = match selection {
+            Selection::Absent => Get::Value(Value::Undefined),
+            Selection::Own(desc) => Get::from_descriptor(desc),
+            Selection::Proxy(owner) | Selection::Indexed(owner, _) => {
+                return Self::Intercepted(owner);
+            }
+        };
+        Self::Ordinary(match get {
+            Get::Value(value) => CallStep::Complete(BuiltinStep::Return(value)),
+            Get::Getter(callee) => CallStep::Call {
+                callee,
+                receiver,
+                args: Arguments::None,
+                resume: (),
+            },
+        })
+    }
 }
 
 /// Read the trap on the retained handler. A getter can revoke the proxy
@@ -38,35 +64,60 @@ where
     for (dest, byte) in units.iter_mut().zip(name.bytes()) {
         *dest = u16::from(byte);
     }
-    let receiver = Value::Object(slots.handler);
-    match access::select_named(host, budget, heap, slots.handler, units)? {
-        Selection::Absent => Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined))),
-        Selection::Own(desc) => match Get::from_descriptor(desc) {
-            Get::Value(value) => Ok(CallStep::Complete(BuiltinStep::Return(value))),
-            Get::Getter(callee) => Ok(CallStep::Call {
-                callee,
-                receiver,
-                args: Arguments::None,
-                resume: (),
-            }),
-        },
-        Selection::Proxy(proxy) => {
-            let name = if let Some(id) = heap.find(host, budget, units)? {
-                id
-            } else {
-                pin!(heap.reserve(host, budget, 1, units.len())).await?;
-                heap.intern(host, budget, units)?
-            };
-            reflect(
-                heap,
-                ReflectMethod::Get,
-                Arguments::Three([Value::Object(proxy), Value::String(name), receiver]),
-                (),
-            )
-        }
-        // None of the trap names is a canonical numeric index.
-        Selection::Indexed(..) => Err(Fault::InvalidState),
+    pin!(read_named(host, budget, heap, slots.handler, units)).await
+}
+
+/// Read an existing string or symbol key without allocating. An inherited
+/// getter or intercepted internal method still sees the original receiver,
+/// which may be a primitive.
+pub fn read_key<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    key: PropertyKey,
+    receiver: Value,
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    heap.check_value(receiver)?;
+    let selection = access::select(host, budget, heap, target, key)?;
+    match Read::selected(selection, receiver) {
+        Read::Ordinary(step) => Ok(step),
+        Read::Intercepted(owner) => intercepted(heap, owner, key, receiver),
     }
+}
+
+/// Read a named property with its original receiver. Inherited exotic
+/// properties are read on the intercepted object by the VM so the relevant
+/// proxy invariants or integer-indexed buffer checks still apply.
+pub async fn read_named<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    target: ObjectId,
+    units: &[u16],
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let selection = access::select_named(host, budget, heap, target, units)?;
+    let receiver = Value::Object(target);
+    let owner = match Read::selected(selection, receiver) {
+        Read::Ordinary(step) => return Ok(step),
+        Read::Intercepted(owner) => owner,
+    };
+    if let Some(id) = heap.find(host, budget, units)? {
+        return intercepted(heap, owner, PropertyKey::String(id), receiver);
+    }
+    pin!(heap.reserve(host, budget, 1, units.len())).await?;
+    let mut batch = heap.batch();
+    let id = batch.intern(host, budget, units)?;
+    let step = intercepted(&batch, owner, PropertyKey::String(id), receiver)?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(step)
 }
 
 pub fn method<H>(heap: &Heap<H>, value: Value) -> Result<Method, Fault<H::Error>>
@@ -168,6 +219,27 @@ where
         enumerable,
         configurable,
     }))
+}
+
+fn intercepted<H>(
+    heap: &Heap<H>,
+    owner: ObjectId,
+    key: PropertyKey,
+    receiver: Value,
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let name = match key {
+        PropertyKey::String(id) => Value::String(id),
+        PropertyKey::Symbol(id) => Value::Symbol(id),
+    };
+    reflect(
+        heap,
+        ReflectMethod::Get,
+        Arguments::Three([Value::Object(owner), name, receiver]),
+        (),
+    )
 }
 
 fn accessor<H>(heap: &Heap<H>, value: Value) -> Result<Option<ObjectId>, Fault<H::Error>>
