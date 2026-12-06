@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "policy_faults",
+    size = "small",
+    src = "test.rs",
+    deps = ["//jillclimb"],
+)
