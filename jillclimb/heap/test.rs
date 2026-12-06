@@ -977,6 +977,7 @@ fn cancelled_heap_writes() {
         Delete,
         CommitKind,
         CommitSet,
+        CommitSetKind,
     }
 
     for policy in [Policy::default(), Policy::permissive()] {
@@ -989,6 +990,7 @@ fn cancelled_heap_writes() {
             Write::Delete,
             Write::CommitKind,
             Write::CommitSet,
+            Write::CommitSetKind,
         ] {
             let host = Provider::default();
             let mut heap = Heap::new();
@@ -1037,12 +1039,23 @@ fn cancelled_heap_writes() {
                     .batch()
                     .commit_set(&host, &mut budget, owner, key, Value::Object(other))
                     .err(),
+                Write::CommitSetKind => heap
+                    .batch()
+                    .commit_set_kind(
+                        &host,
+                        &mut budget,
+                        (owner, key, Value::Object(other)),
+                        other,
+                        ObjectKind::Error,
+                    )
+                    .err(),
             };
             assert_eq!(failure, Some(Fault::Cancelled), "{write:?}");
             host.cancelled.set(false);
             assert_eq!(budget.check(&host), Err(Fault::Cancelled));
             let mut inspection = Budget::new(&policy);
             assert_eq!(heap.kind(owner), Ok(ObjectKind::Ordinary));
+            assert_eq!(heap.kind(other), Ok(ObjectKind::Ordinary));
             assert_eq!(heap.extensible(owner), Ok(true));
             assert_eq!(heap.prototype(owner), Ok(None));
             let retained = heap
@@ -1590,6 +1603,105 @@ fn cancelled_kind_change() {
     );
     assert_eq!(heap.kind(id), Ok(kind));
     assert_eq!(heap.kind(result), Err(Fault::InvalidState));
+}
+
+/// Both destinations and the new data value must be live, and a nested
+/// batch cannot mutate either destination outside its enclosing batch.
+#[test]
+fn batch_property_and_kind() {
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 6, 9)).unwrap();
+    let owner = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let target = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let key = PropertyKey::String(heap.intern_str(&host, &mut budget, "lastIndex").unwrap());
+    assert!(
+        heap.define(
+            &host,
+            &mut budget,
+            owner,
+            key,
+            Descriptor::data(Value::Null).into()
+        )
+        .unwrap()
+    );
+    let stale = ObjectId::new(u32::MAX);
+    for (property, object, value) in [
+        (stale, target, Value::Undefined),
+        (owner, stale, Value::Undefined),
+        (owner, target, Value::Object(stale)),
+    ] {
+        let mut batch = heap.batch();
+        let result = batch
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        assert_eq!(
+            batch.commit_set_kind(
+                &host,
+                &mut budget,
+                (property, key, value),
+                object,
+                ObjectKind::Error
+            ),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(heap.kind(result), Err(Fault::InvalidState));
+    }
+    let mut batch = heap.batch();
+    let result = batch
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let write = (owner, key, Value::Object(result));
+    assert_eq!(
+        batch
+            .batch()
+            .commit_set_kind(&host, &mut budget, write, target, ObjectKind::Error),
+        Err(Fault::InvalidState)
+    );
+    let before = batch.own(&host, &mut budget, owner, key).unwrap().unwrap();
+    assert!(matches!(
+        before.kind,
+        Kind::Data {
+            value: Value::Null,
+            ..
+        }
+    ));
+    assert_eq!(batch.kind(target), Ok(ObjectKind::Ordinary));
+    batch
+        .commit_set_kind(&host, &mut budget, write, target, ObjectKind::Error)
+        .unwrap();
+    let after = heap.own(&host, &mut budget, owner, key).unwrap().unwrap();
+    assert!(matches!(after.kind, Kind::Data { value: Value::Object(id), .. } if id == result));
+    assert_eq!(heap.kind(target), Ok(ObjectKind::Error));
+    assert_eq!(heap.kind(result), Ok(ObjectKind::Ordinary));
+}
+
+/// A pair of writes cannot also update an aliased parameter cell. Failure
+/// must leave both the parameter and the arguments object intact.
+#[test]
+fn reject_mapped_batch_pair() {
+    let mut m = Mapped::new();
+    assert_eq!(
+        m.heap.batch().commit_set_kind(
+            &m.host,
+            &mut m.budget,
+            (m.object, m.key, Value::Number(42.0)),
+            m.object,
+            ObjectKind::Ordinary,
+        ),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(m.data(), Value::Null);
+    assert_eq!(m.heap.parameter(m.cell).unwrap(), Value::Null);
+    assert!(matches!(
+        m.heap.kind(m.object),
+        Ok(ObjectKind::Arguments { mapped: true })
+    ));
 }
 
 /// Making an index non-writable detaches after the last write. An absent

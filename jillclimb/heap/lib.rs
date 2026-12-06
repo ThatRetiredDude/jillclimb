@@ -1959,6 +1959,62 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         key: PropertyKey,
         value: Value,
     ) -> Result<(), Fault<H::Error>> {
+        let (index, descriptor) = self.data_write(host, budget, id, key, value)?;
+        self.heap.floor = self.floor;
+        self.heap
+            .update_property(host, budget, id, index, descriptor)?;
+        self.commit();
+        Ok(())
+    }
+
+    /// Publish an ordinary data write and a trusted internal-slot transition
+    /// together. For example, finishing a `RegExp` iterator can also reset
+    /// its matcher's index. Mapped parameters need a third write.
+    pub fn commit_set_kind(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        write: (ObjectId, PropertyKey, Value),
+        id: ObjectId,
+        kind: ObjectKind,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let (owner, key, value) = write;
+        let (index, descriptor) = self.data_write(host, budget, owner, key, value)?;
+        let target = offset(id.index())?;
+        let index = offset(index)?;
+        self.heap.floor = self.floor;
+        self.heap.writable(offset(owner.index())?)?;
+        self.heap.writable(index)?;
+        self.heap.writable(target)?;
+        if target == index {
+            return Err(Fault::InvalidState);
+        }
+        let slots = self.heap.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let [prop, obj] = slots
+            .get_disjoint_mut([index, target])
+            .map_err(|_| Fault::Capacity)?;
+        let (Entry::Property(property), Entry::Object(object)) = (&mut prop.0, &mut obj.0) else {
+            return Err(Fault::InvalidState);
+        };
+        if property.owner != owner || property.key != key || property.parameter.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        budget.check(host)?;
+        property.descriptor = Some(descriptor);
+        object.kind = kind;
+        self.commit();
+        Ok(())
+    }
+
+    fn data_write(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        key: PropertyKey,
+        value: Value,
+    ) -> Result<(u32, Descriptor), Fault<H::Error>> {
         let object = self.heap.object(id)?;
         let Some(Located {
             index: Some(index),
@@ -1976,11 +2032,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         };
         self.heap.check_value(value)?;
         *current = value;
-        self.heap.floor = self.floor;
-        self.heap
-            .update_property(host, budget, id, index, descriptor)?;
-        self.commit();
-        Ok(())
+        Ok((index, descriptor))
     }
 
     /// Publish staged values by defining one own property on an ordinary
