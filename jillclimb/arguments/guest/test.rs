@@ -51,7 +51,8 @@ fn parameter_environments() {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let realm = Realm::from_template(&Local, &policy, &template);
         assert_eq!(
-            run(realm.execute(&program)).unwrap(),
+            run(realm.execute(&program))
+                .unwrap_or_else(|error| panic!("{source} returned {error}")),
             Value::Number(f64::from(expected)),
             "{source}"
         );

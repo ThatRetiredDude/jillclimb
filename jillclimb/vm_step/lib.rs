@@ -55,6 +55,13 @@ impl Action {
             Instruction::Handler { .. } => Step::Next,
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::RegExp { .. }
+            | Instruction::CallEval { .. }
+            | Instruction::Template { .. }
+            | Instruction::NamedClosure { .. }
+            | Instruction::GeneratorStart
+            | Instruction::Yield { .. }
+            | Instruction::Await { .. }
+            | Instruction::StoreBlockFunction { .. }
             | Instruction::CopyDataProperties { .. }
             | Instruction::ForInStart { .. }
             | Instruction::ForInNext { .. }
@@ -328,10 +335,24 @@ impl HeapAction {
                 Step::Write(dst, Value::Object(id))
             }
             Self::Arguments(dst, mapped) => {
-                if bindings.scope != context.base {
+                let function = context.function.ok_or(Fault::InvalidState)?;
+                let meta = program.function(function).ok_or(Fault::InvalidState)?;
+                // Sloppy functions with parameter expressions start in a
+                // separate parameter environment above the function scope.
+                let separate = !meta.strict
+                    && !mapped
+                    && matches!(
+                        program.instruction(meta.entry),
+                        Some(Instruction::EnterScope)
+                    );
+                let valid = if separate {
+                    context.depth == 1 && bindings.env.outer(bindings.scope)? == Some(context.base)
+                } else {
+                    context.depth == 0 && bindings.scope == context.base
+                };
+                if !valid || context.variable_scope != context.base {
                     return Err(Fault::InvalidState);
                 }
-                let function = context.function.ok_or(Fault::InvalidState)?;
                 let callee = context.callee.ok_or(Fault::InvalidState)?;
                 let object = pin!(arguments::create(
                     &mut bindings,
