@@ -103,6 +103,16 @@ fn mathematical_order() {
         compare_number(BigInt::ZERO, -f64::from_bits(1), &mut unlimited()),
         Ok(Some(Ordering::Greater))
     );
+    // ECMA-262 IsLessThan compares mathematical values across numeric
+    // types. Truncating the fractional Number would change the relation.
+    assert_eq!(
+        compare_number(BigInt::NEG_ONE, -0.5, &mut unlimited()),
+        Ok(Some(Ordering::Less))
+    );
+    assert_eq!(
+        compare_number(BigInt::NEG_ONE, -1.5, &mut unlimited()),
+        Ok(Some(Ordering::Greater))
+    );
 }
 
 /// 2^200 + 2^147 is a tie. A distant low bit must break it.
