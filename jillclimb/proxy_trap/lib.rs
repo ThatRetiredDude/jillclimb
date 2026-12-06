@@ -92,18 +92,34 @@ where
 /// Read a named property with its original receiver. Inherited exotic
 /// properties are read on the intercepted object by the VM so the relevant
 /// proxy invariants or integer-indexed buffer checks still apply.
-pub async fn read_named<H>(
+pub fn read_named<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     target: ObjectId,
     units: &[u16],
+) -> impl Future<Output = Result<CallStep<()>, Fault<H::Error>>>
+where
+    H: HeapHost,
+{
+    read_named_as(host, budget, heap, target, units, Value::Object(target))
+}
+
+/// A lookup starting at a primitive's prototype still passes the
+/// primitive itself as the receiver to getters and proxy traps.
+pub async fn read_named_as<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    target: ObjectId,
+    units: &[u16],
+    receiver: Value,
 ) -> Result<CallStep<()>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    heap.check_value(receiver)?;
     let selection = access::select_named(host, budget, heap, target, units)?;
-    let receiver = Value::Object(target);
     let owner = match Read::selected(selection, receiver) {
         Read::Ordinary(step) => return Ok(step),
         Read::Intercepted(owner) => owner,

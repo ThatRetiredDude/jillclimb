@@ -8,8 +8,10 @@ use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, ReflectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Policy};
 use property::{Descriptor, Kind};
-use proxy_trap::{Method, descriptor, lookup, method, read_key, read_named, reflect};
-use value::{PropertyKey, Value};
+use proxy_trap::{
+    Method, descriptor, lookup, method, read_key, read_named, read_named_as, reflect,
+};
+use value::{BigIntId, PropertyKey, Value};
 
 /// Own properties precede exotic ancestors. An inherited getter or
 /// intercepted Get still receives the original handler as receiver.
@@ -293,4 +295,68 @@ fn intercepted_keys() {
     ));
     assert_eq!(heap.slot_count().unwrap(), count);
     assert!(heap.find(&Local, &mut budget, &units).unwrap().is_none());
+}
+
+/// Primitive receivers survive both an intercepted UTF-16 name and
+/// an ordinary accessor that later shadows the proxy.
+#[test]
+fn named_primitive_receiver() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 4, 2)).unwrap();
+        let kind = ObjectKind::Proxy {
+            kind: ProxyKind::Object,
+            slots: None,
+        };
+        let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+        let proto = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(proxy))
+            .unwrap();
+        let original = Value::BigInt(BigIntId::new(0));
+        let units = [0xdfff, 0x2f];
+        assert!(heap.find(&Local, &mut budget, &units).unwrap().is_none());
+        let CallStep::Call {
+            callee,
+            args: Arguments::Three([target, Value::String(key), receiver]),
+            ..
+        } = ready(read_named_as(
+            &Local,
+            &mut budget,
+            &mut heap,
+            proto,
+            &units,
+            original,
+        ))
+        .unwrap()
+        else {
+            panic!("missing intercepted read");
+        };
+        assert_eq!(target, Value::Object(proxy));
+        assert_eq!(callee, heap.intrinsic(Intrinsic::ReflectGet).unwrap());
+        assert_eq!(receiver, original);
+        assert_eq!(heap.string(key).unwrap(), units);
+        let shadow = Descriptor {
+            configurable: true,
+            enumerable: true,
+            kind: Kind::Accessor {
+                get: Some(callee),
+                set: None,
+            },
+        };
+        assert!(
+            heap.define(
+                &Local,
+                &mut budget,
+                proto,
+                PropertyKey::String(key),
+                shadow.into()
+            )
+            .unwrap()
+        );
+        assert!(
+            matches!(ready(read_named_as(&Local,&mut budget,&mut heap,proto,&units,original)).unwrap(),
+            CallStep::Call {receiver, args:Arguments::None, ..} if receiver==original)
+        );
+    }
 }
