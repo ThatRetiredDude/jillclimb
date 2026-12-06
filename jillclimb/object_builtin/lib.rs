@@ -424,6 +424,8 @@ const fn builtin_tag(kind: ObjectKind) -> &'static str {
         "[object Function]"
     } else if matches!(kind, ObjectKind::Array { .. }) {
         "[object Array]"
+    } else if matches!(kind, ObjectKind::Arguments { .. }) {
+        "[object Arguments]"
     } else if matches!(kind, ObjectKind::Boolean(_)) {
         "[object Boolean]"
     } else if matches!(kind, ObjectKind::Error) {

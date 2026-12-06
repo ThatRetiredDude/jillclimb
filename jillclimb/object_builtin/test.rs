@@ -266,6 +266,26 @@ fn tags() {
         realm.heap.string(tag).unwrap(),
         "[object Number]".encode_utf16().collect::<Vec<_>>()
     );
+    for mapped in [true, false] {
+        let args = realm
+            .heap
+            .create_object(
+                &Local,
+                &mut realm.budget,
+                ObjectKind::Arguments { mapped },
+                None,
+            )
+            .unwrap();
+        let Return(Value::String(tag)) =
+            realm.call(ObjectMethod::ToString, Value::Object(args), &[])
+        else {
+            panic!("missing arguments tag")
+        };
+        assert_eq!(
+            realm.heap.string(tag).unwrap(),
+            "[object Arguments]".encode_utf16().collect::<Vec<_>>()
+        );
+    }
     let parent = realm.object(Value::Null);
     let child = Value::Object(realm.object(Value::Object(parent)));
     let key = PropertyKey::Symbol(realm.heap.well_known(WellKnownSymbol::ToStringTag).unwrap());
