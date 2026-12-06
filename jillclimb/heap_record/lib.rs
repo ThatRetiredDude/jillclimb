@@ -255,6 +255,7 @@ where
         | ObjectKind::Segments { .. }
         | ObjectKind::SegmentIterator { .. }
         | ObjectKind::RawJson
+        | ObjectKind::Arguments { .. }
         | ObjectKind::Promise(_)
         | ObjectKind::PromiseFunction(_) => Err(Fault::Unsupported.into()),
     }

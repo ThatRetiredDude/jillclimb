@@ -10,13 +10,13 @@ use std::rc::Rc;
 use std::str::ParseBoolError;
 use std::task::{Context, Poll, Waker};
 
-use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use heap::{Heap, HeapHost, HeapSlot, Integrity, ObjectKind};
 use heap_record::Record;
 use intrinsic::{Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use property::{Descriptor, Kind, Partial};
+use property::{Change, Descriptor, Kind, Partial};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, PropertyKey, StringId, Value};
+use value::{ObjectId, ParameterId, PropertyKey, StringId, Value};
 
 #[derive(Default)]
 struct Provider {
@@ -139,6 +139,73 @@ impl Reader for Packet {
     type Error = Infallible;
     fn read(&mut self) -> Result<Option<Atom>, Infallible> {
         Ok(self.0.pop_front())
+    }
+}
+
+struct Mapped {
+    host: Provider,
+    budget: Budget,
+    heap: Heap<Provider>,
+    object: ObjectId,
+    key: PropertyKey,
+    cell: ParameterId,
+}
+
+impl Mapped {
+    fn new() -> Self {
+        let host = Provider::default();
+        let mut budget = Budget::new(&Policy::default());
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 8, 1)).unwrap();
+        let object = heap
+            .create_object(
+                &host,
+                &mut budget,
+                ObjectKind::Arguments { mapped: true },
+                None,
+            )
+            .unwrap();
+        let name = heap.intern_index(&host, &mut budget, 0).unwrap();
+        let key = PropertyKey::String(name);
+        assert!(
+            heap.define(
+                &host,
+                &mut budget,
+                object,
+                key,
+                Descriptor::data(Value::Null).into()
+            )
+            .unwrap()
+        );
+        let cell = heap
+            .map_parameter(&host, &mut budget, object, name)
+            .unwrap();
+        Self {
+            host,
+            budget,
+            heap,
+            object,
+            key,
+            cell,
+        }
+    }
+
+    fn data(&mut self) -> Value {
+        let property = self
+            .heap
+            .own(&self.host, &mut self.budget, self.object, self.key)
+            .unwrap()
+            .unwrap();
+        let Kind::Data { value, .. } = property.kind else {
+            panic!("expected data")
+        };
+        value
+    }
+
+    fn define(&mut self, desc: Partial) -> bool {
+        self.heap
+            .define(&self.host, &mut self.budget, self.object, self.key, desc)
+            .unwrap()
     }
 }
 
@@ -1167,4 +1234,139 @@ fn cancelled_kind_change() {
     );
     assert_eq!(heap.kind(id), Ok(kind));
     assert_eq!(heap.kind(result), Err(Fault::InvalidState));
+}
+
+/// Making an index non-writable detaches after the last write. An absent
+/// value preserves the live parameter rather than the original argument.
+#[test]
+fn detach_non_writable() {
+    for value in [None, Some(Value::Undefined), Some(Value::Number(-0.0))] {
+        let mut m = Mapped::new();
+        m.heap
+            .set_parameter(&m.host, &mut m.budget, m.cell, Value::Boolean(true))
+            .unwrap();
+        assert_eq!(m.data(), Value::Boolean(true));
+        assert!(m.define(Partial {
+            change: Change::Data {
+                value,
+                writable: Some(false)
+            },
+            ..Partial::default()
+        }));
+        let expected = value.unwrap_or(Value::Boolean(true));
+        assert!(m.heap.parameter(m.cell).unwrap().same_value(expected));
+        m.heap
+            .set_parameter(&m.host, &mut m.budget, m.cell, Value::Null)
+            .unwrap();
+        assert!(m.data().same_value(expected));
+    }
+}
+
+/// Deletion and conversion to an accessor both detach permanently.
+/// Recreating a data property cannot relink the captured parameter.
+#[test]
+fn detach_on_replacement() {
+    for delete in [true, false] {
+        let mut m = Mapped::new();
+        assert!(m.define(Partial::value(Value::Boolean(false))));
+        if delete {
+            assert!(
+                m.heap
+                    .delete(&m.host, &mut m.budget, m.object, m.key)
+                    .unwrap()
+            );
+        } else {
+            assert!(m.define(Partial {
+                change: Change::Accessor {
+                    get: Some(None),
+                    set: None
+                },
+                ..Partial::default()
+            }));
+        }
+        assert!(m.define(Descriptor::data(Value::Null).into()));
+        assert_eq!(m.heap.parameter(m.cell).unwrap(), Value::Boolean(false));
+        m.heap
+            .set_parameter(&m.host, &mut m.budget, m.cell, Value::Undefined)
+            .unwrap();
+        assert_eq!(m.data(), Value::Null);
+    }
+}
+
+/// A sealed arguments index remains linked through rejected operations.
+/// A frozen index retains the parameter's value at the time of the freeze.
+#[test]
+fn seal_then_freeze_arguments() {
+    let mut m = Mapped::new();
+    m.heap
+        .set_integrity(&m.host, &mut m.budget, m.object, Integrity::Sealed)
+        .unwrap();
+    assert!(
+        !m.heap
+            .delete(&m.host, &mut m.budget, m.object, m.key)
+            .unwrap()
+    );
+    assert!(!m.define(Partial {
+        change: Change::Accessor {
+            get: Some(None),
+            set: None
+        },
+        ..Partial::default()
+    }));
+    m.heap
+        .batch()
+        .commit_set(&m.host, &mut m.budget, m.object, m.key, Value::Number(2.0))
+        .unwrap();
+    assert_eq!(m.heap.parameter(m.cell).unwrap(), Value::Number(2.0));
+    m.heap
+        .set_parameter(&m.host, &mut m.budget, m.cell, Value::Number(3.0))
+        .unwrap();
+    m.heap
+        .set_integrity(&m.host, &mut m.budget, m.object, Integrity::Frozen)
+        .unwrap();
+    assert!(!m.define(Partial::value(Value::Number(4.0))));
+    m.heap
+        .set_parameter(&m.host, &mut m.budget, m.cell, Value::Number(5.0))
+        .unwrap();
+    assert_eq!(m.data(), Value::Number(3.0));
+}
+
+/// Duplicate maps, forged IDs and writes into a batch's published prefix
+/// must leave the live cell untouched. Cancellation also precedes publication.
+#[test]
+fn reject_invalid_parameter_writes() {
+    let mut m = Mapped::new();
+    let PropertyKey::String(name) = m.key else {
+        panic!("expected index")
+    };
+    assert_eq!(
+        m.heap.map_parameter(&m.host, &mut m.budget, m.object, name),
+        Err(Fault::InvalidState)
+    );
+    assert!(ParameterId::new(0).is_none());
+    let invalid = ParameterId::new(u32::MAX).unwrap();
+    assert_eq!(m.heap.parameter(invalid), Err(Fault::InvalidState));
+    assert_eq!(
+        m.heap.set_parameter(
+            &m.host,
+            &mut m.budget,
+            m.cell,
+            Value::Object(ObjectId::new(m.cell.index()))
+        ),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        m.heap
+            .batch()
+            .set_parameter(&m.host, &mut m.budget, m.cell, Value::Undefined),
+        Err(Fault::InvalidState)
+    );
+    m.host.cancelled.set(true);
+    assert_eq!(
+        m.heap
+            .batch()
+            .commit_set(&m.host, &mut m.budget, m.object, m.key, Value::Undefined),
+        Err(Fault::Cancelled)
+    );
+    assert_eq!(m.heap.parameter(m.cell).unwrap(), Value::Null);
 }

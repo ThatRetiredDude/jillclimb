@@ -5,6 +5,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroU32;
+
 /// Rust equality compares storage identities and uses Rust floating point
 /// equality. ECMAScript comparisons also depend on the contents of the heap
 /// and the operation-specific rules for NaN and signed zero.
@@ -54,6 +56,24 @@ impl ObjectId {
 
     pub const fn index(self) -> u32 {
         self.0
+    }
+}
+
+/// A live formal parameter shared by an environment and an arguments index.
+/// Its slot follows an object and property, so it cannot occupy slot zero.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ParameterId(NonZeroU32);
+
+impl ParameterId {
+    pub const fn new(index: u32) -> Option<Self> {
+        match NonZeroU32::new(index) {
+            Some(index) => Some(Self(index)),
+            None => None,
+        }
+    }
+
+    pub const fn index(self) -> u32 {
+        self.0.get()
     }
 }
 

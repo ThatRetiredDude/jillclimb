@@ -9,6 +9,9 @@ use value::{BigIntId, ObjectId, StringId, SymbolId};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ObjectKind {
     Ordinary,
+    Arguments {
+        mapped: bool,
+    },
     Array {
         length: u32,
         writable: bool,

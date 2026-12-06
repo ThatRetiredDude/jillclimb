@@ -10,7 +10,7 @@ use intrinsic::{Builtin, Intrinsic, Role, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use property::{Change, Descriptor, Kind, Partial, array_index};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, PropertyKey, StringId, SymbolId, Value};
+use value::{ObjectId, ParameterId, PropertyKey, StringId, SymbolId, Value};
 
 pub use object_kind::{ArrayIteration, ObjectKind};
 
@@ -328,6 +328,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::Root(_)
             | Entry::String { .. }
             | Entry::Object(_)
+            | Entry::Parameter(_)
             | Entry::Property(_) => Err(Fault::InvalidState),
         }
     }
@@ -374,6 +375,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::Root(_)
             | Entry::String { .. }
             | Entry::Object(_)
+            | Entry::Parameter(_)
             | Entry::Property(_) => Err(Fault::InvalidState),
         }
     }
@@ -785,16 +787,19 @@ impl<H: HeapHost> Heap<H> {
         let mut next = object.last;
         while let Some(index) = next {
             budget.charge(host, Resource::Fuel, 1)?;
-            let Entry::Property(property) = self.slot(index)? else {
+            let Entry::Property(mut property) = self.slot(index)? else {
                 return Err(Fault::InvalidState);
             };
-            if property.key == key
-                && let Some(descriptor) = property.descriptor
-            {
-                return Ok(Some(Located {
-                    index: Some(index),
-                    descriptor,
-                }));
+            if property.key == key {
+                if property.parameter.is_some() {
+                    property.materialize(self.slots()?)?;
+                }
+                if let Some(descriptor) = property.descriptor {
+                    return Ok(Some(Located {
+                        index: Some(index),
+                        descriptor,
+                    }));
+                }
             }
             next = property.previous;
         }
@@ -828,9 +833,7 @@ impl<H: HeapHost> Heap<H> {
         };
         if let Some(current) = current {
             if let Some(index) = current.index {
-                let property = self.property_mut(id, index)?;
-                budget.check(host)?;
-                property.descriptor = Some(updated);
+                self.update_property(host, budget, id, index, updated)?;
             }
             return Ok(true);
         }
@@ -850,6 +853,7 @@ impl<H: HeapHost> Heap<H> {
             owner: id,
             key,
             descriptor: Some(updated),
+            parameter: None,
             previous: object.last,
         };
         let index = self.cursor.slots;
@@ -1022,7 +1026,121 @@ impl<H: HeapHost> Heap<H> {
         let property = self.property_mut(id, index)?;
         budget.check(host)?;
         property.descriptor = None;
+        property.parameter = None;
         Ok(true)
+    }
+
+    /// Link a newly created arguments index to a parameter cell. The cell
+    /// remains live for closures even when the index is deleted or detached.
+    pub fn map_parameter(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: ObjectId,
+        key: StringId,
+    ) -> Result<ParameterId, Fault<H::Error>> {
+        self.writable(offset(owner.index())?)?;
+        let object = self.object(owner)?;
+        if !matches!(object.kind, ObjectKind::Arguments { mapped: true })
+            || array_index(self.string(key)?).is_none()
+        {
+            return Err(Fault::InvalidState);
+        }
+        let Some(Located {
+            index: Some(index),
+            descriptor,
+        }) = self.locate(host, budget, object, PropertyKey::String(key))?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let Kind::Data {
+            value,
+            writable: true,
+        } = descriptor.kind
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let pos = offset(index)?;
+        self.writable(pos)?;
+        let end = self.cursor.slots;
+        let id = ParameterId::new(encode(end)?).ok_or(Fault::InvalidState)?;
+        let next = end.checked_add(1).ok_or(Fault::Overflow)?;
+        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let [slot, cell] = slots
+            .get_disjoint_mut([pos, end])
+            .map_err(|_| Fault::Capacity)?;
+        let Entry::Property(property) = &mut slot.0 else {
+            return Err(Fault::InvalidState);
+        };
+        if property.owner != owner || property.parameter.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        budget.check(host)?;
+        cell.0 = Entry::Parameter(value);
+        property.parameter = Some(id);
+        self.cursor.slots = next;
+        Ok(id)
+    }
+
+    pub fn parameter(&self, id: ParameterId) -> Result<Value, Fault<H::Error>> {
+        parameter(self.slots()?, id)
+    }
+
+    pub fn set_parameter(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ParameterId,
+        value: Value,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        self.check_value(value)?;
+        let Entry::Parameter(current) = self.slot_mut(offset(id.index())?)? else {
+            return Err(Fault::InvalidState);
+        };
+        budget.check(host)?;
+        *current = value;
+        Ok(())
+    }
+
+    /// Apply an already compatible descriptor per ECMA-262 §10.4.4.
+    /// A final data write updates the cell even if it also detaches it.
+    fn update_property(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: ObjectId,
+        index: u32,
+        descriptor: Descriptor,
+    ) -> Result<(), Fault<H::Error>> {
+        let property = self.property_mut(owner, index)?;
+        let Some(id) = property.parameter else {
+            budget.check(host)?;
+            property.descriptor = Some(descriptor);
+            return Ok(());
+        };
+        let pos = offset(id.index())?;
+        self.writable(pos)?;
+        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let [slot, cell] = slots
+            .get_disjoint_mut([offset(index)?, pos])
+            .map_err(|_| Fault::Capacity)?;
+        let (Entry::Property(property), Entry::Parameter(current)) = (&mut slot.0, &mut cell.0)
+        else {
+            return Err(Fault::InvalidState);
+        };
+        budget.check(host)?;
+        match descriptor.kind {
+            Kind::Data { value, writable } => {
+                *current = value;
+                if !writable {
+                    property.parameter = None;
+                }
+            }
+            Kind::Accessor { .. } => property.parameter = None,
+        }
+        property.descriptor = Some(descriptor);
+        Ok(())
     }
 
     fn property_mut(
@@ -1064,6 +1182,11 @@ impl<H: HeapHost> Heap<H> {
         for slot in self.slots()? {
             let record = match slot.0 {
                 Entry::Empty => return Err(Fault::InvalidState.into()),
+                // TODO(anp) Encode live parameter references when restore validates aliases.
+                Entry::Parameter(_)
+                | Entry::Property(Property {
+                    parameter: Some(_), ..
+                }) => return Err(Fault::Unsupported.into()),
                 Entry::Root(root) => Record::Root(root),
                 Entry::String { end, .. } => Record::String { end },
                 Entry::Symbol(id) => Record::Symbol(id),
@@ -1236,6 +1359,7 @@ impl<H: HeapHost> Heap<H> {
                         key,
                         descriptor,
                         previous,
+                        parameter: None,
                     })
                 }
             };
@@ -1267,7 +1391,7 @@ impl<H: HeapHost> Heap<H> {
                     }
                     self.check_descriptor(d)?;
                 }
-                Entry::Empty => return Err(SnapshotError::Invalid),
+                Entry::Empty | Entry::Parameter(_) => return Err(SnapshotError::Invalid),
                 Entry::Root(None)
                 | Entry::String { .. }
                 | Entry::Symbol(_)
@@ -1430,6 +1554,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Segments { .. }
             | ObjectKind::SegmentIterator { .. }
             | ObjectKind::RawJson
+            | ObjectKind::Arguments { .. }
             | ObjectKind::Promise(_)
             | ObjectKind::PromiseFunction(_) => return Err(SnapshotError::Invalid),
         }
@@ -1736,9 +1861,8 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         self.heap.check_value(value)?;
         *current = value;
         self.heap.floor = self.floor;
-        let property = self.heap.property_mut(id, index)?;
-        budget.check(host)?;
-        property.descriptor = Some(descriptor);
+        self.heap
+            .update_property(host, budget, id, index, descriptor)?;
         self.commit();
         Ok(())
     }
@@ -1830,6 +1954,7 @@ impl<H: HeapHost> GlobalBatch<'_, H> {
             owner: self.id,
             key,
             descriptor: Some(descriptor),
+            parameter: None,
             previous: self.global.last,
         };
         self.global.last = Some(self.batch.push(host, budget, Entry::Property(property))?);
@@ -1880,6 +2005,7 @@ enum Entry {
     RegisteredSymbol(StringId),
     Object(Object),
     Property(Property),
+    Parameter(Value),
 }
 
 #[derive(Clone, Copy)]
@@ -1895,6 +2021,7 @@ struct Property {
     owner: ObjectId,
     key: PropertyKey,
     descriptor: Option<Descriptor>,
+    parameter: Option<ParameterId>,
     previous: Option<u32>,
 }
 
@@ -1995,23 +2122,28 @@ impl<H: HeapHost> Heap<H> {
         let mut next = object.last;
         while let Some(index) = next {
             budget.charge(host, Resource::Fuel, 2)?;
-            let Entry::Property(property) = slots.get(offset(index)?).ok_or(Fault::InvalidState)?.0
+            let Entry::Property(mut property) =
+                slots.get(offset(index)?).ok_or(Fault::InvalidState)?.0
             else {
                 return Err(Fault::InvalidState);
             };
+            property.materialize(slots)?;
             next = property.previous_for(id, index)?;
         }
         budget.check(host)?;
-        // Commit in the same storage view. No links or slot kinds change
+        // Commit in the same storage view. No list links or slot kinds change
         // during this pass, and no host calls occur after the first write.
         let frozen = level == Integrity::Frozen;
         let mut next = object.last;
         while let Some(index) = next {
-            let Entry::Property(property) =
-                &mut slots.get_mut(offset(index)?).ok_or(Fault::InvalidState)?.0
-            else {
+            let pos = offset(index)?;
+            let Entry::Property(mut property) = slots.get(pos).ok_or(Fault::InvalidState)?.0 else {
                 return Err(Fault::InvalidState);
             };
+            if frozen {
+                property.materialize(slots)?;
+                property.parameter = None;
+            }
             if let Some(descriptor) = &mut property.descriptor {
                 descriptor.configurable = false;
                 if frozen && let Kind::Data { writable, .. } = &mut descriptor.kind {
@@ -2019,6 +2151,7 @@ impl<H: HeapHost> Heap<H> {
                 }
             }
             next = property.previous;
+            slots.get_mut(pos).ok_or(Fault::InvalidState)?.0 = Entry::Property(property);
         }
         object.extensible = false;
         if frozen && let ObjectKind::Array { writable, .. } = &mut object.kind {
@@ -2030,6 +2163,25 @@ impl<H: HeapHost> Heap<H> {
 }
 
 impl Property {
+    /// Linked data properties read their live environment value.
+    fn materialize<E>(&mut self, slots: &[HeapSlot]) -> Result<(), Fault<E>> {
+        if let Some(id) = self.parameter {
+            let Some(Descriptor {
+                kind:
+                    Kind::Data {
+                        value,
+                        writable: true,
+                    },
+                ..
+            }) = &mut self.descriptor
+            else {
+                return Err(Fault::InvalidState);
+            };
+            *value = parameter(slots, id)?;
+        }
+        Ok(())
+    }
+
     fn array_index<E>(&self, slots: &[HeapSlot], units: &[u16]) -> Result<Option<u32>, Fault<E>> {
         let PropertyKey::String(id) = self.key else {
             return Ok(None);
@@ -2052,6 +2204,13 @@ impl Property {
         }
         Ok(self.previous)
     }
+}
+
+fn parameter<E>(slots: &[HeapSlot], id: ParameterId) -> Result<Value, Fault<E>> {
+    let Some(HeapSlot(Entry::Parameter(value))) = slots.get(offset(id.index())?) else {
+        return Err(Fault::InvalidState);
+    };
+    Ok(*value)
 }
 
 /// Meter and copy a bounded prefix into pre-reserved, unpublished storage.
