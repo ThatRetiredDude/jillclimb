@@ -18,6 +18,14 @@ fn instructions(source: &str) -> Vec<Instruction> {
         .collect()
 }
 
+fn execute(source: &str) -> Value {
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy))
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+    run(Realm::new(&Local, &policy).execute(&program))
+        .unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
 /// The temporary lexical scope precedes iterator acquisition. Step and
 /// value retrieval precede the region which closes on a binding/body throw.
 #[test]
@@ -83,18 +91,7 @@ fn enumeration() {
             .iter()
             .any(|op| matches!(op, Instruction::Call { .. } | Instruction::Handler { .. }))
     );
-    let policy = Policy::default();
-    let program = run(compile(
-        &Local,
-        "1;for (x in null) throw 1;",
-        CompileOptions::default(),
-        &policy,
-    ))
-    .unwrap();
-    assert_eq!(
-        run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
-        Value::Undefined
-    );
+    assert_eq!(execute("1;for (x in null) throw 1;"), Value::Undefined);
 }
 
 /// The assignment target of a for-of loop is evaluated and written inside
@@ -147,4 +144,79 @@ fn nested_transfers() {
             .count(),
         3
     );
+}
+
+/// Destructured names are uninitialized while evaluating the input.
+/// Nullish enumeration skips the assignment target but still runs Annex B
+/// initializers before testing the source.
+#[test]
+fn binding_head_effects() {
+    for (source, expected) in [
+        (
+            "let x=null,n=1;try{for(const { a: x } in x);}catch{n+=2;}n",
+            3.0,
+        ),
+        ("let n=0;for(var k=++n in null)throw 1;k+n", 2.0),
+        ("let n=1,o;for(o[n++] in null)throw 2;n", 1.0),
+        ("let x=1;try{for({ a: x } of null);}catch{x=4;}x", 4.0),
+    ] {
+        assert_eq!(execute(source), Value::Number(expected), "{source}");
+    }
+}
+
+/// A native guest iterator supplies each lexical pattern with its own value.
+#[test]
+fn segment_iterator() {
+    let source = "
+        let x = 4, s = 0;
+        for (const { index: i, segment: x } of new Intl.Segmenter().segment('abc')) {
+            s = 10 * s + (i + 1);
+        }
+        s + x;
+    ";
+    assert_eq!(execute(source), Value::Number(127.0));
+}
+
+/// The iterator's next method doubles as an observable return method.
+/// Breaking must advance it exactly once. Continuing locally must not.
+#[test]
+fn closing_effects() {
+    let setup = "let it = new Intl.Segmenter().segment('abcd')[Symbol.iterator]();";
+    for (source, expected) in [
+        (
+            "it.return=it.next;for(let x of it)break;it.next().value.index",
+            2.0,
+        ),
+        (
+            "A:for(const x of it){it.return=it.next;if(x.index===0)continue A;break A;}it.next().value.index",
+            3.0,
+        ),
+        (
+            "let n=0;it.return=1;for(const x of it){it.next=null;n++;}n",
+            4.0,
+        ),
+        (
+            "let n=0;it.return=1;try{for(const x of it)break;}catch{n=1;}n",
+            1.0,
+        ),
+        (
+            "it.return=1;try{for(const x of it)throw 73;}catch(e){e;}",
+            73.0,
+        ),
+        (
+            "it.return=it.next;try{for(const { absent: { x } } of it);}catch{}it.next().value.index",
+            2.0,
+        ),
+        (
+            "it.return=it.next;it.next=1;try{for(const x of it);}catch{}it.return().value.index",
+            0.0,
+        ),
+        (
+            "it.return=it.next;let n=0;A:for(let i=0;i<2;++i) for(const x of it){try{n+=x.index;continue A;}finally{n++;}}n",
+            4.0,
+        ),
+    ] {
+        let source = format!("{setup}{source}");
+        assert_eq!(execute(&source), Value::Number(expected), "{source}");
+    }
 }

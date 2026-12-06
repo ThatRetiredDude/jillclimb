@@ -3,10 +3,8 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use bytecode::{
-    CodeHost, Condition, Constant, ConstantId, Declaration, Instruction, Register, Target,
-};
-use lower_core::{Cleanup, Pass, Slot, Task};
+use bytecode::{CodeHost, Condition, Constant, Declaration, Instruction, Register, Target};
+use lower_core::{Cleanup, Pass, PatternMode, Slot, Task};
 use lower_iterator::Protocol;
 use policy::Fault;
 use syntax::{Id, Kind, Node};
@@ -14,11 +12,11 @@ use syntax::{Id, Kind, Node};
 /// The loop head and body awaiting evaluation of the right-hand side.
 #[derive(Clone, Copy, Debug)]
 pub struct Head {
+    target: Id,
     binding: Binding,
     rhs: Id,
     body: Id,
     of: bool,
-    strict: bool,
 }
 
 impl Head {
@@ -28,57 +26,47 @@ impl Head {
         F: Slot<Task>,
     {
         let first = node.first_child.ok_or(Fault::InvalidState)?;
-        let rhs = pass.node(first)?.next.ok_or(Fault::InvalidState)?;
+        let lhs = pass.node(first)?;
+        let rhs = lhs.next.ok_or(Fault::InvalidState)?;
         let body = pass.node(rhs)?.next.ok_or(Fault::InvalidState)?;
-        let lhs = pass.ungroup(first)?;
-        let lhs = pass.take(lhs)?;
         let of = node.kind == Kind::ForOf;
-        let binding = if matches!(lhs.kind, Kind::Var | Kind::Let | Kind::Const) {
+        let (target, binding) = if matches!(lhs.kind, Kind::Var | Kind::Let | Kind::Const) {
+            pass.take(first)?;
             let item = pass.take(lhs.first_child.ok_or(Fault::InvalidState)?)?;
             if item.kind != Kind::Binding || item.next.is_some() {
                 return Err(Fault::InvalidState);
             }
-            let target = pass.take(item.first_child.ok_or(Fault::InvalidState)?)?;
-            // TODO(anp) lower destructuring once binding initialization is shared.
-            if target.kind != Kind::BindingIdentifier {
-                return Err(Fault::Unsupported);
-            }
-            let name = pass.name(target)?;
-            if target.next.is_some() && (of || node.strict || lhs.kind != Kind::Var) {
-                return Err(Fault::InvalidState);
-            }
-            if lhs.kind == Kind::Var {
-                Binding::Name {
-                    name,
-                    initializer: target.next,
+            let id = item.first_child.ok_or(Fault::InvalidState)?;
+            let target = pass.node(id)?;
+            let binding = if let Some(init) = target.next {
+                if of
+                    || node.strict
+                    || lhs.kind != Kind::Var
+                    || target.kind != Kind::BindingIdentifier
+                {
+                    return Err(Fault::InvalidState);
                 }
+                Binding::Initializer(init)
+            } else if lhs.kind == Kind::Let {
+                Binding::Lexical(Declaration::Let)
+            } else if lhs.kind == Kind::Const {
+                Binding::Lexical(Declaration::Const)
             } else {
-                let kind = if lhs.kind == Kind::Let {
-                    Declaration::Let
-                } else {
-                    Declaration::Const
-                };
-                Binding::Lexical { name, kind }
-            }
-        } else if lhs.kind == Kind::Identifier {
-            Binding::Name {
-                name: pass.name(lhs)?,
-                initializer: None,
-            }
-        } else if lhs.kind == Kind::Member {
-            let base = lhs.first_child.ok_or(Fault::InvalidState)?;
-            let key = pass.node(base)?.next.ok_or(Fault::InvalidState)?;
-            Binding::Member { base, key }
-        } else {
-            // TODO(anp) handle assignment patterns and using declarations.
+                Binding::Assign
+            };
+            (id, binding)
+        } else if matches!(lhs.kind, Kind::Using | Kind::AwaitUsing) {
+            // TODO(anp) dispose each iteration's resources before closing the iterator.
             return Err(Fault::Unsupported);
+        } else {
+            (first, Binding::Assign)
         };
         Ok(Self {
+            target,
             binding,
             rhs,
             body,
             of,
-            strict: node.strict,
         })
     }
 
@@ -90,20 +78,14 @@ impl Head {
         F: Slot<Task>,
     {
         let object = pass.after(dst)?;
-        if let Binding::Lexical { name, .. } = self.binding {
+        if matches!(self.binding, Binding::Lexical(_)) {
             pass.emit(Instruction::EnterScope)?;
-            pass.emit(Instruction::Declare {
-                name,
-                kind: Declaration::Let,
-            })?;
+            lower_pattern::declare(pass, self.target, Declaration::Let)?;
             pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
         }
         pass.push(object, Task::Node(self.rhs))?;
-        if let Binding::Name {
-            name,
-            initializer: Some(init),
-        } = self.binding
-        {
+        if let Binding::Initializer(init) = self.binding {
+            let name = pass.name(pass.node(self.target)?)?;
             // Annex B.3.5 runs the sloppy var initializer before the RHS.
             pass.push(
                 dst,
@@ -205,41 +187,16 @@ impl Head {
         F: Slot<Task>,
     {
         let regs = Registers::new(pass, dst)?;
-        match self.binding {
-            Binding::Lexical { name, kind } => {
-                pass.emit(Instruction::EnterScope)?;
-                pass.emit(Instruction::Declare { name, kind })?;
-                pass.emit(Instruction::Initialize {
-                    name,
-                    src: regs.value,
-                })?;
-                pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
-            }
-            Binding::Name { name, .. } => {
-                pass.emit(Instruction::StoreName {
-                    name,
-                    src: regs.value,
-                    strict: self.strict,
-                })?;
-            }
-            Binding::Member { base, key } => {
-                let object = regs.callee;
-                let property = pass.after(object)?;
-                pass.push(regs.body, Task::Node(self.body))?;
-                pass.push(
-                    dst,
-                    Task::Emit(Instruction::SetProperty {
-                        object,
-                        key: property,
-                        value: regs.value,
-                        strict: self.strict,
-                    }),
-                )?;
-                pass.push(property, Task::Node(key))?;
-                return pass.push(object, Task::Node(base));
-            }
-        }
-        pass.push(regs.body, Task::Node(self.body))
+        let mode = if let Binding::Lexical(kind) = self.binding {
+            pass.emit(Instruction::EnterScope)?;
+            lower_pattern::declare(pass, self.target, kind)?;
+            pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+            PatternMode::Initialize
+        } else {
+            PatternMode::Assign
+        };
+        pass.push(regs.body, Task::Node(self.body))?;
+        pass.push(regs.value, Task::Pattern(self.target, mode))
     }
 }
 
@@ -314,18 +271,9 @@ impl Tail {
 
 #[derive(Clone, Copy, Debug)]
 enum Binding {
-    Name {
-        name: ConstantId,
-        initializer: Option<Id>,
-    },
-    Lexical {
-        name: ConstantId,
-        kind: Declaration,
-    },
-    Member {
-        base: Id,
-        key: Id,
-    },
+    Assign,
+    Initializer(Id),
+    Lexical(Declaration),
 }
 
 struct Registers {
