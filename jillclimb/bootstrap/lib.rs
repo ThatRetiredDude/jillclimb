@@ -432,6 +432,7 @@ impl<'a, H: HeapHost> Installer<'a, H> {
                 }
                 method(value).into()
             }
+            Role::ConstructorWithoutPrototype { .. } => method(value).into(),
             Role::Method => {
                 let descriptor = if builtin == Builtin::Function(FunctionMethod::HasInstance) {
                     fixed(value)

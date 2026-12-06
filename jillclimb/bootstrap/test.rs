@@ -6,7 +6,9 @@ use bootstrap::{Pristine, guest_error, initialize};
 use call::ErrorKind;
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{ArrayMethod, Builtin, FunctionMethod, Intrinsic, Key, WellKnownSymbol};
+use intrinsic::{
+    ArrayMethod, Builtin, FunctionMethod, Intrinsic, Key, ProxyMethod, WellKnownSymbol,
+};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, Value};
@@ -543,4 +545,47 @@ fn async_iteration() {
     );
     assert!(heap.delete(&Local, &mut budget, promise, key).unwrap());
     assert_eq!(heap.intrinsic(Intrinsic::PromiseResolve).unwrap(), resolve);
+}
+
+/// Proxy has no own prototype. The original internal methods remain
+/// available after the guest deletes every property of Reflect.
+#[test]
+fn proxy_methods() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    for method in [ProxyMethod::Constructor, ProxyMethod::Revocable] {
+        let builtin = Builtin::Proxy(method);
+        let def = builtin.definition();
+        let desc = own(&heap, &mut budget, def.owner, def.key);
+        assert!(desc.configurable && matches!(desc.kind, Kind::Data { writable: true, .. }));
+        let id = object(desc);
+        assert_eq!(heap.kind(id).unwrap(), ObjectKind::Builtin(builtin));
+        assert_eq!(builtin.is_constructor(), method == ProxyMethod::Constructor);
+        assert_eq!(def.length, 2);
+        assert!(
+            heap.own_units(&Local, &mut budget, id, &b"prototype".map(u16::from))
+                .unwrap()
+                .is_none()
+        );
+    }
+    let reflect = heap.intrinsic(Intrinsic::Reflect).unwrap();
+    let mut count = 0;
+    for &builtin in Builtin::ALL {
+        if !matches!(builtin, Builtin::Reflect(_)) {
+            continue;
+        }
+        let prop = key(&heap, &mut budget, builtin.definition().key);
+        let id = object(
+            heap.own(&Local, &mut budget, reflect, prop)
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(heap.delete(&Local, &mut budget, reflect, prop).unwrap());
+        if let Some(original) = builtin.original() {
+            assert_eq!(heap.intrinsic(original).unwrap(), id);
+            assert_eq!(heap.kind(id).unwrap(), ObjectKind::Builtin(builtin));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 11);
 }

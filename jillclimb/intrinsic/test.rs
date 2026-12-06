@@ -47,6 +47,10 @@ fn method_identity() {
             assert!(!prototypes.contains(&prototype));
             constructors.push(function);
             prototypes.push(prototype);
+        } else if let Role::ConstructorWithoutPrototype { function } = definition.role {
+            assert!(method.is_constructor());
+            assert!(!constructors.contains(&function));
+            constructors.push(function);
         } else {
             assert!(!method.is_constructor());
         }

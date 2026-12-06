@@ -94,14 +94,21 @@ macro_rules! builtins {
             }
 
             pub const fn is_constructor(self) -> bool {
-                matches!(self.definition().role, Role::Constructor { .. })
+                matches!(
+                    self.definition().role,
+                    Role::Constructor { .. } | Role::ConstructorWithoutPrototype { .. }
+                )
             }
 
             /// Realm creation and snapshot restore agree on the unchanging
             /// identities of function objects held in the original-object table.
             pub const fn original(self) -> Option<Intrinsic> {
+                if let Self::Reflect(method) = self {
+                    return method.original();
+                }
                 match self.definition().role {
-                    Role::Constructor { function, .. } => Some(function),
+                    Role::Constructor { function, .. }
+                    | Role::ConstructorWithoutPrototype { function } => Some(function),
                     Role::FunctionPrototype => Some(Intrinsic::FunctionPrototype),
                     Role::ThrowTypeError => Some(Intrinsic::ThrowTypeError),
                     Role::Method if matches!(self, Self::Array(ArrayMethod::Values)) => {
@@ -155,6 +162,10 @@ macro_rules! builtins {
         (Role::Constructor { function: Intrinsic::$constructor, prototype: Intrinsic::$prototype },
          Key::String($name), $name)
     };
+    (@member $name:literal, $constructor:ident) => {
+        (Role::ConstructorWithoutPrototype { function: Intrinsic::$constructor },
+         Key::String($name), $name)
+    };
     (@member prototype) => {
         (Role::FunctionPrototype, Key::String("prototype"), "")
     };
@@ -177,6 +188,9 @@ pub enum Role {
     Constructor {
         function: Intrinsic,
         prototype: Intrinsic,
+    },
+    ConstructorWithoutPrototype {
+        function: Intrinsic,
     },
     Method,
     Getter,
@@ -322,6 +336,18 @@ intrinsics! {
     127 AsyncIteratorPrototype => ObjectPrototype;
     128 AsyncFromSyncIteratorPrototype => AsyncIteratorPrototype;
     129 PromiseResolve => FunctionPrototype;
+    130 Proxy => FunctionPrototype;
+    131 ReflectDefineProperty => FunctionPrototype;
+    132 ReflectDeleteProperty => FunctionPrototype;
+    133 ReflectGet => FunctionPrototype;
+    134 ReflectGetOwnPropertyDescriptor => FunctionPrototype;
+    135 ReflectGetPrototypeOf => FunctionPrototype;
+    136 ReflectHas => FunctionPrototype;
+    137 ReflectIsExtensible => FunctionPrototype;
+    138 ReflectOwnKeys => FunctionPrototype;
+    139 ReflectPreventExtensions => FunctionPrototype;
+    140 ReflectSet => FunctionPrototype;
+    141 ReflectSetPrototypeOf => FunctionPrototype;
 }
 
 symbols! {
@@ -805,6 +831,14 @@ builtins! {
             1603 EncodeUriComponent(1, "encodeURIComponent");
             1604 Escape(1, "escape");
             1605 Unescape(1, "unescape");
+        }
+    }
+    Proxy(ProxyMethod) {
+        Global {
+            3800 Constructor(2, "Proxy", Proxy);
+        }
+        Proxy {
+            3801 Revocable(2, "revocable");
         }
     }
     Reflect(ReflectMethod) {
@@ -1406,5 +1440,26 @@ builtins! {
             3703 Return(0, "return");
             3704 Throw(0, "throw");
         }
+    }
+}
+
+impl ReflectMethod {
+    /// Internal methods on nested proxies run on the guest frame stack.
+    /// Their dispatch must survive changes to the global Reflect object.
+    const fn original(self) -> Option<Intrinsic> {
+        Some(match self {
+            Self::Apply | Self::Construct => return None,
+            Self::DefineProperty => Intrinsic::ReflectDefineProperty,
+            Self::DeleteProperty => Intrinsic::ReflectDeleteProperty,
+            Self::Get => Intrinsic::ReflectGet,
+            Self::GetOwnPropertyDescriptor => Intrinsic::ReflectGetOwnPropertyDescriptor,
+            Self::GetPrototypeOf => Intrinsic::ReflectGetPrototypeOf,
+            Self::Has => Intrinsic::ReflectHas,
+            Self::IsExtensible => Intrinsic::ReflectIsExtensible,
+            Self::OwnKeys => Intrinsic::ReflectOwnKeys,
+            Self::PreventExtensions => Intrinsic::ReflectPreventExtensions,
+            Self::Set => Intrinsic::ReflectSet,
+            Self::SetPrototypeOf => Intrinsic::ReflectSetPrototypeOf,
+        })
     }
 }
