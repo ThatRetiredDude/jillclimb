@@ -8,7 +8,7 @@ use array_like::{array_from_list, list_capacity};
 use call::CallStep::Complete;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use descriptor_value::from_descriptor;
-use heap::{Heap, HeapHost, Keys, ObjectKind, snapshot_keys};
+use heap::{Heap, HeapHost, Keys, ObjectKind, PropertyRead, snapshot_keys};
 use intrinsic::{Intrinsic, ReflectMethod};
 use key_list::{Array, as_value};
 use key_scope::KeyScope;
@@ -30,7 +30,8 @@ pub enum Properties {
 }
 
 impl Properties {
-    const fn names_only(self) -> bool {
+    /// These operations never invoke `[[GetOwnProperty]]`.
+    const fn keys_only(self) -> bool {
         matches!(self, Self::Names | Self::Symbols | Self::AllKeys)
     }
 
@@ -215,7 +216,7 @@ impl Scan {
             if !self.selection.includes(key, true) {
                 continue;
             }
-            if self.selection.names_only() {
+            if self.selection.keys_only() {
                 // These operations do not check whether the property exists.
                 self.stage(host, budget, heap, Descriptor::data(Value::Undefined))?;
                 continue;
@@ -436,14 +437,18 @@ where
     let mut result = Output::new(host, budget, &mut batch, selection)?;
     let mut cursor = batch.own_keys(host, budget, object)?;
     while let Some(key) = cursor.next(host, budget, &mut batch)? {
-        // A namespace lists export names even before their bindings are
-        // initialized. None of these three queries consults a descriptor.
-        let descriptor = if selection.names_only() {
+        if !selection.includes(key, true) {
+            continue;
+        }
+        let descriptor = if selection.keys_only() {
+            // Namespace keys exist even before their bindings initialize.
             Descriptor::data(Value::Undefined)
         } else {
-            batch
-                .own(host, budget, object, key)?
-                .ok_or(Fault::InvalidState)?
+            match batch.read_own(host, budget, object, key)? {
+                PropertyRead::Present(desc) => desc,
+                PropertyRead::Uninitialized => return Ok(BuiltinStep::Error(ErrorKind::Reference)),
+                PropertyRead::Absent => return Err(Fault::InvalidState),
+            }
         };
         if !selection.includes(key, descriptor.enumerable) {
             continue;

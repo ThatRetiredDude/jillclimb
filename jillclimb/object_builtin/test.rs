@@ -541,6 +541,71 @@ fn ordered_own_properties() {
     );
 }
 
+/// Name-only queries retain the lexicographic order of uninitialized
+/// exports. An operation that needs their descriptors throws atomically.
+#[test]
+fn namespace_keys() {
+    let mut r = Realm::new();
+    let object = ready(r.heap.create_namespace(&Local, &mut r.budget, 0)).unwrap();
+    let target = Value::Object(object);
+    let ten = r.text("10");
+    let two = r.text("2");
+    let tag = Value::Symbol(r.heap.well_known(WellKnownSymbol::ToStringTag).unwrap());
+    ready(r.heap.reserve(&Local, &mut r.budget, 3, 0)).unwrap();
+    let mut batch = r.heap.batch();
+    let cell = batch.create_export(&Local, &mut r.budget, 1, None).unwrap();
+    batch.commit();
+    for name in [two, ten] {
+        let Value::String(id) = name else { panic!() };
+        r.heap
+            .prepend_export(
+                &Local,
+                &mut r.budget,
+                object,
+                id,
+                heap::NamespaceTarget::Cell(cell),
+            )
+            .unwrap();
+    }
+    for (selection, expected) in [
+        (Properties::AllKeys, &[ten, two, tag][..]),
+        (Properties::Names, &[ten, two][..]),
+        (Properties::Symbols, &[tag][..]),
+    ] {
+        let Return(array) = ready(own_properties(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            target,
+            selection,
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(r.items(array), expected);
+    }
+    let slots = r.heap.slot_count().unwrap();
+    for selection in [
+        Properties::Keys,
+        Properties::Descriptors,
+        Properties::Entries,
+        Properties::Values,
+    ] {
+        assert_eq!(
+            ready(own_properties(
+                &Local,
+                &mut r.budget,
+                &mut r.heap,
+                target,
+                selection
+            ))
+            .unwrap(),
+            BuiltinStep::Error(ErrorKind::Reference)
+        );
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+    }
+}
+
 /// String wrappers enumerate individual UTF-16 units, including lone
 /// surrogates. Their non-enumerable length only appears among all names.
 #[test]
