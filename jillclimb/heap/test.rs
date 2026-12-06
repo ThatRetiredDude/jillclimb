@@ -752,6 +752,182 @@ fn failed_growth() {
     }
 }
 
+/// Nested operations retain the original keys and partial descriptors
+/// across guest mutations. Expired cursors and out-of-order release fail.
+#[test]
+fn nested_key_snapshots() {
+    let host = Provider::default();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    finish(heap.reserve(&host, &mut budget, 12, 0)).unwrap();
+    let object = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let numeric = PropertyKey::String(heap.intern_index(&host, &mut budget, 1).unwrap());
+    let id = heap.create_symbol(&host, &mut budget, None).unwrap();
+    let symbol = PropertyKey::Symbol(id);
+    for key in [symbol, numeric] {
+        assert!(
+            heap.define(
+                &host,
+                &mut budget,
+                object,
+                key,
+                Descriptor::data(Value::Null).into()
+            )
+            .unwrap()
+        );
+    }
+    let bytes = budget.used(Resource::MemoryBytes);
+    let mut outer = finish(heap::snapshot_keys(
+        &host,
+        &mut budget,
+        &mut heap,
+        object,
+        &[],
+    ))
+    .unwrap();
+    assert!(heap.has_work());
+    let mut data = Packet::default();
+    let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+    assert!(matches!(
+        heap.write_snapshot(&mut out),
+        Err(SnapshotError::Busy)
+    ));
+    assert!(matches!(
+        finish(heap.duplicate(&host, &mut budget)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(
+        outer.next(&host, &mut budget, &heap).unwrap(),
+        Some(numeric)
+    );
+    outer
+        .stage(
+            &host,
+            &mut budget,
+            &mut heap,
+            Partial::value(Value::Number(17.0)),
+        )
+        .unwrap();
+    let mut inner = finish(heap::snapshot_keys(
+        &host,
+        &mut budget,
+        &mut heap,
+        object,
+        &[Value::Symbol(id)],
+    ))
+    .unwrap();
+    assert_eq!(
+        outer.release(&mut budget, &mut heap),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        inner.next(&host, &mut budget, &heap).unwrap(),
+        Some(numeric)
+    );
+    assert_eq!(inner.next(&host, &mut budget, &heap).unwrap(), None);
+    inner.release(&mut budget, &mut heap).unwrap();
+    assert!(heap.delete(&host, &mut budget, object, symbol).unwrap());
+    let another = finish(heap::snapshot_keys(
+        &host,
+        &mut budget,
+        &mut heap,
+        object,
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(
+        inner.release(&mut budget, &mut heap),
+        Err(Fault::InvalidState)
+    );
+    another.release(&mut budget, &mut heap).unwrap();
+    assert_eq!(outer.next(&host, &mut budget, &heap).unwrap(), Some(symbol));
+    assert_eq!(outer.next(&host, &mut budget, &heap).unwrap(), None);
+    outer.rewind();
+    assert_eq!(
+        outer.next(&host, &mut budget, &heap).unwrap(),
+        Some(numeric)
+    );
+    let update = outer.staged(&heap).unwrap().unwrap();
+    assert!(update.enumerable.is_none());
+    assert!(matches!(
+        update.change,
+        property::Change::Data {
+            value: Some(Value::Number(17.0)),
+            writable: None
+        }
+    ));
+    outer.release(&mut budget, &mut heap).unwrap();
+    assert!(!heap.has_work());
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+}
+
+/// A failed or cancelled scratch or virtual-key allocation never publishes
+/// a frame or a partial reservation, including with optional quotas off.
+#[test]
+fn failed_key_snapshots() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for slots in [true, false] {
+            let host = Provider::default();
+            let mut heap = Heap::new();
+            let mut budget = Budget::new(&policy);
+            finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+            let id = heap.intern(&host, &mut budget, &[0xd800]).unwrap();
+            let object = heap
+                .create_object(&host, &mut budget, ObjectKind::String(id), None)
+                .unwrap();
+            let bytes = budget.used(Resource::MemoryBytes);
+            let target = if slots { &host.slots } else { &host.units };
+            for request in [
+                Request::Refuse,
+                Request::Short,
+                Request::Long,
+                Request::Delay,
+            ] {
+                target.set(request);
+                {
+                    let mut task = pin!(heap::snapshot_keys(
+                        &host,
+                        &mut budget,
+                        &mut heap,
+                        object,
+                        &[]
+                    ));
+                    let result = task.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                    match request {
+                        Request::Ready => panic!(),
+                        Request::Refuse => {
+                            assert!(matches!(result, Poll::Ready(Err(Fault::Host(_)))))
+                        }
+                        Request::Short | Request::Long => {
+                            assert!(matches!(result, Poll::Ready(Err(Fault::Capacity))))
+                        }
+                        Request::Delay => assert!(result.is_pending()),
+                    }
+                }
+                assert!(!heap.has_work());
+                assert_eq!(host.live.get(), 1);
+                assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+            }
+            target.set(Request::Ready);
+            let frame = finish(heap::snapshot_keys(
+                &host,
+                &mut budget,
+                &mut heap,
+                object,
+                &[],
+            ))
+            .unwrap();
+            host.cancelled.set(true);
+            assert!(budget.check(&host).is_err());
+            frame.release(&mut budget, &mut heap).unwrap();
+            assert!(!heap.has_work());
+        }
+    }
+}
+
 /// Both suspension points remain cancellable with quotas disabled.
 #[test]
 fn cancelled_growth() {

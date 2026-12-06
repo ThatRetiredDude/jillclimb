@@ -4,6 +4,7 @@
 #![no_std]
 
 use core::ops::{Deref, DerefMut};
+use core::pin::pin;
 
 use heap_record::Record;
 use intrinsic::{Builtin, Intrinsic, WellKnownSymbol};
@@ -36,6 +37,7 @@ pub trait HeapHost: Host {
 pub struct Heap<H: HeapHost> {
     slots: Option<H::HeapSlots>,
     units: Option<H::StringUnits>,
+    work: Work<H::HeapSlots>,
     cursor: Cursor,
     floor: Option<usize>,
 }
@@ -60,6 +62,7 @@ impl<H: HeapHost> Heap<H> {
         Self {
             slots: None,
             units: None,
+            work: Work::new(),
             cursor: Cursor {
                 slots: 0,
                 replacements: 0,
@@ -124,11 +127,16 @@ impl<H: HeapHost> Heap<H> {
         Ok(())
     }
 
+    /// Transient property lists can only exist inside an evaluation.
+    pub const fn has_work(&self) -> bool {
+        self.work.active != 0
+    }
+
     /// Copy a trusted, pristine intrinsic graph into fresh host storage.
     /// Expose this only on a sealed template. The template owner must also
     /// account for the original bootstrap work using the receiving policy.
     pub async fn duplicate(&self, host: &H, budget: &mut Budget) -> Result<Self, Fault<H::Error>> {
-        if self.floor.is_some() {
+        if self.floor.is_some() || self.has_work() {
             return Err(Fault::InvalidState);
         }
         let slots = self.slots.as_ref().map_or(0, |s| s.as_ref().len());
@@ -142,6 +150,7 @@ impl<H: HeapHost> Heap<H> {
         Ok(Self {
             slots: fresh.slots,
             units: fresh.units,
+            work: Work::new(),
             cursor: self.cursor,
             floor: None,
         })
@@ -341,6 +350,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
             | Entry::BoundArgument(_)
+            | Entry::Pending(..)
             | Entry::Root(_)
             | Entry::Template { .. }
             | Entry::String { .. }
@@ -390,6 +400,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
             | Entry::BoundArgument(_)
+            | Entry::Pending(..)
             | Entry::Root(_)
             | Entry::Template { .. }
             | Entry::String { .. }
@@ -1296,7 +1307,7 @@ impl<H: HeapHost> Heap<H> {
     where
         W: Writer,
     {
-        if self.floor.is_some() {
+        if self.floor.is_some() || self.has_work() {
             return Err(SnapshotError::Busy);
         }
         // TODO(anp) Preserve template sites once restore checks them against retained code.
@@ -1312,7 +1323,9 @@ impl<H: HeapHost> Heap<H> {
         }
         for slot in self.slots()? {
             let record = match slot.0 {
-                Entry::Empty | Entry::Template { .. } => return Err(Fault::InvalidState.into()),
+                Entry::Empty | Entry::Pending(..) | Entry::Template { .. } => {
+                    return Err(Fault::InvalidState.into());
+                }
                 // TODO(anp) Encode live parameter references when restore validates aliases.
                 Entry::Parameter(_)
                 | Entry::Property(Property {
@@ -1577,7 +1590,10 @@ impl<H: HeapHost> Heap<H> {
                     }
                     self.check_descriptor(d)?;
                 }
-                Entry::Empty | Entry::Parameter(_) | Entry::Template { .. } => {
+                Entry::Empty
+                | Entry::Pending(..)
+                | Entry::Parameter(_)
+                | Entry::Template { .. } => {
                     return Err(SnapshotError::Invalid);
                 }
                 Entry::Root(None)
@@ -1896,6 +1912,145 @@ pub struct HeapSlot(Entry);
 pub struct TemplateSite {
     pub program: u32,
     pub target: u32,
+}
+
+// This separate buffer never forms part of the guest object graph.
+struct Work<S> {
+    slots: Option<S>,
+    capacity: usize,
+    used: usize,
+    serial: u64,
+    active: u64,
+}
+
+impl<S> Work<S> {
+    const fn new() -> Self {
+        Self {
+            slots: None,
+            capacity: 0,
+            used: 0,
+            serial: 0,
+            active: 0,
+        }
+    }
+}
+
+/// Frame-local ordered keys. Only the innermost live frame can be read
+/// or released. The serial prevents access through an expired copy.
+#[derive(Clone, Copy, Debug)]
+pub struct Keys {
+    start: usize,
+    next: usize,
+    serial: u64,
+    parent: u64,
+}
+
+impl Keys {
+    const fn check<H>(&self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if self.serial != heap.work.active || self.next > heap.work.used {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
+    /// The caller must re-read the descriptor after every guest effect.
+    pub fn next<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+    ) -> Result<Option<PropertyKey>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
+        self.check(heap)?;
+        if self.next == heap.work.used {
+            return Ok(None);
+        }
+        let slots = heap.work.slots.as_ref().ok_or(Fault::InvalidState)?;
+        let slot = slots.as_ref().get(self.next).ok_or(Fault::Capacity)?;
+        let Entry::Pending(key, _) = slot.0 else {
+            return Err(Fault::InvalidState);
+        };
+        budget.check(host)?;
+        self.next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(Some(key))
+    }
+
+    /// Preserve a converted partial descriptor before any definition.
+    pub fn stage<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        update: Partial,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.check(heap)?;
+        if self.next == self.start || heap.floor.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        let index = self.next.checked_sub(1).ok_or(Fault::InvalidState)?;
+        let slots = heap.work.slots.as_mut().ok_or(Fault::InvalidState)?;
+        let slot = slots.as_mut().get_mut(index).ok_or(Fault::Capacity)?;
+        let Entry::Pending(_, pending) = &mut slot.0 else {
+            return Err(Fault::InvalidState);
+        };
+        if pending.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        budget.charge(host, Resource::Fuel, 1)?;
+        *pending = Some(update);
+        Ok(())
+    }
+
+    pub const fn rewind(&mut self) {
+        self.next = self.start;
+    }
+
+    /// Skipped properties have no staged descriptor.
+    pub fn staged<H>(&self, heap: &Heap<H>) -> Result<Option<Partial>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.check(heap)?;
+        if self.next == self.start {
+            return Err(Fault::InvalidState);
+        }
+        let index = self.next.checked_sub(1).ok_or(Fault::InvalidState)?;
+        let slots = heap.work.slots.as_ref().ok_or(Fault::InvalidState)?;
+        let slot = slots.as_ref().get(index).ok_or(Fault::Capacity)?;
+        let Entry::Pending(_, pending) = slot.0 else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(pending)
+    }
+
+    /// Also works after budget termination. The last release frees the
+    /// complete buffer, including any former nested frame's spare capacity.
+    pub fn release<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.check(heap)?;
+        if heap.floor.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        if self.start == 0 {
+            budget.release(Resource::MemoryBytes, byte_size(heap.work.capacity, 0)?)?;
+            heap.work.slots = None;
+            heap.work.capacity = 0;
+        }
+        heap.work.used = self.start;
+        heap.work.active = self.parent;
+        Ok(())
+    }
 }
 
 /// Cursor over own keys in ECMAScript order. The cursor contains no
@@ -2470,6 +2625,8 @@ struct Cursor {
 enum Entry {
     #[default]
     Empty,
+    // Only permitted in Work, never in the copied or serialized heap.
+    Pending(PropertyKey, Option<Partial>),
     Root(Option<u32>),
     BoundArgument(Value),
     String {
@@ -2723,6 +2880,103 @@ fn length_descriptor(length: u32, writable: bool) -> Descriptor {
             writable,
         },
     }
+}
+
+/// Capture `[[OwnPropertyKeys]]` before a guest effect. Exclusions, when
+/// present, are already converted property keys. The calling frame releases
+/// the list on completion or throw. Terminal faults retire the evaluation.
+pub async fn snapshot_keys<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    source: ObjectId,
+    excluded: &[Value],
+) -> Result<Keys, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if heap.floor.is_some() {
+        return Err(Fault::InvalidState);
+    }
+    for &value in excluded {
+        budget.charge(host, Resource::Fuel, 1)?;
+        if !matches!(value, Value::String(_) | Value::Symbol(_)) {
+            return Err(Fault::InvalidState);
+        }
+        heap.check_value(value)?;
+    }
+    let count = heap.own_key_count(host, budget, source)?;
+    let mut cursor = heap.own_keys(host, budget, source)?;
+    let virtual_keys = offset(cursor.units)?
+        .checked_add(usize::from(cursor.virtual_length))
+        .ok_or(Fault::Overflow)?;
+    let units = virtual_keys.checked_mul(10).ok_or(Fault::Overflow)?;
+    let start = heap.work.used;
+    let required = start.checked_add(count).ok_or(Fault::Overflow)?;
+    let frame = Keys {
+        start,
+        next: start,
+        serial: heap.work.serial.checked_add(1).ok_or(Fault::Overflow)?,
+        parent: heap.work.active,
+    };
+    let capacity = budget.growth::<HeapSlot, _>(heap.work.capacity, required, usize::MAX)?;
+    let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
+    let mut replacement = if capacity > heap.work.capacity {
+        let mut slots =
+            pin!(guard.extend_storage(host, capacity, || host.heap_slots(capacity))).await?;
+        if let Some(old) = &heap.work.slots {
+            let live = old.as_ref().get(..start).ok_or(Fault::Capacity)?;
+            copy(host, &mut guard, live, slots.as_mut())?;
+        }
+        Some(slots)
+    } else {
+        None
+    };
+    // Until the last host request succeeds, the new scratch is privately
+    // owned by the future and the old active frame is untouched.
+    pin!(heap.reserve(host, &mut guard, virtual_keys, units)).await?;
+    let mut batch = heap.batch();
+    let mut used = start;
+    while let Some(key) = cursor.next(host, &mut guard, &mut batch)? {
+        let value = match key {
+            PropertyKey::String(id) => Value::String(id),
+            PropertyKey::Symbol(id) => Value::Symbol(id),
+        };
+        let mut skip = false;
+        for &other in excluded {
+            guard.charge(host, Resource::Fuel, 1)?;
+            if value.same_value(other) {
+                skip = true;
+                break;
+            }
+        }
+        if skip {
+            continue;
+        }
+        if used >= required {
+            return Err(Fault::InvalidState);
+        }
+        let dest = replacement
+            .as_mut()
+            .or(batch.work.slots.as_mut())
+            .ok_or(Fault::Capacity)?;
+        let slot = dest.as_mut().get_mut(used).ok_or(Fault::Capacity)?;
+        guard.charge(host, Resource::Fuel, 1)?;
+        slot.0 = Entry::Pending(key, None);
+        used = used.checked_add(1).ok_or(Fault::Overflow)?;
+    }
+    guard.check(host)?;
+    if let Some(slots) = replacement {
+        guard.release(Resource::MemoryBytes, byte_size(batch.work.capacity, 0)?)?;
+        batch.work.slots = Some(slots);
+        batch.work.capacity = capacity;
+    }
+    batch.work.used = used;
+    batch.work.serial = frame.serial;
+    batch.work.active = frame.serial;
+    batch.commit();
+    guard.keep();
+    Ok(frame)
 }
 
 fn byte_size<E>(slots: usize, units: usize) -> Result<usize, Fault<E>> {
