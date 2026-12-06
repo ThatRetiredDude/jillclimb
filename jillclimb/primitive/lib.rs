@@ -4,7 +4,6 @@
 
 use core::pin::pin;
 
-use access::Get;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use intrinsic::WellKnownSymbol;
@@ -63,28 +62,32 @@ enum Method {
 }
 
 impl Method {
-    fn get<H>(
+    async fn get<H>(
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         object: ObjectId,
-    ) -> Result<Get, Fault<H::Error>>
+    ) -> Result<CallStep<()>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        match self {
+        let name: &[u16] = match self {
             Self::Exotic(_) => {
                 let symbol = heap.well_known(WellKnownSymbol::ToPrimitive)?;
-                access::get(host, budget, heap, object, PropertyKey::Symbol(symbol))
+                return proxy_trap::read_key(
+                    host,
+                    budget,
+                    heap,
+                    object,
+                    PropertyKey::Symbol(symbol),
+                    Value::Object(object),
+                );
             }
-            Self::ValueOfFirst | Self::ValueOfLast => {
-                access::named(host, budget, heap, object, &b"valueOf".map(u16::from))
-            }
-            Self::ToStringFirst | Self::ToStringLast => {
-                access::named(host, budget, heap, object, &b"toString".map(u16::from))
-            }
-        }
+            Self::ValueOfFirst | Self::ValueOfLast => &b"valueOf".map(u16::from),
+            Self::ToStringFirst | Self::ToStringLast => &b"toString".map(u16::from),
+        };
+        pin!(proxy_trap::read_named(host, budget, heap, object, name)).await
     }
 
     const fn fallback(self) -> Option<Self> {
@@ -177,21 +180,15 @@ where
         let value = if let Some(value) = got.take() {
             value
         } else {
-            match method.get(host, budget, heap, object)? {
-                Get::Value(value) => value,
-                Get::Getter(callee) => {
-                    return Ok(CallStep::Call {
-                        callee,
-                        receiver: Value::Object(object),
-                        args: Arguments::None,
-                        resume: Resume {
-                            object,
-                            method,
-                            after: After::Getter,
-                        },
-                    });
-                }
-            }
+            let step = pin!(method.get(host, budget, heap, object)).await?;
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(step.map_resume(|()| Resume {
+                    object,
+                    method,
+                    after: After::Getter,
+                }));
+            };
+            value
         };
         if let Value::Object(callee) = value
             && heap.kind(callee)?.is_callable()

@@ -2,9 +2,9 @@
 #![cfg(test)]
 
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
-use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, ObjectMethod, ReflectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use primitive::{Hint, Resume, begin, ordinary, resume};
 use property::{Change, Partial};
@@ -243,6 +243,84 @@ fn ordinary_getters() {
     assert_eq!(
         done(f.resume(state, Ok(Value::Boolean(true)))),
         BuiltinStep::Return(Value::Boolean(true))
+    );
+}
+
+/// Each conversion hook is read through the exotic ancestor in order.
+/// Returned methods run with the initial receiver and throws stop lookup.
+#[test]
+fn inherited_proxy_reads() {
+    let mut f = Fixture::new();
+    let get = f
+        .heap
+        .create_object(
+            &Local,
+            &mut f.budget,
+            ObjectKind::Builtin(Builtin::Reflect(ReflectMethod::Get)),
+            None,
+        )
+        .unwrap();
+    f.heap
+        .install_intrinsic(Intrinsic::ReflectGet, get)
+        .unwrap();
+    let proxy = f
+        .heap
+        .create_object(
+            &Local,
+            &mut f.budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: Some(ProxySlots {
+                    target: f.prototype,
+                    handler: f.prototype,
+                }),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        f.heap
+            .set_prototype(&Local, &mut f.budget, f.input, Some(proxy))
+            .unwrap()
+    );
+    let receiver = Value::Object(f.input);
+    let read = |step, key| {
+        let CallStep::Call {
+            callee,
+            args,
+            resume,
+            ..
+        } = step
+        else {
+            panic!("expected intercepted Get")
+        };
+        let name = match key {
+            PropertyKey::Symbol(id) => Value::Symbol(id),
+            PropertyKey::String(id) => Value::String(id),
+        };
+        assert_eq!(callee, get);
+        assert_eq!(args.as_ref(), [Value::Object(proxy), name, receiver]);
+        resume
+    };
+    let state = read(f.start(Hint::String), f.hook);
+    let state = read(f.resume(state, Ok(Value::Null)), f.to_string);
+    let step = f.resume(state, Ok(Value::Object(f.first)));
+    let (_, state) = f.called(step, f.first);
+    let state = read(f.resume(state, Ok(receiver)), f.value_of);
+    assert_eq!(
+        done(f.resume(state, Err(receiver))),
+        BuiltinStep::Throw(receiver)
+    );
+    let state = read(f.start(Hint::Number), f.hook);
+    let step = f.resume(state, Ok(Value::Object(f.second)));
+    let (args, state) = f.called(step, f.second);
+    let Arguments::One(Value::String(name)) = args else {
+        panic!("missing hint")
+    };
+    assert_eq!(f.heap.string(name).unwrap(), b"number".map(u16::from));
+    assert_eq!(
+        done(f.resume(state, Ok(receiver))),
+        BuiltinStep::Error(ErrorKind::Type)
     );
 }
 
