@@ -1,0 +1,29 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "duration_format",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/duration",
+        "//jillclimb/duration_style",
+        "//jillclimb/number_localize",
+        "//jillclimb/number_round",
+        "//jillclimb/number_style",
+        "//jillclimb/number_unit",
+        "//jillclimb/policy",
+    ],
+)
+
+host_test(
+    name = "duration_format_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":duration_format",
+        "//jillclimb/duration",
+        "//jillclimb/duration_style",
+        "//jillclimb/numbering_system",
+        "//jillclimb/policy",
+    ],
+)

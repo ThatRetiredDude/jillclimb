@@ -81,6 +81,12 @@ impl Duration {
         self.fields
     }
 
+    /// The mathematical integer represented by a field. An unbalanced
+    /// subsecond field can exceed the safe integer range of a Number.
+    pub fn integer(self, unit: Unit) -> Option<i128> {
+        integer(self.field(unit))
+    }
+
     pub const fn field(self, unit: Unit) -> f64 {
         let [years, months, weeks, days, hours, min, seconds, ms, us, ns] = self.fields;
         match unit {

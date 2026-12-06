@@ -66,6 +66,14 @@ pub struct Unit {
 }
 
 impl Unit {
+    /// Resolve a single sanctioned unit for an internal Intl formatter.
+    pub fn single(name: &str) -> Option<Self> {
+        Some(Self {
+            numerator: index(name)?,
+            denominator: None,
+        })
+    }
+
     pub fn parse(input: &[u16]) -> Option<Self> {
         let mut buffer = [0; UNIT_WIDTH];
         let bytes = buffer.get_mut(..input.len())?;

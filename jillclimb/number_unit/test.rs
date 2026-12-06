@@ -17,10 +17,12 @@ fn all_units() {
     let mut longest = 0;
     for first in available_units() {
         let unit = Unit::parse(&units(first)).unwrap();
+        assert_eq!(Unit::single(first), Some(unit));
         assert_eq!(unit.names(), Some((first, None)));
         assert_eq!(unit.identifier(&mut output), Some(first));
         for last in available_units() {
             let name = format!("{first}-per-{last}");
+            assert_eq!(Unit::single(&name), None);
             longest = longest.max(name.len());
             let unit = Unit::parse(&units(&name)).unwrap();
             assert_eq!(unit.names(), Some((first, Some(last))));
