@@ -5,9 +5,9 @@
 
 use call::{Arguments, BuiltinStep, ErrorKind};
 use coerce::to_boolean;
-use heap::{Heap, HeapHost};
+use heap::{Heap, HeapHost, ObjectKind};
 use length::Length;
-use policy::Fault;
+use policy::{Budget, Fault, Resource};
 use value::{ObjectId, Value};
 
 #[derive(Clone, Copy, Debug)]
@@ -134,5 +134,52 @@ impl Indices {
             index
         };
         Ok(Some(Length::new(index).ok_or(Fault::InvalidState)?))
+    }
+
+    /// Only consecutive, synchronous sparse misses can skip a range.
+    /// Inspect live keys once the gap reaches the heap slot count, an
+    /// upper bound on the target and prototype property lists combined.
+    pub fn skip_holes<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        misses: usize,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if self.reverse || self.remaining() < misses {
+            return Ok(());
+        }
+        let mut remaining = heap.slot_count()?;
+        if usize::try_from(remaining).map_err(|_| Fault::Overflow)? != misses {
+            return Ok(());
+        }
+        // Larger array-like ranges can contain non-index property names.
+        let Ok(mut first) = u32::try_from(self.end) else {
+            return Ok(());
+        };
+        let from = u32::try_from(self.start).map_err(|_| Fault::InvalidState)?;
+        let mut next = Some(self.object);
+        while let Some(object) = next {
+            budget.charge(host, Resource::Fuel, 1)?;
+            remaining = remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
+            // An interposed proxy or virtual index can observe each Has.
+            if !matches!(
+                heap.kind(object)?,
+                ObjectKind::Ordinary | ObjectKind::Array { .. }
+            ) {
+                return Ok(());
+            }
+            let keys = heap.own_keys(host, budget, object)?;
+            if let Some(index) = keys.stored_index_from(host, budget, heap, from)? {
+                first = first.min(index);
+            }
+            next = heap.prototype(object)?;
+        }
+        budget.check(host)?;
+        self.start = usize::try_from(first).map_err(|_| Fault::Overflow)?;
+        Ok(())
     }
 }

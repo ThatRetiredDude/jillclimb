@@ -4646,6 +4646,56 @@ impl OwnKeys {
             self.unit = next;
             return Ok(Some(PropertyKey::String(id)));
         }
+        let best = self.stored(host, budget, heap)?;
+        // Array and String length was created before any user property.
+        if self.virtual_length && !matches!(best, Some((Rank::Index(_), _))) {
+            let id = if let Some(id) = heap.find(host, budget, LENGTH)? {
+                id
+            } else {
+                heap.intern(host, budget, LENGTH)?
+            };
+            self.virtual_length = false;
+            return Ok(Some(PropertyKey::String(id)));
+        }
+        if let Some((rank, key)) = best {
+            self.after = Some(rank);
+            Ok(Some(key))
+        } else {
+            self.head = None;
+            Ok(None)
+        }
+    }
+
+    /// The first live *stored* array index at or beyond `from`.
+    /// Virtual string units, typed indices and exports are excluded.
+    pub fn stored_index_from<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        from: u32,
+    ) -> Result<Option<u32>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.check(host)?;
+        self.after = from.checked_sub(1).map(Rank::Index);
+        if let Some((Rank::Index(index), _)) = self.stored(host, budget, heap)? {
+            Ok(Some(index))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn stored<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+    ) -> Result<Option<(Rank, PropertyKey)>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         let mut best: Option<(Rank, PropertyKey)> = None;
         let mut next = self.head;
         while let Some(index) = next {
@@ -4673,23 +4723,7 @@ impl OwnKeys {
                 best = Some((rank, p.key));
             }
         }
-        // Array and String length was created before any user property.
-        if self.virtual_length && !matches!(best, Some((Rank::Index(_), _))) {
-            let id = if let Some(id) = heap.find(host, budget, LENGTH)? {
-                id
-            } else {
-                heap.intern(host, budget, LENGTH)?
-            };
-            self.virtual_length = false;
-            return Ok(Some(PropertyKey::String(id)));
-        }
-        if let Some((rank, key)) = best {
-            self.after = Some(rank);
-            Ok(Some(key))
-        } else {
-            self.head = None;
-            Ok(None)
-        }
+        Ok(best)
     }
 }
 

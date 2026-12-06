@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
 
 fn check(source: &str) {
     let program = run(compile(
@@ -135,6 +135,67 @@ fn typed_indices() {
         out === dest && Array.prototype.every.call(dest,x => x > 0)
             && Array.prototype.some.call(dest,x => x === 7)
             && Array.prototype.reduce.call(dest,(a,b) => a + b) === 8;
+        "#,
+    );
+}
+
+/// Long gaps are inert only until the next live key on any prototype.
+/// Recompute after a callback changes the prototype or its indexed properties.
+#[test]
+fn sparse_full_array_extent() {
+    let source = r#"
+        const a = new Array(4294967295);
+        const p = Object.create(Array.prototype);
+        Object.defineProperty(p, '3000000000', {get() { return this === a ? 3 : -1; }});
+        a[4294967294] = 8;
+        a[700000000] = 1;
+        a[900000000] = 9;
+        a['0900000000'] = -2;
+        a['4294967295'] = -3;
+        let result = 0;
+        a.forEach((x,i) => {
+            result = 10 * result + x;
+            if (i === 700000000) {
+                Object.setPrototypeOf(a,p);
+                delete a[900000000];
+                a[800000000] = 2;
+            }
+            if (i === 3000000000) {
+                delete a[4294967294];
+                p[4294967294] = 4;
+            }
+        });
+        result;
+    "#;
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for mut policy in [policy, Policy::permissive()] {
+        policy.set(Resource::Fuel, Limit::Finite(2_000_000));
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(1234.0));
+    }
+}
+
+/// A proxy introduced after an inert span observes every subsequent
+/// presence test. Its abrupt completion prevents further callbacks.
+#[test]
+fn intercepted_after_gap() {
+    check(
+        r#"
+        const a = new Array(1000003), marker = {};
+        a[999999] = 4;
+        let visits = 0, tail = '';
+        const next = new Proxy({}, {has(t,k) {
+            tail += k;
+            if (k === '1000001') throw marker;
+            return false;
+        }});
+        try {
+            a.forEach(x => { visits += x; Object.setPrototypeOf(a,next); });
+        } catch(e) {
+            if (e === marker) visits++;
+        }
+        visits === 5 && tail === '10000001000001';
         "#,
     );
 }
