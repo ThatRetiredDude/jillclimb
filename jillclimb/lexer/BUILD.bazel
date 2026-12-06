@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "lexer",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+)
+
+host_test(
+    name = "lexer_test",
+    size = "small",
+    src = "lexer_test.rs",
+    deps = [":lexer"],
+)
