@@ -5,7 +5,7 @@
 
 use core::pin::pin;
 
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::Text;
 use display_names::Name;
 use display_style::{Fallback, Kind, LanguageDisplay, Settings, Style};
@@ -14,7 +14,6 @@ use intl_option::{Options, Step};
 use intl_record::{Data, Size};
 use intrinsic::{DisplayNamesMethod, Intrinsic};
 use policy::{Budget, Fault, Resource};
-use to_object::{Prototype, prototype, prototype_value};
 use value::{ObjectId, Value};
 
 const PROTOTYPE: Intrinsic = Intrinsic::DisplayNamesPrototype;
@@ -26,7 +25,11 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Prototype { locales: Value, options: Value },
+    Prototype {
+        target: ObjectId,
+        locales: Value,
+        options: Value,
+    },
     Locales(ObjectId, Value, locale_request::Resume),
     Option(Request, intl_option::Resume),
     Code(Settings, intl_option::Resume),
@@ -317,14 +320,25 @@ where
             };
             let locales = call.arg(0);
             let options = call.arg(1);
-            match prototype(host, context.budget, context.heap, target, PROTOTYPE)? {
-                Prototype::Ready(id) => pin!(context.locales(id, options, locales, None)).await,
-                Prototype::Getter(callee) => Ok(CallStep::Call {
-                    callee,
-                    receiver: Value::Object(target),
-                    args: Arguments::None,
-                    resume: Resume(Phase::Prototype { locales, options }),
-                }),
+            let step = pin!(constructor_prototype::begin(
+                host,
+                context.budget,
+                context.heap,
+                target,
+                PROTOTYPE
+            ))
+            .await?;
+            match step {
+                constructor_prototype::Step::Ready(id) => {
+                    pin!(context.locales(id, options, locales, None)).await
+                }
+                constructor_prototype::Step::Invoke(call) => Ok(call.map_resume(|()| {
+                    Resume(Phase::Prototype {
+                        target,
+                        locales,
+                        options,
+                    })
+                })),
             }
         }
         // The shared Intl list operation supplies the workspace for this method.
@@ -374,8 +388,22 @@ where
     };
     let mut context = Context { host, budget, heap };
     match next.0 {
-        Phase::Prototype { locales, options } => {
-            let id = prototype_value(context.heap, value, PROTOTYPE)?;
+        Phase::Prototype {
+            target,
+            locales,
+            options,
+        } => {
+            let Some(id) = constructor_prototype::finish(
+                host,
+                context.budget,
+                context.heap,
+                target,
+                value,
+                PROTOTYPE,
+            )?
+            else {
+                return Ok(TYPE);
+            };
             pin!(context.locales(id, options, locales, None)).await
         }
         Phase::Locales(id, options, next) => {

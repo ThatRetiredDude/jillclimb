@@ -4,8 +4,7 @@
 
 use core::pin::pin;
 
-use access::Get;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use canonical_tag::Likely;
 use coerce::to_boolean;
 use heap::{Heap, HeapHost, ObjectKind, Strings};
@@ -16,6 +15,7 @@ use locale_options::Settings;
 use policy::{Budget, Fault, Host, Resource};
 use value::{ObjectId, StringId, Value};
 
+const PROTOTYPE: Intrinsic = Intrinsic::LocalePrototype;
 const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 /// A guest frame owns this continuation across property and conversion
@@ -25,7 +25,11 @@ pub struct Resume(Next);
 
 #[derive(Debug, Clone, Copy)]
 enum Next {
-    Prototype { tag: Value, options: Value },
+    Prototype {
+        target: ObjectId,
+        tag: Value,
+        options: Value,
+    },
     Argument(Input, intl_option::Resume),
 }
 
@@ -55,55 +59,43 @@ impl<H> Context<'_, H>
 where
     H: HeapHost,
 {
+    async fn start(
+        &mut self,
+        prototype: ObjectId,
+        tag: Value,
+        options: Value,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>> {
+        let step = match tag {
+            Value::String(_) => Step::Ready(Some(tag)),
+            Value::Object(id) => {
+                if let ObjectKind::Locale(name) = self.heap.kind(id)? {
+                    Step::Ready(Some(Value::String(name)))
+                } else {
+                    pin!(intl_option::convert(
+                        self.host,
+                        self.budget,
+                        self.heap,
+                        tag,
+                        Kind::String
+                    ))
+                    .await?
+                }
+            }
+            Value::Number(_)
+            | Value::Boolean(_)
+            | Value::Null
+            | Value::Undefined
+            | Value::Symbol(_)
+            | Value::BigInt(_) => return Ok(CallStep::Complete(TYPE)),
+        };
+        pin!(self.advance(Input::Tag { prototype, options }, step)).await
+    }
+
     async fn advance(
         &mut self,
-        waiting: Resume,
-        value: Value,
+        mut input: Input,
+        mut step: Step,
     ) -> Result<CallStep<Resume>, Fault<H::Error>> {
-        let (mut input, mut step) = match waiting.0 {
-            Next::Prototype { tag, options } => {
-                let prototype = if let Value::Object(id) = value {
-                    id
-                } else {
-                    self.heap.intrinsic(Intrinsic::LocalePrototype)?
-                };
-                let step = match tag {
-                    Value::String(_) => Step::Ready(Some(tag)),
-                    Value::Object(id) => {
-                        if let ObjectKind::Locale(name) = self.heap.kind(id)? {
-                            Step::Ready(Some(Value::String(name)))
-                        } else {
-                            pin!(intl_option::convert(
-                                self.host,
-                                self.budget,
-                                self.heap,
-                                tag,
-                                Kind::String
-                            ))
-                            .await?
-                        }
-                    }
-                    Value::Number(_)
-                    | Value::Boolean(_)
-                    | Value::Null
-                    | Value::Undefined
-                    | Value::Symbol(_)
-                    | Value::BigInt(_) => return Ok(CallStep::Complete(TYPE)),
-                };
-                (Input::Tag { prototype, options }, step)
-            }
-            Next::Argument(input, next) => {
-                let step = pin!(intl_option::resume(
-                    self.host,
-                    self.budget,
-                    self.heap,
-                    next,
-                    Ok(value)
-                ))
-                .await?;
-                (input, step)
-            }
-        };
         loop {
             self.budget.charge(self.host, Resource::Fuel, 1)?;
             let supplied = match step {
@@ -229,7 +221,7 @@ where
             } else {
                 Likely::Minimize
             };
-            let prototype = self.heap.intrinsic(Intrinsic::LocalePrototype)?;
+            let prototype = self.heap.intrinsic(PROTOTYPE)?;
             return pin!(self.create(prototype, Source::Likely(tag, form))).await;
         }
         let value = pin!(locale_info::read(
@@ -289,24 +281,25 @@ where
         let Some(target) = call.new_target else {
             return Ok(CallStep::Complete(TYPE));
         };
-        let waiting = Resume(Next::Prototype {
-            tag: call.arg(0),
-            options: call.arg(1),
-        });
-        return match access::named(
+        let tag = call.arg(0);
+        let options = call.arg(1);
+        let step = pin!(constructor_prototype::begin(
             host,
             context.budget,
             context.heap,
             target,
-            &b"prototype".map(u16::from),
-        )? {
-            Get::Value(value) => pin!(context.advance(waiting, value)).await,
-            Get::Getter(callee) => Ok(CallStep::Call {
-                callee,
-                receiver: Value::Object(target),
-                args: Arguments::None,
-                resume: waiting,
-            }),
+            PROTOTYPE
+        ))
+        .await?;
+        return match step {
+            constructor_prototype::Step::Ready(id) => pin!(context.start(id, tag, options)).await,
+            constructor_prototype::Step::Invoke(call) => Ok(call.map_resume(|()| {
+                Resume(Next::Prototype {
+                    target,
+                    tag,
+                    options,
+                })
+            })),
         };
     }
     if call.new_target.is_some() {
@@ -340,5 +333,35 @@ where
         return Ok(CallStep::Complete(BuiltinStep::Throw(value)));
     }
     let mut context = Context { host, budget, heap };
-    pin!(context.advance(waiting, value)).await
+    match waiting.0 {
+        Next::Prototype {
+            target,
+            tag,
+            options,
+        } => {
+            let Some(id) = constructor_prototype::finish(
+                host,
+                context.budget,
+                context.heap,
+                target,
+                value,
+                PROTOTYPE,
+            )?
+            else {
+                return Ok(CallStep::Complete(TYPE));
+            };
+            pin!(context.start(id, tag, options)).await
+        }
+        Next::Argument(input, next) => {
+            let step = pin!(intl_option::resume(
+                host,
+                context.budget,
+                context.heap,
+                next,
+                Ok(value)
+            ))
+            .await?;
+            pin!(context.advance(input, step)).await
+        }
+    }
 }
