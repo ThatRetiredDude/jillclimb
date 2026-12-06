@@ -59,6 +59,8 @@ where
                 return Err(Fault::InvalidState.into());
             }
             id = target;
+        } else if let ObjectKind::Proxy { kind, .. } = kind {
+            return Ok(kind == heap::ProxyKind::Constructor);
         } else if let ObjectKind::Function {
             program, function, ..
         } = kind

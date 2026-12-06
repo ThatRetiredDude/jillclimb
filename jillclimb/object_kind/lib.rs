@@ -43,6 +43,11 @@ pub enum ObjectKind {
         target: ObjectId,
         count: u32,
     },
+    Proxy {
+        kind: ProxyKind,
+        slots: Option<ProxySlots>,
+    },
+    ProxyRevoker(Option<ObjectId>),
     Boolean(bool),
     Number(f64),
     BigInt(BigIntId),
@@ -130,6 +135,11 @@ impl ObjectKind {
                 | Self::FormatFunction(_)
                 | Self::Function { .. }
                 | Self::BoundFunction { .. }
+                | Self::Proxy {
+                    kind: ProxyKind::Function | ProxyKind::Constructor,
+                    ..
+                }
+                | Self::ProxyRevoker(_)
                 | Self::PromiseFunction(_)
                 | Self::Await { .. }
         )
@@ -140,6 +150,21 @@ impl ObjectKind {
     pub const fn is_html_dda(self) -> bool {
         matches!(self, Self::HtmlDda(_))
     }
+}
+
+/// `ProxyCreate` installs the call and construct internal methods once.
+/// Revocation clears the references without changing those methods.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProxyKind {
+    Object,
+    Function,
+    Constructor,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProxySlots {
+    pub target: ObjectId,
+    pub handler: ObjectId,
 }
 
 /// Runtime-local selector chosen by the embedder. Never accept one from

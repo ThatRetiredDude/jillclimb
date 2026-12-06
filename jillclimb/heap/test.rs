@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 
 use disposal::{Action, List, Mode, Stack};
 use duration::Duration;
-use heap::{Heap, HeapHost, HeapSlot, Integrity, ObjectKind};
+use heap::{Heap, HeapHost, HeapSlot, Integrity, ObjectKind, ProxyKind, ProxySlots};
 use heap_record::{KeyRole, Record};
 use intrinsic::{Builtin, FunctionMethod, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -249,6 +249,88 @@ fn restored_originals() {
     }
     heap.check_realm(&mut input).unwrap();
     input.finish().unwrap();
+}
+
+/// Ordinary heap paths must never skip traps. Revocation preserves
+/// callability and clears both private references in a single transition.
+#[test]
+fn proxy_revocation() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 6, 1)).unwrap();
+        let f = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call));
+        let target = heap.create_object(&host, &mut budget, f, None).unwrap();
+        let handler = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let active = ObjectKind::Proxy {
+            kind: ProxyKind::Function,
+            slots: Some(ProxySlots { target, handler }),
+        };
+        let proxy = heap
+            .create_object(&host, &mut budget, active, None)
+            .unwrap();
+        let linked = ObjectKind::ProxyRevoker(Some(proxy));
+        let revoker = heap
+            .create_object(&host, &mut budget, linked, None)
+            .unwrap();
+        let name = heap.intern_str(&host, &mut budget, "x").unwrap();
+        let key = PropertyKey::String(name);
+        assert!(
+            heap.set_prototype(&host, &mut budget, handler, Some(proxy))
+                .unwrap()
+        );
+        assert!(matches!(
+            heap.lookup(&host, &mut budget, handler, key),
+            Err(Fault::Unsupported)
+        ));
+        assert!(matches!(
+            heap.lookup_units(&host, &mut budget, handler, &[1, 2]),
+            Err(Fault::Unsupported)
+        ));
+        assert!(matches!(heap.extensible(proxy), Err(Fault::Unsupported)));
+        assert!(matches!(
+            heap.set_prototype(&host, &mut budget, proxy, None),
+            Err(Fault::Unsupported)
+        ));
+        assert!(matches!(
+            heap.own_keys(&host, &mut budget, proxy),
+            Err(Fault::Unsupported)
+        ));
+        assert!(matches!(
+            heap.prevent_extensions(&host, &mut budget, proxy),
+            Err(Fault::Unsupported)
+        ));
+        assert!(matches!(
+            heap.define(&host, &mut budget, proxy, key, Partial::default()),
+            Err(Fault::Unsupported)
+        ));
+        host.cancel_on_write.set(true);
+        let mut interrupted = Budget::new(&policy);
+        assert!(matches!(
+            heap.revoke_proxy(&host, &mut interrupted, revoker),
+            Err(Fault::Cancelled)
+        ));
+        assert_eq!(heap.kind(proxy).unwrap(), active);
+        assert_eq!(heap.kind(revoker).unwrap(), linked);
+        host.cancelled.set(false);
+        assert_eq!(interrupted.check(&host), Err(Fault::Cancelled));
+        for _ in 0..2 {
+            heap.revoke_proxy(&host, &mut budget, revoker).unwrap();
+            let revoked = heap.kind(proxy).unwrap();
+            assert_eq!(
+                revoked,
+                ObjectKind::Proxy {
+                    kind: ProxyKind::Function,
+                    slots: None
+                }
+            );
+            assert!(revoked.is_callable());
+            assert_eq!(heap.kind(revoker).unwrap(), ObjectKind::ProxyRevoker(None));
+        }
+    }
 }
 
 /// Object identities, deleted properties, registry symbols and future

@@ -24,7 +24,7 @@ use weak_cell::{Cell, Target};
 pub use heap_record::ClassField;
 pub use heap_storage::copy;
 pub use namespace::{PropertyRead, Target as NamespaceTarget};
-pub use object_kind::{ArrayIteration, GeneratorState, ObjectKind};
+pub use object_kind::{ArrayIteration, GeneratorState, ObjectKind, ProxyKind, ProxySlots};
 pub use private_element::{PrivateElement, PrivateSet};
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
@@ -1319,6 +1319,48 @@ impl<H: HeapHost> Heap<H> {
         Ok((action, previous))
     }
 
+    /// Revocable proxies and their revokers occupy adjacent slots. Borrow
+    /// both from the same storage view before clearing either reference.
+    pub fn revoke_proxy(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let ObjectKind::ProxyRevoker(proxy) = self.kind(id)? else {
+            return Err(Fault::InvalidState);
+        };
+        let Some(proxy) = proxy else {
+            return budget.check(host);
+        };
+        if proxy.index().checked_add(1) != Some(id.index()) {
+            return Err(Fault::InvalidState);
+        }
+        let a = offset(proxy.index())?;
+        let b = offset(id.index())?;
+        self.writable(a)?;
+        self.writable(b)?;
+        let [target, revoker] = self
+            .available_slots()?
+            .get_disjoint_mut([a, b])
+            .map_err(|_| Fault::Capacity)?;
+        let (Entry::Object(target), Entry::Object(revoker)) = (&mut target.0, &mut revoker.0)
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let ObjectKind::Proxy { slots, .. } = &mut target.kind else {
+            return Err(Fault::InvalidState);
+        };
+        if slots.is_none() || revoker.kind != ObjectKind::ProxyRevoker(Some(proxy)) {
+            return Err(Fault::InvalidState);
+        }
+        budget.check(host)?;
+        *slots = None;
+        revoker.kind = ObjectKind::ProxyRevoker(None);
+        Ok(())
+    }
+
     /// Initialize unpublished internal slots. The enclosing transaction
     /// must check cancellation before making the object visible.
     pub fn set_kind(&mut self, id: ObjectId, kind: ObjectKind) -> Result<(), Fault<H::Error>> {
@@ -1343,11 +1385,15 @@ impl<H: HeapHost> Heap<H> {
     }
 
     pub fn prototype(&self, id: ObjectId) -> Result<Option<ObjectId>, Fault<H::Error>> {
-        Ok(self.object(id)?.prototype)
+        let object = self.object(id)?;
+        object.require_ordinary_methods()?;
+        Ok(object.prototype)
     }
 
     pub fn extensible(&self, id: ObjectId) -> Result<bool, Fault<H::Error>> {
-        Ok(self.object(id)?.extensible)
+        let object = self.object(id)?;
+        object.require_ordinary_methods()?;
+        Ok(object.extensible)
     }
 
     pub fn prevent_extensions(
@@ -1373,6 +1419,7 @@ impl<H: HeapHost> Heap<H> {
     ) -> Result<bool, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         let object = self.object(id)?;
+        object.require_ordinary_methods()?;
         if object.prototype == prototype {
             return Ok(true);
         }
@@ -1388,7 +1435,12 @@ impl<H: HeapHost> Heap<H> {
             if parent == id {
                 return Ok(false);
             }
-            next = self.prototype(parent)?;
+            let obj = self.object(parent)?;
+            // OrdinarySetPrototypeOf stops at an exotic [[GetPrototypeOf]].
+            if matches!(obj.kind, ObjectKind::Proxy { .. }) {
+                break;
+            }
+            next = obj.prototype;
         }
         let object = self.object_mut(id)?;
         budget.check(host)?;
@@ -1486,6 +1538,9 @@ impl<H: HeapHost> Heap<H> {
         kind: ObjectKind,
         units: &[u16],
     ) -> Result<Option<Descriptor>, Fault<H::Error>> {
+        if matches!(kind, ObjectKind::Proxy { .. }) {
+            return Err(Fault::Unsupported);
+        }
         // A canonical numeric name suppresses ordinary lookup, even if
         // invalid or absent. The caller must consult the current buffer.
         if matches!(kind, ObjectKind::TypedArray { .. }) && typed_index::classify(units)?.is_some()
@@ -1670,6 +1725,7 @@ impl<H: HeapHost> Heap<H> {
         key: PropertyKey,
     ) -> Result<Option<Located>, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
+        object.require_ordinary_methods()?;
         match key {
             PropertyKey::String(id) => {
                 if let Some(descriptor) = self.virtual_property(object.kind, self.string(id)?)? {
@@ -2939,7 +2995,7 @@ impl<H: HeapHost> Heap<H> {
         while let Some(parent) = next {
             input.work(1)?;
             remaining = remaining.checked_sub(1).ok_or(SnapshotError::Invalid)?;
-            next = self.prototype(parent)?;
+            next = self.object(parent)?.prototype;
             if parent.index() < index {
                 break;
             }
@@ -3108,6 +3164,8 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::ModuleNamespace { .. }
             | ObjectKind::Await { .. }
             | ObjectKind::Generator(_)
+            | ObjectKind::Proxy { .. }
+            | ObjectKind::ProxyRevoker(_)
             | ObjectKind::Arguments { .. } => {
                 return Err(SnapshotError::Invalid);
             }
@@ -4373,13 +4431,21 @@ struct Object {
 }
 
 impl Object {
+    /// A synchronous heap operation cannot bypass a proxy's traps.
+    const fn require_ordinary_methods<E>(&self) -> Result<(), Fault<E>> {
+        if matches!(self.kind, ObjectKind::Proxy { .. }) {
+            return Err(Fault::Unsupported);
+        }
+        Ok(())
+    }
+
     /// Enumerating or changing integrity needs the actual buffer witness
     /// when this object's indexed elements live outside the ordinary heap.
     const fn check_ordinary_elements<E>(&self) -> Result<(), Fault<E>> {
         if matches!(self.kind, ObjectKind::TypedArray { .. }) {
             return Err(Fault::Unsupported);
         }
-        Ok(())
+        self.require_ordinary_methods()
     }
 }
 

@@ -543,6 +543,8 @@ where
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
         ObjectKind::ModuleNamespace { .. }
+        | ObjectKind::Proxy { .. }
+        | ObjectKind::ProxyRevoker(_)
         | ObjectKind::Arguments { .. }
         | ObjectKind::Await { .. }
         | ObjectKind::Generator(_) => Err(Fault::Unsupported.into()),
