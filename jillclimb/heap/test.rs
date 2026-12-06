@@ -14,7 +14,8 @@ use disposal::{Action, List, Mode, Stack};
 use duration::Duration;
 use heap::{
     ActiveIterator, GeneratorState, Heap, HeapHost, HeapSlot, Integrity, JointItem, JointIterator,
-    JointKind, ObjectKind, PrivateBinding, PrivateElement, PrivateSet, ProxyKind, ProxySlots, ZipMode,
+    JointKind, ObjectKind, PrivateBinding, PrivateElement, PrivateSet, ProxyKind, ProxySlots,
+    ZipMode,
 };
 use heap_record::{KeyRole, Record};
 use intrinsic::{Builtin, FunctionMethod, Intrinsic, IteratorField, WellKnownSymbol};

@@ -888,7 +888,7 @@ impl<H: Runtime> State<H> {
                             ObjectKind::Collection(_)
                                 | ObjectKind::CollectionIterator(_)
                                 | ObjectKind::Proxy { .. }
-                    | ObjectKind::Generator(_)
+                                | ObjectKind::Generator(_)
                                 | ObjectKind::Promise(_)
                                 | ObjectKind::PromiseFunction(_)
                                 | ObjectKind::RegExp { .. }
