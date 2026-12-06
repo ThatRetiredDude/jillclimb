@@ -5,7 +5,7 @@
 use bytecode::{
     Builder, CodeHost, CompileOptions, Constant, Goal, Instruction, Layout, Program, Register,
 };
-use lower_core::{Exit, Pass, Slot, Task};
+use lower_core::{Pass, Slot, Task};
 use policy::{Budget, Fault};
 use syntax::{Kind, Node};
 
@@ -63,6 +63,7 @@ steps! {
     Core(Task),
     Expression(lower_expr::Step),
     Statement(lower_stmt::Step),
+    Try(lower_try::Step),
 }
 
 /// Lower the parser's postorder tree. The program retains no syntax nodes.
@@ -120,6 +121,7 @@ where
     while let Some(LowerFrame { dst, step }) = pass.pop()? {
         match step {
             Step::Statement(step) => lower_stmt::resume(&mut pass, dst, step)?,
+            Step::Try(step) => lower_try::resume(&mut pass, dst, step)?,
             Step::Expression(step) => lower_expr::resume(&mut pass, dst, step)?,
             Step::Core(task) => match task {
                 Task::Finish => {
@@ -139,22 +141,7 @@ where
                     visit(&mut pass, dst, node)?;
                 }
                 Task::Patch(branch) => pass.patch(branch, pass.current())?,
-                Task::Abrupt(Exit::Jump {
-                    destination,
-                    target,
-                }) => {
-                    for index in
-                        (destination.checked_add(1).ok_or(Fault::Overflow)?..pass.depth()).rev()
-                    {
-                        if let Some((_, Task::Emit(Instruction::LeaveScope))) = pass.frame(index)? {
-                            pass.emit(Instruction::LeaveScope)?;
-                        }
-                    }
-                    pass.emit(Instruction::Jump { target })?;
-                }
-                Task::Abrupt(Exit::Return) => {
-                    pass.emit(Instruction::Return { src: dst })?;
-                }
+                Task::Abrupt(exit) => lower_try::unwind(&mut pass, dst, exit)?,
                 Task::Emit(instruction) => {
                     pass.emit(instruction)?;
                 }
@@ -174,6 +161,9 @@ where
 {
     if node.kind == Kind::Block {
         return lower_binding::scope(pass, dst, node);
+    }
+    if node.kind == Kind::Try {
+        return lower_try::start(pass, dst, node);
     }
     if matches!(node.kind, Kind::Let | Kind::Var | Kind::Const) {
         return pass.push(

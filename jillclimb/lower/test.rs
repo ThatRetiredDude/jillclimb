@@ -561,3 +561,61 @@ fn scope_unwinding() {
     ));
     assert!(scoped_case && outer_break && outer_continue);
 }
+
+/// Catch is protected by the outer finally handler. Both exits share a
+/// single finalizer, preserving the statement completion in a lower register.
+#[test]
+fn try_with_two_exits() {
+    let source =
+        "do try { throw 1 } catch (e) { if (e) break; continue } finally { 2 } while(false)";
+    let mut nodes = Vec::new();
+    let mut add =
+        |kind, token: &str, children: &[usize]| append(&mut nodes, source, kind, token, children);
+    let one = add(Kind::Number, "1", &[]);
+    let throw = add(Kind::Throw, "", &[one]);
+    let body = add(Kind::Block, "", &[throw]);
+    let name = add(Kind::BindingIdentifier, "e", &[]);
+    let test = add(Kind::Identifier, "e", &[]);
+    let stop = add(Kind::Break, "", &[]);
+    let choose = add(Kind::If, "", &[test, stop]);
+    let repeat = add(Kind::Continue, "", &[]);
+    let block = add(Kind::Block, "", &[choose, repeat]);
+    let catch = add(Kind::Catch, "", &[name, block]);
+    let two = add(Kind::Number, "2", &[]);
+    let expression = add(Kind::ExpressionStatement, "", &[two]);
+    let finally = add(Kind::Block, "", &[expression]);
+    let protected = add(Kind::Try, "", &[body, catch, finally]);
+    let test = add(Kind::Boolean, "false", &[]);
+    let outer = add(Kind::DoWhile, "", &[protected, test]);
+    add(Kind::Script, "", &[outer]);
+
+    let mut budget = Budget::new(&Policy::default());
+    let Poll::Ready(Ok(program)) = poll(lower(
+        &Storage::default(),
+        &mut budget,
+        source,
+        CompileOptions::default(),
+        &nodes,
+    )) else {
+        panic!("lowering failed")
+    };
+    let mut handlers = Vec::new();
+    let mut finalizers = Vec::new();
+    for index in 0..program.layout().instructions {
+        let instruction = program.instruction(Target(index)).unwrap();
+        if let Instruction::Handler { target, .. } = instruction {
+            handlers.push(target);
+        }
+        if let Instruction::LoadConstant { dst, constant } = instruction
+            && program.constant(constant) == Some(Constant::Number(2.0))
+        {
+            finalizers.push(dst);
+        }
+    }
+    let [outer, inner] = handlers.as_slice() else {
+        panic!("expected two handlers")
+    };
+    assert!(inner.0 < outer.0);
+    assert_eq!(program.instruction(*inner), Some(Instruction::EnterScope));
+    assert_eq!(finalizers, [Register(2)]);
+}
