@@ -6,7 +6,7 @@ use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
-use property::Descriptor;
+use property::{Change, Descriptor, Partial};
 use string_call::Resume;
 use value::{ObjectId, PropertyKey, Value};
 
@@ -67,6 +67,41 @@ impl Realm {
                 .unwrap()
         );
         Value::Object(object)
+    }
+
+    fn add_getter(&mut self, object: Value, name: WellKnownSymbol) {
+        let Value::Object(object) = object else {
+            panic!()
+        };
+        let key = PropertyKey::Symbol(self.heap.well_known(name).unwrap());
+        let descriptor = Partial {
+            change: Change::Accessor {
+                get: Some(Some(self.convert)),
+                set: None,
+            },
+            ..Partial::default()
+        };
+        assert!(
+            self.heap
+                .define(&Local, &mut self.budget, object, key, descriptor)
+                .unwrap()
+        );
+    }
+
+    fn called(&self, step: CallStep<Resume>, subject: Value, arguments: &[Value]) -> Resume {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, self.convert);
+        assert_eq!(receiver, subject);
+        assert_eq!(args.as_ref(), arguments);
+        resume
     }
 
     fn text(&mut self, text: &str) -> Value {
@@ -258,5 +293,74 @@ fn exhausted_callback() {
             Err(receiver)
         )),
         Err(Fault::Exhausted(Resource::Fuel))
+    ));
+}
+
+/// Predicates convert the subject before checking Symbol.match. On a falsy
+/// result they convert the needle and only then the position.
+#[test]
+fn predicate_order() {
+    let mut realm = Realm::new();
+    let subject = realm.object();
+    let args = [realm.object(), realm.object()];
+    realm.add_getter(args[0], WellKnownSymbol::Match);
+    let call = invoke(subject, &args);
+    let text = realm.text("abc");
+    let needle = realm.text("b");
+    for is_regexp in [true, false] {
+        let step = realm.begin(StringMethod::Includes, call);
+        let pending = realm.pending(step, subject, "string");
+        let step = realm.resume(pending, call, Ok(text));
+        let pending = realm.called(step, args[0], &[]);
+        let step = realm.resume(pending, call, Ok(Value::Boolean(is_regexp)));
+        if is_regexp {
+            assert_eq!(done(step), TYPE);
+        } else {
+            let pending = realm.pending(step, args[0], "string");
+            let step = realm.resume(pending, call, Ok(needle));
+            let pending = realm.pending(step, args[1], "number");
+            assert_eq!(
+                done(realm.resume(pending, call, Ok(Value::Number(1.0)))),
+                BuiltinStep::Return(Value::Boolean(true))
+            );
+        }
+    }
+}
+
+/// An optional split method runs with the original receiver and limit.
+/// Without that method the limit is coerced before the separator.
+#[test]
+fn split_fallback_order() {
+    let mut realm = Realm::new();
+    let subject = realm.object();
+    let args = [realm.object(), realm.object()];
+    realm.add_getter(args[0], WellKnownSymbol::Split);
+    let call = invoke(subject, &args);
+    let step = realm.begin(StringMethod::Split, call);
+    let pending = realm.called(step, args[0], &[]);
+    let step = realm.resume(pending, call, Ok(Value::Object(realm.convert)));
+    let pending = realm.called(step, args[0], &[subject, args[1]]);
+    assert_eq!(
+        done(realm.resume(pending, call, Ok(subject))),
+        BuiltinStep::Return(subject)
+    );
+
+    let step = realm.begin(StringMethod::Split, call);
+    let pending = realm.called(step, args[0], &[]);
+    let step = realm.resume(pending, call, Ok(Value::Null));
+    let pending = realm.pending(step, subject, "string");
+    let text = realm.text("aundefinedb");
+    let step = realm.resume(pending, call, Ok(text));
+    let pending = realm.pending(step, args[1], "number");
+    let step = realm.resume(pending, call, Ok(Value::Number(-1.0)));
+    let pending = realm.pending(step, args[0], "string");
+    let BuiltinStep::Return(Value::Object(id)) =
+        done(realm.resume(pending, call, Ok(Value::Undefined)))
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        realm.heap.kind(id).unwrap(),
+        ObjectKind::Array { length: 2, .. }
     ));
 }

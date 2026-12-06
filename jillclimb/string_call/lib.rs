@@ -21,7 +21,13 @@ const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     state: State,
-    conversion: primitive::Resume,
+    pending: Pending,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    Primitive(primitive::Resume),
+    Pattern(string_regexp::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -118,9 +124,23 @@ impl State {
                     Stage::Finish
                 }
             }
-            Stage::RejectRegExp | Stage::Finish => return Err(Fault::InvalidState),
+            Stage::Hook | Stage::RejectRegExp | Stage::Finish => return Err(Fault::InvalidState),
         };
         Ok(())
+    }
+
+    fn primitive(self, step: CallStep<primitive::Resume>) -> CallStep<Resume> {
+        step.map_resume(|pending| Resume {
+            state: self,
+            pending: Pending::Primitive(pending),
+        })
+    }
+
+    fn pattern(self, step: CallStep<string_regexp::Resume>) -> CallStep<Resume> {
+        step.map_resume(|pending| Resume {
+            state: self,
+            pending: Pending::Pattern(pending),
+        })
     }
 }
 
@@ -198,6 +218,7 @@ impl Plan {
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
+    Hook,
     Subject,
     RejectRegExp,
     FirstString,
@@ -234,8 +255,7 @@ where
     } else if matches!(plan, Plan::RegExp)
         || (matches!(plan, Plan::Replace | Plan::Split) && first_object)
     {
-        // TODO(anp) enter symbol dispatch before subject coercion.
-        return Err(Fault::Unsupported);
+        Stage::Hook
     } else if first_object
         || matches!(receiver, Value::Object(_))
         || matches!(args[1], Value::Object(_))
@@ -269,19 +289,31 @@ where
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     let state = resume.state;
-    let step = pin!(primitive::resume(
-        host,
-        budget,
-        heap,
-        resume.conversion,
-        result
-    ))
-    .await?;
-    if let CallStep::Complete(BuiltinStep::Return(value)) = step {
-        pin!(advance(host, budget, heap, state, call, Some(value))).await
-    } else {
-        Ok(step.map_resume(|conversion| Resume { state, conversion }))
-    }
+    let converted = match resume.pending {
+        Pending::Primitive(pending) => {
+            let step = pin!(primitive::resume(host, budget, heap, pending, result)).await?;
+            if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+                Some(value)
+            } else {
+                return Ok(state.primitive(step));
+            }
+        }
+        Pending::Pattern(pending) => {
+            let call = Call {
+                receiver: state.receiver,
+                ..call
+            };
+            if let Some(step) = pin!(string_regexp::resume(
+                host, budget, heap, pending, call, result
+            ))
+            .await?
+            {
+                return Ok(state.pattern(step));
+            }
+            None
+        }
+    };
+    pin!(advance(host, budget, heap, state, call, converted)).await
 }
 
 async fn advance<H>(
@@ -303,8 +335,25 @@ where
             Stage::FirstNumber => (state.args[0], Hint::Number),
             Stage::SecondString => (state.args[1], Hint::String),
             Stage::SecondNumber => (state.args[1], Hint::Number),
-            // TODO(anp) enter the shared symbol dispatch before converting a needle.
-            Stage::RejectRegExp => return Err(Fault::Unsupported),
+            Stage::Hook | Stage::RejectRegExp => {
+                // Match, replace and split observe the original receiver.
+                // The three predicates have already converted their subject.
+                let call = Call {
+                    receiver: state.receiver,
+                    ..call
+                };
+                state.stage = if matches!(state.stage, Stage::Hook) {
+                    Stage::Subject
+                } else {
+                    Stage::FirstString
+                };
+                if let Some(step) =
+                    pin!(string_regexp::begin(host, budget, heap, state.method, call)).await?
+                {
+                    return Ok(state.pattern(step));
+                }
+                continue;
+            }
             Stage::Finish => break,
         };
         let value = if let Some(value) = converted.take() {
@@ -314,7 +363,7 @@ where
             if let CallStep::Complete(BuiltinStep::Return(value)) = step {
                 value
             } else {
-                return Ok(step.map_resume(|conversion| Resume { state, conversion }));
+                return Ok(state.primitive(step));
             }
         } else {
             value
