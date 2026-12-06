@@ -26,6 +26,7 @@ pub enum Resume {
     Visit(typed_visit::Resume),
     Reflect(view_reflect::Resume),
     Atomics(atomics_builtin::Resume),
+    Data(data_builtin::Resume),
 }
 
 pub fn handles<H>(heap: &Heap<H>, method: Builtin, call: Call<'_>) -> Result<bool, Fault<H::Error>>
@@ -55,6 +56,10 @@ where
     }
     if let Builtin::Atomics(m) = method {
         invoke!(output, Atomics, atomics_builtin::begin(state, m, call));
+        return output;
+    }
+    if let Builtin::DataView(m) = method {
+        invoke!(output, Data, data_builtin::begin(state, m, call));
         return output;
     }
     if let Builtin::TypedArray(m) = method {
@@ -118,6 +123,7 @@ where
             atomics_builtin::resume(state, next, result)
         ),
         Resume::Codec(next) => invoke!(output, Codec, uint8_builtin::resume(state, next, result)),
+        Resume::Data(next) => invoke!(output, Data, data_builtin::resume(state, next, result)),
     }
     output
 }

@@ -1,4 +1,4 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//build:rust.bzl", "host_test", "interpreter_library")
 
 interpreter_library(
     name = "data_builtin",
@@ -20,5 +20,15 @@ interpreter_library(
         "//jillclimb/typed_array",
         "//jillclimb/value",
         "//jillclimb/view_access",
+    ],
+)
+
+host_test(
+    name = "script_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
     ],
 )
