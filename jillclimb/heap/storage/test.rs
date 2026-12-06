@@ -8,7 +8,7 @@ use std::rc::Rc;
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind, snapshot_keys};
 use heap_test_host::ready;
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use property::Descriptor;
+use property::{Descriptor, Kind};
 use value::{PropertyKey, Value};
 
 #[derive(Default)]
@@ -16,12 +16,20 @@ struct Provider {
     slots: Rc<Cell<isize>>,
     units: Rc<Cell<isize>>,
     requests: Cell<usize>,
+    checks_left: Cell<Option<usize>>,
 }
 
 impl Host for Provider {
     type Error = Infallible;
     fn cancelled(&self) -> bool {
-        false
+        match self.checks_left.get() {
+            None => false,
+            Some(0) => true,
+            Some(n) => {
+                self.checks_left.set(Some(n - 1));
+                false
+            }
+        }
     }
 }
 
@@ -142,5 +150,58 @@ fn combined_peak() {
         assert_eq!(heap.slot_count(), Ok(0));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+}
+
+/// Each visited property still consumes fuel and checks cancellation
+/// even when the complete walk uses one checked immutable slot view.
+#[test]
+fn lookup_limits() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut budget, 17, 8)).unwrap();
+        let object = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let mut names = Vec::new();
+        for n in 0..8 {
+            let value = Value::Number(f64::from(n));
+            let descriptor = Descriptor::data(value);
+            let key = PropertyKey::String(heap.intern(&host, &mut budget, &[n]).unwrap());
+            assert!(
+                heap.define(&host, &mut budget, object, key, descriptor.into())
+                    .unwrap()
+            );
+            names.push((key, value));
+        }
+        for (index, (key, value)) in names.into_iter().rev().enumerate() {
+            let read = |budget: &mut Budget| {
+                let Some(Descriptor {
+                    kind: Kind::Data { value, .. },
+                    ..
+                }) = heap.own(&host, budget, object, key)?
+                else {
+                    return Err(Fault::InvalidState);
+                };
+                Ok(value)
+            };
+            let visits = 2 + index;
+            let mut exact = policy.clone();
+            exact.set(Resource::Fuel, Limit::Finite(visits));
+            let mut bucket = Budget::new(&exact);
+            assert_eq!(read(&mut bucket), Ok(value));
+            assert_eq!(bucket.used(Resource::Fuel), visits);
+            exact.set(Resource::Fuel, Limit::Finite(visits - 1));
+            assert_eq!(
+                read(&mut Budget::new(&exact)),
+                Err(Fault::Exhausted(Resource::Fuel))
+            );
+            host.checks_left.set(Some(visits - 1));
+            assert_eq!(read(&mut Budget::new(&policy)), Err(Fault::Cancelled));
+            host.checks_left.set(None);
+            assert_eq!(read(&mut budget), Ok(value));
+        }
     }
 }

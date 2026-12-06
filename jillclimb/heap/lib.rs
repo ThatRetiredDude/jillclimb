@@ -2002,17 +2002,22 @@ impl<H: HeapHost> Heap<H> {
             }
         }
         let mut next = object.last;
+        if next.is_none() {
+            return Ok(None);
+        }
+        // No guest effects intervene. Keep one checked view through the
+        // walk and through any mapped parameter read on a matching entry.
+        let slots = self.slots()?;
         while let Some(index) = next {
             budget.charge(host, Resource::Fuel, 1)?;
-            let Entry::Property(mut property) = self.slot(index)? else {
+            let Some(HeapSlot(Entry::Property(property))) = slots.get(offset(index)?) else {
                 return Err(Fault::InvalidState);
             };
             next = property.previous_for(owner, index)?;
             if property.key == key {
-                if property.parameter.is_some() {
-                    property.materialize(self.slots()?)?;
-                }
-                if let Some(descriptor) = property.descriptor {
+                let mut current = *property;
+                current.materialize(slots)?;
+                if let Some(descriptor) = current.descriptor {
                     return Ok(Some(Located {
                         index: Some(index),
                         descriptor,
