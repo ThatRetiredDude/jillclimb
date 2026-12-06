@@ -134,3 +134,77 @@ fn signed_round_trips() {
         }
     }
 }
+
+/// When a year lacks a leap month, addition constrains forward in Hebrew
+/// and backward in Chinese and Dangi. Differences compare the original code.
+#[test]
+fn missing_leap_months() {
+    for (calendar, start, earlier, later) in [
+        (
+            Calendar::Hebrew,
+            date(2024, 2, 24),
+            date(2023, 3, 8),
+            date(2025, 3, 15),
+        ),
+        (
+            Calendar::Chinese,
+            date(2023, 4, 5),
+            date(2022, 3, 17),
+            date(2024, 3, 24),
+        ),
+        (
+            Calendar::Dangi,
+            date(2023, 4, 5),
+            date(2022, 3, 17),
+            date(2024, 3, 24),
+        ),
+    ] {
+        assert!(calendar.fields(start).month_code.leap());
+        let replacement_direction = if calendar == Calendar::Hebrew { 1 } else { -1 };
+        for (years, end) in [(-1, earlier), (1, later)] {
+            let one_year = DateDuration {
+                years,
+                ..DateDuration::default()
+            };
+            assert_eq!(one_year.add_to(calendar, start, Overflow::Reject), None);
+            assert_eq!(
+                one_year.add_to(calendar, start, Overflow::Constrain),
+                Some(end)
+            );
+            let diff = DateDuration::until(calendar, start, end, Unit::Year).unwrap();
+            let reverse = DateDuration::until(calendar, end, start, Unit::Year).unwrap();
+            if years == replacement_direction {
+                assert_eq!(diff, one_year);
+                assert_eq!(
+                    (reverse.years, reverse.months, reverse.days),
+                    (-years, -years, 0)
+                );
+            } else {
+                assert_eq!((diff.years, diff.months, diff.days), (0, 12 * years, 0));
+                assert_eq!(
+                    (reverse.years, reverse.months, reverse.days),
+                    (0, -12 * years, 0)
+                );
+            }
+        }
+    }
+}
+
+/// The short thirteenth month can have six days. Reject only when the
+/// final month after both year and month offsets lacks the original day.
+#[test]
+fn thirteenth_month() {
+    let cal = Calendar::Coptic;
+    let start = cal.date(3, 13, 6).unwrap();
+    let mut add = DateDuration {
+        years: 1,
+        ..DateDuration::default()
+    };
+    assert_eq!(add.add_to(cal, start, Overflow::Reject), None);
+    assert_eq!(
+        add.add_to(cal, start, Overflow::Constrain),
+        cal.date(4, 13, 5)
+    );
+    add.months = 1;
+    assert_eq!(add.add_to(cal, start, Overflow::Reject), cal.date(5, 1, 6));
+}
