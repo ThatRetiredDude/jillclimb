@@ -646,6 +646,24 @@ fn locale_case_order() {
     );
 }
 
+/// A branded locale supplies its canonical tag without user coercion.
+/// Choosing its case rules still requires validating later requests.
+#[test]
+fn locale_case_uses_initialized_locale() {
+    check(
+        r#"
+        const first = new Intl.Locale("AZJ");
+        first[Symbol.toPrimitive] = () => { throw "unexpected coercion"; };
+        let rejected = false;
+        try { "i".toLocaleUpperCase([first, null]); }
+        catch (e) { rejected = e instanceof TypeError; }
+        rejected && first.language === "az" &&
+            "i".toLocaleUpperCase([first]) === "\u0130" &&
+            "I\u0323\u0307".toLocaleLowerCase(first) === "i\u0323"
+    "#,
+    );
+}
+
 /// Every trailing locale must be valid. Abrupt completion propagates
 /// immediately, and ordinary casing ignores locale arguments altogether.
 #[test]
