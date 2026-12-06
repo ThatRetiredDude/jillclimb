@@ -10,11 +10,11 @@ use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, PromiseMethod};
-use jobs::{Function, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
+use jobs::{Callback, Function, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
 use policy::{Budget, Fault, Host, Policy, Resource};
 use promise_builtin::{Arguments, Resume, Step, call, invoke, next_job, resume};
 use property::{Descriptor, Kind};
-use value::{ObjectId, PropertyKey, Value};
+use value::{ObjectId, PropertyKey, RealmId, Value};
 
 struct Instance {
     budget: Budget,
@@ -303,12 +303,23 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
                     rejected: Some(handler),
                     capability: None,
                 },
+                RealmId::PRIMARY,
             )
             .unwrap();
     } else if op == Transition::Dequeue {
         assert!(source.claim(pair));
         queue
-            .adopt(&host, &mut budget, &mut source, pair, target, handler)
+            .adopt(
+                &host,
+                &mut budget,
+                &mut source,
+                pair,
+                target,
+                Callback {
+                    function: handler,
+                    realm: RealmId::PRIMARY,
+                },
+            )
             .unwrap();
     }
     heap.set_kind(id, ObjectKind::Promise(source)).unwrap();

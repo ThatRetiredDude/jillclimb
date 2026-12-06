@@ -8,10 +8,10 @@ use heap::{Heap, HeapHost, ObjectKind};
 use jobs::{
     Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Restore, Settlement,
 };
-use policy::{Budget, Host};
+use policy::{Budget, Fault, Host};
 use promise_elements::{Element, Kind, Link};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{BigIntId, ObjectId, Value};
+use value::{BigIntId, ObjectId, RealmId, Value};
 
 /// A group owns each link exclusively. A strictly decreasing traversal
 /// cannot visit a link twice. Equal totals exclude disconnected records
@@ -106,8 +106,13 @@ where
     out.size(jobs.capacity())?;
     let mut ready = jobs.ready_jobs();
     out.u32(ready.count())?;
-    while let Some(job) = ready.next(jobs)? {
-        match job {
+    while let Some(queued) = ready.next(jobs)? {
+        // TODO(anp) Encode and verify the captured realm when snapshots
+        // admit more than the primary global and its intrinsic table.
+        if queued.realm != RealmId::PRIMARY {
+            return Err(Fault::Unsupported.into());
+        }
+        match queued.job {
             Job::Reaction { promise, reactions } => {
                 out.u8(0)?;
                 out.u32(promise.index())?;

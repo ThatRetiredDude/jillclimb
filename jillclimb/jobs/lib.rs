@@ -10,7 +10,7 @@ use heap_storage::Storage;
 use policy::{Budget, Fault, Host, Resource};
 use promise_elements::Element;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, Value};
+use value::{ObjectId, RealmId, Value};
 
 pub trait JobHost: Host {
     type JobBuffer: AsRef<[JobSlot]> + AsMut<[JobSlot]>;
@@ -49,8 +49,8 @@ impl<H: JobHost> Jobs<H> {
         self.slots.capacity()
     }
 
-    pub const fn ready_jobs(&self) -> Records {
-        Records(self.ready)
+    pub const fn ready_jobs(&self) -> Ready {
+        Ready(Records(self.ready))
     }
 
     /// Ensure space for a reaction or a thenable. No promise borrow is needed
@@ -93,6 +93,7 @@ impl<H: JobHost> Jobs<H> {
         budget: &mut Budget,
         promise: &mut Promise,
         reactions: Reactions,
+        realm: RealmId,
     ) -> Result<(), Fault<H::Error>> {
         let job = Job::Reaction {
             promise: promise.pair.promise,
@@ -102,34 +103,52 @@ impl<H: JobHost> Jobs<H> {
             State::Pending { reactions, .. } => Some(reactions),
             State::Settled(_) => None,
         };
-        self.insert(host, budget, job, list)?;
+        self.insert(host, budget, Queued { job, realm }, list)?;
         promise.handled = true;
         Ok(())
     }
 
-    /// `FulfillPromise` or `RejectPromise` after claiming the resolving pair.
-    pub fn settle(
+    /// Stage the job realm only when the outcome is known. These fields
+    /// are private scratch while the reactions are dormant. A failed or
+    /// dropped preparation publishes no jobs. A retry replaces every field.
+    pub fn prepare_settlement(
         &mut self,
-        host: &H,
-        budget: &mut Budget,
-        promise: &mut Promise,
+        promise: Promise,
         pair: Resolver,
         result: Settlement,
-    ) -> Result<(), Fault<H::Error>> {
-        let reactions = promise.claimed(pair).ok_or(Fault::InvalidState)?;
-        let count = usize::try_from(reactions.count).map_err(|_| Fault::Overflow)?;
-        let mut quota = budget.reserve(host, Resource::Jobs, count)?;
-        if count != 0 {
+        mut select: impl FnMut(Option<ObjectId>) -> Result<RealmId, Fault<H::Error>>,
+    ) -> Result<SettlementPlan<'_, H>, Fault<H::Error>> {
+        let mut list = promise.claimed(pair).ok_or(Fault::InvalidState)?;
+        if list.count != 0 {
             let slots = self.slots.write()?;
             if slots.is_empty() {
                 return Err(Fault::InvalidState);
             }
-            quota.check(host)?;
-            self.ready.append(slots, reactions)?;
+            while list.count != 0 {
+                let slot = slots.get_mut(index(list.first)?).ok_or(Fault::Capacity)?;
+                let Some(Payload::Job(queued)) = &mut slot.payload else {
+                    return Err(Fault::InvalidState);
+                };
+                let Job::Reaction {
+                    promise: source,
+                    reactions,
+                } = queued.job
+                else {
+                    return Err(Fault::InvalidState);
+                };
+                if source != pair.promise {
+                    return Err(Fault::InvalidState);
+                }
+                list = list.rest(slot.next).ok_or(Fault::InvalidState)?;
+                let (handler, _) = reactions.selected(result);
+                queued.realm = select(handler)?;
+            }
         }
-        promise.state = State::Settled(result);
-        quota.keep();
-        Ok(())
+        Ok(SettlementPlan {
+            jobs: self,
+            promise,
+            result,
+        })
     }
 
     /// Capture the callable obtained by the synchronous Get(then). Only the
@@ -141,7 +160,7 @@ impl<H: JobHost> Jobs<H> {
         promise: &mut Promise,
         pair: Resolver,
         thenable: ObjectId,
-        then: ObjectId,
+        then: Callback,
     ) -> Result<(), Fault<H::Error>> {
         let reactions = promise.claimed(pair).ok_or(Fault::InvalidState)?;
         if pair.promise == thenable {
@@ -155,10 +174,13 @@ impl<H: JobHost> Jobs<H> {
         self.insert(
             host,
             budget,
-            Job::Thenable {
-                resolver,
-                thenable,
-                then,
+            Queued {
+                job: Job::Thenable {
+                    resolver,
+                    thenable,
+                    then: then.function,
+                },
+                realm: then.realm,
             },
             None,
         )?;
@@ -171,7 +193,7 @@ impl<H: JobHost> Jobs<H> {
     }
 
     /// Inspect a job while preparing any required host storage.
-    pub fn peek(&self) -> Result<Option<Job>, Fault<H::Error>> {
+    pub fn peek(&self) -> Result<Option<Queued>, Fault<H::Error>> {
         self.ready_jobs().next(self)
     }
 
@@ -184,7 +206,7 @@ impl<H: JobHost> Jobs<H> {
         }
         let (job, rest) = self.take(host, budget, self.ready, Payload::job)?;
         self.ready = rest;
-        Ok(Some(job))
+        Ok(Some(job.job))
     }
 
     /// Charge a queued generator request until its capability is taken for
@@ -331,7 +353,7 @@ impl<H: JobHost> Jobs<H> {
         &mut self,
         host: &H,
         budget: &mut Budget,
-        job: Job,
+        job: Queued,
         dormant: Option<&mut List>,
     ) -> Result<(), Fault<H::Error>> {
         let mut quota = budget.reserve(host, Resource::Jobs, usize::from(dormant.is_none()))?;
@@ -385,6 +407,35 @@ impl<H: JobHost> Jobs<H> {
 impl<H: JobHost> Default for Jobs<H> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Holds exclusive access to the staged reactions until the heap and
+/// queue can commit together. No callback or suspension may intervene.
+pub struct SettlementPlan<'a, H: JobHost> {
+    jobs: &'a mut Jobs<H>,
+    promise: Promise,
+    result: Settlement,
+}
+
+impl<H: JobHost> SettlementPlan<'_, H> {
+    pub fn commit(mut self, host: &H, budget: &mut Budget) -> Result<Promise, Fault<H::Error>> {
+        let State::Pending { reactions, .. } = self.promise.state else {
+            return Err(Fault::InvalidState);
+        };
+        let count = usize::try_from(reactions.count).map_err(|_| Fault::Overflow)?;
+        let mut quota = budget.reserve(host, Resource::Jobs, count)?;
+        if count != 0 {
+            let slots = self.jobs.slots.write()?;
+            if slots.is_empty() {
+                return Err(Fault::InvalidState);
+            }
+            quota.check(host)?;
+            self.jobs.ready.append(slots, reactions)?;
+        }
+        self.promise.state = State::Settled(self.result);
+        quota.keep();
+        Ok(self.promise)
     }
 }
 
@@ -790,6 +841,19 @@ pub enum Job {
     },
 }
 
+/// A job's realm survives revocation of any proxy in its callback chain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Queued {
+    pub job: Job,
+    pub realm: RealmId,
+}
+
+#[derive(Clone, Copy)]
+pub struct Callback {
+    pub function: ObjectId,
+    pub realm: RealmId,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Reactions {
     pub fulfilled: Option<ObjectId>,
@@ -797,10 +861,35 @@ pub struct Reactions {
     pub capability: Option<Callbacks>,
 }
 
+impl Reactions {
+    pub const fn selected(self, result: Settlement) -> (Option<ObjectId>, Value) {
+        match result {
+            Settlement::Fulfilled(value) => (self.fulfilled, value),
+            Settlement::Rejected(value) => (self.rejected, value),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Callbacks {
     pub resolve: ObjectId,
     pub reject: ObjectId,
+}
+
+/// Only ready jobs have an observable enqueue-time realm.
+pub struct Ready(Records);
+
+impl Ready {
+    pub const fn count(&self) -> u32 {
+        self.0.count()
+    }
+
+    pub fn next<H>(&mut self, jobs: &Jobs<H>) -> Result<Option<Queued>, Fault<H::Error>>
+    where
+        H: JobHost,
+    {
+        self.0.entry(jobs)
+    }
 }
 
 /// Traverse a list in order while its queue and heap remain stationary.
@@ -812,6 +901,13 @@ impl Records {
     }
 
     pub fn next<H>(&mut self, jobs: &Jobs<H>) -> Result<Option<Job>, Fault<H::Error>>
+    where
+        H: JobHost,
+    {
+        Ok(self.entry(jobs)?.map(|entry| entry.job))
+    }
+
+    fn entry<H>(&mut self, jobs: &Jobs<H>) -> Result<Option<Queued>, Fault<H::Error>>
     where
         H: JobHost,
     {
@@ -854,8 +950,15 @@ impl<H: JobHost> Restore<'_, H> {
             State::Pending { reactions, .. } => Some(reactions),
             State::Settled(_) => None,
         };
-        self.jobs
-            .link(self.host, self.budget, Payload::Job(job), list)?;
+        self.jobs.link(
+            self.host,
+            self.budget,
+            Payload::Job(Queued {
+                job,
+                realm: RealmId::PRIMARY,
+            }),
+            list,
+        )?;
         Ok(())
     }
 
@@ -875,10 +978,13 @@ impl<H: JobHost> Restore<'_, H> {
         self.jobs.link(
             self.host,
             self.budget,
-            Payload::Job(Job::Thenable {
-                resolver: source.pair,
-                thenable,
-                then,
+            Payload::Job(Queued {
+                job: Job::Thenable {
+                    resolver: source.pair,
+                    thenable,
+                    then,
+                },
+                realm: RealmId::PRIMARY,
             }),
             None,
         )?;
@@ -922,12 +1028,12 @@ pub struct JobSlot {
 
 #[derive(Clone, Copy)]
 enum Payload {
-    Job(Job),
+    Job(Queued),
     Request(ObjectId, Request),
 }
 
 impl Payload {
-    const fn job(self) -> Option<Job> {
+    const fn job(self) -> Option<Queued> {
         if let Self::Job(job) = self {
             Some(job)
         } else {

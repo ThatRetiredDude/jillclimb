@@ -21,7 +21,7 @@ use heap::{ArgumentList, Heap, HeapHost, ObjectKind};
 use intrinsic::{
     ArrayMethod, AsyncFunctionMethod, Builtin, FunctionMethod, GeneratorMethod, Intrinsic,
 };
-use jobs::{Callbacks, Job, JobHost, Jobs, Resumption, Settlement};
+use jobs::{Callbacks, JobHost, Jobs, Resumption};
 use policy::{Budget, Fault, Resource};
 use programs::{CodeId, Pending, ProgramHost, Programs};
 use value::{ObjectId, RealmId, Value};
@@ -1174,48 +1174,11 @@ where
         Ok(Flow::Async(Async::Resume(handler, sent)))
     }
 
-    /// Resolve the realm before creating thenable resolving functions
-    /// or proxy argument arrays. Function and bound targets are stable.
-    fn job_realm(&self, budget: &mut Budget) -> Result<RealmId, Fault<H::Error>> {
-        let (owner, callback) = match self.jobs.peek()?.ok_or(Fault::InvalidState)? {
-            Job::Thenable { resolver, then, .. } => (resolver.promise(), Some(then)),
-            Job::Reaction { promise, reactions } => {
-                let ObjectKind::Promise(source) = self.heap.kind(promise)? else {
-                    return Err(Fault::InvalidState);
-                };
-                let handler = match source.result().ok_or(Fault::InvalidState)? {
-                    Settlement::Fulfilled(_) => reactions.fulfilled,
-                    Settlement::Rejected(_) => reactions.rejected,
-                };
-                (promise, handler)
-            }
-        };
-        let realm = self.heap.realm_of(owner)?;
-        let Some(callback) = callback else {
-            return Ok(realm);
-        };
-        if let Some(target) = constructor_prototype::function_realm(
-            self.host,
-            budget,
-            self.heap,
-            callback,
-            constructor_prototype::RealmCheck::Always,
-        )? {
-            return Ok(target);
-        }
-        // TODO(anp) Save the enqueue-time realm for revoked proxy
-        // handlers when ready jobs can persist it across snapshots.
-        if self.environments.has_secondary(self.host, budget)? {
-            return Err(Fault::Unsupported);
-        }
-        Ok(realm)
-    }
-
     pub async fn job(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
     ) -> Result<Flow, Fault<H::Error>> {
-        let realm = self.job_realm(stack.budget())?;
+        let realm = self.jobs.peek()?.ok_or(Fault::InvalidState)?.realm;
         self.heap.enter_realm(realm)?;
         pin!(stack.push(
             self.host,

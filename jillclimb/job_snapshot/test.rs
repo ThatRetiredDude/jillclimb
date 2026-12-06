@@ -14,11 +14,13 @@ use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, PromiseMethod};
 use job_snapshot::{read_snapshot, write_snapshot};
-use jobs::{Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
+use jobs::{
+    Callback, Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement,
+};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use promise_elements::{Element, Group, Kind, Link};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, Value};
+use value::{ObjectId, RealmId, Value};
 
 const A: ObjectId = ObjectId::new(0);
 const B: ObjectId = ObjectId::new(1);
@@ -209,23 +211,35 @@ impl Instance {
             };
             ready(this.jobs.reserve(host, &mut this.budget)).unwrap();
             this.jobs
-                .then(host, &mut this.budget, source, reactions)
+                .then(host, &mut this.budget, source, reactions, RealmId::PRIMARY)
                 .unwrap();
         }
         assert!(b.claim(second));
-        this.jobs
-            .settle(
-                host,
-                &mut this.budget,
-                &mut b,
+        b = this
+            .jobs
+            .prepare_settlement(
+                b,
                 second,
                 Settlement::Rejected(Value::Object(THENABLE)),
+                |_| Ok(RealmId::PRIMARY),
             )
+            .unwrap()
+            .commit(host, &mut this.budget)
             .unwrap();
         assert!(a.claim(first));
         ready(this.jobs.reserve(host, &mut this.budget)).unwrap();
         this.jobs
-            .adopt(host, &mut this.budget, &mut a, first, THENABLE, REJECT)
+            .adopt(
+                host,
+                &mut this.budget,
+                &mut a,
+                first,
+                THENABLE,
+                Callback {
+                    function: REJECT,
+                    realm: RealmId::PRIMARY,
+                },
+            )
             .unwrap();
         this.heap.set_kind(A, ObjectKind::Promise(a)).unwrap();
         this.heap.set_kind(B, ObjectKind::Promise(b)).unwrap();
@@ -323,14 +337,16 @@ impl Instance {
                 assert!(a.start_thenable(resolver));
                 assert!(!a.claim(stale));
                 assert!(a.claim(resolver));
-                self.jobs
-                    .settle(
-                        host,
-                        &mut self.budget,
-                        &mut a,
+                a = self
+                    .jobs
+                    .prepare_settlement(
+                        a,
                         resolver,
                         Settlement::Fulfilled(Value::Number(-0.0)),
+                        |_| Ok(RealmId::PRIMARY),
                     )
+                    .unwrap()
+                    .commit(host, &mut self.budget)
                     .unwrap();
                 self.heap.set_kind(A, ObjectKind::Promise(a)).unwrap();
             }
@@ -488,12 +504,12 @@ fn changed_views_preserve_queue_and_charges() {
         for mode in [Mode::ShortRead, Mode::LongWrite] {
             host.mode.set(mode);
             assert_eq!(instance.jobs.capacity(), capacity);
-            let job = if matches!(mode, Mode::ShortRead) {
-                instance.jobs.peek()
+            let error = if matches!(mode, Mode::ShortRead) {
+                instance.jobs.peek().unwrap_err()
             } else {
-                instance.jobs.pop(&host, &mut instance.budget)
+                instance.jobs.pop(&host, &mut instance.budget).unwrap_err()
             };
-            assert!(matches!(job, Err(Fault::Capacity)));
+            assert!(matches!(error, Fault::Capacity));
             assert!(matches!(
                 ready(instance.jobs.reserve(&host, &mut instance.budget)),
                 Err(Fault::Capacity)
@@ -800,5 +816,52 @@ fn ordered_result_links() {
                 }
             }
         }
+    }
+}
+
+/// Both preparation and commit must check the entire admitted extent.
+/// Drift after successful selection leaves the queue and charges untouched.
+#[test]
+fn changed_views_during_realm_capture() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let (mut promise, pair) = Promise::new(A);
+        ready(jobs.reserve(&host, &mut budget)).unwrap();
+        jobs.then(
+            &host,
+            &mut budget,
+            &mut promise,
+            Reactions::default(),
+            RealmId::PRIMARY,
+        )
+        .unwrap();
+        assert!(promise.claim(pair));
+        let outcome = Settlement::Fulfilled(Value::Null);
+        host.mode.set(Mode::LongWrite);
+        assert!(matches!(
+            jobs.prepare_settlement(promise, pair, outcome, |_| unreachable!()),
+            Err(Fault::Capacity)
+        ));
+        host.mode.set(Mode::Exact);
+        let plan = jobs
+            .prepare_settlement(promise, pair, outcome, |_| Ok(RealmId::new(2)))
+            .unwrap();
+        host.mode.set(Mode::LongWrite);
+        assert!(matches!(
+            plan.commit(&host, &mut budget),
+            Err(Fault::Capacity)
+        ));
+        assert_eq!(budget.used(Resource::Jobs), 0);
+        assert_eq!(jobs.ready(), 0);
+        host.mode.set(Mode::Exact);
+        let plan = jobs
+            .prepare_settlement(promise, pair, outcome, |_| Ok(RealmId::PRIMARY))
+            .unwrap();
+        promise = plan.commit(&host, &mut budget).unwrap();
+        assert_eq!(promise.result(), Some(outcome));
+        assert_eq!(jobs.peek().unwrap().unwrap().realm, RealmId::PRIMARY);
+        assert_eq!(budget.used(Resource::Jobs), 1);
     }
 }

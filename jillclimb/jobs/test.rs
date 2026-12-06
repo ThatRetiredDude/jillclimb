@@ -9,11 +9,11 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use jobs::{
-    Callbacks, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request, Requests, Resumption,
-    Settlement,
+    Callback, Callbacks, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request, Requests,
+    Resumption, Settlement,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use value::{ObjectId, Value};
+use value::{ObjectId, RealmId, Value};
 
 #[derive(Default)]
 struct Store {
@@ -131,21 +131,21 @@ fn reactions_keep_order_through_growth_and_reuse() {
     for i in 0..8 {
         reserve(&mut jobs, &host, &mut budget).unwrap();
         let target = if i % 2 == 0 { &mut a } else { &mut b };
-        jobs.then(&host, &mut budget, target, handlers(i)).unwrap();
+        jobs.then(&host, &mut budget, target, handlers(i), RealmId::PRIMARY)
+            .unwrap();
     }
     assert_eq!(budget.used(Resource::Jobs), 0);
     assert_eq!(jobs.ready(), 0);
     assert!(a.handled() && b.handled());
     for (target, pair) in [(&mut b, second), (&mut a, first)] {
         assert!(target.claim(pair));
-        jobs.settle(
-            &host,
-            &mut budget,
-            target,
-            pair,
-            Settlement::Fulfilled(Value::Null),
-        )
-        .unwrap();
+        *target = jobs
+            .prepare_settlement(*target, pair, Settlement::Fulfilled(Value::Null), |_| {
+                Ok(RealmId::PRIMARY)
+            })
+            .unwrap()
+            .commit(&host, &mut budget)
+            .unwrap();
         assert_eq!(target.result(), Some(Settlement::Fulfilled(Value::Null)));
         assert!(!target.claim(pair));
     }
@@ -166,7 +166,8 @@ fn reactions_keep_order_through_growth_and_reuse() {
         );
         if i == 1 {
             reserve(&mut jobs, &host, &mut budget).unwrap();
-            jobs.then(&host, &mut budget, &mut a, handlers(8)).unwrap();
+            jobs.then(&host, &mut budget, &mut a, handlers(8), RealmId::PRIMARY)
+                .unwrap();
         }
     }
     assert_eq!(jobs.pop(&host, &mut budget).unwrap(), None);
@@ -190,8 +191,18 @@ fn one_shot_through_nested_adoption() {
         reserve(&mut jobs, &host, &mut budget).unwrap();
         let thenable = ObjectId::new(id);
         let then = ObjectId::new(1002);
-        jobs.adopt(&host, &mut budget, &mut p, current, thenable, then)
-            .unwrap();
+        jobs.adopt(
+            &host,
+            &mut budget,
+            &mut p,
+            current,
+            thenable,
+            Callback {
+                function: then,
+                realm: RealmId::PRIMARY,
+            },
+        )
+        .unwrap();
         assert!(!p.claim(current));
         assert!(p.result().is_none());
         let job = jobs.pop(&host, &mut budget).unwrap().unwrap();
@@ -214,7 +225,10 @@ fn one_shot_through_nested_adoption() {
     }
     assert!(p.claim(current));
     let reason = Settlement::Rejected(Value::Number(42.0));
-    jobs.settle(&host, &mut budget, &mut p, current, reason)
+    p = jobs
+        .prepare_settlement(p, current, reason, |_| Ok(RealmId::PRIMARY))
+        .unwrap()
+        .commit(&host, &mut budget)
         .unwrap();
     assert_eq!(p.result(), Some(reason));
     assert!(!p.claim(current));
@@ -235,17 +249,17 @@ fn quota_precedes_settlement() {
         let (mut p, pair) = Promise::new(ObjectId::new(1));
         for i in 0..2 {
             reserve(&mut jobs, &host, &mut budget).unwrap();
-            jobs.then(&host, &mut budget, &mut p, handlers(i)).unwrap();
+            jobs.then(&host, &mut budget, &mut p, handlers(i), RealmId::PRIMARY)
+                .unwrap();
         }
         assert!(p.claim(pair));
         let before = p;
-        let result = jobs.settle(
-            &host,
-            &mut budget,
-            &mut p,
-            pair,
-            Settlement::Fulfilled(Value::Null),
-        );
+        let plan = jobs
+            .prepare_settlement(p, pair, Settlement::Fulfilled(Value::Null), |_| {
+                Ok(RealmId::PRIMARY)
+            })
+            .unwrap();
+        let result = plan.commit(&host, &mut budget);
         if limit == 2 {
             result.unwrap();
             assert_eq!(budget.used(Resource::Jobs), 2);
@@ -268,7 +282,8 @@ fn failed_growth_retains_old_queue() {
         let mut jobs = Jobs::new();
         let (mut p, pair) = Promise::new(ObjectId::new(1));
         reserve(&mut jobs, &host, &mut budget).unwrap();
-        jobs.then(&host, &mut budget, &mut p, handlers(2)).unwrap();
+        jobs.then(&host, &mut budget, &mut p, handlers(2), RealmId::PRIMARY)
+            .unwrap();
         let owner = ObjectId::new(9);
         let mut requests = Requests::EMPTY;
         reserve(&mut jobs, &host, &mut budget).unwrap();
@@ -303,14 +318,14 @@ fn failed_growth_retains_old_queue() {
             request(1)
         );
         assert!(p.claim(pair));
-        jobs.settle(
-            &host,
-            &mut budget,
-            &mut p,
-            pair,
-            Settlement::Fulfilled(Value::Null),
-        )
-        .unwrap();
+        let settled = jobs
+            .prepare_settlement(p, pair, Settlement::Fulfilled(Value::Null), |_| {
+                Ok(RealmId::PRIMARY)
+            })
+            .unwrap()
+            .commit(&host, &mut budget)
+            .unwrap();
+        assert_eq!(settled.result(), Some(Settlement::Fulfilled(Value::Null)));
         assert_eq!(
             jobs.pop(&host, &mut budget).unwrap(),
             Some(Job::Reaction {
@@ -379,7 +394,8 @@ fn exact_capacity_at_peak_memory_boundary() {
         let (mut p, _) = Promise::new(ObjectId::new(0));
         for i in 0..count {
             reserve(&mut jobs, &host, &mut budget).unwrap();
-            jobs.then(&host, &mut budget, &mut p, handlers(i)).unwrap();
+            jobs.then(&host, &mut budget, &mut p, handlers(i), RealmId::PRIMARY)
+                .unwrap();
         }
         assert_eq!(
             budget.used(Resource::MemoryBytes),
@@ -417,8 +433,14 @@ fn completed_promises() {
         assert_eq!(promise.dormant().count(), 0);
         reserve(&mut jobs, &host, &mut budget).unwrap();
         let reactions = Reactions::default();
-        jobs.then(&host, &mut budget, &mut promise, reactions)
-            .unwrap();
+        jobs.then(
+            &host,
+            &mut budget,
+            &mut promise,
+            reactions,
+            RealmId::PRIMARY,
+        )
+        .unwrap();
         assert!(promise.handled());
         assert_eq!(promise.result(), Some(expected));
         assert_eq!(
@@ -451,8 +473,14 @@ fn independent_requests() {
             jobs.push_request(&host, &mut budget, b, &mut two, request(11 - i))
                 .unwrap();
             reserve(&mut jobs, &host, &mut budget).unwrap();
-            jobs.then(&host, &mut budget, &mut settled, handlers(i))
-                .unwrap();
+            jobs.then(
+                &host,
+                &mut budget,
+                &mut settled,
+                handlers(i),
+                RealmId::PRIMARY,
+            )
+            .unwrap();
         }
         assert_eq!(jobs.ready(), 12);
         assert!(matches!(
@@ -575,5 +603,90 @@ fn later_queue_capacity() {
             );
         }
         assert_eq!(budget.used(Resource::Jobs), 0);
+    }
+}
+
+/// Failed, cancelled and abandoned captures leave the pending list intact.
+/// A retry selects every handler again and publishes the realms atomically.
+#[test]
+fn interrupted_realm_selection() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let (mut promise, pair) = Promise::new(ObjectId::new(8));
+        for id in 1..=3 {
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            jobs.then(
+                &host,
+                &mut budget,
+                &mut promise,
+                handlers(id),
+                RealmId::PRIMARY,
+            )
+            .unwrap();
+        }
+        assert!(promise.claim(pair));
+        let fulfilled = Settlement::Fulfilled(Value::Null);
+        let failed = jobs.prepare_settlement(promise, pair, fulfilled, |handler| {
+            if handler == Some(ObjectId::new(2)) {
+                return Err(Fault::Capacity);
+            }
+            Ok(RealmId::new(77))
+        });
+        assert!(matches!(failed, Err(Fault::Capacity)));
+        let abandoned = jobs.prepare_settlement(promise, pair, fulfilled, |_| Ok(RealmId::new(88)));
+        abandoned.unwrap();
+        assert!(jobs.peek().unwrap().is_none());
+        assert_eq!(budget.used(Resource::Jobs), 0);
+        let mut dormant = promise.dormant();
+        for id in 1..=3 {
+            assert_eq!(
+                dormant.next(&jobs).unwrap(),
+                Some(Job::Reaction {
+                    promise: pair.promise(),
+                    reactions: handlers(id)
+                })
+            );
+        }
+        assert_eq!(dormant.next(&jobs).unwrap(), None);
+        let result = Settlement::Rejected(Value::Null);
+        let captured = jobs
+            .prepare_settlement(promise, pair, result, |handler| {
+                assert_eq!(handler, None);
+                Ok(RealmId::new(44))
+            })
+            .unwrap();
+        promise = captured.commit(&host, &mut budget).unwrap();
+        assert_eq!(promise.result(), Some(result));
+        for _ in 1..=3 {
+            assert_eq!(jobs.peek().unwrap().unwrap().realm, RealmId::new(44));
+            assert!(jobs.pop(&host, &mut budget).unwrap().is_some());
+        }
+        assert_eq!(budget.used(Resource::Jobs), 0);
+
+        let (mut promise, pair) = Promise::new(ObjectId::new(9));
+        jobs.then(
+            &host,
+            &mut budget,
+            &mut promise,
+            handlers(4),
+            RealmId::PRIMARY,
+        )
+        .unwrap();
+        assert!(promise.claim(pair));
+        let captured = jobs
+            .prepare_settlement(promise, pair, fulfilled, |_| Ok(RealmId::new(99)))
+            .unwrap();
+        host.cancel.set(true);
+        assert!(matches!(
+            captured.commit(&host, &mut budget),
+            Err(Fault::Cancelled)
+        ));
+        host.cancel.set(false);
+        assert!(jobs.peek().unwrap().is_none());
+        assert_eq!(budget.used(Resource::Jobs), 0);
+        assert_eq!(promise.dormant().count(), 1);
+        assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
     }
 }

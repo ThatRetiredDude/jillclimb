@@ -8,10 +8,10 @@ use core::pin::pin;
 use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use jobs::{Callbacks, Capture, Function, JobHost, Jobs, Promise, Reactions, Resolver, Settlement};
-use policy::{Budget, Fault};
+use policy::{Budget, Fault, Resource};
 use promise_elements::{Element, Link};
 use property::{Descriptor, Kind};
-use value::{ObjectId, PropertyKey, StringId, Value};
+use value::{ObjectId, PropertyKey, RealmId, StringId, Value};
 
 /// The constructed object and its callable resolving functions.
 #[derive(Clone, Copy, Debug)]
@@ -244,6 +244,34 @@ where
     })
 }
 
+/// `NewPromiseReactionJob` and `NewPromiseResolveThenableJob` select
+/// the callback's realm at enqueue time. A revoked proxy falls back
+/// to the current realm. A reaction with no handler has no mandated
+/// job realm and runs in the source promise's realm.
+pub fn job_realm<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    source: ObjectId,
+    handler: Option<ObjectId>,
+) -> Result<RealmId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some(handler) = handler else {
+        budget.charge(host, Resource::Fuel, 1)?;
+        return heap.realm_of(source);
+    };
+    let realm = function_realm::get(
+        host,
+        budget,
+        heap,
+        handler,
+        function_realm::RealmCheck::Always,
+    )?;
+    Ok(realm.unwrap_or_else(|| heap.realm()))
+}
+
 /// Commit a single `PerformPromiseThen` with any staged result capability
 /// or handlers. The caller must first reserve one job slot.
 pub fn attach<H>(
@@ -265,8 +293,15 @@ where
     {
         return Err(Fault::InvalidState);
     }
+    let realm = if let Some(result) = promise.result() {
+        budget.check_charge(host, Resource::Jobs, 1)?;
+        let (handler, _) = reactions.selected(result);
+        job_realm(host, budget, &batch, source, handler)?
+    } else {
+        RealmId::PRIMARY
+    };
     batch.commit_transition(host, budget, source, |budget| {
-        jobs.then(host, budget, &mut promise, reactions)?;
+        jobs.then(host, budget, &mut promise, reactions, realm)?;
         Ok(ObjectKind::Promise(promise))
     })
 }
