@@ -222,3 +222,24 @@ fn bounded_stack() {
         .join()
         .unwrap();
 }
+
+/// A computed numeric key escapes as a string through an inherited proxy
+/// even when no guest property has ever used that spelling.
+#[test]
+fn observed_primitive_names() {
+    check(
+        &[
+            "let n = 123890, seen, child = Object.create(new Proxy({}, {
+            get(t,k,r) { seen=k; return r === child }
+         }));
+         Reflect.get(child, {toString(){return n}}) &&
+         typeof seen === 'string' && Number(seen) === n",
+            "let key, p = new Proxy({}, {set(t,k,v,r) {key=k; return v === 2 && r === p}});
+         Reflect.set(p, 176543, 2) && typeof key === 'string' && Number(key) === 176543",
+            "let t = {}, a = new Proxy(t,{});
+         Reflect.defineProperty(a, 893456, {value:1,configurable:true}) &&
+         Reflect.has(a, 893456) && Reflect.deleteProperty(a, 893456) && !Reflect.has(t, 893456)",
+        ],
+        None,
+    );
+}

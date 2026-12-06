@@ -7,7 +7,7 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
 use heap::{Heap, NamespaceTarget, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ReflectMethod, WellKnownSymbol};
-use policy::{Budget, Policy};
+use policy::{Budget, Policy, Resource};
 use reflect_builtin::Resume;
 use value::Value;
 
@@ -661,5 +661,106 @@ fn assignment_length_receiver() {
     assert_eq!(
         realm.call(ReflectMethod::Set, &[frozen, length, object, array]),
         FALSE
+    );
+}
+
+/// Reading missing primitive names cannot progressively consume guest
+/// storage. No string identity escapes these ordinary property queries.
+#[test]
+fn missing_primitive_names() {
+    let mut realm = Realm::new();
+    let target = realm.object(ObjectKind::Ordinary);
+    let sealed = realm.object(ObjectKind::Ordinary);
+    assert_eq!(
+        realm.call(ReflectMethod::PreventExtensions, &[sealed]),
+        TRUE
+    );
+    let before = (
+        realm.heap.slot_count().unwrap(),
+        realm.budget.used(Resource::MemoryBytes),
+    );
+    for i in 0..128 {
+        let name = Value::Number(f64::from(i + 345_670));
+        let (method, result) = match i % 4 {
+            0 => (ReflectMethod::Get, Return(Value::Undefined)),
+            1 => (ReflectMethod::Has, FALSE),
+            2 => (ReflectMethod::DeleteProperty, TRUE),
+            _ => (
+                ReflectMethod::GetOwnPropertyDescriptor,
+                Return(Value::Undefined),
+            ),
+        };
+        assert_eq!(realm.call(method, &[target, name]), result);
+        assert_eq!(
+            realm.call(ReflectMethod::Set, &[target, name, Value::Null, sealed]),
+            FALSE
+        );
+        assert_eq!(
+            realm.call(ReflectMethod::DefineProperty, &[target, name, Value::Null]),
+            TYPE_ERROR
+        );
+    }
+    assert_eq!(
+        (
+            realm.heap.slot_count().unwrap(),
+            realm.budget.used(Resource::MemoryBytes)
+        ),
+        before
+    );
+}
+
+/// An uninterned index may still denote a virtual character or create
+/// a property on another receiver. Only successful writes publish the key.
+#[test]
+fn uninterned_indices() {
+    let mut realm = Realm::new();
+    let Value::String(text) = realm.string(&"a".repeat(1024)) else {
+        panic!("missing string")
+    };
+    let wrapper = realm.object(ObjectKind::String(text));
+    let child = realm.object(ObjectKind::Ordinary);
+    assert_eq!(
+        realm.call(ReflectMethod::SetPrototypeOf, &[child, wrapper]),
+        TRUE
+    );
+    let index = Value::Number(1009.0);
+    let character = realm.string("a");
+    let before = realm.heap.slot_count().unwrap();
+    assert_eq!(
+        realm.call(ReflectMethod::Get, &[child, index]),
+        Return(character)
+    );
+    assert_eq!(realm.call(ReflectMethod::Has, &[child, index]), TRUE);
+    assert_eq!(
+        realm.call(ReflectMethod::DeleteProperty, &[wrapper, index]),
+        FALSE
+    );
+    assert_eq!(
+        realm.call(ReflectMethod::DeleteProperty, &[child, index]),
+        TRUE
+    );
+    assert_eq!(
+        realm.call(ReflectMethod::Set, &[child, index, Value::Null]),
+        FALSE
+    );
+    assert_eq!(realm.heap.slot_count().unwrap(), before);
+    let Return(desc) = realm.call(ReflectMethod::GetOwnPropertyDescriptor, &[wrapper, index])
+    else {
+        panic!("missing descriptor")
+    };
+    let value = realm.string("value");
+    assert_eq!(
+        realm.call(ReflectMethod::Get, &[desc, value]),
+        Return(character)
+    );
+    let key = Value::Number(345_678.0);
+    assert_eq!(
+        realm.call(ReflectMethod::Set, &[wrapper, key, Value::Null, child]),
+        TRUE
+    );
+    assert_eq!(realm.call(ReflectMethod::Has, &[wrapper, key]), FALSE);
+    assert_eq!(
+        realm.call(ReflectMethod::Get, &[child, key]),
+        Return(Value::Null)
     );
 }

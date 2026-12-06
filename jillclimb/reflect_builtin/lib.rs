@@ -9,7 +9,7 @@ use access::{Get, Selection, Set};
 use call::BuiltinStep::{Error, Return, Throw};
 use call::CallStep::Complete;
 use call::{Arguments, Call, CallStep, ErrorKind, Source};
-use coerce::to_property_key;
+use coerce::{Text, to_property_key};
 use heap::{Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
 use intrinsic::ReflectMethod;
 use own_properties::{Properties, own_properties};
@@ -53,9 +53,19 @@ enum Phase {
 #[derive(Clone, Copy, Debug)]
 enum Property {
     Chain(Chain),
+    Own(Own),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Own {
     Delete,
     Describe,
     Define(Value),
+}
+
+enum Operation {
+    Intercept(Option<ProxySlots>, Request),
+    Key(Property),
 }
 
 /// These methods search for a descriptor or interception along the chain.
@@ -80,6 +90,34 @@ impl Chain {
     }
 }
 
+/// The spelling of a primitive without an interned key. An ordinary read
+/// only needs these units, even when it finds a virtual string property.
+#[derive(Clone, Copy)]
+enum Name<'a> {
+    Existing(PropertyKey),
+    Unstored(&'a [u16]),
+}
+
+impl Name<'_> {
+    async fn retain<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<PropertyKey, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self {
+            Self::Existing(key) => Ok(key),
+            Self::Unstored(units) => {
+                pin!(heap.reserve(host, budget, 1, units.len())).await?;
+                Ok(PropertyKey::String(heap.intern(host, budget, units)?))
+            }
+        }
+    }
+}
+
 pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
@@ -100,7 +138,7 @@ where
         return Ok(TYPE_ERROR);
     };
     let kind = heap.kind(target)?;
-    let property = match method {
+    let operation = match method {
         ReflectMethod::Apply => {
             if !kind.is_callable() {
                 return Ok(TYPE_ERROR);
@@ -120,38 +158,24 @@ where
             return construct(heap, target, kind, call);
         }
         ReflectMethod::GetPrototypeOf => {
-            if let ObjectKind::Proxy { slots, .. } = kind {
-                return pin!(intercept(
-                    host,
-                    budget,
-                    heap,
-                    slots,
-                    Request::GetPrototypeOf
-                ))
-                .await;
-            }
-            let value = heap.prototype(target)?.map_or(Value::Null, Value::Object);
-            return Ok(Complete(Return(value)));
+            let ObjectKind::Proxy { slots, .. } = kind else {
+                let value = heap.prototype(target)?.map_or(Value::Null, Value::Object);
+                return Ok(Complete(Return(value)));
+            };
+            Operation::Intercept(slots, Request::GetPrototypeOf)
         }
         ReflectMethod::IsExtensible => {
-            if let ObjectKind::Proxy { slots, .. } = kind {
-                return pin!(intercept(host, budget, heap, slots, Request::IsExtensible)).await;
-            }
-            return Ok(Complete(Return(Value::Boolean(heap.extensible(target)?))));
+            let ObjectKind::Proxy { slots, .. } = kind else {
+                return Ok(Complete(Return(Value::Boolean(heap.extensible(target)?))));
+            };
+            Operation::Intercept(slots, Request::IsExtensible)
         }
         ReflectMethod::PreventExtensions => {
-            if let ObjectKind::Proxy { slots, .. } = kind {
-                return pin!(intercept(
-                    host,
-                    budget,
-                    heap,
-                    slots,
-                    Request::PreventExtensions
-                ))
-                .await;
-            }
-            heap.prevent_extensions(host, budget, target)?;
-            return Ok(Complete(Return(Value::Boolean(true))));
+            let ObjectKind::Proxy { slots, .. } = kind else {
+                heap.prevent_extensions(host, budget, target)?;
+                return Ok(Complete(Return(Value::Boolean(true))));
+            };
+            Operation::Intercept(slots, Request::PreventExtensions)
         }
         ReflectMethod::SetPrototypeOf => {
             let prototype = if let Value::Object(id) = call.arg(1) {
@@ -161,18 +185,11 @@ where
             } else {
                 return Ok(TYPE_ERROR);
             };
-            if let ObjectKind::Proxy { slots, .. } = kind {
-                return pin!(intercept(
-                    host,
-                    budget,
-                    heap,
-                    slots,
-                    Request::SetPrototypeOf(prototype)
-                ))
-                .await;
-            }
-            let success = heap.set_prototype(host, budget, target, prototype)?;
-            return Ok(Complete(Return(Value::Boolean(success))));
+            let ObjectKind::Proxy { slots, .. } = kind else {
+                let success = heap.set_prototype(host, budget, target, prototype)?;
+                return Ok(Complete(Return(Value::Boolean(success))));
+            };
+            Operation::Intercept(slots, Request::SetPrototypeOf(prototype))
         }
         ReflectMethod::OwnKeys => {
             if let ObjectKind::Proxy { slots, .. } = kind {
@@ -192,20 +209,27 @@ where
             .await?;
             return Ok(Complete(result));
         }
-        ReflectMethod::Has => Property::Chain(Chain::Has),
-        ReflectMethod::DeleteProperty => Property::Delete,
-        ReflectMethod::Get => Property::Chain(Chain::Get(
+        ReflectMethod::Has => Operation::Key(Property::Chain(Chain::Has)),
+        ReflectMethod::DeleteProperty => Operation::Key(Property::Own(Own::Delete)),
+        ReflectMethod::Get => Operation::Key(Property::Chain(Chain::Get(
             call.args.get(2).copied().unwrap_or(Value::Object(target)),
-        )),
-        ReflectMethod::GetOwnPropertyDescriptor => Property::Describe,
-        ReflectMethod::DefineProperty => Property::Define(call.arg(2)),
-        ReflectMethod::Set => Property::Chain(Chain::Set {
+        ))),
+        ReflectMethod::GetOwnPropertyDescriptor => Operation::Key(Property::Own(Own::Describe)),
+        ReflectMethod::DefineProperty => Operation::Key(Property::Own(Own::Define(call.arg(2)))),
+        ReflectMethod::Set => Operation::Key(Property::Chain(Chain::Set {
             value: call.arg(2),
             receiver: call.args.get(3).copied().unwrap_or(Value::Object(target)),
-        }),
+        })),
     };
-    let step = pin!(text_primitive::begin(host, budget, heap, call.arg(1))).await?;
-    pin!(apply(host, budget, heap, target, property, step)).await
+    match operation {
+        Operation::Intercept(slots, request) => {
+            pin!(intercept(host, budget, heap, slots, request)).await
+        }
+        Operation::Key(property) => {
+            let step = pin!(text_primitive::begin(host, budget, heap, call.arg(1))).await?;
+            pin!(apply(host, budget, heap, target, property, step)).await
+        }
+    }
 }
 
 /// Only guest completions reach this continuation. A setter discards its
@@ -312,17 +336,78 @@ where
             })
         }));
     };
-    let key = pin!(to_property_key(host, budget, heap, name)).await?;
+    let text;
+    let name = if matches!(name, Value::String(_) | Value::Symbol(_)) {
+        Name::Existing(pin!(to_property_key(host, budget, heap, name)).await?)
+    } else {
+        budget.charge(host, Resource::Fuel, 1)?;
+        text = Text::new(name)?.ok_or(Fault::InvalidState)?;
+        let spelling = text.inline().ok_or(Fault::InvalidState)?;
+        match heap.find(host, budget, spelling)? {
+            Some(id) => Name::Existing(PropertyKey::String(id)),
+            None => Name::Unstored(spelling),
+        }
+    };
     match property {
-        Property::Chain(chain) => pin!(lookup(host, budget, heap, target, key, chain)).await,
-        Property::Delete => {
+        Property::Chain(chain) => pin!(lookup(host, budget, heap, target, name, chain)).await,
+        Property::Own(query) => pin!(own(host, budget, heap, target, name, query)).await,
+    }
+}
+
+async fn own<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    target: ObjectId,
+    name: Name<'_>,
+    query: Own,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Name::Unstored(units) = name
+        && matches!(query, Own::Describe | Own::Delete)
+        && !matches!(
+            heap.kind(target)?,
+            ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
+        )
+    {
+        let own = heap.own_units(host, budget, target, units)?;
+        if matches!(query, Own::Delete) {
+            // Any configurable own property already has a stored key.
+            if own.is_some_and(|d| d.configurable) {
+                return Err(Fault::InvalidState);
+            }
+            return Ok(Complete(Return(Value::Boolean(own.is_none()))));
+        }
+        let Some(desc) = own else {
+            return Ok(Complete(Return(Value::Undefined)));
+        };
+        let descriptor = pin!(descriptor_value::publish(
+            host,
+            budget,
+            heap,
+            desc.into(),
+            descriptor_value::Exposure::Guest
+        ))
+        .await?;
+        return Ok(Complete(Return(Value::Object(descriptor))));
+    }
+    if let Own::Define(attributes) = query
+        && !matches!(attributes, Value::Object(_))
+    {
+        return Ok(TYPE_ERROR);
+    }
+    let key = pin!(name.retain(host, budget, heap)).await?;
+    match query {
+        Own::Delete => {
             if let ObjectKind::Proxy { slots, .. } = heap.kind(target)? {
                 return pin!(intercept(host, budget, heap, slots, Request::Delete(key))).await;
             }
             let success = heap.delete(host, budget, target, key)?;
             Ok(Complete(Return(Value::Boolean(success))))
         }
-        Property::Describe => {
+        Own::Describe => {
             if let ObjectKind::Proxy { slots, .. } = heap.kind(target)? {
                 let step = pin!(proxy_descriptor::begin(
                     host,
@@ -338,7 +423,7 @@ where
             let result = pin!(descriptor_value::get_own(host, budget, heap, target, key)).await?;
             Ok(Complete(result))
         }
-        Property::Define(attributes) => {
+        Own::Define(attributes) => {
             let step = pin!(property_definition::define(
                 host, budget, heap, target, key, attributes
             ))
@@ -367,13 +452,17 @@ async fn lookup<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     target: ObjectId,
-    key: PropertyKey,
+    name: Name<'_>,
     chain: Chain,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let own = match access::select(host, budget, heap, target, key)? {
+    let access = match name {
+        Name::Existing(key) => access::select(host, budget, heap, target, key)?,
+        Name::Unstored(units) => access::select_named(host, budget, heap, target, units)?,
+    };
+    let own = match access {
         // A namespace rejects every [[Set]], including an absent inherited
         // key. [[HasProperty]] does not read an uninitialized export.
         Selection::Namespace(_) if matches!(chain, Chain::Set { .. }) => {
@@ -392,6 +481,10 @@ where
             let ObjectKind::Proxy { slots, .. } = heap.kind(owner)? else {
                 return Err(Fault::InvalidState);
             };
+            if slots.is_none() {
+                return Ok(TYPE_ERROR);
+            }
+            let key = pin!(name.retain(host, budget, heap)).await?;
             return pin!(intercept(host, budget, heap, slots, chain.request(key))).await;
         }
         Selection::Indexed(owner, _) => {
@@ -400,6 +493,7 @@ where
             if owner == target {
                 return Err(Fault::Unsupported);
             }
+            let key = pin!(name.retain(host, budget, heap)).await?;
             return chain
                 .request(key)
                 .forward(heap, owner, Resume(Phase::Return));
@@ -420,36 +514,79 @@ where
             })
         }
         Chain::Set { value, receiver } => {
-            let set = if let Some(step) = Set::inherited(own) {
-                step
-            } else if let Value::Object(object) = receiver
-                && descriptor_value::requires_dispatch(heap.kind(object)?)
-            {
-                let step = property_definition::assign(heap, object, key, value)?;
-                return Ok(step.map_resume(|next| Resume(Phase::Definition(next))));
-            } else {
-                access::prepare_descriptor(host, budget, heap, None, key, value, receiver)?
-            };
-            match set {
-                Set::Reject => Ok(Complete(Return(Value::Boolean(false)))),
-                Set::Setter(callee) => Ok(CallStep::Call {
-                    callee,
-                    receiver,
-                    args: Arguments::One(value),
-                    resume: Resume(Phase::Setter),
-                }),
-                Set::Define {
-                    object, descriptor, ..
-                } => {
-                    let step = pin!(property_definition::partial(
-                        host, budget, heap, object, key, descriptor
-                    ))
-                    .await?;
-                    Ok(step.map_resume(|next| Resume(Phase::Definition(next))))
-                }
+            if let Some(set) = Set::inherited(own) {
+                return Ok(if let Set::Setter(callee) = set {
+                    CallStep::Call {
+                        callee,
+                        receiver,
+                        args: Arguments::One(value),
+                        resume: Resume(Phase::Setter),
+                    }
+                } else {
+                    Complete(Return(Value::Boolean(false)))
+                });
             }
+            let Value::Object(object) = receiver else {
+                return Ok(Complete(Return(Value::Boolean(false))));
+            };
+            pin!(assign(host, budget, heap, object, name, value)).await
         }
     }
+}
+
+async fn assign<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    name: Name<'_>,
+    value: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if descriptor_value::requires_dispatch(heap.kind(object)?) {
+        let key = pin!(name.retain(host, budget, heap)).await?;
+        let step = property_definition::assign(heap, object, key, value)?;
+        return Ok(step.map_resume(|next| Resume(Phase::Definition(next))));
+    }
+    let key = match name {
+        Name::Existing(key) => key,
+        Name::Unstored(units) => {
+            // Primitive spellings cannot be "length". An ordinary write
+            // and its new name can therefore be committed in one batch.
+            if !heap.extensible(object)? {
+                return Ok(Complete(Return(Value::Boolean(false))));
+            }
+            pin!(heap.reserve(host, budget, 2, units.len())).await?;
+            let mut batch = heap.batch();
+            let key = PropertyKey::String(batch.intern(host, budget, units)?);
+            let set = access::prepare_descriptor(
+                host,
+                budget,
+                &batch,
+                None,
+                key,
+                value,
+                Value::Object(object),
+            )?;
+            let Set::Define { descriptor, .. } = set else {
+                return Ok(Complete(Return(Value::Boolean(false))));
+            };
+            let success = batch.commit_define(host, budget, object, key, descriptor)?;
+            return Ok(Complete(Return(Value::Boolean(success))));
+        }
+    };
+    let set =
+        access::prepare_descriptor(host, budget, heap, None, key, value, Value::Object(object))?;
+    let Set::Define { descriptor, .. } = set else {
+        return Ok(Complete(Return(Value::Boolean(false))));
+    };
+    let step = pin!(property_definition::partial(
+        host, budget, heap, object, key, descriptor
+    ))
+    .await?;
+    Ok(step.map_resume(|next| Resume(Phase::Definition(next))))
 }
 
 fn construct<H>(
