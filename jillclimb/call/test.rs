@@ -2,7 +2,7 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use call::{Arguments, BuiltinStep, Call, CallStep, Source};
+use call::{Arguments, BuiltinStep, Call, CallStep, Source, WorkStep};
 use value::{ObjectId, Value};
 
 /// A missing argument reads as undefined but does not extend the argument list.
@@ -87,4 +87,25 @@ fn forward_construction() {
     assert_eq!(new_target, Some(alternate));
     assert_eq!(object, args);
     assert_eq!(resume, Some(9));
+}
+
+/// Mapping a work request retains its exact size, including an empty window.
+#[test]
+fn map_register_request() {
+    for size in [0, 1, usize::MAX] {
+        let step = WorkStep::Prepare {
+            slots: size,
+            resume: 3u8,
+        };
+        let WorkStep::Prepare { slots, resume } = step.map_resume(Some) else {
+            panic!("lost work request");
+        };
+        assert_eq!(slots, size);
+        assert_eq!(resume, Some(3));
+    }
+    let step: WorkStep<()> = WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(Value::Null)));
+    assert!(matches!(
+        step.map_resume(|()| panic!("unexpected continuation")),
+        WorkStep::<()>::Run(CallStep::Complete(BuiltinStep::Throw(Value::Null)))
+    ));
 }

@@ -79,6 +79,34 @@ impl<R: Copy> CallStep<R> {
     }
 }
 
+/// A native call can request a single metered register window after any
+/// observable size conversions. Preparation preserves the original invocation.
+#[derive(Clone, Copy, Debug)]
+pub enum WorkStep<R: Copy> {
+    Run(CallStep<R>),
+    /// Resume with undefined and the requested registers or propagate a
+    /// terminal fault. Preparing registers does not invoke guest code.
+    Prepare {
+        slots: usize,
+        resume: R,
+    },
+}
+
+impl<R: Copy> WorkStep<R> {
+    pub fn map_resume<T>(self, convert: impl FnOnce(R) -> T) -> WorkStep<T>
+    where
+        T: Copy,
+    {
+        match self {
+            Self::Run(step) => WorkStep::Run(step.map_resume(convert)),
+            Self::Prepare { slots, resume } => WorkStep::Prepare {
+                slots,
+                resume: convert(resume),
+            },
+        }
+    }
+}
+
 /// Where to read arguments for a forwarded call or construction.
 #[derive(Clone, Copy, Debug)]
 pub enum Source {
