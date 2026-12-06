@@ -39,23 +39,37 @@ where
         .storage(host, count, || host.regexp_pattern(count))
         .await?;
     let slots = storage.as_mut();
+    let mut syntax = None;
     for node in nodes {
         reservation.charge(host, Resource::ParseWork, 1)?;
         if node.kind == Kind::RegExp {
             let text = node.token.text(source).ok_or(Fault::InvalidState)?;
             let offset = usize::try_from(node.token.start).map_err(|_| Fault::Overflow)?;
-            parse_literal(text, slots, || {
+            let parsed = parse_literal(text, slots, || {
                 reservation.charge(host, Resource::ParseWork, 1)
-            })
-            .map_err(|error| match error {
-                Error::Syntax => ParseError::Syntax(offset),
-                Error::Work(fault) => ParseError::Fault(fault),
-                Error::Capacity => ParseError::Fault(Fault::Capacity),
-                Error::Overflow => ParseError::Fault(Fault::Overflow),
-                Error::InvalidState => ParseError::Fault(Fault::InvalidState),
-                Error::Unsupported => ParseError::Fault(Fault::Unsupported),
-            })?;
+            });
+            if let Err(error) = parsed {
+                let fault = match error {
+                    Error::Syntax => {
+                        syntax = Some(offset);
+                        break;
+                    }
+                    Error::Work(fault) => fault,
+                    Error::Capacity => Fault::Capacity,
+                    Error::Overflow => Fault::Overflow,
+                    Error::InvalidState => Fault::InvalidState,
+                    Error::Unsupported => Fault::Unsupported,
+                };
+                return Err(ParseError::Fault(fault));
+            }
         }
     }
-    Ok(())
+    // Releasing host storage can signal cancellation, even after a syntax error.
+    drop(storage);
+    drop(reservation);
+    budget.check(host)?;
+    match syntax {
+        Some(offset) => Err(ParseError::Syntax(offset)),
+        None => Ok(()),
+    }
 }

@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::future::{Future, pending};
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use parse_core::ParseError;
@@ -15,7 +16,7 @@ use syntax::{Kind, Node, Span};
 #[derive(Default)]
 struct Storage {
     mode: Cell<Mode>,
-    cancelled: Cell<bool>,
+    cancelled: Rc<Cell<bool>>,
     requests: Cell<usize>,
 }
 
@@ -27,14 +28,44 @@ impl Host for Storage {
 }
 
 impl PatternHost for Storage {
-    type PatternBuffer = Vec<PatternSlot>;
+    type PatternBuffer = Buffer;
     async fn regexp_pattern(&self, slots: usize) -> Result<Self::PatternBuffer, Self::Error> {
         self.requests.set(self.requests.get() + 1);
-        match self.mode.get() {
-            Mode::Allow => Ok(vec![PatternSlot::default(); slots]),
-            Mode::Refuse => Err(fmt::Error),
-            Mode::Invalid => Ok(Vec::new()),
-            Mode::Suspend => pending().await,
+        let (size, cancel) = match self.mode.get() {
+            Mode::Allow => (slots, None),
+            Mode::CancelOnDrop => (slots, Some(Rc::clone(&self.cancelled))),
+            Mode::Refuse => return Err(fmt::Error),
+            Mode::Invalid => (0, None),
+            Mode::Suspend => return pending().await,
+        };
+        Ok(Buffer {
+            cells: vec![PatternSlot::default(); size],
+            cancel,
+        })
+    }
+}
+
+struct Buffer {
+    cells: Vec<PatternSlot>,
+    cancel: Option<Rc<Cell<bool>>>,
+}
+
+impl AsRef<[PatternSlot]> for Buffer {
+    fn as_ref(&self) -> &[PatternSlot] {
+        &self.cells
+    }
+}
+
+impl AsMut<[PatternSlot]> for Buffer {
+    fn as_mut(&mut self) -> &mut [PatternSlot] {
+        &mut self.cells
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.set(true);
         }
     }
 }
@@ -43,6 +74,7 @@ impl PatternHost for Storage {
 enum Mode {
     #[default]
     Allow,
+    CancelOnDrop,
     Refuse,
     Invalid,
     Suspend,
@@ -171,6 +203,25 @@ fn suspended_request() {
                     );
                 }
             }
+            released(&budget);
+            assert!(budget.used(Resource::ParseWork) > 0);
+        }
+    }
+}
+
+/// A cancellation signalled by releasing scratch storage takes precedence
+/// over both successful parsing and a guest syntax error.
+#[test]
+fn cancelled_on_release() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for source in ["/./", "/(/"] {
+            let host = Storage::default();
+            host.mode.set(Mode::CancelOnDrop);
+            let mut budget = Budget::new(&policy);
+            assert_eq!(
+                finish(check(&host, &mut budget, source, &[literal(0, 3)])),
+                Err(ParseError::Fault(Fault::Cancelled))
+            );
             released(&budget);
             assert!(budget.used(Resource::ParseWork) > 0);
         }
