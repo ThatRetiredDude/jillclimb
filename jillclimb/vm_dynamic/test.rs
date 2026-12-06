@@ -466,3 +466,28 @@ fn nested_evaluation() {
         .join()
         .unwrap();
 }
+
+/// A dynamic async function captures the global environment. Await resumes
+/// with its own arguments and direct eval before the caller's reaction job.
+#[test]
+fn dynamic_async_jobs() {
+    let source = r#"
+        let x = 2, result = 0;
+        function make() {
+            let x = -1;
+            let A = (async () => {}).constructor;
+            return A('y', 'let t = await y; return eval("x+t")');
+        }
+        make()(40).then(v => result = v);
+        result
+    "#;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(eval(&realm, source), Value::Number(0.0));
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(&realm, "result"), Value::Number(0.0));
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(&realm, "result"), Value::Number(42.0));
+        assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
