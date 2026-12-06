@@ -367,9 +367,9 @@ where
     let name = pass.name(target)?;
     let src = pass.after(dst)?;
     let store = if declaration.kind == Kind::Var {
-        Instruction::StoreName {
-            name,
-            src,
+        Instruction::PutResolved {
+            reference: pass.resolve(name)?,
+            value: src,
             strict: declaration.strict,
         }
     } else {

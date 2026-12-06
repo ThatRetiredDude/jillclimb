@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use bytecode::{BinaryOp, CodeHost, Condition, ConstantId, Instruction, Register, Target, UnaryOp};
+use bytecode::{
+    BinaryOp, CodeHost, Condition, ConstantId, Cursor, Instruction, Register, Target, UnaryOp,
+};
 use lower_core::{Pass, PatternMode, Slot, Task};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
@@ -61,8 +63,11 @@ impl Step {
                 }
                 pass.push(dst, Task::Emit(reference.put(value, self.strict)))?;
                 let evaluate = match reference {
-                    Reference::Name { name, infer: true } => Task::Named(rhs, name),
-                    Reference::Property { .. } | Reference::Name { infer: false, .. } => {
+                    Reference::Name {
+                        inferred: Some(name),
+                        ..
+                    } => Task::Named(rhs, name),
+                    Reference::Property { .. } | Reference::Name { inferred: None, .. } => {
                         Task::Node(rhs)
                     }
                 };
@@ -103,23 +108,29 @@ impl Step {
 
 #[derive(Clone, Copy)]
 pub enum Reference {
-    Name { name: ConstantId, infer: bool },
-    Property { object: Register, key: Register },
+    Name {
+        reference: Cursor,
+        inferred: Option<ConstantId>,
+    },
+    Property {
+        object: Register,
+        key: Register,
+    },
 }
 
 impl Reference {
     const fn get(self, dst: Register) -> Instruction {
         match self {
-            Self::Name { name, .. } => Instruction::LoadName { dst, name },
+            Self::Name { reference, .. } => Instruction::GetResolved { dst, reference },
             Self::Property { object, key } => Instruction::GetProperty { dst, object, key },
         }
     }
 
     pub const fn put(self, value: Register, strict: bool) -> Instruction {
         match self {
-            Self::Name { name, .. } => Instruction::StoreName {
-                name,
-                src: value,
+            Self::Name { reference, .. } => Instruction::PutResolved {
+                reference,
+                value,
                 strict,
             },
             Self::Property { object, key } => Instruction::SetProperty {
@@ -187,13 +198,15 @@ where
     let target = pass.take(id)?;
     if target.kind == Kind::Identifier {
         let name = pass.name(target)?;
+        let reference = pass.resolve(name)?;
         // IsIdentifierRef excludes a parenthesized left-hand side (§8.4.4).
+        let inferred = (id == lhs).then_some(name);
         return step.apply(
             pass,
             dst,
             Reference::Name {
-                name,
-                infer: id == lhs,
+                reference,
+                inferred,
             },
         );
     }

@@ -97,11 +97,12 @@ impl Head {
         if let Binding::Initializer(init) = self.binding {
             let name = pass.name(pass.node(self.target)?)?;
             // Annex B.3.5 runs the sloppy var initializer before the RHS.
+            let reference = pass.resolve(name)?;
             pass.push(
                 dst,
-                Task::Emit(Instruction::StoreName {
-                    name,
-                    src: object,
+                Task::Emit(Instruction::PutResolved {
+                    reference,
+                    value: object,
                     strict: false,
                 }),
             )?;

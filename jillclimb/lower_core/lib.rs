@@ -289,7 +289,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(Register(reg))
     }
 
-    /// Reserve one private slot per simultaneously active enumeration.
+    /// Enumerators and assignment references share the private frame suffix.
     pub fn begin_cursor(&mut self) -> Result<Cursor, Fault<H::Error>> {
         let cursor = Cursor(self.active_cursors);
         let end = self.active_cursors.checked_add(1).ok_or(Fault::Overflow)?;
@@ -310,11 +310,34 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(())
     }
 
+    /// Retain the original binding across getter calls, initializers and
+    /// suspension. Its matching write ends the slot's compile-time lifetime.
+    pub fn resolve(&mut self, name: ConstantId) -> Result<Cursor, Fault<H::Error>> {
+        // Name and base occupy a verified pair. Neither slot aliases a
+        // public register or an active enumeration.
+        let dst = self.begin_cursor()?;
+        self.begin_cursor()?;
+        self.emit(Instruction::ResolveName { dst, name })?;
+        Ok(dst)
+    }
+
+    /// A callee load can end the lifetime without emitting a write.
+    pub fn end_reference(&mut self, reference: Cursor) -> Result<(), Fault<H::Error>> {
+        if self.active_cursors.checked_sub(2) != Some(reference.0) {
+            return Err(Fault::InvalidState);
+        }
+        self.active_cursors = reference.0;
+        Ok(())
+    }
+
     pub const fn current(&self) -> Target {
         Target(self.layout.instructions)
     }
 
     pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<H::Error>> {
+        if let Instruction::PutResolved { reference, .. } = instruction {
+            self.end_reference(reference)?;
+        }
         let target = self.current();
         self.layout.instructions = self
             .layout

@@ -420,18 +420,29 @@ fn reference_assignment() {
         Instruction::Branch {
             when: Condition::NotNullish,
             test: value,
-            target: Target(11)
+            target: Target(12)
+        }
+    );
+    let Instruction::ResolveName { dst: reference, .. } = code(6) else {
+        panic!("expected resolution before the postfix update");
+    };
+    assert_eq!(
+        code(7),
+        Instruction::GetResolved {
+            dst: value,
+            reference
         }
     );
     assert!(matches!(
-        code(9),
-        Instruction::StoreName {
-            src: Register(3),
+        code(10),
+        Instruction::PutResolved {
+            reference: saved,
+            value: Register(3),
             ..
-        }
+        } if saved == reference
     ));
     assert_eq!(
-        code(10),
+        code(11),
         Instruction::SetProperty {
             object,
             key,
@@ -440,7 +451,7 @@ fn reference_assignment() {
         }
     );
     assert_eq!(
-        code(11),
+        code(12),
         Instruction::Move {
             dst: object,
             src: value
@@ -526,4 +537,73 @@ fn global_function_order() {
         let end = usize::try_from(last.source_end).unwrap();
         assert_eq!(&source[start..end], "function a(){}");
     }
+}
+
+/// A variable initializer, nested assignments and a postfix update
+/// save distinct bindings. A later independent write reuses the first slot.
+#[test]
+fn nested_name_references() {
+    let program = program("'use strict'; var x = a ||= b = a++; z = 1");
+    let mut events = Vec::new();
+    for pc in 0..program.layout().instructions {
+        match program.instruction(Target(pc)).unwrap() {
+            Instruction::ResolveName { dst, .. } => events.push(("resolve", dst.0)),
+            Instruction::GetResolved { reference, .. } => events.push(("read", reference.0)),
+            Instruction::PutResolved {
+                reference, strict, ..
+            } => {
+                assert!(strict);
+                events.push(("write", reference.0));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        events,
+        [
+            ("resolve", 0),
+            ("resolve", 2),
+            ("read", 2),
+            ("resolve", 4),
+            ("resolve", 6),
+            ("read", 6),
+            ("write", 6),
+            ("write", 4),
+            ("write", 2),
+            ("write", 0),
+            ("resolve", 0),
+            ("write", 0),
+        ]
+    );
+}
+
+/// A destructuring assignment resolves its target before invoking the
+/// property getter or the default initializer.
+#[test]
+fn pattern_name_reference() {
+    let program = program("({x: target = (other = 7)} = obj)");
+    let mut events = Vec::new();
+    for pc in 0..program.layout().instructions {
+        match program.instruction(Target(pc)).unwrap() {
+            Instruction::ResolveName { dst, .. } => events.push(("resolve", dst.0)),
+            Instruction::GetProperty { .. } => events.push(("get", 0)),
+            Instruction::PutResolved {
+                reference, strict, ..
+            } => {
+                assert!(!strict);
+                events.push(("write", reference.0));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        events,
+        [
+            ("resolve", 0),
+            ("get", 0),
+            ("resolve", 2),
+            ("write", 2),
+            ("write", 0),
+        ]
+    );
 }

@@ -409,7 +409,11 @@ where
             init = Some(Task::Named(rhs, name));
         }
         Task::Emit(match mode {
-            PatternMode::Assign => Reference::Name { name, infer: false }.put(dst, node.strict),
+            PatternMode::Assign => Instruction::PutResolved {
+                reference: pass.resolve(name)?,
+                value: dst,
+                strict: node.strict,
+            },
             PatternMode::Initialize => Instruction::Initialize { name, src: dst },
         })
     } else if matches!(

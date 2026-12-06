@@ -163,7 +163,7 @@ fn enumeration() {
     let code = instructions("for (var k=1 in obj) break;");
     let at = |predicate: fn(&Instruction) -> bool| code.iter().position(predicate).unwrap();
     assert!(
-        at(|op| matches!(op, Instruction::StoreName { .. }))
+        at(|op| matches!(op, Instruction::PutResolved { .. }))
             < at(|op| matches!(op, Instruction::LoadName { .. }))
     );
     assert!(
@@ -448,7 +448,11 @@ fn private_enumerators() {
     ";
     let mut starts = Vec::new();
     let mut steps = Vec::new();
+    let mut references = Vec::new();
     for instruction in instructions(source) {
+        if let Instruction::PutResolved { reference, .. } = instruction {
+            references.push(reference.0);
+        }
         if let Instruction::ForInStart { dst, .. } = instruction {
             starts.push(dst.0);
         }
@@ -458,6 +462,7 @@ fn private_enumerators() {
     }
     assert_eq!(starts, [0, 1, 0, 0]);
     assert_eq!(steps, starts);
+    assert_eq!(references, [1, 2, 1, 1]);
     let program = run(compile(
         &Local,
         "for(x in a)for(y in b);for(z in c);",
@@ -465,8 +470,8 @@ fn private_enumerators() {
         &Policy::default(),
     ))
     .unwrap();
-    // One completion, one value and two private slots.
-    assert_eq!(program.layout().registers, 4);
+    // One completion, one value, two enumerators and one name/base pair.
+    assert_eq!(program.layout().registers, 6);
 }
 
 /// Enumeration orders index keys before other names, falls back to
