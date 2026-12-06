@@ -119,7 +119,7 @@ impl Conversion {
                 let Some(n) = coerce::to_number(host, budget, heap, value)? else {
                     return Ok(CallStep::Complete(TYPE_ERROR));
                 };
-                let next = next_index(heap, input, unicode, n)?;
+                let next = next_index(heap.string(input)?, unicode, n)?;
                 return pin!(assign(host, budget, heap, receiver, next)).await;
             }
             Self::Raw => return Err(Fault::InvalidState),
@@ -255,17 +255,9 @@ where
 }
 
 /// Advancing the maximum string position can produce exactly 2^53.
-pub fn next_index<H>(
-    heap: &Heap<H>,
-    input: StringId,
-    unicode: bool,
-    position: f64,
-) -> Result<Value, Fault<H::Error>>
-where
-    H: HeapHost,
-{
+pub fn next_index<E>(input: &[u16], unicode: bool, position: f64) -> Result<Value, Fault<E>> {
     let index = Length::from_number(position).get();
-    let next = regexp_index::advance(heap.string(input)?, index, unicode).ok_or(Fault::Overflow)?;
+    let next = regexp_index::advance(input, index, unicode).ok_or(Fault::Overflow)?;
     let number = binary::from_int64(i64::try_from(next).map_err(|_| Fault::Overflow)?);
     Ok(Value::Number(number))
 }

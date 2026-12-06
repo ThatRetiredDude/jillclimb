@@ -306,6 +306,35 @@ impl List {
         self.append(host, budget, heap, element)
     }
 
+    /// A custom global matcher can return a primitive for its whole
+    /// match. Stage its string spelling together with the result array.
+    pub fn append_text<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        value: Value,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if matches!(value, Value::String(_)) {
+            return self.append(host, budget, heap, Element::Capture(value));
+        }
+        budget.charge(host, Resource::Fuel, 1)?;
+        let Some(text) = Text::new(value)? else {
+            return Err(Fault::InvalidState);
+        };
+        let value = match &mut self.phase {
+            Phase::Measure(layout) => {
+                layout.add(1, text.units(heap.strings()?)?.len())?;
+                Value::Undefined
+            }
+            Phase::Write { .. } => Value::String(text.intern(host, budget, heap)?),
+        };
+        self.append(host, budget, heap, Element::Capture(value))
+    }
+
     /// Custom splitters may return arbitrary captures. Preserve their
     /// identity and type without coercing them or inspecting properties.
     pub fn append<H>(

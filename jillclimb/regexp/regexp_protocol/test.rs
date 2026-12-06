@@ -11,6 +11,9 @@ use regexp_protocol::{Resume, begin, resume};
 use regexp_species::check_inert;
 use value::{ObjectId, PropertyKey, Value};
 
+// Leave room for arguments and VM frame state in the 256-byte call step.
+const _: () = assert!(size_of::<Resume>() <= 144);
+
 struct Realm {
     budget: Budget,
     heap: Heap<Local>,

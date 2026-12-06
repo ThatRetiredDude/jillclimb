@@ -438,7 +438,7 @@ where
     let Value::Number(number) = position else {
         return Err(Fault::InvalidState);
     };
-    let value = regexp_steps::next_index(heap, input, unicode, number)?;
+    let value = regexp_steps::next_index(heap.string(input)?, unicode, number)?;
     let step = pin!(regexp_steps::assign_with(
         host,
         budget,
