@@ -77,6 +77,10 @@ impl Fixture {
 
     fn split(&mut self, id: ObjectId, input: &str, limit: Value) -> Vec<Option<Vec<u16>>> {
         let input = Value::String(self.string(input));
+        self.split_value(id, input, limit)
+    }
+
+    fn split_value(&mut self, id: ObjectId, input: Value, limit: Value) -> Vec<Option<Vec<u16>>> {
         let result = self.call(Value::Object(id), input, limit).unwrap();
         let BuiltinStep::Return(Value::Object(array)) = result else {
             panic!("expected an array, got {result:?}")
@@ -294,4 +298,80 @@ fn small_native_stack() {
         })
         .unwrap();
     worker.join().unwrap();
+}
+
+/// Neither a private matcher, sorted flags nor a converted input survives
+/// late conversion failure. A zero limit publishes only an empty array.
+#[test]
+fn private_matcher_rollback() {
+    let mut f = Fixture::new();
+    let id = f.instance("2", "ygd");
+    let input = Value::Number(1234.0);
+    let invalid = Value::Symbol(f.heap.well_known(WellKnownSymbol::Species).unwrap());
+    let start = f.heap.slot_count().unwrap();
+    for _ in 0..4 {
+        assert_eq!(
+            f.call(Value::Object(id), input, invalid).unwrap(),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert_eq!(f.heap.slot_count().unwrap(), start);
+    }
+    assert!(f.split_value(id, input, Value::Null).is_empty());
+    assert_eq!(f.heap.slot_count().unwrap(), start + 1);
+    assert_eq!(
+        f.split_value(id, input, Value::Undefined),
+        [Some(units("1")), Some(units("34"))]
+    );
+    assert_eq!(
+        f.split_value(id, Value::Boolean(false), Value::Undefined),
+        [Some(units("false"))]
+    );
+}
+
+/// RegExp-like receivers supply their source property. An invalid
+/// source conversion precedes even an excessively long flags string.
+#[test]
+fn generic_source() {
+    let mut f = Fixture::new();
+    ready(f.heap.reserve(&Local, &mut f.budget, 2, 0)).unwrap();
+    let id = f
+        .heap
+        .create_object(&Local, &mut f.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let symbol = f.heap.well_known(WellKnownSymbol::Match).unwrap();
+    assert!(
+        f.heap
+            .define(
+                &Local,
+                &mut f.budget,
+                id,
+                PropertyKey::Symbol(symbol),
+                Descriptor::data(Value::Boolean(true)).into()
+            )
+            .unwrap()
+    );
+    let flags = Value::String(f.string(""));
+    f.define(id, "flags", Descriptor::data(flags));
+    assert_eq!(
+        f.split(id, "ab", Value::Undefined),
+        [Some(units("a")), Some(units("b"))]
+    );
+    f.define(id, "source", Descriptor::data(Value::Number(23.0)));
+    assert_eq!(
+        f.split_value(id, Value::Number(1234.0), Value::Undefined),
+        [Some(units("1")), Some(units("4"))]
+    );
+
+    let flags = Value::String(f.string(&"g".repeat(40)));
+    f.define(id, "flags", Descriptor::data(flags));
+    f.define(id, "source", Descriptor::data(Value::Symbol(symbol)));
+    assert_eq!(
+        f.call(Value::Object(id), Value::Null, Value::Null).unwrap(),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    f.define(id, "source", Descriptor::data(Value::Undefined));
+    assert_eq!(
+        f.call(Value::Object(id), Value::Null, Value::Null).unwrap(),
+        BuiltinStep::Error(ErrorKind::Syntax)
+    );
 }

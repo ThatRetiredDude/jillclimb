@@ -3,24 +3,29 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use call::{BuiltinStep, Call, ErrorKind};
+use coerce::Text;
 use heap::{Batch, Heap, HeapHost, ObjectKind};
+use intrinsic::{Builtin, RegExpMethod};
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
 use regexp_exec::{MatchHost, native_exec, run};
 use regexp_index::advance;
-use regexp_instance::PatternSource;
+use regexp_instance::{PatternSource, clone_arguments, get_flags};
 use regexp_result::List;
-use regexp_species::{Constructed, construct};
-use value::{ObjectId, StringId, Value};
+use regexp_species::species;
+use value::{ObjectId, Value};
 
+const FLAGS: usize = b"dgimsuvy".len();
+const SYNTAX_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Syntax);
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 /// Only for an inaccessible fresh species clone with intrinsic execution.
 /// The clone's lastIndex is represented by the cursor and the match end.
 struct Split<'n> {
     pattern: Pattern<'n>,
-    input: StringId,
     limit: u32,
 }
 
@@ -32,19 +37,17 @@ impl Split<'_> {
         host: &H,
         guard: &mut Reservation<'_>,
         heap: &'h mut Heap<H>,
+        mut size: List,
     ) -> Result<(Batch<'h, H>, ObjectId), Fault<H::Error>>
     where
         H: HeapHost + MatchHost,
     {
-        let mut size = List::measure(self.input);
         let mut stack = None;
-        self.collect(host, guard, heap, &mut stack, &mut size)
-            .await?;
-        size.reserve(host, guard, heap).await?;
+        pin!(self.collect(host, guard, heap, &mut stack, &mut size)).await?;
+        pin!(size.reserve(host, guard, heap)).await?;
         let mut batch = heap.batch();
         let (mut writer, array) = size.write(host, guard, &mut batch)?;
-        self.collect(host, guard, &mut batch, &mut stack, &mut writer)
-            .await?;
+        pin!(self.collect(host, guard, &mut batch, &mut stack, &mut writer)).await?;
         if writer.length() != size.length() {
             return Err(Fault::InvalidState);
         }
@@ -62,7 +65,7 @@ impl Split<'_> {
     where
         H: HeapHost + MatchHost,
     {
-        let size = heap.string(self.input)?.len();
+        let size = list.subject(heap)?.len();
         let full_unicode = self.pattern.flags().full_unicode();
         let mut last = 0;
         let mut search = 0;
@@ -70,14 +73,14 @@ impl Split<'_> {
         // search at the end, even if an empty match could succeed there.
         while search < size || size == 0 {
             guard.charge(host, Resource::Fuel, 1)?;
-            let found = run(
+            let found = pin!(run(
                 host,
                 guard,
                 stack,
-                heap.string(self.input)?,
+                list.subject(heap)?,
                 self.pattern,
                 search,
-            )
+            ))
             .await?;
             if size == 0 {
                 if found.is_none() {
@@ -106,8 +109,7 @@ impl Split<'_> {
                     continue;
                 }
             }
-            search =
-                advance(heap.string(self.input)?, search, full_unicode).ok_or(Fault::Overflow)?;
+            search = advance(list.subject(heap)?, search, full_unicode).ok_or(Fault::Overflow)?;
         }
         list.push(host, guard, heap, Some(last..size))
     }
@@ -127,67 +129,95 @@ where
     let Value::Object(receiver) = call.receiver else {
         return Ok(TYPE_ERROR);
     };
-    let Some(input) = coerce::to_string(host, budget, heap, call.arg(0)).await? else {
+    let Some(array) = List::primitive(call.arg(0))? else {
         return Ok(TYPE_ERROR);
     };
-    let (id, modes) = match construct(host, budget, heap, receiver, true).await? {
-        Constructed::Matcher(id, modes) => (id, modes),
-        Constructed::Abrupt(step) => return Ok(step),
+    let Some(target) = species(host, budget, heap, receiver)? else {
+        return Ok(TYPE_ERROR);
+    };
+    // The native flags getter can produce up to eight code units. Its
+    // private spelling must not survive a failed or cancelled split.
+    pin!(heap.reserve(host, budget, 1, FLAGS)).await?;
+    let mut flags = [0; FLAGS];
+    let sticky = {
+        let mut batch = heap.batch();
+        let result = pin!(get_flags(host, budget, &mut batch, receiver)).await?;
+        let BuiltinStep::Return(raw) = result else {
+            return Ok(result);
+        };
+        let Some(text) = Text::new(raw)? else {
+            return Ok(TYPE_ERROR);
+        };
+        let units = text.units(batch.strings()?)?;
+        sticky_flags(units, &mut flags)
+    };
+    // TODO(anp) Forward custom species and exec to the resumable guest path.
+    if !matches!(
+        heap.kind(target)?,
+        ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor))
+    ) {
+        return Err(Fault::Unsupported);
+    }
+    let (prototype, source) = clone_arguments(host, budget, heap, receiver, target)?;
+    let text;
+    let units = if matches!(source, Value::Undefined) {
+        &[][..]
+    } else {
+        let Some(value) = Text::new(source)? else {
+            return Ok(TYPE_ERROR);
+        };
+        text = value;
+        text.units(heap.strings()?)?
+    };
+    // Constructor property access and source conversion precede validating
+    // the flags. Even a zero limit must validate the cloned pattern.
+    let Some(pattern) = sticky.and_then(|flags| PatternSource::new(units, flags)) else {
+        budget.check(host)?;
+        return Ok(SYNTAX_ERROR);
+    };
+    let (mut slots, mut guard) = pin!(pattern.reserve(host, budget)).await?;
+    let parsed = pattern.parse(host, &mut guard, slots.as_mut())?;
+    let Some(pattern) = parsed else {
+        drop((slots, guard));
+        budget.check(host)?;
+        return Ok(SYNTAX_ERROR);
     };
     let limit = if matches!(call.arg(1), Value::Undefined) {
         u32::MAX
     } else {
-        let Some(limit) = coerce::to_number(host, budget, heap, call.arg(1))? else {
+        let Some(n) = coerce::to_number(host, &mut guard, heap, call.arg(1))? else {
+            drop((slots, guard));
+            budget.check(host)?;
             return Ok(TYPE_ERROR);
         };
-        binary::to_uint32(limit)
+        binary::to_uint32(n)
     };
-    result(host, budget, heap, id, input, limit, modes.unicode).await
-}
-
-async fn result<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    id: ObjectId,
-    input: StringId,
-    limit: u32,
-    unicode: bool,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost + MatchHost,
-{
-    let (batch, array) = if limit == 0 {
-        let size = List::measure(input);
-        size.reserve(host, budget, heap).await?;
+    let (batch, id) = if limit == 0 {
+        pin!(array.reserve(host, &mut guard, heap)).await?;
         let mut batch = heap.batch();
-        let (_, array) = size.write(host, budget, &mut batch)?;
-        (batch, array)
+        let (_, id) = array.write(host, &mut guard, &mut batch)?;
+        (batch, id)
     } else {
-        // TODO(anp) Execute custom species and exec hooks through the
-        // resumable guest-call path. Never replay their effects.
-        native_exec(host, budget, heap, id)?;
-        let ObjectKind::RegExp { source, flags } = heap.kind(id)? else {
-            return Err(Fault::Unsupported);
-        };
-        let text = PatternSource::new(heap.string(source)?, heap.string(flags)?)
-            .ok_or(Fault::InvalidState)?;
-        let (mut slots, mut guard) = text.reserve(host, budget).await?;
-        let pattern = text
-            .parse(host, &mut guard, slots.as_mut())?
-            .ok_or(Fault::InvalidState)?;
-        if !pattern.flags().sticky() || pattern.flags().full_unicode() != unicode {
-            return Err(Fault::InvalidState);
-        }
-        let scan = Split {
-            input,
-            pattern,
-            limit,
-        };
-        scan.prepare(host, &mut guard, heap).await?
+        // Only lastIndex is an own property of the fresh internal matcher.
+        // If execution is intrinsic, no guest can observe this object.
+        native_exec(host, &mut guard, heap, prototype)?;
+        let scan = Split { pattern, limit };
+        pin!(scan.prepare(host, &mut guard, heap, array)).await?
     };
-    // Host scratch destructors may request cancellation.
+    drop((slots, guard));
     budget.check(host)?;
     batch.commit();
-    Ok(BuiltinStep::Return(Value::Object(array)))
+    Ok(BuiltinStep::Return(Value::Object(id)))
+}
+
+/// Longer strings necessarily contain an invalid or repeated flag. An
+/// intrinsic constructor cannot expose a synthesized invalid spelling.
+fn sticky_flags<'a>(input: &[u16], output: &'a mut [u16; FLAGS]) -> Option<&'a [u16]> {
+    let mut len = input.len();
+    output.get_mut(..len)?.copy_from_slice(input);
+    if !input.contains(&u16::from(b'y')) {
+        *output.get_mut(len)? = u16::from(b'y');
+        len = len.checked_add(1)?;
+    }
+    output.get(..len)
 }

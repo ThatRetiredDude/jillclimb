@@ -5,7 +5,8 @@
 
 use core::ops::Range;
 
-use heap::{Batch, Heap, HeapHost, ObjectKind};
+use coerce::Text;
+use heap::{Batch, Heap, HeapHost, ObjectKind, Strings};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
 use property::Descriptor;
@@ -117,12 +118,34 @@ impl<'p, 'w> Captures<'p, 'w> {
 /// symbol methods. The first pass sizes storage. The second runs inside the
 /// caller's batch and must repeat the same inert search.
 pub struct List {
-    input: StringId,
+    input: Subject,
     phase: Phase,
 }
 
 impl List {
     pub const fn measure(input: StringId) -> Self {
+        Self::new(Subject::Stored(input))
+    }
+
+    /// Keep primitive spellings out of the heap until a substring is needed.
+    pub fn primitive<E>(value: Value) -> Result<Option<Self>, Fault<E>> {
+        if let Value::String(id) = value {
+            return Ok(Some(Self::measure(id)));
+        }
+        let Some(text) = Text::new(value)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::new(Subject::Primitive(text))))
+    }
+
+    pub fn subject<'a, H>(&'a self, heap: &'a Heap<H>) -> Result<&'a [u16], Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.input.units(heap.strings()?)
+    }
+
+    const fn new(input: Subject) -> Self {
         Self {
             input,
             phase: Phase::Measure(Layout {
@@ -206,7 +229,8 @@ impl List {
         let next = i.checked_add(1).ok_or(Fault::Overflow)?;
         match &mut self.phase {
             Phase::Measure(layout) => {
-                layout.element(i, range, heap.string(self.input)?.len())?;
+                let len = self.input.units(heap.strings()?)?.len();
+                layout.element(i, range, len, matches!(self.input, Subject::Stored(_)))?;
                 layout.length = next;
             }
             Phase::Write {
@@ -235,6 +259,21 @@ impl List {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Subject {
+    Stored(StringId),
+    Primitive(Text),
+}
+
+impl Subject {
+    fn units<'a, E>(&'a self, strings: Strings<'a>) -> Result<&'a [u16], Fault<E>> {
+        match self {
+            Self::Stored(id) => strings.get(*id).ok_or(Fault::InvalidState),
+            Self::Primitive(text) => text.units(strings),
+        }
     }
 }
 
@@ -294,7 +333,7 @@ impl Layout {
                 // fresh pair array with two properties.
                 layout.add(if range.is_some() { 4 } else { 1 }, 0)?;
             }
-            layout.element(i, range, input_len)?;
+            layout.element(i, range, input_len, true)?;
             if let Some(id) = pattern.name(i) {
                 let letters = pattern.letters(id).ok_or(Fault::InvalidState)?;
                 layout.named = true;
@@ -312,6 +351,7 @@ impl Layout {
         i: u32,
         range: Option<Range<usize>>,
         input_len: usize,
+        stored: bool,
     ) -> Result<(), Fault<E>> {
         let digits =
             usize::try_from(i.checked_ilog10().unwrap_or(0)).map_err(|_| Fault::Overflow)?;
@@ -320,7 +360,7 @@ impl Layout {
             if range.start > range.end || range.end > input_len {
                 return Err(Fault::InvalidState);
             }
-            if range != (0..input_len) {
+            if !stored || range != (0..input_len) {
                 return self.add(3, key.checked_add(range.len()).ok_or(Fault::Overflow)?);
             }
         }
@@ -436,23 +476,22 @@ where
 
     fn substring(
         &mut self,
-        input: StringId,
+        input: Subject,
         range: Range<usize>,
     ) -> Result<StringId, Fault<H::Error>> {
-        if range == (0..self.heap.string(input)?.len()) {
-            return Ok(input);
+        if let Subject::Stored(id) = input
+            && range == (0..self.heap.string(id)?.len())
+        {
+            return Ok(id);
         }
         let host = self.host;
         self.heap
             .create_string(host, self.budget, range.len(), |strings, output, budget| {
-                let source = strings
-                    .get(input)
-                    .and_then(|s| s.get(range))
+                let source = input
+                    .units(strings)?
+                    .get(range)
                     .ok_or(Fault::InvalidState)?;
-                for (&unit, dest) in source.iter().zip(output) {
-                    budget.charge(host, Resource::Fuel, 1)?;
-                    *dest = unit;
-                }
+                heap::copy(host, budget, source, output)?;
                 Ok(source.len())
             })
     }
@@ -521,7 +560,7 @@ where
             };
             let range = matched.capture(i);
             let value = if let Some(range) = &range {
-                Value::String(self.substring(input, range.clone())?)
+                Value::String(self.substring(Subject::Stored(input), range.clone())?)
             } else {
                 Value::Undefined
             };
