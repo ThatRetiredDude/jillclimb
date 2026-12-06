@@ -577,6 +577,14 @@ pub struct Match<'w> {
 }
 
 impl Match<'_> {
+    /// End the scratch borrow without copying any captures.
+    pub const fn descriptor(self) -> MatchDescriptor {
+        MatchDescriptor {
+            whole: self.whole,
+            count: self.groups.len(),
+        }
+    }
+
     /// Index zero is the whole match. Unmatched or absent groups return None.
     pub fn capture(&self, number: u32) -> Option<Range<usize>> {
         if number == 0 {
@@ -587,6 +595,23 @@ impl Match<'_> {
             return None;
         };
         Some(span.start..span.end)
+    }
+}
+
+/// Bounds of a successful match. The capture groups remain in scratch.
+pub struct MatchDescriptor {
+    whole: Range<usize>,
+    count: usize,
+}
+
+impl MatchDescriptor {
+    /// Borrow the same undisturbed prefix from the completed search.
+    /// A shorter frame buffer cannot represent this match.
+    pub fn bind(self, frames: &[Frame]) -> Option<Match<'_>> {
+        Some(Match {
+            whole: self.whole,
+            groups: frames.get(..self.count)?,
+        })
     }
 }
 

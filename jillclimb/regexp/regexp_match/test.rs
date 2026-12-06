@@ -340,3 +340,23 @@ fn every_step_can_be_refused() {
         assert_eq!(left, 0);
     }
 }
+
+/// Reborrowing the terminal prefix preserves absent and empty captures.
+/// A partial prefix must never masquerade as unmatched groups.
+#[test]
+fn reborrow_capture_prefix() {
+    let mut slots = Vec::new();
+    let re = pattern("(a)?()(b)", "", &mut slots);
+    let mut frames = vec![Frame::default(); 64];
+    let input = units("!b");
+    let mut matcher = Matcher::new(re, &input, 0);
+    let Outcome::Matched(found) = matcher.run(&mut frames, UNMETERED).unwrap() else {
+        panic!("expected a match");
+    };
+    let matched = found.descriptor().bind(&frames[..3]).unwrap();
+    assert_eq!(matched.capture(0), Some(1..2));
+    assert_eq!(matched.capture(1), None);
+    assert_eq!(matched.capture(2), Some(1..1));
+    assert_eq!(matched.capture(3), Some(1..2));
+    assert!(matched.descriptor().bind(&frames[..2]).is_none());
+}

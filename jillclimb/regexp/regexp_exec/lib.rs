@@ -5,13 +5,14 @@
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, RegExpMethod};
-use policy::{Budget, Fault, Limit, Reservation, Resource};
+use policy::{Budget, Fault, Reservation, Resource};
+use regexp::Pattern;
 use regexp_host::PatternHost;
 use regexp_instance::{LastIndex, PatternSource, fault, read};
 use regexp_match::{Matcher, Outcome};
 use value::{ObjectId, StringId, Value};
 
-pub use regexp_match::Frame as MatchFrame;
+pub use regexp_match::{Frame as MatchFrame, Match};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -61,42 +62,44 @@ impl Output {
                 .parse(host, &mut guard, slots.as_mut())?
                 .ok_or(Fault::InvalidState)?;
             let update = pattern.flags().global() || pattern.flags().sticky();
-            let mut matcher = Matcher::new(pattern, heap.string(input)?, index);
-            let mut stack: Option<H::MatchBuffer> = None;
-            loop {
-                let scratch: &mut [MatchFrame] = stack.as_mut().map_or(&mut [], AsMut::as_mut);
-                let outcome = matcher
-                    .run(scratch, || guard.charge(host, Resource::Fuel, 1))
-                    .map_err(fault)?;
-                match outcome {
-                    Outcome::NeedSpace(need) => {
-                        stack = Some(grow(host, &mut guard, stack, need).await?);
-                    }
-                    Outcome::NoMatch => {
-                        let value = match self {
-                            Self::ResultArray => Value::Null,
-                            Self::Boolean => Value::Boolean(false),
-                        };
-                        break Finished::Scalar(value, update.then_some(0));
-                    }
-                    Outcome::Matched(matched) => {
-                        if update && !last.writable {
-                            break Finished::ReadOnly;
-                        }
-                        // A native test exposes only a Boolean and lastIndex.
-                        if let Self::Boolean = self {
-                            let end = matched.capture(0).ok_or(Fault::InvalidState)?.end;
-                            let end = u32::try_from(end).map_err(|_| Fault::Overflow)?;
-                            break Finished::Scalar(Value::Boolean(true), update.then_some(end));
-                        }
-                        let update = update.then_some((id, last.key));
-                        let pending = regexp_result::prepare(
-                            host, &mut guard, heap, input, pattern, matched, update,
-                        )
-                        .await?;
-                        break Finished::Pending(pending);
-                    }
+            let mut stack = None;
+            let result = run(
+                host,
+                &mut guard,
+                &mut stack,
+                heap.string(input)?,
+                pattern,
+                index,
+            )
+            .await?;
+            match result {
+                _ if update && !last.writable => Finished::ReadOnly,
+                None => {
+                    let value = match self {
+                        Self::ResultArray => Value::Null,
+                        Self::Boolean => Value::Boolean(false),
+                    };
+                    Finished::Scalar(value, update.then_some(0))
                 }
+                Some(matched) => match self {
+                    Self::Boolean => {
+                        let end = matched.capture(0).ok_or(Fault::InvalidState)?.end;
+                        let end = u32::try_from(end).map_err(|_| Fault::Overflow)?;
+                        Finished::Scalar(Value::Boolean(true), update.then_some(end))
+                    }
+                    Self::ResultArray => Finished::Pending(
+                        regexp_result::prepare(
+                            host,
+                            &mut guard,
+                            heap,
+                            input,
+                            pattern,
+                            matched,
+                            update.then_some((id, last.key)),
+                        )
+                        .await?,
+                    ),
+                },
             }
         };
         // Host storage destruction may request cancellation. Publish only
@@ -200,6 +203,39 @@ where
     Ok(())
 }
 
+/// Search at a UTF-16 index. The stack may be reused for subsequent searches
+/// under the same reservation after its capture ranges have been consumed.
+pub async fn run<'w, H>(
+    host: &H,
+    guard: &mut Reservation<'_>,
+    stack: &'w mut Option<H::MatchBuffer>,
+    input: &[u16],
+    pattern: Pattern<'_>,
+    index: usize,
+) -> Result<Option<Match<'w>>, Fault<H::Error>>
+where
+    H: MatchHost,
+{
+    let mut matcher = Matcher::new(pattern, input, index);
+    let found = loop {
+        let scratch: &mut [MatchFrame] = stack.as_mut().map_or(&mut [], AsMut::as_mut);
+        match matcher
+            .run(scratch, || guard.charge(host, Resource::Fuel, 1))
+            .map_err(fault)?
+        {
+            Outcome::NeedSpace(need) => {
+                *stack = Some(grow(host, guard, stack.take(), need).await?);
+            }
+            Outcome::NoMatch => return Ok(None),
+            Outcome::Matched(matched) => break matched.descriptor(),
+        }
+    };
+    // Borrow the unchanged capture prefix only after the last possible growth.
+    let frames = stack.as_ref().map_or(&[][..], AsRef::as_ref);
+    guard.check(host)?;
+    Ok(Some(found.bind(frames).ok_or(Fault::Capacity)?))
+}
+
 /// Keep both frame buffers charged until the complete prefix is copied.
 /// A dropped future releases the new request and the enclosing reservation.
 /// Supply the previous buffer only with its original reservation guard.
@@ -216,20 +252,7 @@ where
     if need <= previous {
         return Err(Fault::InvalidState);
     }
-    let mut count = previous.checked_mul(2).unwrap_or(need).max(need);
-    let remaining = match guard.policy().limit(Resource::MemoryBytes) {
-        Limit::Finite(max) => max
-            .checked_sub(guard.used(Resource::MemoryBytes))
-            .ok_or(Fault::InvalidState)?,
-        Limit::Unlimited => usize::MAX,
-    };
-    let size = size_of::<MatchFrame>();
-    if count
-        .checked_mul(size)
-        .is_none_or(|bytes| bytes > remaining || isize::try_from(bytes).is_err())
-    {
-        count = need;
-    }
+    let count = guard.growth::<MatchFrame, _>(previous, need, usize::MAX)?;
     guard.charge(host, Resource::Fuel, count)?;
     let mut fresh = guard
         .extend_storage(host, count, || host.regexp_match(count))
@@ -245,7 +268,11 @@ where
             *slot = entry;
         }
         drop(old);
-        guard.shrink(previous.checked_mul(size).ok_or(Fault::Overflow)?)?;
+        guard.shrink(
+            previous
+                .checked_mul(size_of::<MatchFrame>())
+                .ok_or(Fault::Overflow)?,
+        )?;
     }
     Ok(fresh)
 }
