@@ -190,6 +190,7 @@ pub enum Property {
     Array(Register),
     Define(Value, Value, Value),
     Get(Register, Value, Value),
+    Delete(Register, Value, Value, bool),
     Set(Value, Value, Value, bool),
 }
 
@@ -214,6 +215,9 @@ impl Property {
                 return Ok(Step::builtin(Some(dst), result));
             }
             Self::Key(dst, key) => (Some(dst), Value::Undefined, key, Action::ResolveKey),
+            Self::Delete(dst, receiver, key, strict) => {
+                (Some(dst), receiver, key, Action::Delete { strict })
+            }
             Self::Get(dst, receiver, key) => (Some(dst), receiver, key, Action::Get),
             Self::Define(receiver, key, value) => (None, receiver, key, Action::Define(value)),
             Self::Set(receiver, key, value, strict) => {

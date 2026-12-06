@@ -95,3 +95,31 @@ fn block_function_setter() {
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
     }
 }
+
+/// Delete is an own-property operation. Key hooks run once and can
+/// change the property before deletion. Accessors are never invoked.
+#[test]
+fn deletion() {
+    let policy = Policy::default();
+    for source in [
+        "let o={get x(){throw 1}}; let n=0;let key={toString:function(){++n;return 'x'}};\
+         delete o[key] && n===1 && o.x===undefined",
+        "let ran=false;let k={toString:function(){ran=true;return 'x'}};\
+         try{delete null[k];false}catch(e){!ran && e instanceof TypeError}",
+        "let o={}; let k={toString:function(){throw o}};\
+         try{delete o[k];false}catch(e){e===o}",
+        "let a=[1,2];delete a[0] && a.length===2 && !(0 in a) && !(delete a.length)",
+        "'use strict';try{delete 'ab'[0];false}catch(e){e instanceof TypeError}",
+        "let o={};o[9007199254740993n]=1;delete o[9007199254740993n] && o['9007199254740993']===undefined",
+        "let k=Symbol();let p={};p[k]=1;let o=Object.create(p);o[k]=2;\
+         delete o[k] && delete o[k] && o[k]===1",
+        "let o={};let k={toString:function(){Object.defineProperty(o,'x',{value: 2});return 'x'}};\
+         !(delete o[k]) && o.x===2",
+    ] {
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy))
+            .unwrap_or_else(|e| panic!("{source} failed compilation with {e}"));
+        let result = run(Realm::new(&Local, &policy).execute(&program))
+            .unwrap_or_else(|e| panic!("{source} failed with {e}"));
+        assert_eq!(result, Value::Boolean(true), "{source}");
+    }
+}

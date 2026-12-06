@@ -69,8 +69,7 @@ impl<'a> Action<'a> {
             | Instruction::StartList { .. }
             | Instruction::AppendList { .. }
             | Instruction::CallList { .. }
-            | Instruction::Await { .. }
-            | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
+            | Instruction::Await { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
                 return Self::closure(slots, dst, function, None);
             }
@@ -124,9 +123,19 @@ impl<'a> Action<'a> {
             Instruction::ToPropertyKey { dst, src } => {
                 Self::Heap(HeapAction::Property(Property::Key(dst, read(slots, src)?)))
             }
-            Instruction::GetProperty { dst, object, key } => Self::Heap(HeapAction::Property(
-                Property::Get(dst, read(slots, object)?, read(slots, key)?),
-            )),
+            Instruction::GetProperty { dst, object, key }
+            | Instruction::DeleteProperty {
+                dst, object, key, ..
+            } => {
+                let object = read(slots, object)?;
+                let key = read(slots, key)?;
+                let op = if let Instruction::DeleteProperty { strict, .. } = instruction {
+                    Property::Delete(dst, object, key, strict)
+                } else {
+                    Property::Get(dst, object, key)
+                };
+                Self::Heap(HeapAction::Property(op))
+            }
             Instruction::SetProperty {
                 object, key, value, ..
             }

@@ -26,6 +26,9 @@ pub enum Action {
     /// before this step. Computed definitions have no base to check.
     ResolveKey,
     Get,
+    Delete {
+        strict: bool,
+    },
     Set {
         value: Value,
         strict: bool,
@@ -59,7 +62,7 @@ impl Reference {
     const fn invalid(self) -> bool {
         match self.action {
             Action::ResolveKey => false,
-            Action::Get | Action::Set { .. } => {
+            Action::Get | Action::Delete { .. } | Action::Set { .. } => {
                 matches!(self.receiver, Value::Undefined | Value::Null)
             }
             Action::Define(_) => !matches!(self.receiver, Value::Object(_)),
@@ -178,8 +181,8 @@ impl Reference {
     {
         let slots = match self.action {
             Action::ResolveKey => 1,
-            Action::Get if matches!(self.receiver, Value::Object(_)) => 1,
-            Action::Get | Action::Set { .. } | Action::Define(_) => 2,
+            Action::Get | Action::Delete { .. } if matches!(self.receiver, Value::Object(_)) => 1,
+            Action::Get | Action::Delete { .. } | Action::Set { .. } | Action::Define(_) => 2,
         };
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
@@ -197,6 +200,26 @@ impl Reference {
                 let got = access::get(host, budget, &batch, target, key)?;
                 budget.check(host)?;
                 return Ok(getter(self.receiver, Some(got)));
+            }
+            Action::Delete { strict } => {
+                let target = to_object_in(host, budget, &mut batch, self.receiver)?
+                    .ok_or(Fault::InvalidState)?;
+                let own = batch.own(host, budget, target, key)?;
+                budget.check(host)?;
+                let deleted = if let Some(desc) = own {
+                    // The key of a configurable own property already
+                    // exists in the published heap. Release the scratch
+                    // name before changing that property.
+                    if desc.configurable && matches!(self.receiver, Value::Object(_)) {
+                        drop(batch);
+                        heap.delete(host, budget, target, key)?
+                    } else {
+                        desc.configurable
+                    }
+                } else {
+                    true
+                };
+                return Ok(assigned(deleted, Value::Boolean(deleted), strict));
             }
             Action::Set { value, strict } => {
                 let target = to_object_in(host, budget, &mut batch, self.receiver)?
@@ -384,6 +407,18 @@ where
         Action::Get => {
             let got = pin!(access::get_v(host, budget, heap, receiver, key)).await?;
             return Ok(getter(receiver, got));
+        }
+        Action::Delete { strict } => {
+            let deleted = if let Value::Object(id) = receiver {
+                heap.delete(host, budget, id, key)?
+            } else {
+                pin!(heap.reserve(host, budget, 1, 0)).await?;
+                let mut batch = heap.batch();
+                let target =
+                    to_object_in(host, budget, &mut batch, receiver)?.ok_or(Fault::InvalidState)?;
+                batch.delete(host, budget, target, key)?
+            };
+            return Ok(assigned(deleted, Value::Boolean(deleted), strict));
         }
         Action::Set { value, strict } => {
             let decision = pin!(access::prepare_set_v(
