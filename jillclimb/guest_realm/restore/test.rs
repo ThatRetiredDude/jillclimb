@@ -182,7 +182,7 @@ fn captured_job_realms() {
 /// closures must retain their owners after restore through either codec.
 #[test]
 fn crossed_state() {
-    let setup = r"
+    let setup = r#"
         let a=child(), b=child(), item=new a.String('ab');
         let aliased=new b.WeakRef(item), contents=new a.Uint8Array(4);
         let view=new b.DataView(contents.buffer);
@@ -192,12 +192,18 @@ fn crossed_state() {
         let gen=b.eval('(function*(){ yield 1; return globalThis })()');
         new a.RegExp('(p)').exec('p');
         new b.RegExp('(q)').exec('q');
+        let mapped=a.Function('x', 'return [arguments, ()=>x]')(item);
+        let strict=b.Function('x', '"use strict"; return arguments')(item);
         view.setUint8(1,27);
         fn()[1] === 1 && gen.next().value === 1
-    ";
+    "#;
     let inspect = r"
         let pair=fn(), last=gen.next();
         view.setUint8(0,12);
+        mapped[0][0]=strict;
+        let poison=false;
+        try { strict.callee; } catch(e) { poison=e instanceof b.TypeError; }
+        poison && mapped[1]()===strict && strict[0]===item &&
         pair[0]===a && pair[1]===2 && pair instanceof a.Array &&
         last.done && last.value===b && last instanceof b.Object &&
         aliased instanceof b.WeakRef && aliased.deref()===item &&
@@ -292,8 +298,8 @@ fn authority_at_admission_and_publication() {
     assert_eq!(host.signals.get(), 0);
 }
 
-/// Neither a header nor a parked generator may misstate its owner, even
-/// when the replacement names a real realm created before the generator.
+/// Parked generators, mapped parameters and poison accessors must retain
+/// their owner, even when another realm existed before the object.
 #[test]
 fn malformed_realm_links() {
     let policy = Policy::permissive();
@@ -303,6 +309,8 @@ fn malformed_realm_links() {
         let a=child(), b=child();
         let x=a.eval('(function*(){yield globalThis})()');
         let y=b.eval('(function*(){yield globalThis})()');
+        let mapped=a.Function('n','return arguments')(1);
+        let unmapped=b.Function('n=2','return arguments')(2);
         y.next().value===b
     ";
     assert_eq!(eval(&live, source).unwrap(), Value::Boolean(true));
@@ -318,18 +326,23 @@ fn malformed_realm_links() {
         panic!("expected a secondary snapshot");
     };
     let mut owners = Vec::new();
+    let mut argument_owners = Vec::new();
     for (index, record) in fields.windows(6).enumerate() {
-        // Secondary object, owning realm, extensibility, prototype, generator.
+        // Secondary object, owning realm, extensibility, prototype, brand.
         if let [
             Atom::U8(91),
             Atom::U32(_),
             Atom::U8(1),
             Atom::U8(1),
             Atom::U32(_),
-            Atom::U8(40),
+            Atom::U8(brand),
         ] = record
         {
-            owners.push(index + 1);
+            match *brand {
+                40 => owners.push(index + 1),
+                22 => argument_owners.push(index + 1),
+                _ => {}
+            }
         }
     }
     let [first, second] = *owners.as_slice() else {
@@ -337,7 +350,14 @@ fn malformed_realm_links() {
     };
     assert_ne!(fields[first], fields[second]);
 
+    let &[mapped, unmapped] = argument_owners.as_slice() else {
+        panic!("expected two arguments objects")
+    };
+    assert_ne!(fields[mapped], fields[unmapped]);
+
     for (at, value) in [
+        (mapped, fields[unmapped]),
+        (unmapped, fields[mapped]),
         (0, Atom::U32(version - 1)),
         (1, Atom::U8(0)),
         (1, Atom::U8(2)),
