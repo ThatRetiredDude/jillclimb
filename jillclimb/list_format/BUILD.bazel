@@ -1,0 +1,29 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "list_format",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/heap",
+        "//jillclimb/intl_record",
+        "//jillclimb/list_style",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "list_format_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":list_format",
+        "//jillclimb/bootstrap",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/list_style",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
