@@ -45,9 +45,7 @@ impl<'a> PatternSource<'a> {
     {
         let count = regexp::capacity(self.units.len()).ok_or(Fault::Overflow)?;
         budget.charge(host, Resource::Fuel, count)?;
-        budget
-            .storage(host, count, || host.regexp_pattern(count))
-            .await
+        pin!(budget.storage(host, count, || host.regexp_pattern(count))).await
     }
 
     /// Only a syntax error returns `None`. All other failures are terminal.

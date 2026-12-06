@@ -248,7 +248,7 @@ impl List {
         let Phase::Measure(layout) = &self.phase else {
             return Err(Fault::InvalidState);
         };
-        heap.reserve(host, budget, layout.slots, layout.units).await
+        pin!(heap.reserve(host, budget, layout.slots, layout.units)).await
     }
 
     /// Call after reservation, inside an unpublished heap batch. Before
