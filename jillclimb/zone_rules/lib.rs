@@ -15,29 +15,41 @@ static TABLES: Tables = include!("tables.in");
 /// An immutable history followed by a repeating Gregorian cycle.
 #[derive(Clone, Copy)]
 pub struct Rules {
-    initial: i32,
-    history: &'static [Row],
-    cycle: &'static [Row],
+    data: &'static Offsets,
 }
 
 impl Rules {
     /// Every valid token has an entry. The generator enumerates tokens from
     /// the same version of `time_zone` and checks coverage before emission.
     pub fn new(zone: Zone) -> Self {
-        TABLES
-            .zones
-            .get(usize::from(zone.token()))
-            .copied()
-            .unwrap_or(Self {
-                initial: 0,
-                history: &[],
-                cycle: &[],
-            })
+        Self {
+            data: TABLES
+                .zones
+                .get(usize::from(zone.token()))
+                .unwrap_or(&Offsets {
+                    initial: 0,
+                    standard: &[],
+                    history: &[],
+                    cycle: &[],
+                }),
+        }
     }
 
     /// The offset to add to UTC. Historical offsets may include seconds.
     pub fn offset_seconds(self, epoch_ns: i128) -> i32 {
         self.span(epoch_ns).offset
+    }
+
+    /// The IANA Zone's standard offset, before any signed daylight
+    /// adjustment. It can change even when the wall clock does not.
+    pub fn standard_seconds(self, epoch_ns: i128) -> i32 {
+        let standard = self.data.standard;
+        let count = standard.partition_point(|row| Change::read(row).instant <= epoch_ns);
+        if let Some(row) = standard.get(..count).and_then(|past| past.last()) {
+            Change::read(row).offset
+        } else {
+            self.data.initial
+        }
     }
 
     /// First offset change strictly later than the instant. The caller
@@ -80,16 +92,17 @@ impl Rules {
     }
 
     fn span(self, epoch_ns: i128) -> Span {
-        let repeating = epoch_ns >= TABLES.start && !self.cycle.is_empty();
+        let data = self.data;
+        let repeating = epoch_ns >= TABLES.start && !data.cycle.is_empty();
         let (rows, shift) = if repeating {
             // Both start and period are positive. The shift is in [0,epoch_ns].
             let elapsed = epoch_ns.saturating_sub(TABLES.start);
             (
-                self.cycle,
+                data.cycle,
                 elapsed.saturating_sub(elapsed.rem_euclid(CYCLE)),
             )
         } else {
-            (self.history, 0)
+            (data.history, 0)
         };
         let reference = epoch_ns.saturating_sub(shift);
         let count = rows.partition_point(|row| Change::read(row).instant <= reference);
@@ -97,25 +110,25 @@ impl Rules {
         let current = if let Some(row) = past.last() {
             Change::read(row).shift(shift)
         } else if shift > 0 {
-            self.cycle
+            data.cycle
                 .last()
                 .and_then(|row| Change::read(row).shift(shift.saturating_sub(CYCLE)))
         } else if repeating {
-            self.history.last().map(Change::read)
+            data.history.last().map(Change::read)
         } else {
             None
         };
         let next = if let Some(row) = future.first() {
             Change::read(row).shift(shift)
         } else if repeating {
-            self.cycle
+            data.cycle
                 .first()
                 .and_then(|row| Change::read(row).shift(shift.checked_add(CYCLE)?))
         } else {
-            self.cycle.first().map(Change::read)
+            data.cycle.first().map(Change::read)
         };
         Span {
-            offset: current.map_or(self.initial, |change| change.offset),
+            offset: current.map_or(data.initial, |change| change.offset),
             since: current.map(|change| change.instant),
             next,
         }
@@ -169,7 +182,14 @@ type Row = [u8; 12];
 
 struct Tables {
     start: i128,
-    zones: &'static [Rules],
+    zones: &'static [Offsets],
+}
+
+struct Offsets {
+    initial: i32,
+    standard: &'static [Row],
+    history: &'static [Row],
+    cycle: &'static [Row],
 }
 
 // Evaluated only within TABLES. Invalid generated bounds fail compilation.

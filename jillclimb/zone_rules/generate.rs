@@ -86,11 +86,17 @@ impl<'a> Database<'a> {
         db
     }
 
-    fn changes(&self, name: &str, eras: &[Era<'_>]) -> Vec<Change> {
+    fn changes(&self, name: &str, eras: &[Era<'_>]) -> (Vec<Change>, Vec<Change>) {
         let mut changes: Vec<Change> = Vec::new();
+        let mut standards = Vec::new();
         let mut start = i64::MIN;
         for era in eras {
             assert_ne!(start, i64::MAX);
+            assert!(i64::from(era.standard).abs() < DAY);
+            standards.push(Change {
+                instant: start,
+                offset: era.standard,
+            });
             let prior = changes.last().map_or(era.standard, |change| change.offset);
             let (mut offset, rules) = match self.rules.get(era.rules) {
                 Some(rules) => (era.standard, rules.as_slice()),
@@ -122,6 +128,7 @@ impl<'a> Database<'a> {
         }
         assert_eq!(start, i64::MAX);
         changes.dedup_by_key(|change| change.offset);
+        standards.dedup_by_key(|change| change.offset);
         for change in &changes {
             assert!(i64::from(change.offset).abs() < DAY);
         }
@@ -133,7 +140,7 @@ impl<'a> Database<'a> {
                 "{name}: {pair:?}"
             );
         }
-        changes
+        (changes, standards)
     }
 
     fn emit(&self) -> Vec<u8> {
@@ -141,8 +148,12 @@ impl<'a> Database<'a> {
         let mut table = Table::default();
         let mut zones = BTreeMap::new();
         for (&name, eras) in &self.zones {
-            let changes = self.changes(name, eras);
+            let (changes, standards) = self.changes(name, eras);
             let (initial, rest) = changes.split_first().unwrap();
+            // The same offset predates both histories. No Zone era
+            // boundary remains during the repeating rule cycle.
+            assert_eq!(standards.first(), Some(initial));
+            assert!(standards.last().unwrap().instant < start);
             let (history, tail) = rest.split_at(rest.partition_point(|c| c.instant < start));
             let (cycle, check) = tail.split_at(tail.partition_point(|c| c.instant < start + CYCLE));
             // Only annual rules remain. Weekdays and leap days recur every
@@ -157,7 +168,12 @@ impl<'a> Database<'a> {
             }
             zones.insert(
                 name,
-                (initial.offset, table.store(history), table.store(cycle)),
+                (
+                    initial.offset,
+                    table.store(&standards[1..]),
+                    table.store(history),
+                    table.store(cycle),
+                ),
             );
         }
         for (&name, &target) in &self.links {
@@ -171,10 +187,10 @@ impl<'a> Database<'a> {
             let zone = Zone::from_token(Zone::VERSION, token).unwrap();
             assert_eq!(zone.token(), token);
             assert_eq!(zones[zone.name()], zones[zone.primary().name()]);
-            let (initial, history, cycle) = &zones[zone.name()];
+            let (initial, standard, history, cycle) = &zones[zone.name()];
             println!(
-                "Rules {{ initial: {initial}, history: rows({}, {}), cycle: rows({}, {}) }},",
-                history.start, history.end, cycle.start, cycle.end
+                "Offsets {{ initial: {initial}, standard: rows({}, {}), history: rows({}, {}), cycle: rows({}, {}) }},",
+                standard.start, standard.end, history.start, history.end, cycle.start, cycle.end
             );
         }
         println!("] }}");

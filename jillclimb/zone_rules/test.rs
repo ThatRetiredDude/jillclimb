@@ -85,9 +85,29 @@ fn continuous_wall_clock() {
         let at = time * NS;
         assert_eq!(zone.offset_seconds(at - 1), offset);
         assert_eq!(zone.offset_seconds(at), offset);
+        assert_ne!(zone.standard_seconds(at - 1), zone.standard_seconds(at));
         assert!(zone.next_transition(at - 1).unwrap() > at + DAY);
         assert!(zone.previous_transition(at + 1).unwrap() < at - DAY);
     }
+}
+
+/// DST adjustments may be negative, fractional hours or double summer
+/// time. They do not change the Zone's standard offset.
+#[test]
+fn signed_daylight_adjustments() {
+    for (name, instant, standard, save) in [
+        ("Europe/Dublin", 1_704_067_200, 3600, -3600),
+        ("Australia/Lord_Howe", 1_704_067_200, 37_800, 1800),
+        ("Europe/London", -867_110_400, 0, 7200),
+    ] {
+        let zone = rules(name);
+        let ns = instant * NS;
+        assert_eq!(zone.standard_seconds(ns), standard);
+        assert_eq!(zone.offset_seconds(ns), standard + save);
+    }
+    let ny = rules("America/New_York");
+    assert_eq!(ny.standard_seconds(i128::MIN), -17_762);
+    assert_eq!(ny.standard_seconds(i128::MAX), -18_000);
 }
 
 /// Fixed zones and extrapolated rules work beyond the endpoints of the
