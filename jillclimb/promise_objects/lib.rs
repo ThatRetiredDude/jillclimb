@@ -20,6 +20,26 @@ pub struct Capability {
     pub callbacks: Callbacks,
 }
 
+impl Capability {
+    /// Reserve and publish an intrinsic promise and both resolving
+    /// functions together when no other objects need staging.
+    pub async fn intrinsic<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        pin!(heap.reserve(host, budget, 10, 10)).await?;
+        let mut batch = heap.batch();
+        let cap = new_capability(host, budget, &mut batch)?;
+        budget.check(host)?;
+        batch.commit();
+        Ok(cap)
+    }
+}
+
 /// Interning the names requires at most three slots and ten code units.
 /// Each function takes three more slots for the function and its properties.
 pub struct Functions<'a, H: HeapHost> {

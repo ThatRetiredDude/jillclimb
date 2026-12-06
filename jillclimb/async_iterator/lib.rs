@@ -78,7 +78,7 @@ impl Operation {
             return pin!(cx.closed(None, progress)).await;
         }
         if let Self::Dispose = self {
-            let cap = pin!(cx.capability()).await?;
+            let cap = pin!(Capability::intrinsic(host, cx.budget, cx.heap)).await?;
             let receiver = call.receiver;
             let Some(get) = pin!(access::named_v(
                 host,
@@ -99,7 +99,7 @@ impl Operation {
         let ObjectKind::AsyncFromSync { iterator, next } = cx.heap.kind(wrapper)? else {
             return Ok(invalid);
         };
-        let cap = pin!(cx.capability()).await?;
+        let cap = pin!(Capability::intrinsic(host, cx.budget, cx.heap)).await?;
         let arg = call.args.first().copied();
         if let Self::Next = self {
             if let Some(callee) = next
@@ -294,15 +294,6 @@ struct Context<'a, H: HeapHost> {
 }
 
 impl<H: HeapHost> Context<'_, H> {
-    async fn capability(&mut self) -> Result<Capability, Fault<H::Error>> {
-        pin!(self.heap.reserve(self.host, self.budget, 10, 10)).await?;
-        let mut batch = self.heap.batch();
-        let cap = promise_objects::new_capability(self.host, self.budget, &mut batch)?;
-        self.budget.check(self.host)?;
-        batch.commit();
-        Ok(cap)
-    }
-
     async fn type_error(&mut self, cap: Capability) -> Result<Step, Fault<H::Error>> {
         let error = pin!(bootstrap::guest_error(
             self.host,
