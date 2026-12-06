@@ -1,0 +1,412 @@
+//! RegExp.prototype[Symbol.replace] with intrinsic execution and substitution.
+
+#![forbid(unsafe_code)]
+#![no_std]
+
+use core::ops::Range;
+
+use call::{BuiltinStep, Call, ErrorKind};
+use coerce::Text;
+use heap::{Heap, HeapHost, ObjectKind, Strings};
+use policy::{Budget, Fault, Host, Resource};
+use regexp::Pattern;
+use regexp_exec::{MatchFrame, MatchHost};
+use regexp_index::{Modes, advance};
+use regexp_instance::{LastIndex, PatternSource, fault, get_flags};
+use regexp_match::{Match, Matcher, Outcome};
+use substitution::{Piece, Template};
+use value::{ObjectId, StringId, Value};
+
+const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+
+struct Instance {
+    id: ObjectId,
+    source: StringId,
+    flags: StringId,
+    last: LastIndex,
+    first: usize,
+    modes: Modes,
+}
+
+impl Instance {
+    async fn replace<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        args: &Arguments,
+    ) -> Result<BuiltinStep, Fault<H::Error>>
+    where
+        H: HeapHost + MatchHost,
+    {
+        let Self {
+            id,
+            source,
+            flags,
+            last,
+            first,
+            modes,
+        } = self;
+        let original = PatternSource::new(heap.string(source)?, heap.string(flags)?)
+            .ok_or(Fault::InvalidState)?;
+        let (batch, result, next) = {
+            let (mut slots, mut live) = original.reserve(host, budget).await?;
+            let pattern = original
+                .parse(host, &mut live, slots.as_mut())?
+                .ok_or(Fault::InvalidState)?;
+            let update = modes.global || pattern.flags().global() || pattern.flags().sticky();
+            if update && !last.writable {
+                drop(slots);
+                drop(live);
+                budget.check(host)?;
+                return Ok(TYPE_ERROR);
+            }
+            let mut named = false;
+            for i in 1..=pattern.captures() {
+                live.charge(host, Resource::Fuel, 1)?;
+                if pattern.name(i).is_some() {
+                    named = true;
+                    break;
+                }
+            }
+            let replacement = Replacement {
+                pattern,
+                args,
+                named,
+                modes,
+                first,
+            };
+            let mut stack: Option<H::MatchBuffer> = None;
+            let mut pass = replacement.start(heap.strings()?)?;
+            let size = loop {
+                let frames: &mut [MatchFrame] = stack.as_mut().map_or(&mut [], AsMut::as_mut);
+                match pass.run(host, &mut live, frames, None)? {
+                    Progress::Grow(need) => {
+                        stack = Some(regexp_exec::grow(host, &mut live, stack, need).await?);
+                    }
+                    Progress::Done(size) => break size,
+                }
+            };
+            if size.matched || !args.stored {
+                heap.reserve(host, &mut live, 1, size.len).await?;
+            }
+            let mut batch = heap.batch();
+            let result = if size.matched {
+                let frames: &mut [MatchFrame] = stack.as_mut().map_or(&mut [], AsMut::as_mut);
+                batch.create_string(host, &mut live, size.len, |strings, output, budget| {
+                    let mut pass = replacement.start(strings)?;
+                    match pass.run(host, budget, frames, Some(output))? {
+                        Progress::Done(actual) if actual == size => Ok(size.len),
+                        Progress::Done(_) => Err(Fault::InvalidState),
+                        Progress::Grow(_) => Err(Fault::Capacity),
+                    }
+                })?
+            } else {
+                args.input.intern(host, &mut live, &mut batch)?
+            };
+            (batch, result, update.then_some(size.next))
+        };
+        // Releasing scratch can itself trigger cancellation.
+        budget.check(host)?;
+        if let Some(next) = next {
+            let next = u32::try_from(next).map_err(|_| Fault::Overflow)?;
+            batch.commit_set(host, budget, id, last.key, Value::Number(f64::from(next)))?;
+        } else {
+            batch.commit();
+        }
+        Ok(BuiltinStep::Return(Value::String(result)))
+    }
+}
+
+struct Arguments {
+    input: Text,
+    stored: bool,
+    template: Option<Text>,
+}
+
+impl Arguments {
+    fn new<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        call: Call<'_>,
+    ) -> Result<Option<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Some(input) = Text::new(call.arg(0))? else {
+            return Ok(None);
+        };
+        budget.charge(host, Resource::Fuel, 1)?;
+        let replacement = call.arg(1);
+        let template = if let Value::Object(function) = replacement
+            && heap.kind(function)?.is_callable()
+        {
+            None
+        } else {
+            let Some(text) = Text::new(replacement)? else {
+                return Ok(None);
+            };
+            Some(text)
+        };
+        let stored = matches!(call.arg(0), Value::String(_));
+        Ok(Some(Self {
+            input,
+            stored,
+            template,
+        }))
+    }
+}
+
+struct Replacement<'a> {
+    pattern: Pattern<'a>,
+    args: &'a Arguments,
+    named: bool,
+    modes: Modes,
+    first: usize,
+}
+
+impl Replacement<'_> {
+    fn start<'a, E>(&'a self, strings: Strings<'a>) -> Result<Pass<'a>, Fault<E>> {
+        let input = self.args.input.units(strings)?;
+        let template = if let Some(text) = &self.args.template {
+            Some(text.units(strings)?)
+        } else {
+            None
+        };
+        Ok(Pass {
+            replacement: self,
+            input,
+            template,
+            matcher: Matcher::new(self.pattern, input, self.first),
+            end: 0,
+            result: Size::default(),
+        })
+    }
+}
+
+// Native matches and primitive substitutions expose no intermediate objects,
+// getters or callbacks. Keep only matcher scratch and the current captures.
+// Carry the matcher across a request for more frames during measurement.
+struct Pass<'a> {
+    replacement: &'a Replacement<'a>,
+    input: &'a [u16],
+    template: Option<&'a [u16]>,
+    matcher: Matcher<'a>,
+    end: usize,
+    result: Size,
+}
+
+impl Pass<'_> {
+    fn run<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        frames: &mut [MatchFrame],
+        mut output: Option<&mut [u16]>,
+    ) -> Result<Progress, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let replacement = self.replacement;
+        let flags = replacement.pattern.flags();
+        loop {
+            let matched = match self
+                .matcher
+                .run(frames, || budget.charge(host, Resource::Fuel, 1))
+                .map_err(fault)?
+            {
+                Outcome::NeedSpace(need) => return Ok(Progress::Grow(need)),
+                Outcome::NoMatch => {
+                    self.result.next = 0;
+                    break;
+                }
+                Outcome::Matched(m) => m,
+            };
+            self.result.matched = true;
+            let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
+            if whole.start >= self.end {
+                self.emit(host, budget, &mut output, &matched, &whole)?;
+                self.end = whole.end;
+            }
+            if flags.global() || flags.sticky() {
+                self.result.next = whole.end;
+            }
+            if !replacement.modes.global {
+                break;
+            }
+            if whole.is_empty() {
+                self.result.next = advance(self.input, self.result.next, replacement.modes.unicode)
+                    .ok_or(Fault::Overflow)?;
+            }
+            self.matcher = Matcher::new(replacement.pattern, self.input, self.result.next);
+        }
+        self.result
+            .append(host, budget, &mut output, self.input.get(self.end..))?;
+        Ok(Progress::Done(self.result))
+    }
+
+    fn emit<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        output: &mut Option<&mut [u16]>,
+        matched: &Match<'_>,
+        whole: &Range<usize>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        // TODO(anp) Collect all matches first when the VM can resume guest
+        // replacer calls. Only a successful match needs a callable replacer.
+        let template = self.template.ok_or(Fault::Unsupported)?;
+        let pattern = self.replacement.pattern;
+        let count = usize::try_from(pattern.captures()).map_err(|_| Fault::Overflow)?;
+        let mut scan = Template::new(count, self.replacement.named);
+        self.result
+            .append(host, budget, output, self.input.get(self.end..whole.start))?;
+        while let Some(piece) = scan.next(template, || budget.charge(host, Resource::Fuel, 1))? {
+            let text = match piece {
+                Piece::Text(range) => template.get(range),
+                Piece::Match => self.input.get(whole.clone()),
+                Piece::Prefix => self.input.get(..whole.start),
+                Piece::Suffix => self.input.get(whole.end..),
+                Piece::Capture(i) => {
+                    let i = u32::try_from(i).map_err(|_| Fault::Overflow)?;
+                    self.input.get(matched.capture(i).unwrap_or(0..0))
+                }
+                Piece::Named(range) => {
+                    let name = template.get(range).ok_or(Fault::InvalidState)?;
+                    self.input.get(named(host, budget, pattern, matched, name)?)
+                }
+            };
+            self.result.append(host, budget, output, text)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct Size {
+    matched: bool,
+    len: usize,
+    next: usize,
+}
+
+impl Size {
+    fn append<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        output: &mut Option<&mut [u16]>,
+        text: Option<&[u16]>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let text = text.ok_or(Fault::InvalidState)?;
+        let end = self.len.checked_add(text.len()).ok_or(Fault::Overflow)?;
+        if let Some(output) = output {
+            let tail = output.get_mut(self.len..end).ok_or(Fault::Capacity)?;
+            heap::copy(host, budget, text, tail)?;
+        }
+        self.len = end;
+        Ok(())
+    }
+}
+
+enum Progress {
+    Grow(usize),
+    Done(Size),
+}
+
+// Duplicate names in disjoint alternatives select the participating capture.
+// Group identifiers contain Unicode scalar values. An unpaired surrogate in
+// the template name cannot match any letter.
+fn named<H>(
+    host: &H,
+    budget: &mut Budget,
+    pattern: Pattern<'_>,
+    matched: &Match<'_>,
+    name: &[u16],
+) -> Result<Range<usize>, Fault<H::Error>>
+where
+    H: Host,
+{
+    'capture: for i in 1..=pattern.captures() {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let (Some(range), Some(id)) = (matched.capture(i), pattern.name(i)) else {
+            continue;
+        };
+        let mut chars = char::decode_utf16(name.iter().copied());
+        for letter in pattern.letters(id).ok_or(Fault::InvalidState)? {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let expected = letter.letter().ok_or(Fault::InvalidState)?;
+            if !matches!(chars.next(), Some(Ok(c)) if u32::from(c) == expected) {
+                continue 'capture;
+            }
+        }
+        if chars.next().is_none() {
+            return Ok(range);
+        }
+    }
+    Ok(0..0)
+}
+
+pub async fn call<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let Value::Object(id) = call.receiver else {
+        return Ok(TYPE_ERROR);
+    };
+    if call.new_target.is_some() {
+        return Ok(TYPE_ERROR);
+    }
+    let Some(args) = Arguments::new(host, budget, heap, call)? else {
+        return Ok(TYPE_ERROR);
+    };
+    let step = get_flags(host, budget, heap, id).await?;
+    budget.charge(host, Resource::Fuel, 1)?;
+    let BuiltinStep::Return(value) = step else {
+        return Ok(step);
+    };
+    let Some(observed) = Text::new(value)? else {
+        return Ok(TYPE_ERROR);
+    };
+    let modes = Modes::scan(host, budget, observed.units(heap.strings()?)?)?;
+    let ObjectKind::RegExp { source, flags } = heap.kind(id)? else {
+        if modes.global && !regexp_instance::reset(host, budget, heap, id).await? {
+            return Ok(TYPE_ERROR);
+        }
+        regexp_exec::native_exec(host, budget, heap, id)?;
+        return Ok(TYPE_ERROR);
+    };
+    let last = LastIndex::get(host, budget, heap, id)?;
+    if modes.global && !last.writable {
+        return Ok(TYPE_ERROR);
+    }
+    regexp_exec::native_exec(host, budget, heap, id)?;
+    let first = if modes.global {
+        0
+    } else if let Some(length) = last.length(host, budget, heap)? {
+        length
+    } else {
+        return Ok(TYPE_ERROR);
+    };
+    let instance = Instance {
+        id,
+        source,
+        flags,
+        last,
+        first,
+        modes,
+    };
+    instance.replace(host, budget, heap, &args).await
+}
