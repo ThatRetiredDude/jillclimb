@@ -267,6 +267,45 @@ fn borrowed_sort_resumptions() {
     }
 }
 
+/// A derived constructor's return is checked in its caller's realm.
+/// Errors thrown while evaluating its body keep their original identity.
+#[test]
+fn derived_return_errors_follow_the_caller() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let realm = host.start(&policy);
+        check(
+            &realm,
+            r"
+            let a = create(), b = create();
+            let C = a.eval('(class extends null { constructor(x) { if (x === -1) return this; return x } })');
+            let wrapped = new Proxy(C.bind(null), {});
+            b.Parent = C;
+            let D = b.eval('(class extends Parent { constructor(x) { super(x) } })');
+            function raises(f, kind) {
+                try { f() }
+                catch (e) { return Object.getPrototypeOf(e) === kind.prototype }
+                return false
+            }
+            let marker = {};
+            new C(marker) === marker && new D(marker) === marker
+        ",
+        );
+        for probe in [
+            "raises(() => new C(1), TypeError)",
+            "raises(() => new C(), ReferenceError)",
+            "raises(() => new wrapped(1), TypeError)",
+            "raises(() => b.Reflect.construct(wrapped, []), b.ReferenceError)",
+            "raises(() => new D(1), b.TypeError)",
+            "raises(() => new D(), b.ReferenceError)",
+            "raises(() => new D(-1), a.ReferenceError)",
+            "raises(() => wrapped(1), a.TypeError)",
+        ] {
+            check(&realm, probe);
+        }
+    }
+}
+
 /// A borrowed @@hasInstance runs in its own realm, even through a bound
 /// target. An absent handler uses the caller's. Guest throws keep their identity.
 #[test]

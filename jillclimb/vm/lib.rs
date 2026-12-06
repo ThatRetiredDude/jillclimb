@@ -676,7 +676,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     } else if let Some(reason) =
                         stores.complete_guest(host, root, &mut view, dst, result)?
                     {
-                        finish_guest(host, &mut stack, stores.environments, Err(reason))
+                        finish_guest(host, &mut stack, &mut stores, Err(reason))
                     } else {
                         Ok(Flow::Run)
                     }
@@ -812,7 +812,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
                 Step::Error(kind) => Flow::Error(kind),
                 Step::Throw(reason) => Flow::Complete(None, Err(reason)),
-                Step::Return(value) => return finish_guest(host, stack, environments, Ok(value)),
+                Step::Return(value) => return finish_guest(host, stack, stores, Ok(value)),
                 Step::Call(target, args) => {
                     return Flow::call(host, stack, heap.as_ref(), instruction, target, args);
                 }
@@ -1424,7 +1424,7 @@ where
 fn finish_guest<H>(
     host: &H,
     stack: &mut Stack<'_, H, Activation>,
-    environments: &Environments<H>,
+    stores: &mut Stores<'_, H>,
     result: Result<Value, Value>,
 ) -> Result<Flow, Fault<H::Error>>
 where
@@ -1444,10 +1444,14 @@ where
         Ok(value) => value,
         Err(reason) => return Ok(Flow::Complete(None, Err(reason))),
     };
-    Ok(
-        match cursor.returned(host, stack.budget(), environments, value)? {
-            Ok(value) => Flow::Complete(cursor.destination, Ok(value)),
-            Err(kind) => Flow::Error(kind),
-        },
-    )
+    match cursor.returned(host, stack.budget(), stores.environments, value)? {
+        Ok(value) => Ok(Flow::Complete(cursor.destination, Ok(value))),
+        Err(kind) => {
+            // [[Construct]] creates return errors after restoring the
+            // caller, which can be a foreign builtin or a super call.
+            let heap = stores.heap.as_mut().ok_or(Fault::InvalidState)?;
+            stack.top()?.context.activate(heap, stores.environments)?;
+            Ok(Flow::Error(kind))
+        }
+    }
 }
