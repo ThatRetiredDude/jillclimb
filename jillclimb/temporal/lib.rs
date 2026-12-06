@@ -286,6 +286,13 @@ impl Zone {
             }
             return Instant::new(local.nanoseconds().checked_sub(i128::from(ns))?);
         }
+        // InterpretISODateTimeOffset compares candidate offsets against
+        // the unadjusted UTC day. CheckISODaysRange precedes that search.
+        if matches!(offset, Offset::Prefer(_) | Offset::Reject(_))
+            && !(-MAX_DATE..=MAX_DATE).contains(&local.date.epoch_days())
+        {
+            return None;
+        }
         let (first, last) = match self.possible(local)? {
             Possible::Single(ns) => (Instant::new(ns)?, None),
             Possible::Pair(a, b) => (Instant::new(a)?, Some(Instant::new(b)?)),

@@ -34,6 +34,23 @@ fn time_and_instant() {
             let local = zone.local(instant).unwrap();
             assert!(Temporal::new(Slots::PlainDateTime(local, Calendar::Iso)).is_some());
             assert_eq!(zone.instant(local), Some(instant));
+            let delta = zone.offset_at(instant);
+            let match_offset = OffsetMatch::Exact(delta);
+            let compatible = Disambiguation::Compatible;
+            assert_eq!(
+                zone.resolve(local, compatible, Offset::Use(delta)),
+                Some(instant)
+            );
+            // At the earliest instant a westward offset puts the
+            // unadjusted local date one day outside CheckISODaysRange.
+            let expected = if ns == -limit && offset < 0 {
+                None
+            } else {
+                Some(instant)
+            };
+            for mode in [Offset::Prefer(match_offset), Offset::Reject(match_offset)] {
+                assert_eq!(zone.resolve(local, compatible, mode), expected);
+            }
         }
     }
 }
