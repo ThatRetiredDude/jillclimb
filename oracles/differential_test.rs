@@ -830,6 +830,50 @@ fn seeded_generator_restores() {
     check_restores(seed, &generator_programs(seed), 4, "parked.tsv");
 }
 
+/// A second await in finally preserves or replaces the pending return or throw.
+/// Restoring between jobs retains the shared object and ignores late settlements.
+#[test]
+fn seeded_async_completions() {
+    let seed = seed();
+    let mut seq = Sequence(seed);
+    let mut sources = Vec::new();
+    for settle in ["resolve", "reject"] {
+        for completion in ["", "return other", "throw other"] {
+            let start = seq.number();
+            sources.push(format!(
+                "let read; const shared={{}}, other={{}}; \
+                 const t={{get then(){{probe(1); return function(resolve,reject){{ \
+                   probe(this===t); {settle}(shared); reject(other); resolve(other); throw other; \
+                 }}}}}}; \
+                 async function f(){{let n={start}; read=()=>n; \
+                   try {{const x=await t; probe(x===shared); ++n; return x;}} \
+                   catch(e) {{probe(e===shared); --n; throw e;}} \
+                   finally {{probe(read()); await 0; n+=2; probe(read()); {completion}}} \
+                 }} \
+                 f().then(x=>probe(x===shared?1:x===other?2:0), \
+                          e=>probe(e===shared?-1:e===other?-2:0)); \
+                 Promise.resolve().then(()=>probe(false)); probe(2)"
+            ));
+        }
+    }
+    check_suspensions(seed, &sources, "async-completions.tsv");
+    check_restores(seed, &sources, 6, "async-jobs.tsv");
+}
+
+/// Await handlers and generator request queues survive a cache round trip,
+/// suspended host effects, and both encodings at varied idle job boundaries.
+#[test]
+fn seeded_async_restores() {
+    let seed = seed();
+    check_restores(seed, &await_programs(seed), 7, "await-jobs.tsv");
+    check_restores(
+        seed,
+        &async_generator_programs(seed),
+        8,
+        "generator-jobs.tsv",
+    );
+}
+
 fn check_restores(seed: u32, sources: &[String], prefix_count: u32, filename: &str) {
     let trusted = Policy::permissive();
     let mut schedule = Sequence(seed);
