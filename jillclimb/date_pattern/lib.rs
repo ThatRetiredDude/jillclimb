@@ -386,7 +386,7 @@ impl Buffer {
     }
 
     fn zone(&mut self, zone: TimeZone, width: ZoneName, millis: i64, offset: i32) -> fmt::Result {
-        if zone == TimeZone::UTC {
+        if zone.is_utc() {
             let label = match width {
                 ZoneName::Long => "Coordinated Universal Time",
                 ZoneName::Short => "UTC",

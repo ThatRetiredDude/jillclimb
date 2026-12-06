@@ -58,7 +58,7 @@ fn constructor_getters() {
             return 0;
         };
         var selected = Object.getPrototypeOf(fmt) === proto &&
-            fmt.resolvedOptions().timeZone === 'America/New_York';
+            fmt.resolvedOptions().timeZone === 'US/Eastern';
         selected && display(v) === '19:00' && log === 'plzshnumber' &&
             Object.getPrototypeOf(fmt) === null && display(new Date(0)) === '19:00';
     ",
@@ -171,6 +171,7 @@ fn restore_date_and_formatter() {
         var previous = date.getTime();
         date.setTime(1730615400000);
         saved.d === date && saved.f === fmt.format &&
+            fmt.resolvedOptions().timeZone === 'US/Eastern' &&
             saved.f(saved.d) === '01:30 GMT-05:00' &&
             fmt.formatRange(previous, date) === '01:30 GMT-04:00';
     ",

@@ -435,32 +435,37 @@ impl Fraction {
     }
 }
 
-/// A primary IANA identifier or an explicit offset. A numeric zero
+/// An IANA Zone or Link identifier or an explicit offset. A numeric zero
 /// retains its own identifier even though it has the same offset as UTC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimeZone {
-    Named(Primary),
+    Named(Identifier),
     Offset(Offset),
 }
 
 impl TimeZone {
-    pub const UTC: Self = Self::Named(Primary(Zone::UTC.token()));
+    pub const UTC: Self = Self::Named(Identifier(Zone::UTC.token()));
     pub const WIDTH: usize = Zone::WIDTH;
     pub const VERSION: u32 = Zone::VERSION;
 
-    /// Links resolve to primary identifiers for Intl.DateTimeFormat.
+    /// Preserve the case-normalized identifier for `resolvedOptions`.
     pub fn parse(input: &[u16]) -> Option<Self> {
         if let Some(offset) = Self::parse_offset(input) {
             return Some(Self::Offset(offset));
         }
-        let zone = Zone::parse(input)?.primary();
-        Some(Self::Named(Primary(zone.token())))
+        let zone = Zone::parse(input)?;
+        Some(Self::Named(Identifier(zone.token())))
     }
 
-    /// Require the exact revision and a canonical identifier on restore.
+    /// Require an available identifier from the exact data revision.
     pub fn from_token(version: u32, token: u16) -> Option<Self> {
         let zone = Zone::from_token(version, token)?;
-        (zone == zone.primary()).then_some(Self::Named(Primary(token)))
+        Some(Self::Named(Identifier(zone.token())))
+    }
+
+    /// Named aliases of UTC use its labels. Numeric zero uses the offset format.
+    pub fn is_utc(self) -> bool {
+        matches!(self, Self::Named(id) if id.primary() == Some(Zone::UTC))
     }
 
     pub const fn from_minutes(minutes: i16) -> Option<Self> {
@@ -501,8 +506,8 @@ impl TimeZone {
     pub fn offset_seconds(self, millis: i64) -> Option<i32> {
         match self {
             Self::Offset(offset) => i32::from(offset.0).checked_mul(60),
-            Self::Named(primary) => {
-                let zone = Zone::from_token(Self::VERSION, primary.0)?;
+            Self::Named(id) => {
+                let zone = id.primary()?;
                 let ns = i128::from(millis).checked_mul(1_000_000)?;
                 Some(Rules::new(zone).offset_seconds(ns))
             }
@@ -513,8 +518,8 @@ impl TimeZone {
 impl Display for TimeZone {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         let minutes = match *self {
-            Self::Named(primary) => {
-                let zone = Zone::from_token(Self::VERSION, primary.0).ok_or(fmt::Error)?;
+            Self::Named(id) => {
+                let zone = Zone::from_token(Self::VERSION, id.token()).ok_or(fmt::Error)?;
                 return out.write_str(zone.name());
             }
             Self::Offset(offset) => offset.0,
@@ -530,13 +535,18 @@ impl Display for TimeZone {
     }
 }
 
-/// Only a verified primary can be stored in a formatter.
+/// A verified Zone or Link from the pinned identifier table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Primary(u16);
+pub struct Identifier(u16);
 
-impl Primary {
+impl Identifier {
     pub const fn token(self) -> u16 {
         self.0
+    }
+
+    /// Historical offsets and metazone labels follow the primary identity.
+    pub fn primary(self) -> Option<Zone> {
+        Some(Zone::from_token(Zone::VERSION, self.0)?.primary())
     }
 }
 

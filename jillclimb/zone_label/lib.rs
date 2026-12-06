@@ -46,10 +46,11 @@ struct Names {
 /// Specific and generic names for a geographic zone. The caller supplies
 /// UTC and numeric GMT labels, including when there is no translation.
 pub fn label(zone: TimeZone, millis: i64, width: ZoneName) -> Option<&'static str> {
-    let TimeZone::Named(primary) = zone else {
+    let TimeZone::Named(id) = zone else {
         return None;
     };
-    if zone == TimeZone::UTC {
+    let primary = id.primary()?;
+    if primary == Zone::UTC {
         return None;
     }
     let generic = match width {
@@ -76,7 +77,7 @@ pub fn label(zone: TimeZone, millis: i64, width: ZoneName) -> Option<&'static st
     } else {
         &forms.long
     };
-    let rules = Rules::new(Zone::from_token(TimeZone::VERSION, token)?);
+    let rules = Rules::new(primary);
     let instant = i128::from(millis).checked_mul(1_000_000)?;
     let offset = rules.offset_seconds(instant);
     // CLDR can assign a different naming convention to the seasonal

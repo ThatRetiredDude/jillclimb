@@ -431,27 +431,27 @@ fn numbering_systems() {
     }
 }
 
-/// Aliases resolve within their country and unknown names throw `RangeError`.
-/// The primary and numeric zero identifiers remain distinct on reuse.
+/// Returned links retain their case-normalized spelling. Unknown names
+/// throw `RangeError`, and numeric zero retains a distinct identifier.
 #[test]
 fn named_identifiers() {
     let mut js = Realm::new();
-    for (alias, primary) in [
-        ("Atlantic/Jan_Mayen", "Arctic/Longyearbyen"),
-        ("asia/CALCUTTA", "Asia/Kolkata"),
+    for (input, expected) in [
+        ("atlantic/Jan_Mayen", "Atlantic/Jan_Mayen"),
+        ("asia/CALCUTTA", "Asia/Calcutta"),
         (
+            "America/Argentina/COMODRIVADAVIA",
             "America/Argentina/ComodRivadavia",
-            "America/Argentina/Catamarca",
         ),
-        ("Pacific/Truk", "Pacific/Chuuk"),
-        ("Etc/GMT+0", "UTC"),
+        ("Pacific/TRUK", "Pacific/Truk"),
+        ("etc/gmt+0", "Etc/GMT+0"),
         ("-00:00", "+00:00"),
     ] {
-        let options = js.options(&[("timeZone", alias)]);
+        let options = js.options(&[("timeZone", input)]);
         let formatter = js.build(Value::Undefined, options);
         let resolved = js.call(DateTimeFormatMethod::ResolvedOptions, formatter, &[]);
         let zone = js.get(resolved, "timeZone");
-        assert_eq!(js.string(zone), primary);
+        assert_eq!(js.string(zone), expected);
     }
     for bad in [
         "Etc/Unknown",

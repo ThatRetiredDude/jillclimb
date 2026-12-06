@@ -9,6 +9,5 @@ interpreter_library(
         "//jillclimb/date",
         "//jillclimb/date_style",
         "//jillclimb/temporal",
-        "//jillclimb/time_zone",
     ],
 )

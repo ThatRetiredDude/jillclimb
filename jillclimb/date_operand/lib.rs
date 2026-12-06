@@ -101,11 +101,10 @@ impl Selection {
     }
 }
 
-// Temporal preserves links. The rendering service accepts primary zone tokens.
+// Temporal and the formatter share the same Zone and Link token space.
 fn formatter_zone(zone: Zone) -> Option<TimeZone> {
     if let Some(minutes) = zone.minutes() {
         return TimeZone::from_minutes(minutes);
     }
-    let name = time_zone::Zone::from_token(Zone::VERSION, zone.token()?)?;
-    TimeZone::from_token(Zone::VERSION, name.primary().token())
+    TimeZone::from_token(Zone::VERSION, zone.token()?)
 }

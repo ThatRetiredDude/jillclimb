@@ -12,9 +12,9 @@ use policy::Host;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 
 const LONGEST: usize = date_style::CALENDAR_UNITS;
-// Earlier records started with zone tag 0, 1 or 2 and contained only
-// resolved widths. Their original Temporal patterns cannot be recovered.
-const VERSION: u8 = 3;
+// Older records contained only resolved widths or primary zone tokens.
+// They cannot recover the original field request and named identifier.
+const VERSION: u8 = 4;
 
 /// The only valid locale extensions are retained, resolved keywords,
 /// in canonical order. Unsupported, duplicate and conflicting keys fail.
@@ -67,10 +67,10 @@ where
             out.u16(offset.offset_minutes().cast_unsigned())?;
         }
         TimeZone::UTC => out.u8(1)?,
-        TimeZone::Named(primary) => {
+        TimeZone::Named(id) => {
             out.u8(2)?;
             out.u32(TimeZone::VERSION)?;
-            out.u16(primary.token())?;
+            out.u16(id.token())?;
         }
     }
     out.u8(f.fraction.map_or(0, Fraction::digits))?;

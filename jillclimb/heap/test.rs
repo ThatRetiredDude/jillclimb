@@ -1411,7 +1411,7 @@ fn restored_named_zone() {
         drop(heap);
 
         let start = saved.0.iter().position(|a| *a == Atom::U8(24)).unwrap();
-        assert_eq!(saved.0[start + 3], Atom::U8(3));
+        assert_eq!(saved.0[start + 3], Atom::U8(4));
         assert_eq!(saved.0[start + 4], Atom::U8(2));
         for end in start + 3..saved.0.len() {
             let mut data = saved.clone();
@@ -1432,7 +1432,8 @@ fn restored_named_zone() {
             (3, Atom::U8(0)),
             (3, Atom::U8(1)),
             (3, Atom::U8(2)),
-            (3, Atom::U8(4)),
+            (3, Atom::U8(3)),
+            (3, Atom::U8(5)),
             (4, Atom::U8(3)),
             (5, Atom::U32(0)),
             (6, Atom::U16(utc.token())),

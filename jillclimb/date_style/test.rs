@@ -118,10 +118,10 @@ fn option_values() {
     assert_eq!(Fraction::from_number(3.0), Some(Fraction::Three));
 }
 
-/// Only canonical named tokens from this exact data version can be
-/// installed, and every supported name resolves to one of those tokens.
+/// Available identifiers round-trip through case correction and the versioned
+/// token codec. Links retain distinct names and follow their primary's history.
 #[test]
-fn canonical_tokens() {
+fn available_identifiers() {
     use time_zone::Zone;
 
     for token in 0..=u16::MAX {
@@ -130,13 +130,16 @@ fn canonical_tokens() {
             assert!(saved.is_none());
             continue;
         };
-        let resolved = TimeZone::parse(&units(zone.name())).unwrap();
-        let primary = zone.primary();
-        assert_eq!(resolved.to_string(), primary.name());
-        assert_eq!(saved, (zone == primary).then_some(resolved));
+        let resolved = TimeZone::parse(&units(&zone.name().to_ascii_lowercase())).unwrap();
+        let primary = TimeZone::parse(&units(zone.primary().name())).unwrap();
+        assert_eq!(resolved.to_string(), zone.name());
+        assert_eq!(saved, Some(resolved));
+        assert_eq!(resolved.is_utc(), primary == TimeZone::UTC);
         assert_eq!(TimeZone::from_token(0, token), None);
         for instant in [-8_640_000_000_000_000, 0, 8_640_000_000_000_000] {
-            assert!(resolved.offset_seconds(instant).unwrap().unsigned_abs() < 86_400);
+            let actual = resolved.offset_seconds(instant).unwrap();
+            assert!(actual.unsigned_abs() < 86_400);
+            assert_eq!(Some(actual), primary.offset_seconds(instant));
         }
     }
 }
