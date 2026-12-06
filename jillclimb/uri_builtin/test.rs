@@ -8,7 +8,7 @@ use intrinsic::{Builtin, Intrinsic, ObjectMethod, UriMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Partial;
 use uri_builtin::{begin, call, resume};
-use value::{PropertyKey, Value};
+use value::{BigIntId, PropertyKey, Value};
 
 fn frame(args: &[Value]) -> Call<'_> {
     Call {
@@ -166,6 +166,41 @@ fn guest_conversion() {
             panic!("expected completion")
         };
         assert_eq!(result, expected);
+    }
+}
+
+/// All six globals request the realm's original integer formatter.
+/// Minus signs and decimal digits survive every transformation unchanged.
+#[test]
+fn integer_inputs() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let formatter = heap.intrinsic(Intrinsic::BigIntToString).unwrap();
+    let decimal = string(&mut heap, &mut budget, &b"-9007199254740993".map(u16::from));
+    let input = [Value::BigInt(BigIntId::new(1))];
+    for method in [
+        UriMethod::EncodeUri,
+        UriMethod::EncodeUriComponent,
+        UriMethod::DecodeUri,
+        UriMethod::DecodeUriComponent,
+        UriMethod::Escape,
+        UriMethod::Unescape,
+    ] {
+        let step = ready(begin(&Local, &mut budget, &mut heap, method, frame(&input))).unwrap();
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume: next,
+        } = step
+        else {
+            panic!("expected integer formatter")
+        };
+        assert_eq!(callee, formatter);
+        assert_eq!([receiver], input);
+        assert!(args.as_ref().is_empty());
+        let step = ready(resume(&Local, &mut budget, &mut heap, next, Ok(decimal))).unwrap();
+        assert!(matches!(step, CallStep::Complete(BuiltinStep::Return(text)) if text == decimal));
     }
 }
 

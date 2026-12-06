@@ -9,7 +9,6 @@ use coerce::Text;
 use heap::{Heap, HeapHost};
 use intrinsic::UriMethod;
 use policy::{Budget, Fault, Resource};
-use primitive::Hint;
 use uri::Operation;
 use value::Value;
 
@@ -17,7 +16,7 @@ use value::Value;
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     method: UriMethod,
-    input: primitive::Resume,
+    input: text_primitive::Resume,
 }
 
 pub async fn begin<H>(
@@ -34,14 +33,7 @@ where
     if call.new_target.is_some() {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
-    let step = pin!(primitive::begin(
-        host,
-        budget,
-        heap,
-        call.arg(0),
-        Hint::String
-    ))
-    .await?;
+    let step = pin!(text_primitive::begin(host, budget, heap, call.arg(0))).await?;
     pin!(converted(host, budget, heap, method, step)).await
 }
 
@@ -55,11 +47,14 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    let step = pin!(primitive::resume(host, budget, heap, next.input, result)).await?;
+    let step = pin!(text_primitive::resume(
+        host, budget, heap, next.input, result
+    ))
+    .await?;
     pin!(converted(host, budget, heap, next.method, step)).await
 }
 
-/// Direct dispatch is limited to inputs that never call guest code.
+/// Direct dispatch is limited to inputs that never request another call.
 pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
@@ -70,7 +65,10 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
-    if call.new_target.is_none() && matches!(call.arg(0), Value::Object(_)) {
+    let arg = call.arg(0);
+    if call.new_target.is_none()
+        && (matches!(arg, Value::Object(_)) || matches!(arg, Value::BigInt(id) if id.index() != 0))
+    {
         budget.check(host)?;
         return Err(Fault::Unsupported);
     }
@@ -85,7 +83,7 @@ async fn converted<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     method: UriMethod,
-    step: CallStep<primitive::Resume>,
+    step: CallStep<text_primitive::Resume>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
