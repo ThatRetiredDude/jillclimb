@@ -597,7 +597,8 @@ impl Entry<'_> {
             Self::Call(target, args) => {
                 let mut calls = stores.calls(host)?;
                 *dirty = true;
-                return pin!(calls.start(stack, target, CallArgs::Ready(Arguments::Values(args)))).await;
+                return pin!(calls.start(stack, target, CallArgs::Ready(Arguments::Values(args))))
+                    .await;
             }
             Self::Job => {
                 let mut calls = stores.calls(host)?;

@@ -339,25 +339,6 @@ where
     }
 }
 
-/// An instruction has no callee of its own. Preserve its destination
-/// until all guest callbacks finish, or a throw unwinds this frame.
-pub async fn suspend<H>(
-    host: &H,
-    stack: &mut Stack<'_, H, Activation>,
-    destination: Option<Register>,
-    step: CallStep<Resume>,
-) -> Result<Flow, Fault<H::Error>>
-where
-    H: FrameHost<Activation>,
-{
-    let native = Native {
-        destination,
-        ..Native::new(None)
-    };
-    pin!(stack.push(host, Activation::Native(native), 0, Arguments::Values(&[]))).await?;
-    Ok(Flow::Native(step))
-}
-
 /// Ready values or an array-like input whose getters require guest execution.
 pub enum CallArgs<'a> {
     Ready(Arguments<'a>),
@@ -378,6 +359,25 @@ impl<'a> From<&'a Input> for CallArgs<'a> {
         };
         Self::Ready(args)
     }
+}
+
+/// An instruction has no callee of its own. Preserve its destination
+/// until all guest callbacks finish, or a throw unwinds this frame.
+pub async fn suspend<H>(
+    host: &H,
+    stack: &mut Stack<'_, H, Activation>,
+    destination: Option<Register>,
+    step: CallStep<Resume>,
+) -> Result<Flow, Fault<H::Error>>
+where
+    H: FrameHost<Activation>,
+{
+    let native = Native {
+        destination,
+        ..Native::new(None)
+    };
+    pin!(stack.push(host, Activation::Native(native), 0, Arguments::Values(&[]))).await?;
+    Ok(Flow::Native(step))
 }
 
 pub fn advance<H>(
