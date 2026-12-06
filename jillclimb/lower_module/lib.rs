@@ -42,19 +42,18 @@ where
     while let Some(id) = item {
         pass.charge(1)?;
         let binding = pass.node(id)?;
-        let identifier = pass.node(binding.first_child.ok_or(Fault::InvalidState)?)?;
-        // TODO(anp) use the shared binding-pattern walk when destructuring is lowered.
-        if identifier.kind != Kind::BindingIdentifier {
-            return Err(Fault::Unsupported);
-        }
-        let name = pass.name(identifier)?;
-        pass.module_entry(ModuleEntry::Binding { name, kind })?;
-        if exported {
-            pass.module_entry(ModuleEntry::Export {
-                local: name,
-                exported: name,
-            })?;
-        }
+        let pattern = binding.first_child.ok_or(Fault::InvalidState)?;
+        lower_pattern::for_each_name(pass, pattern, |pass, identifier| {
+            let name = pass.name(identifier)?;
+            pass.module_entry(ModuleEntry::Binding { name, kind })?;
+            if exported {
+                pass.module_entry(ModuleEntry::Export {
+                    local: name,
+                    exported: name,
+                })?;
+            }
+            Ok(())
+        })?;
         item = binding.next;
     }
     Ok(())

@@ -120,6 +120,8 @@ fn declarations() {
 fn default_binding() {
     for (source, local, display, initializes) in [
         ("export default () => 42", "*default*", "default", true),
+        ("export default class {}", "*default*", "default", true),
+        ("export default class C {}", "C", "C", true),
         (
             "export default function named() {}",
             "named",
@@ -137,4 +139,33 @@ fn default_binding() {
             matches!(program.instruction(Target(index)), Some(Instruction::Initialize {name,..}) if text(&program,name)==local));
         assert_eq!(initialized, initializes);
     }
+}
+
+/// Exported patterns include all bound names in source order. Computed
+/// keys and declarations inside default expressions introduce no exports.
+#[test]
+fn pattern_names() {
+    let program = module(
+        "export const { [key]: [a = function hidden() {},, ...tail], ...rest } = obj;
+         export let [first, { prop: renamed }] = list;
+         { var { key: v } = obj; } export { v as last };",
+    );
+    let mut exports = Vec::new();
+    for row in rows(&program) {
+        if let ModuleEntry::Export { local, exported } = row {
+            exports.push((text(&program, local), text(&program, exported)));
+        }
+    }
+    assert_eq!(
+        exports,
+        [
+            ("a", "a"),
+            ("tail", "tail"),
+            ("rest", "rest"),
+            ("first", "first"),
+            ("renamed", "renamed"),
+            ("v", "last"),
+        ]
+        .map(|(local, exported)| (local.to_owned(), exported.to_owned()))
+    );
 }
