@@ -11,7 +11,7 @@ use heap_storage::Storage;
 use intrinsic::{Builtin, RegExpMethod};
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
-use regexp_get::{Get, immediate, lookup};
+use regexp_get::immediate;
 use regexp_host::PatternHost;
 use regexp_instance::{LastIndex, PatternSource, fault, read};
 use regexp_match::{Matcher, Outcome};
@@ -63,35 +63,32 @@ impl Search {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        hook: Get,
+        hook: Option<Value>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost + MatchHost,
     {
-        let receiver = Value::Object(self.id);
-        match hook {
-            Get::Getter(callee) => {
-                return Ok(CallStep::Call {
-                    callee,
-                    receiver,
-                    args: Arguments::None,
-                    resume: Resume(After::Get(self)),
-                });
-            }
-            Get::Value(value) => {
-                if let Some(callee) = custom(heap, value)? {
-                    // A guest override can retain its string argument.
-                    let input = pin!(coerce::to_string(host, budget, heap, self.input))
-                        .await?
-                        .ok_or(Fault::InvalidState)?;
-                    return Ok(CallStep::Call {
-                        callee,
-                        receiver,
-                        args: Arguments::One(Value::String(input)),
-                        resume: Resume(After::Result(self.output)),
-                    });
-                }
-            }
+        let value = if let Some(hook) = hook {
+            hook
+        } else {
+            let name = b"exec".map(u16::from);
+            let step = pin!(proxy_trap::read_named(host, budget, heap, self.id, &name)).await?;
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(step.map_resume(|()| Resume(After::Get(self))));
+            };
+            value
+        };
+        if let Some(callee) = custom(heap, value)? {
+            // A guest override can retain its string argument.
+            let input = pin!(coerce::to_string(host, budget, heap, self.input))
+                .await?
+                .ok_or(Fault::InvalidState)?;
+            return Ok(CallStep::Call {
+                callee,
+                receiver: Value::Object(self.id),
+                args: Arguments::One(Value::String(input)),
+                resume: Resume(After::Result(self.output)),
+            });
         }
         // A non-callable override falls back to RegExpBuiltinExec.
         if !matches!(heap.kind(self.id)?, ObjectKind::RegExp { .. }) {
@@ -360,13 +357,12 @@ where
     H: HeapHost + MatchHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
-    let hook = lookup(host, budget, heap, id, &b"exec".map(u16::from))?;
     let search = Search {
         id,
         input,
         output: Output::ResultArray,
     };
-    pin!(search.start(host, budget, heap, hook)).await
+    pin!(search.start(host, budget, heap, None)).await
 }
 
 /// Start the intrinsic exec or test method.
@@ -424,7 +420,7 @@ where
     };
     heap.check_value(value)?;
     match resume.0 {
-        After::Get(search) => pin!(search.start(host, budget, heap, Get::Value(value))).await,
+        After::Get(search) => pin!(search.start(host, budget, heap, Some(value))).await,
         After::Result(output) => Ok(CallStep::Complete(output.result(value))),
         After::Convert(next, state) => {
             let step = pin!(regexp_steps::resume(host, budget, heap, state, Ok(value))).await?;
@@ -462,8 +458,8 @@ where
 {
     // Intrinsic exec never gets the receiver's "exec" property.
     let hook = match output {
-        Output::Boolean => lookup(host, budget, heap, id, &b"exec".map(u16::from))?,
-        Output::ResultArray => Get::Value(Value::Undefined),
+        Output::Boolean => None,
+        Output::ResultArray => Some(Value::Undefined),
     };
     let search = Search { id, input, output };
     pin!(search.start(host, budget, heap, hook)).await

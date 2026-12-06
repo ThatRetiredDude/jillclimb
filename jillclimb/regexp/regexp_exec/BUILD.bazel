@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/heap_storage",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
+        "//jillclimb/proxy_trap",
         "//jillclimb/regexp",
         "//jillclimb/regexp/regexp_get",
         "//jillclimb/regexp/regexp_host",

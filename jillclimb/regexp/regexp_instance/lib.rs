@@ -5,7 +5,7 @@
 use core::pin::pin;
 
 use access::Get;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::to_boolean;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, RegExpMethod, WellKnownSymbol};
@@ -14,7 +14,7 @@ use regexp_get::immediate;
 use regexp_host::PatternHost;
 use regexp_slots::Target;
 use regexp_steps::Op;
-use to_object::{Prototype, get_prototype_from_constructor, prototype, prototype_value};
+use to_object::get_prototype_from_constructor;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 pub use regexp_get::read;
@@ -30,6 +30,7 @@ pub struct Resume(After);
 #[derive(Clone, Copy, Debug)]
 enum After {
     Get(Construction, ObjectId, Member),
+    Prototype(Construction, ObjectId),
     Text(Operands, Field, regexp_steps::Resume),
 }
 
@@ -43,8 +44,6 @@ struct Construction {
 impl Construction {
     fn pattern<H>(
         &mut self,
-        host: &H,
-        budget: &mut Budget,
         heap: &Heap<H>,
         id: ObjectId,
         matched: bool,
@@ -52,41 +51,21 @@ impl Construction {
     where
         H: HeapHost,
     {
-        match pattern(host, budget, heap, id, matched)? {
+        match pattern(heap, id, matched)? {
             Pattern::Original(source, flags) => {
                 self.source = Value::String(source);
                 if matches!(self.flags, Value::Undefined) {
                     self.flags = Value::String(flags);
                 }
             }
-            Pattern::Public(get) => return Ok(Next::Read(id, Member::Source, get)),
+            Pattern::Public => return Ok(Next::Read(id, Member::Source)),
             Pattern::Ordinary => {}
         }
-        self.prototype(host, budget, heap)
-    }
-
-    fn prototype<H>(
-        &self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-    ) -> Result<Next, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let Some(id) = self.new_target else {
-            return Ok(Next::Initialize(Target::Fresh(heap.intrinsic(PROTOTYPE)?)));
-        };
-        Ok(match prototype(host, budget, heap, id, PROTOTYPE)? {
-            Prototype::Getter(callee) => Next::Read(id, Member::Prototype, Get::Getter(callee)),
-            Prototype::Ready(proto) => Next::Initialize(Target::Fresh(proto)),
-        })
+        Ok(Next::Prototype)
     }
 
     fn after<H>(
         &mut self,
-        host: &H,
-        budget: &mut Budget,
         heap: &Heap<H>,
         id: ObjectId,
         member: Member,
@@ -99,34 +78,27 @@ impl Construction {
             Member::Match => {
                 let matched = is_match(heap, id, value)?;
                 if matched && self.new_target.is_none() && matches!(self.flags, Value::Undefined) {
-                    let get =
-                        access::named(host, budget, heap, id, &b"constructor".map(u16::from))?;
-                    return Ok(Next::Read(id, Member::Constructor, get));
+                    return Ok(Next::Read(id, Member::Constructor));
                 }
-                self.pattern(host, budget, heap, id, matched)
+                self.pattern(heap, id, matched)
             }
             Member::Constructor => {
                 let active = heap.intrinsic(Intrinsic::RegExp)?;
                 if value.same_value(Value::Object(active)) {
                     return Ok(Next::Identity(id));
                 }
-                self.pattern(host, budget, heap, id, true)
+                self.pattern(heap, id, true)
             }
             Member::Source => {
                 self.source = value;
                 if matches!(self.flags, Value::Undefined) {
-                    let get = access::named(host, budget, heap, id, &b"flags".map(u16::from))?;
-                    return Ok(Next::Read(id, Member::Flags, get));
+                    return Ok(Next::Read(id, Member::Flags));
                 }
-                self.prototype(host, budget, heap)
+                Ok(Next::Prototype)
             }
             Member::Flags => {
                 self.flags = value;
-                self.prototype(host, budget, heap)
-            }
-            Member::Prototype => {
-                let proto = prototype_value(heap, value, PROTOTYPE)?;
-                Ok(Next::Initialize(Target::Fresh(proto)))
+                Ok(Next::Prototype)
             }
         }
     }
@@ -147,16 +119,30 @@ impl Construction {
                 Next::Identity(id) => {
                     return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(id))));
                 }
-                Next::Read(id, member, Get::Getter(callee)) => {
-                    return Ok(CallStep::Call {
-                        callee,
-                        receiver: Value::Object(id),
-                        args: Arguments::None,
-                        resume: Resume(After::Get(self, id, member)),
-                    });
+                Next::Read(id, member) => {
+                    let step = pin!(member.get(host, budget, heap, id)).await?;
+                    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                        return Ok(step.map_resume(|()| Resume(After::Get(self, id, member))));
+                    };
+                    next = self.after(heap, id, member, value)?;
                 }
-                Next::Read(id, member, Get::Value(value)) => {
-                    next = self.after(host, budget, heap, id, member, value)?;
+                Next::Prototype => {
+                    let Some(id) = self.new_target else {
+                        next = Next::Initialize(Target::Fresh(heap.intrinsic(PROTOTYPE)?));
+                        continue;
+                    };
+                    let step = pin!(constructor_prototype::begin(
+                        host, budget, heap, id, PROTOTYPE
+                    ))
+                    .await?;
+                    match step {
+                        constructor_prototype::Step::Ready(proto) => {
+                            next = Next::Initialize(Target::Fresh(proto));
+                        }
+                        constructor_prototype::Step::Invoke(step) => {
+                            return Ok(step.map_resume(|()| Resume(After::Prototype(self, id))));
+                        }
+                    }
                 }
                 Next::Initialize(target) => {
                     let operands = Operands {
@@ -177,11 +163,35 @@ enum Member {
     Constructor,
     Source,
     Flags,
-    Prototype,
+}
+
+impl Member {
+    async fn get<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        id: ObjectId,
+    ) -> Result<CallStep<()>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let name: &[u16] = match self {
+            Self::Match => {
+                let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Match)?);
+                return proxy_trap::read_key(host, budget, heap, id, key, Value::Object(id));
+            }
+            Self::Constructor => &b"constructor".map(u16::from),
+            Self::Source => &b"source".map(u16::from),
+            Self::Flags => &b"flags".map(u16::from),
+        };
+        pin!(proxy_trap::read_named(host, budget, heap, id, name)).await
+    }
 }
 
 enum Next {
-    Read(ObjectId, Member, Get),
+    Read(ObjectId, Member),
+    Prototype,
     Identity(ObjectId),
     Initialize(Target),
 }
@@ -249,17 +259,11 @@ impl Field {
 
 enum Pattern {
     Original(StringId, StringId),
-    Public(Get),
+    Public,
     Ordinary,
 }
 
-fn pattern<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    id: ObjectId,
-    matched: bool,
-) -> Result<Pattern, Fault<H::Error>>
+fn pattern<H>(heap: &Heap<H>, id: ObjectId, matched: bool) -> Result<Pattern, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -267,28 +271,9 @@ where
         return Ok(Pattern::Original(source, flags));
     }
     if matched {
-        return Ok(Pattern::Public(access::named(
-            host,
-            budget,
-            heap,
-            id,
-            &b"source".map(u16::from),
-        )?));
+        return Ok(Pattern::Public);
     }
     Ok(Pattern::Ordinary)
-}
-
-fn match_property<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    id: ObjectId,
-) -> Result<Get, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Match)?);
-    access::get(host, budget, heap, id, key)
 }
 
 fn is_match<H>(heap: &Heap<H>, id: ObjectId, value: Value) -> Result<bool, Fault<H::Error>>
@@ -320,9 +305,9 @@ where
     };
     let next = if method == RegExpMethod::Constructor {
         if let Value::Object(id) = state.source {
-            Next::Read(id, Member::Match, match_property(host, budget, heap, id)?)
+            Next::Read(id, Member::Match)
         } else {
-            state.prototype(host, budget, heap)?
+            Next::Prototype
         }
     } else if method == RegExpMethod::Compile {
         let Value::Object(id) = call.receiver else {
@@ -366,7 +351,16 @@ where
     heap.check_value(value)?;
     match resume.0 {
         After::Get(mut state, id, member) => {
-            let next = state.after(host, budget, heap, id, member, value)?;
+            let next = state.after(heap, id, member, value)?;
+            pin!(state.drive(host, budget, heap, next)).await
+        }
+        After::Prototype(state, id) => {
+            let Some(proto) =
+                constructor_prototype::finish(host, budget, heap, id, value, PROTOTYPE)?
+            else {
+                return Ok(CallStep::Complete(TYPE_ERROR));
+            };
+            let next = Next::Initialize(Target::Fresh(proto));
             pin!(state.drive(host, budget, heap, next)).await
         }
         After::Text(mut operands, field, state) => {
@@ -416,14 +410,14 @@ pub fn clone_arguments<H>(
 where
     H: HeapHost,
 {
-    let Get::Value(matcher) = match_property(host, budget, heap, receiver)? else {
+    let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Match)?);
+    let Get::Value(matcher) = access::get(host, budget, heap, receiver, key)? else {
         return Err(Fault::Unsupported);
     };
     let matched = is_match(heap, receiver, matcher)?;
-    let source = match pattern(host, budget, heap, receiver, matched)? {
+    let source = match pattern(heap, receiver, matched)? {
         Pattern::Original(source, _) => Value::String(source),
-        Pattern::Public(Get::Value(value)) => value,
-        Pattern::Public(Get::Getter(_)) => return Err(Fault::Unsupported),
+        Pattern::Public => read(host, budget, heap, receiver, &b"source".map(u16::from))?,
         Pattern::Ordinary => Value::Object(receiver),
     };
     let prototype = get_prototype_from_constructor(host, budget, heap, target, PROTOTYPE)?;

@@ -45,3 +45,13 @@ host_test(
         "//jillclimb",
     ],
 )
+
+host_test(
+    name = "proxy_test",
+    size = "small",
+    src = "proxy.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

@@ -4,6 +4,7 @@
 
 use core::pin::pin;
 
+use access::{Get, Selection, named as lookup};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, Intrinsic, Key, RegExpMethod};
@@ -11,7 +12,6 @@ use policy::{Budget, Fault, Resource};
 use regexp_display::Part;
 use value::{ObjectId, Value};
 
-pub use access::{Get, named as lookup};
 pub use regexp_display::{escape, source};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -74,7 +74,7 @@ enum After {
 }
 
 enum Input {
-    Read(ObjectId, Get),
+    Read(ObjectId, RegExpMethod),
     Flags(Flags),
     Value(Value),
 }
@@ -128,15 +128,16 @@ impl Flags {
     {
         let receiver = Value::Object(self.id);
         while let Some(&(method, _)) = FLAGS.get(usize::from(self.property)) {
-            let Key::String(name) = Builtin::RegExp(method).definition().key else {
-                return Err(Fault::InvalidState);
-            };
             let mut storage = [0; "unicodeSets".len()];
-            let key = storage.get_mut(..name.len()).ok_or(Fault::InvalidState)?;
-            for (unit, byte) in key.iter_mut().zip(name.bytes()) {
-                *unit = u16::from(byte);
-            }
-            let value = match lookup(host, budget, heap, self.id, key)? {
+            let key = name(method, &mut storage)?;
+            let get = match access::select_named(host, budget, heap, self.id, key)? {
+                Selection::Absent => Get::Value(Value::Undefined),
+                Selection::Own(property) => Get::from_descriptor(property),
+                Selection::Namespace(_) | Selection::Proxy(_) | Selection::Indexed(..) => {
+                    return Ok(Collected::Intercepted(method, self));
+                }
+            };
+            let value = match get {
                 Get::Value(value) => value,
                 Get::Getter(callee) => {
                     if let ObjectKind::Builtin(Builtin::RegExp(getter)) = heap.kind(callee)?
@@ -163,7 +164,19 @@ impl Flags {
 enum Collected {
     Ready(Flags),
     Getter(ObjectId, Flags),
+    Intercepted(RegExpMethod, Flags),
     Incompatible,
+}
+
+fn name<E>(method: RegExpMethod, storage: &mut [u16]) -> Result<&[u16], Fault<E>> {
+    let Key::String(name) = Builtin::RegExp(method).definition().key else {
+        return Err(Fault::InvalidState);
+    };
+    let key = storage.get_mut(..name.len()).ok_or(Fault::InvalidState)?;
+    for (unit, byte) in key.iter_mut().zip(name.bytes()) {
+        *unit = u16::from(byte);
+    }
+    Ok(key)
 }
 
 fn flag(method: RegExpMethod) -> Option<u8> {
@@ -241,7 +254,7 @@ where
                         units: flags.letters.map(u16::from),
                         len: flags.count,
                     }))),
-                    Collected::Getter(..) => Err(Fault::Unsupported),
+                    Collected::Getter(..) | Collected::Intercepted(..) => Err(Fault::Unsupported),
                     Collected::Incompatible => Ok(None),
                 };
             }
@@ -270,13 +283,12 @@ pub async fn begin_flags<H>(
 where
     H: HeapHost,
 {
-    let flags = lookup(host, budget, heap, id, &b"flags".map(u16::from))?;
     pin!(drive(
         host,
         budget,
         heap,
         Next::Return,
-        Input::Read(id, flags)
+        Input::Read(id, RegExpMethod::Flags)
     ))
     .await
 }
@@ -299,8 +311,7 @@ where
     let (next, input) = if method == RegExpMethod::Flags {
         (Next::Return, Input::Flags(Flags::new(id)))
     } else if method == RegExpMethod::ToString {
-        let source = lookup(host, budget, heap, id, &b"source".map(u16::from))?;
-        (Next::Source(id), Input::Read(id, source))
+        (Next::Source(id), Input::Read(id, RegExpMethod::Source))
     } else {
         return Err(Fault::InvalidState);
     };
@@ -357,48 +368,53 @@ where
     loop {
         budget.charge(host, Resource::Fuel, 1)?;
         let mut part = match input {
-            Input::Value(value) | Input::Read(_, Get::Value(value)) => Part::Primitive(value),
-            Input::Read(id, Get::Getter(callee)) => {
-                let receiver = Value::Object(id);
-                let kind = heap.kind(callee)?;
-                if matches!(
-                    kind,
-                    ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Flags))
-                ) {
-                    input = Input::Flags(Flags::new(id));
+            Input::Value(value) => Part::Primitive(value),
+            Input::Read(id, method) => {
+                let mut storage = [0; "unicodeSets".len()];
+                let key = name(method, &mut storage)?;
+                let step = pin!(proxy_trap::read_named(host, budget, heap, id, key)).await?;
+                if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+                    input = Input::Value(value);
                     continue;
                 }
-                if !matches!(next, Next::Return)
-                    && matches!(
-                        kind,
-                        ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Source))
-                    )
+                // Only intrinsic accessors can provide an inline spelling.
+                // Intercepted reads keep their protected Reflect arguments.
+                let getter = if let CallStep::Call {
+                    callee,
+                    args: Arguments::None,
+                    ..
+                } = step
+                    && let ObjectKind::Builtin(Builtin::RegExp(getter)) = heap.kind(callee)?
                 {
-                    // Preserve the current source across later guest calls.
-                    let Some(source) = regexp_display::original(heap, id)? else {
-                        return Ok(CallStep::Complete(TYPE_ERROR));
-                    };
-                    source
-                } else if let ObjectKind::Builtin(Builtin::RegExp(method)) = kind
-                    && flag(method).is_some()
-                {
-                    let step = has_flag(heap, receiver, method)?;
-                    let BuiltinStep::Return(value) = step else {
-                        return Ok(CallStep::Complete(step));
-                    };
-                    Part::Primitive(value)
+                    Some(getter)
                 } else {
-                    // A raw flags read cannot assume room for an aliased
-                    // source getter's arbitrary-length result.
-                    return Ok(CallStep::Call {
-                        callee,
-                        receiver,
-                        args: Arguments::None,
-                        resume: Resume {
+                    None
+                };
+                match getter {
+                    Some(RegExpMethod::Flags) => {
+                        input = Input::Flags(Flags::new(id));
+                        continue;
+                    }
+                    Some(RegExpMethod::Source) if !matches!(next, Next::Return) => {
+                        // Preserve the current source across later guest calls.
+                        let Some(source) = regexp_display::original(heap, id)? else {
+                            return Ok(CallStep::Complete(TYPE_ERROR));
+                        };
+                        source
+                    }
+                    Some(method) if flag(method).is_some() => {
+                        let result = has_flag(heap, Value::Object(id), method)?;
+                        let BuiltinStep::Return(value) = result else {
+                            return Ok(CallStep::Complete(result));
+                        };
+                        Part::Primitive(value)
+                    }
+                    _ => {
+                        return Ok(step.map_resume(|()| Resume {
                             next,
                             after: After::Get,
-                        },
-                    });
+                        }));
+                    }
                 }
             }
             Input::Flags(flags) => match flags.collect(host, budget, heap)? {
@@ -413,6 +429,21 @@ where
                             after: After::Flag(flags),
                         },
                     });
+                }
+                Collected::Intercepted(method, mut flags) => {
+                    let mut storage = [0; "unicodeSets".len()];
+                    let key = name(method, &mut storage)?;
+                    let step =
+                        pin!(proxy_trap::read_named(host, budget, heap, flags.id, key)).await?;
+                    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                        return Ok(step.map_resume(|()| Resume {
+                            next,
+                            after: After::Flag(flags),
+                        }));
+                    };
+                    flags.push(heap, value)?;
+                    input = Input::Flags(flags);
+                    continue;
                 }
                 Collected::Incompatible => return Ok(CallStep::Complete(TYPE_ERROR)),
             },
@@ -442,10 +473,7 @@ where
         match next {
             Next::Source(id) => {
                 next = Next::Suffix(part);
-                input = Input::Read(
-                    id,
-                    lookup(host, budget, heap, id, &b"flags".map(u16::from))?,
-                );
+                input = Input::Read(id, RegExpMethod::Flags);
             }
             Next::Suffix(pattern) => {
                 let parts = [Part::Slash, pattern, Part::Slash, part];
