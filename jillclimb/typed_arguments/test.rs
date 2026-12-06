@@ -29,7 +29,7 @@ fn receiver_checks_precede_guest_effects() {
          function fail() { throw 17; }
          fail.valueOf = fail;
          function rejected(receiver) {
-             for (const method of [fixed.every, fixed.map, fixed.at, fixed.keys]) {
+             for (const method of [fixed.every, fixed.map, fixed.at, fixed.with, fixed.keys]) {
                  try { method.call(receiver, fail); return false; }
                  catch (e) { if (!(e instanceof TypeError)) return false; }
              }
@@ -89,6 +89,10 @@ fn replacement() {
         "var b=new ArrayBuffer(8,{ maxByteLength: 16 }), a=new BigInt64Array(b); a[0]=7n; \
          var r=a.with(1,{valueOf(){b.resize(16);return 9n}}); \
          r.length===1 && r[0]===7n && a[0]===7n && a[1]===0n",
+        "const b = new ArrayBuffer(16, {maxByteLength: 24}), a = new BigInt64Array(b); \
+         a[0] = 11n; a[1] = 12n; \
+         const r = a.with(-2.9, {valueOf(){ b.resize(24); return 42n; }}); \
+         r.length === 2 && r[0] === 42n && r[1] === 12n && a.length === 3 && a[0] === 11n",
         "var b=new ArrayBuffer(1,{ maxByteLength: 2 }), a=new Uint8Array(b,0,1), err; \
          try { a.with(0,{valueOf(){b.resize(0);return 9}}); } catch(e) {err=e} \
          err instanceof RangeError",
