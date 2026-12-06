@@ -79,6 +79,9 @@ pub async fn fill<H>(
 where
     H: HeapHost,
 {
+    if heap.try_copy_dense_array(host, budget, object, window)? {
+        return Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined)));
+    }
     pin!(elements(host, budget, heap, object, window, 0)).await
 }
 

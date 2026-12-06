@@ -1585,7 +1585,7 @@ impl<H: HeapHost> Heap<H> {
             }
             return Ok(PropertyRead::Absent);
         }
-        if let Some(property) = self.locate(host, budget, object, key)? {
+        if let Some(property) = self.locate(host, budget, id, object, key)? {
             Ok(PropertyRead::Present(property.descriptor))
         } else {
             Ok(PropertyRead::Absent)
@@ -1694,10 +1694,79 @@ impl<H: HeapHost> Heap<H> {
         Ok(key)
     }
 
+    /// Copy an Array to an unpublished argument window when the newest
+    /// properties are consecutive own data indices covering the whole list.
+    /// Those indices shadow every prototype. A miss leaves the window intact
+    /// for ordered Get operations. On a fault the caller discards the window.
+    pub fn try_copy_dense_array(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        window: &mut [Value],
+    ) -> Result<bool, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let object = self.object(id)?;
+        let ObjectKind::Array { length, .. } = object.kind else {
+            return Ok(false);
+        };
+        if offset(length)? != window.len() {
+            return Ok(false);
+        }
+        let slots = self.slots()?;
+        let units = self.units()?;
+        let property = |index| {
+            let Some(HeapSlot(Entry::Property(p))) = slots.get(offset(index)?) else {
+                return Err(Fault::InvalidState);
+            };
+            Ok(p)
+        };
+        let mut next = object.last;
+        for expected in (0..length).rev() {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let Some(index) = next else {
+                return Ok(false);
+            };
+            let p = property(index)?;
+            next = p.previous_for(id, index)?;
+            if p.parameter.is_some() || p.array_index(slots, units)? != Some(expected) {
+                return Ok(false);
+            }
+            let Some(Descriptor {
+                kind: Kind::Data { value, .. },
+                ..
+            }) = p.descriptor
+            else {
+                return Ok(false);
+            };
+            self.check_value(value)?;
+        }
+        // Both passes use the same immutable slot view. No guest effects
+        // intervene and the destination never contains observable storage.
+        budget.charge(host, Resource::Fuel, window.len())?;
+        let mut next = object.last;
+        for dest in window.iter_mut().rev() {
+            budget.check(host)?;
+            let p = property(next.ok_or(Fault::InvalidState)?)?;
+            let Some(Descriptor {
+                kind: Kind::Data { value, .. },
+                ..
+            }) = p.descriptor
+            else {
+                return Err(Fault::InvalidState);
+            };
+            next = p.previous;
+            *dest = value;
+        }
+        budget.check(host)?;
+        Ok(true)
+    }
+
     fn locate(
         &self,
         host: &H,
         budget: &mut Budget,
+        owner: ObjectId,
         object: Object,
         key: PropertyKey,
     ) -> Result<Option<Located>, Fault<H::Error>> {
@@ -1705,7 +1774,15 @@ impl<H: HeapHost> Heap<H> {
         object.require_ordinary_methods()?;
         match key {
             PropertyKey::String(id) => {
-                if let Some(descriptor) = self.virtual_property(object.kind, self.string(id)?)? {
+                let units = self.string(id)?;
+                // ArraySetLength and snapshot import exclude live own array
+                // indices at or above length. Inherited indices may still exist.
+                if let ObjectKind::Array { length, .. } = object.kind
+                    && array_index(units).is_some_and(|index| index >= length)
+                {
+                    return Ok(None);
+                }
+                if let Some(descriptor) = self.virtual_property(object.kind, units)? {
                     return Ok(Some(Located {
                         index: None,
                         descriptor,
@@ -1722,6 +1799,7 @@ impl<H: HeapHost> Heap<H> {
             let Entry::Property(mut property) = self.slot(index)? else {
                 return Err(Fault::InvalidState);
             };
+            next = property.previous_for(owner, index)?;
             if property.key == key {
                 if property.parameter.is_some() {
                     property.materialize(self.slots()?)?;
@@ -1733,7 +1811,6 @@ impl<H: HeapHost> Heap<H> {
                     }));
                 }
             }
-            next = property.previous;
         }
         Ok(None)
     }
@@ -1762,7 +1839,7 @@ impl<H: HeapHost> Heap<H> {
             budget.check(host)?;
             return Ok(namespace::compatible(value, descriptor));
         }
-        let current = self.locate(host, budget, object, key)?;
+        let current = self.locate(host, budget, id, object, key)?;
         if matches!(object.kind, ObjectKind::Array { .. })
             && matches!(current, Some(Located { index: None, .. }))
         {
@@ -2002,7 +2079,7 @@ impl<H: HeapHost> Heap<H> {
         {
             return Ok(!self.read_own(host, budget, id, key)?.is_present());
         }
-        let Some(Located { index, descriptor }) = self.locate(host, budget, object, key)? else {
+        let Some(Located { index, descriptor }) = self.locate(host, budget, id, object, key)? else {
             return Ok(true);
         };
         if !descriptor.configurable {
@@ -2035,7 +2112,7 @@ impl<H: HeapHost> Heap<H> {
         let Some(Located {
             index: Some(index),
             descriptor,
-        }) = self.locate(host, budget, object, PropertyKey::String(key))?
+        }) = self.locate(host, budget, owner, object, PropertyKey::String(key))?
         else {
             return Err(Fault::InvalidState);
         };
@@ -4339,7 +4416,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         let Some(Located {
             index: Some(index),
             mut descriptor,
-        }) = self.heap.locate(host, budget, object, key)?
+        }) = self.heap.locate(host, budget, id, object, key)?
         else {
             return Err(Fault::InvalidState);
         };
@@ -4524,7 +4601,7 @@ impl<H: HeapHost> GlobalBatch<'_, H> {
             parameter: None,
             previous: self.global.last,
         };
-        if let Some(current) = self.locate(host, budget, self.global, key)? {
+        if let Some(current) = self.locate(host, budget, self.id, self.global, key)? {
             if matches!(kind, Declaration::Var) {
                 return Ok(true);
             }
@@ -4828,7 +4905,7 @@ impl Name<'_> {
             }
             let own = match self {
                 Self::Existing(key) => heap
-                    .locate(host, budget, object, key)?
+                    .locate(host, budget, id, object, key)?
                     .map(|p| p.descriptor),
                 Self::Unstored(text) => {
                     budget.charge(host, Resource::Fuel, 1)?;
