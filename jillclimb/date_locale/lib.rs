@@ -1,4 +1,4 @@
-//! Resolve English Gregorian or ISO date patterns without consulting the host.
+//! Resolve English date patterns without consulting the host.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -58,7 +58,7 @@ pub struct Locale {
 }
 
 impl Locale {
-    pub const MAX_UNITS: usize = "en-u-ca-iso8601-hc-h24-nu-mathbold".len();
+    pub const MAX_UNITS: usize = "en-u-ca--hc-h24-nu-mathbold".len() + date_style::CALENDAR_UNITS;
 
     fn requested<H>(host: &H, budget: &mut Budget, units: &[u16]) -> Result<Self, Fault<H::Error>>
     where
@@ -218,7 +218,7 @@ struct Request {
 impl Request {
     fn new(locale: Locale) -> Self {
         let settings = Settings {
-            calendar: locale.calendar.unwrap_or(Calendar::Gregorian),
+            calendar: locale.calendar.unwrap_or(Calendar::Gregory),
             hour_cycle: locale.hour_cycle.unwrap_or(HourCycle::H12),
             numbering_system: locale.numbering_system.unwrap_or_default(),
             ..Settings::default()
@@ -283,11 +283,11 @@ impl Request {
         match key {
             Key::Calendar => {
                 // Unsupported, well-formed calendars do not override the locale.
-                for calendar in [Calendar::Gregorian, Calendar::Iso] {
-                    if ascii_eq(units, calendar.name()) && self.settings.calendar != calendar {
-                        self.settings.calendar = calendar;
-                        self.locale.calendar = None;
-                    }
+                if let Some(calendar) = Calendar::parse(units)
+                    && self.settings.calendar != calendar
+                {
+                    self.settings.calendar = calendar;
+                    self.locale.calendar = None;
                 }
             }
             Key::NumberingSystem => {
@@ -455,14 +455,4 @@ where
         .map_err(|_| Fault::InvalidState)?;
     heap.reserve(host, budget, 1, pattern.units().len()).await?;
     heap.intern(host, budget, pattern.units())
-}
-
-fn ascii_eq(units: &[u16], text: &str) -> bool {
-    if units.len() != text.len() {
-        return false;
-    }
-    units
-        .iter()
-        .zip(text.bytes())
-        .all(|(&unit, b)| u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(&b)))
 }

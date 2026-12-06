@@ -9,6 +9,7 @@ use core::fmt::{self, Display, Formatter};
 use time_zone::Zone;
 use zone_rules::Rules;
 
+pub use calendar::Calendar;
 pub use numbering_system::System as NumberingSystem;
 
 // Use one spelling table for GetOption and resolvedOptions.
@@ -33,6 +34,8 @@ macro_rules! choices {
         }
     };
 }
+
+pub const CALENDAR_UNITS: usize = Calendar::UmAlQura.name().len();
 
 /// Immutable resolved options. No guest references or implicit time-zone state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,11 +94,13 @@ impl Options {
         let mut fields = self.0.fields;
         if let Some(style) = self.0.date_style {
             fields.day = Some(Digits::Numeric);
-            fields.year = Some(if style == Style::Short {
-                Digits::Two
-            } else {
-                Digits::Numeric
-            });
+            fields.year = Some(
+                if style == Style::Short && self.0.calendar == Calendar::Gregory {
+                    Digits::Two
+                } else {
+                    Digits::Numeric
+                },
+            );
             fields.month = Some(match style {
                 Style::Full | Style::Long => Month::Long,
                 Style::Medium => Month::Short,
@@ -146,7 +151,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            calendar: Calendar::Gregorian,
+            calendar: Calendar::Gregory,
             numbering_system: NumberingSystem::Latn,
             hour_cycle: HourCycle::H12,
             time_zone: TimeZone::UTC,
@@ -183,21 +188,55 @@ impl Fields {
         if self.second.is_some() && (self.minute.is_some() || self.hour.is_some()) {
             self.second = Some(Digits::Two);
         }
-        if calendar == Calendar::Iso && self.year.is_some() {
-            if self.month == Some(Month::Numeric) {
-                self.month = Some(Month::Two);
+        match calendar {
+            Calendar::Gregory => {}
+            Calendar::Iso => {
+                if self.year.is_some() {
+                    if self.month == Some(Month::Numeric) {
+                        self.month = Some(Month::Two);
+                    }
+                    if self.day.is_some() && matches!(self.month, None | Some(Month::Two)) {
+                        self.day = Some(Digits::Two);
+                    }
+                }
             }
-            if self.day.is_some() {
-                self.day = Some(Digits::Two);
+            Calendar::Chinese | Calendar::Dangi => {
+                // Related years are always untruncated. There is no era.
+                self.era = None;
+                if self.year.is_some() {
+                    self.year = Some(Digits::Numeric);
+                }
+            }
+            Calendar::Hebrew => {
+                // Use the calendar's month names to distinguish leap Adar.
+                if matches!(self.month, Some(Month::Numeric | Month::Two)) {
+                    self.month = Some(Month::Short);
+                }
+            }
+            Calendar::Buddhist
+            | Calendar::Coptic
+            | Calendar::Ethioaa
+            | Calendar::Ethiopic
+            | Calendar::Indian
+            | Calendar::IslamicCivil
+            | Calendar::IslamicTbla
+            | Calendar::UmAlQura
+            | Calendar::Japanese
+            | Calendar::Persian
+            | Calendar::Roc => {
+                if self.year.is_some() && self.era.is_none() {
+                    let numeric = matches!(self.month, Some(Month::Numeric | Month::Two));
+                    self.era = Some(if calendar == Calendar::Japanese && numeric {
+                        Name::Narrow
+                    } else {
+                        Name::Short
+                    });
+                }
             }
         }
     }
 }
 
-choices!(Calendar {
-    Gregorian: "gregory",
-    Iso: "iso8601"
-});
 choices!(HourCycle {
     H11: "h11",
     H12: "h12",

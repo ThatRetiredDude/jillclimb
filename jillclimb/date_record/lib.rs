@@ -11,7 +11,7 @@ use date_style::{
 use policy::Host;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 
-const LONGEST: usize = "shortGeneric".len();
+const LONGEST: usize = date_style::CALENDAR_UNITS;
 
 /// The only valid locale extensions are retained, resolved keywords,
 /// in canonical order. Unsupported, duplicate and conflicting keys fail.
@@ -127,7 +127,14 @@ where
     } else {
         Some(Fraction::from_number(f64::from(digits)).ok_or(SnapshotError::Invalid)?)
     };
-    let calendar = word(input, Calendar::parse)?.ok_or(SnapshotError::Invalid)?;
+    let calendar = word(input, |text| {
+        let value = Calendar::parse(text)?;
+        text.iter()
+            .copied()
+            .eq(value.name().encode_utf16())
+            .then_some(value)
+    })?
+    .ok_or(SnapshotError::Invalid)?;
     let hour_cycle = word(input, HourCycle::parse)?.ok_or(SnapshotError::Invalid)?;
     let numbering_system = word(input, |text| {
         let system = NumberingSystem::parse(text)?;

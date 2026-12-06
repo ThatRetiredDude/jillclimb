@@ -216,3 +216,128 @@ fn bounded_stack() {
         .join()
         .unwrap();
 }
+
+/// The selected calendar determines leap-month labels, related years
+/// and the guest-visible types of the parts.
+#[test]
+fn leap_months() {
+    exercise(
+        r"
+        var fmt = Intl.DateTimeFormat('en-u-ca-chinese', {
+            year: '2-digit', month: 'long', day: 'numeric', era: 'long'
+        });
+        var d = Date.UTC(2023, 2, 22);
+        var p = fmt.formatToParts(d);
+        var heb = Intl.DateTimeFormat('en-u-ca-hebrew');
+        var date = new Date(Date.UTC(2024, 2, 11));
+        fmt.format(d) === 'Second Monthbis 1, 2023(gui-mao)' &&
+            p[4].type === 'relatedYear' && p[6].type === 'yearName' &&
+            fmt.resolvedOptions().era === undefined &&
+            heb.format(d) === '29 Adar 5783' &&
+            heb.format(Date.UTC(2024, 2, 10)) === '30 Adar I 5784' &&
+            date.toLocaleDateString('en', {calendar: 'HEBREW'}) === '1 Adar II 5784';
+        ",
+    );
+}
+
+/// Compare range endpoints in the selected local calendar. A change of
+/// era inside a single Gregorian year still changes the displayed year.
+#[test]
+fn calendar_ranges() {
+    exercise(
+        r"
+        var fmt = Intl.DateTimeFormat('en', {
+            calendar:'japanese', year:'numeric', timeZone:'Asia/Tokyo'
+        });
+        var t = Date.UTC(2019, 3, 30, 15);
+        var p = fmt.formatRangeToParts(t-1, t);
+        var lunar = Intl.DateTimeFormat('en-u-ca-chinese', {year:'numeric'});
+        var year = Date.UTC(2024, 0, 1);
+        var spring = Date.UTC(2024, 1, 10);
+        p[0].source === 'startRange' && p[p.length-1].source === 'endRange' &&
+            fmt.formatRange(t-1, t) === '31 Heisei – 1 Reiwa' &&
+            lunar.formatRange(year-1, year) === '2023(gui-mao)' &&
+            lunar.formatRange(spring-1, spring) === '2023(gui-mao) – 2024(jia-chen)';
+        ",
+    );
+}
+
+/// Restored formatters preserve complete Unicode extensions and bound
+/// links. Calendar aliases are valid inputs but invalid snapshot tokens.
+#[test]
+fn restore_calendars() {
+    let policy = Policy::default();
+    let first = run(compile(
+        &Local,
+        r"
+        var locale = 'en-u-ca-islamic-umalqura-hc-h24-nu-mathbold';
+        var fmt = Intl.DateTimeFormat(locale);
+        var bound = fmt.format;
+        var civil = Intl.DateTimeFormat(locale, {calendar:'islamicc'});
+        var ethiopic = Intl.DateTimeFormat('en', {calendar:'ethiopic-amete-alem'});
+        ",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let check = run(compile(
+        &Local,
+        r"
+        bound === fmt.format && fmt.resolvedOptions().locale === locale &&
+            bound(0) === '𝟏𝟎/𝟐𝟐/𝟏𝟑𝟖𝟗 AH' &&
+            civil.resolvedOptions().locale === 'en-u-hc-h24-nu-mathbold' &&
+            civil.resolvedOptions().calendar === 'islamic-civil' &&
+            ethiopic.resolvedOptions().calendar === 'ethioaa';
+        ",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &policy);
+        run(realm.execute(&first)).unwrap();
+        let mut sink = Output::new(encoding);
+        let saved = realm.snapshot(&mut sink).unwrap();
+        let restored = run(Realm::restore(&Local, &policy, &saved, &mut sink.input())).unwrap();
+        for r in [&realm, &restored] {
+            assert_eq!(run(r.execute(&check)).unwrap(), Value::Boolean(true));
+        }
+        // Both example codecs use the same tagged bytes for ASCII u8s.
+        let token = |text: &str| {
+            std::iter::once(u8::try_from(text.len()).unwrap())
+                .chain(text.bytes())
+                .flat_map(|n| [1, n])
+                .collect::<Vec<_>>()
+        };
+        let name = token("islamic-civil");
+        let index = sink
+            .bytes()
+            .windows(name.len())
+            .position(|w| w == name)
+            .unwrap();
+        for replacement in ["ISLAMIC-CIVIL", "islamicc", "islamic-unknown"] {
+            let mut bytes = sink.bytes().to_vec();
+            bytes.splice(index..index + name.len(), token(replacement));
+            let mut input = snapshot_examples::Input::new(encoding, &bytes);
+            assert!(matches!(
+                run(Realm::restore(&Local, &policy, &saved, &mut input)),
+                Err(jillclimb::SnapshotError::Invalid)
+            ));
+        }
+    }
+}
+
+/// The Hong Kong Observatory's 2030 conversion table starts lunar month
+/// one on February 3. English ISO styles also retain localized month names.
+#[test]
+fn recorded_lunar_new_year() {
+    exercise(
+        r"
+        var lunar = Intl.DateTimeFormat('en-u-ca-chinese');
+        var iso = Intl.DateTimeFormat('en-u-ca-iso8601', {dateStyle:'full'});
+        var t = Date.UTC(2030, 1, 3);
+        lunar.format(t) === '1/1/2030' && lunar.format(t-1) === '12/30/2029' &&
+            iso.format(t) === '2030 February 3, Sunday';
+        ",
+    );
+}

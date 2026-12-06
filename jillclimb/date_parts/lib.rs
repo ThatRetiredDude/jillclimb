@@ -3,9 +3,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use date::{Components, Time};
-use date_pattern::{Buffer, Pattern, day_period};
-use date_style::{Fraction, Options};
+use date::Time;
+use date_pattern::{Buffer, Pattern};
+use date_style::Options;
 use heap::{Heap, HeapHost, copy};
 use intl_record::{Data, Parts, Size, Source};
 use policy::{Budget, Fault, Resource};
@@ -45,7 +45,7 @@ impl Request {
             .map_err(|_| Fault::InvalidState)?;
         let sequence = if let Some(end) = end {
             let right = last.render(end, options).map_err(|_| Fault::InvalidState)?;
-            if same_fields(left.local(), right.local(), options) {
+            if left.same_fields(right, options) {
                 Sequence::Collapsed(left)
             } else {
                 Sequence::Range(left, right)
@@ -149,42 +149,4 @@ impl Sequence<'_> {
         batch.commit();
         Ok(array.value())
     }
-}
-
-// Compare all larger units through the displayed precision. Two-digit years,
-// narrow month names and repeated weekdays can produce identical text.
-// ECMA-402 Table 6 omits timeZoneName, including in a repeated hour.
-fn same_fields(a: Components, b: Components, options: Options) -> bool {
-    let f = options.fields();
-    if let Some(width) = f.day_period
-        && day_period(a, width) != day_period(b, width)
-    {
-        return false;
-    }
-    let mut relevant = false;
-    if let Some(fraction) = f.fraction {
-        let truncate = |millis: u32| match fraction {
-            Fraction::One => millis.div_euclid(100),
-            Fraction::Two => millis.div_euclid(10),
-            Fraction::Three => millis,
-        };
-        if truncate(a.millisecond) != truncate(b.millisecond) {
-            return false;
-        }
-        relevant = true;
-    }
-    for (visible, equal) in [
-        (f.second.is_some(), a.second == b.second),
-        (f.minute.is_some(), a.minute == b.minute),
-        (f.hour.is_some(), a.hour == b.hour),
-        (f.day_period.is_some(), (a.hour < 12) == (b.hour < 12)),
-        (f.day.is_some() || f.weekday.is_some(), a.day == b.day),
-        (f.month.is_some(), a.month == b.month),
-    ] {
-        relevant |= visible;
-        if relevant && !equal {
-            return false;
-        }
-    }
-    a.year == b.year
 }

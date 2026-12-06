@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/date",
+        "//jillclimb/date_calendar",
         "//jillclimb/date_style",
         "//jillclimb/utf16",
     ],

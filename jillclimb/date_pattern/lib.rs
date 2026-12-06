@@ -6,55 +6,31 @@
 use core::fmt::{self, Write};
 
 use date::{Components, Time};
+use date_calendar::Date;
 use date_style::{
     Calendar, Digits, Fields, Fraction, HourCycle, Month, Name, NumberingSystem, Options, Settings,
     Style, TimeZone, ZoneName,
 };
 use utf16::Writer;
 
-const DAYS: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-];
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-// Eleven fields and at most ten intervening literals. Even astral digits
-// fit in 9 + 9 + 4 + 12 + 13 + 4 + 4 + 4 + 6 + 16 + 26 field units.
-// The connector takes at most four units, four date literals two each
-// and five time literals one each. The total is at most 124 units.
+// The year and era may instead be a related year and year name. A closing
+// parenthesis can end a date or join the following literal. There are at
+// most eleven fields and ten literals for a complete date/time pattern.
+// Labels are checked in date_calendar's generator. Including astral
+// digits, fields take at most 9+17+4+13+15+4+4+4+6+16+26 units.
+// Date separators, a connector and time separators take at most 8+5+5.
 const MAX_PARTS: usize = 21;
-const MAX_UNITS: usize = 128;
+const MAX_UNITS: usize = 136;
 
 #[derive(Clone, Copy)]
 pub struct Pattern<'a> {
     units: &'a [u16],
     spans: &'a [Span],
     local: Components,
+    era: Option<&'static str>,
 }
 
 impl<'a> Pattern<'a> {
-    /// Range comparison uses the same local fields as rendering.
-    pub const fn local(self) -> Components {
-        self.local
-    }
-
     pub const fn units(self) -> &'a [u16] {
         self.units
     }
@@ -69,6 +45,49 @@ impl<'a> Pattern<'a> {
                 .ok_or(fmt::Error)?;
             Ok((span.kind.name(), text))
         })
+    }
+
+    // Compare all larger units through the displayed precision. Two-digit years,
+    // narrow month names and repeated weekdays can produce identical text.
+    // ECMA-402 Table 6 omits timeZoneName, including in a repeated hour.
+    pub fn same_fields(self, other: Self, options: Options) -> bool {
+        if self.era != other.era {
+            return false;
+        }
+        let a = self.local;
+        let b = other.local;
+        let f = options.fields();
+        if let Some(width) = f.day_period
+            && day_period(a, width) != day_period(b, width)
+        {
+            return false;
+        }
+        let mut relevant = false;
+        if let Some(fraction) = f.fraction {
+            let truncate = |millis: u32| match fraction {
+                Fraction::One => millis.div_euclid(100),
+                Fraction::Two => millis.div_euclid(10),
+                Fraction::Three => millis,
+            };
+            if truncate(a.millisecond) != truncate(b.millisecond) {
+                return false;
+            }
+            relevant = true;
+        }
+        for (visible, equal) in [
+            (f.second.is_some(), a.second == b.second),
+            (f.minute.is_some(), a.minute == b.minute),
+            (f.hour.is_some(), a.hour == b.hour),
+            (f.day_period.is_some(), (a.hour < 12) == (b.hour < 12)),
+            (f.day.is_some() || f.weekday.is_some(), a.day == b.day),
+            (f.month.is_some(), a.month == b.month),
+        ] {
+            relevant |= visible;
+            if relevant && !equal {
+                return false;
+            }
+        }
+        a.year == b.year
     }
 }
 
@@ -108,7 +127,14 @@ impl Buffer {
             .offset_seconds(time.as_millis())
             .ok_or(fmt::Error)?;
         let parts = time.components_at_seconds(offset);
-        self.date(parts, fields, settings.calendar)?;
+        let date = Date::new(
+            settings.calendar,
+            parts.year,
+            parts.month.checked_add(1).ok_or(fmt::Error)?,
+            parts.day,
+        )
+        .ok_or(fmt::Error)?;
+        self.date(&date, fields)?;
         self.time(parts, fields, settings)?;
         if let Some(width) = fields.zone_name {
             self.separator(" ")?;
@@ -117,76 +143,90 @@ impl Buffer {
         Ok(Pattern {
             units: self.units.get(..self.len).ok_or(fmt::Error)?,
             spans: self.spans.get(..self.count).ok_or(fmt::Error)?,
-            local: parts,
+            // Compare untruncated years and ordinal months. Both era and
+            // year matter when an era begins partway through a year.
+            local: Components {
+                year: date.fields().year,
+                month: date.fields().month.checked_sub(1).ok_or(fmt::Error)?,
+                day: date.fields().day,
+                ..parts
+            },
+            era: date.fields().era,
         })
     }
 
-    fn date(&mut self, c: Components, f: Fields, calendar: Calendar) -> fmt::Result {
-        if let Some(width) = f.weekday {
-            self.name(Part::Weekday, &DAYS, c.weekday, width)?;
-        }
-        let numeric = matches!(f.month, None | Some(Month::Numeric | Month::Two));
-        let year = if c.year <= 0 {
-            c.year.unsigned_abs().checked_add(1).ok_or(fmt::Error)?
-        } else {
-            c.year.unsigned_abs()
-        };
+    fn date(&mut self, date: &Date, f: Fields) -> fmt::Result {
+        let iso = date.calendar() == Calendar::Iso;
+        let day_first = date.calendar() == Calendar::Hebrew;
+        let numeric = matches!(f.month, None | Some(Month::Two | Month::Numeric));
         let mut separator = ", ";
-        if calendar == Calendar::Iso
-            && let Some(width) = f.year
-        {
-            self.separator(separator)?;
-            self.number(Part::Year, year, width)?;
+        if !iso && let Some(width) = f.weekday {
+            let name = date.weekday(width).ok_or(fmt::Error)?;
+            self.push(Part::Weekday, format_args!("{name}"))?;
+        }
+        if iso && let Some(width) = f.year {
+            self.year(date, width, f.month)?;
             separator = if numeric { "-" } else { " " };
+        }
+        if day_first && let Some(width) = f.day {
+            self.separator(separator)?;
+            self.number(Part::Day, date.fields().day, width)?;
+            separator = " ";
         }
         if let Some(month) = f.month {
             self.separator(separator)?;
-            match month {
-                Month::Numeric | Month::Two => self.number(
-                    Part::Month,
-                    c.month.checked_add(1).ok_or(fmt::Error)?,
-                    if month == Month::Two {
-                        Digits::Two
-                    } else {
-                        Digits::Numeric
-                    },
-                )?,
-                Month::Long => self.name(Part::Month, &MONTHS, c.month, Name::Long)?,
-                Month::Short => self.name(Part::Month, &MONTHS, c.month, Name::Short)?,
-                Month::Narrow => self.name(Part::Month, &MONTHS, c.month, Name::Narrow)?,
-            }
+            self.push(Part::Month, format_args!("{}", date.month(month)))?;
             separator = if !numeric {
                 " "
-            } else if calendar == Calendar::Iso {
+            } else if iso {
                 "-"
             } else {
                 "/"
             };
         }
-        if let Some(width) = f.day {
+        if !day_first && let Some(width) = f.day {
             self.separator(separator)?;
-            self.number(Part::Day, c.day, width)?;
+            self.number(Part::Day, date.fields().day, width)?;
             separator = if numeric { "/" } else { ", " };
         }
-        if calendar == Calendar::Gregorian
-            && let Some(width) = f.year
-        {
+        if !iso && let Some(width) = f.year {
             self.separator(separator)?;
-            self.number(Part::Year, year, width)?;
+            self.year(date, width, f.month)?;
         }
         if let Some(width) = f.era {
-            let era = match (width, c.year <= 0) {
-                (Name::Short, true) => "BC",
-                (Name::Short, false) => "AD",
-                (Name::Long, true) => "Before Christ",
-                (Name::Long, false) => "Anno Domini",
-                (Name::Narrow, true) => "B",
-                (Name::Narrow, false) => "A",
-            };
+            let era = date.era(width).ok_or(fmt::Error)?;
             self.separator(" ")?;
             self.push(Part::Era, format_args!("{era}"))?;
         }
+        if iso && let Some(width) = f.weekday {
+            let name = date.weekday(width).ok_or(fmt::Error)?;
+            self.separator(", ")?;
+            self.push(Part::Weekday, format_args!("{name}"))?;
+        }
         Ok(())
+    }
+
+    fn year(&mut self, date: &Date, width: Digits, month: Option<Month>) -> fmt::Result {
+        let fields = date.fields();
+        if matches!(date.calendar(), Calendar::Chinese | Calendar::Dangi) {
+            self.push(Part::RelatedYear, format_args!("{}", fields.year))?;
+            if matches!(month, None | Some(Month::Long)) {
+                let name = date.year_name().ok_or(fmt::Error)?;
+                self.separator("(")?;
+                self.push(Part::YearName, format_args!("{name}"))?;
+                self.separator(")")?;
+            }
+            return Ok(());
+        }
+        let year = fields.era_year.unwrap_or(fields.year);
+        // FormatDateTimePattern converts year zero and negative years
+        // to the positive count. This conversion excludes relatedYear.
+        let number = if year <= 0 {
+            year.unsigned_abs().checked_add(1).ok_or(fmt::Error)?
+        } else {
+            year.unsigned_abs()
+        };
+        self.number(Part::Year, number, width)
     }
 
     fn time(&mut self, c: Components, f: Fields, settings: Settings) -> fmt::Result {
@@ -297,18 +337,6 @@ impl Buffer {
         }
     }
 
-    fn name(&mut self, kind: Part, table: &[&str], index: u32, width: Name) -> fmt::Result {
-        let text = *table
-            .get(usize::try_from(index).map_err(|_| fmt::Error)?)
-            .ok_or(fmt::Error)?;
-        let text = match width {
-            Name::Narrow => text.get(..1).ok_or(fmt::Error)?,
-            Name::Short => text.get(..3).ok_or(fmt::Error)?,
-            Name::Long => text,
-        };
-        self.push(kind, format_args!("{text}"))
-    }
-
     fn number(&mut self, kind: Part, number: u32, width: Digits) -> fmt::Result {
         match width {
             Digits::Numeric => self.push(kind, format_args!("{number}")),
@@ -339,6 +367,17 @@ impl Buffer {
             .checked_sub(output.remaining())
             .ok_or(fmt::Error)?;
         let end = u8::try_from(self.len).map_err(|_| fmt::Error)?;
+        if matches!(kind, Part::Literal)
+            && let Some(last) = self
+                .spans
+                .get_mut(..self.count)
+                .ok_or(fmt::Error)?
+                .last_mut()
+            && matches!(last.kind, Part::Literal)
+        {
+            last.end = end;
+            return Ok(());
+        }
         *self.spans.get_mut(self.count).ok_or(fmt::Error)? = Span { kind, start, end };
         self.count = self.count.checked_add(1).ok_or(fmt::Error)?;
         Ok(())
@@ -387,6 +426,8 @@ enum Part {
     Month,
     Day,
     Year,
+    YearName,
+    RelatedYear,
     Era,
     Hour,
     Minute,
@@ -404,6 +445,8 @@ impl Part {
             Self::Month => "month",
             Self::Day => "day",
             Self::Year => "year",
+            Self::YearName => "yearName",
+            Self::RelatedYear => "relatedYear",
             Self::Era => "era",
             Self::Hour => "hour",
             Self::Minute => "minute",
@@ -416,7 +459,7 @@ impl Part {
 }
 
 /// The same localized day period is used for rendering and range collapse.
-pub fn day_period(c: Components, width: Name) -> &'static str {
+fn day_period(c: Components, width: Name) -> &'static str {
     match c.hour {
         6..=11 => "in the morning",
         12 if c.minute == 0 && c.second == 0 && c.millisecond == 0 => {

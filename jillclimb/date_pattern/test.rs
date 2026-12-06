@@ -207,3 +207,93 @@ fn skipped_date() {
         "2011-12-31"
     );
 }
+
+/// All available calendars resolve and render an English long date.
+#[test]
+fn calendar_epoch() {
+    let cases = [
+        (Calendar::Gregory, "January 1, 1970"),
+        (Calendar::Iso, "1970 January 1"),
+        (Calendar::Japanese, "January 1, 45 Shōwa"),
+        (Calendar::Buddhist, "January 1, 2513 BE"),
+        (Calendar::Roc, "January 1, 59 Minguo"),
+        (Calendar::Coptic, "Kiahk 23, 1686 AM"),
+        (Calendar::Ethiopic, "Tahsas 23, 1962 AM"),
+        (Calendar::Ethioaa, "Tahsas 23, 7462 AA"),
+        (Calendar::Indian, "Pausa 11, 1891 Śaka"),
+        (Calendar::Persian, "Dey 11, 1348 AP"),
+        (Calendar::Hebrew, "23 Tevet 5730"),
+        (Calendar::IslamicCivil, "Shawwal 22, 1389 AH"),
+        (Calendar::IslamicTbla, "Shawwal 23, 1389 AH"),
+        (Calendar::UmAlQura, "Shawwal 22, 1389 AH"),
+        (Calendar::Chinese, "Eleventh Month 24, 1969(ji-you)"),
+        (Calendar::Dangi, "Eleventh Month 24, 1969(ji-you)"),
+    ];
+    assert_eq!(cases.len(), Calendar::ALL.len());
+    for (calendar, expected) in cases {
+        assert!(calendar.name().len() <= date_style::CALENDAR_UNITS);
+        let settings = Settings {
+            calendar,
+            date_style: Some(Style::Long),
+            ..Settings::default()
+        };
+        assert_eq!(render(0, settings, Mode::Constructor), expected);
+    }
+}
+
+/// Complete patterns, including lunar years, carry the local date past
+/// either clipped UTC endpoint and keep every part nonempty and intact.
+#[test]
+fn clipped_calendar_patterns() {
+    let mut buffer = Buffer::new();
+    for &calendar in Calendar::ALL {
+        for (zone, time) in [
+            ("-23:59", -8_640_000_000_000_000),
+            ("+23:59", 8_640_000_000_000_000),
+            ("UTC", -62_167_219_200_000),
+            ("UTC", 1_679_443_200_000),
+        ] {
+            for month in [
+                Month::Long,
+                Month::Short,
+                Month::Narrow,
+                Month::Numeric,
+                Month::Two,
+            ] {
+                let settings = Settings {
+                    calendar,
+                    time_zone: TimeZone::parse(&zone.encode_utf16().collect::<Vec<_>>()).unwrap(),
+                    numbering_system: NumberingSystem::Mathbold,
+                    fields: Fields {
+                        weekday: Some(Name::Long),
+                        era: Some(Name::Long),
+                        year: Some(Digits::Numeric),
+                        month: Some(month),
+                        day: Some(Digits::Numeric),
+                        hour: Some(Digits::Numeric),
+                        minute: Some(Digits::Numeric),
+                        second: Some(Digits::Numeric),
+                        fraction: Some(Fraction::Three),
+                        day_period: Some(Name::Long),
+                        zone_name: Some(ZoneName::Long),
+                    },
+                    ..Settings::default()
+                };
+                let options = Options::resolve(settings, Mode::Both).unwrap();
+                let pattern = buffer
+                    .render(Time::from_millis(time).unwrap(), options)
+                    .unwrap();
+                let mut joined = String::new();
+                let mut literal = false;
+                for part in pattern.parts() {
+                    let (kind, text) = part.unwrap();
+                    assert_eq!(kind == "literal", literal);
+                    literal = !literal;
+                    assert!(!text.is_empty());
+                    joined.push_str(&String::from_utf16(text).unwrap());
+                }
+                assert_eq!(joined, String::from_utf16(pattern.units()).unwrap());
+            }
+        }
+    }
+}
