@@ -1096,3 +1096,32 @@ fn regexp_early_errors() {
             .eq([Some("/a/g"), Some("/b/u")])
     );
 }
+
+/// An explicit use strict directive requires a simple parameter list, even
+/// when the function already inherited strictness from an enclosing body.
+#[test]
+fn parameter_directives() {
+    scope_cases(
+        false,
+        &[
+            (true, "'use strict'; function f(x = 42) {}"),
+            (true, "function f(x, y,) { 'first'; 'use strict'; }"),
+            (true, "function f(x = 1) { ('use strict'); 'use strict'; }"),
+            (true, r"function f(x = 1) { 'use\x20strict' }"),
+            (true, "async function* f({x}, ...[y]) {}"),
+            (true, "({set p(value = 1) {}, get p() {}, m(x,) {}})"),
+            (true, "class C { m([x]) {} }"),
+            (false, "function f(a, b = 1) { 'first'; 'use strict' }"),
+            (false, "function* f(...x) { 'use strict' }"),
+            (false, "(async function ([x]) { 'use strict'; })"),
+            (false, "(x = 0) => { 'use strict' }"),
+            (false, "class C { set x({y}) { 'use strict' } }"),
+            (false, "({set x(a,) {}})"),
+            (false, "({set x() {}})"),
+            (false, "({set x(...a) {}})"),
+            (false, "({get x(a) {}})"),
+            (false, "function f(...a,) {}"),
+            (false, "function f(...a = 1) {}"),
+        ],
+    );
+}
