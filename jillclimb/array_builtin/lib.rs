@@ -1,0 +1,382 @@
+//! Array construction, inspection and indexed search.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use access::Get;
+use array_like::{array_with_prototype, list_capacity};
+use array_species::array_create;
+use binary::to_integer_saturating;
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use heap::{Heap, HeapHost, ObjectKind, index_units};
+use intrinsic::{ArrayMethod, Builtin, Intrinsic};
+use length::{Length, array_length};
+use policy::{Budget, Fault, Resource};
+use primitive::Hint;
+use value::{ObjectId, Value};
+
+const TYPE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
+const RANGE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Range));
+
+type Step = CallStep<Resume>;
+
+/// State across an observable property read or numeric conversion.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Phase);
+
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Prototype,
+    Length(Search, array_length::Resume),
+    Index(Search, Length, primitive::Resume),
+    Element(Cursor),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Method {
+    At,
+    Includes,
+    IndexOf,
+    LastIndexOf,
+}
+
+impl Method {
+    const fn absent(self) -> Step {
+        returned(match self {
+            Self::At => Value::Undefined,
+            Self::Includes => Value::Boolean(false),
+            Self::IndexOf | Self::LastIndexOf => Value::Number(-1.0),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Search {
+    object: ObjectId,
+    method: Method,
+}
+
+impl Search {
+    async fn length<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        call: Call<'_>,
+        step: array_length::Step,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let length = match step {
+            array_length::Step::Length(n) => n,
+            array_length::Step::Invoke(next) => {
+                return Ok(next.map_resume(|next| Resume(Phase::Length(self, next))));
+            }
+        };
+        // at converts its argument even with an empty receiver. The
+        // other searches return before converting fromIndex in that case.
+        if length.get() == 0 && self.method != Method::At {
+            return Ok(self.method.absent());
+        }
+        let index = match self.method {
+            Method::At => call.arg(0),
+            Method::LastIndexOf if call.args.len() < 2 => Value::Number(length.number()),
+            Method::Includes | Method::IndexOf | Method::LastIndexOf => call.arg(1),
+        };
+        let step = pin!(primitive::begin(host, budget, heap, index, Hint::Number)).await?;
+        self.index(host, budget, heap, call, length, step)
+    }
+
+    fn index<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        call: Call<'_>,
+        length: Length,
+        step: CallStep<primitive::Resume>,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            return Ok(step.map_resume(|next| Resume(Phase::Index(self, length, next))));
+        };
+        let Some(number) = coerce::to_number(host, budget, heap, value)? else {
+            return Ok(TYPE_ERROR);
+        };
+        let index = to_integer_saturating(number);
+        let next = match self.method {
+            Method::At => length.relative_index(index),
+            Method::Includes | Method::IndexOf => Some(length.clamped_index(index)),
+            Method::LastIndexOf => length.last_index(index),
+        };
+        Cursor {
+            search: self,
+            length,
+            next,
+        }
+        .scan(host, budget, heap, call.arg(0), None)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cursor {
+    search: Search,
+    length: Length,
+    next: Option<usize>,
+}
+
+impl Cursor {
+    fn scan<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        needle: Value,
+        mut result: Option<Value>,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Search { object, method } = self.search;
+        while let Some(index) = self.next
+            && index < self.length.get()
+        {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let value = if let Some(value) = result.take() {
+                Some(value)
+            } else {
+                let mut digits = [0; 20];
+                let name = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
+                match access::lookup_named(host, budget, heap, object, name)? {
+                    Some(Get::Getter(callee)) => {
+                        return Ok(Step::Call {
+                            callee,
+                            receiver: Value::Object(object),
+                            args: Arguments::None,
+                            resume: Resume(Phase::Element(self)),
+                        });
+                    }
+                    Some(Get::Value(value)) => Some(value),
+                    None => None,
+                }
+            };
+            match method {
+                Method::At => return Ok(returned(value.unwrap_or(Value::Undefined))),
+                Method::Includes => {
+                    if value.unwrap_or(Value::Undefined).same_value_zero(needle) {
+                        return Ok(returned(Value::Boolean(true)));
+                    }
+                }
+                Method::IndexOf | Method::LastIndexOf => {
+                    if value == Some(needle) {
+                        let index = Length::new(index).ok_or(Fault::InvalidState)?;
+                        return Ok(returned(Value::Number(index.number())));
+                    }
+                }
+            }
+            self.next = if method == Method::LastIndexOf {
+                index.checked_sub(1)
+            } else {
+                Some(index.checked_add(1).ok_or(Fault::Overflow)?)
+            };
+        }
+        Ok(method.absent())
+    }
+}
+
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: ArrayMethod,
+    call: Call<'_>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    if call.new_target.is_some() && method != ArrayMethod::Constructor {
+        return Ok(TYPE_ERROR);
+    }
+    let method = match method {
+        ArrayMethod::Constructor => {
+            let prototype = if let Some(target) = call.new_target {
+                match access::named(host, budget, heap, target, &b"prototype".map(u16::from))? {
+                    Get::Value(value) => value,
+                    Get::Getter(callee) => {
+                        return Ok(Step::Call {
+                            callee,
+                            receiver: Value::Object(target),
+                            args: Arguments::None,
+                            resume: Resume(Phase::Prototype),
+                        });
+                    }
+                }
+            } else {
+                Value::Undefined
+            };
+            return pin!(construct(host, budget, heap, call, prototype)).await;
+        }
+        ArrayMethod::IsArray => {
+            let array = if let Value::Object(id) = call.arg(0) {
+                matches!(heap.kind(id)?, ObjectKind::Array { .. })
+            } else {
+                false
+            };
+            return Ok(returned(Value::Boolean(array)));
+        }
+        ArrayMethod::Species => return Ok(returned(call.receiver)),
+        ArrayMethod::Of => {
+            if let Value::Object(id) = call.receiver {
+                let kind = heap.kind(id)?;
+                if kind.is_callable()
+                    && !matches!(kind,ObjectKind::Builtin(f) if !f.is_constructor() || f==Builtin::Array(ArrayMethod::Constructor))
+                    && !matches!(kind, ObjectKind::PromiseFunction(_))
+                {
+                    // TODO(anp) construct the custom receiver once the VM
+                    // exposes guest function constructability.
+                    return Err(Fault::Unsupported);
+                }
+            }
+            let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
+            return pin!(list(host, budget, heap, call, prototype)).await;
+        }
+        ArrayMethod::At => Method::At,
+        ArrayMethod::Includes => Method::Includes,
+        ArrayMethod::IndexOf => Method::IndexOf,
+        ArrayMethod::LastIndexOf => Method::LastIndexOf,
+        // TODO(anp) extend with more intrinsic Array operations.
+        ArrayMethod::From
+        | ArrayMethod::FromAsync
+        | ArrayMethod::Concat
+        | ArrayMethod::CopyWithin
+        | ArrayMethod::Entries
+        | ArrayMethod::Every
+        | ArrayMethod::Fill
+        | ArrayMethod::Filter
+        | ArrayMethod::Find
+        | ArrayMethod::FindIndex
+        | ArrayMethod::FindLast
+        | ArrayMethod::FindLastIndex
+        | ArrayMethod::Flat
+        | ArrayMethod::FlatMap
+        | ArrayMethod::ForEach
+        | ArrayMethod::Join
+        | ArrayMethod::Keys
+        | ArrayMethod::Map
+        | ArrayMethod::Pop
+        | ArrayMethod::Push
+        | ArrayMethod::Reduce
+        | ArrayMethod::ReduceRight
+        | ArrayMethod::Reverse
+        | ArrayMethod::Shift
+        | ArrayMethod::Slice
+        | ArrayMethod::Some
+        | ArrayMethod::Sort
+        | ArrayMethod::Splice
+        | ArrayMethod::ToLocaleString
+        | ArrayMethod::ToReversed
+        | ArrayMethod::ToSorted
+        | ArrayMethod::ToSpliced
+        | ArrayMethod::ToString
+        | ArrayMethod::Unshift
+        | ArrayMethod::Values
+        | ArrayMethod::With
+        | ArrayMethod::Next => return Err(Fault::Unsupported),
+    };
+    let Some(object) = pin!(to_object::to_object(host, budget, heap, call.receiver)).await? else {
+        return Ok(TYPE_ERROR);
+    };
+    let step = pin!(array_length::begin(host, budget, heap, object)).await?;
+    pin!(Search { object, method }.length(host, budget, heap, call, step)).await
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    call: Call<'_>,
+    result: Result<Value, Value>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let value = match result {
+        Ok(value) => value,
+        Err(reason) => {
+            heap.check_value(reason)?;
+            return Ok(Step::Complete(BuiltinStep::Throw(reason)));
+        }
+    };
+    heap.check_value(value)?;
+    match resume.0 {
+        Phase::Prototype => pin!(construct(host, budget, heap, call, value)).await,
+        Phase::Length(search, next) => {
+            let step = pin!(array_length::resume(host, budget, heap, next, Ok(value))).await?;
+            pin!(search.length(host, budget, heap, call, step)).await
+        }
+        Phase::Index(search, length, next) => {
+            let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
+            search.index(host, budget, heap, call, length, step)
+        }
+        Phase::Element(cursor) => cursor.scan(host, budget, heap, call.arg(0), Some(value)),
+    }
+}
+
+async fn construct<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+    prototype: Value,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let prototype = if let Value::Object(id) = prototype {
+        id
+    } else {
+        heap.intrinsic(Intrinsic::ArrayPrototype)?
+    };
+    if let [Value::Number(n)] = call.args {
+        let Some(length) = array_length(*n) else {
+            return Ok(RANGE_ERROR);
+        };
+        let length = usize::try_from(length).map_err(|_| Fault::Overflow)?;
+        return Ok(Step::Complete(
+            pin!(array_create(host, budget, heap, length, Some(prototype))).await?,
+        ));
+    }
+    pin!(list(host, budget, heap, call, prototype)).await
+}
+
+async fn list<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+    prototype: ObjectId,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some((slots, units)) = list_capacity(call.args.len()) else {
+        return Ok(RANGE_ERROR);
+    };
+    heap.reserve(host, budget, slots, units).await?;
+    let mut batch = heap.batch();
+    let id = array_with_prototype(host, budget, &mut batch, call.args, prototype)?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(returned(Value::Object(id)))
+}
+
+const fn returned(value: Value) -> Step {
+    Step::Complete(BuiltinStep::Return(value))
+}
