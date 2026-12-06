@@ -12,8 +12,9 @@ use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
 use jillclimb::{
-    CacheError, CompileError, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy,
-    Pristine, Program, Realm, Resource, SnapshotError, Value, compile, export_cache, import_cache,
+    CacheError, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault,
+    Host, HostBinding, OwnValue, Policy, Pristine, Program, Realm, Resource, SnapshotError, Value,
+    compile, export_cache, import_cache,
 };
 use snapshot_examples::{Encoding, Output};
 
@@ -385,6 +386,41 @@ fn initial_storage() {
                     .map(|r| r.map(drop))
             },
         );
+    }
+}
+
+/// Installing a host binding can initialize the realm and grow string storage.
+/// A suspended request excludes reentry and a failed one leaks no storage.
+#[test]
+fn installation_storage() {
+    let name = "𝛼".repeat(8192);
+    let key: Vec<_> = name.encode_utf16().collect();
+    let binding = HostBinding::Function {
+        arity: 1,
+        service: ExtensionId::new(3),
+    };
+    for (preset, policy) in presets() {
+        exercise(preset, "install", &["heap_slots", "string_units"], |host| {
+            let realm = Realm::new(host, &policy);
+            let install = async {
+                let parent = pin!(realm.install(None, "hooks", HostBinding::Object)).await?;
+                let id = pin!(realm.install(Some(parent), &name, binding)).await?;
+                let property = realm.inspect_ordinary(parent, &key)?.unwrap();
+                assert_eq!(property.value(), OwnValue::Data(Value::Object(id)));
+                realm.bind_function(id, None)
+            };
+            let busy = || {
+                assert!(matches!(
+                    run(realm.run_next_job()),
+                    Err(ExecutionError::Busy)
+                ))
+            };
+            host.drive(install, busy).map(|r| match r {
+                Ok(()) => Ok(()),
+                Err(ExecutionError::Fault(error)) => Err(error),
+                Err(error) => panic!("{error:?}"),
+            })
+        });
     }
 }
 
