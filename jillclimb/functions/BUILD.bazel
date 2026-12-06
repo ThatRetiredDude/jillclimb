@@ -24,10 +24,11 @@ host_test(
     src = "test.rs",
     deps = [
         ":functions",
-        "//conformance/host",
+        "//jillclimb/bootstrap",
         "//jillclimb/bytecode",
         "//jillclimb/environment",
         "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/programs",

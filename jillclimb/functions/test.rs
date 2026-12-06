@@ -5,8 +5,8 @@ use bytecode::{Function, FunctionId, FunctionKind, Register, Target};
 use environment::{EnvironmentId, Environments};
 use functions::{Closure, Invocation, rest};
 use heap::{Heap, ObjectKind};
-use host::{Local, run};
-use intrinsic::{Intrinsic, WellKnownSymbol};
+use heap_test_host::{Local, ready};
+use intrinsic::Intrinsic;
 use policy::{Budget, Policy};
 use programs::CodeId;
 use property::{Descriptor, Kind};
@@ -31,22 +31,7 @@ const CLOSURE: Closure = Closure {
 
 fn setup() -> (Heap<Local>, Budget) {
     let mut budget = Budget::new(&Policy::default());
-    let mut heap = Heap::new();
-    let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 5;
-    run(heap.reserve(&Local, &mut budget, slots, 0)).unwrap();
-    heap.initialize_roots(&Local, &mut budget).unwrap();
-    for intrinsic in [
-        Intrinsic::ObjectPrototype,
-        Intrinsic::FunctionPrototype,
-        Intrinsic::NumberPrototype,
-        Intrinsic::ArrayPrototype,
-        Intrinsic::Global,
-    ] {
-        let object = heap
-            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
-            .unwrap();
-        heap.install_intrinsic(intrinsic, object).unwrap();
-    }
+    let heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
     (heap, budget)
 }
 
@@ -94,7 +79,7 @@ fn call(callee: ObjectId, receiver: Value) -> Invocation {
 fn constructor_objects() {
     let (mut heap, mut budget) = setup();
     let mut scopes = Environments::new();
-    let f = run(CLOSURE.create(&Local, &mut budget, &mut heap, FUNCTION, None)).unwrap();
+    let f = ready(CLOSURE.create(&Local, &mut budget, &mut heap, FUNCTION, None)).unwrap();
     assert_eq!(
         data(&heap, &mut budget, f, "length", false, true),
         Value::Number(1.0)
@@ -114,7 +99,7 @@ fn constructor_objects() {
         new_target: Some(f),
         ..call(f, Value::Null)
     };
-    let cursor = run(CLOSURE.enter(
+    let cursor = ready(CLOSURE.enter(
         &Local,
         &mut budget,
         &mut heap,
@@ -145,9 +130,9 @@ fn constructor_objects() {
         kind: FunctionKind::Arrow,
         ..FUNCTION
     };
-    let g = run(arrow.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+    let g = ready(arrow.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
     assert!(get(&heap, &mut budget, g, "prototype").is_none());
-    let lexical = run(arrow.enter(
+    let lexical = ready(arrow.enter(
         &Local,
         &mut budget,
         &mut heap,
@@ -169,7 +154,7 @@ fn constructor_objects() {
         ..call(g, Value::Null)
     };
     assert!(
-        run(arrow.enter(&Local, &mut budget, &mut heap, &mut scopes, meta, invalid))
+        ready(arrow.enter(&Local, &mut budget, &mut heap, &mut scopes, meta, invalid))
             .unwrap()
             .is_none()
     );
@@ -187,9 +172,9 @@ fn receivers() {
             strict,
             ..FUNCTION
         };
-        let f = run(CLOSURE.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+        let f = ready(CLOSURE.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
         for receiver in [Value::Number(5.0), Value::Null, Value::Undefined] {
-            let cursor = run(CLOSURE.enter(
+            let cursor = ready(CLOSURE.enter(
                 &Local,
                 &mut budget,
                 &mut heap,
@@ -226,7 +211,7 @@ fn receivers() {
 fn rest_array() {
     let (mut heap, mut budget) = setup();
     let args = [Value::Number(1.0), Value::Undefined, Value::Null];
-    let array = run(rest(&Local, &mut budget, &mut heap, &args, 1)).unwrap();
+    let array = ready(rest(&Local, &mut budget, &mut heap, &args, 1)).unwrap();
     assert_eq!(
         heap.kind(array).unwrap(),
         ObjectKind::Array {
@@ -243,7 +228,7 @@ fn rest_array() {
             writable: true
         }
     ));
-    let empty = run(rest(&Local, &mut budget, &mut heap, &args, u32::MAX)).unwrap();
+    let empty = ready(rest(&Local, &mut budget, &mut heap, &args, u32::MAX)).unwrap();
     assert_ne!(array, empty);
     assert_eq!(
         heap.kind(empty).unwrap(),
@@ -252,4 +237,54 @@ fn rest_array() {
             writable: true
         }
     );
+}
+
+/// A base class constructor rejects plain calls before entering its body.
+/// Its own prototype property is fixed while the backlink remains writable.
+#[test]
+fn base_class() {
+    let (mut heap, mut budget) = setup();
+    let mut scopes = Environments::new();
+    let meta = Function {
+        kind: FunctionKind::Class,
+        strict: true,
+        ..FUNCTION
+    };
+    let constructor = ready(CLOSURE.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+    let Value::Object(prototype) = data(&heap, &mut budget, constructor, "prototype", false, false)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        data(&heap, &mut budget, prototype, "constructor", true, true),
+        Value::Object(constructor)
+    );
+    let mut invocation = call(constructor, Value::Undefined);
+    assert!(
+        ready(CLOSURE.enter(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut scopes,
+            meta,
+            invocation
+        ))
+        .unwrap()
+        .is_none()
+    );
+    invocation.new_target = Some(constructor);
+    let cursor = ready(CLOSURE.enter(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut scopes,
+        meta,
+        invocation,
+    ))
+    .unwrap()
+    .unwrap();
+    let Value::Object(instance) = cursor.returned(Value::Undefined) else {
+        panic!()
+    };
+    assert_eq!(heap.prototype(instance).unwrap(), Some(prototype));
 }

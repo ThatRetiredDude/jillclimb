@@ -5,6 +5,7 @@ use std::collections::TryReserveError;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
+use environment::{EnvironmentHost, EnvironmentSlot};
 use heap::{HeapHost, HeapSlot};
 use jobs::{JobHost, JobSlot};
 use json_builtin::{JsonHost, JsonRecord};
@@ -17,6 +18,17 @@ impl Host for Local {
 
     fn cancelled(&self) -> bool {
         false
+    }
+}
+
+impl EnvironmentHost for Local {
+    type EnvironmentBuffer = Vec<EnvironmentSlot>;
+
+    async fn environment_buffer(
+        &self,
+        count: usize,
+    ) -> Result<Self::EnvironmentBuffer, Self::Error> {
+        slots(count)
     }
 }
 

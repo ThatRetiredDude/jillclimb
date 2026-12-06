@@ -108,7 +108,10 @@ impl Closure {
             let descriptor = Descriptor {
                 enumerable: false,
                 configurable: false,
-                ..Descriptor::data(Value::Object(prototype))
+                kind: Kind::Data {
+                    value: Value::Object(prototype),
+                    writable: meta.kind != FunctionKind::Class,
+                },
             };
             define(host, budget, batch, object, "prototype", descriptor)?;
         }
@@ -134,7 +137,9 @@ impl Closure {
             return Err(Fault::InvalidState);
         }
         let constructor = constructable(meta.kind)?;
-        if call.new_target.is_some() && !constructor {
+        if (call.new_target.is_some() && !constructor)
+            || (call.new_target.is_none() && meta.kind == FunctionKind::Class)
+        {
             return Ok(None);
         }
         scopes.reserve(host, budget, 1).await?;
@@ -231,7 +236,7 @@ where
 }
 
 const fn constructable<E>(kind: FunctionKind) -> Result<bool, Fault<E>> {
-    if matches!(kind, FunctionKind::Normal) {
+    if matches!(kind, FunctionKind::Normal | FunctionKind::Class) {
         Ok(true)
     } else if matches!(kind, FunctionKind::Method | FunctionKind::Arrow) {
         Ok(false)
