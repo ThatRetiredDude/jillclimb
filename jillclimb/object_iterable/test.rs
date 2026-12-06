@@ -337,3 +337,44 @@ fn intercepted_entry() {
     assert!(matches!(t.resume(r, Err(Value::Null)),
         CallStep::Complete(BuiltinStep::Throw(error)) if error == entry));
 }
+
+/// Reading an uninitialized namespace export closes the iterator even
+/// when the entry read failed immediately without calling guest code.
+#[test]
+fn uninitialized_entry() {
+    let mut t = Test::new();
+    let ns = ready(t.heap.create_namespace(&Local, &mut t.budget, 0)).unwrap();
+    let name = t.text("1");
+    let mut batch = t.heap.batch();
+    let cell = batch.create_export(&Local, &mut t.budget, 1, None).unwrap();
+    batch.commit();
+    t.heap
+        .prepend_export(
+            &Local,
+            &mut t.budget,
+            ns,
+            name,
+            heap::NamespaceTarget::Cell(cell),
+        )
+        .unwrap();
+    let entry = t
+        .heap
+        .create_object(&Local, &mut t.budget, ObjectKind::Ordinary, Some(ns))
+        .unwrap();
+    t.set(entry, "0", Value::Number(0.0));
+    t.set(t.result, "value", Value::Object(entry));
+    let r = t.begin(ObjectMethod::FromEntries);
+    let r = t.next(r, Ok(Value::Object(t.result)));
+    assert!(matches!(
+        t.resume(r, Err(Value::Null)),
+        CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference))
+    ));
+    t.heap
+        .set_export(&Local, &mut t.budget, cell, Value::Number(4.0))
+        .unwrap();
+    let r = t.begin(ObjectMethod::FromEntries);
+    let r = t.next(r, Ok(Value::Object(t.result)));
+    let object = t.finish(r);
+    let key = PropertyKey::String(t.text("0"));
+    assert_eq!(t.own(object, key), Value::Number(4.0));
+}
