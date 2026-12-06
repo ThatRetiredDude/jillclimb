@@ -1,4 +1,4 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//build:rust.bzl", "host_test", "interpreter_library")
 
 interpreter_library(
     name = "lower_function",
@@ -9,5 +9,16 @@ interpreter_library(
         "//jillclimb/lower_core",
         "//jillclimb/policy",
         "//jillclimb/syntax",
+    ],
+)
+
+host_test(
+    name = "lower_function_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+        "//jillclimb/bytecode",
     ],
 )

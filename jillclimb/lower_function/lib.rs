@@ -131,7 +131,7 @@ impl Body {
         }
         pass.emit(Instruction::Return { src: dst })?;
         let mut source = node.span;
-        let mut method = false;
+        let mut kind = function_kind(node.kind, false).ok_or(Fault::InvalidState)?;
         if matches!(
             node.kind,
             Kind::FunctionExpression
@@ -142,11 +142,21 @@ impl Body {
         {
             let parent = pass.node(parent)?;
             if matches!(parent.kind, Kind::Method | Kind::Getter | Kind::Setter) {
-                method = true;
+                kind = function_kind(node.kind, true).ok_or(Fault::InvalidState)?;
                 source = parent.span;
+            } else if parent.kind == Kind::Constructor {
+                // A constructor's [[SourceText]] includes the whole class.
+                let body = pass.node(parent.parent.ok_or(Fault::InvalidState)?)?;
+                let class = pass.node(body.parent.ok_or(Fault::InvalidState)?)?;
+                if body.kind != Kind::ClassBody
+                    || !matches!(class.kind, Kind::ClassDeclaration | Kind::ClassExpression)
+                {
+                    return Err(Fault::InvalidState);
+                }
+                kind = FunctionKind::Class;
+                source = class.span;
             }
         }
-        let kind = function_kind(node.kind, method).ok_or(Fault::InvalidState)?;
         pass.end_function(Function {
             kind,
             strict: node.strict,

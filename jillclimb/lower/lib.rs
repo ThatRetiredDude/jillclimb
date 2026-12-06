@@ -63,6 +63,7 @@ impl Default for LowerFrame {
 
 steps! {
     Core(Task),
+    Class(lower_class::Step),
     Expression(lower_expr::Step),
     Function(lower_function::Step),
     Literal(lower_literal::Step),
@@ -135,6 +136,7 @@ where
     scope.start(&mut pass, COMPLETION, *root)?;
     while let Some(LowerFrame { dst, step }) = pass.pop()? {
         match step {
+            Step::Class(step) => lower_class::resume(&mut pass, dst, step)?,
             Step::Member(step) => lower_member::resume(&mut pass, dst, step)?,
             Step::Statement(step) => lower_stmt::resume(&mut pass, dst, step)?,
             Step::Try(step) => lower_try::resume(&mut pass, dst, step)?,
@@ -166,7 +168,9 @@ where
                 Task::Named(id, name) => {
                     let id = pass.ungroup(id)?;
                     let node = pass.take(id)?;
-                    if function_expression(node.kind) {
+                    if matches!(node.kind, Kind::ClassExpression | Kind::ClassDeclaration) {
+                        lower_class::named(&mut pass, dst, node, name)?;
+                    } else if function_expression(node.kind) {
                         lower_function::named(&mut pass, dst, node, name)?;
                     } else {
                         visit(&mut pass, dst, node)?;
@@ -197,6 +201,9 @@ fn visit<H>(
 where
     H: LowerHost,
 {
+    if matches!(node.kind, Kind::ClassDeclaration | Kind::ClassExpression) {
+        return lower_class::start(pass, dst, node);
+    }
     if node.kind == Kind::Block {
         return Scope::Block.start(pass, dst, node);
     }
