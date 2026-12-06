@@ -8,6 +8,7 @@ interpreter_library(
         "//tests/suites:__subpackages__",
     ],
     deps = [
+        "//jillclimb/runtime/environment_schema",
         "//jillclimb/runtime/heap_storage",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",

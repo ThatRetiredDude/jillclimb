@@ -3,9 +3,10 @@
 #![no_std]
 
 use core::future::Future;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU8, NonZeroU32};
 use core::pin::pin;
 
+use jillclimb_environment_schema::Prefix;
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
@@ -1177,9 +1178,17 @@ impl<H: EnvironmentHost> Environments<H> {
         env.slots = Storage::accepted(slots, capacity);
         let mut largest_parameter = 0;
         for _ in 0..len {
-            let tag = input.u8()?;
+            let number = NonZeroU8::new(input.u8()?);
+            let owner = input.u32()?;
+            let prefix = match number {
+                Some(number) => Prefix::Tagged(number),
+                None if input.flag()? => Prefix::Receiver,
+                None => Prefix::Lexical,
+            };
+            let prefix = prefix.upgrade(input.origin(), || input.work(1))?;
+            let tag = prefix.tag();
             if tag == 16 {
-                let realm = RealmId::new(input.u32()?);
+                let realm = RealmId::new(owner);
                 if input.flag()? || realm == RealmId::PRIMARY {
                     return Err(SnapshotError::Invalid);
                 }
@@ -1188,9 +1197,9 @@ impl<H: EnvironmentHost> Environments<H> {
                 env.create_global(host, &mut guard, realm)?;
                 continue;
             }
-            let parent = env.environment(input.u32()?).map_err(SnapshotError::link)?;
+            let parent = env.environment(owner).map_err(SnapshotError::link)?;
             if matches!(tag, 0 | 7 | 8 | 10) {
-                let kind = ScopeKind::read(tag, input, &valid_value, &is_constructor)?;
+                let kind = ScopeKind::read(prefix, input, &valid_value, &is_constructor)?;
                 if let ScopeKind::Function(binding) = kind {
                     if let Some(callee) = binding.callee {
                         SnapshotError::require_link(valid_callee(parent, callee, &binding))?;
@@ -1746,7 +1755,7 @@ pub enum ScopeKind {
 
 impl ScopeKind {
     fn read<H, R>(
-        tag: u8,
+        prefix: Prefix,
         input: &mut Decoder<'_, H, R>,
         valid_value: impl Fn(Value) -> Result<bool, Fault<H::Error>>,
         is_constructor: impl Fn(
@@ -1758,8 +1767,9 @@ impl ScopeKind {
         H: Host,
         R: Reader,
     {
+        let tag = prefix.tag();
         let callee = match tag {
-            0 if !input.flag()? => return Ok(Self::Lexical),
+            0 if prefix == Prefix::Lexical => return Ok(Self::Lexical),
             0 => None,
             7 | 8 | 10 => {
                 let id = ObjectId::new(input.u32()?);
