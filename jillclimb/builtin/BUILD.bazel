@@ -23,7 +23,7 @@ interpreter_library(
         "//jillclimb/locale_builtin",
         "//jillclimb/math_builtin",
         "//jillclimb/number_builtin",
-        "//jillclimb/number_format_builtin",
+        "//jillclimb/number_format_call",
         "//jillclimb/object_builtin",
         "//jillclimb/policy",
         "//jillclimb/reflect_builtin",

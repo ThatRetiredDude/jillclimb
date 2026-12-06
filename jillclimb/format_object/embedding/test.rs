@@ -180,7 +180,60 @@ fn no_ambient_clock() {
     }
 }
 
-/// A large localized range fits the public VM's bounded native stack.
+/// Range calls validate presence before conversion. A Symbol stops at
+/// its endpoint, but checking for `NaN` waits until both conversions finish.
+#[test]
+fn range_conversion_order() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let evaluate = |source: &str| {
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        run(realm.execute(&program))
+    };
+    let source = r"
+        var fmt = Intl.NumberFormat('en', {useGrouping: false});
+        var log = '';
+        var start = {};
+        start[Symbol.toPrimitive] = function(hint) {
+            log = log + hint;
+            return '9007199254740993';
+        };
+        var end = {valueOf: function() { log = log + 'end'; return 2; }};
+        var result = fmt.formatRange(start, end);
+        log === 'numberend' && result === '9007199254740993–2' &&
+            fmt.format(start) === '9007199254740993';
+    ";
+    assert_eq!(evaluate(source).unwrap(), Value::Boolean(true));
+    for (source, kind, log) in [
+        ("fmt.formatRange(start)", ErrorKind::Type, ""),
+        ("fmt.formatRange(Symbol.iterator, end)", ErrorKind::Type, ""),
+        ("fmt.formatRange(NaN, end)", ErrorKind::Range, "end"),
+        (
+            "fmt.formatRangeToParts({valueOf: function() { return undefined; }}, end)",
+            ErrorKind::Range,
+            "end",
+        ),
+    ] {
+        evaluate("log = ''").unwrap();
+        let outcome = evaluate(source);
+        let Err(ExecutionError::Exception(error)) = outcome else {
+            panic!("{source} {outcome:?}")
+        };
+        assert_eq!(realm.error_kind(error).unwrap(), Some(kind), "{source}");
+        assert_eq!(
+            evaluate(&format!("log === '{log}'")).unwrap(),
+            Value::Boolean(true)
+        );
+    }
+    let thrown = evaluate("fmt.formatToParts({valueOf: function() { throw true; }})");
+    assert!(matches!(
+        thrown,
+        Err(ExecutionError::Exception(Value::Boolean(true)))
+    ));
+}
+
+/// A large localized range and nested formatting callbacks fit the
+/// public VM's bounded native stack.
 #[test]
 fn native_stack() {
     thread::Builder::new()
@@ -188,11 +241,19 @@ fn native_stack() {
         .spawn(|| {
             let policy = Policy::permissive();
             let source = r"
-            var fmt = Intl.NumberFormat('en-u-nu-mathbold', {
-                minimumFractionDigits:100, style:'percent', useGrouping:false
-            });
-            fmt.formatRange('1e308', '1.5e308').length === 1649;
-        ";
+                var fmt = Intl.NumberFormat('en-u-nu-mathbold', {
+                    minimumFractionDigits: 100, style: 'percent', useGrouping: false
+                });
+                var inner = Intl.NumberFormat().format;
+                var depth = 0;
+                var item = {valueOf: function() {
+                    depth = depth + 1;
+                    if (depth < 350) return inner(item);
+                    return 1;
+                }};
+                fmt.formatRange('1e308', '1.5e308').length === 1649 &&
+                    inner(item) === '1' && depth === 350;
+            ";
             let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
             let realm = Realm::new(&Local, &policy);
             assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));

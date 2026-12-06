@@ -4,18 +4,16 @@
 
 use core::pin::pin;
 
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_record::{Data, Parts, Size, Source};
-use intrinsic::{Intrinsic, NumberFormatMethod};
 use number_localize::Localized;
-use number_options::Name;
+use number_options::{Name, Resolved};
 use number_parse::Intl;
 use number_round::{Magnitude, WIDTH};
 use number_style::{Grouping, Notation, Options, Precision, Style};
 use number_unit::UNIT_WIDTH;
 use policy::{Budget, Fault, Resource};
-use to_object::get_prototype_from_constructor;
 use value::{BigIntId, ObjectId, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -47,138 +45,23 @@ impl Pattern<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Output {
+#[derive(Clone, Copy, Debug)]
+pub enum Output {
     Text,
     Parts,
 }
 
-/// `NumberFormat` methods use the receiver's internal slots.
-pub async fn call<H>(
+/// Install immutable slots after observing the target prototype and options.
+pub async fn construct<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: NumberFormatMethod,
-    call: Call<'_>,
+    prototype: ObjectId,
+    resolved: Resolved,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
-    if method == NumberFormatMethod::Constructor {
-        return pin!(construct(host, budget, heap, call)).await;
-    }
-    if call.new_target.is_some() {
-        return Ok(TYPE_ERROR);
-    }
-    if method == NumberFormatMethod::SupportedLocalesOf {
-        return pin!(locale_list::supported(
-            host,
-            budget,
-            heap,
-            call.arg(0),
-            call.arg(1)
-        ))
-        .await;
-    }
-    let Value::Object(id) = call.receiver else {
-        return Ok(TYPE_ERROR);
-    };
-    let ObjectKind::NumberFormat {
-        locale, options, ..
-    } = heap.kind(id)?
-    else {
-        return Ok(TYPE_ERROR);
-    };
-    let (end, output) = match method {
-        NumberFormatMethod::ResolvedOptions => {
-            return pin!(resolved(host, budget, heap, locale, options)).await;
-        }
-        NumberFormatMethod::Format => {
-            let function = pin!(format_object::bound(host, budget, heap, id)).await?;
-            return Ok(BuiltinStep::Return(Value::Object(function)));
-        }
-        NumberFormatMethod::FormatToParts => (None, Output::Parts),
-        NumberFormatMethod::FormatRange => (Some(call.arg(1)), Output::Text),
-        NumberFormatMethod::FormatRangeToParts => (Some(call.arg(1)), Output::Parts),
-        NumberFormatMethod::Constructor | NumberFormatMethod::SupportedLocalesOf => {
-            return Err(Fault::InvalidState);
-        }
-    };
-    pin!(format(
-        host,
-        budget,
-        heap,
-        options,
-        call.arg(0),
-        end,
-        output
-    ))
-    .await
-}
-
-/// Invoke a cached format function regardless of the caller's receiver.
-pub async fn invoke<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    formatter: ObjectId,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    budget.charge(host, Resource::Fuel, 1)?;
-    if call.new_target.is_some() {
-        return Ok(TYPE_ERROR);
-    }
-    let ObjectKind::NumberFormat { options, .. } = heap.kind(formatter)? else {
-        return Err(Fault::InvalidState);
-    };
-    pin!(format(
-        host,
-        budget,
-        heap,
-        options,
-        call.arg(0),
-        None,
-        Output::Text
-    ))
-    .await
-}
-
-async fn construct<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let target = match call.new_target {
-        Some(id) => id,
-        None => heap.intrinsic(Intrinsic::NumberFormat)?,
-    };
-    let prototype = get_prototype_from_constructor(
-        host,
-        budget,
-        heap,
-        target,
-        Intrinsic::NumberFormatPrototype,
-    )?;
-    let resolved = match pin!(number_options::resolve(
-        host,
-        budget,
-        heap,
-        call.arg(0),
-        call.arg(1)
-    ))
-    .await?
-    {
-        Ok(resolved) => resolved,
-        Err(error) => return Ok(BuiltinStep::Error(error)),
-    };
     heap.reserve(host, budget, 2, resolved.locale.len()).await?;
     let mut batch = heap.batch();
     let locale = batch.intern_str(host, budget, resolved.locale)?;
@@ -226,7 +109,8 @@ where
     .await
 }
 
-async fn format<H>(
+/// Format primitives after both input evaluations and any guest coercion.
+pub async fn format<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
@@ -238,11 +122,6 @@ async fn format<H>(
 where
     H: HeapHost,
 {
-    if let Some(last) = end
-        && (matches!(start, Value::Undefined) || matches!(last, Value::Undefined))
-    {
-        return Ok(TYPE_ERROR);
-    }
     let mut first = [0; WIDTH];
     let mut last = [0; WIDTH];
     let Some(start) = amount(host, budget, heap, start, options, &mut first)? else {
@@ -374,7 +253,8 @@ where
     Ok(BuiltinStep::Return(Value::String(id)))
 }
 
-async fn resolved<H>(
+/// Build a fresh reflection of the formatter's resolved internal slots.
+pub async fn resolved<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,

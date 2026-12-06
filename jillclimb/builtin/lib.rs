@@ -54,6 +54,7 @@ enum Next {
     HasInstance(instanceof::Resume),
     Locale(locale_builtin::Resume),
     Math(math_builtin::Resume),
+    NumberFormat(number_format_call::Resume),
     Object(object_builtin::Resume),
     Reflect(reflect_builtin::Resume),
     String(string_call::Resume),
@@ -175,6 +176,12 @@ where
     if let Builtin::Math(method) = builtin {
         return invoke!(Math, math_builtin::begin(host, budget, heap, method, call));
     }
+    if let Builtin::NumberFormat(method) = builtin {
+        return invoke!(
+            NumberFormat,
+            number_format_call::begin(host, budget, heap, method, call)
+        );
+    }
     if let Builtin::Object(method) = builtin {
         return invoke!(
             Object,
@@ -261,6 +268,10 @@ where
             Math,
             math_builtin::resume(host, budget, heap, next, call, result)
         ),
+        Next::NumberFormat(next) => invoke!(
+            NumberFormat,
+            number_format_call::resume(host, budget, heap, next, call, result)
+        ),
         Next::Object(next) => invoke!(
             Object,
             object_builtin::resume(host, budget, heap, next, call, result)
@@ -285,20 +296,20 @@ where
 {
     check_call(host, budget, heap, call)?;
     let kind = heap.kind(formatter)?;
-    let outcome = if matches!(kind, ObjectKind::NumberFormat { .. }) {
-        pin!(number_format_builtin::invoke(
+    if matches!(kind, ObjectKind::NumberFormat { .. }) {
+        return invoke!(
+            NumberFormat,
+            number_format_call::invoke(host, budget, heap, formatter, call)
+        );
+    }
+    if matches!(kind, ObjectKind::DateTimeFormat { .. }) {
+        let outcome = pin!(date_format_builtin::invoke(
             host, budget, heap, formatter, call
         ))
-        .await?
-    } else if matches!(kind, ObjectKind::DateTimeFormat { .. }) {
-        pin!(date_format_builtin::invoke(
-            host, budget, heap, formatter, call
-        ))
-        .await?
-    } else {
-        return Err(Fault::InvalidState);
-    };
-    Ok(CallStep::Complete(outcome))
+        .await?;
+        return Ok(CallStep::Complete(outcome));
+    }
+    Err(Fault::InvalidState)
 }
 
 /// Validate all incoming handles before a built-in can grow the heap.
@@ -339,12 +350,6 @@ where
     // IntoFuture temporaries would otherwise reserve stack space for every arm.
     if let Builtin::Intl(method) = builtin {
         return pin!(intl_builtin::call(host, budget, heap, method, call)).await;
-    }
-    if let Builtin::NumberFormat(method) = builtin {
-        return pin!(number_format_builtin::call(
-            host, budget, heap, method, call
-        ))
-        .await;
     }
     if let Builtin::DateTimeFormat(method) = builtin {
         return pin!(date_format_builtin::call(host, budget, heap, method, call)).await;

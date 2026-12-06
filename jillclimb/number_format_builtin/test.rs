@@ -2,12 +2,12 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, NumberFormatMethod as Method, WellKnownSymbol};
 use policy::{Budget, Policy};
-use property::Descriptor;
+use property::{Change, Descriptor, Partial};
 use value::{ObjectId, PropertyKey, Value};
 
 struct Realm {
@@ -82,14 +82,16 @@ impl Realm {
             args,
             new_target: None,
         };
-        ready(number_format_builtin::call(
-            &Local,
-            &mut self.budget,
-            &mut self.heap,
-            method,
-            call,
-        ))
-        .unwrap()
+        complete(
+            ready(number_format_call::begin(
+                &Local,
+                &mut self.budget,
+                &mut self.heap,
+                method,
+                call,
+            ))
+            .unwrap(),
+        )
     }
 
     fn formatter(&mut self, fields: &[(&str, &str)]) -> Value {
@@ -116,14 +118,109 @@ impl Realm {
             args,
             new_target: None,
         };
-        ready(number_format_builtin::invoke(
+        complete(
+            ready(number_format_call::invoke(
+                &Local,
+                &mut self.budget,
+                &mut self.heap,
+                id(formatter),
+                call,
+            ))
+            .unwrap(),
+        )
+    }
+}
+
+fn complete(step: CallStep<number_format_call::Resume>) -> BuiltinStep {
+    let CallStep::Complete(value) = step else {
+        panic!("{step:?}")
+    };
+    value
+}
+
+/// A derived constructor's prototype is obtained before locale validation.
+/// A thrown getter prevents construction and preserves the thrown value.
+#[test]
+fn derived_prototype() {
+    let mut js = Realm::new();
+    let getter = js.heap.intrinsic(Intrinsic::NumberFormat).unwrap();
+    let kind = js.heap.kind(getter).unwrap();
+    ready(js.heap.reserve(&Local, &mut js.budget, 3, 9)).unwrap();
+    let target = js
+        .heap
+        .create_object(&Local, &mut js.budget, kind, None)
+        .unwrap();
+    let key = js
+        .heap
+        .intern_str(&Local, &mut js.budget, "prototype")
+        .unwrap();
+    let desc = Partial {
+        change: Change::Accessor {
+            get: Some(Some(getter)),
+            set: None,
+        },
+        ..Partial::default()
+    };
+    assert!(
+        js.heap
+            .define(
+                &Local,
+                &mut js.budget,
+                target,
+                PropertyKey::String(key),
+                desc
+            )
+            .unwrap()
+    );
+    let invalid = js.text("bad_tag");
+    for locales in [invalid, Value::Undefined] {
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: Some(target),
+            args: &[locales],
+        };
+        let step = ready(number_format_call::begin(
             &Local,
-            &mut self.budget,
-            &mut self.heap,
-            id(formatter),
+            &mut js.budget,
+            &mut js.heap,
+            Method::Constructor,
             call,
         ))
-        .unwrap()
+        .unwrap();
+        let CallStep::Call {
+            callee,
+            receiver,
+            resume,
+            ..
+        } = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, getter);
+        assert_eq!(receiver, Value::Object(target));
+        let mut finish = |reply| {
+            complete(
+                ready(number_format_call::resume(
+                    &Local,
+                    &mut js.budget,
+                    &mut js.heap,
+                    resume,
+                    call,
+                    reply,
+                ))
+                .unwrap(),
+            )
+        };
+        assert_eq!(finish(Err(Value::Null)), BuiltinStep::Throw(Value::Null));
+        let outcome = finish(Ok(Value::Object(target)));
+        if locales == invalid {
+            assert_eq!(outcome, BuiltinStep::Error(ErrorKind::Range));
+        } else {
+            assert_eq!(
+                js.heap.prototype(id(output(outcome))).unwrap(),
+                Some(target)
+            );
+        }
     }
 }
 
