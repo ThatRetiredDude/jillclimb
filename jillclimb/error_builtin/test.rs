@@ -10,7 +10,7 @@ use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, ErrorMethod, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Policy};
 use property::{Descriptor, Kind};
-use value::{ObjectId, PropertyKey, Value};
+use value::{BigIntId, ObjectId, PropertyKey, Value};
 
 struct Realm {
     heap: Heap<Local>,
@@ -291,4 +291,40 @@ fn ordered_getters() {
     );
     let result = returned(r.resume(next, call, Ok(Value::Number(3.0))));
     assert_eq!(r.text(result), &b"true: 3".map(u16::from));
+}
+
+/// Formatting an integer message uses the original method without
+/// consulting a replaced public property or passing a radix.
+#[test]
+fn integer_message() {
+    let mut r = Realm::new();
+    let prototype = r.heap.intrinsic(Intrinsic::BigIntPrototype).unwrap();
+    r.data(prototype, "toString", Value::Null);
+    let integer = Value::BigInt(BigIntId::new(1));
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[integer],
+    };
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = r.begin(ErrorMethod::Constructor, call)
+    else {
+        panic!("no integer conversion")
+    };
+    assert_eq!(callee, r.heap.intrinsic(Intrinsic::BigIntToString).unwrap());
+    assert_eq!(receiver, integer);
+    assert!(args.as_ref().is_empty());
+    let text = Value::String(
+        r.heap
+            .intern_str(&Local, &mut r.budget, "9007199254740993")
+            .unwrap(),
+    );
+    let Value::Object(id) = returned(r.resume(resume, call, Ok(text))) else {
+        panic!("no error")
+    };
+    assert_eq!(r.own(id, "message"), Some(text));
 }

@@ -11,7 +11,6 @@ use error_object::Details;
 use heap::{Heap, HeapHost, ObjectKind, Strings};
 use intrinsic::{Builtin, ErrorMethod, Role};
 use policy::{Budget, Fault, Resource};
-use primitive::Hint;
 use value::{ObjectId, StringId, Value};
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -23,7 +22,7 @@ pub struct Resume(Next);
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Getter(Read),
-    Convert(AfterText, primitive::Resume),
+    Convert(AfterText, text_primitive::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,7 +125,7 @@ impl AfterText {
 
 enum Work {
     Read(ObjectId, Read),
-    Text(Value, AfterText, Option<primitive::Resume>),
+    Text(Value, AfterText, Option<text_primitive::Resume>),
     Create(ObjectId, Option<Value>, Details),
     Render(Option<Value>, Option<Value>),
 }
@@ -235,9 +234,16 @@ where
             Work::Text(Value::Undefined, then, None) => then.received(call, None),
             Work::Text(value, then, previous) => {
                 let step = if let Some(previous) = previous {
-                    pin!(primitive::resume(host, budget, heap, previous, Ok(value))).await?
+                    pin!(text_primitive::resume(
+                        host,
+                        budget,
+                        heap,
+                        previous,
+                        Ok(value)
+                    ))
+                    .await?
                 } else {
-                    pin!(primitive::begin(host, budget, heap, value, Hint::String)).await?
+                    pin!(text_primitive::begin(host, budget, heap, value)).await?
                 };
                 let CallStep::Complete(BuiltinStep::Return(value)) = step else {
                     return Ok(step.map_resume(|next| Resume(Next::Convert(then, next))));
