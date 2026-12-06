@@ -9,6 +9,7 @@ _DEPS = [
     "//jillclimb/intrinsic",
     "//jillclimb/policy",
     "//jillclimb/typed_array",
+    "//jillclimb/typed_index",
     "//jillclimb/value",
     "//jillclimb/view_access",
 ]
@@ -22,6 +23,7 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/length",
         "//jillclimb/to_object",
+        "//jillclimb/typed_create",
     ],
 )
 
@@ -31,7 +33,9 @@ host_test(
     src = "test.rs",
     deps = _DEPS + [
         ":view_builtin",
+        "//jillclimb/array_like",
         "//jillclimb/bootstrap",
         "//jillclimb/heap_test_host",
+        "//jillclimb/property",
     ],
 )

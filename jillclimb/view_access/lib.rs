@@ -70,6 +70,14 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         index: Index,
     ) -> Result<Option<Value>, Fault<H::Error>> {
         self.budget.charge(self.host, Resource::Fuel, 1)?;
+        let Some(numeric) = self.read(object, index)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.value(numeric).await?))
+    }
+
+    /// Retrieve one element after the caller meters an indexed operation.
+    pub fn read(&self, object: ObjectId, index: Index) -> Result<Option<Numeric>, Fault<H::Error>> {
         let indexed = self.indexed(object)?;
         let Some(range) = indexed.range(index) else {
             return Ok(None);
@@ -81,7 +89,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
             .element()
             .get(raw, ORDER)
             .map_err(|_| Fault::InvalidState)?;
-        Ok(Some(self.value(value).await?))
+        Ok(Some(value))
     }
 
     /// Direct receiver [[Set]] coerces even when the element does not exist.

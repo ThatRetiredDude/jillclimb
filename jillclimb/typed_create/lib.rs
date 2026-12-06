@@ -1,0 +1,404 @@
+//! Construction of integer-indexed views and their backing buffers.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use access::Get;
+use bigint_store::{BigIntHost, BigInts};
+use binary::ElementType;
+use buffer_builtin::{Failure, Inputs};
+use buffers::BufferHost;
+use call::{Call, ErrorKind};
+use heap::{HeapHost, ObjectKind, index_units};
+use intrinsic::{ArrayMethod, Builtin, Intrinsic, Role, TypedArrayMethod, WellKnownSymbol};
+use length::Length;
+use policy::{Fault, Resource};
+use to_object::get_prototype_from_constructor;
+use typed_array::{Buffer, TypedArray};
+use value::{ObjectId, PropertyKey, Value};
+use view_access::{Indexed, ORDER, Views, numeric};
+
+/// Both directions of ECMA-262 Table 71.
+macro_rules! names {
+    ($($element:ident => $constructor:ident),+ $(,)?) => {
+        pub const fn constructor(element: ElementType) -> Builtin {
+            Builtin::TypedArray(match element {
+                $(ElementType::$element => TypedArrayMethod::$constructor,)+
+            })
+        }
+
+        pub const fn element(method: TypedArrayMethod) -> Option<ElementType> {
+            $(if matches!(method, TypedArrayMethod::$constructor) {
+                return Some(ElementType::$element);
+            })+
+            None
+        }
+    }
+}
+
+pub enum Creation<'a> {
+    Alias {
+        prototype: ObjectId,
+        buffer: ObjectId,
+        view: TypedArray,
+    },
+    Allocate {
+        prototype: ObjectId,
+        element: ElementType,
+        length: usize,
+        source: Source<'a>,
+    },
+}
+
+impl Creation<'_> {
+    /// Reserve data and both heap objects before publishing either identity.
+    /// No partially initialized element is reachable when conversion fails.
+    pub async fn finish<H>(self, state: &mut Views<'_, H>) -> Result<ObjectId, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let host = state.host;
+        let (prototype, element, length, source) = match self {
+            Self::Alias {
+                prototype,
+                buffer,
+                view,
+            } => {
+                state.heap.reserve(host, state.budget, 1, 0).await?;
+                let kind = ObjectKind::TypedArray { buffer, view };
+                return Ok(state
+                    .heap
+                    .create_object(host, state.budget, kind, Some(prototype))?);
+            }
+            Self::Allocate {
+                prototype,
+                element,
+                length,
+                source,
+            } => (prototype, element, length, source),
+        };
+        let bytes = length.checked_mul(element.size()).ok_or(Fault::Overflow)?;
+        let shape = Buffer::new(bytes, None)?;
+        let view = TypedArray::new(element, shape, 0, Some(length))?;
+        let base = state.heap.intrinsic(Intrinsic::ArrayBufferPrototype)?;
+        let pending = state.buffers.prepare(host, state.budget, shape).await?;
+        let mut pending = pending.initialize(|buffers, bytes, budget| {
+            let mut input = Inputs {
+                host,
+                budget,
+                heap: state.heap,
+                buffers,
+            };
+            source.initialize(&mut input, state.integers, element, bytes)
+        })?;
+        state.heap.reserve(host, pending.budget(), 2, 0).await?;
+        let mut batch = state.heap.batch();
+        let kind = ObjectKind::ArrayBuffer(pending.id());
+        let buffer = batch.create_object(host, pending.budget(), kind, Some(base))?;
+        let kind = ObjectKind::TypedArray { buffer, view };
+        let object = batch.create_object(host, pending.budget(), kind, Some(prototype))?;
+        pending.commit()?;
+        batch.commit();
+        Ok(object)
+    }
+}
+
+pub enum Source<'a> {
+    Zeros,
+    Copy(Indexed),
+    Iterated(Indexed),
+    Object(ObjectId),
+    List(&'a [Value]),
+}
+
+impl Source<'_> {
+    fn initialize<H>(
+        &self,
+        input: &mut Inputs<'_, H>,
+        integers: &BigInts<H>,
+        element: ElementType,
+        bytes: &mut [u8],
+    ) -> Result<(), Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        if matches!(self, Self::Zeros) {
+            return Ok(());
+        }
+        for (k, out) in bytes.chunks_exact_mut(element.size()).enumerate() {
+            input.budget.charge(input.host, Resource::Fuel, 1)?;
+            let value = match *self {
+                Self::Copy(indexed) | Self::Iterated(indexed) => {
+                    let shape = indexed.backing.shape;
+                    let src_type = indexed.view.element();
+                    let range = indexed.view.index(shape, k).ok_or(Fault::InvalidState)?;
+                    let raw = input
+                        .buffers
+                        .get(indexed.backing.id)?
+                        .1
+                        .get(range)
+                        .ok_or(Fault::Capacity)?;
+                    if matches!(self, Self::Copy(_)) && src_type == element {
+                        // Both slices are one complete element. Preserve raw NaN payloads.
+                        if raw.len() != out.len() {
+                            return Err(Fault::InvalidState.into());
+                        }
+                        out.copy_from_slice(raw);
+                        continue;
+                    }
+                    src_type.get(raw, ORDER).map_err(|_| Fault::InvalidState)?
+                }
+                Self::Object(object) => {
+                    let value = item(input, object, k)?;
+                    numeric(
+                        input.host,
+                        input.budget,
+                        input.heap,
+                        integers,
+                        element,
+                        value,
+                    )?
+                }
+                Self::List(values) => {
+                    let value = *values.get(k).ok_or(Fault::InvalidState)?;
+                    numeric(
+                        input.host,
+                        input.budget,
+                        input.heap,
+                        integers,
+                        element,
+                        value,
+                    )?
+                }
+                Self::Zeros => return Err(Fault::InvalidState.into()),
+            };
+            element
+                .set(out, ORDER, value)
+                .map_err(|_| Fault::InvalidState)?;
+        }
+        Ok(())
+    }
+}
+
+names! {
+    Int8 => Int8Array,
+    Uint8 => Uint8Array,
+    Uint8Clamped => Uint8ClampedArray,
+    Int16 => Int16Array,
+    Uint16 => Uint16Array,
+    Int32 => Int32Array,
+    Uint32 => Uint32Array,
+    BigInt64 => BigInt64Array,
+    BigUint64 => BigUint64Array,
+    Float16 => Float16Array,
+    Float32 => Float32Array,
+    Float64 => Float64Array,
+}
+
+pub fn construct<'a, H>(
+    state: &mut Views<'_, H>,
+    element: ElementType,
+    call: Call<'a>,
+) -> Result<Creation<'a>, Failure<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    let target = call.new_target.ok_or(Failure::Guest(ErrorKind::Type))?;
+    let Role::Constructor { prototype, .. } = constructor(element).definition().role else {
+        return Err(Fault::InvalidState.into());
+    };
+    let Value::Object(object) = call.arg(0) else {
+        let length = state.inputs().index(call.arg(0))?;
+        let prototype = get_prototype_from_constructor(
+            state.host,
+            state.budget,
+            state.heap,
+            target,
+            prototype,
+        )?;
+        return Ok(Creation::Allocate {
+            prototype,
+            element,
+            length,
+            source: Source::Zeros,
+        });
+    };
+    let prototype =
+        get_prototype_from_constructor(state.host, state.budget, state.heap, target, prototype)?;
+    let kind = state.heap.kind(object)?;
+    if matches!(kind, ObjectKind::ArrayBuffer(_)) {
+        let mut input = state.inputs();
+        let offset = input.index(call.arg(1))?;
+        if !offset.is_multiple_of(element.size()) {
+            return Err(Failure::Guest(ErrorKind::Range));
+        }
+        let length = input.optional_index(call.arg(2))?;
+        let shape = input.buffer(Value::Object(object))?.shape;
+        let view = TypedArray::new(element, shape, offset, length)?;
+        return Ok(Creation::Alias {
+            prototype,
+            buffer: object,
+            view,
+        });
+    }
+    let (length, source) = if matches!(kind, ObjectKind::TypedArray { .. }) {
+        let indexed = state.indexed(object)?;
+        indexed.view.bounds(indexed.backing.shape)?;
+        if indexed.view.element().is_bigint() != element.is_bigint() {
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
+        (
+            indexed.view.length(indexed.backing.shape),
+            Source::Copy(indexed),
+        )
+    } else {
+        elements(state, object, element)?
+    };
+    Ok(Creation::Allocate {
+        prototype,
+        element,
+        length,
+        source,
+    })
+}
+
+pub fn factory<'a, H>(
+    state: &mut Views<'_, H>,
+    method: TypedArrayMethod,
+    call: Call<'a>,
+) -> Result<Creation<'a>, Failure<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    let Value::Object(target) = call.receiver else {
+        return Err(Failure::Guest(ErrorKind::Type));
+    };
+    let kind = state.heap.kind(target)?;
+    let ObjectKind::Builtin(Builtin::TypedArray(concrete)) = kind else {
+        if !kind.is_callable() || matches!(kind,ObjectKind::Builtin(b) if !b.is_constructor()) {
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
+        // TODO(anp) forward a custom constructor and validate the returned view.
+        return Err(Fault::Unsupported.into());
+    };
+    let element = element(concrete).ok_or(Failure::Guest(ErrorKind::Type))?;
+    let (length, source) = if method == TypedArrayMethod::Of {
+        (call.args.len(), Source::List(call.args))
+    } else {
+        let mapper = call.arg(1);
+        if !matches!(mapper, Value::Undefined) {
+            if !matches!(mapper,Value::Object(mapper) if state.heap.kind(mapper)?.is_callable()) {
+                return Err(Failure::Guest(ErrorKind::Type));
+            }
+            // TODO(anp) resume each mapper invocation in an interpreter frame.
+            return Err(Fault::Unsupported.into());
+        }
+        let value = call.arg(0);
+        let Value::Object(object) = value else {
+            if matches!(value, Value::Null | Value::Undefined) {
+                return Err(Failure::Guest(ErrorKind::Type));
+            }
+            // TODO(anp) box primitives before reading their iterator or length.
+            return Err(Fault::Unsupported.into());
+        };
+        elements(state, object, element)?
+    };
+    let Role::Constructor { prototype, .. } = constructor(element).definition().role else {
+        return Err(Fault::InvalidState.into());
+    };
+    let prototype =
+        get_prototype_from_constructor(state.host, state.budget, state.heap, target, prototype)?;
+    Ok(Creation::Allocate {
+        prototype,
+        element,
+        length,
+        source,
+    })
+}
+
+fn elements<'a, H>(
+    state: &mut Views<'_, H>,
+    object: ObjectId,
+    element: ElementType,
+) -> Result<(usize, Source<'a>), Failure<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    let key = PropertyKey::Symbol(state.heap.well_known(WellKnownSymbol::Iterator)?);
+    let Get::Value(iterator) = access::get(state.host, state.budget, state.heap, object, key)?
+    else {
+        return Err(Fault::Unsupported.into());
+    };
+    let iterated = !matches!(iterator, Value::Null | Value::Undefined);
+    if iterated {
+        let Value::Object(id) = iterator else {
+            return Err(Failure::Guest(ErrorKind::Type));
+        };
+        let kind = state.heap.kind(id)?;
+        if !kind.is_callable() {
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
+        let typed = matches!(state.heap.kind(object)?, ObjectKind::TypedArray { .. });
+        if matches!(
+            kind,
+            ObjectKind::Builtin(Builtin::TypedArray(TypedArrayMethod::Values))
+        ) {
+            if !typed {
+                return Err(Failure::Guest(ErrorKind::Type));
+            }
+        } else if !matches!(
+            kind,
+            ObjectKind::Builtin(Builtin::Array(ArrayMethod::Values))
+        ) {
+            // TODO(anp) collect arbitrary iterators through the VM.
+            return Err(Fault::Unsupported.into());
+        }
+        let prototype = state.heap.intrinsic(Intrinsic::ArrayIteratorPrototype)?;
+        let next = state
+            .inputs()
+            .property(prototype, &b"next".map(u16::from))?;
+        let Value::Object(next) = next else {
+            return Err(Failure::Guest(ErrorKind::Type));
+        };
+        let kind = state.heap.kind(next)?;
+        if !kind.is_callable() {
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
+        if !matches!(kind, ObjectKind::Builtin(Builtin::Array(ArrayMethod::Next))) {
+            return Err(Fault::Unsupported.into());
+        }
+        if typed {
+            let indexed = state.indexed(object)?;
+            indexed.view.bounds(indexed.backing.shape)?;
+            let length = indexed.view.length(indexed.backing.shape);
+            if length != 0 && indexed.view.element().is_bigint() != element.is_bigint() {
+                return Err(Failure::Guest(ErrorKind::Type));
+            }
+            return Ok((length, Source::Iterated(indexed)));
+        }
+    }
+    let mut input = state.inputs();
+    let value = input.property(object, &b"length".map(u16::from))?;
+    let length = Length::from_number(input.number(value)?).get();
+    if iterated {
+        // All iteration precedes coercion. The default iterator is inert
+        // only if every Get can finish without a guest call.
+        for k in 0..length {
+            item(&mut input, object, k)?;
+        }
+    }
+    Ok((length, Source::Object(object)))
+}
+
+pub fn item<H>(
+    input: &mut Inputs<'_, H>,
+    object: ObjectId,
+    k: usize,
+) -> Result<Value, Fault<H::Error>>
+where
+    H: HeapHost + BufferHost,
+{
+    input.budget.charge(input.host, Resource::Fuel, 1)?;
+    let mut digits = [0; 20];
+    let key = index_units(k, &mut digits).ok_or(Fault::Overflow)?;
+    input.property(object, key)
+}

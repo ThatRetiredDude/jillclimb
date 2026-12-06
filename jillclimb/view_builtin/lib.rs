@@ -8,15 +8,19 @@ use buffer_builtin::Failure;
 use buffers::{BufferHost, Buffers};
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{Builtin, DataViewMethod, Intrinsic};
+use intrinsic::{Builtin, DataViewMethod, Intrinsic, TypedArrayMethod};
 use length::Length;
 use policy::{Budget, Fault, Resource};
 use to_object::get_prototype_from_constructor;
 use typed_array::DataView;
+use typed_create::Creation;
+use typed_index::Index;
 use value::{ObjectId, Value};
 use view_access::Views;
 
-enum Action {
+enum Action<'a> {
+    Name(&'static str),
+    Typed(Creation<'a>),
     Return(Value),
     Read(Numeric),
     Create {
@@ -47,13 +51,24 @@ where
         buffers,
         integers,
     };
-    let Builtin::DataView(method) = method else {
-        // TODO(anp) route concrete typed array methods here.
-        return Err(Fault::Unsupported);
+    let action = if let Builtin::DataView(method) = method {
+        data_view(&mut state, method, call)
+    } else if let Builtin::TypedArray(method) = method {
+        typed(&mut state, method, call)
+    } else {
+        return Err(Fault::InvalidState);
     };
-    let value = match data_view(&mut state, method, call) {
+    let value = match action {
         Err(error) => return error.completion(),
         Ok(Action::Return(value)) => value,
+        Ok(Action::Name(name)) => {
+            let id = coerce::ascii_string(host, state.budget, state.heap, name.as_bytes()).await?;
+            Value::String(id)
+        }
+        Ok(Action::Typed(plan)) => match plan.finish(&mut state).await {
+            Ok(object) => Value::Object(object),
+            Err(error) => return error.completion(),
+        },
         Ok(Action::Read(numeric)) => state.value(numeric).await?,
         Ok(Action::Create {
             prototype,
@@ -77,7 +92,7 @@ fn data_view<H>(
     state: &mut Views<'_, H>,
     method: DataViewMethod,
     call: Call<'_>,
-) -> Result<Action, Failure<H::Error>>
+) -> Result<Action<'static>, Failure<H::Error>>
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
@@ -187,4 +202,83 @@ where
         let numeric = element.get(bytes, order).map_err(|_| Fault::InvalidState)?;
         Ok(Action::Read(numeric))
     }
+}
+
+fn typed<'a, H>(
+    state: &mut Views<'_, H>,
+    method: TypedArrayMethod,
+    call: Call<'a>,
+) -> Result<Action<'a>, Failure<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    if let Some(element) = typed_create::element(method) {
+        return Ok(Action::Typed(typed_create::construct(
+            state, element, call,
+        )?));
+    }
+    if call.new_target.is_some() || method == TypedArrayMethod::Constructor {
+        return Err(Failure::Guest(ErrorKind::Type));
+    }
+    if method == TypedArrayMethod::Species {
+        return Ok(Action::Return(call.receiver));
+    }
+    if matches!(method, TypedArrayMethod::From | TypedArrayMethod::Of) {
+        return Ok(Action::Typed(typed_create::factory(state, method, call)?));
+    }
+    if matches!(
+        method,
+        TypedArrayMethod::FromHex | TypedArrayMethod::FromBase64
+    ) {
+        // TODO(anp) route the static Uint8Array codecs.
+        return Err(Fault::Unsupported.into());
+    }
+    if method == TypedArrayMethod::ToStringTag {
+        if let Value::Object(id) = call.receiver
+            && let ObjectKind::TypedArray { view, .. } = state.heap.kind(id)?
+        {
+            let constructor = typed_create::constructor(view.element());
+            return Ok(Action::Name(constructor.definition().name));
+        }
+        return Ok(Action::Return(Value::Undefined));
+    }
+    let Value::Object(object) = call.receiver else {
+        return Err(Failure::Guest(ErrorKind::Type));
+    };
+    if !matches!(state.heap.kind(object)?, ObjectKind::TypedArray { .. }) {
+        return Err(Failure::Guest(ErrorKind::Type));
+    }
+    let indexed = state.indexed(object)?;
+    let shape = indexed.backing.shape;
+    if method == TypedArrayMethod::Buffer {
+        return Ok(Action::Return(Value::Object(indexed.backing.object)));
+    }
+    if matches!(
+        method,
+        TypedArrayMethod::Length | TypedArrayMethod::ByteLength | TypedArrayMethod::ByteOffset
+    ) {
+        let range = indexed.view.bounds(shape).unwrap_or(0..0);
+        let n = if method == TypedArrayMethod::Length {
+            indexed.view.length(shape)
+        } else if method == TypedArrayMethod::ByteLength {
+            range.len()
+        } else {
+            range.start
+        };
+        let value = Length::new(n).ok_or(Fault::Overflow)?.number();
+        return Ok(Action::Return(Value::Number(value)));
+    }
+    if method == TypedArrayMethod::At {
+        indexed.view.bounds(shape)?;
+        let length = Length::new(indexed.view.length(shape)).ok_or(Fault::Overflow)?;
+        let i = state.inputs().integer(call.arg(0))?;
+        if let Some(i) = length.relative_index(i)
+            && let Some(numeric) = state.read(object, Index::At(i))?
+        {
+            return Ok(Action::Read(numeric));
+        }
+        return Ok(Action::Return(Value::Undefined));
+    }
+    // TODO(anp) dispatch remaining prototype methods and guest callbacks.
+    Err(Fault::Unsupported.into())
 }

@@ -8,10 +8,11 @@ use buffers::Buffers;
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::ObjectKind;
 use heap_test_host::{Local, ready};
-use intrinsic::{Builtin, DataViewMethod, Intrinsic};
-use policy::{Budget, Policy};
+use intrinsic::{Builtin, DataViewMethod, Intrinsic, Role, TypedArrayMethod};
+use policy::{Budget, Policy, Resource};
+use property::Partial;
 use typed_array::Buffer;
-use value::{ObjectId, Value};
+use value::{ObjectId, PropertyKey, Value};
 use view_access::Views;
 use view_builtin::call;
 
@@ -246,5 +247,216 @@ fn invalidation_order() {
                 BuiltinStep::Error(ErrorKind::Syntax)
             );
         }
+    });
+}
+
+fn concrete(v: &mut Views<'_, Local>, method: TypedArrayMethod, args: &[Value]) -> BuiltinStep {
+    let method = Builtin::TypedArray(method);
+    let Role::Constructor { function, .. } = method.definition().role else {
+        panic!()
+    };
+    let target = v.heap.intrinsic(function).unwrap();
+    invoke(v, method, Value::Undefined, args, Some(target))
+}
+
+fn typed(
+    v: &mut Views<'_, Local>,
+    method: TypedArrayMethod,
+    receiver: Value,
+    args: &[Value],
+) -> BuiltinStep {
+    invoke(v, Builtin::TypedArray(method), receiver, args, None)
+}
+
+fn array(v: &mut Views<'_, Local>, elements: &[Value]) -> Value {
+    let (slots, units) = array_like::list_capacity(elements.len()).unwrap();
+    ready(v.heap.reserve(&Local, v.budget, slots, units)).unwrap();
+    Value::Object(array_like::array_from_list(&Local, v.budget, v.heap, elements).unwrap())
+}
+
+/// Every concrete constructor uses its own prototype, element width and tag.
+#[test]
+fn all_constructors() {
+    use TypedArrayMethod as T;
+    realm(|mut v, buffer| {
+        let type_error = BuiltinStep::Error(ErrorKind::Type);
+        assert_eq!(concrete(&mut v, T::Constructor, &[]), type_error);
+        assert_eq!(
+            returned(typed(&mut v, T::ToStringTag, buffer, &[])),
+            Value::Undefined
+        );
+        for (method, width) in [
+            (T::Int8Array, 1),
+            (T::Uint8Array, 1),
+            (T::Uint8ClampedArray, 1),
+            (T::Int16Array, 2),
+            (T::Uint16Array, 2),
+            (T::Int32Array, 4),
+            (T::Uint32Array, 4),
+            (T::BigInt64Array, 8),
+            (T::BigUint64Array, 8),
+            (T::Float16Array, 2),
+            (T::Float32Array, 4),
+            (T::Float64Array, 8),
+        ] {
+            assert_eq!(typed(&mut v, method, Value::Undefined, &[]), type_error);
+            let receiver = returned(concrete(&mut v, method, &[Value::Number(3.5)]));
+            let Value::Object(id) = receiver else {
+                panic!()
+            };
+            let definition = Builtin::TypedArray(method).definition();
+            let Role::Constructor { prototype, .. } = definition.role else {
+                panic!()
+            };
+            assert_eq!(
+                v.heap.prototype(id).unwrap(),
+                Some(v.heap.intrinsic(prototype).unwrap())
+            );
+            let Value::String(name) = returned(typed(&mut v, T::ToStringTag, receiver, &[])) else {
+                panic!()
+            };
+            assert_eq!(
+                v.heap.string(name).unwrap(),
+                definition.name.encode_utf16().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                returned(typed(&mut v, T::Length, receiver, &[])),
+                Value::Number(3.0)
+            );
+            assert_eq!(
+                returned(typed(&mut v, T::ByteLength, receiver, &[])),
+                Value::Number(f64::from(3 * width))
+            );
+            assert_eq!(
+                returned(typed(&mut v, T::At, receiver, &[Value::Number(3.0)])),
+                Value::Undefined
+            );
+        }
+    });
+}
+
+/// Constructing from a buffer shares bytes while typed construction copies
+/// just the source interval, including arbitrary floating-point payloads.
+#[test]
+fn sharing_and_copying() {
+    use TypedArrayMethod as T;
+    realm(|mut v, buffer| {
+        let range = BuiltinStep::Error(ErrorKind::Range);
+        let type_error = BuiltinStep::Error(ErrorKind::Type);
+        let source = returned(concrete(
+            &mut v,
+            T::Float32Array,
+            &[buffer, Value::Number(4.0)],
+        ));
+        let backing = v.inputs().buffer(buffer).unwrap();
+        v.buffers.get_mut(backing.id).unwrap().1[4..8]
+            .copy_from_slice(&0xffa5_872cu32.to_le_bytes());
+        assert_eq!(returned(typed(&mut v, T::Buffer, source, &[])), buffer);
+        assert_eq!(
+            returned(typed(&mut v, T::ByteOffset, source, &[])),
+            Value::Number(4.0)
+        );
+        let copy = returned(concrete(&mut v, T::Float32Array, &[source]));
+        let other = returned(typed(&mut v, T::Buffer, copy, &[]));
+        assert_ne!(other, buffer);
+        let saved = v.inputs().buffer(other).unwrap();
+        let raw = v.buffers.get(saved.id).unwrap().1;
+        assert_eq!(raw.len(), 12);
+        assert_eq!(raw[..4], 0xffa5_872cu32.to_le_bytes());
+        let unsigned = returned(concrete(&mut v, T::Uint8Array, &[source]));
+        assert_eq!(
+            returned(typed(&mut v, T::At, unsigned, &[])),
+            Value::Number(0.0)
+        );
+        assert_eq!(concrete(&mut v, T::BigUint64Array, &[unsigned]), type_error);
+        assert_eq!(
+            concrete(&mut v, T::Int32Array, &[buffer, Value::Number(1.0)]),
+            range
+        );
+        ready(v.buffers.resize(
+            &Local,
+            v.budget,
+            backing.id,
+            backing.shape.resized(3).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            returned(typed(&mut v, T::ByteOffset, source, &[])),
+            Value::Number(0.0)
+        );
+        assert_eq!(typed(&mut v, T::At, source, &[]), type_error);
+        assert_eq!(
+            returned(typed(&mut v, T::Length, copy, &[])),
+            Value::Number(3.0)
+        );
+        v.buffers.detach(&Local, v.budget, backing.id).unwrap();
+        assert_eq!(
+            concrete(
+                &mut v,
+                T::Uint8Array,
+                &[buffer, Value::Null, Value::Number(-1.0)]
+            ),
+            range
+        );
+        assert_eq!(concrete(&mut v, T::Uint8Array, &[buffer]), type_error);
+    });
+}
+
+/// Factories honor the iterator protocol and discard every staged element
+/// if a later conversion fails.
+#[test]
+fn factories() {
+    use TypedArrayMethod as T;
+    realm(|mut v, _| {
+        let type_error = BuiltinStep::Error(ErrorKind::Type);
+        let ctor = Value::Object(v.heap.intrinsic(Intrinsic::Uint8ClampedArray).unwrap());
+        let inputs = [
+            Value::Number(-1.0),
+            Value::Number(256.5),
+            Value::Number(3.5),
+        ];
+        let source = array(&mut v, &inputs);
+        for view in [
+            returned(concrete(&mut v, T::Uint8ClampedArray, &[source])),
+            returned(typed(&mut v, T::From, ctor, &[source])),
+            returned(typed(&mut v, T::Of, ctor, &inputs)),
+        ] {
+            for (index, value) in [(0.0, 0.0), (1.0, 255.0), (-1.0, 4.0)] {
+                assert_eq!(
+                    returned(typed(&mut v, T::At, view, &[Value::Number(index)])),
+                    Value::Number(value)
+                );
+            }
+        }
+        let big = Value::Object(v.heap.intrinsic(Intrinsic::BigInt64Array).unwrap());
+        let before = v.budget.used(Resource::MemoryBytes);
+        assert_eq!(
+            typed(&mut v, T::Of, big, &[Value::Boolean(true), Value::Null]),
+            type_error
+        );
+        assert_eq!(v.budget.used(Resource::MemoryBytes), before);
+        assert_eq!(
+            typed(&mut v, T::From, ctor, &[source, Value::Null]),
+            type_error
+        );
+        let iterator = v.heap.intrinsic(Intrinsic::ArrayIteratorPrototype).unwrap();
+        let next = v
+            .heap
+            .find(&Local, v.budget, &b"next".map(u16::from))
+            .unwrap()
+            .unwrap();
+        assert!(
+            v.heap
+                .define(
+                    &Local,
+                    v.budget,
+                    iterator,
+                    PropertyKey::String(next),
+                    Partial::value(Value::Null)
+                )
+                .unwrap()
+        );
+        assert_eq!(typed(&mut v, T::From, ctor, &[source]), type_error);
+        assert_eq!(concrete(&mut v, T::Int8Array, &[source]), type_error);
     });
 }
