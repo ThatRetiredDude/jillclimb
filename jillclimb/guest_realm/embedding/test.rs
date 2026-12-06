@@ -157,6 +157,39 @@ fn crossed_integer_serialization() {
     );
 }
 
+/// Construction falls back to the new target's realm. The first compare
+/// getter owns the cached callable and its errors across all three globals.
+#[test]
+fn crossed_collator() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let realm = host.start(&policy);
+        check(
+            &realm,
+            r"
+            const g = create(), h = create(), proto = Object.getPrototypeOf;
+            const target = h.Function('').bind(null);
+            let trace = '';
+            Object.defineProperty(target, 'prototype', {get(){ trace += 'p'; return 0; }});
+            const options = {get numeric(){ trace += 'n'; return true; }};
+            const c = Reflect.construct(g.Intl.Collator, ['en', options], target);
+            const get = Object.getOwnPropertyDescriptor(Intl.Collator.prototype, 'compare').get;
+            const cmp = get.call(c);
+            const y = {toString(){ trace += 'y'; return '10'; }};
+            const result = cmp('2', y);
+            let correctError = false;
+            try { cmp(Symbol(), y) }
+            catch (e) { correctError = e instanceof TypeError }
+            const record = g.Intl.Collator.prototype.resolvedOptions.call(c);
+            trace === 'pny' && result < 0 && correctError &&
+                proto(c) === h.Intl.Collator.prototype &&
+                cmp === c.compare && proto(cmp) === Function.prototype &&
+                proto(record) === g.Object.prototype && proto(c.resolvedOptions()) === h.Object.prototype
+            ",
+        );
+    }
+}
+
 /// A borrowed formatter and nested JSON calls resume in their own realms
 /// after invoking callbacks whose globals belong to a third realm.
 #[test]
