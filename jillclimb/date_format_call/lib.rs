@@ -5,8 +5,9 @@
 
 use core::pin::pin;
 
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::to_number;
+use constructor_prototype::Step as Prototype;
 use date_locale::Mode;
 use date_operand::{Operand, Selection};
 use date_parts::Request;
@@ -16,7 +17,6 @@ use intrinsic::{DateTimeFormatMethod, Intrinsic};
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
 use temporal_object::Instance;
-use to_object::Prototype;
 use value::{ObjectId, Value};
 
 pub use temporal_object::Class as TemporalClass;
@@ -28,7 +28,7 @@ pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Prototype,
+    Prototype(ObjectId),
     Options(Target, date_locale::Resume),
     Number(Display, primitive::Resume),
 }
@@ -191,20 +191,17 @@ where
             Some(target) => target,
             None => heap.intrinsic(Intrinsic::DateTimeFormat)?,
         };
-        return match to_object::prototype(
+        let prototype = pin!(constructor_prototype::begin(
             host,
             budget,
             heap,
             target,
-            Intrinsic::DateTimeFormatPrototype,
-        )? {
+            Intrinsic::DateTimeFormatPrototype
+        ))
+        .await?;
+        return match prototype {
             Prototype::Ready(id) => pin!(options(host, budget, heap, id, call)).await,
-            Prototype::Getter(callee) => Ok(CallStep::Call {
-                callee,
-                receiver: Value::Object(target),
-                args: Arguments::None,
-                resume: Resume(Next::Prototype),
-            }),
+            Prototype::Invoke(step) => Ok(step.map_resume(|()| Resume(Next::Prototype(target)))),
         };
     }
     if call.new_target.is_some() {
@@ -345,8 +342,18 @@ where
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
     match resume.0 {
-        Next::Prototype => {
-            let id = to_object::prototype_value(heap, value, Intrinsic::DateTimeFormatPrototype)?;
+        Next::Prototype(target) => {
+            let Some(id) = constructor_prototype::finish(
+                host,
+                budget,
+                heap,
+                target,
+                value,
+                Intrinsic::DateTimeFormatPrototype,
+            )?
+            else {
+                return Ok(TYPE);
+            };
             pin!(options(host, budget, heap, id, call)).await
         }
         Next::Options(target, next) => {

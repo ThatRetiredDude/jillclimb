@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/call",
         "//jillclimb/coerce",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/date_builtin",
         "//jillclimb/date_format_builtin",
         "//jillclimb/date_locale",
@@ -20,7 +21,6 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/primitive",
         "//jillclimb/temporal_object",
-        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )
