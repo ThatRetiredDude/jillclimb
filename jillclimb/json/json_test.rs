@@ -4,6 +4,8 @@
 #![cfg(test)]
 
 use std::convert::Infallible;
+use std::error::Error;
+use std::io;
 
 use json::{Kind, Member, ParseError, Record, Text};
 
@@ -200,6 +202,48 @@ fn work_and_storage_are_checked() {
             text.decode(&source, &mut [0; 2], charge()),
             Err(ParseError::Interrupted(stop))
         );
+    }
+}
+
+/// Routine diagnostics never format the interrupting host's payload. The
+/// embedder can still retrieve the original error by type.
+#[test]
+fn diagnostic_sources() {
+    let error = json::measure(&units("null"), || Err(io::Error::other("private"))).unwrap_err();
+    assert_eq!(error.to_string(), "JSON processing interrupted");
+    let cause = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+    assert_eq!(cause.to_string(), "private");
+
+    for (error, message) in [
+        (
+            json::raw(&units("1x"), UNLIMITED).unwrap_err(),
+            "invalid JSON at code unit 1",
+        ),
+        (ParseError::Capacity, "invalid JSON storage capacity"),
+        (ParseError::Overflow, "JSON representation overflow"),
+    ] {
+        assert_eq!(error.to_string(), message);
+        assert!(error.source().is_none());
+    }
+}
+
+/// A changed decoded length rejects even oversized scratch. Only the measured
+/// prefix may be written, and retrying with the original source fills it.
+#[test]
+fn decode_rechecks_length() {
+    let original = units(r#""\u0061b""#);
+    let Kind::String(text) = read(&original).unwrap()[0].kind() else {
+        panic!("expected string")
+    };
+    let mut scratch = [0xffff; 3];
+    for changed in [r#""x""#, r#""xyz""#] {
+        assert_eq!(
+            text.decode(&units(changed), &mut scratch, UNLIMITED),
+            Err(ParseError::Capacity)
+        );
+        assert_eq!(scratch[2], 0xffff);
+        text.decode(&original, &mut scratch, UNLIMITED).unwrap();
+        assert_eq!(scratch, [97, 98, 0xffff]);
     }
 }
 

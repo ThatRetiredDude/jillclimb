@@ -119,13 +119,13 @@ pub enum ParseError<E> {
     Interrupted(E),
 }
 
-impl<E: fmt::Display> fmt::Display for ParseError<E> {
+impl<E> fmt::Display for ParseError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Syntax(at) => write!(f, "invalid JSON at code unit {at}"),
             Self::Capacity => f.write_str("invalid JSON storage capacity"),
             Self::Overflow => f.write_str("JSON representation overflow"),
-            Self::Interrupted(error) => error.fmt(f),
+            Self::Interrupted(_) => f.write_str("JSON processing interrupted"),
         }
     }
 }
