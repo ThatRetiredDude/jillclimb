@@ -13,8 +13,8 @@ use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_shared_lane::Lane;
 use jillclimb_shared_memory::Grant;
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use jillclimb_typed_array::{Buffer, Transfer};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Store, Writer};
+use jillclimb_typed_array::{Buffer, BufferSchema, Transfer};
 
 pub use jillclimb_shared_memory::{
     BindError, BindingError, Block, Resized, SharedError, SharedId, SharedMemory,
@@ -359,6 +359,7 @@ impl<H: BufferHost> Buffers<H> {
     where
         R: Reader,
     {
+        BufferSchema::at(input.origin())?;
         let count = input.size()?;
         let Some(last) = count.checked_sub(1) else {
             return Ok(Self::new());
@@ -371,10 +372,12 @@ impl<H: BufferHost> Buffers<H> {
             .ok_or(Fault::Overflow)?;
         input.require_remaining(headers)?;
         let capacity = count.checked_next_power_of_two().ok_or(Fault::Overflow)?;
-        let bytes = capacity
-            .checked_mul(size_of::<BufferSlot<H::BufferBytes>>())
-            .ok_or(Fault::Overflow)?;
-        input.require_memory(budget, bytes)?;
+        input.require_store::<BufferSlot<H::BufferBytes>>(
+            budget,
+            Store::Buffers,
+            capacity,
+            capacity,
+        )?;
         input.work(capacity)?;
         let (buffer, mut memory) =
             pin!(budget.storage(host, capacity, || host.buffer_slots(capacity))).await?;
@@ -394,7 +397,7 @@ impl<H: BufferHost> Buffers<H> {
                     .checked_add(shape.byte_length())
                     .ok_or(Fault::Overflow)?,
             )?;
-            input.require_memory(&memory, shape.byte_length())?;
+            input.require_bytes(&memory, shape.byte_length(), shape.byte_length())?;
             let mut entry = pin!(Self::allocate(host, &mut memory, shape)).await?;
             for byte in entry.bytes_mut()? {
                 *byte = input.u8()?;
