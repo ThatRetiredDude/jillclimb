@@ -321,3 +321,52 @@ fn nested_mapper() {
          trace===0",
     );
 }
+
+/// Intercepted source reads precede the mapper. The destination's
+/// intercepted writes complete before promise resolution reads then.
+#[test]
+fn intercepted_async_factory() {
+    check(
+        "var ok=false, log='', raw={};
+         var items=new Proxy({}, {get(t,k,r){
+           if(r!==items)throw 1;
+           if(k===Symbol.asyncIterator){log+='A';return null}
+           if(k===Symbol.iterator){log+='I';return null}
+           if(k==='length'){log+='L';return 1}
+           if(k==='0'){log+='G';return Promise.resolve(42)}
+           throw 2
+         }});
+         var dest=new Proxy(raw,{
+           defineProperty(t,k,d){if(k!=='0'||!d.writable)throw 3;
+             log+='D'; t[k]=d.value; return true},
+           set(t,k,v,r){if(k!=='length'||r!==dest)throw 4;
+             log+='S';t[k]=v;return true},
+           get(t,k,r){if(k!=='then'||r!==dest)throw 5;
+             log+='T';return undefined}
+         });
+         function C(n){if(n!==1)throw 6; log+='C';return dest}
+         Array.fromAsync.call(C,items,v=>{log+='M';return v+1}).then(v=>{
+           ok=v===dest && raw[0]===43 && raw.length===1 && log==='AILCGMDST'
+         });
+         log==='AILCG' && !ok",
+    );
+}
+
+/// Rejection by a destination trap closes the iterator and waits
+/// for the close result while preserving the original guest throw.
+#[test]
+fn rejected_trap_awaits_close() {
+    check(
+        "var ok=false, token={}, trace=0;
+         var items={next(){return {value:2}},return(){
+            trace=10*trace+2;
+            return {then(r){trace=10*trace+3;r(0)}}
+         }};
+         items[Symbol.asyncIterator]=function(){return this};
+         function C(){return new Proxy({},{
+             defineProperty(t,k,d){trace=1;throw token}
+         })}
+         Array.fromAsync.call(C,items).then(null,e=>{ok=e===token&&trace===123});
+         !ok && trace===0",
+    );
+}
