@@ -246,15 +246,30 @@ where
                 ArrayIteration::Entry => 2,
             })
         }
+        ObjectKind::Segmenter {
+            granularity,
+            locale,
+        } => {
+            out.u8(18)?;
+            out.u32(granularity.index())?;
+            out.u32(locale.index())
+        }
+        ObjectKind::Segments { segmenter, input } => {
+            out.u8(19)?;
+            out.u32(segmenter.index())?;
+            out.u32(input.index())
+        }
+        ObjectKind::SegmentIterator { segments, index } => {
+            out.u8(20)?;
+            out.u32(segments.index())?;
+            out.size(index)
+        }
+        ObjectKind::RawJson => out.u8(21),
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
         ObjectKind::Function { .. }
         | ObjectKind::BigInt(_)
         | ObjectKind::RegExp { .. }
-        | ObjectKind::Segmenter { .. }
-        | ObjectKind::Segments { .. }
-        | ObjectKind::SegmentIterator { .. }
-        | ObjectKind::RawJson
         | ObjectKind::Arguments { .. }
         | ObjectKind::Promise(_)
         | ObjectKind::PromiseFunction(_) => Err(Fault::Unsupported.into()),
@@ -306,6 +321,19 @@ where
             };
             ObjectKind::ArrayIterator { array, index, kind }
         }
+        18 => ObjectKind::Segmenter {
+            granularity: StringId::new(input.u32()?),
+            locale: StringId::new(input.u32()?),
+        },
+        19 => ObjectKind::Segments {
+            segmenter: ObjectId::new(input.u32()?),
+            input: StringId::new(input.u32()?),
+        },
+        20 => ObjectKind::SegmentIterator {
+            segments: ObjectId::new(input.u32()?),
+            index: input.size()?,
+        },
+        21 => ObjectKind::RawJson,
         _ => return Err(SnapshotError::Invalid),
     };
     Ok(kind)

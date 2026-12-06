@@ -9,6 +9,7 @@ use heap_record::Record;
 use intrinsic::{Builtin, Intrinsic, Role, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use property::{Change, Descriptor, Kind, Partial, array_index};
+use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, ParameterId, PropertyKey, StringId, SymbolId, Value};
 
@@ -1547,18 +1548,92 @@ impl<H: HeapHost> Heap<H> {
                     return Err(SnapshotError::Invalid);
                 }
             }
+            ObjectKind::RawJson => self.check_raw_json(input, object)?,
+            ObjectKind::Segmenter {
+                granularity,
+                locale,
+            } => {
+                if self.string(locale)? != b"en".map(u16::from)
+                    || Granularity::parse(self.string(granularity)?).is_none()
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
+            ObjectKind::Segments {
+                segmenter,
+                input: text,
+            } => {
+                if !matches!(self.kind(segmenter)?, ObjectKind::Segmenter { .. }) {
+                    return Err(SnapshotError::Invalid);
+                }
+                self.string(text)?;
+            }
+            ObjectKind::SegmentIterator { segments, index } => {
+                let ObjectKind::Segments {
+                    segmenter,
+                    input: text,
+                } = self.kind(segments)?
+                else {
+                    return Err(SnapshotError::Invalid);
+                };
+                let ObjectKind::Segmenter { granularity, .. } = self.kind(segmenter)? else {
+                    return Err(SnapshotError::Invalid);
+                };
+                let kind =
+                    Granularity::parse(self.string(granularity)?).ok_or(SnapshotError::Invalid)?;
+                Segments::at_boundary(kind, self.string(text)?, index, || input.work(1))?
+                    .ok_or(SnapshotError::Invalid)?;
+            }
             ObjectKind::Function { .. }
             | ObjectKind::BigInt(_)
             | ObjectKind::RegExp { .. }
-            | ObjectKind::Segmenter { .. }
-            | ObjectKind::Segments { .. }
-            | ObjectKind::SegmentIterator { .. }
-            | ObjectKind::RawJson
             | ObjectKind::Arguments { .. }
             | ObjectKind::Promise(_)
             | ObjectKind::PromiseFunction(_) => return Err(SnapshotError::Invalid),
         }
         Ok(())
+    }
+
+    // JSON.stringify trusts this brand to bypass quoting. The object must
+    // retain its sole immutable property and valid primitive JSON spelling.
+    fn check_raw_json<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        object: Object,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let Entry::Property(Property {
+            key: PropertyKey::String(key),
+            descriptor:
+                Some(Descriptor {
+                    configurable: false,
+                    enumerable: true,
+                    kind:
+                        Kind::Data {
+                            value: Value::String(text),
+                            writable: false,
+                        },
+                }),
+            previous: None,
+            ..
+        }) = self.slot(object.last.ok_or(SnapshotError::Invalid)?)?
+        else {
+            return Err(SnapshotError::Invalid);
+        };
+        if object.extensible
+            || object.prototype.is_some()
+            || self.string(key)? != b"rawJSON".map(u16::from)
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        json::raw(self.string(text)?, || input.work(1)).map_err(|e| match e {
+            json::ParseError::Syntax(_) => SnapshotError::Invalid,
+            json::ParseError::Interrupted(e) => e,
+            json::ParseError::Capacity => Fault::Capacity.into(),
+            json::ParseError::Overflow => Fault::Overflow.into(),
+        })
     }
 
     fn check_property<R>(

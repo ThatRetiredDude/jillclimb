@@ -299,12 +299,137 @@ fn restored_links_and_growth() {
     }
 }
 
+fn check_image(records: &[Record], units: &[u16], valid: bool) {
+    let host = Provider::default();
+    let policy = Policy::permissive();
+    let mut original = Budget::new(&policy);
+    original
+        .charge(
+            &host,
+            Resource::MemoryBytes,
+            records.len() * size_of::<HeapSlot>() + size_of_val(units),
+        )
+        .unwrap();
+    let mut data = Packet::default();
+    let mut out = Encoder::new(&host, &mut data, &original, 1).unwrap();
+    for n in [records.len(), units.len(), records.len(), units.len()] {
+        out.u32(n.try_into().unwrap()).unwrap();
+    }
+    for &unit in units {
+        out.u16(unit).unwrap();
+    }
+    for row in records {
+        row.write(&mut out).unwrap();
+    }
+    let checkpoint = out.finish().unwrap();
+    let mut stream = data.clone();
+    let (mut input, mut budget) =
+        Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+    let result = finish(Heap::read_snapshot(&host, &mut budget, &mut input));
+    if valid {
+        let heap = result.unwrap();
+        input.finish().unwrap();
+        assert_eq!(Packet::capture(&host, &budget, &heap).0.0, data.0);
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            original.used(Resource::MemoryBytes)
+        );
+    } else {
+        assert!(matches!(result, Err(SnapshotError::Invalid)));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+    assert_eq!(host.live.get(), 0);
+}
+
+/// The raw JSON brand must retain the same immutable, validated spelling
+/// trusted by the stringifier even when all quotas are disabled.
+#[test]
+fn validate_raw_json() {
+    let image = |text: &str, extensible, writable, enumerable, configurable, valid| {
+        let units: Vec<_> = "rawJSON"
+            .encode_utf16()
+            .chain(text.encode_utf16())
+            .collect();
+        let records = [
+            Record::String { end: 7 },
+            Record::String {
+                end: units.len().try_into().unwrap(),
+            },
+            Record::Object {
+                kind: ObjectKind::RawJson,
+                prototype: None,
+                extensible,
+            },
+            Record::Property {
+                owner: ObjectId::new(2),
+                key: PropertyKey::String(StringId::new(0)),
+                descriptor: Some(Descriptor {
+                    configurable,
+                    enumerable,
+                    kind: Kind::Data {
+                        writable,
+                        value: Value::String(StringId::new(1)),
+                    },
+                }),
+            },
+        ];
+        check_image(&records, &units, valid);
+    };
+    for text in ["12e999", "null", "true", "false", r#""\ud800""#] {
+        image(text, false, false, true, false, true);
+    }
+    for text in [" {}", "[]", "01", "true ", "900,1", "NaN", "\tfalse", ""] {
+        image(text, false, false, true, false, false);
+    }
+    image("true", true, false, true, false, false);
+    image("true", false, true, true, false, false);
+    image("true", false, false, false, false, false);
+    image("true", false, false, true, true, false);
+}
+
+/// Iterator cursors must reference a real segmenter and land on a boundary
+/// in its original UTF-16 input, including at the end of iteration.
+#[test]
+fn validate_segment_iterator() {
+    let object = |kind| Record::Object {
+        kind,
+        prototype: None,
+        extensible: true,
+    };
+    let units: Vec<_> = "graphemeena\u{301}x".encode_utf16().collect();
+    let image = |locale, granularity, segmenter, index, valid| {
+        let records = [
+            Record::String { end: 8 },
+            Record::String { end: 10 },
+            Record::String { end: 13 },
+            object(ObjectKind::Segmenter {
+                locale: StringId::new(locale),
+                granularity: StringId::new(granularity),
+            }),
+            object(ObjectKind::Segments {
+                segmenter: ObjectId::new(segmenter),
+                input: StringId::new(2),
+            }),
+            object(ObjectKind::SegmentIterator {
+                segments: ObjectId::new(4),
+                index,
+            }),
+        ];
+        check_image(&records, &units, valid);
+    };
+    for i in 0..=4 {
+        image(1, 0, 3, i, matches!(i, 0 | 2 | 3));
+    }
+    image(1, 0, 3, usize::MAX, false);
+    image(1, 0, 4, 0, false);
+    image(0, 0, 3, 0, false);
+    image(1, 1, 3, 0, false);
+}
+
 /// Reject malformed ownership, ranges, registry collisions, aliases to the
 /// wrong kind and cycles even under a fully permissive policy.
 #[test]
 fn hostile_heap_records() {
-    let host = Provider::default();
-    let policy = Policy::permissive();
     let object = |prototype: Option<u32>| Record::Object {
         kind: ObjectKind::Ordinary,
         prototype: prototype.map(ObjectId::new),
@@ -347,31 +472,7 @@ fn hostile_heap_records() {
             extensible: true,
         }],
     ] {
-        let mut original = Budget::new(&policy);
-        original
-            .charge(
-                &host,
-                Resource::MemoryBytes,
-                records.len() * size_of::<HeapSlot>(),
-            )
-            .unwrap();
-        let mut data = Packet::default();
-        let mut out = Encoder::new(&host, &mut data, &original, 1).unwrap();
-        for n in [records.len(), 0, records.len(), 0] {
-            out.u32(n.try_into().unwrap()).unwrap();
-        }
-        for row in records {
-            row.write(&mut out).unwrap();
-        }
-        let checkpoint = out.finish().unwrap();
-        let (mut input, mut budget) =
-            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
-        assert!(matches!(
-            finish(Heap::read_snapshot(&host, &mut budget, &mut input)),
-            Err(SnapshotError::Invalid)
-        ));
-        assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(host.live.get(), 0);
+        check_image(&records, &[], false);
     }
 }
 
