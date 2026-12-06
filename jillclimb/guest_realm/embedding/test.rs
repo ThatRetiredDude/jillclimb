@@ -377,3 +377,31 @@ fn revoked_single_realm() {
     check(&realm, "rejected");
     assert!(!run(realm.run_next_job()).unwrap());
 }
+
+/// Parked Array factories and asynchronous generators retain their
+/// defining intrinsics when the host delivers each job separately.
+#[test]
+fn suspended_native_and_generator() {
+    let host = Services::default();
+    let realm = host.start(&Policy::default());
+    check(
+        &realm,
+        r"
+        let other = create();
+        let gen = other.eval('(async function* () { yield [3] })()');
+        let pending = other.Array.fromAsync(gen);
+        let seen = 0;
+        pending.then(a => {
+            if (a instanceof other.Array && a[0] instanceof other.Array) seen = a[0][0];
+        });
+        pending instanceof other.Promise && seen === 0
+    ",
+    );
+    for _ in 0..16 {
+        if !run(realm.run_next_job()).unwrap() {
+            break;
+        }
+    }
+    assert!(!run(realm.run_next_job()).unwrap());
+    check(&realm, "seen === 3");
+}
