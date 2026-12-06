@@ -24,6 +24,14 @@ impl Host for Local {
     }
 }
 
+impl jillclimb::PatternHost for Local {
+    type PatternBuffer = Vec<jillclimb::PatternSlot>;
+
+    async fn regexp_pattern(&self, slots: usize) -> Result<Self::PatternBuffer, Self::Error> {
+        storage(slots)
+    }
+}
+
 impl ParseHost for Local {
     type ParseNodes = Vec<Node>;
     type ParseFrames = Vec<ParseFrame>;

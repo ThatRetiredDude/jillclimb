@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/parse_literal",
         "//jillclimb/parse_member",
         "//jillclimb/parse_module",
+        "//jillclimb/parse_regexp",
         "//jillclimb/parse_scope",
         "//jillclimb/parse_stmt",
         "//jillclimb/policy",

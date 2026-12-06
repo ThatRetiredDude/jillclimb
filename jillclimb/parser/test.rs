@@ -7,7 +7,7 @@ use std::io;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use parser::{Kind, Node, ParseError, ParseFrame, ParseHost, parse};
+use parser::{Kind, Node, ParseError, ParseFrame, ParseHost, PatternHost, PatternSlot, parse};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 
 #[derive(Default)]
@@ -41,6 +41,13 @@ impl Host for Storage {
 
     fn cancelled(&self) -> bool {
         self.cancelled.get()
+    }
+}
+
+impl PatternHost for Storage {
+    type PatternBuffer = Vec<PatternSlot>;
+    async fn regexp_pattern(&self, slots: usize) -> io::Result<Self::PatternBuffer> {
+        self.slots(slots).await
     }
 }
 
@@ -424,7 +431,7 @@ fn restricted_expressions() {
 /// dropped without leaking reservations or exposing a partial tree.
 #[test]
 fn storage_failures() {
-    let source = "(((((((((3)))))))))";
+    let source = "(((((((((/3/)))))))))";
     for policy in [Policy::default(), Policy::permissive()] {
         let count = Storage::default();
         run(parse(
@@ -435,7 +442,7 @@ fn storage_failures() {
             false,
         ))
         .unwrap();
-        assert!(count.requests.get() >= 4);
+        assert!(count.requests.get() >= 5);
         for fail_at in 1..=count.requests.get() {
             for mode in [Mode::Refuse, Mode::Short, Mode::Suspend] {
                 let host = Storage {
@@ -992,4 +999,42 @@ fn strictness() {
         ))
         .unwrap();
     }
+}
+
+/// A regular expression literal has to satisfy the pattern grammar even in dead code.
+#[test]
+fn regexp_early_errors() {
+    let host = Storage::default();
+    for source in [
+        "if (false) /(/;",
+        "function unused(){ /a/gg; }",
+        "0 && /?/;",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let result = run(parse(&host, &mut budget, source, false, false));
+        assert!(
+            matches!(result,Err(ParseError::Syntax(offset)) if Some(offset)==source.find('/')),
+            "{source}"
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+    let source = "const f = x => x / 2; if (f) /a/g; /b/u;";
+    let tree = run(parse(
+        &host,
+        &mut Budget::new(&Policy::default()),
+        source,
+        false,
+        false,
+    ))
+    .unwrap();
+    let literals = tree
+        .nodes()
+        .unwrap()
+        .iter()
+        .filter(|node| node.kind == Kind::RegExp);
+    assert!(
+        literals
+            .map(|node| node.token.text(source))
+            .eq([Some("/a/g"), Some("/b/u")])
+    );
 }

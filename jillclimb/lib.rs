@@ -17,7 +17,7 @@ pub use environment::{EnvironmentHost, EnvironmentSlot};
 pub use frames::{Frame, FrameHost};
 pub use heap::{HeapHost, HeapSlot};
 pub use lower::{LowerFrame, LowerHost};
-pub use parser::{Kind, Node, ParseFrame, ParseHost, Tree};
+pub use parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Tree};
 pub use policy::{Capability, Fault, Host, Limit, Policy, Resource};
 pub use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 pub use vm::{ExecutionError, Lock, Realm, Runtime};

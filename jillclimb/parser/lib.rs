@@ -9,9 +9,10 @@ use parse_core::{Action, Context, Cursor, Error, Reader, Rule};
 use policy::{Budget, Fault, Host, Reservation, Resource};
 
 pub use parse_core::ParseError;
+pub use parse_regexp::{PatternHost, PatternSlot};
 pub use syntax::{Id, Kind, Node, Span};
 
-pub trait ParseHost: Host {
+pub trait ParseHost: PatternHost {
     type ParseNodes: AsRef<[Node]> + AsMut<[Node]>;
     type ParseFrames: AsRef<[ParseFrame]> + AsMut<[ParseFrame]>;
 
@@ -127,6 +128,7 @@ where
         .await?;
     let mut used = 0;
     let mut depth = 1_usize;
+    let mut patterns = false;
     let context = Context {
         module,
         strict: strict || module,
@@ -143,10 +145,7 @@ where
         )?;
         let context = frame.context;
         if let Some(node) = pending {
-            // TODO(anp) validate patterns before accepting RegExp literals.
-            if node.kind == Kind::RegExp {
-                return Err(Fault::Unsupported.into());
-            }
+            patterns |= node.kind == Kind::RegExp;
             if used == nodes.as_ref().len() {
                 grow(host, &mut memory, &mut nodes, |slots| {
                     host.parse_nodes(slots)
@@ -197,6 +196,10 @@ where
     let kind = if module { Kind::Module } else { Kind::Script };
     if root.kind != kind || root.subtree_start != 0 {
         return Err(Fault::InvalidState.into());
+    }
+    if patterns {
+        let syntax = tree.nodes().ok_or(Fault::Capacity)?;
+        parse_regexp::check(host, &mut memory, source, syntax).await?;
     }
     memory.check(host)?;
     memory.keep();
