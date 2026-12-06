@@ -426,6 +426,95 @@ fn private_body(
     ready(code.finish(&host, &mut memory))
 }
 
+/// Function kinds, argument prologues and strictness cannot carry into
+/// the adjacent body. Valid pairs have identical structural charges.
+#[test]
+fn adjacent_region_roles() {
+    use bytecode::FunctionKind as K;
+    let dst = Register(0);
+    let arguments = Instruction::Arguments { dst, mapped: true };
+    let ready_async = Instruction::Await { dst, src: dst };
+    let base = Instruction::SuperBase { dst };
+    let ctor = Instruction::SuperConstructor { dst };
+    let generator = Instruction::GeneratorStart;
+    let fields = Instruction::RunField { index: 0 };
+    let cases = [
+        (K::Normal, false, arguments, true),
+        (K::Normal, true, arguments, false),
+        (K::Arrow, false, arguments, false),
+        (
+            K::Normal,
+            false,
+            Instruction::EnterBody {
+                parameter_expressions: false,
+            },
+            true,
+        ),
+        (K::Async, true, ready_async, true),
+        (K::Normal, true, ready_async, false),
+        (K::Method, true, base, true),
+        (K::Method, true, ctor, false),
+        (K::Arrow, true, ctor, true),
+        (K::Initializer, true, base, true),
+        (K::Normal, true, base, false),
+        (K::Generator, false, generator, true),
+        (K::Generator, true, RETURN, false),
+        (K::Normal, true, generator, false),
+        (K::Class, true, fields, true),
+        (K::DerivedClass, true, fields, false),
+        (
+            K::DerivedClass,
+            true,
+            Instruction::DerivedStart { fields: 0 },
+            true,
+        ),
+    ];
+    let sections = Sections {
+        functions: 2,
+        ..Sections::default()
+    };
+    let host = Storage::default();
+    for &a in &cases {
+        for &b in &cases {
+            let mut budget = Budget::new(&Policy::default());
+            let (mut code, mut memory) = ready(Builder::with_sections(
+                &host,
+                &mut budget,
+                "",
+                CompileOptions::default(),
+                layout(1, 0, 5),
+                sections,
+            ))
+            .unwrap();
+            code.emit(RETURN).unwrap();
+            let mut valid = true;
+            for (at, (kind, strict, op, allowed)) in [(1, a), (3, b)] {
+                valid &= allowed;
+                code.function(Function {
+                    entry: Target(at),
+                    strict,
+                    ..private_header(kind)
+                })
+                .unwrap();
+                code.emit(op).unwrap();
+                code.emit(RETURN).unwrap();
+            }
+            let result = ready(code.finish(&host, &mut memory));
+            if valid {
+                let program = result.unwrap();
+                // Five registers, five instructions and two function headers.
+                assert_eq!(program.verify_work(), 12);
+                assert_eq!(memory.used(Resource::VerifyWork), 12);
+            } else {
+                assert!(
+                    matches!(result, Err(Fault::InvalidState)),
+                    "{a:?} then {b:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Static field and block closures have a class home and no declared
 /// parameters or name. Ordinary function metadata cannot impersonate one.
 #[test]
