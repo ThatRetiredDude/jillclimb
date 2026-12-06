@@ -17,7 +17,7 @@ use property::{Change, Descriptor, Kind, Partial, array_index};
 use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use string_index::{Index, Placement};
-use value::{ObjectId, ParameterId, PrivateId, PropertyKey, StringId, SymbolId, Value};
+use value::{ExportId, ObjectId, ParameterId, PrivateId, PropertyKey, StringId, SymbolId, Value};
 
 pub use heap_record::ClassField;
 pub use heap_storage::copy;
@@ -376,6 +376,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::Parameter(_)
             | Entry::ClassField(_)
             | Entry::Private(_)
+            | Entry::Export { .. }
             | Entry::ForIn(_)
             | Entry::ForInKey(_)
             | Entry::Property(_) => Err(Fault::InvalidState),
@@ -432,6 +433,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::Parameter(_)
             | Entry::ClassField(_)
             | Entry::Private(_)
+            | Entry::Export { .. }
             | Entry::ForIn(_)
             | Entry::ForInKey(_)
             | Entry::Property(_) => Err(Fault::InvalidState),
@@ -1723,6 +1725,39 @@ impl<H: HeapHost> Heap<H> {
         Ok(id)
     }
 
+    /// A module binding without a value is still in the temporal dead zone.
+    pub fn export(&self, id: ExportId) -> Result<Option<Value>, Fault<H::Error>> {
+        let Entry::Export { value, .. } = self.slot(id.index())? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(value)
+    }
+
+    pub fn export_owner(&self, id: ExportId) -> Result<u32, Fault<H::Error>> {
+        let Entry::Export { owner, .. } = self.slot(id.index())? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(owner)
+    }
+
+    /// Only the lexical environment authorizes initialization and assignment.
+    pub fn set_export(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ExportId,
+        value: Value,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        self.check_value(value)?;
+        let Entry::Export { value: current, .. } = self.slot_mut(offset(id.index())?)? else {
+            return Err(Fault::InvalidState);
+        };
+        budget.check(host)?;
+        *current = Some(value);
+        Ok(())
+    }
+
     pub fn parameter(&self, id: ParameterId) -> Result<Value, Fault<H::Error>> {
         parameter(self.slots()?, id)
     }
@@ -1852,7 +1887,8 @@ impl<H: HeapHost> Heap<H> {
                 }
                 // TODO(anp) Restore private elements once lexical names are checked.
                 Entry::Private(_)
-                // TODO(anp) Encode live parameter references when restore validates aliases.
+                // TODO(anp) Encode live bindings once restore can verify environment owners.
+                | Entry::Export { .. }
                 | Entry::Parameter(_)
                 | Entry::Property(Property {
                     parameter: Some(_), ..
@@ -2164,6 +2200,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::Pending(..)
                 | Entry::Private(_)
                 | Entry::Parameter(_)
+                | Entry::Export { .. }
                 | Entry::Template { .. } => {
                     return Err(SnapshotError::Invalid);
                 }
@@ -3147,6 +3184,28 @@ pub struct Batch<'a, H: HeapHost> {
 }
 
 impl<'a, H: HeapHost> Batch<'a, H> {
+    /// Publish only after the owner has accepted this link. Dropping the
+    /// batch before commit leaves the previous binding and heap intact.
+    pub fn create_export(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: u32,
+        value: Option<Value>,
+    ) -> Result<ExportId, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        if owner == 0 || self.heap.cursor.slots == 0 || self.floor.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        if let Some(value) = value {
+            self.check_value(value)?;
+        }
+        let id = self
+            .heap
+            .push(host, budget, Entry::Export { owner, value })?;
+        ExportId::new(id).ok_or(Fault::InvalidState)
+    }
+
     /// Stage new global properties in the same transaction as their names.
     pub fn globals(self) -> Result<GlobalBatch<'a, H>, Fault<H::Error>> {
         let id = self.intrinsic(Intrinsic::Global)?;
@@ -3721,6 +3780,10 @@ enum Entry {
     Parameter(Value),
     ClassField(FieldLink),
     Private(Link),
+    Export {
+        owner: u32,
+        value: Option<Value>,
+    },
     ForIn(ForIn),
     ForInKey(ForInKey),
 }

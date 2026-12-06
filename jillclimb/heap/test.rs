@@ -3578,3 +3578,57 @@ fn restore_named_zone() {
         assert_eq!(resumed.used(Resource::MemoryBytes), 0);
     }
 }
+
+/// Live module exports keep TDZ distinct from undefined. Failed promotion,
+/// bad references and cancellation on a mutable view cannot change a cell.
+#[test]
+fn live_exports() {
+    let host = Provider::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+        heap.create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let uncommitted = heap
+            .batch()
+            .create_export(&host, &mut budget, 4, None)
+            .unwrap();
+        assert_eq!(heap.export(uncommitted), Err(Fault::InvalidState));
+        let mut batch = heap.batch();
+        assert_eq!(
+            batch.create_export(&host, &mut budget, 0, None),
+            Err(Fault::InvalidState)
+        );
+        let id = batch.create_export(&host, &mut budget, 5, None).unwrap();
+        batch.commit();
+        assert_eq!(heap.export_owner(id).unwrap(), 5);
+        assert_eq!(heap.export(id).unwrap(), None);
+        assert!(
+            heap.check_value(Value::Object(ObjectId::new(id.index())))
+                .is_err()
+        );
+        heap.set_export(&host, &mut budget, id, Value::Undefined)
+            .unwrap();
+        assert_eq!(
+            heap.set_export(
+                &host,
+                &mut budget,
+                id,
+                Value::Object(ObjectId::new(u32::MAX))
+            ),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(heap.export(id).unwrap(), Some(Value::Undefined));
+        heap.set_export(&host, &mut budget, id, Value::Null)
+            .unwrap();
+        host.cancel_on_write.set(true);
+        assert_eq!(
+            heap.set_export(&host, &mut budget, id, Value::Undefined),
+            Err(Fault::Cancelled)
+        );
+        host.cancelled.set(false);
+        assert_eq!(heap.export(id).unwrap(), Some(Value::Null));
+        assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+    }
+}
