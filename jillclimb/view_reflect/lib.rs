@@ -32,6 +32,7 @@ enum Phase {
     Reflect(reflect_builtin::Resume),
     Descriptor(Target, Index, descriptor_read::Resume),
     Write(view_reference::Assignment),
+    Receiver(property_definition::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -316,8 +317,7 @@ impl Target {
                 let Index::At(i) = index else {
                     return Err(Fault::InvalidState);
                 };
-                let done = pin!(set_data(views, receiver, i, value)).await?;
-                return Ok(Complete(Return(Value::Boolean(done))));
+                return pin!(set_data(views, other, i, value)).await;
             }
             if !views.has(other, index)? {
                 return Ok(Complete(Return(Value::Boolean(false))));
@@ -340,26 +340,45 @@ impl Target {
 /// the write without invoking its setter.
 async fn set_data<H>(
     views: &mut Views<'_, H>,
-    receiver: Value,
+    receiver: ObjectId,
     index: usize,
     value: Value,
-) -> Result<bool, Fault<H::Error>>
+) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
     let host = views.host;
     let mut digits = [0; 20];
     let units = heap::index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
-    pin!(views.heap.reserve(host, views.budget, 2, units.len())).await?;
+    let exotic = descriptor_value::requires_dispatch(views.heap.kind(receiver)?);
+    let slots = if exotic { 1 } else { 2 };
+    pin!(views.heap.reserve(host, views.budget, slots, units.len())).await?;
     let mut batch = views.heap.batch();
     let key = PropertyKey::String(batch.intern(host, views.budget, units)?);
-    match access::prepare_descriptor(host, views.budget, &batch, None, key, value, receiver)? {
-        Set::Reject => Ok(false),
+    if exotic {
+        // The receiver observes [[GetOwnProperty]] then [[DefineOwnProperty]].
+        // A proxy's set trap is irrelevant to this inherited write.
+        let step = property_definition::assign(&batch, receiver, key, value)?;
+        views.budget.check(host)?;
+        batch.commit();
+        return Ok(step.map_resume(|next| Resume(Phase::Receiver(next))));
+    }
+    let success = match access::prepare_descriptor(
+        host,
+        views.budget,
+        &batch,
+        None,
+        key,
+        value,
+        Value::Object(receiver),
+    )? {
+        Set::Reject => false,
         Set::Define {
             object, descriptor, ..
-        } => batch.commit_define(host, views.budget, object, key, descriptor),
-        Set::Setter(_) => Err(Fault::InvalidState),
-    }
+        } => batch.commit_define(host, views.budget, object, key, descriptor)?,
+        Set::Setter(_) => return Err(Fault::InvalidState),
+    };
+    Ok(Complete(Return(Value::Boolean(success))))
 }
 
 pub async fn resume<H>(
@@ -418,6 +437,20 @@ where
                     Ok(value)
                 )),
                 |next| Resume(Phase::Object(next)),
+                &mut output
+            ))
+            .await
+        }
+        Phase::Receiver(next) => {
+            pin!(call::wrap(
+                pin!(property_definition::resume(
+                    views.host,
+                    views.budget,
+                    views.heap,
+                    next,
+                    Ok(value)
+                )),
+                |next| Resume(Phase::Receiver(next)),
                 &mut output
             ))
             .await

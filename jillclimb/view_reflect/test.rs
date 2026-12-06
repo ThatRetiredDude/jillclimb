@@ -152,3 +152,40 @@ fn integrity_levels() {
          err instanceof TypeError && Object.isExtensible(a) && !Object.isSealed(a)",
     ]);
 }
+
+/// A distinct exotic receiver is inspected and defined using its own
+/// descriptor. Neither its set trap nor numeric conversion runs here.
+#[test]
+fn intercepted_receiver() {
+    cases(&[
+        "var t=new Int8Array(11), v={valueOf(){throw 1}}, dest={}, log=''; \
+         var r=new Proxy(dest,{set(){throw 2}, \
+             getOwnPropertyDescriptor(obj,k){log+='G'+k;return Reflect.getOwnPropertyDescriptor(obj,k)}, \
+             defineProperty(obj,k,d){log+='D'+k;if(!d.enumerable||!d.configurable||!d.writable)throw 3; \
+               return Reflect.defineProperty(obj,k,d)}}); \
+         Reflect.set(t,10,v,r) && log==='G10D10' && dest[10]===v && t[10]===0",
+        "var t=new Uint8Array(1),v={valueOf(){throw 7}}; \
+         var r=Proxy.revocable({},{});r.revoke(); \
+         Reflect.set(t,'-0',v,r.proxy) && Reflect.set(t,1,v,r.proxy) && \
+         (function(){try{Reflect.set(t,0,v,r.proxy);return false}catch(e){return e instanceof TypeError}})()",
+        "var t=new Uint8Array([7]), v={valueOf(){throw 1}}, log=''; \
+         var r=new Proxy({},{getOwnPropertyDescriptor(){log+='g'; \
+             return {configurable:true,set:function(){throw 2}}},defineProperty(){throw 3}}); \
+         !Reflect.set(t,0,v,r) && log==='g' && t[0]===7",
+    ]);
+}
+
+/// A transparent receiver on the source buffer defines a typed element
+/// through protected intrinsics, despite changes to public Reflect methods.
+#[test]
+fn trapped_alias() {
+    cases(&[
+        "var a=new Uint8Array([3]), count=0; \
+          var r=new Proxy(a,{}); var v={valueOf(){count++;return 258}}; \
+          Reflect.getOwnPropertyDescriptor=Reflect.defineProperty=function(){throw 8}; \
+          Reflect.set(a,0,v,r) && count===1 && a[0]===2",
+        "var b=new ArrayBuffer(1,{ maxByteLength: 2 }), a=new Uint8Array(b), obj={}; \
+          var r=new Proxy(obj,{getOwnPropertyDescriptor(){b.resize(0);return undefined}}); \
+          Reflect.set(a,0,9,r) && obj[0]===9 && a[0]===undefined",
+    ]);
+}
