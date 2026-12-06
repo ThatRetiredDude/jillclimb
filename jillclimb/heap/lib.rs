@@ -1605,7 +1605,10 @@ impl<H: HeapHost> Heap<H> {
                     return Err(SnapshotError::Invalid);
                 }
             }
-            ObjectKind::Function { .. } | ObjectKind::BigInt(_) | ObjectKind::Arguments { .. } | ObjectKind::RegExp { .. } => {
+            ObjectKind::Function { .. }
+            | ObjectKind::BigInt(_)
+            | ObjectKind::Arguments { .. }
+            | ObjectKind::RegExp { .. } => {
                 return Err(SnapshotError::Invalid);
             }
         }
