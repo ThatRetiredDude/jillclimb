@@ -11,9 +11,8 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
-        "//jillclimb/primitive",
-        "//jillclimb/property",
-        "//jillclimb/regexp/regexp_escape",
+        "//jillclimb/regexp/regexp_display",
+        "//jillclimb/text_primitive",
         "//jillclimb/value",
     ],
 )

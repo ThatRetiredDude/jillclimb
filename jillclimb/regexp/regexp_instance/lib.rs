@@ -17,7 +17,7 @@ use regexp_steps::Op;
 use to_object::{Prototype, get_prototype_from_constructor, prototype, prototype_value};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
-pub use regexp_get::{get_flags, read};
+pub use regexp_get::read;
 pub use regexp_slots::{LastIndex, PatternSource, create, fault};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);

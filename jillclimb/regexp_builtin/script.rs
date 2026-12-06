@@ -179,3 +179,24 @@ fn nested_guest_exec() {
         .join()
         .unwrap();
 }
+
+/// A flags getter may recompile the matcher. Formatting uses the old
+/// escaped source and the new flags value, including protected `BigInt` text.
+#[test]
+fn stringification_preserves_observed_source() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let source = r#"
+        const re = new RegExp("x/y");
+        BigInt.prototype.toString = function () { throw 123; };
+        Object.defineProperty(re, "flags", {get: function () {
+            re.compile("z");
+            return {toString: function () { return 57n; }};
+        }});
+        const first = re.toString();
+        const second = RegExp.prototype.toString.call({source: 23n, flags: null});
+        first === "/x\\/y/57" && second === "/23/null" && re.test("z")
+    "#;
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}

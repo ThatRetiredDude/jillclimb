@@ -18,7 +18,11 @@ struct Realm {
 
 impl Realm {
     fn new() -> Self {
-        let mut budget = Budget::new(&Policy::default());
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
         let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
         ready(heap.reserve(&Local, &mut budget, 64, 128)).unwrap();
         let id = heap
@@ -306,4 +310,56 @@ fn inert_flags_allocate_nothing() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Private escaped source and ordered flags consume no slots, including
+/// when publication fails on the last unit of fuel.
+#[test]
+fn one_string_publication() {
+    let build = |policy: &Policy| {
+        let mut f = Realm::with_policy(policy);
+        let source = f.heap.intern_str(&Local, &mut f.budget, "a/b\n").unwrap();
+        let flags = f.heap.intern_str(&Local, &mut f.budget, "isg").unwrap();
+        let proto = f
+            .heap
+            .intrinsic(intrinsic::Intrinsic::RegExpPrototype)
+            .unwrap();
+        f.id = f
+            .heap
+            .create_object(
+                &Local,
+                &mut f.budget,
+                ObjectKind::RegExp { source, flags },
+                Some(proto),
+            )
+            .unwrap();
+        f
+    };
+    let mut f = build(&Policy::default());
+    let before = f.budget.used(Resource::Fuel);
+    let step = f.start(RegExpMethod::ToString);
+    let cost = f.budget.used(Resource::Fuel) - before;
+    let expected = r"/a\/b\n/gis";
+    assert_eq!(f.string(step), expected);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for allowance in [0, 1, cost / 2, cost - 1, cost] {
+            policy.set(Resource::Fuel, Limit::Finite(before + allowance));
+            let mut f = build(&policy);
+            let slots = f.heap.slot_count().unwrap();
+            let step = ready(begin(
+                &Local,
+                &mut f.budget,
+                &mut f.heap,
+                RegExpMethod::ToString,
+                Value::Object(f.id),
+            ));
+            if allowance == cost {
+                assert_eq!(f.string(step.unwrap()), expected);
+                assert_eq!(f.heap.slot_count().unwrap(), slots + 1);
+            } else {
+                assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                assert_eq!(f.heap.slot_count().unwrap(), slots);
+            }
+        }
+    }
 }
