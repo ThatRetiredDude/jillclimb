@@ -74,8 +74,6 @@ impl Action {
             | Instruction::Await { .. }
             | Instruction::StoreBlockFunction { .. }
             | Instruction::CopyDataProperties { .. }
-            | Instruction::ForInStart { .. }
-            | Instruction::ForInNext { .. }
             | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
                 Self::Heap(HeapAction::Closure(dst, function))
@@ -134,6 +132,17 @@ impl Action {
             }
             Instruction::DeleteName { name, dst } => {
                 Self::Heap(HeapAction::Name(name, Name::Delete(dst)))
+            }
+            Instruction::ForInStart {
+                dst: cursor,
+                object: value,
+            }
+            | Instruction::ForInNext {
+                dst: value,
+                enumerator: cursor,
+            } => {
+                let start = matches!(instruction, Instruction::ForInStart { .. });
+                return enumeration(slots, cursor, value, start);
             }
             Instruction::CloneScope => Self::Clone,
             Instruction::This { dst } => Self::Heap(HeapAction::This(dst)),
@@ -248,6 +257,8 @@ pub enum HeapAction {
     Method(FunctionId, Definition),
     Rest(Register, u32),
     Arguments(Register, bool),
+    ForInStart(Register, Value),
+    ForInNext(Register, Value),
     IteratorKey(Register),
     SetPrototype(Value, Value),
     PropertyKey(Register, Value),
@@ -359,6 +370,14 @@ impl HeapAction {
                 ))
                 .await?;
                 Step::Write(dst, Value::Object(object))
+            }
+            Self::ForInStart(dst, object) => {
+                let cursor = pin!(enumerate::start(host, budget, heap, object)).await?;
+                Step::Write(dst, cursor)
+            }
+            Self::ForInNext(dst, cursor) => {
+                let key = pin!(enumerate::next(host, budget, heap, cursor)).await?;
+                Step::Write(dst, key)
             }
             Self::IteratorKey(dst) => Step::Write(
                 dst,
@@ -484,6 +503,24 @@ const fn property_key<E>(value: Value) -> Result<PropertyKey, Fault<E>> {
     } else {
         Err(Fault::InvalidState)
     }
+}
+
+// Stack::top slices the frame to the exact verified register count,
+// excluding arguments, other frames and excess host capacity.
+fn enumeration<E>(
+    slots: &[Value],
+    cursor: bytecode::Cursor,
+    value: Register,
+    start: bool,
+) -> Result<Action, Fault<E>> {
+    let width = u32::try_from(slots.len()).map_err(|_| Fault::Overflow)?;
+    let cursor = cursor.register(width).ok_or(Fault::InvalidState)?;
+    let operation = if start {
+        HeapAction::ForInStart(cursor, read(slots, value)?)
+    } else {
+        HeapAction::ForInNext(value, read(slots, cursor)?)
+    };
+    Ok(Action::Heap(operation))
 }
 
 fn invoke<E>(

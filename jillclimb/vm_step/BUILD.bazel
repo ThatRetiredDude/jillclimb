@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/cursor",
+        "//jillclimb/enumerate",
         "//jillclimb/environment",
         "//jillclimb/functions",
         "//jillclimb/heap",

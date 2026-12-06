@@ -313,3 +313,46 @@ fn private_enumerators() {
     // One completion, one value and two private slots.
     assert_eq!(program.layout().registers, 4);
 }
+
+/// Enumeration orders index keys before other names, falls back to
+/// prototypes, and boxes strings using UTF-16 indices.
+#[test]
+fn enumerable_keys() {
+    for (source, expected) in [
+        (
+            "let n=0; for(let k in { 3:0, 1:0, 2:0 }) n=n*10+(+k); n",
+            123.0,
+        ),
+        (
+            "let n=0,o={__proto__:{a:7,c:2},b:3,a:4}; for(const k in o)n=n*10+o[k]; n",
+            342.0,
+        ),
+        ("let n=0; for(var k in 'a\\u{1f4a1}')n+=1; n", 3.0),
+        ("let n=0; for(let k in [1,,2])n+=1+(+k); n", 4.0),
+    ] {
+        assert_eq!(execute(source), Value::Number(expected), "{source}");
+    }
+}
+
+/// Independent cursors survive nested loops and calls with different
+/// frame widths. Continuing an outer enumeration skips the inner tail.
+#[test]
+fn nested_enumeration() {
+    let source = "
+        function sum(o) {
+            let n=0;
+            for (const k in o) n+=o[k];
+            return n;
+        }
+        let n=0, a={one:1,two:2};
+        outer: for (let i in a) {
+            for (let j in a) {
+                n+=sum(a)*a[i]+a[j];
+                continue outer;
+            }
+            n+=100;
+        }
+        n;
+    ";
+    assert_eq!(execute(source), Value::Number(11.0));
+}
