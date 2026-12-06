@@ -35,3 +35,20 @@ host_test(
         "//jillclimb/value",
     ],
 )
+
+host_test(
+    name = "namespace_test",
+    size = "small",
+    src = "namespace_test.rs",
+    deps = [
+        ":array_write",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/reflect_builtin",
+        "//jillclimb/value",
+    ],
+)
