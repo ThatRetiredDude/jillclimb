@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use array_like::{array_from_list, create_index, list_capacity};
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::{Text, to_number};
 use heap::{Heap, HeapHost, ObjectKind};
@@ -192,8 +191,7 @@ where
         } else if name == b"calendar".map(u16::from) {
             Inventory::Fixed(&["gregory", "iso8601"])
         } else if name == b"numberingSystem".map(u16::from) {
-            // TODO(anp) advertise additional systems as the formatters support them.
-            Inventory::Fixed(&["latn"])
+            Inventory::NumberingSystem
         } else if name == b"timeZone".map(u16::from) {
             // TODO(anp) integrate the primary identifiers from pinned IANA data.
             Inventory::Fixed(&["UTC"])
@@ -203,16 +201,7 @@ where
         } else {
             return Ok(Action::Complete(RANGE_ERROR));
         };
-        let names = values.names();
-        let (slots, units) = list_capacity(names.len()).ok_or(Fault::Overflow)?;
-        let mut size = Size {
-            slots: slots.checked_add(names.len()).ok_or(Fault::Overflow)?,
-            units,
-        };
-        for text in names {
-            self.budget.charge(self.host, Resource::Fuel, 1)?;
-            size.units = size.units.checked_add(text.len()).ok_or(Fault::Overflow)?;
-        }
+        let size = Size::strings(self.host, self.budget, values.names())?;
         Ok(Action::Allocate(ResultObject::Values { values, size }))
     }
 
@@ -333,13 +322,7 @@ impl ResultObject {
         let mut batch = heap.batch();
         let value = match self {
             Self::Values { values, .. } => {
-                let array = array_from_list(host, budget, &mut batch, &[])?;
-                for (index, name) in values.names().enumerate() {
-                    let index = u32::try_from(index).map_err(|_| Fault::Overflow)?;
-                    let text = batch.intern_str(host, budget, name)?;
-                    create_index(host, budget, &mut batch, array, index, Value::String(text))?;
-                }
-                Value::Object(array)
+                intl_record::strings(host, budget, &mut batch, values.names())?
             }
             Self::Segmenter {
                 prototype,
@@ -425,6 +408,7 @@ impl ResultObject {
 enum Inventory {
     Unit,
     Currency,
+    NumberingSystem,
     Fixed(&'static [&'static str]),
 }
 
@@ -433,6 +417,7 @@ impl Inventory {
         match self {
             Self::Unit => number_unit::available_units(),
             Self::Currency => number_data::available_currencies(),
+            Self::NumberingSystem => numbering_system::available(),
             Self::Fixed(names) => names.iter().copied(),
         }
     }
