@@ -119,6 +119,26 @@ fn eval(
     run(realm.execute(&program))
 }
 
+fn atoms(out: &Output) -> Vec<Atom> {
+    let mut reader = out.input();
+    let mut fields = Vec::new();
+    while let Some(field) = reader.read().unwrap() {
+        fields.push(field);
+    }
+    fields
+}
+
+fn replace_atom(fields: &[Atom], encoding: Encoding, at: usize, replacement: Atom) -> Output {
+    assert_ne!(fields[at], replacement);
+    let mut image = Output::new(encoding);
+    for (index, &field) in fields.iter().enumerate() {
+        image
+            .write(if index == at { replacement } else { field })
+            .unwrap();
+    }
+    image
+}
+
 /// A borrowed async-generator method owns each request. A return at
 /// yield awaits inside the body, while a cold return drains in the caller.
 #[test]
@@ -439,11 +459,7 @@ fn malformed_realm_links() {
 
     let mut out = Output::new(Encoding::Fixed);
     let checkpoint = live.snapshot(&mut out).unwrap();
-    let mut reader = out.input();
-    let mut fields = Vec::new();
-    while let Some(field) = reader.read().unwrap() {
-        fields.push(field);
-    }
+    let fields = atoms(&out);
     let [Atom::U32(version), Atom::U8(1), ..] = *fields.as_slice() else {
         panic!("expected a secondary snapshot");
     };
@@ -496,12 +512,7 @@ fn malformed_realm_links() {
         (first, fields[second]),
         (second, fields[first]),
     ] {
-        let mut changed = Output::new(Encoding::Varint);
-        for (index, &field) in fields.iter().enumerate() {
-            changed
-                .write(if index == at { value } else { field })
-                .unwrap();
-        }
+        let changed = replace_atom(&fields, Encoding::Varint, at, value);
         let result = run(Realm::restore(
             &host,
             &policy,
@@ -713,11 +724,7 @@ fn waiter_resolver_owners() {
         let mut original = Output::new(Encoding::Fixed);
         let checkpoint = live.snapshot(&mut original).unwrap();
         assert_eq!(checkpoint.budget().used(Resource::Jobs), 1);
-        let mut fields = Vec::new();
-        let mut input = original.input();
-        while let Some(field) = input.read().unwrap() {
-            fields.push(field);
-        }
+        let fields = atoms(&original);
         let mut owners = Vec::new();
         for (index, record) in fields.windows(7).enumerate() {
             // Secondary object header, then PromiseFunction::Resolve.
@@ -742,15 +749,7 @@ fn waiter_resolver_owners() {
         assert_ne!(fields[first], fields[second]);
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             for (at, replacement) in [(first, second), (second, first)] {
-                let mut changed = Output::new(encoding);
-                for (index, &field) in fields.iter().enumerate() {
-                    let value = if index == at {
-                        fields[replacement]
-                    } else {
-                        field
-                    };
-                    changed.write(value).unwrap();
-                }
+                let changed = replace_atom(&fields, encoding, at, fields[replacement]);
                 let result = run(Realm::restore(
                     &host,
                     &policy,
@@ -783,5 +782,141 @@ fn waiter_resolver_owners() {
                 Value::Boolean(true)
             );
         }
+    }
+}
+
+/// Each table and its global scope must refer back to one another.
+/// Child closures and branded roots require the same owner as their scope or table.
+#[test]
+fn reciprocal_realm_links() {
+    use Atom::{U8, U32};
+
+    let setup = r"
+        let a=child(), b=child();
+        let f=a.eval('() => globalThis'), g=b.eval('() => globalThis');
+        a.foreign=g;
+        b.foreign=f;
+    ";
+    let inspect = "a.foreign()===b && b.foreign()===a";
+    let policy = Policy::default();
+    let host = Services::default();
+    let live = host.start(&policy);
+    let Value::Object(first) = eval(&live, setup).unwrap() else {
+        panic!("expected the first realm's closure");
+    };
+    assert_eq!(eval(&live, inspect).unwrap(), Value::Boolean(true));
+
+    let mut out = Output::new(Encoding::Fixed);
+    let checkpoint = live.snapshot(&mut out).unwrap();
+    let mut fields = atoms(&out);
+    let mut tables = Vec::new();
+    let mut functions = Vec::new();
+    for (index, record) in fields.windows(6).enumerate() {
+        match record {
+            // Table marker and the start of the populated roots.
+            [U8(90), U32(_), U8(0), U8(1), U32(_), U8(0)] => tables.push(index),
+            // Secondary guest function. Code and scope follow the tag.
+            [U8(91), U32(_), U8(1), U8(1), U32(_), U8(12)] => functions.push(index),
+            _ => {}
+        }
+    }
+    let [a, b] = *tables.as_slice() else {
+        panic!("expected two secondary tables")
+    };
+    let [f, g] = *functions.as_slice() else {
+        panic!("expected two secondary closures")
+    };
+    let global = [U8(16), fields[f + 1], U8(0)];
+    let mut globals = fields.windows(3).enumerate();
+    let (scope, _) = globals.find(|(_, record)| **record == global).unwrap();
+    assert!(!globals.any(|(_, record)| record == global));
+    for (at, replacement) in [
+        (a + 1, U32(0)),             // Primary scope has no secondary table.
+        (b + 1, fields[a + 1]),      // Duplicate global scope.
+        (scope + 1, fields[g + 1]),  // Scope claims a different valid table.
+        (scope + 2, U8(1)),          // Global scope has no function binding.
+        (a + 4, fields[b + 4]),      // Same brand, foreign table.
+        (a + 10, fields[a + 4]),     // Same owner, duplicate ordinary root.
+        (a + 7, U32(first.index())), // Same owner, incorrect callable brand.
+        (f + 1, U32(u32::MAX)),      // Nonexistent owner.
+        (f + 1, fields[g + 1]),      // Valid owner, wrong captured realm.
+        (f + 8, fields[g + 8]),      // Foreign capture, original owner.
+    ] {
+        let image = replace_atom(&fields, Encoding::Varint, at, replacement);
+        let result = run(Realm::restore(
+            &host,
+            &policy,
+            &checkpoint,
+            &mut image.input(),
+        ));
+        assert!(
+            matches!(result, Err(SnapshotError::Invalid)),
+            "field {at}, error {:?}",
+            result.err()
+        );
+    }
+    // A lexical child of the primary is valid in isolation, but cannot
+    // stand in for a global already named by a secondary table.
+    fields[scope] = U8(0);
+    let lexical = replace_atom(&fields, Encoding::Varint, scope + 1, U32(0));
+    assert!(matches!(
+        run(Realm::restore(
+            &host,
+            &policy,
+            &checkpoint,
+            &mut lexical.input()
+        )),
+        Err(SnapshotError::Invalid)
+    ));
+    let restored = run(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut out.input(),
+    ))
+    .unwrap();
+    assert_eq!(eval(&restored, inspect).unwrap(), Value::Boolean(true));
+}
+
+/// A finally block can suspend a cross-realm return. On restore the pending
+/// value keeps its identity while completion uses the new resuming method's realm.
+#[test]
+fn generator_resumer_can_change_after_restore() {
+    let setup = r"
+        let a=child(), b=child();
+        let make=a.eval('(function*(){ try { yield globalThis } finally { yield [globalThis] } })');
+        let other=b.eval('(function*(){})');
+        make.prototype=other.prototype;
+        let gen=make(), here=(function*(){}).prototype;
+        let start=gen.next();
+        let parked=here.return.call(gen,b);
+        Object.getPrototypeOf(start)===a.Object.prototype &&
+        !start.done && start.value===a && !parked.done &&
+        Object.getPrototypeOf(parked)===a.Object.prototype &&
+        parked.value instanceof a.Array && parked.value[0]===a
+    ";
+    let finish = r"
+        let result=gen.next(), completed=here.next.call(gen);
+        result.done && result.value===b && Object.getPrototypeOf(result)===b.Object.prototype &&
+        completed.done && completed.value===undefined && Object.getPrototypeOf(completed)===Object.prototype &&
+        Object.getPrototypeOf(gen)===other.prototype
+    ";
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let live = host.start(&policy);
+        assert_eq!(eval(&live, setup).unwrap(), Value::Boolean(true));
+        for format in [Encoding::Fixed, Encoding::Varint] {
+            let mut out = Output::new(format);
+            let checkpoint = live.snapshot(&mut out).unwrap();
+            let restored = run(Realm::restore(
+                &host,
+                &policy,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            assert_eq!(eval(&restored, finish).unwrap(), Value::Boolean(true));
+        }
+        assert_eq!(eval(&live, finish).unwrap(), Value::Boolean(true));
     }
 }
