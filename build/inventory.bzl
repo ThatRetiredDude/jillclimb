@@ -8,7 +8,7 @@ _Inventory = provider(fields = ["entries"])
 _UNSAFE_LEVELS = {
     level + lint: True
     for lint in ["unsafe_code", "unsafe-code"]
-    for level in ["", "-A", "-D", "-F", "-W", "--allow=", "--deny=", "--forbid=", "--warn="]
+    for level in ["", "-A", "-D", "-F", "-W", "-A=", "-D=", "-F=", "-W=", "--allow=", "--deny=", "--forbid=", "--warn="]
 }
 
 def _crate(target):
@@ -112,10 +112,10 @@ def _finish_impl(name, visibility, children):
     rules = native.existing_rules()
     for r in rules.values():
         rust = "crate_name" in r
-        executable = r["kind"].endswith("_binary") or r["kind"] == "genrule" and r["executable"]
+        executable = r["kind"].endswith("_binary") or r["kind"] == "genrule" and r.get("executable", False)
         if tree == "jillclimb" and executable:
             fail("put build tools and generators under build/")
-        if tree == "tests" and (rust or executable) and not r["testonly"]:
+        if tree == "tests" and (rust or executable) and not r.get("testonly", False):
             fail("%s:%s must be testonly" % (package, r["name"]))
         if not rust:
             continue
