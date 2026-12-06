@@ -2,16 +2,24 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
 use std::env;
 use std::fmt::Write;
 use std::fs;
+use std::future::{Future, poll_fn};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::process::Command;
+use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
-use jillclimb::{CompileError, CompileOptions, ExecutionError, Policy, Realm, Value, compile};
+use jillclimb::{
+    CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding,
+    HostCall, HostResult, Policy, Realm, Runtime, StringId, Value, compile,
+};
 
 const ENGINES: [&str; 3] = ["NODE", "BUN", "QJS"];
+const PROBE: ExtensionId = ExtensionId::new(1);
 
 const DRIVER: &str = r#"
 function value(v) {
@@ -40,9 +48,11 @@ const directive = strict ? "'use strict';" : '';
 const evaluate = Function('source', 'probe', directive + 'return eval(source)');
 function run(index, source) {
     let calls = 0;
-    function probe(arg) {
+    function probe(arg, fail) {
         console.log(index + ' call:' + value(arg));
-        return ++calls;
+        ++calls;
+        if (fail === true) throw arg;
+        return calls;
     }
     let result;
     try {
@@ -64,6 +74,77 @@ function run(index, source) {
     return 'normal:' + value(result);
 }
 "#;
+
+#[derive(Default)]
+struct Recorder {
+    calls: Cell<u32>,
+    events: RefCell<Vec<String>>,
+}
+
+impl Recorder {
+    /// Each host call suspends once. All other services complete immediately.
+    fn drive<F>(&self, future: F) -> F::Output
+    where
+        F: Future,
+    {
+        let before = self.calls.get();
+        let mut future = pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+        for pending in 0..32 {
+            if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
+                assert_eq!(self.calls.get() - before, pending);
+                return result;
+            }
+        }
+        panic!("exceeded the bounded host schedule")
+    }
+}
+
+impl Host for Recorder {
+    type Error = <Local as Host>::Error;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+host::implement_storage!(Recorder);
+
+impl ExtensionHost for Recorder {
+    async fn extension(
+        &self,
+        service: ExtensionId,
+        call: HostCall<'_, Self>,
+    ) -> Result<Option<HostResult>, Self::Error> {
+        assert_eq!(service, PROBE);
+        let arg = call
+            .arguments()
+            .first()
+            .copied()
+            .unwrap_or(Value::Undefined);
+        let text = primitive(arg, |id| utf16(call.string(id).unwrap()));
+        self.events.borrow_mut().push(format!("call:{text}"));
+        let count = self.calls.get() + 1;
+        self.calls.set(count);
+        let result = if call.arguments().get(1) == Some(&Value::Boolean(true)) {
+            HostResult::Throw(arg)
+        } else {
+            HostResult::Return(Value::Number(f64::from(count)))
+        };
+        let mut ready = false;
+        poll_fn(|cx| {
+            if ready {
+                Poll::Ready(())
+            } else {
+                ready = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+        Ok(Some(result))
+    }
+}
 
 struct Sequence(u32);
 
@@ -247,7 +328,32 @@ fn programs(seed: u32) -> Vec<String> {
     inputs
 }
 
-fn observe(source: &str, strict: bool) -> String {
+fn host_programs(seed: u32) -> Vec<String> {
+    let mut seq = Sequence(seed);
+    let mut inputs = Vec::new();
+    for _ in 0..4 {
+        let a = seq.number();
+        let b = seq.number();
+        let c = seq.number();
+        let unit = seq.draw();
+        inputs.extend([
+            format!("probe({a}) + probe({b}) * probe({c})"),
+            format!("{a} && probe({b}); {c} || probe(null); probe(false)"),
+            format!("function f(x) {{ return () => probe(++x); }} let g=f({a}); g()+g()"),
+            format!("try {{ probe({a},true); }} catch (e) {{ probe(e); }} finally {{ probe({b}); }}"),
+            format!(r"probe({a}); probe('\uD800\u{unit:04x}', true)"),
+            format!("const p=Promise.resolve({a}); p.then(x=>probe(x)).then(n=>probe(n)); p.then(()=>probe({b})); probe({c})"),
+            format!("const p=new Promise((ok,no)=>{{probe({a}); ok({b}); no({c});}}); p.then(v=>probe(v)); probe(null)"),
+            format!("Promise.reject({a}).then(null,e=>probe(e)).then(n=>probe(n)); probe({b})"),
+            format!("Promise.resolve({a}).then(v=>probe(v,true)).then(null,e=>probe(e)); probe({c})"),
+            format!("Promise.resolve({{then:function(ok,no){{probe({a}); no({b}); ok({c});}}}}).then(null,e=>probe(e)); probe(false)"),
+            format!("Promise.resolve().then(()=>probe({b})); throw probe({a})"),
+        ]);
+    }
+    inputs
+}
+
+fn observe(source: &str, strict: bool, grant_probe: bool) -> String {
     let policy = Policy::default();
     let options = CompileOptions {
         strict,
@@ -258,8 +364,34 @@ fn observe(source: &str, strict: bool) -> String {
         Err(CompileError::Syntax { .. }) => return "error:SyntaxError".to_owned(),
         Err(error) => return format!("compile:{error:?}"),
     };
-    let realm = Realm::new(&Local, &policy);
-    let (completion, value) = match run(realm.execute(&program)) {
+    if !grant_probe {
+        let realm = Realm::new(&Local, &policy);
+        return completion(&realm, run(realm.execute(&program)));
+    }
+    let host = Recorder::default();
+    let realm = Realm::new(&host, &policy);
+    let binding = HostBinding::Function {
+        arity: 2,
+        service: PROBE,
+    };
+    run(realm.install(None, "probe", binding)).unwrap();
+    let outcome = completion(&realm, host.drive(realm.execute(&program)));
+    host.events.borrow_mut().push(outcome);
+    for _ in 0..16 {
+        match host.drive(realm.run_next_job()) {
+            Ok(true) => {}
+            Ok(false) => return host.events.borrow().join(" "),
+            Err(error) => return format!("job:{error:?}"),
+        }
+    }
+    "unexpected job count".to_owned()
+}
+
+fn completion<H>(realm: &Realm<'_, H>, outcome: Result<Value, ExecutionError<H::Error>>) -> String
+where
+    H: Runtime,
+{
+    let (kind, value) = match outcome {
         Ok(value) => ("normal", value),
         Err(ExecutionError::Exception(value)) => {
             if let Some(kind) = realm.error_kind(value).unwrap() {
@@ -269,24 +401,28 @@ fn observe(source: &str, strict: bool) -> String {
         }
         Err(error) => return format!("execute:{error:?}"),
     };
-    let result = match value {
+    let result = primitive(value, |id| realm.with_string(id, utf16).unwrap());
+    format!("{kind}:{result}")
+}
+
+fn primitive(value: Value, read_string: impl FnOnce(StringId) -> String) -> String {
+    match value {
         Value::Undefined => "undefined".to_owned(),
         Value::Null => "null".to_owned(),
         Value::Boolean(value) => value.to_string(),
         Value::Number(value) if value.is_nan() => "NaN".to_owned(),
         Value::Number(value) => format!("f64:{:016x}", value.to_bits()),
-        Value::String(id) => realm
-            .with_string(id, |units| {
-                let mut result = String::from("utf16:");
-                for unit in units {
-                    write!(result, "{unit:04x}").unwrap();
-                }
-                result
-            })
-            .unwrap(),
+        Value::String(id) => read_string(id),
         unexpected => format!("unexpected:{unexpected:?}"),
-    };
-    format!("{completion}:{result}")
+    }
+}
+
+fn utf16(units: &[u16]) -> String {
+    let mut result = String::from("utf16:");
+    for unit in units {
+        write!(result, "{unit:04x}").unwrap();
+    }
+    result
 }
 
 fn oracle(engine: &str, sources: &[String], strict: bool) -> Vec<String> {
@@ -367,7 +503,9 @@ fn seeded_expressions() {
         Err(env::VarError::NotPresent) => 0x57a9_0b6d,
         Err(error) => panic!("{error}"),
     };
-    let sources = programs(seed);
+    let mut sources = programs(seed);
+    let first_with_probe = sources.len();
+    sources.extend(host_programs(seed));
     let mut report = String::from("seed\tstrict\tindex\tsource\tJILLCLIMB\tNODE\tBUN\tQJS\n");
     let mut mismatches = 0;
     for strict in [false, true] {
@@ -381,7 +519,7 @@ fn seeded_expressions() {
         });
         for (index, source) in sources.iter().enumerate() {
             let (n, b, q) = (&node[index], &bun[index], &qjs[index]);
-            let observed = observe(source, strict);
+            let observed = observe(source, strict, index >= first_with_probe);
             writeln!(
                 report,
                 "{seed}\t{strict}\t{index}\t{source}\t{observed}\t{n}\t{b}\t{q}"
