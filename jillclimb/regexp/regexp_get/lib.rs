@@ -2,12 +2,17 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use call::{BuiltinStep, ErrorKind};
+use core::pin::pin;
+
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, Intrinsic, Key, RegExpMethod};
 use policy::{Budget, Fault, Resource};
+use primitive::Hint;
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, StringId, Value};
+
+pub use access::Get;
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -22,6 +27,125 @@ const FLAGS: [(RegExpMethod, u8); 8] = [
     (RegExpMethod::UnicodeSets, b'v'),
     (RegExpMethod::Sticky, b'y'),
 ];
+
+/// One suspended getter or conversion. The caller saves it on the metered
+/// guest frame stack. No descriptor or heap borrow survives a guest call.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume {
+    next: Next,
+    after: After,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    Return,
+    Source(ObjectId),
+    Suffix(Value),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Get,
+    Flag(Flags),
+    Primitive(primitive::Resume),
+}
+
+enum Input {
+    Read(ObjectId, Get),
+    Flags(Flags),
+    Value(Value),
+}
+
+/// Get each boolean property exactly once, in order. Its getter can change
+/// the descriptor or value of any later property.
+#[derive(Clone, Copy, Debug)]
+struct Flags {
+    id: ObjectId,
+    property: u8,
+    letters: [u8; FLAGS.len()],
+    count: u8,
+}
+
+impl Flags {
+    const fn new(id: ObjectId) -> Self {
+        Self {
+            id,
+            property: 0,
+            letters: [0; FLAGS.len()],
+            count: 0,
+        }
+    }
+
+    fn push<H>(&mut self, heap: &Heap<H>, value: Value) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (_, letter) = FLAGS
+            .get(usize::from(self.property))
+            .ok_or(Fault::InvalidState)?;
+        if coerce::to_boolean(heap, value)? {
+            *self
+                .letters
+                .get_mut(usize::from(self.count))
+                .ok_or(Fault::InvalidState)? = *letter;
+            self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        self.property = self.property.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(())
+    }
+
+    async fn collect<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let receiver = Value::Object(self.id);
+        while let Some(&(method, _)) = FLAGS.get(usize::from(self.property)) {
+            let Key::String(name) = Builtin::RegExp(method).definition().key else {
+                return Err(Fault::InvalidState);
+            };
+            let mut storage = [0; "unicodeSets".len()];
+            let key = storage.get_mut(..name.len()).ok_or(Fault::InvalidState)?;
+            for (unit, byte) in key.iter_mut().zip(name.bytes()) {
+                *unit = u16::from(byte);
+            }
+            let value = match lookup(host, budget, heap, self.id, key)? {
+                Get::Value(value) => value,
+                Get::Getter(callee) => {
+                    if let ObjectKind::Builtin(Builtin::RegExp(getter)) = heap.kind(callee)?
+                        && flag(getter).is_some()
+                    {
+                        let result = has_flag(heap, receiver, getter)?;
+                        let BuiltinStep::Return(value) = result else {
+                            return Ok(CallStep::Complete(result));
+                        };
+                        value
+                    } else {
+                        // A getter may even be the flags getter itself. Only
+                        // the guest frame stack can invoke it recursively.
+                        return Ok(CallStep::Call {
+                            callee,
+                            receiver,
+                            args: Arguments::None,
+                            resume: self,
+                        });
+                    }
+                }
+            };
+            self.push(heap, value)?;
+        }
+        let flags = self
+            .letters
+            .get(..usize::from(self.count))
+            .ok_or(Fault::InvalidState)?;
+        let id = pin!(coerce::ascii_string(host, budget, heap, flags)).await?;
+        Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))))
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Text {
@@ -101,38 +225,6 @@ impl Text {
     }
 }
 
-enum Member {
-    Value(Value),
-    Getter(RegExpMethod),
-}
-
-impl Member {
-    fn lookup<H>(
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        id: ObjectId,
-        key: &[u16],
-    ) -> Result<Self, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let Some(key) = heap.find(host, budget, key)? else {
-            return Ok(Self::Value(Value::Undefined));
-        };
-        let descriptor = heap.lookup(host, budget, id, PropertyKey::String(key))?;
-        if let Some(Descriptor {
-            kind: Kind::Accessor { get: Some(get), .. },
-            ..
-        }) = descriptor
-            && let ObjectKind::Builtin(Builtin::RegExp(method)) = heap.kind(get)?
-        {
-            return Ok(Self::Getter(method));
-        }
-        Ok(Self::Value(data(descriptor)?))
-    }
-}
-
 pub async fn escape<H>(
     host: &H,
     budget: &mut Budget,
@@ -170,6 +262,11 @@ where
     Text::Source.create(host, budget, heap, input).await
 }
 
+fn flag(method: RegExpMethod) -> Option<u8> {
+    let (_, flag) = FLAGS.into_iter().find(|(getter, _)| *getter == method)?;
+    Some(flag)
+}
+
 pub fn has_flag<H>(
     heap: &Heap<H>,
     receiver: Value,
@@ -178,10 +275,7 @@ pub fn has_flag<H>(
 where
     H: HeapHost,
 {
-    let (_, flag) = FLAGS
-        .into_iter()
-        .find(|(getter, _)| *getter == method)
-        .ok_or(Fault::Unsupported)?;
+    let flag = flag(method).ok_or(Fault::InvalidState)?;
     let Value::Object(object) = receiver else {
         return Ok(TYPE_ERROR);
     };
@@ -200,6 +294,22 @@ where
     Ok(TYPE_ERROR)
 }
 
+pub fn lookup<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    id: ObjectId,
+    key: &[u16],
+) -> Result<Get, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some(key) = heap.find(host, budget, key)? else {
+        return Ok(Get::Value(Value::Undefined));
+    };
+    access::get(host, budget, heap, id, PropertyKey::String(key))
+}
+
 pub fn read<H>(
     host: &H,
     budget: &mut Budget,
@@ -210,10 +320,10 @@ pub fn read<H>(
 where
     H: HeapHost,
 {
-    let Some(key) = heap.find(host, budget, key)? else {
-        return Ok(Value::Undefined);
-    };
-    data(heap.lookup(host, budget, id, PropertyKey::String(key))?)
+    match lookup(host, budget, heap, id, key)? {
+        Get::Value(value) => Ok(value),
+        Get::Getter(_) => Err(Fault::Unsupported),
+    }
 }
 
 pub fn data<E>(descriptor: Option<Descriptor>) -> Result<Value, Fault<E>> {
@@ -225,7 +335,197 @@ pub fn data<E>(descriptor: Option<Descriptor>) -> Result<Value, Fault<E>> {
     }
 }
 
-/// Get the possibly overridden "flags" property, without applying `ToString`.
+/// Get the possibly overridden flags value without applying `ToString`.
+pub async fn begin_flags<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let flags = lookup(host, budget, heap, id, &b"flags".map(u16::from))?;
+    pin!(drive(
+        host,
+        budget,
+        heap,
+        Next::Return,
+        Input::Read(id, flags)
+    ))
+    .await
+}
+
+/// Start the flags getter or `RegExp.prototype.toString`.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: RegExpMethod,
+    receiver: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let Value::Object(id) = receiver else {
+        return Ok(CallStep::Complete(TYPE_ERROR));
+    };
+    let (next, input) = if method == RegExpMethod::Flags {
+        (Next::Return, Input::Flags(Flags::new(id)))
+    } else if method == RegExpMethod::ToString {
+        let source = lookup(host, budget, heap, id, &b"source".map(u16::from))?;
+        (Next::Source(id), Input::Read(id, source))
+    } else {
+        return Err(Fault::InvalidState);
+    };
+    pin!(drive(host, budget, heap, next, input)).await
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),
+    };
+    let next = resume.next;
+    let input = match resume.after {
+        After::Get => Input::Value(value),
+        After::Flag(mut flags) => {
+            flags.push(heap, value)?;
+            Input::Flags(flags)
+        }
+        After::Primitive(state) => {
+            let step = pin!(primitive::resume(host, budget, heap, state, Ok(value))).await?;
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(step.map_resume(|state| Resume {
+                    next,
+                    after: After::Primitive(state),
+                }));
+            };
+            Input::Value(value)
+        }
+    };
+    pin!(drive(host, budget, heap, next, input)).await
+}
+
+async fn drive<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    mut next: Next,
+    mut input: Input,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    loop {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let raw = match input {
+            Input::Value(value) | Input::Read(_, Get::Value(value)) => value,
+            Input::Read(id, Get::Getter(callee)) => {
+                let receiver = Value::Object(id);
+                let kind = heap.kind(callee)?;
+                if matches!(
+                    kind,
+                    ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Flags))
+                ) {
+                    input = Input::Flags(Flags::new(id));
+                    continue;
+                }
+                let step = if matches!(
+                    kind,
+                    ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Source))
+                ) {
+                    pin!(source(host, budget, heap, receiver)).await?
+                } else if let ObjectKind::Builtin(Builtin::RegExp(method)) = kind
+                    && flag(method).is_some()
+                {
+                    has_flag(heap, receiver, method)?
+                } else {
+                    return Ok(CallStep::Call {
+                        callee,
+                        receiver,
+                        args: Arguments::None,
+                        resume: Resume {
+                            next,
+                            after: After::Get,
+                        },
+                    });
+                };
+                let BuiltinStep::Return(value) = step else {
+                    return Ok(CallStep::Complete(step));
+                };
+                value
+            }
+            Input::Flags(flags) => {
+                let step = pin!(flags.collect(host, budget, heap)).await?;
+                let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                    return Ok(step.map_resume(|flags| Resume {
+                        next,
+                        after: After::Flag(flags),
+                    }));
+                };
+                value
+            }
+        };
+        if matches!(next, Next::Return) {
+            return Ok(CallStep::Complete(BuiltinStep::Return(raw)));
+        }
+        let value = if let Value::Object(_) = raw {
+            let step = pin!(primitive::begin(host, budget, heap, raw, Hint::String)).await?;
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(step.map_resume(|state| Resume {
+                    next,
+                    after: After::Primitive(state),
+                }));
+            };
+            value
+        } else {
+            raw
+        };
+        match next {
+            Next::Source(id) => {
+                // A symbol must throw before "flags" is even looked up.
+                if coerce::Text::new(value)?.is_none() {
+                    return Ok(CallStep::Complete(TYPE_ERROR));
+                }
+                next = Next::Suffix(value);
+                input = Input::Read(
+                    id,
+                    lookup(host, budget, heap, id, &b"flags".map(u16::from))?,
+                );
+            }
+            Next::Suffix(pattern) => {
+                return Ok(CallStep::Complete(
+                    pin!(join(host, budget, heap, pattern, value)).await?,
+                ));
+            }
+            Next::Return => return Err(Fault::InvalidState),
+        }
+    }
+}
+
+/// Direct callers cannot invoke guest callbacks.
+pub const fn immediate<R, E>(step: CallStep<R>) -> Result<BuiltinStep, Fault<E>>
+where
+    R: Copy,
+{
+    match step {
+        CallStep::Complete(outcome) => Ok(outcome),
+        CallStep::Call { .. } | CallStep::Forward { .. } => Err(Fault::Unsupported),
+    }
+}
+
 pub async fn get_flags<H>(
     host: &H,
     budget: &mut Budget,
@@ -235,15 +535,9 @@ pub async fn get_flags<H>(
 where
     H: HeapHost,
 {
-    match Member::lookup(host, budget, heap, id, &b"flags".map(u16::from))? {
-        Member::Value(value) => Ok(BuiltinStep::Return(value)),
-        Member::Getter(RegExpMethod::Flags) => flags(host, budget, heap, Value::Object(id)).await,
-        Member::Getter(method) => has_flag(heap, Value::Object(id), method),
-    }
+    immediate(pin!(begin_flags(host, budget, heap, id)).await?)
 }
 
-/// The flags getter is generic. Even genuine instances can override the
-/// boolean properties or inherit getters assigned to different names.
 pub async fn flags<H>(
     host: &H,
     budget: &mut Budget,
@@ -253,41 +547,9 @@ pub async fn flags<H>(
 where
     H: HeapHost,
 {
-    let Value::Object(id) = receiver else {
-        return Ok(TYPE_ERROR);
-    };
-    let mut output = [0; FLAGS.len()];
-    let mut count = 0usize;
-    for (method, letter) in FLAGS {
-        let Key::String(name) = Builtin::RegExp(method).definition().key else {
-            return Err(Fault::InvalidState);
-        };
-        let mut storage = [0; "unicodeSets".len()];
-        let key = storage.get_mut(..name.len()).ok_or(Fault::InvalidState)?;
-        for (unit, byte) in key.iter_mut().zip(name.bytes()) {
-            *unit = u16::from(byte);
-        }
-        let value = match Member::lookup(host, budget, heap, id, key)? {
-            Member::Value(value) => value,
-            Member::Getter(getter) => {
-                let step = has_flag(heap, receiver, getter)?;
-                let BuiltinStep::Return(value) = step else {
-                    return Ok(step);
-                };
-                value
-            }
-        };
-        if coerce::to_boolean(heap, value)? {
-            *output.get_mut(count).ok_or(Fault::InvalidState)? = letter;
-            count = count.checked_add(1).ok_or(Fault::Overflow)?;
-        }
-    }
-    let flags = output.get(..count).ok_or(Fault::InvalidState)?;
-    let id = coerce::ascii_string(host, budget, heap, flags).await?;
-    Ok(BuiltinStep::Return(Value::String(id)))
+    immediate(pin!(begin(host, budget, heap, RegExpMethod::Flags, receiver)).await?)
 }
 
-/// Read and coerce "source" before accessing "flags".
 pub async fn to_string<H>(
     host: &H,
     budget: &mut Budget,
@@ -297,25 +559,23 @@ pub async fn to_string<H>(
 where
     H: HeapHost,
 {
-    let Value::Object(id) = receiver else {
+    immediate(pin!(begin(host, budget, heap, RegExpMethod::ToString, receiver)).await?)
+}
+
+async fn join<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    pattern: Value,
+    flags: Value,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some(pattern) = coerce::Text::new(pattern)? else {
         return Ok(TYPE_ERROR);
     };
-    let first = match Member::lookup(host, budget, heap, id, &b"source".map(u16::from))? {
-        Member::Value(value) => BuiltinStep::Return(value),
-        Member::Getter(RegExpMethod::Source) => source(host, budget, heap, receiver).await?,
-        Member::Getter(method) => has_flag(heap, receiver, method)?,
-    };
-    let BuiltinStep::Return(value) = first else {
-        return Ok(first);
-    };
-    let Some(pattern) = coerce::Text::new(value)? else {
-        return Ok(TYPE_ERROR);
-    };
-    let step = get_flags(host, budget, heap, id).await?;
-    let BuiltinStep::Return(value) = step else {
-        return Ok(step);
-    };
-    let Some(flags) = coerce::Text::new(value)? else {
+    let Some(flags) = coerce::Text::new(flags)? else {
         return Ok(TYPE_ERROR);
     };
     let len = pattern
