@@ -845,7 +845,7 @@ fn unresolved_reference_retains_its_base() {
         Access::Value(Value::Undefined)
     );
     run(b.instantiate(
-        &prologue(&[(b'm', bytecode::Declaration::Let)]),
+        &prologue(Goal::Script, &[(b'm', bytecode::Declaration::Let)]),
         bytecode::Target(0),
     ))
     .unwrap()
