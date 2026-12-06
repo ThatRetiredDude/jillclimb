@@ -216,13 +216,28 @@ fn frozen_matches() {
 fn abrupt_completion() {
     let mut r = Run::new(&Policy::permissive());
     let slots = r.heap.slot_count().unwrap();
-    r.registers.pop();
+    // Neither a truncated record nor an extra argument fits the saved plan.
+    let required = r.registers.len();
+    for size in [2, required - 1, required + 1] {
+        r.registers.resize(size, Value::Null);
+        assert!(matches!(
+            r.send(r.first, Ok(Value::Null)),
+            Err(Fault::Capacity)
+        ));
+        assert!(matches!(
+            r.send(r.first, Err(Value::Null)),
+            Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(
+                Value::Null
+            ))))
+        ));
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+        assert_eq!(r.index().value, Value::Number(77.0));
+    }
+    r.registers.resize(required, Value::Undefined);
     assert!(matches!(
-        r.send(r.first, Ok(Value::Undefined)),
-        Err(Fault::Capacity)
+        r.send(r.first, Ok(Value::Null)),
+        Err(Fault::InvalidState)
     ));
-    assert_eq!(r.heap.slot_count().unwrap(), slots);
-    r.registers.push(Value::Undefined);
     let WorkStep::Run(CallStep::Forward { resume, .. }) =
         r.send(r.first, Ok(Value::Undefined)).unwrap()
     else {
