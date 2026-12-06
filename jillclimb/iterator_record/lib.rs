@@ -279,6 +279,12 @@ impl Progress {
 pub struct Resume(Stage);
 
 impl Resume {
+    /// Async iteration awaits the result of calling next or return.
+    /// It reads the iterator's getters synchronously.
+    pub const fn awaits_result(self) -> bool {
+        matches!(self.0, Stage::Result(_) | Stage::Closed(_))
+    }
+
     /// Only guest throw completions pass through here. Terminal faults
     /// bypass all guest continuations, including close.
     pub fn resume<H>(

@@ -1,4 +1,4 @@
-//! Generic synchronous Array factories. The VM retains the arguments,
+//! ECMAScript Array factories. The VM retains the arguments,
 //! including the mapper and its receiver, across guest callbacks.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -19,6 +19,23 @@ use value::{ObjectId, PropertyKey, Value};
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 type Step = CallStep<Resume>;
+
+/// Await applies to guest values only. Terminal failures never enter
+/// the guest promise rejection or iterator close paths.
+#[derive(Debug)]
+pub enum Operation<R: Copy = Resume> {
+    Run(CallStep<R>),
+    Await(Value, R),
+}
+
+impl Operation {
+    const fn synchronous<E>(self) -> Result<Step, Fault<E>> {
+        match self {
+            Self::Run(step) => Ok(step),
+            Self::Await(..) => Err(Fault::InvalidState),
+        }
+    }
+}
 
 /// The host and realm are borrowed only for the duration of one native step.
 pub struct Factory<'a, H: HeapHost, C> {
@@ -57,13 +74,14 @@ where
         }
         if method == ArrayMethod::Of {
             let length = Length::new(self.call.args.len()).ok_or(Fault::Overflow)?;
-            return pin!(self.construct(Input::Arguments(length))).await;
+            return pin!(self.construct(Plan::Ready(Input::Arguments(length), Mode::Sync)))
+                .await?
+                .synchronous();
         }
         if method != ArrayMethod::From {
             return Err(Fault::InvalidState);
         }
-        let map = self.call.arg(1);
-        if !matches!(map, Value::Undefined) && self.callable(map)?.is_none() {
+        if !self.valid_mapper()? {
             return Ok(Step::Complete(TYPE_ERROR));
         }
         let key = PropertyKey::Symbol(self.heap.well_known(WellKnownSymbol::Iterator)?);
@@ -77,7 +95,7 @@ where
                 args: Arguments::None,
                 resume: Resume(Phase::Method),
             }),
-            Some(Get::Value(method)) => pin!(self.method(method)).await,
+            Some(Get::Value(method)) => pin!(self.method(method)).await?.synchronous(),
         }
     }
 
@@ -86,19 +104,47 @@ where
         resume: Resume,
         result: Result<Value, Value>,
     ) -> Result<Step, Fault<H::Error>> {
+        pin!(self.proceed(resume, result)).await?.synchronous()
+    }
+
+    /// Validate mapping before looking up either iterator method.
+    pub fn valid_mapper(&self) -> Result<bool, Fault<H::Error>> {
+        let map = self.call.arg(1);
+        Ok(matches!(map, Value::Undefined) || self.callable(map)?.is_some())
+    }
+
+    /// Array.fromAsync opens its iterator before constructing the target.
+    /// The caller supplies an async iterator or its async-from-sync wrapper.
+    pub async fn start_async(
+        &mut self,
+        record: Option<Record>,
+    ) -> Result<Operation, Fault<H::Error>> {
+        match record {
+            Some(iter) => {
+                pin!(self.construct(Plan::Ready(Input::Iterable(iter), Mode::Async))).await
+            }
+            None => pin!(self.indexed(Mode::Async)).await,
+        }
+    }
+
+    pub async fn proceed(
+        &mut self,
+        resume: Resume,
+        result: Result<Value, Value>,
+    ) -> Result<Operation, Fault<H::Error>> {
         self.budget.charge(self.host, Resource::Fuel, 1)?;
         let (Ok(value) | Err(value)) = result;
         self.heap.check_value(value)?;
         if result.is_err() && !matches!(resume.0, Phase::Iterate(..)) {
             let thrown = BuiltinStep::Throw(value);
-            if let Phase::Map(cursor) = resume.0 {
+            if let Phase::Map(cursor) | Phase::Mapped(cursor) = resume.0 {
                 return self.fail(cursor, thrown);
             }
-            return Ok(Step::Complete(thrown));
+            return Ok(Operation::Run(Step::Complete(thrown)));
         }
-        match resume.0 {
-            Phase::Method => pin!(self.method(value)).await,
-            Phase::Length(items, next) => {
+        let (cursor, item) = match resume.0 {
+            Phase::Method => return pin!(self.method(value)).await,
+            Phase::Length(items, mode, next) => {
                 let step = pin!(array_length::resume(
                     self.host,
                     self.budget,
@@ -107,29 +153,39 @@ where
                     result
                 ))
                 .await?;
-                pin!(self.length(items, step)).await
+                return pin!(self.length(items, mode, step)).await;
             }
-            Phase::Construct(input) => pin!(self.created(input, value)).await,
+            Phase::Construct(input) => return pin!(self.created(input, value)).await,
             Phase::Open(target, next) => {
                 let progress = next.resume(self.host, self.budget, self.heap, result)?;
-                self.open(target, progress)
+                return self.open(target, progress);
             }
-            Phase::Iterate(cursor, next) => {
+            Phase::Iterate(cursor, next, awaiting) => {
+                if awaiting && result.is_ok() {
+                    let after = Resume(Phase::Iterate(cursor, next, false));
+                    return Ok(Operation::Await(value, after));
+                }
                 // IteratorClose can suppress a new exception. Always pass
-                // both completions through the iterator's continuation.
-                match next.resume(self.host, self.budget, self.heap, result)? {
-                    Progress::Done => pin!(self.finish(cursor.target, cursor.index)).await,
-                    Progress::Step(step) => {
-                        Ok(step.map_resume(|next| Resume(Phase::Iterate(cursor, next))))
-                    }
-                    Progress::Value(item) => pin!(self.copy(cursor, Item::Map(item))).await,
-                    Progress::Opened(_) => Err(Fault::InvalidState),
+                // either completion through the iterator's continuation.
+                let progress = next.resume(self.host, self.budget, self.heap, result)?;
+                match progress {
+                    Progress::Done => return pin!(self.finish(cursor.target, cursor.index)).await,
+                    Progress::Step(_) => return cursor.pending(progress),
+                    // A sync wrapper already unwrapped its element. A genuine
+                    // async iterator supplies its element unchanged.
+                    Progress::Value(value) => (cursor, Item::Map(value)),
+                    Progress::Opened(_) => return Err(Fault::InvalidState),
                 }
             }
-            Phase::Get(cursor) => pin!(self.copy(cursor, Item::Map(value))).await,
-            Phase::Map(cursor) => pin!(self.copy(cursor, Item::Write(value))).await,
-            Phase::Finish(target) => Ok(returned(target)),
-        }
+            Phase::Get(cursor) => (cursor, Item::Read(value)),
+            Phase::Value(cursor) => (cursor, Item::Map(value)),
+            Phase::Map(cursor) if cursor.mode == Mode::Async => {
+                return Ok(Operation::Await(value, Resume(Phase::Mapped(cursor))));
+            }
+            Phase::Map(cursor) | Phase::Mapped(cursor) => (cursor, Item::Write(value)),
+            Phase::Finish(target) => return Ok(Operation::Run(returned(target))),
+        };
+        pin!(self.copy(cursor, item)).await
     }
 
     fn callable(&self, value: Value) -> Result<Option<ObjectId>, Fault<H::Error>> {
@@ -141,13 +197,17 @@ where
         Ok(None)
     }
 
-    async fn method(&mut self, method: Value) -> Result<Step, Fault<H::Error>> {
+    async fn method(&mut self, method: Value) -> Result<Operation, Fault<H::Error>> {
         if !matches!(method, Value::Undefined | Value::Null) {
             let Some(callee) = self.callable(method)? else {
-                return Ok(Step::Complete(TYPE_ERROR));
+                return Ok(Operation::Run(Step::Complete(TYPE_ERROR)));
             };
-            return pin!(self.construct(Input::Iterable(callee))).await;
+            return pin!(self.construct(Plan::Method(callee))).await;
         }
+        pin!(self.indexed(Mode::Sync)).await
+    }
+
+    async fn indexed(&mut self, mode: Mode) -> Result<Operation, Fault<H::Error>> {
         let mut items = Receiver::new(self.call.arg(0)).ok_or(Fault::InvalidState)?;
         let step = pin!(array_length::of(
             self.host,
@@ -156,28 +216,31 @@ where
             &mut items
         ))
         .await?;
-        pin!(self.length(items, step)).await
+        pin!(self.length(items, mode, step)).await
     }
 
     async fn length(
         &mut self,
         items: Receiver,
+        mode: Mode,
         step: array_length::Step,
-    ) -> Result<Step, Fault<H::Error>> {
+    ) -> Result<Operation, Fault<H::Error>> {
         match step {
             array_length::Step::Invoke(step) => {
-                Ok(step.map_resume(|next| Resume(Phase::Length(items, next))))
+                Ok(Operation::Run(step.map_resume(|next| {
+                    Resume(Phase::Length(items, mode, next))
+                })))
             }
             array_length::Step::Length(length) => {
-                pin!(self.construct(Input::Indexed(items, length))).await
+                pin!(self.construct(Plan::Ready(Input::Indexed(items, length), mode))).await
             }
         }
     }
 
-    async fn construct(&mut self, input: Input<ObjectId>) -> Result<Step, Fault<H::Error>> {
+    async fn construct(&mut self, input: Plan) -> Result<Operation, Fault<H::Error>> {
         let length = match input {
-            Input::Arguments(length) | Input::Indexed(_, length) => Some(length),
-            Input::Iterable(_) => None,
+            Plan::Ready(Input::Arguments(length) | Input::Indexed(_, length), _) => Some(length),
+            Plan::Ready(Input::Iterable(_), _) | Plan::Method(_) => None,
         };
         if let Value::Object(callee) = self.call.receiver
             && callee != self.heap.intrinsic(Intrinsic::Array)?
@@ -187,15 +250,15 @@ where
                 None => Arguments::None,
                 Some(n) => Arguments::One(Value::Number(n.number())),
             };
-            return Ok(Step::Forward {
+            return Ok(Operation::Run(Step::Forward {
                 callee,
                 receiver: Value::Undefined,
                 new_target: Some(callee),
                 args: Source::Values(args),
                 resume: Resume(Phase::Construct(input)),
-            });
+            }));
         }
-        if let Input::Arguments(_) = input {
+        if let Plan::Ready(Input::Arguments(_), _) = input {
             let proto = self.heap.intrinsic(Intrinsic::ArrayPrototype)?;
             let done = pin!(array_species::array_from_values(
                 self.host,
@@ -205,7 +268,7 @@ where
                 proto
             ))
             .await?;
-            return Ok(Step::Complete(done));
+            return Ok(Operation::Run(Step::Complete(done)));
         }
         let size = length.map_or(0, Length::get);
         let done = pin!(array_species::array_create(
@@ -217,21 +280,17 @@ where
         ))
         .await?;
         let BuiltinStep::Return(target) = done else {
-            return Ok(Step::Complete(done));
+            return Ok(Operation::Run(Step::Complete(done)));
         };
         pin!(self.created(input, target)).await
     }
 
-    async fn created(
-        &mut self,
-        input: Input<ObjectId>,
-        value: Value,
-    ) -> Result<Step, Fault<H::Error>> {
+    async fn created(&mut self, input: Plan, value: Value) -> Result<Operation, Fault<H::Error>> {
         let Value::Object(target) = value else {
             return Err(Fault::InvalidState);
         };
-        let input = match input {
-            Input::Iterable(method) => {
+        let (input, mode) = match input {
+            Plan::Method(method) => {
                 // Use the method captured before construction.
                 let progress = Record::from_method(
                     self.host,
@@ -242,14 +301,14 @@ where
                 )?;
                 return self.open(target, progress);
             }
-            Input::Indexed(source, length) => Input::Indexed(source, length),
-            Input::Arguments(length) => Input::Arguments(length),
+            Plan::Ready(input, mode) => (input, mode),
         };
         let index = Length::new(0).ok_or(Fault::InvalidState)?;
         pin!(self.copy(
             Cursor {
                 target,
                 input,
+                mode,
                 index
             },
             Item::Next
@@ -257,15 +316,18 @@ where
         .await
     }
 
-    fn open(&mut self, target: ObjectId, progress: Progress) -> Result<Step, Fault<H::Error>> {
+    fn open(&mut self, target: ObjectId, progress: Progress) -> Result<Operation, Fault<H::Error>> {
         match progress {
-            Progress::Step(step) => Ok(step.map_resume(|next| Resume(Phase::Open(target, next)))),
+            Progress::Step(step) => Ok(Operation::Run(
+                step.map_resume(|next| Resume(Phase::Open(target, next))),
+            )),
             Progress::Opened(record) => {
                 let index = Length::new(0).ok_or(Fault::InvalidState)?;
                 let cursor = Cursor {
                     target,
                     index,
                     input: Input::Iterable(record),
+                    mode: Mode::Sync,
                 };
                 self.next(cursor, record)
             }
@@ -273,7 +335,7 @@ where
         }
     }
 
-    fn next(&mut self, cursor: Cursor, record: Record) -> Result<Step, Fault<H::Error>> {
+    fn next(&mut self, cursor: Cursor, record: Record) -> Result<Operation, Fault<H::Error>> {
         if cursor.index == Length::MAX {
             return self.fail(cursor, TYPE_ERROR);
         }
@@ -281,7 +343,11 @@ where
         cursor.pending(progress)
     }
 
-    async fn copy(&mut self, mut cursor: Cursor, mut item: Item) -> Result<Step, Fault<H::Error>> {
+    async fn copy(
+        &mut self,
+        mut cursor: Cursor,
+        mut item: Item,
+    ) -> Result<Operation, Fault<H::Error>> {
         loop {
             self.budget.charge(self.host, Resource::Fuel, 1)?;
             let index = cursor.index.get();
@@ -301,29 +367,32 @@ where
                             pin!(source.lookup(self.host, self.budget, self.heap, name)).await?;
                         cursor.input = Input::Indexed(source, end);
                         match got {
-                            None => Item::Map(Value::Undefined),
-                            Some(Get::Value(value)) => Item::Map(value),
+                            None => Item::Read(Value::Undefined),
+                            Some(Get::Value(value)) => Item::Read(value),
                             Some(Get::Getter(callee)) => {
-                                return Ok(Step::Call {
+                                return Ok(Operation::Run(Step::Call {
                                     callee,
                                     receiver: source.value(),
                                     args: Arguments::None,
                                     resume: Resume(Phase::Get(cursor)),
-                                });
+                                }));
                             }
                         }
                     }
                 };
             }
             let value = match item {
-                Item::Map(value) => {
+                Item::Read(value) if cursor.mode == Mode::Async => {
+                    return Ok(Operation::Await(value, Resume(Phase::Value(cursor))));
+                }
+                Item::Read(value) | Item::Map(value) => {
                     if let Value::Object(callee) = self.call.arg(1) {
-                        return Ok(Step::Call {
+                        return Ok(Operation::Run(Step::Call {
                             callee,
                             receiver: self.call.arg(2),
                             args: Arguments::Two([value, Value::Number(cursor.index.number())]),
                             resume: Resume(Phase::Map(cursor)),
-                        });
+                        }));
                     }
                     value
                 }
@@ -350,16 +419,20 @@ where
         }
     }
 
-    fn fail(&mut self, cursor: Cursor, error: BuiltinStep) -> Result<Step, Fault<H::Error>> {
+    fn fail(&mut self, cursor: Cursor, error: BuiltinStep) -> Result<Operation, Fault<H::Error>> {
         let Input::Iterable(record) = cursor.input else {
-            return Ok(Step::Complete(error));
+            return Ok(Operation::Run(Step::Complete(error)));
         };
         let progress = record.close(self.host, self.budget, self.heap, error)?;
         cursor.pending(progress)
     }
 
-    async fn finish(&mut self, target: ObjectId, length: Length) -> Result<Step, Fault<H::Error>> {
-        Ok(
+    async fn finish(
+        &mut self,
+        target: ObjectId,
+        length: Length,
+    ) -> Result<Operation, Fault<H::Error>> {
+        Ok(Operation::Run(
             match pin!(array_write::set_length(
                 self.host,
                 self.budget,
@@ -378,7 +451,7 @@ where
                     resume: Resume(Phase::Finish(target)),
                 },
             },
-        )
+        ))
     }
 }
 
@@ -388,12 +461,14 @@ pub struct Resume(Phase);
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Method,
-    Length(Receiver, array_length::Resume),
-    Construct(Input<ObjectId>),
+    Length(Receiver, Mode, array_length::Resume),
+    Construct(Plan),
     Open(ObjectId, iterator_record::Resume),
-    Iterate(Cursor, iterator_record::Resume),
+    Iterate(Cursor, iterator_record::Resume, bool),
     Get(Cursor),
+    Value(Cursor),
     Map(Cursor),
+    Mapped(Cursor),
     Finish(ObjectId),
 }
 
@@ -401,29 +476,45 @@ enum Phase {
 struct Cursor {
     target: ObjectId,
     index: Length,
-    input: Input<Record>,
+    input: Input,
+    mode: Mode,
 }
 
 impl Cursor {
-    fn pending<E>(self, progress: Progress) -> Result<Step, Fault<E>> {
+    fn pending<E>(self, progress: Progress) -> Result<Operation, Fault<E>> {
         let Progress::Step(step) = progress else {
             return Err(Fault::InvalidState);
         };
-        Ok(step.map_resume(|next| Resume(Phase::Iterate(self, next))))
+        Ok(Operation::Run(step.map_resume(|next| {
+            let awaiting = self.mode == Mode::Async && next.awaits_result();
+            Resume(Phase::Iterate(self, next, awaiting))
+        })))
     }
 }
 
-/// Before construction the iterable carries the saved @@iterator method.
-/// After opening, the record retains the receiver and cached next method.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    Sync,
+    Async,
+}
+
+/// Only Array.from defers opening the iterator until after construction.
 #[derive(Clone, Copy, Debug)]
-enum Input<I> {
+enum Plan {
+    Method(ObjectId),
+    Ready(Input, Mode),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Input {
     Arguments(Length),
     Indexed(Receiver, Length),
-    Iterable(I),
+    Iterable(Record),
 }
 
 enum Item {
     Next,
+    Read(Value),
     Map(Value),
     Write(Value),
 }

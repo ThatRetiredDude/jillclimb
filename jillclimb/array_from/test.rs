@@ -1,9 +1,9 @@
-//! Exercise unpublished primitive wrappers on the path to construction.
+//! Exercise factory reservations and guest callback transitions.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use array_from::Factory;
-use call::{Call, CallStep};
+use array_from::{Factory, Operation};
+use call::{Arguments, BuiltinStep, Call, CallStep};
 use heap_test_host::{Local, ready};
 use intrinsic::{ArrayMethod, Intrinsic};
 use policy::{Budget, Fault, Limit, Policy, Resource};
@@ -54,4 +54,53 @@ fn interrupted_length_read() {
             assert_eq!(heap.slot_count().unwrap(), slots, "fuel {cut}");
         }
     }
+}
+
+/// The indexed async path awaits the item and the mapper separately.
+/// Rejections bypass the remaining operations.
+#[test]
+fn indexed_awaits() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[Value::Number(9.0)],
+    };
+    let mut factory = Factory::new(&Local, &mut budget, &mut heap, call, |_, _, _| Ok(false));
+    let CallStep::Complete(BuiltinStep::Return(items)) =
+        ready(factory.begin(ArrayMethod::Of)).unwrap()
+    else {
+        panic!("expected source");
+    };
+    let mapper = heap.intrinsic(Intrinsic::Object).unwrap();
+    let args = [items, Value::Object(mapper), Value::Null];
+    let call = Call {
+        args: &args,
+        ..call
+    };
+    let mut factory = Factory::new(&Local, &mut budget, &mut heap, call, |_, _, _| Ok(false));
+    let Operation::Await(Value::Number(9.0), next) = ready(factory.start_async(None)).unwrap()
+    else {
+        panic!("expected item await");
+    };
+    let Operation::Run(CallStep::Call {
+        callee,
+        receiver: Value::Null,
+        args: Arguments::Two([Value::Number(3.0), Value::Number(0.0)]),
+        resume,
+    }) = ready(factory.proceed(next, Ok(Value::Number(3.0)))).unwrap()
+    else {
+        panic!("expected mapper");
+    };
+    assert_eq!(callee, mapper);
+    let Operation::Await(Value::Number(4.0), next) =
+        ready(factory.proceed(resume, Ok(Value::Number(4.0)))).unwrap()
+    else {
+        panic!("expected mapper await");
+    };
+    assert!(matches!(
+        ready(factory.proceed(next, Err(Value::Null))).unwrap(),
+        Operation::Run(CallStep::Complete(BuiltinStep::Throw(Value::Null)))
+    ));
 }
