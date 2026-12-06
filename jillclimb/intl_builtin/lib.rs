@@ -6,15 +6,15 @@
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::{Text, to_number};
 use heap::{Heap, HeapHost, ObjectKind};
+use intl_record::{Size, record};
 use intrinsic::{IntlMethod, Intrinsic};
 use length::Length;
 use locale_list::Locales;
 use normalize::{Error, Form};
 use policy::{Budget, Fault, Resource};
-use property::Descriptor;
 use segment::{Granularity, Segment, Segments};
 use to_object::get_prototype_from_constructor;
-use value::{ObjectId, PropertyKey, StringId, Value};
+use value::{ObjectId, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const RANGE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Range);
@@ -385,11 +385,7 @@ impl Data {
             let source = input
                 .get(self.segment.start()..self.segment.end())
                 .ok_or(Fault::InvalidState)?;
-            let target = units.get_mut(..source.len()).ok_or(Fault::Capacity)?;
-            for (slot, unit) in target.iter_mut().zip(source) {
-                budget.charge(host, Resource::Fuel, 1)?;
-                *slot = *unit;
-            }
+            heap::copy(host, budget, source, units)?;
             Ok(source.len())
         })?;
         record(host, budget, heap, self.fields(Value::String(piece)))
@@ -417,24 +413,6 @@ impl Data {
 }
 
 type Field = (&'static str, Value);
-
-/// Capacity for fresh ordinary objects, including their names and properties.
-#[derive(Default)]
-struct Size {
-    slots: usize,
-    units: usize,
-}
-
-impl Size {
-    fn record<E>(&mut self, fields: impl IntoIterator<Item = Field>) -> Result<(), Fault<E>> {
-        self.slots = self.slots.checked_add(1).ok_or(Fault::Overflow)?;
-        for (key, _) in fields {
-            self.slots = self.slots.checked_add(2).ok_or(Fault::Overflow)?;
-            self.units = self.units.checked_add(key.len()).ok_or(Fault::Overflow)?;
-        }
-        Ok(())
-    }
-}
 
 /// ECMA-262 §22.1.3.15. Convert the receiver before examining the form.
 pub async fn normalize<H>(
@@ -528,30 +506,4 @@ where
     let size = result.size()?;
     heap.reserve(host, budget, size.slots, size.units).await?;
     result.build(host, budget, heap)
-}
-
-fn record<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    fields: impl IntoIterator<Item = Field>,
-) -> Result<Value, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let prototype = heap.intrinsic(Intrinsic::ObjectPrototype)?;
-    let object = heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
-    for (key, value) in fields {
-        let name = heap.intern_str(host, budget, key)?;
-        if !heap.define(
-            host,
-            budget,
-            object,
-            PropertyKey::String(name),
-            Descriptor::data(value).into(),
-        )? {
-            return Err(Fault::InvalidState);
-        }
-    }
-    Ok(Value::Object(object))
 }
