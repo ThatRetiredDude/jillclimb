@@ -4,7 +4,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use access::Get;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use iterator_record::{Progress as Iteration, Record};
@@ -149,28 +148,42 @@ impl Cursor {
                         .close(host, budget, heap, TYPE_ERROR)
                         .map(Progress::Step);
                 };
-                match access::named(host, budget, heap, entry, &[u16::from(b'0')])? {
-                    Get::Getter(callee) => Ok(getter(callee, entry, Stage::Key(self, entry))),
-                    Get::Value(key) => self.value(host, budget, heap, entry, key),
-                }
+                self.read_entry(host, budget, heap, entry, None)
             }
         }
     }
 
-    fn value<H>(
+    /// Read "0" before "1". Either Get can suspend and change the
+    /// remaining lookup, including through an exotic prototype.
+    fn read_entry<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
         entry: ObjectId,
-        key: Value,
+        mut key: Option<Value>,
     ) -> Result<Progress, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        match access::named(host, budget, heap, entry, &[u16::from(b'1')])? {
-            Get::Getter(callee) => Ok(getter(callee, entry, Stage::Pair(self, key))),
-            Get::Value(value) => Ok(Progress::Item(self, Entry::Pair(key, value))),
+        loop {
+            let index = if key.is_some() { b'1' } else { b'0' };
+            let name = PropertyKey::String(string_unit::id(u16::from(index)));
+            let step = proxy_trap::read_key(host, budget, heap, entry, name, Value::Object(entry))?;
+            let CallStep::Complete(outcome) = step else {
+                let stage = match key {
+                    Some(key) => Stage::Pair(self, key),
+                    None => Stage::Key(self, entry),
+                };
+                return Ok(Progress::Step(step.map_resume(|()| Resume(stage))));
+            };
+            let BuiltinStep::Return(value) = outcome else {
+                return self.close(host, budget, heap, outcome).map(Progress::Step);
+            };
+            if let Some(key) = key {
+                return Ok(Progress::Item(self, Entry::Pair(key, value)));
+            }
+            key = Some(value);
         }
     }
 }
@@ -226,7 +239,7 @@ impl Resume {
                 pending(r.resume(host, budget, heap, result)?, Stage::Close).map(Progress::Step)
             }
             Stage::Key(cursor, entry) => match result {
-                Ok(key) => cursor.value(host, budget, heap, entry, key),
+                Ok(key) => cursor.read_entry(host, budget, heap, entry, Some(key)),
                 Err(error) => cursor
                     .close(host, budget, heap, BuiltinStep::Throw(error))
                     .map(Progress::Step),
@@ -258,15 +271,6 @@ enum Stage {
     Key(Cursor, ObjectId),
     Pair(Cursor, Value),
     Close(iterator_record::Resume),
-}
-
-const fn getter(callee: ObjectId, receiver: ObjectId, stage: Stage) -> Progress {
-    Progress::Step(CallStep::Call {
-        callee,
-        receiver: Value::Object(receiver),
-        args: Arguments::None,
-        resume: Resume(stage),
-    })
 }
 
 fn pending<E>(

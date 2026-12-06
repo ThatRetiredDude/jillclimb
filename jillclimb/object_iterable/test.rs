@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
 use object_iterable::{Resume, begin, resume};
@@ -292,4 +292,48 @@ fn bigint_key() {
     };
     let zero = PropertyKey::String(t.text("0"));
     assert_eq!(t.own(group, zero), Value::Undefined);
+}
+
+/// Inherited traps receive the entry, with "0" read before "1".
+/// A throw from the second read takes precedence over iterator close errors.
+#[test]
+fn intercepted_entry() {
+    let mut t = Test::new();
+    let proxy = t
+        .heap
+        .create_object(
+            &Local,
+            &mut t.budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: Some(ProxySlots {
+                    target: t.items,
+                    handler: t.items,
+                }),
+            },
+            None,
+        )
+        .unwrap();
+    let entry = t
+        .heap
+        .create_object(&Local, &mut t.budget, ObjectKind::Ordinary, Some(proxy))
+        .unwrap();
+    let entry = Value::Object(entry);
+    t.set(t.result, "value", entry);
+    let get = t.heap.intrinsic(Intrinsic::ReflectGet).unwrap();
+    let mut r = t.begin(ObjectMethod::FromEntries);
+    let mut result = Value::Object(t.result);
+    for name in ["0", "1"] {
+        let key = Value::String(t.text(name));
+        r = requested(
+            t.resume(r, Ok(result)),
+            get,
+            Value::Undefined,
+            &[Value::Object(proxy), key, entry],
+        );
+        result = Value::Undefined;
+    }
+    let r = t.next(r, Err(entry));
+    assert!(matches!(t.resume(r, Err(Value::Null)),
+        CallStep::Complete(BuiltinStep::Throw(error)) if error == entry));
 }
