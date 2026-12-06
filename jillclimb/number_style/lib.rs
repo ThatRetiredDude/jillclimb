@@ -8,6 +8,7 @@ use core::fmt;
 use number_unit::{Currency, Unit};
 use numbering_system::System;
 
+pub use plural_rules::{Category as PluralCategory, Kind as PluralKind, Locale as PluralLocale};
 pub use rounding::RoundingMode;
 
 /// Defaults for a standard decimal formatter. Style/notation-dependent
@@ -24,9 +25,10 @@ pub struct Options {
     pub digits: DigitOptions,
 }
 
-/// Immutable slots used by an English plural rules instance.
+/// Immutable slots used by an Intl plural rules instance.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PluralOptions {
+    pub locale: PluralLocale,
     pub kind: PluralKind,
     pub notation: Notation,
     pub mode: RoundingMode,
@@ -35,6 +37,14 @@ pub struct PluralOptions {
 }
 
 impl PluralOptions {
+    pub const fn selector(self) -> PluralSelector {
+        PluralSelector {
+            locale: self.locale,
+            kind: self.kind,
+            compact: matches!(self.notation, Notation::Compact(_)),
+        }
+    }
+
     /// `ResolvePlural` calls `FormatNumericToString` on the unscaled input.
     /// It uses the sign for rounding but compares unsigned digit strings.
     /// Notation has already determined the default precision.
@@ -50,11 +60,13 @@ impl PluralOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum PluralKind {
-    #[default]
-    Cardinal,
-    Ordinal,
+/// Selection follows rounding. It does not need to retain another copy
+/// of the digit slots across either operand's guest conversion.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PluralSelector {
+    pub locale: PluralLocale,
+    pub kind: PluralKind,
+    pub compact: bool,
 }
 
 /// Digit bounds and increment verified together. These are representation

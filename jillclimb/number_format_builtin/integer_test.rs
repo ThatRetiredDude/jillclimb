@@ -301,7 +301,11 @@ fn plural_ranges() {
             "other",
         ),
     ] {
-        let result = js.render(settings, values, Output::Plural(kind));
+        let rules = PluralOptions {
+            kind,
+            ..PluralOptions::default()
+        };
+        let result = js.render(settings, values, Output::Plural(rules.selector()));
         assert_eq!(js.read(result), expected);
     }
 }

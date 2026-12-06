@@ -1843,6 +1843,15 @@ fn restored_number_options() {
 /// tags, invalid bounds and incompatible increments release staging.
 #[test]
 fn restored_plural_options() {
+    for locale in [
+        number_style::PluralLocale::ENGLISH,
+        number_style::PluralLocale::lookup(&b"pt-PT".map(u16::from)).unwrap(),
+    ] {
+        plural_options(locale);
+    }
+}
+
+fn plural_options(locale: number_style::PluralLocale) {
     use number_style::{
         CompactDisplay, DigitOptions, Notation, PluralKind, PluralOptions, Precision, Range,
         RoundingMode, TrailingZero,
@@ -1852,6 +1861,7 @@ fn restored_plural_options() {
         significant: Range { min: 1, max: 21 },
     };
     let kind = ObjectKind::PluralRules(PluralOptions {
+        locale,
         kind: PluralKind::Ordinal,
         notation: Notation::Compact(CompactDisplay::Long),
         mode: RoundingMode::HalfFloor,
@@ -1876,6 +1886,10 @@ fn restored_plural_options() {
         drop(heap);
 
         let tag = saved.0.iter().position(|a| *a == Atom::U8(74)).unwrap();
+        assert_eq!(
+            saved.0[tag + 1],
+            Atom::U8(if locale.name() == "en" { 1 } else { 2 })
+        );
         for i in tag + 1..saved.0.len() {
             let mut invalid = saved.clone();
             invalid.0[i] = if matches!(saved.0[i], Atom::U16(_)) {

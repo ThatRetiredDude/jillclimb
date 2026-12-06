@@ -2,6 +2,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+/// Available names have a language (up to eight letters), an optional
+/// four-letter script and an optional region of up to three characters.
+pub const NAME_WIDTH: usize = 8 + 1 + 4 + 1 + 3;
+
 /// Each regional or script-specific locale has an available base
 /// language. Both matchers use prefix lookup, so filtering a validated
 /// request needs only its canonical primary language.
@@ -27,7 +31,22 @@ impl Available {
 
     fn primary(self, language: &[u16]) -> bool {
         match self {
-            Self::English | Self::Number | Self::Plural => language == [0x65, 0x6e],
+            Self::English | Self::Number => language == [0x65, 0x6e],
+            Self::Plural => plural_rules::Locale::lookup(language).is_some(),
         }
     }
+}
+
+/// Find the longest available subtag prefix of a canonicalized request.
+/// Extensions and variants may be arbitrarily long. No available name
+/// contains either, so no search needs to traverse them.
+pub fn lookup<T>(canonical: &[u16], exact: impl Fn(&[u16]) -> Option<T>) -> Option<T> {
+    for end in (2..=canonical.len().min(NAME_WIDTH)).rev() {
+        if canonical.get(end).is_none_or(|unit| *unit == 0x2d)
+            && let Some(found) = exact(canonical.get(..end)?)
+        {
+            return Some(found);
+        }
+    }
+    None
 }

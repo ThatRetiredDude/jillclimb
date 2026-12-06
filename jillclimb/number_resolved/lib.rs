@@ -77,7 +77,7 @@ where
     H: HeapHost,
 {
     let service = [
-        Some(("locale", Data::String("en"))),
+        Some(("locale", Data::String(options.locale.name()))),
         Some(("type", Data::String(options.kind.name()))),
         Some(("notation", Data::String(options.notation.name()))),
         compact(options.notation),
@@ -93,12 +93,16 @@ where
             .chain(once(("pluralCategories", Data::Value(categories))))
             .chain(rounding.iter().copied())
     };
-    let names = number_localize::categories(options.kind);
-    let mut size = Size::strings(host, budget, names.iter().copied())?;
+    let names = options
+        .locale
+        .categories(options.kind)
+        .iter()
+        .map(|name| name.name());
+    let mut size = Size::strings(host, budget, names.clone())?;
     size.record(fields(Value::Undefined))?;
     heap.reserve(host, budget, size.slots, size.units).await?;
     let mut batch = heap.batch();
-    let categories = intl_record::strings(host, budget, &mut batch, names.iter().copied())?;
+    let categories = intl_record::strings(host, budget, &mut batch, names)?;
     let object = intl_record::record(host, budget, &mut batch, fields(categories))?;
     budget.check(host)?;
     batch.commit();

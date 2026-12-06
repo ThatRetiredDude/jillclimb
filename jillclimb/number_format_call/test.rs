@@ -143,7 +143,7 @@ fn exact_inputs() {
 fn reflection() {
     expect_true(
         r"
-        var rules = new Intl.PluralRules(['de', 'en-u-ca-japanese'], {type: 'ordinal'});
+        var rules = new Intl.PluralRules(['qaa', 'en-u-ca-japanese'], {type: 'ordinal'});
         var first = rules.resolvedOptions();
         var second = rules.resolvedOptions();
         first.pluralCategories[0] = 'wrong';
@@ -161,8 +161,55 @@ fn reflection() {
             same(Object.keys(second), ['locale', 'type', 'notation', 'minimumIntegerDigits',
                 'minimumFractionDigits', 'maximumFractionDigits', 'pluralCategories',
                 'roundingIncrement', 'roundingMode', 'roundingPriority', 'trailingZeroDisplay']) &&
-            same(supported, ['en-US']);
+            same(supported, ['en-US', 'fr']);
     ",
+    );
+}
+
+/// Rounded digits, visible zeros and compact scale participate in
+/// locale-specific rules. Integer residues must survive beyond binary64.
+#[test]
+fn regional_categories() {
+    expect_true(
+        r"
+        var P = Intl.PluralRules;
+        var ru = new P('ru-RU');
+        var large = 10n ** 520n;
+        var pt = new P(['qaa', 'PT-pt-u-nu-arab', 'pt']);
+        var arabic = new P('ar');
+        var ordinal = new P('cy', {type:'ordinal'});
+        var precise = new P('is', {maximumFractionDigits: 60, minimumFractionDigits: 60});
+        var compact = new P('fr', {notation: 'compact', maximumFractionDigits: 3});
+        var alias = new P('iw');
+        var names = arabic.resolvedOptions().pluralCategories;
+        ru.resolvedOptions().locale === 'ru' && ru.select(large + 21n) === 'one' &&
+            ru.select(large + 24n) === 'few' && ru.select(large + 14n) === 'many' &&
+            new P('ru', {minimumFractionDigits: 1}).select(1) === 'other' &&
+            pt.resolvedOptions().locale === 'pt-PT' && pt.select(0) === 'other' &&
+            new P('pt-BR').select(0) === 'one' && new P('ja').select(1) === 'other' &&
+            names.join('-') === 'zero-one-two-few-many-other' &&
+            arabic.select(0) === 'zero' && arabic.select('99.0001') === 'many' &&
+            ordinal.select(8) === 'zero' && alias.resolvedOptions().locale === 'he' &&
+            precise.select('0.1000000000000000000000000000000000021') === 'one' &&
+            compact.select('1100000') === 'many' && new P('fr').select('1100000') === 'other';
+        ",
+    );
+}
+
+/// A range may differ from both endpoints, unless rounding gives the
+/// same unsigned decimal string. Canonical filtering preserves extensions.
+#[test]
+fn regional_ranges() {
+    expect_true(
+        r"
+        var P = Intl.PluralRules, sl = new P('sl');
+        var supports = P.supportedLocalesOf(['qaa', 'sh', 'pt-pt-u-nu-arab', 'PT-PT-u-nu-arab']);
+        sl.select(1) === 'one' && sl.select(101) === 'one' &&
+            sl.selectRange(1, 101) === 'few' && sl.selectRange(-1, 1.00001) === 'one' &&
+            new P('de').selectRange(0, 1) === 'one' &&
+            new P('en').selectRange(0, 1) === 'other' &&
+            supports.join(',') === 'sr-Latn,pt-PT-u-nu-arab';
+        ",
     );
 }
 
@@ -266,6 +313,8 @@ fn snapshot_selection() {
                 roundingIncrement: 25, roundingMode: 'floor'
             });
             var holder = {p: formatter, large: 10000000000000000000000000000000023n};
+            var regional = new Intl.PluralRules('pt-PT-u-nu-arab');
+            holder.regional = regional;
         ",
         CompileOptions::default(),
         &policy,
@@ -275,7 +324,9 @@ fn snapshot_selection() {
         &Local,
         r"
             var rules = holder.p;
-            rules === formatter && rules.resolvedOptions().roundingIncrement === 25 &&
+            holder.regional === regional && regional.resolvedOptions().locale === 'pt-PT' &&
+                regional.select(0) === 'other' && regional.select(1000000) === 'many' &&
+                rules === formatter && rules.resolvedOptions().roundingIncrement === 25 &&
                 rules.select(holder.large) === 'few' &&
                 rules.selectRange('-1.99', '2.24') === 'two' &&
                 rules.selectRange('1.99', '2.24') === 'other';

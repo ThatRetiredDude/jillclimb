@@ -375,3 +375,24 @@ fn large_ordinals() {
         assert_eq!(number.category(PluralKind::Ordinal), expected);
     }
 }
+
+/// Plural selection debits even fractional zeros beyond the significant
+/// spelling, and propagates a rejected debit before producing a result.
+#[test]
+fn visible_digit_cost() {
+    let mut output = [0; WIDTH];
+    let settings = PluralOptions {
+        digits: DigitOptions::new(1, Precision::Fraction(Range { min: 100, max: 100 }), 1).unwrap(),
+        ..PluralOptions::default()
+    };
+    let value = Localized::number(1.0, settings.numeric(), &mut output).unwrap();
+    let declined = value.select(settings.selector(), Err);
+    assert_eq!(declined, Err(106));
+    let category = value
+        .select(settings.selector(), |charge| {
+            assert_eq!(charge, 106);
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    assert_eq!(category.name(), "other");
+}

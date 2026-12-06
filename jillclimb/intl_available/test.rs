@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use intl_available::Available;
+use plural_rules::Locale;
 
 /// Regional and Unicode subtags must not hide an available language.
 /// Matching a primary language must agree with matching the full tag.
@@ -22,6 +23,31 @@ fn matching() {
                 let tag: Vec<_> = format!("{primary}{tail}").encode_utf16().collect();
                 assert_eq!(service.matches(&tag), supported);
             }
+        }
+    }
+}
+
+/// Lookup resolves the longest complete matching prefix even for
+/// unbounded extensions. Prefixes inside a subtag are never candidates.
+#[test]
+fn plural_names() {
+    for (input, expected) in [
+        ("pt-PT", Some("pt-PT")),
+        ("pt-BR", Some("pt")),
+        ("kok-Latn-IN", Some("kok-Latn")),
+        ("ru", Some("ru")),
+        ("england", None),
+        ("qaa", None),
+    ] {
+        let mut tag: Vec<_> = input.encode_utf16().collect();
+        for suffix in ["", "-u-nu-arab-x", &"-a".repeat(20_000)] {
+            tag.extend(suffix.encode_utf16());
+            assert_eq!(Available::Plural.matches(&tag), expected.is_some());
+            let locale = intl_available::lookup(&tag, |candidate| {
+                assert!(candidate.len() <= intl_available::NAME_WIDTH);
+                Locale::lookup(candidate)
+            });
+            assert_eq!(locale.map(Locale::name), expected);
         }
     }
 }

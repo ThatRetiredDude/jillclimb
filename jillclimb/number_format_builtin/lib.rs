@@ -13,7 +13,7 @@ use number_localize::{Localized, Part};
 use number_options::Resolved;
 use number_parse::Intl;
 use number_round::{Magnitude, WIDTH};
-use number_style::{Options, PluralKind};
+use number_style::{Options, PluralSelector};
 use policy::{Budget, Fault, Resource};
 use value::{BigIntId, ObjectId, Value};
 
@@ -26,13 +26,21 @@ enum Pattern<'a> {
 }
 
 impl Pattern<'_> {
-    fn category(&self, kind: PluralKind) -> &'static str {
-        match self {
-            // ResolvePluralRange gives the first result when the rounded
-            // strings match. All distinct English ranges use "other".
-            Self::Single(value) | Self::Approximate(value) => value.category(kind),
-            Self::Range(..) => "other",
-        }
+    fn category<E>(
+        &self,
+        rules: PluralSelector,
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<&'static str, E> {
+        let result = match self {
+            // Equal unsigned formatted strings select the first category.
+            Self::Single(value) | Self::Approximate(value) => value.select(rules, charge)?,
+            Self::Range(start, end) => {
+                let left = start.select(rules, &mut charge)?;
+                let right = end.select(rules, charge)?;
+                rules.locale.range(rules.kind, left, right)
+            }
+        };
+        Ok(result.name())
     }
 }
 
@@ -63,7 +71,7 @@ impl intl_render::Pattern for Pattern<'_> {
 pub enum Output {
     Text,
     Parts,
-    Plural(PluralKind),
+    Plural(PluralSelector),
 }
 
 /// Primitive operands after all guest conversion hooks have finished.
@@ -303,8 +311,9 @@ where
         Pattern::Single(&start)
     };
     let (batch, value) = match output {
-        Output::Plural(kind) => {
-            let category = pattern.category(kind);
+        Output::Plural(rules) => {
+            let category =
+                pattern.category(rules, |cost| guard.charge(host, Resource::Fuel, cost))?;
             pin!(heap.reserve(host, &mut guard, 1, category.len())).await?;
             let mut batch = heap.batch();
             let value = Value::String(batch.intern_str(host, &mut guard, category)?);

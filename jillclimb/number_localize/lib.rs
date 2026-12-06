@@ -2,13 +2,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::convert::Infallible;
 use core::str;
 
 use number_data::{LABEL_WIDTH, Patterns};
 use number_round::{Invalid, Magnitude, Rounded, WIDTH};
 use number_style::{
-    CompactDisplay, CurrencyDisplay, CurrencySign, Notation, Options, PluralKind, Sign, Style,
-    UnitDisplay,
+    CompactDisplay, CurrencyDisplay, CurrencySign, Notation, Options, PluralCategory, PluralKind,
+    PluralSelector, Sign, Style, UnitDisplay,
 };
 use number_unit::{UNIT_WIDTH, Unit};
 use numbering_system::System;
@@ -250,12 +251,29 @@ impl<'a> Localized<'a> {
         matches!(self.amount, Amount::Nan)
     }
 
-    /// English CLDR rules use the rounded magnitude and visible fraction.
+    /// English services operating on a bounded rounded value.
     pub fn category(&self, kind: PluralKind) -> &'static str {
+        let rules = PluralSelector {
+            kind,
+            ..PluralSelector::default()
+        };
+        match self.select(rules, |_| Ok::<_, Infallible>(())) {
+            Ok(category) => category.name(),
+            Err(never) => match never {},
+        }
+    }
+
+    /// `ResolvePlural` supplies an unscaled rounded decimal. Charge for
+    /// every examined position, including displayed fractional padding.
+    pub fn select<E>(
+        &self,
+        rules: PluralSelector,
+        charge: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<PluralCategory, E> {
         match self.amount {
-            Amount::Nan | Amount::Infinity => "other",
-            Amount::Finite(number) => plural(number, kind),
-            Amount::Integer(number, _) => plural(number, kind),
+            Amount::Nan | Amount::Infinity => Ok(PluralCategory::Other),
+            Amount::Finite(number) => plural(number, rules, charge),
+            Amount::Integer(number, _) => plural(number, rules, charge),
         }
     }
 
@@ -470,38 +488,30 @@ where
         && number.fraction == 0
 }
 
-/// Possible English results, ordered as in ECMA-402 Table 32.
-pub const fn categories(kind: PluralKind) -> &'static [&'static str] {
-    match kind {
-        PluralKind::Cardinal => &["one", "other"],
-        PluralKind::Ordinal => &["one", "two", "few", "other"],
-    }
-}
-
-fn plural<D>(number: Rounded<'_, D>, kind: PluralKind) -> &'static str
+fn plural<D, E>(
+    number: Rounded<'_, D>,
+    rules: PluralSelector,
+    charge: impl FnOnce(usize) -> Result<(), E>,
+) -> Result<PluralCategory, E>
 where
-    D: Copy + Eq + From<u8> + Into<u16>,
+    D: Copy + Into<u16>,
 {
-    if kind == PluralKind::Cardinal {
-        return if one(number) { "one" } else { "other" };
-    }
-    // Ordinals ending in 1, 2 or 3 except 11, 12 or 13. Digits
-    // exclude trailing zeros, so a nonzero units digit must be last.
-    let Some((&last, prefix)) = number.digits.split_last() else {
-        return "other";
+    charge(usize::from(number.fraction).saturating_add(6))?;
+    // In CLDR 49 the locales with compact-specific rules distinguish
+    // unscaled values, thousands, and millions or larger powers.
+    let compact = if rules.compact {
+        let power = number.exponent.clamp(0, 12).div_euclid(3).saturating_mul(3);
+        power.unsigned_abs()
+    } else {
+        0
     };
-    if number.power != 0
-        || usize::try_from(number.exponent).ok() != Some(prefix.len())
-        || prefix.last() == Some(&D::from(b'1'))
-    {
-        return "other";
-    }
-    match last.into() {
-        0x31 => "one",
-        0x32 => "two",
-        0x33 => "few",
-        _ => "other",
-    }
+    Ok(rules.locale.select(
+        rules.kind,
+        number.digits,
+        number.exponent,
+        number.fraction,
+        compact,
+    ))
 }
 
 fn same<D, E>(

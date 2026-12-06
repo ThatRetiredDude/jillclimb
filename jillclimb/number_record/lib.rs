@@ -2,10 +2,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use intl_available::NAME_WIDTH;
 use number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, Options,
-    PluralKind, PluralOptions, Precision, Range, RoundingMode, Sign, Style, TrailingZero,
-    UnitDisplay,
+    PluralKind, PluralLocale, PluralOptions, Precision, Range, RoundingMode, Sign, Style,
+    TrailingZero, UnitDisplay,
 };
 use number_unit::{Currency, UNIT_WIDTH, Unit};
 use numbering_system::System;
@@ -33,6 +34,7 @@ macro_rules! tags {
 }
 
 const VERSION: u8 = 1;
+const NAMED_LOCALE: u8 = 2;
 
 trait Tagged: Sized {
     fn tag(self) -> u8;
@@ -148,7 +150,8 @@ where
     write_digits(out, options.digits)
 }
 
-/// English has no locale extension slots for plural selection.
+/// A plural rules instance retains only its resolved locale, without
+/// extensions. Version 1 implicitly selects English.
 pub fn write_plural<H, W>(
     out: &mut Encoder<'_, H, W>,
     options: PluralOptions,
@@ -157,7 +160,7 @@ where
     H: Host,
     W: Writer,
 {
-    out.u8(VERSION)?;
+    write_locale(out, options.locale.name())?;
     out.u8(options.kind.tag())?;
     out.u8(options.notation.tag())?;
     out.u8(options.mode.tag())?;
@@ -263,16 +266,55 @@ where
     H: Host,
     R: Reader,
 {
-    if input.u8()? != VERSION {
-        return Err(SnapshotError::Version);
-    }
     Ok(PluralOptions {
+        locale: read_locale(input, PluralLocale::ENGLISH, PluralLocale::lookup)?,
         kind: read_tag(input)?,
         notation: read_tag(input)?,
         mode: read_tag(input)?,
         trailing: read_tag(input)?,
         digits: read_digits(input)?,
     })
+}
+
+fn write_locale<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    name: &str,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    if name == "en" {
+        out.u8(VERSION)
+    } else {
+        out.u8(NAMED_LOCALE)?;
+        write_name(out, name)
+    }
+}
+
+fn read_locale<H, R, T>(
+    input: &mut Decoder<'_, H, R>,
+    english: T,
+    exact: impl FnOnce(&[u16]) -> Option<T>,
+) -> Result<T, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+    T: Eq,
+{
+    match input.u8()? {
+        VERSION => Ok(english),
+        NAMED_LOCALE => {
+            let mut buffer = [0; NAME_WIDTH];
+            let name = read_name(input, &mut buffer)?;
+            let locale = exact(name).ok_or(SnapshotError::Invalid)?;
+            if locale == english {
+                return Err(SnapshotError::Invalid);
+            }
+            Ok(locale)
+        }
+        _ => Err(SnapshotError::Version),
+    }
 }
 
 fn read_digits<H, R>(

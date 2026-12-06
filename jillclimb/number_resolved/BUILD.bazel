@@ -7,7 +7,6 @@ interpreter_library(
     deps = [
         "//jillclimb/heap",
         "//jillclimb/intl_record",
-        "//jillclimb/number_localize",
         "//jillclimb/number_options",
         "//jillclimb/number_style",
         "//jillclimb/number_unit",

@@ -7,12 +7,13 @@ use core::pin::pin;
 use call::{BuiltinStep, CallStep, ErrorKind};
 use coerce::{Text, to_boolean, to_number};
 use heap::{Heap, HeapHost};
+use intl_available::Available;
 use intl_option::Kind;
 use language_tag::is_well_formed_type;
 use number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, OptionError,
-    Options, PluralKind, PluralOptions, Precision, Range, RoundingMode, Sign, Style, TrailingZero,
-    UnitDisplay,
+    Options, PluralKind, PluralLocale, PluralOptions, Precision, Range, RoundingMode, Sign, Style,
+    TrailingZero, UnitDisplay,
 };
 use number_unit::{Currency, Unit};
 use numbering_system::System;
@@ -97,14 +98,15 @@ struct Builder {
     extension: Option<System>,
     options: Options,
     style: StyleName,
-    plural: Option<PluralKind>,
+    plural: Option<(PluralLocale, PluralKind)>,
     digits: Digits,
 }
 
 impl Builder {
     fn resolved(self) -> Step {
-        if let Some(kind) = self.plural {
+        if let Some((locale, kind)) = self.plural {
             return Step::Plural(PluralOptions {
+                locale,
                 kind,
                 notation: self.options.notation,
                 mode: self.options.mode,
@@ -217,7 +219,8 @@ impl Builder {
                 }
             }
             Key::PluralType => {
-                self.plural = Some(r.choice()?);
+                let (_, kind) = self.plural.as_mut().ok_or(Fault::InvalidState)?;
+                *kind = r.choice()?;
                 Key::Notation
             }
             Key::NumberingSystem => {
@@ -795,12 +798,11 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    // English is the only available locale. PluralRules has no
-    // relevant extension keys but must still validate every request.
-    let goal = match service {
-        Service::NumberFormat => locale_request::Goal::English,
-        Service::PluralRules => locale_request::Goal::Validate,
+    let available = match service {
+        Service::NumberFormat => Available::Number,
+        Service::PluralRules => Available::Plural,
     };
+    let goal = locale_request::Goal::Available(available);
     let selection = pin!(locale_request::begin(host, budget, heap, locales, goal)).await?;
     pin!(selected(host, budget, heap, selection, options, service)).await
 }
@@ -838,14 +840,33 @@ async fn selected<H>(
 where
     H: HeapHost,
 {
-    let extension = match selection {
-        locale_request::Step::Ready(selected) => {
-            pin!(locale_list::numbering_system(host, budget, heap, selected)).await?
-        }
+    let selected = match selection {
+        locale_request::Step::Ready(selected) => selected,
         locale_request::Step::Invoke(call) => {
             return Ok(Step::Invoke(
                 call.map_resume(|next| Resume(Next::List(next, options, service))),
             ));
+        }
+    };
+    let (extension, plural) = match service {
+        Service::NumberFormat => {
+            let extension =
+                pin!(locale_list::numbering_system(host, budget, heap, selected)).await?;
+            (extension, None)
+        }
+        Service::PluralRules => {
+            let locale = pin!(locale_list::with_selected(
+                host,
+                budget,
+                heap,
+                selected,
+                |_, tag| {
+                    intl_available::lookup(tag, PluralLocale::lookup).ok_or(Fault::InvalidState)
+                }
+            ))
+            .await?
+            .unwrap_or_default();
+            (None, Some((locale, PluralKind::Cardinal)))
         }
     };
     let Some(input) = intl_option::Options::coerce(options) else {
@@ -860,10 +881,7 @@ where
         },
         digits: Digits::new(),
         style: StyleName::Decimal,
-        plural: match service {
-            Service::NumberFormat => None,
-            Service::PluralRules => Some(PluralKind::Cardinal),
-        },
+        plural,
     };
     if matches!(options, Value::Undefined) {
         budget.check(host)?;

@@ -296,7 +296,7 @@ where
     };
     let display = Display {
         options: options.numeric(),
-        output: Output::Plural(options.kind),
+        output: Output::Plural(options.selector()),
         endpoint,
     };
     pin!(display.begin(host, budget, heap, integers, call.arg(0))).await
