@@ -9,7 +9,7 @@ fn check(source: &str, expected: f64) {
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy))
         .unwrap_or_else(|error| panic!("failed to compile {source:?} with {error}"));
-    for _ in 0..2 {
+    for policy in [policy, Policy::permissive()] {
         let value = run(Realm::new(&Local, &policy).execute(&program))
             .unwrap_or_else(|error| panic!("failed to execute {source:?} with {error}"));
         assert_eq!(value, Value::Number(expected), "{source}");
@@ -67,4 +67,65 @@ fn typeof_reference() {
     check("typeof ((absent)) === 'undefined' ? 1 : 0", 1.0);
     check("try { typeof (0, absent); } catch { 2; }", 2.0);
     check("try { typeof ((x)); let x; } catch { 3; }", 3.0);
+}
+
+/// Private writes retain the original receiver when the RHS or a
+/// destructuring getter changes the binding that supplied it.
+#[test]
+fn private_target_capture() {
+    check(
+        "class C {
+            #x=2;
+            static run() {
+                let a=new C(), old=a, b=new C();
+                a.#x += (a=b, b.#x += 5);
+                let n=old.#x*10+b.#x;
+                a=old;
+                ({ x: a.#x = 4 } = { get x(){ a=b; } });
+                return n*100+old.#x*10+b.#x;
+            }
+        } C.run()",
+        9747.0,
+    );
+}
+
+/// Calls through a private field preserve this, including optional
+/// chains. Nullish receivers and absent functions skip argument effects.
+#[test]
+fn private_optional_call() {
+    check(
+        r"class C {
+            #x=2;
+            #f=function(n){return this.#x+n};
+            run() {
+                let i=0;
+                null?.#f(i++);
+                let r=(this.#\u0066)(1) + this?.#f?.(3);
+                this.#f = undefined;
+                this.#f?.(i++);
+                return r + i;
+            }
+        } new C().run()",
+        8.0,
+    );
+}
+
+/// Distinct evaluations of the same class have distinct brands. A
+/// failing compound read precedes RHS effects, while a plain store follows.
+#[test]
+fn private_brand_order() {
+    check(
+        "function make() { return class {
+            #x=0;
+            test(o) {
+                if (#x in o || !(#x in this)) return 0;
+                let n=0;
+                try { o.#x = ++n; } catch(e) { if(e.name==='TypeError') n+=2; }
+                try { o.#x += ++n; } catch(e) { if(e.name==='TypeError') n+=4; }
+                return n;
+            }
+        } }
+        let A=make(), B=make(); new A().test(new B())",
+        7.0,
+    );
 }

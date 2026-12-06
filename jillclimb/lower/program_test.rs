@@ -607,3 +607,64 @@ fn pattern_name_reference() {
         ]
     );
 }
+
+/// All private operations carry a decoded name, including destructuring
+/// targets. Optional calls save their receiver before reading the field.
+#[test]
+fn private_references() {
+    let program = program(
+        r"class C {
+             #x;
+             method(o, a, b) {
+                 if (!(#\u0078 in o)) return;
+                 o.#x = a;
+                 o.#x += a;
+                 o.#x ||= b;
+                 o.#x++;
+                 --o.#x;
+                 ([o.#x = a] = b);
+                 ({ value: o.#x } = b);
+                 for (o.#x of b) {}
+                 for (o.#x in b) {}
+                 return o?.#\u0078?.(a);
+             }
+         }",
+    );
+    let mut events = Vec::new();
+    let mut receiver = None;
+    for pc in 0..program.layout().instructions {
+        let (name, event) = match program.instruction(Target(pc)).unwrap() {
+            Instruction::HasPrivate { name, .. } => (name, "has"),
+            Instruction::SetPrivate { name, .. } => (name, "set"),
+            Instruction::GetPrivate { dst, object, name } => {
+                if object == dst {
+                    let saved = Instruction::Move {
+                        dst: Register(dst.0 + 1),
+                        src: object,
+                    };
+                    assert_eq!(program.instruction(Target(pc - 1)), Some(saved));
+                    receiver = Some(dst);
+                }
+                (name, "get")
+            }
+            Instruction::Call { callee, .. } if receiver == Some(callee) => {
+                events.push("call");
+                receiver = None;
+                continue;
+            }
+            _ => continue,
+        };
+        let Some(Constant::String(text)) = program.constant(name) else {
+            panic!("expected a private name");
+        };
+        assert!(program.text(text).unwrap().eq("#x".encode_utf16()));
+        events.push(event);
+    }
+    assert_eq!(
+        events,
+        [
+            "has", "set", "get", "set", "get", "set", "get", "set", "get", "set", "set", "set",
+            "set", "set", "get", "call"
+        ]
+    );
+}
