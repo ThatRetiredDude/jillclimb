@@ -9,7 +9,9 @@ use core::pin::pin;
 use jillclimb_environment_schema::Prefix;
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
+use jillclimb_snapshot::{
+    Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Store, Writer,
+};
 use jillclimb_value::{ExportId, ObjectId, ParameterId, PrivateId, RealmId, StringId, Value};
 
 /// Buffers must be exclusive and both views must expose the same storage.
@@ -1165,10 +1167,8 @@ impl<H: EnvironmentHost> Environments<H> {
             return Err(SnapshotError::Invalid);
         }
         input.require_remaining(len.checked_mul(6).ok_or(SnapshotError::Invalid)?)?;
-        let bytes = capacity
-            .checked_mul(size_of::<EnvironmentSlot>())
-            .ok_or(SnapshotError::Invalid)?;
-        input.require_memory(budget, bytes)?;
+        // Binding and scope IDs index the same ordered slots after migration.
+        input.require_store::<EnvironmentSlot>(budget, Store::Environment, capacity, capacity)?;
         let mut env = Self::new();
         if capacity == 0 {
             return Ok(env);
