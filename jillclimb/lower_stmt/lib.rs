@@ -11,6 +11,7 @@
 use bytecode::{BinaryOp, CodeHost, Condition, Constant, Instruction, Register, Target};
 use lexer::identifier_chars;
 use lower_core::{Exit, Pass, Slot, Task};
+use lower_iteration::{Head, Tail};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -44,6 +45,8 @@ enum Action {
         paths: Loop,
     },
     LoopEnd(Loop),
+    Iterate(Head),
+    IterationEnd(Tail),
     Switch(Id),
     CaseTest {
         clause: Id,
@@ -81,6 +84,11 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
         }
         if node.kind == Kind::Label {
             return self.label(node);
+        }
+        if matches!(node.kind, Kind::ForOf | Kind::ForIn) {
+            let head = Head::new(self.pass, node)?;
+            self.push(Action::Iterate(head))?;
+            return head.rhs(self.pass, self.dst);
         }
         self.pass.load(self.dst, Constant::Undefined)?;
         let first = node.first_child.ok_or(Fault::InvalidState)?;
@@ -217,6 +225,12 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
                 })?;
                 self.pass.patch(paths.exit, self.pass.current())
             }
+            Action::Iterate(head) => {
+                let tail = head.enter(self.pass, self.dst)?;
+                self.push(Action::IterationEnd(tail))?;
+                head.body(self.pass, self.dst)
+            }
+            Action::IterationEnd(tail) => tail.finish(self.pass, self.dst),
             Action::Switch(clause) => {
                 self.switch_scope(clause)?;
                 let (entry, exit) = self.trampoline()?;
@@ -399,41 +413,42 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
             let Some((_, Step(action))) = self.pass.frame::<Step>(index)? else {
                 continue;
             };
-            match action {
-                Action::LoopEnd(paths) => {
-                    if label.is_none() {
-                        let target = if continuing { paths.repeat } else { paths.exit };
+            let paths = if let Action::LoopEnd(paths) = action {
+                Some(paths)
+            } else if let Action::IterationEnd(tail) = action {
+                Some(Loop {
+                    exit: tail.exit(),
+                    repeat: tail.repeat(),
+                })
+            } else {
+                None
+            };
+            if let Some(paths) = paths {
+                if label.is_none() {
+                    let target = if continuing { paths.repeat } else { paths.exit };
+                    return self.unwind(index, target);
+                }
+                // A valid continue label directly wraps an iteration
+                // statement, possibly through further labels.
+                repeat = Some((index, paths.repeat));
+            } else if let Action::CaseEnd { paths, .. } = action
+                && label.is_none()
+                && !continuing
+            {
+                return self.unwind(index, paths.exit);
+            } else if let Action::LabelEnd { name, exit } = action
+                && let Some(label) = label
+            {
+                let name = self.pass.token(self.pass.node(name)?)?;
+                self.pass.charge(label.len())?;
+                self.pass.charge(name.len())?;
+                if identifier_chars(label).eq(identifier_chars(name)) {
+                    if continuing {
+                        let (index, target) = repeat.ok_or(Fault::InvalidState)?;
                         return self.unwind(index, target);
                     }
-                    // A continue label must directly wrap an iteration
-                    // statement, possibly through further labels.
-                    repeat = Some((index, paths.repeat));
+                    return self.unwind(index, exit);
                 }
-                Action::CaseEnd { paths, .. } if label.is_none() && !continuing => {
-                    return self.unwind(index, paths.exit);
-                }
-                Action::LabelEnd { name, exit } => {
-                    if let Some(label) = label {
-                        let name = self.pass.token(self.pass.node(name)?)?;
-                        self.pass.charge(label.len())?;
-                        self.pass.charge(name.len())?;
-                        if identifier_chars(label).eq(identifier_chars(name)) {
-                            if continuing {
-                                let (index, target) = repeat.ok_or(Fault::InvalidState)?;
-                                return self.unwind(index, target);
-                            }
-                            return self.unwind(index, exit);
-                        }
-                    }
-                }
-                Action::If(_)
-                | Action::Else(..)
-                | Action::For { .. }
-                | Action::Updated { .. }
-                | Action::Tested { .. }
-                | Action::Switch(_)
-                | Action::CaseTest { .. }
-                | Action::CaseEnd { .. } => {}
             }
         }
         Err(Fault::InvalidState)

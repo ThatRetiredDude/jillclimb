@@ -179,6 +179,7 @@ where
                 Task::Patch(branch) => pass.patch(branch, pass.current())?,
                 Task::Pattern(id, mode) => lower_pattern::start(&mut pass, dst, id, mode)?,
                 Task::Abrupt(exit) => lower_try::unwind(&mut pass, dst, exit)?,
+                Task::Iteration(_) => return Err(Fault::InvalidState),
                 Task::Emit(instruction) => {
                     pass.emit(instruction)?;
                 }
@@ -253,6 +254,8 @@ where
             | Kind::While
             | Kind::DoWhile
             | Kind::For
+            | Kind::ForIn
+            | Kind::ForOf
             | Kind::Label
             | Kind::Break
             | Kind::Continue

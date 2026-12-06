@@ -2,14 +2,17 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use bytecode::{CodeHost, Constant, Instruction, MethodKind, Register};
+use bytecode::{CodeHost, Constant, Instruction, MethodKind, Register, UnaryOp};
 use lower_core::{Pass, Slot, Task};
+use lower_iterator::Protocol;
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
 #[derive(Clone, Copy)]
 pub enum Step {
     Element(Id, u32),
+    Append(Id),
+    Spread,
     Property(Id),
 }
 
@@ -48,55 +51,119 @@ where
     F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
     match step {
-        Step::Element(id, index) => element(pass, dst, id, index),
+        Step::Element(id, index) => element(pass, dst, id, Some(index)),
+        Step::Append(id) => element(pass, dst, id, None),
+        Step::Spread => spread(pass, dst),
         Step::Property(id) => property(pass, dst, id),
     }
 }
 
+// The next index is known up to the first spread. Thereafter the
+// register immediately above the array holds the count across elements.
 fn element<H, F>(
     pass: &mut Pass<'_, H, F>,
     object: Register,
     id: Id,
-    index: u32,
+    fixed: Option<u32>,
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
 {
     let node = pass.node(id)?;
-    if node.kind == Kind::Spread {
-        // TODO(anp) expand iterable elements using the shared iterator protocol.
-        return Err(Fault::Unsupported);
-    }
-    let length = index.checked_add(1).ok_or(Fault::Overflow)?;
-    if let Some(next) = node.next {
-        pass.push(object, Step::Element(next, length))?;
-    }
     let key = pass.after(object)?;
     let value = pass.after(key)?;
+    if node.kind == Kind::Spread {
+        let operand = pass.take(id)?.first_child.ok_or(Fault::InvalidState)?;
+        if let Some(next) = node.next {
+            pass.push(object, Step::Append(next))?;
+        }
+        if let Some(index) = fixed {
+            pass.load(key, Constant::Number(f64::from(index)))?;
+        }
+        pass.push(object, Step::Spread)?;
+        return pass.push(value, Task::Node(operand));
+    }
+    let length = match fixed {
+        Some(index) => Some(index.checked_add(1).ok_or(Fault::Overflow)?),
+        None => None,
+    };
+    if let Some(next) = node.next {
+        let step = match length {
+            Some(length) => Step::Element(next, length),
+            None => Step::Append(next),
+        };
+        pass.push(object, step)?;
+    }
     if node.kind == Kind::Hole {
         pass.take(id)?;
-        // Defining the next index extends the array over any intervening
-        // elisions. A final elision extends length without creating a property.
-        if node.next.is_none() {
-            let constant = pass.string("length".encode_utf16())?;
-            pass.emit(Instruction::LoadConstant { dst: key, constant })?;
-            pass.load(value, Constant::Number(f64::from(length)))?;
-            pass.emit(Instruction::SetProperty {
-                object,
-                key,
-                value,
-                strict: true,
-            })?;
+        // A following fixed index extends length over intervening holes.
+        // A spread may yield nothing, so it cannot do this implicitly.
+        if fixed.is_some()
+            && let Some(next) = node.next
+            && pass.node(next)?.kind != Kind::Spread
+        {
+            return Ok(());
         }
+        let constant = pass.string("length".encode_utf16())?;
+        pass.emit(Instruction::LoadConstant {
+            dst: value,
+            constant,
+        })?;
+        if let Some(length) = length {
+            pass.load(key, Constant::Number(f64::from(length)))?;
+        } else {
+            pass.emit(increment(key))?;
+        }
+        pass.emit(Instruction::SetProperty {
+            object,
+            key: value,
+            value: key,
+            strict: true,
+        })?;
         return Ok(());
     }
-    pass.load(key, Constant::Number(f64::from(index)))?;
+    if let Some(index) = fixed {
+        pass.load(key, Constant::Number(f64::from(index)))?;
+    } else if node.next.is_some() {
+        pass.push(object, Task::Emit(increment(key)))?;
+    }
     pass.push(
         object,
         Task::Emit(Instruction::DefineProperty { object, key, value }),
     )?;
     pass.push(value, Task::Node(id))
+}
+
+fn spread<H, F>(pass: &mut Pass<'_, H, F>, object: Register) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
+    let key = pass.after(object)?;
+    let iterator = pass.after(key)?;
+    let next = pass.after(iterator)?;
+    let value = pass.after(next)?;
+    let callee = pass.after(value)?;
+    Protocol::new(pass, iterator, callee)?.open()?;
+    let head = pass.current();
+    let mut protocol = Protocol::new(pass, iterator, callee)?;
+    let done = protocol.advance(value)?;
+    protocol.value(value)?;
+    // ArrayAccumulation neither calls return on exhaustion nor handles an
+    // abrupt IteratorStepValue completion (ECMA-262 §13.2.4.1).
+    pass.emit(Instruction::DefineProperty { object, key, value })?;
+    pass.emit(increment(key))?;
+    pass.emit(Instruction::Jump { target: head })?;
+    pass.patch(done, pass.current())
+}
+
+const fn increment(index: Register) -> Instruction {
+    Instruction::Unary {
+        op: UnaryOp::Increment,
+        dst: index,
+        src: index,
+    }
 }
 
 fn property<H, F>(

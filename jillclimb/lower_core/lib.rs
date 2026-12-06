@@ -197,6 +197,20 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         self.depth
     }
 
+    /// Each active lexical scope has one pending exit on the task stack.
+    pub fn scopes(&mut self) -> Result<u32, Fault<H::Error>> {
+        let mut scopes = 0u32;
+        for index in 0..self.depth() {
+            if matches!(
+                self.frame::<Task>(index)?,
+                Some((_, Task::Emit(Instruction::LeaveScope)))
+            ) {
+                scopes = scopes.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+        }
+        Ok(scopes)
+    }
+
     pub fn frame<T>(&mut self, index: usize) -> Result<Option<(Register, T)>, Fault<H::Error>>
     where
         F: Slot<T>,
@@ -356,6 +370,8 @@ pub enum Task {
     Named(Id, ConstantId),
     Pattern(Id, PatternMode),
     Abrupt(Exit),
+    /// Marker consumed by the loop compiler after its body.
+    Iteration(Option<Cleanup>),
     Statements(Id),
     Emit(Instruction),
     Patch(Target),
@@ -372,4 +388,13 @@ pub enum PatternMode {
 pub enum Exit {
     Jump { destination: usize, target: Target },
     Return,
+}
+
+/// Shared cleanup outside the exited exception regions. An outward jump
+/// stores its path, enters cleanup, then resumes through a static branch.
+#[derive(Clone, Copy)]
+pub struct Cleanup {
+    pub entry: Target,
+    pub dispatch: Option<Target>,
+    pub path: Register,
 }

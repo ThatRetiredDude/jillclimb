@@ -55,15 +55,7 @@ where
     } else {
         (None, Some(second))
     };
-    let mut scopes = 0u32;
-    for index in 0..pass.depth() {
-        if matches!(
-            pass.frame::<Task>(index)?,
-            Some((_, Task::Emit(Instruction::LeaveScope)))
-        ) {
-            scopes = scopes.checked_add(1).ok_or(Fault::Overflow)?;
-        }
-    }
+    let scopes = pass.scopes()?;
     // UpdateEmpty uses undefined, even if a preceding statement had a value.
     pass.load(dst, Constant::Undefined)?;
     let protect = Instruction::Handler {
@@ -179,11 +171,22 @@ where
         }
     };
     for index in (start..pass.depth()).rev() {
-        if matches!(
-            pass.frame::<Task>(index)?,
-            Some((_, Task::Emit(Instruction::LeaveScope)))
-        ) {
-            pass.emit(Instruction::LeaveScope)?;
+        if let Some((outer, task)) = pass.frame::<Task>(index)? {
+            if matches!(task, Task::Emit(Instruction::LeaveScope)) {
+                pass.emit(Instruction::LeaveScope)?;
+            } else if let Task::Iteration(cleanup) = task {
+                // Preserve the exit's value below the loop's temporaries.
+                pass.emit(Instruction::Move {
+                    dst: outer,
+                    src: dst,
+                })?;
+                dst = outer;
+                if let Some(mut cleanup) = cleanup {
+                    let exits = route(pass, cleanup.path, Some(cleanup.entry), cleanup.dispatch)?;
+                    cleanup.dispatch = Some(exits.dispatch);
+                    pass.replace(index, dst, Task::Iteration(Some(cleanup)))?;
+                }
+            }
             continue;
         }
         let Some((outer, step)) = pass.frame::<Step>(index)? else {
@@ -208,22 +211,12 @@ where
                     return Err(Fault::InvalidState);
                 }
                 let tag = pass.after(dst)?;
-                // Each instruction ordinal is distinct and exactly representable.
-                let path = Constant::Number(f64::from(pass.current().0));
-                pass.load(tag, path)?;
-                let enter = if let Some(previous) = exits {
-                    pass.emit(Instruction::Jump {
-                        target: previous.enter,
-                    })?;
-                    previous.enter
-                } else {
-                    pass.emit(Instruction::Jump { target: UNRESOLVED })?
-                };
-                let dispatch = pass.current();
-                if let Some(previous) = exits {
-                    jump_unless(pass, tag, path, previous.dispatch)?;
-                }
-                let exits = Some(Exits { enter, dispatch });
+                let exits = Some(route(
+                    pass,
+                    tag,
+                    exits.map(|e| e.enter),
+                    exits.map(|e| e.dispatch),
+                )?);
                 pass.replace(
                     index,
                     dst,
@@ -241,6 +234,32 @@ where
         Exit::Jump { target, .. } => Instruction::Jump { target },
     })?;
     Ok(())
+}
+
+fn route<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    tag: Register,
+    entry: Option<Target>,
+    previous: Option<Target>,
+) -> Result<Exits, Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
+    // Each instruction ordinal is distinct and exactly representable.
+    let path = Constant::Number(f64::from(pass.current().0));
+    pass.load(tag, path)?;
+    let jump = pass.emit(Instruction::Jump {
+        target: entry.unwrap_or(UNRESOLVED),
+    })?;
+    let dispatch = pass.current();
+    if let Some(target) = previous {
+        jump_unless(pass, tag, path, target)?;
+    }
+    Ok(Exits {
+        enter: entry.unwrap_or(jump),
+        dispatch,
+    })
 }
 
 fn jump_unless<H, F>(

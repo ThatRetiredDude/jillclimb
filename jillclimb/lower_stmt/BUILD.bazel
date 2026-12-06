@@ -9,6 +9,7 @@ interpreter_library(
         "//jillclimb/lexer",
         "//jillclimb/lower_binding",
         "//jillclimb/lower_core",
+        "//jillclimb/lower_iteration",
         "//jillclimb/policy",
         "//jillclimb/syntax",
     ],
