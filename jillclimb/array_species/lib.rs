@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use access::Get;
+use array_like::{array_with_prototype, list_capacity};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind, Source};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
@@ -59,6 +60,30 @@ where
     budget.check(host)?;
     batch.commit();
     Ok(BuiltinStep::Return(Value::Object(array)))
+}
+
+/// Create a dense Array in a single transaction. Its initial elements
+/// are own data properties even if the prototype has indexed setters.
+pub async fn array_from_values<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    items: &[Value],
+    prototype: ObjectId,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let Some((slots, units)) = list_capacity(items.len()) else {
+        return Ok(BuiltinStep::Error(ErrorKind::Range));
+    };
+    pin!(heap.reserve(host, budget, slots, units)).await?;
+    let mut batch = heap.batch();
+    let id = array_with_prototype(host, budget, &mut batch, items, prototype)?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(BuiltinStep::Return(Value::Object(id)))
 }
 
 /// Non-arrays never consult their constructor. An array may request a

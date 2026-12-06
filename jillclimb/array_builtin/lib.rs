@@ -5,8 +5,7 @@
 use core::pin::pin;
 
 use access::Get;
-use array_like::{array_with_prototype, list_capacity};
-use array_species::array_create;
+use array_species::{array_create, array_from_values};
 use binary::to_integer_saturating;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
@@ -243,7 +242,9 @@ where
                 }
             }
             let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
-            return pin!(list(host, budget, heap, call, prototype)).await;
+            return Ok(Step::Complete(
+                pin!(array_from_values(host, budget, heap, call.args, prototype)).await?,
+            ));
         }
         ArrayMethod::Slice => {
             return Ok(pin!(array_slice::begin(host, budget, heap, call))
@@ -402,28 +403,9 @@ where
             pin!(array_create(host, budget, heap, length, Some(prototype))).await?,
         ));
     }
-    pin!(list(host, budget, heap, call, prototype)).await
-}
-
-async fn list<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    call: Call<'_>,
-    prototype: ObjectId,
-) -> Result<Step, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let Some((slots, units)) = list_capacity(call.args.len()) else {
-        return Ok(RANGE_ERROR);
-    };
-    heap.reserve(host, budget, slots, units).await?;
-    let mut batch = heap.batch();
-    let id = array_with_prototype(host, budget, &mut batch, call.args, prototype)?;
-    budget.check(host)?;
-    batch.commit();
-    Ok(returned(Value::Object(id)))
+    Ok(Step::Complete(
+        pin!(array_from_values(host, budget, heap, call.args, prototype)).await?,
+    ))
 }
 
 const fn returned(value: Value) -> Step {
