@@ -9,7 +9,8 @@ use heap::ObjectKind;
 use heap_test_host::{Local, ready};
 use intrinsic::{
     ArrayMethod, BooleanMethod, Builtin, DateMethod, FunctionMethod, IntlMethod, Intrinsic,
-    MathMethod, NumberMethod, RegExpMethod, StringMethod, SymbolMethod,
+    MathMethod, NumberMethod, ObjectMethod, ReflectMethod, RegExpMethod, StringMethod,
+    SymbolMethod, UriMethod,
 };
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Kind, Partial};
@@ -197,7 +198,7 @@ fn string_methods() {
     let encoded = heap
         .intern_str(&Local, &mut budget, "%F0%9F%8C%95")
         .unwrap();
-    let decode = Builtin::Uri(intrinsic::UriMethod::DecodeUriComponent);
+    let decode = Builtin::Uri(UriMethod::DecodeUriComponent);
     let call = Call {
         receiver: Value::Undefined,
         new_target: None,
@@ -218,7 +219,7 @@ fn string_methods() {
         ready(dispatch(&Local, &mut budget, &mut heap, point, at)).unwrap(),
         BuiltinStep::Return(Value::Number(127_765.0)),
     );
-    let proto = Builtin::Object(intrinsic::ObjectMethod::GetPrototypeOf);
+    let proto = Builtin::Object(ObjectMethod::GetPrototypeOf);
     let get = Call {
         args: &[text],
         ..call
@@ -378,4 +379,109 @@ fn callback_sequence() {
         step,
         CallStep::Complete(BuiltinStep::Return(Value::Boolean(true)))
     ));
+}
+
+/// Interleaved native frames keep their own conversion rules and receiver.
+#[test]
+fn nested_conversions() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let boxed = Value::Object(heap.intrinsic(Intrinsic::NumberPrototype).unwrap());
+    let operation = Builtin::Math(MathMethod::Abs);
+    let outer = Call {
+        receiver: Value::Null,
+        new_target: None,
+        args: &[boxed],
+    };
+    let CallStep::Call {
+        receiver,
+        resume: math,
+        ..
+    } = ready(begin(&Local, &mut budget, &mut heap, operation, outer)).unwrap()
+    else {
+        panic!("missing numeric conversion");
+    };
+    assert_eq!(receiver, boxed);
+    let inner = Call {
+        receiver,
+        new_target: None,
+        args: &[],
+    };
+    let operation = Builtin::Object(ObjectMethod::ToLocaleString);
+    let CallStep::Call {
+        receiver,
+        resume: object,
+        ..
+    } = ready(begin(&Local, &mut budget, &mut heap, operation, inner)).unwrap()
+    else {
+        panic!("missing toString call");
+    };
+    assert_eq!(receiver, boxed);
+    let value = Value::Number(-8.0);
+    let CallStep::Complete(BuiltinStep::Return(converted)) = ready(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        object,
+        inner,
+        Ok(value),
+    ))
+    .unwrap() else {
+        panic!("missing Object result");
+    };
+    assert_eq!(converted, value);
+    let CallStep::Complete(BuiltinStep::Return(abs)) = ready(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        math,
+        outer,
+        Ok(converted),
+    ))
+    .unwrap() else {
+        panic!("missing Math result");
+    };
+    assert_eq!(abs, Value::Number(8.0));
+}
+
+/// Reflect.get schedules an inherited getter with an explicit receiver
+/// and propagates the original exception object unchanged.
+#[test]
+fn reflect_throw() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let target = Value::Object(heap.intrinsic(Intrinsic::ArrayValues).unwrap());
+    let key = heap
+        .find(&Local, &mut budget, &b"caller".map(u16::from))
+        .unwrap()
+        .unwrap();
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[target, Value::String(key), Value::Null],
+    };
+    let method = Builtin::Reflect(ReflectMethod::Get);
+    let CallStep::Call {
+        callee,
+        receiver,
+        resume: then,
+        ..
+    } = ready(begin(&Local, &mut budget, &mut heap, method, call)).unwrap()
+    else {
+        panic!("missing getter");
+    };
+    assert_eq!(receiver, Value::Null);
+    assert_eq!(callee, heap.intrinsic(Intrinsic::ThrowTypeError).unwrap());
+    let CallStep::Complete(outcome) = ready(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        then,
+        call,
+        Err(target),
+    ))
+    .unwrap() else {
+        panic!("missing exception");
+    };
+    assert_eq!(outcome, BuiltinStep::Throw(target));
 }

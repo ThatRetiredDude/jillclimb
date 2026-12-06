@@ -19,6 +19,7 @@ interpreter_library(
         "//jillclimb/number_builtin",
         "//jillclimb/object_builtin",
         "//jillclimb/policy",
+        "//jillclimb/reflect_builtin",
         "//jillclimb/regexp_builtin",
         "//jillclimb/string_builtin",
         "//jillclimb/symbol_builtin",

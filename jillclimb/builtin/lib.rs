@@ -27,6 +27,10 @@ pub struct Resume(Next);
 enum Next {
     Forward,
     Array(array_callback::Resume),
+    ArrayIterator(array_iterator::Resume),
+    Math(math_builtin::Resume),
+    Object(object_builtin::Resume),
+    Reflect(reflect_builtin::Resume),
 }
 
 /// Single-step adapter for callers without a guest callback stack.
@@ -66,11 +70,40 @@ where
         let step = forward::begin(host, budget, heap, method, call)?;
         return Ok(step.map_resume(|()| Resume(Next::Forward)));
     }
-    if let Builtin::Array(method) = builtin
-        && array_callback::handles(method)
-    {
-        let step = pin!(array_callback::call(host, budget, heap, method, call)).await?;
-        return Ok(step.map_resume(|next| Resume(Next::Array(next))));
+    if let Builtin::Array(method) = builtin {
+        if array_callback::handles(method) {
+            return wrap(
+                pin!(array_callback::call(host, budget, heap, method, call)).await,
+                Next::Array,
+            );
+        }
+        if matches!(
+            method,
+            ArrayMethod::Keys | ArrayMethod::Values | ArrayMethod::Entries | ArrayMethod::Next
+        ) {
+            return wrap(
+                pin!(array_iterator::begin(host, budget, heap, method, call)).await,
+                Next::ArrayIterator,
+            );
+        }
+    }
+    if let Builtin::Math(method) = builtin {
+        return wrap(
+            pin!(math_builtin::begin(host, budget, heap, method, call)).await,
+            Next::Math,
+        );
+    }
+    if let Builtin::Object(method) = builtin {
+        return wrap(
+            pin!(object_builtin::begin(host, budget, heap, method, call)).await,
+            Next::Object,
+        );
+    }
+    if let Builtin::Reflect(method) = builtin {
+        return wrap(
+            pin!(reflect_builtin::call(host, budget, heap, method, call)).await,
+            Next::Reflect,
+        );
     }
     let outcome = pin!(direct(host, budget, heap, builtin, call)).await?;
     Ok(CallStep::Complete(outcome))
@@ -97,11 +130,40 @@ where
             Ok(value) => BuiltinStep::Return(value),
             Err(thrown) => BuiltinStep::Throw(thrown),
         })),
-        Next::Array(next) => {
-            let step = pin!(array_callback::resume(host, budget, heap, next, result)).await?;
-            Ok(step.map_resume(|next| Resume(Next::Array(next))))
-        }
+        Next::Array(next) => wrap(
+            pin!(array_callback::resume(host, budget, heap, next, result)).await,
+            Next::Array,
+        ),
+        Next::ArrayIterator(next) => wrap(
+            pin!(array_iterator::resume(host, budget, heap, next, result)).await,
+            Next::ArrayIterator,
+        ),
+        Next::Math(next) => wrap(
+            pin!(math_builtin::resume(host, budget, heap, next, call, result)).await,
+            Next::Math,
+        ),
+        Next::Object(next) => wrap(
+            pin!(object_builtin::resume(
+                host, budget, heap, next, call, result
+            ))
+            .await,
+            Next::Object,
+        ),
+        Next::Reflect(next) => wrap(
+            pin!(reflect_builtin::resume(host, budget, heap, next, result)).await,
+            Next::Reflect,
+        ),
     }
+}
+
+fn wrap<R, E>(
+    step: Result<CallStep<R>, Fault<E>>,
+    family: impl FnOnce(R) -> Next,
+) -> Result<CallStep<Resume>, Fault<E>>
+where
+    R: Copy,
+{
+    Ok(step?.map_resume(|next| Resume(family(next))))
 }
 
 fn check_call<H>(
@@ -163,9 +225,6 @@ where
     if let Builtin::Uri(method) = builtin {
         return pin!(uri_builtin::call(host, budget, heap, method, call)).await;
     }
-    if let Builtin::Object(method) = builtin {
-        return pin!(object_builtin::call(host, budget, heap, method, call)).await;
-    }
     if let Builtin::RegExp(method) = builtin {
         return pin!(regexp_builtin::call(host, budget, heap, method, call)).await;
     }
@@ -181,20 +240,8 @@ where
     if let Builtin::Number(method) = builtin {
         return pin!(number_builtin::call(host, budget, heap, method, call)).await;
     }
-    if let Builtin::Math(method) = builtin {
-        return pin!(math_builtin::call(host, budget, heap, method, call)).await;
-    }
     if let Builtin::Date(method) = builtin {
         return pin!(date_builtin::call(host, budget, heap, method, call)).await;
-    }
-    if let Builtin::Array(
-        method @ (ArrayMethod::Keys
-        | ArrayMethod::Values
-        | ArrayMethod::Entries
-        | ArrayMethod::Next),
-    ) = builtin
-    {
-        return pin!(array_iterator::call(host, budget, heap, method, call)).await;
     }
     // TODO(anp) route additional families as their call handlers become available.
     Err(Fault::Unsupported)
