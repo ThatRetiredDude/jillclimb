@@ -65,12 +65,34 @@ impl<'a> Localized<'a> {
         })
     }
 
+    /// Round exact decimal integer digits and prepare UTF-16 fields in
+    /// caller storage. Neither pass through the pattern needs to allocate.
+    pub fn integer<E>(
+        digits: &[u16],
+        negative: bool,
+        options: Options,
+        output: &'a mut [u16],
+        mut tick: impl FnMut() -> Result<(), Fault<E>>,
+    ) -> Result<Self, Fault<E>> {
+        let width = number_round::integer_capacity(digits.len())?;
+        let (rounded, mapped) = output.split_at_mut_checked(width).ok_or(Fault::Capacity)?;
+        let value = Magnitude::integer(digits, &mut tick)?;
+        let rounded = value.round_into(negative, options, rounded, &mut tick)?;
+        let numeral = Numeral::new(rounded, options, mapped, tick)?;
+        Ok(Self {
+            options,
+            negative,
+            amount: Amount::Integer(rounded, numeral),
+        })
+    }
+
     /// Visit localized (type, value) pairs in display order. A failed
     /// visitor stops immediately and its terminal fault is preserved.
     pub fn parts<E>(
         &self,
-        mut emit: impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
+        mut visit: impl FnMut(&'static str, Part<'_>) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
+        let mut emit = |kind, text: &str| visit(kind, Part::Text(text));
         let style = self.options.style;
         let system = self.options.system;
         let suffix = system == System::Arab;
@@ -112,7 +134,7 @@ impl<'a> Localized<'a> {
             emit("currency", symbol)?;
             // English currency spacing separates alphabetic prefixes
             // from digits, including a code used for an unknown symbol.
-            if matches!(self.amount, Amount::Finite(_))
+            if matches!(self.amount, Amount::Finite(_) | Amount::Integer(..))
                 && symbol.chars().next_back().is_some_and(char::is_alphabetic)
             {
                 emit("literal", "\u{a0}")?;
@@ -121,16 +143,25 @@ impl<'a> Localized<'a> {
         match self.amount {
             Amount::Nan => emit("nan", "NaN")?,
             Amount::Infinity => emit("infinity", "∞")?,
-            Amount::Finite(n) => self.finite(n, &mut emit)?,
+            Amount::Finite(n) => {
+                let mut units = [0; WIDTH * 2];
+                let numeral = Numeral::new(n, self.options, &mut units, || Ok(()))?;
+                self.finite(numeral, n.power, &mut visit)?;
+            }
+            Amount::Integer(n, numeral) => self.finite(numeral, n.power, &mut visit)?,
         }
+        let mut emit = |kind, text: &str| visit(kind, Part::Text(text));
         if let Some(symbol) = symbol
             && suffix
         {
             emit("literal", "\u{a0}")?;
             emit("currency", symbol)?;
         }
-        let one = matches!(self.amount, Amount::Finite(n)
-            if n.digits == b"1" && n.exponent == 0 && n.power == 0 && n.fraction == 0);
+        let one = match self.amount {
+            Amount::Finite(n) => one(n),
+            Amount::Integer(n, _) => one(n),
+            Amount::Nan | Amount::Infinity => false,
+        };
         match style {
             Style::Percent => {
                 if matches!(system, System::Arab | System::Arabext) {
@@ -178,10 +209,27 @@ impl<'a> Localized<'a> {
 
     /// Range endpoints use identical options. Normalized digits, visible
     /// precision, notation exponent and sign determine the displayed text.
-    pub fn same_display(&self, other: &Self) -> bool {
-        self.options == other.options
-            && self.amount == other.amount
-            && (self.negative == other.negative || (!self.show_sign() && !other.show_sign()))
+    pub fn same_display<E>(
+        &self,
+        other: &Self,
+        tick: impl FnMut() -> Result<(), Fault<E>>,
+    ) -> Result<bool, Fault<E>> {
+        if self.options != other.options
+            || (self.negative != other.negative && (self.show_sign() || other.show_sign()))
+        {
+            return Ok(false);
+        }
+        match (self.amount, other.amount) {
+            (Amount::Finite(a), Amount::Finite(b)) => Ok(a == b),
+            (Amount::Integer(a, _), Amount::Finite(b))
+            | (Amount::Finite(b), Amount::Integer(a, _)) => same(a, b, tick),
+            (Amount::Integer(a, _), Amount::Integer(b, _)) => same(a, b, tick),
+            (Amount::Infinity, Amount::Infinity) | (Amount::Nan, Amount::Nan) => Ok(true),
+            (Amount::Finite(_) | Amount::Integer(..), Amount::Infinity | Amount::Nan)
+            | (Amount::Infinity | Amount::Nan, Amount::Finite(_) | Amount::Integer(..))
+            | (Amount::Infinity, Amount::Nan)
+            | (Amount::Nan, Amount::Infinity) => Ok(false),
+        }
     }
 
     pub const fn is_nan(&self) -> bool {
@@ -193,6 +241,7 @@ impl<'a> Localized<'a> {
             Amount::Nan => true,
             Amount::Infinity => false,
             Amount::Finite(n) => n.digits == b"0",
+            Amount::Integer(n, _) => n.digits == [u16::from(b'0')],
         };
         match self.options.sign {
             Sign::Auto => self.negative,
@@ -224,62 +273,39 @@ impl<'a> Localized<'a> {
         Ok(())
     }
 
-    fn digits<E>(
-        &self,
-        kind: &'static str,
-        ascii: &[u8],
-        emit: &mut impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
-    ) -> Result<(), Fault<E>> {
-        let system = self.options.system;
-        if system == System::Latn {
-            return emit(
-                kind,
-                str::from_utf8(ascii).map_err(|_| Fault::InvalidState)?,
-            );
-        }
-        let mut utf8 = [0; WIDTH * 4];
-        let text = system.write(ascii, &mut utf8).ok_or(Fault::InvalidState)?;
-        emit(kind, text)
-    }
-
     fn finite<E>(
         &self,
-        number: Rounded<'_>,
-        emit: &mut impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
+        numeral: Numeral<'_>,
+        power: i32,
+        visit: &mut impl FnMut(&'static str, Part<'_>) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
-        // At most 311 integer plus 100 fraction digits, or (for tiny
-        // magnitudes) 21 integer plus 344 fractional places.
-        let places = number.exponent.saturating_add(1);
-        let integer = places.max(i32::from(self.options.digits.integer()));
-        let leading =
-            usize::try_from(integer.saturating_sub(places)).map_err(|_| Fault::InvalidState)?;
-        let integer = usize::try_from(integer).map_err(|_| Fault::InvalidState)?;
-        let width = integer
-            .checked_add(usize::from(number.fraction))
-            .ok_or(Fault::Overflow)?;
-        let mut text = [b'0'; WIDTH];
-        let digits = text.get_mut(..width).ok_or(Fault::InvalidState)?;
-        let dest = digits
-            .get_mut(leading..)
-            .and_then(|tail| tail.get_mut(..number.digits.len()))
-            .ok_or(Fault::InvalidState)?;
-        dest.copy_from_slice(number.digits);
-        let (whole, fraction) = digits
-            .split_at_checked(integer)
-            .ok_or(Fault::InvalidState)?;
-        let groups = self.options.grouping.separators(integer);
-        let leader = integer.saturating_sub(groups.saturating_mul(3));
-        let (first, rest) = whole.split_at_checked(leader).ok_or(Fault::InvalidState)?;
         let arabic = matches!(self.options.system, System::Arab | System::Arabext);
-        self.digits("integer", first, emit)?;
-        for group in rest.chunks(3) {
-            emit("group", if arabic { "٬" } else { "," })?;
-            self.digits("integer", group, emit)?;
+        let groups = self.options.grouping.separators(numeral.digits);
+        let group_width = if numeral.stride == 2 { 6 } else { 3 };
+        let offset = numeral
+            .digits
+            .checked_mul(numeral.stride)
+            .ok_or(Fault::Overflow)?;
+        let (whole, fraction) = numeral
+            .units
+            .split_at_checked(offset)
+            .ok_or(Fault::InvalidState)?;
+        let grouped = groups.checked_mul(group_width).ok_or(Fault::Overflow)?;
+        let leader = whole
+            .len()
+            .checked_sub(grouped)
+            .ok_or(Fault::InvalidState)?;
+        let (first, rest) = whole.split_at_checked(leader).ok_or(Fault::InvalidState)?;
+        visit("integer", Part::Digits(first))?;
+        for group in rest.chunks(group_width) {
+            visit("group", Part::Text(if arabic { "٬" } else { "," }))?;
+            visit("integer", Part::Digits(group))?;
         }
         if !fraction.is_empty() {
-            emit("decimal", if arabic { "٫" } else { "." })?;
-            self.digits("fraction", fraction, emit)?;
+            visit("decimal", Part::Text(if arabic { "٫" } else { "." }))?;
+            visit("fraction", Part::Digits(fraction))?;
         }
+        let mut emit = |kind, text: &str| visit(kind, Part::Text(text));
         match self.options.notation {
             Notation::Standard => {}
             Notation::Scientific | Notation::Engineering => {
@@ -291,18 +317,21 @@ impl<'a> Localized<'a> {
                     "E"
                 };
                 emit("exponentSeparator", separator)?;
-                if number.power < 0 {
-                    self.sign("exponentMinusSign", "-", emit)?;
+                if power < 0 {
+                    self.sign("exponentMinusSign", "-", &mut emit)?;
                 }
-                let mut digits = [0; 3];
-                self.digits(
-                    "exponentInteger",
-                    exponent(number.power, &mut digits)?.as_bytes(),
-                    emit,
-                )?;
+                let mut digits = [0; 10];
+                let ascii = exponent(power, &mut digits)?;
+                let mut mapped = [0; 40];
+                let text = self
+                    .options
+                    .system
+                    .write(ascii.as_bytes(), &mut mapped)
+                    .ok_or(Fault::InvalidState)?;
+                emit("exponentInteger", text)?;
             }
             Notation::Compact(display) => {
-                let (short, long) = match number.power {
+                let (short, long) = match power {
                     0 => return Ok(()),
                     3 => ("K", "thousand"),
                     6 => ("M", "million"),
@@ -323,11 +352,123 @@ impl<'a> Localized<'a> {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+/// Locale labels are UTF-8. Numeric fields may contain arbitrarily
+/// many UTF-16 units, including pairs of surrogates.
+#[derive(Clone, Copy, Debug)]
+pub enum Part<'a> {
+    Text(&'a str),
+    Digits(&'a [u16]),
+}
+
+#[derive(Clone, Copy)]
 enum Amount<'a> {
     Nan,
     Infinity,
     Finite(Rounded<'a>),
+    Integer(Rounded<'a, u16>, Numeral<'a>),
+}
+
+/// Digits before insertion of grouping and decimal separators.
+#[derive(Clone, Copy)]
+struct Numeral<'a> {
+    units: &'a [u16],
+    digits: usize,
+    stride: usize,
+}
+
+impl<'a> Numeral<'a> {
+    fn new<D, E>(
+        number: Rounded<'_, D>,
+        options: Options,
+        output: &'a mut [u16],
+        mut tick: impl FnMut() -> Result<(), Fault<E>>,
+    ) -> Result<Self, Fault<E>>
+    where
+        D: Copy + TryInto<u8>,
+    {
+        let places = number.exponent.checked_add(1).ok_or(Fault::Overflow)?;
+        let integer = places.max(i32::from(options.digits.integer()));
+        let leading = usize::try_from(integer.checked_sub(places).ok_or(Fault::Overflow)?)
+            .map_err(|_| Fault::InvalidState)?;
+        let digits = usize::try_from(integer).map_err(|_| Fault::InvalidState)?;
+        let width = digits
+            .checked_add(usize::from(number.fraction))
+            .ok_or(Fault::Overflow)?;
+        if leading
+            .checked_add(number.digits.len())
+            .ok_or(Fault::Overflow)?
+            > width
+        {
+            return Err(Fault::InvalidState);
+        }
+        let zero = options.system.digit(0).ok_or(Fault::InvalidState)?;
+        let stride = zero.len_utf16();
+        let size = width.checked_mul(stride).ok_or(Fault::Overflow)?;
+        let units = output.get_mut(..size).ok_or(Fault::Capacity)?;
+        for (i, dest) in units.chunks_exact_mut(stride).enumerate() {
+            tick()?;
+            let digit =
+                if let Some(&ascii) = i.checked_sub(leading).and_then(|j| number.digits.get(j)) {
+                    let byte: u8 = ascii.try_into().map_err(|_| Fault::InvalidState)?;
+                    let value = byte.checked_sub(b'0').ok_or(Fault::InvalidState)?;
+                    options.system.digit(value).ok_or(Fault::InvalidState)?
+                } else {
+                    zero
+                };
+            if digit.len_utf16() != dest.len() {
+                return Err(Fault::InvalidState);
+            }
+            digit.encode_utf16(dest);
+        }
+        Ok(Self {
+            units,
+            digits,
+            stride,
+        })
+    }
+}
+
+/// Reserve a rounded ASCII field and its localized UTF-16 spelling.
+pub fn integer_capacity<E>(digits: usize, options: Options) -> Result<usize, Fault<E>> {
+    let width = number_round::integer_capacity(digits)?;
+    let zero = options.system.digit(0).ok_or(Fault::InvalidState)?;
+    width
+        .checked_mul(1_usize.saturating_add(zero.len_utf16()))
+        .ok_or(Fault::Overflow)
+}
+
+fn one<D>(number: Rounded<'_, D>) -> bool
+where
+    D: Copy + Eq + From<u8>,
+{
+    number.digits == [D::from(b'1')]
+        && number.exponent == 0
+        && number.power == 0
+        && number.fraction == 0
+}
+
+fn same<D, E>(
+    left: Rounded<'_, u16>,
+    right: Rounded<'_, D>,
+    mut tick: impl FnMut() -> Result<(), Fault<E>>,
+) -> Result<bool, Fault<E>>
+where
+    D: Copy + Into<u16>,
+{
+    if left.exponent != right.exponent
+        || left.power != right.power
+        || left.fraction != right.fraction
+        || left.digits.len() != right.digits.len()
+    {
+        return Ok(false);
+    }
+    for (&a, &b) in left.digits.iter().zip(right.digits) {
+        tick()?;
+        if a != b.into() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn unit_label(
@@ -371,7 +512,7 @@ fn unit_label(
     str::from_utf8(output.get(..end)?).ok()
 }
 
-fn exponent<E>(power: i32, output: &mut [u8; 3]) -> Result<&str, Fault<E>> {
+fn exponent<E>(power: i32, output: &mut [u8; 10]) -> Result<&str, Fault<E>> {
     let mut magnitude = power.unsigned_abs();
     let mut digits = output.iter_mut().rev();
     loop {

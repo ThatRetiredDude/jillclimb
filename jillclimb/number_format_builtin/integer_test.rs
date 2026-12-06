@@ -1,0 +1,366 @@
+//! Exact integer formatting and lifetime of its temporary storage.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::cell::Cell;
+use std::fmt;
+use std::future::pending;
+use std::pin::pin;
+use std::rc::Rc;
+use std::task::{Context, Waker};
+
+use bigint_store::{BigIntHost, BigInts};
+use call::BuiltinStep;
+use heap::{Heap, HeapHost, HeapSlot};
+use heap_test_host::{Local, ready};
+use number_format_builtin::{Output, Values, format_with_integers};
+use number_style::{
+    DigitOptions, Grouping, Notation, Options, Precision, Range, RoundingMode, Style,
+};
+use numbering_system::System;
+use policy::{Budget, Fault, Host, Policy, Resource};
+use value::Value;
+
+struct Fixture {
+    budget: Budget,
+    heap: Heap<Local>,
+    integers: BigInts<Local>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut budget = Budget::new(&Policy::default());
+        let heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        Self {
+            budget,
+            heap,
+            integers: BigInts::new(),
+        }
+    }
+
+    fn integer(&mut self, spelling: &str) -> Value {
+        let units: Vec<_> = spelling.encode_utf16().collect();
+        let id = ready(bigint_ops::from_string(
+            &Local,
+            &mut self.budget,
+            &mut self.integers,
+            &units,
+        ))
+        .unwrap()
+        .unwrap();
+        Value::BigInt(id)
+    }
+
+    fn render(&mut self, options: Options, values: Values, output: Output) -> Value {
+        let result = ready(format_with_integers(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            &self.integers,
+            options,
+            values,
+            output,
+        ))
+        .unwrap();
+        let BuiltinStep::Return(value) = result else {
+            panic!("{result:?}")
+        };
+        value
+    }
+
+    fn field(&mut self, object: Value, key: &str) -> Value {
+        let Value::Object(id) = object else {
+            panic!("missing result object")
+        };
+        locale_list::get_option(
+            &Local,
+            &mut self.budget,
+            &self.heap,
+            id,
+            &key.encode_utf16().collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    fn read(&self, value: Value) -> String {
+        let Value::String(id) = value else {
+            panic!("missing result text")
+        };
+        String::from_utf16(self.heap.string(id).unwrap()).unwrap()
+    }
+}
+
+#[derive(Default)]
+struct Provider {
+    reply: Cell<Reply>,
+    cancelled: Rc<Cell<bool>>,
+}
+
+impl Host for Provider {
+    type Error = fmt::Error;
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+impl BigIntHost for Provider {
+    type BigIntBuffer = Vec<u32>;
+
+    async fn bigint_buffer(&self, count: usize) -> Result<Vec<u32>, fmt::Error> {
+        Ok(vec![u32::MAX; count])
+    }
+}
+
+impl HeapHost for Provider {
+    type HeapSlots = Vec<HeapSlot>;
+    type StringUnits = Units;
+
+    async fn heap_slots(&self, count: usize) -> Result<Vec<HeapSlot>, fmt::Error> {
+        Ok(vec![HeapSlot::default(); count])
+    }
+
+    async fn string_units(&self, count: usize) -> Result<Units, fmt::Error> {
+        let (size, flag) = match self.reply.replace(Reply::Ready) {
+            Reply::Ready => (count, None),
+            Reply::Refuse => return Err(fmt::Error),
+            Reply::Short => (0, None),
+            Reply::Pending => return pending().await,
+            Reply::CancelOnDrop => (count, Some(Rc::clone(&self.cancelled))),
+        };
+        Ok(Units {
+            storage: vec![u16::MAX; size],
+            flag,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Reply {
+    #[default]
+    Ready,
+    Refuse,
+    Short,
+    Pending,
+    CancelOnDrop,
+}
+
+struct Units {
+    storage: Vec<u16>,
+    flag: Option<Rc<Cell<bool>>>,
+}
+
+impl AsRef<[u16]> for Units {
+    fn as_ref(&self) -> &[u16] {
+        &self.storage
+    }
+}
+
+impl AsMut<[u16]> for Units {
+    fn as_mut(&mut self) -> &mut [u16] {
+        &mut self.storage
+    }
+}
+
+impl Drop for Units {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.flag {
+            flag.set(true);
+        }
+    }
+}
+
+/// ECMA-402 `ToRawFixed` preserves exact multiples of the increment,
+/// including percent values beyond a formatter's fixed-width precision.
+#[test]
+fn exact_increment() {
+    let mut js = Fixture::new();
+    let input = "6".repeat(34);
+    let value = js.integer(&input);
+    let options = Options {
+        style: Style::Percent,
+        grouping: Grouping::Off,
+        mode: RoundingMode::HalfTrunc,
+        digits: DigitOptions::new(1, Precision::Fraction(Range { min: 4, max: 4 }), 5000).unwrap(),
+        ..Options::default()
+    };
+    let result = js.render(options, Values::Single(value), Output::Text);
+    assert_eq!(js.read(result), format!("{input}00.0000%"));
+    let input = format!("1{}1", "0".repeat(32));
+    let value = js.integer(&input);
+    let options = Options {
+        grouping: Grouping::Off,
+        digits: DigitOptions::new(1, Precision::Fraction(Range { min: 1, max: 1 }), 2).unwrap(),
+        ..Options::default()
+    };
+    let result = js.render(options, Values::Single(value), Output::Text);
+    assert_eq!(js.read(result), format!("{input}.0"));
+}
+
+/// Disabling grouping produces a single integer part even when its
+/// localized supplementary digits exceed fixed-size number storage.
+#[test]
+fn wide_parts() {
+    let mut js = Fixture::new();
+    let input = "1234567890".repeat(52);
+    let value = js.integer(&format!("-{input}"));
+    let system = System::Mathbold;
+    let expected: String = input
+        .bytes()
+        .map(|d| system.digit(d - b'0').unwrap())
+        .collect();
+    let options = Options {
+        system,
+        grouping: Grouping::Off,
+        ..Options::default()
+    };
+    let count = js.heap.slot_count().unwrap();
+    let result = js.render(options, Values::Single(value), Output::Text);
+    assert_eq!(js.read(result), format!("-{expected}"));
+    assert_eq!(js.heap.slot_count().unwrap(), count + 1);
+    let parts = js.render(options, Values::Single(value), Output::Parts);
+    assert_eq!(js.field(parts, "length"), Value::Number(2.0));
+    let magnitude = js.field(parts, "1");
+    let kind = js.field(magnitude, "type");
+    assert_eq!(js.read(kind), "integer");
+    let digits = js.field(magnitude, "value");
+    assert_eq!(js.read(digits), expected);
+    let result = js.render(
+        Options {
+            system,
+            ..Options::default()
+        },
+        Values::Single(value),
+        Output::Text,
+    );
+    let grouped = js.read(result);
+    assert_eq!(grouped.replace(',', ""), format!("-{expected}"));
+    assert_eq!(grouped.matches(',').count(), 173);
+}
+
+/// A mixed range compares rounded displays. A huge decimal String
+/// overflows, while the same integer has a four-digit exponent.
+#[test]
+fn mixed_ranges() {
+    let mut js = Fixture::new();
+    let value = js.integer("42");
+    let other = Value::Number(42.0);
+    for range in [
+        Values::Range(value, other),
+        Values::Range(other, value),
+        Values::Range(value, value),
+    ] {
+        let result = js.render(Options::default(), range, Output::Text);
+        assert_eq!(js.read(result), "~42");
+    }
+    let input = format!("125{}", "0".repeat(998));
+    let first = js.integer(&input);
+    let second = js.integer(&format!("125{}1", "0".repeat(997)));
+    let options = Options {
+        notation: Notation::Scientific,
+        mode: RoundingMode::HalfEven,
+        digits: DigitOptions::new(1, Precision::Significant(Range { min: 2, max: 2 }), 1).unwrap(),
+        ..Options::default()
+    };
+    let result = js.render(options, Values::Range(first, second), Output::Text);
+    assert_eq!(js.read(result), "1.2E1000–1.3E1000");
+    ready(js.heap.reserve(&Local, &mut js.budget, 1, input.len())).unwrap();
+    let text = js.heap.intern_str(&Local, &mut js.budget, &input).unwrap();
+    let result = js.render(
+        options,
+        Values::Range(first, Value::String(text)),
+        Output::Text,
+    );
+    assert_eq!(js.read(result), "1.2E1000–∞");
+}
+
+/// Failed and abandoned reservations are retryable. Cancellation from
+/// releasing the scratch buffer rolls back even a fully rendered string.
+#[test]
+fn scratch_lifetime() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let mut integers = BigInts::new();
+        let id = ready(integers.intern64(&host, &mut budget, 123_456, false)).unwrap();
+        let values = Values::Single(Value::BigInt(id));
+        ready(heap.reserve(&host, &mut budget, 2, 32)).unwrap();
+        let bytes = budget.used(Resource::MemoryBytes);
+        let options = Options::default();
+        for (reply, expected) in [
+            (Reply::Refuse, Fault::Host(fmt::Error)),
+            (Reply::Short, Fault::Capacity),
+        ] {
+            host.reply.set(reply);
+            assert_eq!(
+                ready(format_with_integers(
+                    &host,
+                    &mut budget,
+                    &mut heap,
+                    &integers,
+                    options,
+                    values,
+                    Output::Text
+                )),
+                Err(expected)
+            );
+        }
+        host.reply.set(Reply::Pending);
+        {
+            let request = pin!(format_with_integers(
+                &host,
+                &mut budget,
+                &mut heap,
+                &integers,
+                options,
+                values,
+                Output::Text
+            ));
+            assert!(
+                request
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(heap.slot_count().unwrap(), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        let done = ready(format_with_integers(
+            &host,
+            &mut budget,
+            &mut heap,
+            &integers,
+            options,
+            values,
+            Output::Text,
+        ))
+        .unwrap();
+        let BuiltinStep::Return(Value::String(id)) = done else {
+            panic!("{done:?}")
+        };
+        assert_eq!(heap.string(id).unwrap(), b"123,456".map(u16::from));
+        host.reply.set(Reply::CancelOnDrop);
+        let options = Options {
+            grouping: Grouping::Off,
+            ..options
+        };
+        assert_eq!(
+            ready(format_with_integers(
+                &host,
+                &mut budget,
+                &mut heap,
+                &integers,
+                options,
+                values,
+                Output::Text
+            )),
+            Err(Fault::Cancelled)
+        );
+        assert_eq!(heap.slot_count().unwrap(), 1);
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        host.cancelled.set(false);
+        assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+    }
+}

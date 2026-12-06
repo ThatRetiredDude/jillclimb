@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 
-use number_localize::Localized;
+use number_localize::{Localized, Part};
 use number_round::{Magnitude, WIDTH};
 use number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, Options,
@@ -13,11 +13,18 @@ use number_unit::{Currency, Unit, available_units};
 use numbering_system::{System, available};
 use policy::Fault;
 
+fn spelling(part: Part<'_>) -> String {
+    match part {
+        Part::Text(text) => text.to_owned(),
+        Part::Digits(units) => String::from_utf16(units).unwrap(),
+    }
+}
+
 fn render(localized: &Localized<'_>) -> String {
     let mut result = String::new();
     localized
         .parts::<Infallible>(|_, value| {
-            result.push_str(value);
+            result.push_str(&spelling(value));
             Ok(())
         })
         .unwrap();
@@ -89,7 +96,7 @@ fn exponent_and_symbols() {
     let mut parts = Vec::new();
     localized
         .parts::<Infallible>(|kind, text| {
-            parts.push((kind, text.to_owned()));
+            parts.push((kind, spelling(text)));
             Ok(())
         })
         .unwrap();
@@ -157,7 +164,7 @@ fn compact_percent() {
     let mut expected = [("integer", "1"), ("compact", "K"), ("percentSign", "%")].into_iter();
     localized
         .parts::<Infallible>(|kind, text| {
-            assert_eq!(expected.next(), Some((kind, text)));
+            assert_eq!(expected.next(), Some((kind, spelling(text).as_str())));
             Ok(())
         })
         .unwrap();
@@ -243,6 +250,7 @@ fn ratios() {
                         .parts::<Infallible>(|kind, label| {
                             if kind == "unit" {
                                 count += 1;
+                                let label = spelling(label);
                                 assert!(!label.is_empty() && !label.starts_with(' '));
                             }
                             Ok(())

@@ -4,10 +4,12 @@
 
 use core::pin::pin;
 
+use bigint::BigInt;
+use bigint_store::{BigIntHost, BigInts};
 use call::{BuiltinStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_record::{Data, Parts, Size, Source};
-use number_localize::Localized;
+use number_localize::{Localized, Part};
 use number_options::{Name, Resolved};
 use number_parse::Intl;
 use number_round::{Magnitude, WIDTH};
@@ -19,26 +21,26 @@ use value::{BigIntId, ObjectId, StringId, Value};
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 enum Pattern<'a> {
-    Single(Localized<'a>),
-    Approximate(Localized<'a>),
-    Range(Localized<'a>, Localized<'a>),
+    Single(&'a Localized<'a>),
+    Approximate(&'a Localized<'a>),
+    Range(&'a Localized<'a>, &'a Localized<'a>),
 }
 
 impl Pattern<'_> {
     fn visit<E>(
         &self,
-        mut emit: impl FnMut(&'static str, &str, Option<Source>) -> Result<(), Fault<E>>,
+        mut emit: impl FnMut(&'static str, Part<'_>, Option<Source>) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
         match self {
             Self::Single(amount) => amount.parts(|kind, text| emit(kind, text, None)),
             Self::Approximate(amount) => {
-                emit("approximatelySign", "~", Some(Source::Shared))?;
+                emit("approximatelySign", Part::Text("~"), Some(Source::Shared))?;
                 amount.parts(|kind, text| emit(kind, text, Some(Source::Shared)))
             }
             Self::Range(start, end) => {
                 // CollapseNumberRange permits keeping both complete patterns.
                 start.parts(|kind, text| emit(kind, text, Some(Source::Start)))?;
-                emit("literal", "–", Some(Source::Shared))?;
+                emit("literal", Part::Text("–"), Some(Source::Shared))?;
                 end.parts(|kind, text| emit(kind, text, Some(Source::End)))
             }
         }
@@ -49,6 +51,76 @@ impl Pattern<'_> {
 pub enum Output {
     Text,
     Parts,
+}
+
+/// Primitive operands after all guest conversion hooks have finished.
+#[derive(Clone, Copy, Debug)]
+pub enum Values {
+    Single(Value),
+    Range(Value, Value),
+}
+
+#[derive(Clone, Copy)]
+enum Endpoint<'a> {
+    Primitive(Value),
+    Integer(BigInt<'a>),
+}
+
+impl<'a> Endpoint<'a> {
+    fn new<H>(integers: &'a BigInts<H>, input: Value) -> Result<Self, Fault<H::Error>>
+    where
+        H: BigIntHost,
+    {
+        if let Value::BigInt(id) = input {
+            Ok(Self::Integer(integers.get(id)?))
+        } else {
+            Ok(Self::Primitive(input))
+        }
+    }
+
+    fn capacity<E>(self, options: Options) -> Result<usize, Fault<E>> {
+        let Self::Integer(value) = self else {
+            return Ok(0);
+        };
+        let digits = bigint_format::capacity(value, 10)?;
+        let workspace = number_localize::integer_capacity(digits, options)?;
+        digits.checked_add(workspace).ok_or(Fault::Overflow)
+    }
+
+    fn localized<'b, H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        options: Options,
+        bounded: &'b mut [u8; WIDTH],
+        scratch: &'b mut [u16],
+    ) -> Result<Option<Localized<'b>>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self {
+            Self::Primitive(value) => amount(host, budget, heap, value, options, bounded),
+            Self::Integer(value) => {
+                let capacity = bigint_format::capacity(value, 10)?;
+                let (spelling, output) = scratch
+                    .split_at_mut_checked(capacity)
+                    .ok_or(Fault::Capacity)?;
+                let text = bigint_format::decimal(host, budget, value, spelling)?;
+                let digits = if value.negative() {
+                    text.strip_prefix(&[u16::from(b'-')])
+                        .ok_or(Fault::InvalidState)?
+                } else {
+                    text
+                };
+                let localized =
+                    Localized::integer(digits, value.negative(), options, output, || {
+                        budget.charge(host, Resource::Fuel, 1)
+                    })?;
+                Ok(Some(localized))
+            }
+        }
+    }
 }
 
 /// Install immutable slots after observing the target prototype and options.
@@ -96,20 +168,19 @@ where
         Ok(resolved) => resolved,
         Err(error) => return Ok(BuiltinStep::Error(error)),
     };
-    let mut digits = [0; WIDTH];
-    let formatted = Localized::number(number, resolved.options, &mut digits)
-        .map_err(|_| Fault::InvalidState)?;
-    pin!(render(
+    pin!(format(
         host,
         budget,
         heap,
-        &Pattern::Single(formatted),
+        resolved.options,
+        Value::Number(number),
+        None,
         Output::Text
     ))
     .await
 }
 
-/// Format primitives after both input evaluations and any guest coercion.
+/// Single-step formatting for callers without an integer store.
 pub async fn format<H>(
     host: &H,
     budget: &mut Budget,
@@ -122,27 +193,111 @@ pub async fn format<H>(
 where
     H: HeapHost,
 {
+    pin!(present(
+        host,
+        budget,
+        heap,
+        options,
+        Endpoint::Primitive(start),
+        end.map(Endpoint::Primitive),
+        output
+    ))
+    .await
+}
+
+/// Preserve the exact mathematical value of each `BigInt` independently
+/// of the finite decimal range for Number and String inputs.
+pub async fn format_with_integers<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &BigInts<H>,
+    options: Options,
+    values: Values,
+    output: Output,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    budget.check(host)?;
+    let (start, end) = match values {
+        Values::Single(value) => (Endpoint::new(integers, value)?, None),
+        Values::Range(a, b) => (
+            Endpoint::new(integers, a)?,
+            Some(Endpoint::new(integers, b)?),
+        ),
+    };
+    pin!(present(host, budget, heap, options, start, end, output)).await
+}
+
+async fn present<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    options: Options,
+    start: Endpoint<'_>,
+    end: Option<Endpoint<'_>>,
+    output: Output,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let first_len = start.capacity(options)?;
+    let last_len = if let Some(v) = end {
+        v.capacity(options)?
+    } else {
+        0
+    };
+    let len = first_len.checked_add(last_len).ok_or(Fault::Overflow)?;
+    let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
+    let mut storage = if len == 0 {
+        None
+    } else {
+        Some(pin!(guard.extend_storage(host, len, || host.string_units(len))).await?)
+    };
+    let scratch = if let Some(buffer) = &mut storage {
+        buffer.as_mut()
+    } else {
+        &mut []
+    };
+    guard.check(host)?;
+    if scratch.len() != len {
+        return Err(Fault::Capacity);
+    }
+    let (left, right) = scratch
+        .split_at_mut_checked(first_len)
+        .ok_or(Fault::Capacity)?;
     let mut first = [0; WIDTH];
     let mut last = [0; WIDTH];
-    let Some(start) = amount(host, budget, heap, start, options, &mut first)? else {
+    let Some(start) = start.localized(host, &mut guard, heap, options, &mut first, left)? else {
         return Ok(TYPE_ERROR);
     };
+    let other;
     let pattern = if let Some(end) = end {
-        let Some(end) = amount(host, budget, heap, end, options, &mut last)? else {
+        let Some(value) = end.localized(host, &mut guard, heap, options, &mut last, right)? else {
             return Ok(TYPE_ERROR);
         };
-        if start.is_nan() || end.is_nan() {
+        other = value;
+        if start.is_nan() || other.is_nan() {
             return Ok(BuiltinStep::Error(ErrorKind::Range));
         }
-        if start.same_display(&end) {
-            Pattern::Approximate(start)
+        if start.same_display(&other, || guard.charge(host, Resource::Fuel, 1))? {
+            Pattern::Approximate(&start)
         } else {
-            Pattern::Range(start, end)
+            Pattern::Range(&start, &other)
         }
     } else {
-        Pattern::Single(start)
+        Pattern::Single(&start)
     };
-    pin!(render(host, budget, heap, &pattern, output)).await
+    let size = measure(host, &mut guard, &pattern, output)?;
+    pin!(heap.reserve(host, &mut guard, size.slots, size.units)).await?;
+    let mut batch = heap.batch();
+    let value = render(host, &mut guard, &mut batch, &pattern, output, size)?;
+    // Drop caller storage before the last cancellation check and publication.
+    drop(storage);
+    guard.check(host)?;
+    batch.commit();
+    Ok(BuiltinStep::Return(value))
 }
 
 fn amount<'a, H>(
@@ -180,7 +335,7 @@ where
             }
         }
         Value::BigInt(id) if id == BigIntId::new(0) => 0.0,
-        // TODO(anp) Obtain nonzero values from the integer store.
+        // The caller must supply the integer store to resolve a nonzero ID.
         Value::BigInt(_) => return Err(Fault::Unsupported),
         Value::Undefined
         | Value::Null
@@ -198,13 +353,19 @@ where
     Ok(Some(amount))
 }
 
-async fn render<H>(
+const fn data(part: Part<'_>) -> Data<'_> {
+    match part {
+        Part::Text(text) => Data::String(text),
+        Part::Digits(units) => Data::Units(units),
+    }
+}
+
+fn measure<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &mut Heap<H>,
     pattern: &Pattern<'_>,
     output: Output,
-) -> Result<BuiltinStep, Fault<H::Error>>
+) -> Result<Size, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -212,36 +373,59 @@ where
         Output::Text => Size { slots: 1, units: 0 },
         Output::Parts => Size::array(),
     };
-    pattern.visit(|kind, text, source| {
+    pattern.visit(|kind, part, source| {
         budget.charge(host, Resource::Fuel, 1)?;
         match output {
             Output::Text => {
-                size.units = size
-                    .units
-                    .checked_add(text.encode_utf16().count())
-                    .ok_or(Fault::Overflow)?;
+                let len = match part {
+                    Part::Text(text) => text.encode_utf16().count(),
+                    Part::Digits(units) => units.len(),
+                };
+                size.units = size.units.checked_add(len).ok_or(Fault::Overflow)?;
             }
-            Output::Parts => size.part(kind, Data::String(text), source)?,
+            Output::Parts => size.part(kind, data(part), source)?,
         }
         Ok(())
     })?;
-    heap.reserve(host, budget, size.slots, size.units).await?;
+    Ok(size)
+}
+
+fn render<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    pattern: &Pattern<'_>,
+    output: Output,
+    size: Size,
+) -> Result<Value, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     if matches!(output, Output::Parts) {
-        let mut batch = heap.batch();
-        let parts = Parts::new(host, budget, &mut batch)?;
-        pattern.visit(|kind, text, source| {
-            parts.push(host, budget, &mut batch, kind, Data::String(text), source)
-        })?;
-        budget.check(host)?;
-        batch.commit();
-        return Ok(BuiltinStep::Return(parts.value()));
+        let parts = Parts::new(host, budget, heap)?;
+        pattern
+            .visit(|kind, part, source| parts.push(host, budget, heap, kind, data(part), source))?;
+        return Ok(parts.value());
     }
     let id = heap.create_string(host, budget, size.units, |_, dest, budget| {
         let mut units = dest.iter_mut();
-        pattern.visit(|_, text, _| {
-            for code in text.encode_utf16() {
+        pattern.visit(|_, part, _| {
+            let mut write = |code| {
                 budget.charge(host, Resource::Fuel, 1)?;
                 *units.next().ok_or(Fault::Capacity)? = code;
+                Ok(())
+            };
+            match part {
+                Part::Text(text) => {
+                    for code in text.encode_utf16() {
+                        write(code)?;
+                    }
+                }
+                Part::Digits(text) => {
+                    for &code in text {
+                        write(code)?;
+                    }
+                }
             }
             Ok(())
         })?;
@@ -250,7 +434,7 @@ where
         }
         Ok(size.units)
     })?;
-    Ok(BuiltinStep::Return(Value::String(id)))
+    Ok(Value::String(id))
 }
 
 /// Build a fresh reflection of the formatter's resolved internal slots.

@@ -5,6 +5,9 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/bigint",
+        "//jillclimb/bigint_format",
+        "//jillclimb/bigint_store",
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/heap",
@@ -33,6 +36,25 @@ host_test(
         "//jillclimb/number_format_call",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "integer_test",
+    src = "integer_test.rs",
+    deps = [
+        ":number_format_builtin",
+        "//jillclimb/bigint_ops",
+        "//jillclimb/bigint_store",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/locale_list",
+        "//jillclimb/number_style",
+        "//jillclimb/numbering_system",
+        "//jillclimb/policy",
         "//jillclimb/value",
     ],
 )

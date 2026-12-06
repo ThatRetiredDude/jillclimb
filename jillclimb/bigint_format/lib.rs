@@ -155,6 +155,21 @@ where
     Style::Radix(radix).create(host, budget, heap, value, capacity)
 }
 
+/// Write a decimal spelling into reserved storage. The returned prefix
+/// contains only the initialized sign and digits.
+pub fn decimal<'a, H>(
+    host: &H,
+    budget: &mut Budget,
+    value: BigInt<'_>,
+    output: &'a mut [u16],
+) -> Result<&'a [u16], Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let length = Style::Radix(10).write(host, budget, value, output)?;
+    output.get(..length).ok_or(Fault::Capacity)
+}
+
 /// Borrow a decimal spelling without interning it. The temporary storage
 /// remains charged through the callback and is released before completion.
 pub async fn with_decimal<H, T>(
@@ -167,8 +182,7 @@ where
     H: HeapHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
-    let style = Style::Radix(10);
-    let size = style.capacity(value)?;
+    let size = capacity(value, 10)?;
     let (storage, mut guard) = pin!(budget.storage(host, size, || host.string_units(size))).await?;
     let mut buffer = storage;
     let units = buffer.as_mut();
@@ -176,8 +190,8 @@ where
     if units.len() != size {
         return Err(Fault::Capacity);
     }
-    let length = style.write(host, &mut guard, value, units)?;
-    let result = read(&mut guard, units.get(..length).ok_or(Fault::Capacity)?);
+    let digits = decimal(host, &mut guard, value, units)?;
+    let result = read(&mut guard, digits);
     drop(buffer);
     guard.check(host)?;
     result
