@@ -15,17 +15,13 @@ use value::{ObjectId, StringId, Value};
 /// value is defined and non-null when the caller creates this scan.
 #[derive(Clone, Copy, Debug)]
 pub struct Names {
-    template: StringId,
-    groups: Value,
     scan: Template,
     end: usize,
 }
 
 impl Names {
-    pub const fn new(template: StringId, groups: Value, captures: usize, end: usize) -> Self {
+    pub const fn new(captures: usize, end: usize) -> Self {
         Self {
-            template,
-            groups,
             scan: Template::new(captures, true),
             end,
         }
@@ -38,13 +34,15 @@ impl Names {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
+        source: StringId,
+        groups: &mut Value,
         capacity: usize,
     ) -> Result<Next, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let mut scan = self.scan;
-        let template = heap.string(self.template)?;
+        let template = heap.string(source)?;
         let name = loop {
             match scan.next(template, || budget.charge(host, Resource::Fuel, 1))? {
                 Some(Piece::Named(range)) => break range,
@@ -60,7 +58,7 @@ impl Names {
             return Ok(Next::Prepare(need));
         }
         self.scan = scan;
-        if let Value::Object(id) = self.groups {
+        if let Value::Object(id) = *groups {
             let key = template.get(name).ok_or(Fault::InvalidState)?;
             let read = access::named(host, budget, heap, id, key)?;
             return Ok(Next::read(id, read));
@@ -71,16 +69,13 @@ impl Names {
         // If no getter has seen the wrapper, the temporary slot rolls back.
         pin!(heap.reserve(host, budget, 1, 0)).await?;
         let mut batch = heap.batch();
-        let id = to_object::to_object_in(host, budget, &mut batch, self.groups)?
+        let id = to_object::to_object_in(host, budget, &mut batch, *groups)?
             .ok_or(Fault::InvalidState)?;
-        let key = batch
-            .string(self.template)?
-            .get(name)
-            .ok_or(Fault::InvalidState)?;
+        let key = batch.string(source)?.get(name).ok_or(Fault::InvalidState)?;
         let read = access::named(host, budget, &batch, id, key)?;
         budget.check(host)?;
         if matches!(read, Get::Getter(_)) {
-            self.groups = Value::Object(id);
+            *groups = Value::Object(id);
             batch.commit();
         }
         Ok(Next::read(id, read))

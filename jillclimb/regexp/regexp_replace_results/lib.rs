@@ -70,6 +70,14 @@ impl Rows {
         Ok(Action::Read(Field::Whole, Op::WholeText(id)))
     }
 
+    /// During named reads the groups slot retains the observable receiver.
+    /// Only a finished row replaces it with the renderer's presence bit.
+    fn groups<E>(&self) -> Result<usize, Fault<E>> {
+        let head = self.at.checked_add(3).ok_or(Fault::Overflow)?;
+        head.checked_add(Capture::width(self.captures)?)
+            .ok_or(Fault::Overflow)
+    }
+
     fn capture<E>(&self, registers: &[Value], index: usize) -> Result<Action, Fault<E>> {
         let id = self.object(registers)?;
         if index < self.captures {
@@ -171,15 +179,14 @@ impl Rows {
                     return Ok(Action::TypeError);
                 }
                 let named = !matches!(value, Value::Undefined);
-                let head = self.at.checked_add(3).ok_or(Fault::Overflow)?;
-                let tail = head
-                    .checked_add(Capture::width(self.captures)?)
-                    .ok_or(Fault::Overflow)?;
-                *registers.get_mut(tail).ok_or(Fault::Capacity)? = Value::Boolean(named);
+                let tail = self.groups()?;
                 let end = tail.checked_add(1).ok_or(Fault::Overflow)?;
-                if named && let Value::String(id) = template {
-                    return Ok(Action::Names(Names::new(id, value, self.captures, end)));
+                let slot = registers.get_mut(tail).ok_or(Fault::Capacity)?;
+                if named && matches!(template, Value::String(_)) {
+                    *slot = value;
+                    return Ok(Action::Names(Names::new(self.captures, end)));
                 }
+                *slot = Value::Boolean(named);
                 self.next(end)
             }
             Field::Replacement => {
@@ -341,9 +348,17 @@ where
                 rows.receive(heap, registers, field, value)?
             }
             Action::Names(mut names) => {
-                let next = pin!(names.next(host, budget, heap, registers.len())).await?;
+                let Replacement::Template(Value::String(source)) = rows.subject.replacement else {
+                    return Err(Fault::InvalidState);
+                };
+                let capacity = registers.len();
+                let groups = registers.get_mut(rows.groups()?).ok_or(Fault::Capacity)?;
+                let next = pin!(names.next(host, budget, heap, source, groups, capacity)).await?;
                 match next {
-                    Read::End(at) => rows.next(at)?,
+                    Read::End(at) => {
+                        *groups = Value::Boolean(true);
+                        rows.next(at)?
+                    }
                     Read::Prepare(slots) => Action::Prepare(slots, Preparation::Named(names)),
                     Read::Value(value) => {
                         rows.receive(heap, registers, Field::Raw(Target::Named(names)), value)?
