@@ -188,6 +188,49 @@ fn unicode_methods() {
     );
 }
 
+/// URI decoding preserves the full scalar for subsequent String and Object calls.
+#[test]
+fn string_methods() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 1, 12)).unwrap();
+    let encoded = heap
+        .intern_str(&Local, &mut budget, "%F0%9F%8C%95")
+        .unwrap();
+    let decode = Builtin::Uri(intrinsic::UriMethod::DecodeUriComponent);
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[Value::String(encoded)],
+    };
+    let BuiltinStep::Return(text @ Value::String(_)) =
+        ready(dispatch(&Local, &mut budget, &mut heap, decode, call)).unwrap()
+    else {
+        panic!("no decoded string");
+    };
+    let point = Builtin::String(StringMethod::CodePointAt);
+    let at = Call {
+        receiver: text,
+        new_target: None,
+        args: &[],
+    };
+    assert_eq!(
+        ready(dispatch(&Local, &mut budget, &mut heap, point, at)).unwrap(),
+        BuiltinStep::Return(Value::Number(127_765.0)),
+    );
+    let proto = Builtin::Object(intrinsic::ObjectMethod::GetPrototypeOf);
+    let get = Call {
+        args: &[text],
+        ..call
+    };
+    assert_eq!(
+        ready(dispatch(&Local, &mut budget, &mut heap, proto, get)).unwrap(),
+        BuiltinStep::Return(Value::Object(
+            heap.intrinsic(Intrinsic::StringPrototype).unwrap()
+        )),
+    );
+}
+
 /// Scalar operations use their own internal token and preserve guest exceptions.
 #[test]
 fn scalar_methods() {

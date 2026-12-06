@@ -62,6 +62,15 @@ where
     if builtin == Builtin::String(StringMethod::Normalize) {
         return pin!(intl_builtin::normalize(host, budget, heap, call)).await;
     }
+    if let Builtin::String(method) = builtin {
+        return pin!(string_builtin::call(host, budget, heap, method, call)).await;
+    }
+    if let Builtin::Uri(method) = builtin {
+        return pin!(uri_builtin::call(host, budget, heap, method, call)).await;
+    }
+    if let Builtin::Object(method) = builtin {
+        return pin!(object_builtin::call(host, budget, heap, method, call)).await;
+    }
     if let Builtin::RegExp(method) = builtin {
         return pin!(regexp_builtin::call(host, budget, heap, method, call)).await;
     }

@@ -14,9 +14,12 @@ interpreter_library(
         "//jillclimb/json_builtin",
         "//jillclimb/math_builtin",
         "//jillclimb/number_builtin",
+        "//jillclimb/object_builtin",
         "//jillclimb/policy",
         "//jillclimb/regexp_builtin",
+        "//jillclimb/string_builtin",
         "//jillclimb/symbol_builtin",
+        "//jillclimb/uri_builtin",
         "//jillclimb/value",
     ],
 )
