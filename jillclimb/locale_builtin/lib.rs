@@ -9,6 +9,7 @@ use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use canonical_tag::Likely;
 use coerce::to_boolean;
 use heap::{Heap, HeapHost, ObjectKind, Strings};
+use intl_option::{Kind, Options, Step};
 use intrinsic::{Intrinsic, LocaleMethod};
 use language_tag::LanguageTag;
 use locale_options::Settings;
@@ -20,50 +21,24 @@ const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 /// A guest frame owns this continuation across property and conversion
 /// callbacks. No references into the heap survive suspension.
 #[derive(Debug, Clone, Copy)]
-pub struct Resume {
-    stage: Stage,
-    conversion: Option<text_primitive::Resume>,
-}
+pub struct Resume(Next);
 
-impl Resume {
-    const fn at(stage: Stage) -> Self {
-        Self {
-            stage,
-            conversion: None,
-        }
-    }
-
-    const fn getter(self, callee: ObjectId, receiver: ObjectId) -> CallStep<Self> {
-        CallStep::Call {
-            callee,
-            receiver: Value::Object(receiver),
-            args: Arguments::None,
-            resume: self,
-        }
-    }
+#[derive(Debug, Clone, Copy)]
+enum Next {
+    Prototype { tag: Value, options: Value },
+    Argument(Input, intl_option::Resume),
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Stage {
-    Prototype { tag: Value, options: Value },
+enum Input {
     Tag { prototype: ObjectId, options: Value },
     Option(Progress),
-}
-
-impl Stage {
-    fn needs_string(&self) -> bool {
-        match self {
-            Self::Prototype { .. } => false,
-            Self::Tag { .. } => true,
-            Self::Option(p) => !p.settings.numeric(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Progress {
     prototype: ObjectId,
-    options: Value,
+    options: Options,
     settings: Settings,
 }
 
@@ -82,150 +57,143 @@ where
 {
     async fn advance(
         &mut self,
-        mut waiting: Resume,
-        mut value: Value,
+        waiting: Resume,
+        value: Value,
     ) -> Result<CallStep<Resume>, Fault<H::Error>> {
+        let (mut input, mut step) = match waiting.0 {
+            Next::Prototype { tag, options } => {
+                let prototype = if let Value::Object(id) = value {
+                    id
+                } else {
+                    self.heap.intrinsic(Intrinsic::LocalePrototype)?
+                };
+                let step = match tag {
+                    Value::String(_) => Step::Ready(Some(tag)),
+                    Value::Object(id) => {
+                        if let ObjectKind::Locale(name) = self.heap.kind(id)? {
+                            Step::Ready(Some(Value::String(name)))
+                        } else {
+                            pin!(intl_option::convert(
+                                self.host,
+                                self.budget,
+                                self.heap,
+                                tag,
+                                Kind::String
+                            ))
+                            .await?
+                        }
+                    }
+                    Value::Number(_)
+                    | Value::Boolean(_)
+                    | Value::Null
+                    | Value::Undefined
+                    | Value::Symbol(_)
+                    | Value::BigInt(_) => return Ok(CallStep::Complete(TYPE)),
+                };
+                (Input::Tag { prototype, options }, step)
+            }
+            Next::Argument(input, next) => {
+                let step = pin!(intl_option::resume(
+                    self.host,
+                    self.budget,
+                    self.heap,
+                    next,
+                    Ok(value)
+                ))
+                .await?;
+                (input, step)
+            }
+        };
         loop {
             self.budget.charge(self.host, Resource::Fuel, 1)?;
-            let converted = waiting.conversion.is_some()
-                || matches!(value, Value::Object(_) | Value::BigInt(_))
-                    && waiting.stage.needs_string();
-            if converted {
-                let step = if let Some(inner) = waiting.conversion.take() {
-                    pin!(text_primitive::resume(
-                        self.host,
-                        self.budget,
-                        self.heap,
-                        inner,
-                        Ok(value)
-                    ))
-                    .await?
-                } else {
-                    pin!(text_primitive::begin(
-                        self.host,
-                        self.budget,
-                        self.heap,
-                        value,
-                    ))
-                    .await?
-                };
-                if let CallStep::Complete(BuiltinStep::Return(v)) = step {
-                    value = v;
-                } else {
-                    return Ok(step.map_resume(|inner| Resume {
-                        stage: waiting.stage,
-                        conversion: Some(inner),
-                    }));
-                }
-            }
-
-            let mut progress = match waiting.stage {
-                Stage::Prototype { tag, options } => {
-                    let prototype = if let Value::Object(id) = value {
-                        id
-                    } else {
-                        self.heap.intrinsic(Intrinsic::LocalePrototype)?
-                    };
-                    value = match tag {
-                        Value::String(_) => tag,
-                        Value::Object(id) => {
-                            if let ObjectKind::Locale(name) = self.heap.kind(id)? {
-                                Value::String(name)
-                            } else {
-                                tag
-                            }
-                        }
-                        Value::Number(_)
-                        | Value::Boolean(_)
-                        | Value::Null
-                        | Value::Undefined
-                        | Value::Symbol(_)
-                        | Value::BigInt(_) => return Ok(CallStep::Complete(TYPE)),
-                    };
-                    waiting = Resume::at(Stage::Tag { prototype, options });
-                    continue;
-                }
-                Stage::Tag { prototype, options } => {
-                    if matches!(options, Value::Null) {
-                        return Ok(CallStep::Complete(TYPE));
-                    }
-                    let settings =
-                        match Settings::new(self.host, self.budget, self.heap.strings()?, value)? {
-                            Ok(settings) => settings,
-                            Err(error) => return Ok(CallStep::Complete(BuiltinStep::Error(error))),
-                        };
-                    if matches!(options, Value::Undefined) {
-                        let result = pin!(self.create(prototype, Source::New(&settings))).await?;
-                        return Ok(CallStep::Complete(result));
-                    }
-                    Progress {
-                        prototype,
-                        options,
-                        settings,
-                    }
-                }
-                Stage::Option(mut progress) => {
-                    let supplied = if !converted && matches!(value, Value::Undefined) {
-                        None
-                    } else if progress.settings.numeric() {
-                        Some(Value::Boolean(to_boolean(self.heap, value)?))
-                    } else {
-                        Some(value)
-                    };
-                    if let Err(error) = progress.settings.accept(
-                        self.host,
-                        self.budget,
-                        self.heap.strings()?,
-                        supplied,
-                    )? {
-                        return Ok(CallStep::Complete(BuiltinStep::Error(error)));
-                    }
-                    progress
+            let supplied = match step {
+                Step::Ready(supplied) => supplied,
+                Step::Invoke(call) => {
+                    return Ok(call.map_resume(|next| Resume(Next::Argument(input, next))));
                 }
             };
-            let Some(name) = progress.settings.name() else {
-                let result =
-                    pin!(self.create(progress.prototype, Source::New(&progress.settings))).await?;
-                return Ok(CallStep::Complete(result));
-            };
-            let property = pin!(self.get(progress.options, name)).await?;
-            match property {
-                Get::Getter(callee) => {
-                    // Only a getter can observe the options wrapper. Retain
-                    // that exact receiver, including any later mutations.
-                    let receiver = pin!(to_object::to_object(
-                        self.host,
-                        self.budget,
-                        self.heap,
-                        progress.options
-                    ))
-                    .await?
-                    .ok_or(Fault::InvalidState)?;
-                    progress.options = Value::Object(receiver);
-                    return Ok(Resume::at(Stage::Option(progress)).getter(callee, receiver));
+            let absent = matches!(
+                input,
+                Input::Tag {
+                    options: Value::Undefined,
+                    ..
                 }
-                Get::Value(v) => value = v,
+            );
+            let mut progress = match self.accept(input, supplied)? {
+                Ok(progress) => progress,
+                Err(error) => return Ok(CallStep::Complete(BuiltinStep::Error(error))),
+            };
+            if !absent && let Some(name) = progress.settings.name() {
+                step = pin!(self.get(&mut progress, name)).await?;
+                input = Input::Option(progress);
+                continue;
             }
-            waiting = Resume::at(Stage::Option(progress));
+            let result =
+                pin!(self.create(progress.prototype, Source::New(&progress.settings))).await?;
+            return Ok(CallStep::Complete(result));
         }
     }
 
-    async fn get(&mut self, options: Value, name: &str) -> Result<Get, Fault<H::Error>> {
+    fn accept(
+        &mut self,
+        input: Input,
+        mut supplied: Option<Value>,
+    ) -> Result<Result<Progress, ErrorKind>, Fault<H::Error>> {
+        let progress = match input {
+            Input::Tag { prototype, options } => {
+                let value = supplied.ok_or(Fault::InvalidState)?;
+                let Some(options) = Options::coerce(options) else {
+                    return Ok(Err(ErrorKind::Type));
+                };
+                let settings =
+                    match Settings::new(self.host, self.budget, self.heap.strings()?, value)? {
+                        Ok(settings) => settings,
+                        Err(error) => return Ok(Err(error)),
+                    };
+                Progress {
+                    prototype,
+                    options,
+                    settings,
+                }
+            }
+            Input::Option(mut progress) => {
+                if progress.settings.numeric()
+                    && let Some(value) = supplied
+                {
+                    supplied = Some(Value::Boolean(to_boolean(self.heap, value)?));
+                }
+                if let Err(error) = progress.settings.accept(
+                    self.host,
+                    self.budget,
+                    self.heap.strings()?,
+                    supplied,
+                )? {
+                    return Ok(Err(error));
+                }
+                progress
+            }
+        };
+        Ok(Ok(progress))
+    }
+
+    async fn get(&mut self, progress: &mut Progress, name: &str) -> Result<Step, Fault<H::Error>> {
         // All option keys are fixed ASCII names in the specification.
         let mut units = [0; 16];
         let target = units.get_mut(..name.len()).ok_or(Fault::InvalidState)?;
         for (unit, byte) in target.iter_mut().zip(name.bytes()) {
             *unit = u16::from(byte);
         }
-        pin!(access::named_v(
-            self.host,
-            self.budget,
-            self.heap,
-            options,
-            target
-        ))
-        .await?
-        .ok_or(Fault::InvalidState)
+        let kind = if progress.settings.numeric() {
+            Kind::Raw
+        } else {
+            Kind::String
+        };
+        pin!(
+            progress
+                .options
+                .read(self.host, self.budget, self.heap, target, kind)
+        )
+        .await
     }
 
     async fn create(
@@ -321,7 +289,7 @@ where
         let Some(target) = call.new_target else {
             return Ok(CallStep::Complete(TYPE));
         };
-        let waiting = Resume::at(Stage::Prototype {
+        let waiting = Resume(Next::Prototype {
             tag: call.arg(0),
             options: call.arg(1),
         });
@@ -333,7 +301,12 @@ where
             &b"prototype".map(u16::from),
         )? {
             Get::Value(value) => pin!(context.advance(waiting, value)).await,
-            Get::Getter(callee) => Ok(waiting.getter(callee, target)),
+            Get::Getter(callee) => Ok(CallStep::Call {
+                callee,
+                receiver: Value::Object(target),
+                args: Arguments::None,
+                resume: waiting,
+            }),
         };
     }
     if call.new_target.is_some() {
@@ -361,11 +334,11 @@ where
     H: HeapHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
-    let value = match result {
-        Ok(v) => v,
-        Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),
-    };
+    let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
+    if result.is_err() {
+        return Ok(CallStep::Complete(BuiltinStep::Throw(value)));
+    }
     let mut context = Context { host, budget, heap };
     pin!(context.advance(waiting, value)).await
 }

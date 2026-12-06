@@ -120,3 +120,47 @@ fn explicit_empty_keyword() {
     "#,
     );
 }
+
+/// Ordinary inherited accessors see the original branded receiver.
+/// A child of that object has no Locale slots of its own.
+#[test]
+fn ordinary_accessors() {
+    isolated(
+        r#"
+        const loc = new Intl.Locale("iw-Hebr-UK-rouse-1901-u-ca-islamicc-co-phonebk-fw-fri-hc-h12-kf-upper-kn-nu-latn");
+        let rejected = false;
+        try { Object.create(loc).language; } catch (e) { rejected = e instanceof TypeError; }
+        const tag = loc.baseName;
+        const valid = loc.language === "he" && loc.script === "Hebr" && loc.region === "GB"
+            && loc.variants === "1901-rouse" && loc.calendar === "islamic-civil"
+            && loc.collation === "phonebk" && loc.firstDayOfWeek === "fri"
+            && loc.hourCycle === "h12" && loc.caseFirst === "upper" && loc.numeric
+            && loc.numberingSystem === "latn";
+        Object.defineProperty(loc, "region", { get: function() { throw 4; } });
+        valid && rejected && tag === "he-Hebr-GB-1901-rouse" && new Intl.Locale(loc).region === "GB"
+    "#,
+    );
+}
+
+/// Coercing primitive options exposes one shared wrapper to all getters.
+/// Omitting options avoids every inherited option on Object.prototype.
+#[test]
+fn options_receiver() {
+    isolated(
+        r#"
+        let wrapper, same = false;
+        Object.defineProperty(Number.prototype, "language", { get: function() {
+            wrapper = this;
+            this.variants = "1901";
+            return "de";
+        } });
+        Object.defineProperty(Number.prototype, "region", { get: function() {
+            same = this === wrapper && this.valueOf() === 7;
+            return "DE";
+        } });
+        const loc = new Intl.Locale("en", 7);
+        Object.defineProperty(Object.prototype, "language", { get: function() { throw 3; } });
+        same && loc.baseName === "de-DE-1901" && new Intl.Locale("fr").language === "fr"
+    "#,
+    );
+}
