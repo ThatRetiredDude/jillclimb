@@ -1,11 +1,11 @@
-//! Synchronous for-in and for-of heads, bindings and cleanup.
+//! For-in, for-of and for-await-of heads, bindings and cleanup.
 
 #![forbid(unsafe_code)]
 #![no_std]
 
 use bytecode::{CodeHost, Condition, Constant, Declaration, Instruction, Register, Target};
 use lower_core::{Cleanup, Pass, PatternMode, Slot, Task};
-use lower_iterator::Protocol;
+use lower_iterator::{IteratorKind, Protocol};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -16,7 +16,7 @@ pub struct Head {
     binding: Binding,
     rhs: Id,
     body: Id,
-    of: bool,
+    iterator: Option<IteratorKind>,
 }
 
 impl Head {
@@ -29,7 +29,13 @@ impl Head {
         let lhs = pass.node(first)?;
         let rhs = lhs.next.ok_or(Fault::InvalidState)?;
         let body = pass.node(rhs)?.next.ok_or(Fault::InvalidState)?;
-        let of = node.kind == Kind::ForOf;
+        let iterator = if node.kind == Kind::ForOf {
+            Some(IteratorKind::Sync)
+        } else if node.kind == Kind::ForAwaitOf {
+            Some(IteratorKind::Async)
+        } else {
+            None
+        };
         let (target, binding) = if matches!(lhs.kind, Kind::Var | Kind::Let | Kind::Const) {
             pass.take(first)?;
             let item = pass.take(lhs.first_child.ok_or(Fault::InvalidState)?)?;
@@ -39,7 +45,7 @@ impl Head {
             let id = item.first_child.ok_or(Fault::InvalidState)?;
             let target = pass.node(id)?;
             let binding = if let Some(init) = target.next {
-                if of
+                if iterator.is_some()
                     || node.strict
                     || lhs.kind != Kind::Var
                     || target.kind != Kind::BindingIdentifier
@@ -66,7 +72,7 @@ impl Head {
             binding,
             rhs,
             body,
-            of,
+            iterator,
         })
     }
 
@@ -115,7 +121,7 @@ impl Head {
         };
         let entry = pass.emit(jump)?;
         let exit = pass.emit(jump)?;
-        if !self.of {
+        let Some(kind) = self.iterator else {
             pass.patch(entry, pass.current())?;
             let value = pass.after(dst)?;
             let cursor = pass.begin_cursor()?;
@@ -143,7 +149,7 @@ impl Head {
                 exit,
                 region: None,
             });
-        }
+        };
         let regs = Registers::new(pass, dst)?;
         let cleanup = Cleanup {
             entry: pass.emit(jump)?,
@@ -152,9 +158,11 @@ impl Head {
         };
         pass.patch(entry, pass.current())?;
         pass.load(regs.body, Constant::Undefined)?;
-        Protocol::new(pass, regs.object, regs.callee)?.open()?;
+        Protocol::new(pass, regs.object, regs.callee)?
+            .with_kind(kind)
+            .open()?;
         let repeat = pass.current();
-        let mut protocol = Protocol::new(pass, regs.object, regs.callee)?;
+        let mut protocol = Protocol::new(pass, regs.object, regs.callee)?.with_kind(kind);
         let done = protocol.advance(regs.value)?;
         protocol.value(regs.value)?;
         // An abrupt call to next, or a throwing done/value getter, does
@@ -169,7 +177,11 @@ impl Head {
         Ok(Tail {
             repeat,
             exit,
-            region: Some(Region { done, handler }),
+            region: Some(Region {
+                done,
+                handler,
+                kind,
+            }),
         })
     }
 
@@ -180,7 +192,7 @@ impl Head {
         H: CodeHost,
         F: Slot<Task>,
     {
-        let (body, value) = if self.of {
+        let (body, value) = if self.iterator.is_some() {
             let regs = Registers::new(pass, dst)?;
             (regs.body, regs.value)
         } else {
@@ -240,7 +252,9 @@ impl Tail {
         }
         let regs = Registers::new(pass, dst)?;
         pass.patch(region.handler, pass.current())?;
-        Protocol::new(pass, regs.object, regs.callee)?.close_on_throw(dst)?;
+        Protocol::new(pass, regs.object, regs.callee)?
+            .with_kind(region.kind)
+            .close_on_throw(dst)?;
 
         // An unlabeled break closes and then finishes normally. Outward
         // transfers have a saved path and resume further cleanup instead.
@@ -249,7 +263,9 @@ impl Tail {
             pass.load(close.path, Constant::Null)?;
         }
         pass.patch(close.entry, pass.current())?;
-        Protocol::new(pass, regs.object, regs.callee)?.close()?;
+        Protocol::new(pass, regs.object, regs.callee)?
+            .with_kind(region.kind)
+            .close()?;
         if let Some(target) = close.dispatch {
             pass.emit(Instruction::Branch {
                 test: close.path,
@@ -268,6 +284,7 @@ impl Tail {
 
 #[derive(Clone, Copy, Debug)]
 struct Region {
+    kind: IteratorKind,
     done: Target,
     handler: Target,
 }

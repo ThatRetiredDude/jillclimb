@@ -3,7 +3,7 @@
 
 use bytecode::{Condition, Declaration, Instruction, Target};
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb::{CompileError, CompileOptions, Goal, Policy, Realm, Value, compile};
 
 fn instructions(source: &str) -> Vec<Instruction> {
     let program = run(compile(
@@ -70,6 +70,90 @@ fn iterator_regions() {
             ..
         }
     )));
+}
+
+/// Async iteration falls back only when the method is nullish. It awaits
+/// each step and close, including the close preceding a pending throw.
+#[test]
+fn asynchronous_regions() {
+    let code = instructions(
+        "async function f(xs) { for await (const x of xs) { if (x) break; return x; } }",
+    );
+    let mut calls = Vec::new();
+    let mut awaits = Vec::new();
+    let mut handlers = Vec::new();
+    let mut wraps = Vec::new();
+    for (at, &op) in code.iter().enumerate() {
+        match op {
+            Instruction::Call { .. } => calls.push(at),
+            Instruction::Await { .. } => awaits.push(at),
+            Instruction::Handler { target, .. } => {
+                handlers.push((at, usize::try_from(target.0).unwrap()));
+            }
+            Instruction::AsyncFromSync { .. } => wraps.push(at),
+            _ => {}
+        }
+    }
+    assert_eq!(calls.len(), 5);
+    assert_eq!(awaits, [calls[2] + 1, calls[3] + 1, calls[4] + 1]);
+    assert_eq!(wraps.len(), 1);
+    assert!(calls[1] < wraps[0] && wraps[0] < calls[2]);
+    let key = code
+        .iter()
+        .position(|op| matches!(op, Instruction::AsyncIteratorKey { .. }))
+        .unwrap();
+    assert!(matches!(code[key + 1], Instruction::GetProperty { .. }));
+    let Instruction::Branch {
+        when: Condition::Nullish,
+        target,
+        ..
+    } = code[key + 2]
+    else {
+        panic!("missing synchronous fallback")
+    };
+    assert!(matches!(
+        code[usize::try_from(target.0).unwrap()],
+        Instruction::IteratorKey { .. }
+    ));
+    for result in [calls[0], calls[1], awaits[0], awaits[2]] {
+        assert!(matches!(
+            code[result + 1],
+            Instruction::RequireObject { .. }
+        ));
+    }
+    assert_eq!(handlers.len(), 2);
+    assert!(awaits[0] < handlers[0].0);
+    assert_eq!(handlers[0].1, handlers[1].0);
+    assert!(handlers[1].0 < calls[3] && awaits[1] < handlers[1].1);
+    assert!(matches!(code[handlers[1].1], Instruction::Throw { .. }));
+}
+
+/// Top-level for-await-of requires a module and uses the same suspension
+/// protocol as an asynchronous function.
+#[test]
+fn top_level_async_iteration() {
+    let source = "for await (const x of data) {}";
+    let policy = Policy::default();
+    let options = CompileOptions::default();
+    assert!(matches!(
+        run(compile(&Local, source, options, &policy)),
+        Err(CompileError::Syntax { .. })
+    ));
+    let module = CompileOptions {
+        goal: Goal::Module,
+        ..options
+    };
+    let program = run(compile(&Local, source, module, &policy)).unwrap();
+    let mut awaits = 0;
+    for i in 0..program.layout().instructions {
+        if matches!(
+            program.instruction(Target(i)),
+            Some(Instruction::Await { .. })
+        ) {
+            awaits += 1;
+        }
+    }
+    assert_eq!(awaits, 3);
 }
 
 /// The sloppy Annex B initializer runs before enumerating. For-in has

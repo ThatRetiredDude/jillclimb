@@ -1,4 +1,4 @@
-//! Synchronous iterator protocol expressed in ordinary guest calls.
+//! Iterator protocol expressed in ordinary guest calls.
 
 #![forbid(unsafe_code)]
 #![no_std]
@@ -15,6 +15,7 @@ pub struct Protocol<'p, 'a, H: CodeHost, F: Slot<Task>> {
     next: Register,
     callee: Register,
     receiver: Register,
+    kind: IteratorKind,
 }
 
 impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
@@ -34,21 +35,41 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
             next,
             callee,
             receiver,
+            kind: IteratorKind::Sync,
         })
+    }
+
+    /// Select the protocol for acquisition, stepping and closing.
+    pub const fn with_kind(mut self, kind: IteratorKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     /// Replace the iterable with its iterator and retrieve the next method once.
     pub fn open(&mut self) -> Result<(), Fault<H::Error>> {
-        self.pass
-            .emit(Instruction::IteratorKey { dst: self.callee })?;
-        self.pass.emit(Instruction::GetProperty {
-            dst: self.callee,
-            object: self.iterator,
-            key: self.callee,
+        if self.kind == IteratorKind::Sync {
+            return self.open_sync();
+        }
+        self.method(Instruction::AsyncIteratorKey { dst: self.callee })?;
+        let sync = self.pass.emit(Instruction::Branch {
+            test: self.callee,
+            when: Condition::Nullish,
+            target: self.pass.current(),
         })?;
-        self.call(self.iterator)?;
-        self.pass
-            .emit(Instruction::RequireObject { src: self.iterator })?;
+        // GetIteratorFromMethod checks the immediate result of calling
+        // @@asyncIterator. Only subsequent steps and closes are awaited.
+        self.create_iterator()?;
+        let ready = self.pass.emit(Instruction::Jump {
+            target: self.pass.current(),
+        })?;
+        self.pass.patch(sync, self.pass.current())?;
+        self.open_sync()?;
+        self.pass.emit(Instruction::AsyncFromSync {
+            dst: self.iterator,
+            iterator: self.iterator,
+            next: self.next,
+        })?;
+        self.pass.patch(ready, self.pass.current())?;
         self.get(self.next, self.iterator, "next")
     }
 
@@ -62,7 +83,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
             dst: self.callee,
             src: self.next,
         })?;
-        self.call(result)?;
+        self.call_result(result)?;
         self.pass.emit(Instruction::RequireObject { src: result })?;
         self.get(self.callee, result, "done")?;
         self.pass.emit(Instruction::Branch {
@@ -97,6 +118,29 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         Ok(())
     }
 
+    fn open_sync(&mut self) -> Result<(), Fault<H::Error>> {
+        self.method(Instruction::IteratorKey { dst: self.callee })?;
+        self.create_iterator()?;
+        self.get(self.next, self.iterator, "next")
+    }
+
+    fn method(&mut self, key: Instruction) -> Result<(), Fault<H::Error>> {
+        self.pass.emit(key)?;
+        self.pass.emit(Instruction::GetProperty {
+            dst: self.callee,
+            object: self.iterator,
+            key: self.callee,
+        })?;
+        Ok(())
+    }
+
+    fn create_iterator(&mut self) -> Result<(), Fault<H::Error>> {
+        self.call(self.iterator)?;
+        self.pass
+            .emit(Instruction::RequireObject { src: self.iterator })?;
+        Ok(())
+    }
+
     fn return_call(&mut self, check_result: bool) -> Result<(), Fault<H::Error>> {
         self.get(self.callee, self.iterator, "return")?;
         let absent = self.pass.emit(Instruction::Branch {
@@ -104,12 +148,20 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
             when: Condition::Nullish,
             target: self.pass.current(),
         })?;
-        self.call(self.callee)?;
+        self.call_result(self.callee)?;
         if check_result {
             self.pass
                 .emit(Instruction::RequireObject { src: self.callee })?;
         }
         self.pass.patch(absent, self.pass.current())
+    }
+
+    fn call_result(&mut self, dst: Register) -> Result<(), Fault<H::Error>> {
+        self.call(dst)?;
+        if self.kind == IteratorKind::Async {
+            self.pass.emit(Instruction::Await { dst, src: dst })?;
+        }
+        Ok(())
     }
 
     fn call(&mut self, dst: Register) -> Result<(), Fault<H::Error>> {
@@ -138,4 +190,12 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         })?;
         Ok(())
     }
+}
+
+/// A synchronous iterator produces each result directly. An asynchronous
+/// iterator can deliver the result of each step or close through a promise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IteratorKind {
+    Sync,
+    Async,
 }

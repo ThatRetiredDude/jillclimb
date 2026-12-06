@@ -289,6 +289,7 @@ where
             | Kind::For
             | Kind::ForIn
             | Kind::ForOf
+            | Kind::ForAwaitOf
             | Kind::Label
             | Kind::Break
             | Kind::Continue

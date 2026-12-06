@@ -85,7 +85,7 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>> Flow<
         if node.kind == Kind::Label {
             return self.label(node);
         }
-        if matches!(node.kind, Kind::ForOf | Kind::ForIn) {
+        if matches!(node.kind, Kind::ForIn | Kind::ForOf | Kind::ForAwaitOf) {
             let head = Head::new(self.pass, node)?;
             self.push(Action::Iterate(head))?;
             return head.rhs(self.pass, self.dst);
