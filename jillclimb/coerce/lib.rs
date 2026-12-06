@@ -1,0 +1,199 @@
+//! ECMAScript primitive conversions. `Ok(None)` requests a guest
+//! `TypeError`. A `Fault` always terminates the operation.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use heap::{Heap, HeapHost, Strings};
+use policy::{Budget, Fault, Host, Resource};
+use value::{BigIntId, PropertyKey, StringId, Value};
+
+// The longest decimal spelling of a Number includes a sign, "0.",
+// five leading zeroes and at most 17 significant digits.
+const INLINE: usize = 25;
+
+/// A primitive spelling that survives heap growth without borrowing or
+/// allocating guest storage. Callers meter each conversion and output copy.
+#[derive(Clone, Copy, Debug)]
+pub struct Text(Spelling);
+
+impl Text {
+    pub fn new<E>(value: Value) -> Result<Option<Self>, Fault<E>> {
+        let number;
+        let ascii: &[u8] = match value {
+            Value::String(id) => return Ok(Some(Self(Spelling::Stored(id)))),
+            Value::Undefined => b"undefined",
+            Value::Null => b"null",
+            Value::Boolean(true) => b"true",
+            Value::Boolean(false) => b"false",
+            Value::Number(value) => {
+                number = number::decimal(value).map_err(|_| Fault::InvalidState)?;
+                number.as_bytes()
+            }
+            Value::Symbol(_) => return Ok(None),
+            Value::BigInt(id) if id == BigIntId::new(0) => b"0",
+            // TODO(anp) Resume object coercion and format nonzero BigInts
+            // through the VM before requesting their primitive spelling.
+            Value::Object(_) | Value::BigInt(_) => return Err(Fault::Unsupported),
+        };
+        let mut units = [0; INLINE];
+        let len = ascii.len();
+        let dest = units.get_mut(..len).ok_or(Fault::InvalidState)?;
+        for (unit, &byte) in dest.iter_mut().zip(ascii) {
+            *unit = u16::from(byte);
+        }
+        Ok(Some(Self(Spelling::Inline { units, len })))
+    }
+
+    pub fn units<'a, E>(&'a self, strings: Strings<'a>) -> Result<&'a [u16], Fault<E>> {
+        match &self.0 {
+            Spelling::Stored(id) => strings.get(*id),
+            Spelling::Inline { units, len } => units.get(..*len),
+        }
+        .ok_or(Fault::InvalidState)
+    }
+    /// Use one pre-reserved slot and the length of the inline spelling.
+    /// Stored strings do not consume capacity.
+    pub fn intern<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<StringId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match &self.0 {
+            Spelling::Stored(id) => {
+                budget.check(host)?;
+                heap.string(*id)?;
+                Ok(*id)
+            }
+            Spelling::Inline { units, len } => {
+                heap.intern(host, budget, units.get(..*len).ok_or(Fault::InvalidState)?)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Spelling {
+    Stored(StringId),
+    Inline { units: [u16; INLINE], len: usize },
+}
+
+/// Convert a primitive to an interned guest string.
+pub async fn to_string<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    value: Value,
+) -> Result<Option<StringId>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let Some(text) = Text::new(value)? else {
+        return Ok(None);
+    };
+    if let Spelling::Inline { len, .. } = text.0 {
+        heap.reserve(host, budget, 1, len).await?;
+    }
+    Ok(Some(text.intern(host, budget, heap)?))
+}
+
+/// Intern ASCII produced by a builtin, including numeric spellings longer
+/// than the shortest decimal form.
+pub async fn ascii_string<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    text: &[u8],
+) -> Result<StringId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    heap.reserve(host, budget, 1, text.len()).await?;
+    heap.create_string(host, budget, text.len(), |_, dest, budget| {
+        for (unit, &byte) in dest.iter_mut().zip(text) {
+            budget.charge(host, Resource::Fuel, 1)?;
+            if !byte.is_ascii() {
+                return Err(Fault::InvalidState);
+            }
+            *unit = u16::from(byte);
+        }
+        Ok(text.len())
+    })
+}
+
+/// Symbols retain their identity as property keys.
+pub async fn to_property_key<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    value: Value,
+) -> Result<PropertyKey, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Value::Symbol(id) = value {
+        budget.check(host)?;
+        heap.symbol(id)?;
+        return Ok(PropertyKey::Symbol(id));
+    }
+    let id = to_string(host, budget, heap, value)
+        .await?
+        .ok_or(Fault::InvalidState)?;
+    Ok(PropertyKey::String(id))
+}
+
+pub fn to_number<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    value: Value,
+) -> Result<Option<f64>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    to_number_in(host, budget, heap.strings()?, value)
+}
+
+/// Also usable inside a heap string writer while the output is unpublished.
+pub fn to_number_in<H>(
+    host: &H,
+    budget: &mut Budget,
+    strings: Strings<'_>,
+    value: Value,
+) -> Result<Option<f64>, Fault<H::Error>>
+where
+    H: Host,
+{
+    budget.check(host)?;
+    let number = match value {
+        Value::Undefined => f64::NAN,
+        Value::Null => 0.0,
+        Value::Boolean(boolean) => f64::from(u8::from(boolean)),
+        Value::Number(number) => number,
+        Value::String(id) => {
+            let units = strings.get(id).ok_or(Fault::InvalidState)?;
+            number_parse::string_to_number(units, || budget.charge(host, Resource::Fuel, 1))?
+        }
+        Value::Symbol(_) | Value::BigInt(_) => return Ok(None),
+        Value::Object(_) => return Err(Fault::Unsupported),
+    };
+    Ok(Some(number))
+}
+
+pub fn to_boolean<H>(heap: &Heap<H>, value: Value) -> Result<bool, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(match value {
+        Value::Undefined | Value::Null => false,
+        Value::Boolean(boolean) => boolean,
+        Value::Number(number) => !number.is_nan() && number != 0.0,
+        Value::String(id) => !heap.string(id)?.is_empty(),
+        Value::BigInt(id) => id != BigIntId::new(0),
+        Value::Object(_) | Value::Symbol(_) => true,
+    })
+}
