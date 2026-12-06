@@ -66,6 +66,34 @@ fn regional_preferences() {
     );
 }
 
+/// `NumberingSystemsOfLocale` returns a singleton determined by the
+/// Locale slot or `NumberFormat`'s default, without consulting guest properties.
+#[test]
+fn numbering_system_preference() {
+    isolated(
+        r#"
+        const NF = Intl.NumberFormat;
+        const get = Intl.Locale.prototype.getNumberingSystems;
+        const options = {localeMatcher: "lookup"};
+        const names = ["zh-Hant-TW", "sr-Latn", "en-IN-x-u-nu-thai", "zz-Qaaa-ZZ"];
+        for (const name of names) {
+            const expected = NF.supportedLocalesOf(name, options).length
+                ? new NF(name, options).resolvedOptions().numberingSystem : "latn";
+            const list = get.call(new Intl.Locale(name));
+            if (list.length !== 1 || list[0] !== expected) throw name;
+        }
+        const loc = new Intl.Locale("zz-u-nu-arab", {numberingSystem: "unknown"});
+        Object.defineProperty(loc, "numberingSystem", {get() { throw 1; }});
+        Object.defineProperty(Intl, "NumberFormat", {get() { throw 2; }});
+        const first = get.call(loc);
+        first[0] = "changed";
+        const fresh = get.call(loc);
+        fresh.length === 1 && fresh[0] === "unknown" && first !== fresh
+            && get.call(new Intl.Locale("zz-Qaaa-ZZ"))[0] === "latn"
+    "#,
+    );
+}
+
 /// Integer conversion cannot consult the mutable prototype. Language
 /// aliases are applied before overrides and conversion follows getter order.
 #[test]
