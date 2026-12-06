@@ -131,3 +131,64 @@ fn bigint_sorting() {
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
     }
 }
+
+/// Iterator collection caches next, reads value only for live results
+/// and preserves identities across register-window growth and nested calls.
+#[test]
+fn collect_iterator() {
+    let source = r#"
+        const alias = {};
+        let count = 0;
+        const iterator = {
+            get [Symbol.iterator]() { throw 1; },
+            get next() {
+                if (++count > 1) throw 2;
+                let index = 0;
+                return function() {
+                    if (this !== iterator || arguments.length) throw 3;
+                    if (index === 96) return {done: true, get value() { throw 4; }};
+                    return {value: index++ % 2 ? alias : [index].values().toArray()[0]};
+                };
+            },
+            get return() { throw 5; }
+        };
+        const a = Iterator.prototype.toArray.call(iterator, 7);
+        Array.isArray(a) && a.length === 96 && a[94] === 95 &&
+            a[1] === alias && a[95] === alias && count === 1;
+    "#;
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// A failed step propagates its original exception without attempting
+/// to close. A later collection starts with an empty register window.
+#[test]
+fn collect_after_throw() {
+    let source = r#"
+        let err = {}, caught, reads = 0, closed = 0;
+        let i = {
+            next() {
+                if (++reads === 1) return {value: 8};
+                if (reads === 2) return {get value() {throw err;}};
+                return {done: true};
+            },
+            return() { closed++; }
+        };
+        try { Iterator.prototype.toArray.call(i); } catch (e) { caught = e; }
+        const a = Iterator.prototype.toArray.call(i);
+        a.length === 0 && caught === err && reads === 3 && closed === 0;
+    "#;
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}

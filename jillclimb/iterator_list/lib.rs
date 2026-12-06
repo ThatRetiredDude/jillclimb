@@ -2,8 +2,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use call::WorkStep;
+use core::pin::pin;
+
+use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use heap::{Heap, HeapHost};
+use intrinsic::Intrinsic;
 use iterator_record::{Progress as Item, Record};
 use policy::{Budget, Fault, Resource};
 use value::Value;
@@ -24,6 +27,31 @@ pub struct Resume {
 }
 
 impl Resume {
+    /// Finish an `Iterator.prototype.toArray` call in the current realm.
+    pub async fn resume_array<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        registers: &mut [Value],
+        result: Result<Value, Value>,
+    ) -> Result<WorkStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.resume(host, budget, heap, registers, result)? {
+            Progress::Step(step) => Ok(step),
+            Progress::Done => {
+                let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
+                let array = pin!(array_species::array_from_values(
+                    host, budget, heap, registers, prototype
+                ))
+                .await?;
+                Ok(WorkStep::Run(CallStep::Complete(array)))
+            }
+        }
+    }
+
     /// Resume after a guest call or after the VM grows the register window.
     pub fn resume<H>(
         self,
@@ -63,6 +91,30 @@ impl Resume {
 enum Stage {
     Read(Option<Record>, iterator_record::Resume),
     Append(Record, Value),
+}
+
+/// `Iterator.prototype.toArray` acquires the receiver's next method directly.
+pub fn to_array<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    call: Call<'_>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let (Value::Object(object), None) = (call.receiver, call.new_target) else {
+        return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Error(
+            ErrorKind::Type,
+        ))));
+    };
+    let first = Record::direct(host, budget, heap, object)?;
+    // Acquiring the record must request a next or a getter call before
+    // any result can indicate exhaustion.
+    let Progress::Step(step) = begin(host, budget, heap, first)? else {
+        return Err(Fault::InvalidState);
+    };
+    Ok(step)
 }
 
 /// Begin with a fresh frame and the result of acquiring the iterator.

@@ -7,9 +7,9 @@ use core::pin::pin;
 use access::Get;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::Text;
-use error_object::Details;
+use error_object::{Aggregate, Details};
 use heap::{Heap, HeapHost, ObjectKind, Strings};
-use intrinsic::{Builtin, ErrorMethod, Role};
+use intrinsic::{Builtin, ErrorMethod, Intrinsic, Role};
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, StringId, Value};
 
@@ -18,6 +18,31 @@ const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(Error
 /// Only values and the next operation are saved across guest execution.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Next);
+
+impl Resume {
+    fn received(self, call: Call<'_>, value: Value) -> Work {
+        match self.0 {
+            Next::Getter(read) => read.received(call, Some(value)),
+            Next::Convert(then, previous) => Work::Text(value, then, Some(previous)),
+        }
+    }
+}
+
+/// An aggregate needs an iterator and a variable-size native frame only
+/// after all ordinary error option reads and conversions have finished.
+pub enum Preparation {
+    Step(CallStep<Resume>),
+    Collect(Aggregate),
+}
+
+impl Preparation {
+    const fn step<E>(self) -> Result<CallStep<Resume>, Fault<E>> {
+        match self {
+            Self::Step(step) => Ok(step),
+            Self::Collect(_) => Err(Fault::InvalidState),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
@@ -28,20 +53,47 @@ enum Next {
 #[derive(Clone, Copy, Debug)]
 struct Constructor {
     prototype: ObjectId,
-    suppressed: bool,
+    flavor: Flavor,
 }
 
 impl Constructor {
+    fn begin(self, call: Call<'_>) -> Work {
+        if let Some(target) = call.new_target {
+            Work::Read(target, Read::Prototype(self))
+        } else {
+            self.start(call)
+        }
+    }
+
     fn start(self, call: Call<'_>) -> Work {
-        let message = call.arg(if self.suppressed { 2 } else { 0 });
+        let message = match self.flavor {
+            Flavor::Native => call.arg(0),
+            Flavor::Aggregate => call.arg(1),
+            Flavor::Suppressed => call.arg(2),
+        };
         Work::Text(message, AfterText::Construct(self), None)
     }
+
+    const fn with_cause(self, message: Option<Value>, cause: Option<Value>) -> Work {
+        if matches!(self.flavor, Flavor::Aggregate) {
+            Work::Collect(Aggregate::new(self.prototype, message, cause))
+        } else {
+            Work::Create(self.prototype, message, Details::Cause(cause))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Flavor {
+    Native,
+    Suppressed,
+    Aggregate,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Read {
     Prototype(Constructor),
-    Cause(ObjectId, Option<Value>),
+    Cause(Constructor, Option<Value>),
     Name(ObjectId),
     Message(Option<Value>),
 }
@@ -74,9 +126,7 @@ impl Read {
                 }
                 constructor.start(call)
             }
-            Self::Cause(prototype, message) => {
-                Work::Create(prototype, message, Details::Cause(value))
-            }
+            Self::Cause(constructor, message) => constructor.with_cause(message, value),
             Self::Name(object) => Work::Text(
                 value.unwrap_or(Value::Undefined),
                 AfterText::Name(object),
@@ -101,20 +151,22 @@ enum AfterText {
 impl AfterText {
     fn received(self, call: Call<'_>, value: Option<Value>) -> Work {
         match self {
-            Self::Construct(Constructor {
-                prototype,
-                suppressed,
-            }) => {
-                if suppressed {
-                    let fields = Details::Suppressed {
-                        error: call.arg(0),
-                        suppressed: call.arg(1),
-                    };
-                    Work::Create(prototype, value, fields)
-                } else if let Value::Object(options) = call.arg(1) {
-                    Work::Read(options, Read::Cause(prototype, value))
+            Self::Construct(constructor) => {
+                let options = match constructor.flavor {
+                    Flavor::Native => call.arg(1),
+                    Flavor::Aggregate => call.arg(2),
+                    Flavor::Suppressed => {
+                        let fields = Details::Suppressed {
+                            error: call.arg(0),
+                            suppressed: call.arg(1),
+                        };
+                        return Work::Create(constructor.prototype, value, fields);
+                    }
+                };
+                if let Value::Object(options) = options {
+                    Work::Read(options, Read::Cause(constructor, value))
                 } else {
-                    Work::Create(prototype, value, Details::Cause(None))
+                    constructor.with_cause(value, None)
                 }
             }
             Self::Name(object) => Work::Read(object, Read::Message(value)),
@@ -128,6 +180,7 @@ enum Work {
     Text(Value, AfterText, Option<text_primitive::Resume>),
     Create(ObjectId, Option<Value>, Details),
     Render(Option<Value>, Option<Value>),
+    Collect(Aggregate),
 }
 
 /// Dispatch on internal identity. All ordinary and native error constructors
@@ -145,19 +198,19 @@ where
     budget.charge(host, Resource::Fuel, 1)?;
     let work = if let Role::Constructor { prototype, .. } = Builtin::Error(method).definition().role
     {
-        // TODO(anp) Collect AggregateError inputs using the shared iterator protocol.
+        // The VM routes AggregateError through its metered frame window.
         if method == ErrorMethod::AggregateError {
             return Err(Fault::Unsupported);
         }
-        let constructor = Constructor {
+        Constructor {
             prototype: heap.intrinsic(prototype)?,
-            suppressed: method == ErrorMethod::SuppressedError,
-        };
-        if let Some(target) = call.new_target {
-            Work::Read(target, Read::Prototype(constructor))
-        } else {
-            constructor.start(call)
+            flavor: if method == ErrorMethod::SuppressedError {
+                Flavor::Suppressed
+            } else {
+                Flavor::Native
+            },
         }
+        .begin(call)
     } else if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     } else if method == ErrorMethod::IsError {
@@ -175,7 +228,7 @@ where
     } else {
         return Err(Fault::InvalidState);
     };
-    pin!(advance(host, budget, heap, call, work)).await
+    pin!(advance(host, budget, heap, call, work)).await?.step()
 }
 
 pub async fn resume<H>(
@@ -194,9 +247,31 @@ where
         Ok(value) => value,
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
-    let work = match resume.0 {
-        Next::Getter(read) => read.received(call, Some(value)),
-        Next::Convert(then, previous) => Work::Text(value, then, Some(previous)),
+    let work = resume.received(call, value);
+    pin!(advance(host, budget, heap, call, work)).await?.step()
+}
+
+/// Read the new target's prototype, convert the message and look up the
+/// cause before the caller can consult the errors iterable.
+pub async fn prepare_aggregate<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+    previous: Option<(Resume, Value)>,
+) -> Result<Preparation, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let work = if let Some((resume, value)) = previous {
+        resume.received(call, value)
+    } else {
+        Constructor {
+            prototype: heap.intrinsic(Intrinsic::AggregateErrorPrototype)?,
+            flavor: Flavor::Aggregate,
+        }
+        .begin(call)
     };
     pin!(advance(host, budget, heap, call, work)).await
 }
@@ -207,22 +282,22 @@ async fn advance<H>(
     heap: &mut Heap<H>,
     call: Call<'_>,
     mut work: Work,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<Preparation, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    loop {
+    let step = loop {
         budget.charge(host, Resource::Fuel, 1)?;
         work = match work {
             Work::Read(object, read) => {
                 let value = match read.lookup(host, budget, heap, object)? {
                     Some(Get::Getter(callee)) => {
-                        return Ok(CallStep::Call {
+                        break CallStep::Call {
                             callee,
                             receiver: Value::Object(object),
                             args: Arguments::None,
                             resume: Resume(Next::Getter(read)),
-                        });
+                        };
                     }
                     Some(Get::Value(value)) => Some(value),
                     None => None,
@@ -246,23 +321,25 @@ where
                     pin!(text_primitive::begin(host, budget, heap, value)).await?
                 };
                 let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    return Ok(step.map_resume(|next| Resume(Next::Convert(then, next))));
+                    break step.map_resume(|next| Resume(Next::Convert(then, next)));
                 };
                 if Text::new(value)?.is_none() {
-                    return Ok(TYPE_ERROR);
+                    break TYPE_ERROR;
                 }
                 then.received(call, Some(value))
             }
             Work::Create(prototype, message, fields) => {
                 let id = pin!(fields.create(host, budget, heap, prototype, message)).await?;
-                return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(id))));
+                break CallStep::Complete(BuiltinStep::Return(Value::Object(id)));
             }
             Work::Render(name, message) => {
                 let text = pin!(render(host, budget, heap, name, message)).await?;
-                return Ok(CallStep::Complete(BuiltinStep::Return(Value::String(text))));
+                break CallStep::Complete(BuiltinStep::Return(Value::String(text)));
             }
+            Work::Collect(input) => return Ok(Preparation::Collect(input)),
         };
-    }
+    };
+    Ok(Preparation::Step(step))
 }
 
 fn spelling<E>(value: Option<Value>) -> Result<Option<Text>, Fault<E>> {

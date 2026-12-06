@@ -74,6 +74,9 @@ where
 
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
+    Aggregate,
+    ToArray,
+    Join(ArrayMethod),
     Sum,
     RegExp(RegExpMethod),
     From(ArrayMethod),
@@ -86,6 +89,9 @@ pub enum Method {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
+    Aggregate(aggregate_builtin::Resume),
+    ToArray(iterator_list::Resume),
+    Join(array_join::Resume),
     Sum(math_sum::Resume),
     RegExpMatch(regexp_match_call::Resume),
     RegExpProtocol(regexp_protocol::Resume),
@@ -100,6 +106,17 @@ pub enum Resume {
 }
 
 pub const fn resolve(builtin: Builtin) -> Option<Method> {
+    if let Builtin::Error(intrinsic::ErrorMethod::AggregateError) = builtin {
+        return Some(Method::Aggregate);
+    }
+    if let Builtin::Iterator(intrinsic::IteratorMethod::ToArray) = builtin {
+        return Some(Method::ToArray);
+    }
+    if let Builtin::Array(method) = builtin
+        && array_join::handles(method)
+    {
+        return Some(Method::Join(method));
+    }
     if let Builtin::Math(MathMethod::SumPrecise) = builtin {
         return Some(Method::Sum);
     }
@@ -163,6 +180,20 @@ where
     let host = context.host;
     let mut output = Err(Fault::InvalidState);
     match method {
+        Method::Aggregate => invoke!(
+            output,
+            Resume::Aggregate,
+            aggregate_builtin::begin(host, budget, heap, call)
+        ),
+        Method::ToArray => {
+            let step = iterator_list::to_array(host, budget, heap, call)?;
+            return Ok(step.map_resume(Resume::ToArray));
+        }
+        Method::Join(method) => invoke!(
+            output,
+            Resume::Join,
+            array_join::begin(host, budget, heap, method, call)
+        ),
         Method::Sum => invoke!(
             output,
             Resume::Sum,
@@ -251,6 +282,21 @@ where
     let host = context.host;
     let mut output = Err(Fault::InvalidState);
     match next {
+        Resume::Aggregate(next) => invoke!(
+            output,
+            Resume::Aggregate,
+            aggregate_builtin::resume(host, budget, heap, call, registers, next, result)
+        ),
+        Resume::ToArray(next) => invoke!(
+            output,
+            Resume::ToArray,
+            next.resume_array(host, budget, heap, registers, result)
+        ),
+        Resume::Join(next) => invoke!(
+            output,
+            Resume::Join,
+            array_join::resume(host, budget, heap, call, registers, next, result)
+        ),
         Resume::Sum(next) => {
             let step = math_sum::resume(host, budget, heap, registers, next, result)?;
             return Ok(step.map_resume(Resume::Sum));
