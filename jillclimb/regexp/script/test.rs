@@ -109,6 +109,44 @@ fn nested_split() {
         .unwrap();
 }
 
+/// A guest species and limit conversion can lead directly into native
+/// matching. The scan must observe the conversion and fit on a small stack.
+#[test]
+fn split_with_branded_species() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            check(String::from(
+                r#"
+                const original = /x/u;
+                const sticky = /(y+|x)/uy;
+                let trace = "";
+                original.constructor = {
+                    [Symbol.species]: function(pattern, flags) {
+                        if (pattern !== original || flags !== "uy") throw 1;
+                        trace += "C";
+                        return sticky;
+                    }
+                };
+                const limit = {
+                    valueOf() {
+                        trace += "L";
+                        sticky.exec = null;
+                        sticky.lastIndex = 99;
+                        return 2;
+                    }
+                };
+                const parts = "🐛yyx".split(original, limit);
+                trace === "CL" && parts.length === 2 && parts[0] === "🐛" &&
+                    parts[1] === "yy" && sticky.lastIndex === 4
+            "#,
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// A guest or bound proper constructor receives the original receiver and
 /// exact sticky spelling. An arrow must fail before reading flags.
 #[test]
