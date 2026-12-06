@@ -21,10 +21,12 @@ use string_index::{Index, Placement};
 use value::{ExportId, ObjectId, ParameterId, PrivateId, PropertyKey, StringId, SymbolId, Value};
 use weak_cell::{Cell, Target};
 
-pub use heap_record::ClassField;
+pub use heap_record::{ClassField, JointItem};
 pub use heap_storage::copy;
 pub use namespace::{PropertyRead, Target as NamespaceTarget};
-pub use object_kind::{ArrayIteration, GeneratorState, ObjectKind, ProxyKind, ProxySlots};
+pub use object_kind::{
+    ActiveIterator, ArrayIteration, GeneratorState, JointIterator, JointKind, ObjectKind, ProxyKind, ProxySlots, ZipMode,
+};
 pub use private_element::{PrivateElement, PrivateSet};
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
@@ -384,6 +386,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::DurationTail(_)
             | Entry::FinalizationCell { .. }
             | Entry::BoundArgument(_)
+            | Entry::JointItem(_)
             | Entry::Pending(..)
             | Entry::Root(_)
             | Entry::Template { .. }
@@ -545,6 +548,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::DurationTail(_)
             | Entry::FinalizationCell { .. }
             | Entry::BoundArgument(_)
+            | Entry::JointItem(_)
             | Entry::Pending(..)
             | Entry::Root(_)
             | Entry::Template { .. }
@@ -1101,6 +1105,151 @@ impl<H: HeapHost> Heap<H> {
             first = value;
             list = previous;
         }
+    }
+
+    /// The caller reserves the owner and one private slot per input.
+    /// All captures are resolved before publishing the helper.
+    pub fn create_joint_iterator(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        kind: JointKind,
+        count: u32,
+        item: impl Fn(u32) -> Result<JointItem, Fault<H::Error>>,
+    ) -> Result<ObjectId, Fault<H::Error>> {
+        if matches!(kind, JointKind::Concat(Some(_))) {
+            return Err(Fault::InvalidState);
+        }
+        let prototype = self.intrinsic(Intrinsic::IteratorHelperPrototype)?;
+        let joint = JointIterator {
+            state: GeneratorState::SuspendedStart,
+            count,
+            kind,
+        };
+        let mut batch = self.batch();
+        let id = batch.create_object(
+            host,
+            budget,
+            ObjectKind::JointIterator(joint),
+            Some(prototype),
+        )?;
+        for i in 0..count {
+            let item = item(i)?;
+            batch.check_joint_item(id, item, || budget.charge(host, Resource::Fuel, 1))?;
+            batch.push(host, budget, Entry::JointItem(item))?;
+        }
+        budget.check(host)?;
+        batch.commit();
+        Ok(id)
+    }
+
+    pub fn joint_item(&self, id: ObjectId, index: u32) -> Result<JointItem, Fault<H::Error>> {
+        let slot = self.joint_slot(id, index)?;
+        let Entry::JointItem(item) = self.slot(slot)? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(item)
+    }
+
+    /// A completed or abruptly stepped zip input must never be closed.
+    pub fn finish_joint_item(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        index: u32,
+    ) -> Result<(), Fault<H::Error>> {
+        if !matches!(
+            self.kind(id)?,
+            ObjectKind::JointIterator(JointIterator {
+                state: GeneratorState::Executing,
+                kind: JointKind::Zip(_) | JointKind::Keyed(_),
+                ..
+            })
+        ) {
+            return Err(Fault::InvalidState);
+        }
+        let slot = self.joint_slot(id, index)?;
+        let Entry::JointItem(item) = self.slot_mut(offset(slot)?)? else {
+            return Err(Fault::InvalidState);
+        };
+        if item.done {
+            return Err(Fault::InvalidState);
+        }
+        budget.charge(host, Resource::Fuel, 1)?;
+        item.done = true;
+        Ok(())
+    }
+
+    fn joint_slot(&self, id: ObjectId, index: u32) -> Result<u32, Fault<H::Error>> {
+        if !matches!(self.kind(id)?, ObjectKind::JointIterator(joint) if index < joint.count) {
+            return Err(Fault::InvalidState);
+        }
+        id.index()
+            .checked_add(1)
+            .and_then(|start| start.checked_add(index))
+            .ok_or(Fault::Overflow)
+    }
+
+    /// Called before appending each private slot, both at creation and
+    /// on restore. Captures must predate the helper, including padding.
+    fn check_joint_item<E>(
+        &self,
+        id: ObjectId,
+        item: JointItem,
+        mut work: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<Fault<H::Error>>,
+    {
+        work()?;
+        let ObjectKind::JointIterator(joint) = self.kind(id)? else {
+            return Err(Fault::InvalidState.into());
+        };
+        let longest = matches!(
+            joint.kind,
+            JointKind::Zip(ZipMode::Longest) | JointKind::Keyed(ZipMode::Longest)
+        );
+        let concat = matches!(joint.kind, JointKind::Concat(_));
+        if item.object.index() >= id.index()
+            || item
+                .method
+                .is_some_and(|method| method.index() >= id.index())
+            || matches!(item.padding, Value::Object(object) if object.index() >= id.index())
+            || (!longest && !matches!(item.padding, Value::Undefined))
+            || (item.done
+                && (concat
+                    || joint.state == GeneratorState::SuspendedStart
+                    || (joint.state == GeneratorState::SuspendedYield && !longest)))
+            || item.key.is_some() != matches!(joint.kind, JointKind::Keyed(_))
+        {
+            return Err(Fault::InvalidState.into());
+        }
+        self.object(item.object)?;
+        self.check_value(item.padding)?;
+        let callable = if let Some(method) = item.method {
+            self.kind(method)?.is_callable()
+        } else {
+            false
+        };
+        // Zip can capture a non-callable next. It fails only if stepped.
+        if !callable && (concat || joint.state == GeneratorState::SuspendedYield) {
+            return Err(Fault::InvalidState.into());
+        }
+        if let Some(key) = item.key {
+            self.check_value(match key {
+                PropertyKey::String(s) => Value::String(s),
+                PropertyKey::Symbol(s) => Value::Symbol(s),
+            })?;
+            let start = offset(id.index())?.checked_add(1).ok_or(Fault::Overflow)?;
+            for earlier in self.slots()?.get(start..).ok_or(Fault::InvalidState)? {
+                work()?;
+                if !matches!(earlier.0, Entry::JointItem(i) if i.key != Some(key)) {
+                    return Err(Fault::InvalidState.into());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn object(&self, id: ObjectId) -> Result<Object, Fault<H::Error>> {
@@ -2434,6 +2583,7 @@ impl<H: HeapHost> Heap<H> {
                 Entry::Root(root) => Record::Root(root),
                 Entry::BoundArgument(value) => Record::BoundArgument(value),
                 Entry::DurationTail(fields) => Record::DurationTail(fields),
+                Entry::JointItem(item) => Record::JointItem(item),
                 Entry::String { end, .. } => Record::String { end },
                 Entry::Symbol(id) => Record::Symbol(id),
                 Entry::RegisteredSymbol(name) => Record::RegisteredSymbol(name),
@@ -2569,6 +2719,7 @@ impl<H: HeapHost> Heap<H> {
         let mut rooted = false;
         let mut binding = 0..0;
         let mut duration_tail = false;
+        let mut joint_inputs = 0..0;
         for index in 0..slot_count {
             let record = Record::read(input)?;
             if matches!(record, Record::DurationTail(_)) != duration_tail {
@@ -2607,6 +2758,21 @@ impl<H: HeapHost> Heap<H> {
                     .ok_or(SnapshotError::Invalid)?;
                 binding = index..end;
             }
+            if matches!(record, Record::JointItem(_)) != joint_inputs.contains(&index) {
+                return Err(SnapshotError::Invalid);
+            }
+            if let Record::Object {
+                kind: ObjectKind::JointIterator(joint),
+                ..
+            } = record
+            {
+                let end = index
+                    .checked_add(offset(joint.count)?)
+                    .and_then(|n| n.checked_add(1))
+                    .filter(|&n| n <= slot_count)
+                    .ok_or(SnapshotError::Invalid)?;
+                joint_inputs = index..end;
+            }
             let entry = match record {
                 Record::Argument(item) => {
                     input.work(1)?;
@@ -2620,6 +2786,15 @@ impl<H: HeapHost> Heap<H> {
                     self.argument_entry(item.map(|(id, value)| (ArgumentList(id), value)))?
                 }
                 Record::FinalizationCell(owner, cell) => self.read_cell(owner, cell, &external)?,
+                Record::JointItem(item) => {
+                    if matches!(item.padding, Value::BigInt(id) if !external(ObjectKind::BigInt(id)))
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    let owner = ObjectId::new(encode(joint_inputs.start)?);
+                    self.check_joint_item(owner, item, || input.work(1))?;
+                    Entry::JointItem(item)
+                }
                 Record::BoundArgument(value) => {
                     if matches!(value, Value::Object(id) if offset(id.index())? >= binding.start)
                         || matches!(value, Value::BigInt(id) if !external(ObjectKind::BigInt(id)))
@@ -2856,6 +3031,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::FinalizationCell { .. }
                 | Entry::BoundArgument(_)
                 | Entry::Template { .. }
+                | Entry::JointItem(_)
                 | Entry::String { .. }
                 | Entry::Symbol(_)
                 | Entry::RegisteredSymbol(_)
@@ -3266,6 +3442,29 @@ impl<H: HeapHost> Heap<H> {
                     return Err(SnapshotError::Invalid);
                 }
                 self.object(iterator)?;
+            }
+            ObjectKind::JointIterator(joint) => {
+                if let JointKind::Concat(Some(active)) = joint.kind {
+                    // The active iterator and next method may have been
+                    // created lazily, after all immutable input slots.
+                    self.object(active.iterator)?;
+                    let next = active.next.ok_or(SnapshotError::Invalid)?;
+                    if !self.kind(next)?.is_callable() {
+                        return Err(SnapshotError::Invalid);
+                    }
+                } else if joint.state == GeneratorState::SuspendedYield {
+                    let mut live = false;
+                    for i in 0..joint.count {
+                        input.work(1)?;
+                        if !self.joint_item(ObjectId::new(index), i)?.done {
+                            live = true;
+                            break;
+                        }
+                    }
+                    if !live {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
             }
             ObjectKind::BoundFunction { target, .. } => {
                 if target.index() >= index || !self.kind(target)?.is_callable() {
@@ -4741,6 +4940,7 @@ enum Entry {
     Pending(PropertyKey, Option<Partial>),
     Root(Option<u32>),
     BoundArgument(Value),
+    JointItem(JointItem),
     Argument {
         count: u32,
         item: Option<(ArgumentList, Value)>,

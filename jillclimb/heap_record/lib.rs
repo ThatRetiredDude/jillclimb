@@ -9,7 +9,9 @@ use collection::{CollectionId, CollectionIterator};
 use date::Time;
 use disposal::{Action, Stack};
 use intrinsic::Builtin;
-use object_kind::{ArrayIteration, ObjectKind, ProxyKind, ProxySlots};
+use object_kind::{
+    ActiveIterator, ArrayIteration, GeneratorState, JointIterator, JointKind, ObjectKind, ProxyKind, ProxySlots, ZipMode,
+};
 use policy::{Fault, Host};
 use private_element::PrivateElement;
 use property::{Descriptor, Kind};
@@ -23,6 +25,7 @@ pub enum Record {
     BoundArgument(Value),
     DurationTail([f64; 7]),
     FinalizationCell(ObjectId, weak_cell::Cell),
+    JointItem(JointItem),
     String {
         end: u32,
     },
@@ -121,6 +124,17 @@ impl Record {
                     out.u64(n.to_bits())?;
                 }
                 Ok(())
+            }
+            Self::JointItem(item) => {
+                out.u8(28)?;
+                out.u32(item.object.index())?;
+                write_index(out, item.method.map(ObjectId::index))?;
+                out.flag(item.done)?;
+                out.flag(item.key.is_some())?;
+                if let Some(key) = item.key {
+                    write_key(out, key)?;
+                }
+                out.value(item.padding)
             }
             Self::String { end } => {
                 out.u8(1)?;
@@ -252,6 +266,17 @@ impl Record {
                 ObjectId::new(input.u32()?),
                 weak_cell::Cell::read(input)?,
             )),
+            28 => Ok(Self::JointItem(JointItem {
+                object: ObjectId::new(input.u32()?),
+                method: read_index(input)?.map(ObjectId::new),
+                done: input.flag()?,
+                key: if input.flag()? {
+                    Some(read_key(input)?)
+                } else {
+                    None
+                },
+                padding: input.value()?,
+            })),
             1 => Ok(Self::String { end: input.u32()? }),
             2 => Ok(Self::Symbol(read_index(input)?.map(StringId::new))),
             3 => Ok(Self::RegisteredSymbol(StringId::new(input.u32()?))),
@@ -325,6 +350,17 @@ pub struct ClassField {
     pub class: ObjectId,
     pub key: PropertyKey,
     pub initializer: ObjectId,
+}
+
+/// An iterable and its opening method for concat, or an opened
+/// iterator and its captured next method for zip.
+#[derive(Clone, Copy, Debug)]
+pub struct JointItem {
+    pub object: ObjectId,
+    pub method: Option<ObjectId>,
+    pub key: Option<PropertyKey>,
+    pub padding: Value,
+    pub done: bool,
 }
 
 /// Only the live suffix of a level's keys is pending. Consumed entries
@@ -507,6 +543,10 @@ where
         ObjectKind::IteratorReject(iterator) => {
             out.u8(63)?;
             out.u32(iterator.index())
+        }
+        ObjectKind::JointIterator(joint) => {
+            out.u8(72)?;
+            write_joint(out, joint)
         }
         ObjectKind::ArrayIterator { array, index, kind } => {
             out.u8(10)?;
@@ -713,6 +753,7 @@ where
         },
         62 => ObjectKind::IteratorUnwrap(input.flag()?),
         63 => ObjectKind::IteratorReject(ObjectId::new(input.u32()?)),
+        72 => ObjectKind::JointIterator(read_joint(input)?),
         10 => {
             let array = read_index(input)?.map(ObjectId::new);
             let index = input.size()?;
@@ -802,6 +843,96 @@ where
         *n = f64::from_bits(bits);
     }
     Ok(fields)
+}
+
+fn write_joint<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    joint: JointIterator,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    out.u8(match joint.state {
+        GeneratorState::SuspendedStart => 0,
+        GeneratorState::SuspendedYield => 1,
+        GeneratorState::Completed => 2,
+        GeneratorState::Executing => return Err(Fault::InvalidState.into()),
+    })?;
+    out.u32(joint.count)?;
+    match joint.kind {
+        JointKind::Concat(active) => {
+            if active.is_some() != (joint.state == GeneratorState::SuspendedYield) {
+                return Err(Fault::InvalidState.into());
+            }
+            out.u8(0)?;
+            if let Some(active) = active {
+                out.u32(active.index)?;
+                out.u32(active.iterator.index())?;
+                write_index(out, active.next.map(ObjectId::index))?;
+            }
+            Ok(())
+        }
+        JointKind::Zip(mode) | JointKind::Keyed(mode) => {
+            out.u8(1)?;
+            out.flag(matches!(joint.kind, JointKind::Keyed(_)))?;
+            out.u8(match mode {
+                ZipMode::Shortest => 0,
+                ZipMode::Longest => 1,
+                ZipMode::Strict => 2,
+            })
+        }
+    }
+}
+
+fn read_joint<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<JointIterator, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let state = match input.u8()? {
+        0 => GeneratorState::SuspendedStart,
+        1 => GeneratorState::SuspendedYield,
+        2 => GeneratorState::Completed,
+        _ => return Err(SnapshotError::Invalid),
+    };
+    let count = input.u32()?;
+    let kind = match input.u8()? {
+        0 => {
+            let active = if state == GeneratorState::SuspendedYield {
+                let index = input.u32()?;
+                if index >= count {
+                    return Err(SnapshotError::Invalid);
+                }
+                Some(ActiveIterator {
+                    index,
+                    iterator: ObjectId::new(input.u32()?),
+                    next: read_index(input)?.map(ObjectId::new),
+                })
+            } else {
+                None
+            };
+            JointKind::Concat(active)
+        }
+        1 => {
+            let keyed = input.flag()?;
+            let mode = match input.u8()? {
+                0 => ZipMode::Shortest,
+                1 => ZipMode::Longest,
+                2 => ZipMode::Strict,
+                _ => return Err(SnapshotError::Invalid),
+            };
+            if keyed {
+                JointKind::Keyed(mode)
+            } else {
+                JointKind::Zip(mode)
+            }
+        }
+        _ => return Err(SnapshotError::Invalid),
+    };
+    Ok(JointIterator { state, count, kind })
 }
 
 fn write_key<H, W>(

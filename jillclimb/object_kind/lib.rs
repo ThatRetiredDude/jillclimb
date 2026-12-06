@@ -42,6 +42,7 @@ pub enum ObjectKind {
     },
     IteratorUnwrap(bool),
     IteratorReject(ObjectId),
+    JointIterator(JointIterator),
     Function {
         program: u32,
         function: u32,
@@ -212,4 +213,34 @@ pub enum ArrayIteration {
     Key,
     Value,
     Entry,
+}
+
+/// The input slots immediately follow this helper. A lazy concatenation
+/// additionally captures its currently open iterator when suspended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JointIterator {
+    pub state: GeneratorState,
+    pub count: u32,
+    pub kind: JointKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JointKind {
+    Concat(Option<ActiveIterator>),
+    Zip(ZipMode),
+    Keyed(ZipMode),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActiveIterator {
+    pub index: u32,
+    pub iterator: ObjectId,
+    pub next: Option<ObjectId>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ZipMode {
+    Shortest,
+    Longest,
+    Strict,
 }

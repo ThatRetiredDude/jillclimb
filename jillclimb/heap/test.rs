@@ -12,7 +12,10 @@ use std::task::{Context, Poll, Waker};
 
 use disposal::{Action, List, Mode, Stack};
 use duration::Duration;
-use heap::{Heap, HeapHost, HeapSlot, Integrity, ObjectKind, ProxyKind, ProxySlots};
+use heap::{
+    ActiveIterator, GeneratorState, Heap, HeapHost, HeapSlot, Integrity, JointItem, JointIterator,
+    JointKind, ObjectKind, ProxyKind, ProxySlots, ZipMode,
+};
 use heap_record::{KeyRole, Record};
 use intrinsic::{Builtin, FunctionMethod, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -1838,6 +1841,172 @@ fn regexp_iterator_flags() {
         assert!(matches!(result, Err(SnapshotError::Invalid)));
         assert_eq!(resumed.used(Resource::MemoryBytes), 0);
         assert_eq!(host.live.get(), live);
+    }
+}
+
+/// Joint input slots are private and contiguous. Restore checks capture
+/// order, key uniqueness, liveness and the one permitted lazy forward link.
+#[test]
+fn joint_iterator_images() {
+    let first = ObjectId::new(0);
+    let object = |kind| Record::Object {
+        kind,
+        prototype: None,
+        extensible: true,
+    };
+    let method = || object(ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call)));
+    let owner = |state, kind, count| {
+        object(ObjectKind::JointIterator(JointIterator {
+            state,
+            kind,
+            count,
+        }))
+    };
+    let zip = JointKind::Zip(ZipMode::Longest);
+    let keyed = JointKind::Keyed(ZipMode::Shortest);
+    let start = GeneratorState::SuspendedStart;
+    let pause = GeneratorState::SuspendedYield;
+    let live = JointItem {
+        object: first,
+        method: Some(first),
+        key: None,
+        padding: Value::Undefined,
+        done: false,
+    };
+    let item = Record::JointItem;
+    let finished = JointItem { done: true, ..live };
+    let named = JointItem {
+        key: Some(PropertyKey::String(StringId::new(1))),
+        ..live
+    };
+    check_image(
+        &[method(), owner(pause, zip, 2), item(finished), item(live)],
+        &[],
+        true,
+    );
+    check_image(
+        &[
+            method(),
+            owner(start, zip, 1),
+            item(JointItem {
+                method: None,
+                ..live
+            }),
+        ],
+        &[],
+        true,
+    );
+    for (index, target, next, valid) in [
+        (0, 3, Some(first), true),
+        (1, 3, Some(first), false),
+        (0, 2, Some(first), false),
+        (0, 3, None, false),
+        (0, 3, Some(ObjectId::new(3)), false),
+    ] {
+        let kind = JointKind::Concat(Some(ActiveIterator {
+            index,
+            iterator: ObjectId::new(target),
+            next,
+        }));
+        check_image(
+            &[
+                method(),
+                owner(pause, kind, 1),
+                item(live),
+                object(ObjectKind::Ordinary),
+            ],
+            &[],
+            valid,
+        );
+    }
+    for records in [
+        vec![method(), item(live)],
+        vec![method(), owner(start, zip, u32::MAX)],
+        vec![method(), owner(start, zip, 1), owner(start, zip, 0)],
+        vec![method(), owner(start, zip, 1), item(finished)],
+        vec![method(), owner(pause, zip, 1), item(finished)],
+        vec![method(), owner(start, keyed, 1), item(live)],
+        vec![
+            method(),
+            Record::String { end: 0 },
+            owner(start, keyed, 2),
+            item(named),
+            item(named),
+        ],
+        vec![
+            method(),
+            owner(start, zip, 1),
+            item(JointItem {
+                object: ObjectId::new(1),
+                ..live
+            }),
+        ],
+        vec![
+            method(),
+            owner(start, zip, 1),
+            item(JointItem {
+                padding: Value::BigInt(BigIntId::new(0)),
+                ..live
+            }),
+        ],
+        vec![
+            method(),
+            owner(start, JointKind::Concat(None), 1),
+            item(JointItem {
+                method: None,
+                ..live
+            }),
+        ],
+    ] {
+        check_image(&records, &[], false);
+    }
+}
+
+/// Invalid later captures roll back the whole helper even with quotas
+/// disabled. Private slots stay inaccessible to guest object handles.
+#[test]
+fn joint_iterator_publication() {
+    let host = Provider::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = finish(bootstrap::initialize(&host, &mut budget)).unwrap();
+        finish(heap.reserve(&host, &mut budget, 3, 0)).unwrap();
+        let cursor = heap.slot_count().unwrap();
+        let source = JointItem {
+            object: heap.intrinsic(Intrinsic::ObjectPrototype).unwrap(),
+            method: None,
+            key: None,
+            padding: Value::Undefined,
+            done: false,
+        };
+        let kind = JointKind::Zip(ZipMode::Shortest);
+        let failed = heap.create_joint_iterator(&host, &mut budget, kind, 2, |i| {
+            Ok(if i == 0 {
+                source
+            } else {
+                JointItem {
+                    object: ObjectId::new(cursor),
+                    ..source
+                }
+            })
+        });
+        assert_eq!(failed, Err(Fault::InvalidState));
+        assert_eq!(heap.slot_count().unwrap(), cursor);
+        let id = heap
+            .create_joint_iterator(&host, &mut budget, kind, 2, |_| Ok(source))
+            .unwrap();
+        assert_eq!(id.index(), cursor);
+        assert_eq!(heap.joint_item(id, 1).unwrap().object, source.object);
+        assert_eq!(heap.joint_item(id, 2).unwrap_err(), Fault::InvalidState);
+        assert_eq!(
+            heap.kind(ObjectId::new(cursor + 1)).unwrap_err(),
+            Fault::InvalidState
+        );
+        assert_eq!(
+            heap.finish_joint_item(&host, &mut budget, id, 0)
+                .unwrap_err(),
+            Fault::InvalidState
+        );
     }
 }
 
