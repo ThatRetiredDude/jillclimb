@@ -134,6 +134,8 @@ exports_files([
     "common/collation/sv.xml",
     "common/collation/th.xml",
     "common/collation/tr.xml",
+    "common/collation/zh.xml",
+    "common/collation/zh_Hant.xml",
     "common/main/ar.xml",
     "common/main/de.xml",
     "common/main/en.xml",

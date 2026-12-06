@@ -9,12 +9,15 @@ use collator_style::{CaseFirst, Order, Sensitivity, Settings, Tailoring, Usage};
 use normalize::{Form, combining_class};
 use policy::Fault;
 use utf16::CodePoint;
+use wide_primary::{CHINESE_LEAD, JIS_LEAD, Wide};
 
 const NODES: &[[u8; 12]] = include_bytes!("nodes.bin").as_chunks::<12>().0;
 const ELEMENTS: &[[u8; 6]] = include_bytes!("elements.bin").as_chunks::<6>().0;
 const JIS: &[[u8; 4]] = include_bytes!("jis.bin").as_chunks::<4>().0;
 const HANJA: &[[u8; 6]] = include_bytes!("hanja.bin").as_chunks::<6>().0;
-const JIS_LEAD: u16 = 0xfb3f;
+const PINYIN: &[[u8; 6]] = include_bytes!("pinyin.bin").as_chunks::<6>().0;
+const STROKE: &[[u8; 6]] = include_bytes!("stroke.bin").as_chunks::<6>().0;
+const ZHUYIN: &[[u8; 6]] = include_bytes!("zhuyin.bin").as_chunks::<6>().0;
 const ANCHORS: Anchors = include!("anchors.in");
 
 struct Anchors {
@@ -23,6 +26,7 @@ struct Anchors {
     hangul: u16,
     kana: u16,
     bopomofo: u16,
+    yi: u16,
     latin: u16,
     devanagari: u16,
     sinhala: u16,
@@ -116,13 +120,10 @@ impl<'a> Weights<'a> {
                     self.pending = expansion;
                     continue;
                 }
-                let (primary, trail) = if reorder == Some(Tailoring::JAPANESE)
-                    && let Some(rank) = jis(point)
-                {
-                    (JIS_LEAD, rank)
-                } else {
-                    implicit(point).ok_or(Fault::Overflow)?
-                };
+                let (primary, trail) = ideograph(reorder, point)
+                    .or_else(|| Wide::implicit(point.value()))
+                    .ok_or(Fault::Overflow)?
+                    .split();
                 if level == Level::Primary {
                     self.pending = Pending::Trail(trail);
                 }
@@ -212,6 +213,12 @@ impl Weight {
             Some(Tailoring::KOREAN) => {
                 (ANCHORS.latin, ANCHORS.hangul..ANCHORS.kana, 0xfb40..0xfbc0)
             }
+            Some(Tailoring::PINYIN) => (ANCHORS.latin, CHINESE_LEAD..0xfbc0, 0..0),
+            Some(Tailoring::STROKE | Tailoring::ZHUYIN) => (
+                ANCHORS.latin,
+                CHINESE_LEAD..0xfbc0,
+                ANCHORS.bopomofo..ANCHORS.yi,
+            ),
             _ => return Self(0, value, None),
         };
         let group = if value < before {
@@ -296,10 +303,17 @@ struct Node {
 impl Node {
     fn first(point: CodePoint, order: Order) -> Option<Self> {
         let search = order.usage() == Usage::Search;
-        if let Some(table) = order.tailoring()
-            && let Some(node) = Self::get(table.root(), point)
-        {
-            return Some(node);
+        if let Some(table) = order.tailoring() {
+            if let Some(node) = Self::get(table.root(), point) {
+                return Some(node);
+            }
+            if matches!(
+                table,
+                Tailoring::PINYIN | Tailoring::STROKE | Tailoring::ZHUYIN
+            ) && let Some(node) = Self::get(Tailoring::CHINESE_TONES.root(), point)
+            {
+                return Some(node);
+            }
         }
         if search && let Some(node) = Self::get(Tailoring::SEARCH.root(), point) {
             return Some(node);
@@ -448,6 +462,23 @@ fn contract<E>(
     Ok(())
 }
 
+fn ideograph(order: Option<Tailoring>, point: CodePoint) -> Option<Wide> {
+    let entries = match order? {
+        Tailoring::JAPANESE => return jis(point).map(Wide::jis),
+        Tailoring::PINYIN => PINYIN,
+        Tailoring::STROKE => STROKE,
+        Tailoring::ZHUYIN => ZHUYIN,
+        _ => return None,
+    };
+    let index = entries
+        .binary_search_by_key(&point.value(), |&[a, b, c, ..]| {
+            u32::from_le_bytes([a, b, c, 0])
+        })
+        .ok()?;
+    let &[.., a, b, c] = entries.get(index)?;
+    Wide::chinese(u32::from_le_bytes([a, b, c, 0]))
+}
+
 /// Japanese standard inserts the JIS X 0208 list before untailored Han.
 fn jis(point: CodePoint) -> Option<u16> {
     let point = u16::try_from(point.value()).ok()?;
@@ -456,34 +487,6 @@ fn jis(point: CodePoint) -> Option<u16> {
         .ok()?;
     let &[.., a, b] = JIS.get(index)?;
     Some(u16::from_le_bytes([a, b]))
-}
-
-/// UTS #10 table 16. Ranges contain only assigned Unicode 18 siniform
-/// characters and unified Han. Other points include lone surrogate units.
-fn implicit(point: CodePoint) -> Option<(u16, u16)> {
-    let point = point.value();
-    let (lead, origin): (u16, u32) = match point {
-        0x17000..=0x187ff | 0x18d00..=0x18d20 => (0xfb00, 0x17000),
-        0x18800..=0x18aff | 0x18d80..=0x18df2 => (0xfb01, 0x18800),
-        0x1b170..=0x1b2fb => (0xfb02, 0x1b170),
-        0x18b00..=0x18cda | 0x18cff => (0xfb03, 0x18b00),
-        0x18e00..=0x19191 | 0x191a0..=0x191d2 => (0xfb04, 0x18e00),
-        0x3d000..=0x3fc3f => (0xfb05, 0x3d000),
-        0x4e00..=0x9fff => (0xfb40, 0),
-        0x3400..=0x4dbf
-        | 0x20000..=0x2a6df
-        | 0x2a700..=0x2b81e
-        | 0x2b820..=0x2cead
-        | 0x2ceb0..=0x2ebe0
-        | 0x2ebf0..=0x2ee5d
-        | 0x30000..=0x3134a
-        | 0x31350..=0x33479 => (0xfb80, 0),
-        _ => (0xfbc0, 0),
-    };
-    let offset = point.checked_sub(origin)?;
-    let high = u16::try_from(offset >> 15).ok()?;
-    let low = u16::try_from(offset & 0x7fff).ok()?;
-    Some((lead.checked_add(high)?, 0x8000 | low))
 }
 
 fn fault<E>(error: normalize::Error<Fault<E>>) -> Fault<E> {

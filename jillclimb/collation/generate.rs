@@ -10,7 +10,9 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use collator_style::Tailoring;
+use ldml::{Chinese, hex, operand, pattern_space, rules};
 use normalize::{Form, combining_class};
+use wide_primary::{CHINESE_LEAD, JIS_LEAD, Wide};
 
 const COMMON_SECONDARY: Rank = Rank(0x20, 0);
 const COMMON_TERTIARY: Rank = Rank(2, 0);
@@ -173,21 +175,40 @@ impl Table {
         // Incomplete edges occur in emoji sequences and inside the
         // normalized prefix of a Japanese context mapping.
         let mut missing = BTreeSet::new();
+        let mut required = BTreeSet::new();
         for key in entries.keys() {
             for end in 1..key.len() {
                 let prefix = &key[..end];
                 if !entries.contains_key(prefix) {
                     assert!(end > 1);
-                    assert!(
-                        combining_class(key[end - 1]) == 0
-                            || contexts.get(key).is_some_and(|&length| end <= length)
-                    );
-                    missing.insert(prefix.to_vec());
+                    if combining_class(key[end - 1]) == 0
+                        || contexts.get(key).is_some_and(|&length| end <= length)
+                    {
+                        missing.insert(prefix.to_vec());
+                    } else {
+                        assert_ne!(combining_class(key[end]), 0);
+                        required.insert(prefix.to_vec());
+                    }
                 }
             }
         }
+        // UTS #10 WF5 requires a complete prefix before the final tone
+        // mark. Inherit its expansion only if this cannot hide a contraction
+        // starting at the prefix's final character (S2.1).
+        for prefix in required {
+            let last = *prefix.last().unwrap();
+            assert!(
+                !self
+                    .entries
+                    .keys()
+                    .chain(table.entries.keys())
+                    .any(|key| { key.len() > 1 && key[0] == last })
+            );
+            let expansion = self.expand(&table, &prefix);
+            table.entries.insert(prefix, expansion);
+        }
         for prefix in missing {
-            entries.insert(prefix, Vec::new());
+            table.entries.entry(prefix).or_default();
         }
         if let Some(range) = reorder {
             let latin = self.entries[&[0x61][..]][0].primary.0;
@@ -313,6 +334,68 @@ impl Table {
             bytes.extend([len, rank]);
         }
         bytes
+    }
+
+    /// Keep the long ideograph list out of the trie. Only explicit root
+    /// overrides, contractions, and secondary/tertiary adjustments need edges.
+    fn chinese(&self, data: &Chinese, tones: &Self) -> (Self, Vec<u8>) {
+        let mut basis = Self {
+            entries: self.entries.clone(),
+        };
+        for (&point, &index) in data.points() {
+            let weight = Element::wide(Wide::chinese(index).unwrap());
+            basis.entries.insert(vec![point], vec![weight]);
+        }
+        let mut local = basis.tailor(data.adjustments());
+        let mut bytes = Vec::new();
+        for (&point, &index) in data.points() {
+            if self.entries.contains_key(&[point][..]) {
+                let weight = basis.entries[&[point][..]].clone();
+                assert!(local.entries.insert(vec![point], weight).is_none());
+            } else {
+                // Three bytes each for a Unicode scalar and its ordinal.
+                for value in [point, index] {
+                    let [a, b, c, high] = value.to_le_bytes();
+                    assert_eq!(high, 0);
+                    bytes.extend([a, b, c]);
+                }
+            }
+        }
+        for (key, indices) in data.contexts() {
+            let prefix = key[0];
+            local.entries.entry(vec![prefix]).or_insert_with(|| {
+                if let Some(weights) = basis.entries.get(&[prefix][..]) {
+                    return weights.clone();
+                }
+                assert_eq!(prefix, 0xfdd0);
+                vec![Element::wide(Wide::implicit(prefix).unwrap())]
+            });
+            let values = indices
+                .iter()
+                .map(|&index| Element::wide(Wide::chinese(index).unwrap()))
+                .collect();
+            assert!(local.entries.insert(key.clone(), values).is_none());
+        }
+        for (key, weights) in &mut local.entries {
+            assert!(!tones.entries.contains_key(&key[..1]));
+            // During tailoring each wide primary is one logical element.
+            // Split it only after modifiers have been applied to that element.
+            for mut element in std::mem::take(weights) {
+                let Rank(lead, trail) = element.primary;
+                if lead >= CHINESE_LEAD && trail != 0 {
+                    assert!(trail >= 0x8000);
+                    element.primary = Rank(lead, 0);
+                    weights.push(element);
+                    weights.push(Element {
+                        primary: Rank(trail, 0),
+                        ..Element::default()
+                    });
+                } else {
+                    weights.push(element);
+                }
+            }
+        }
+        (local, bytes)
     }
 
     /// Insert the script after the digit group and before Latin. Preserve
@@ -526,6 +609,16 @@ struct Element {
 }
 
 impl Element {
+    fn wide(weight: Wide) -> Self {
+        let (lead, trail) = weight.split();
+        Self {
+            primary: Rank(lead, trail),
+            secondary: COMMON_SECONDARY,
+            tertiary: COMMON_TERTIARY,
+            ..Self::default()
+        }
+    }
+
     fn advance(&mut self, op: &str, table: &mut Table) {
         // A reset may insert inside an earlier chain. Move subsequent
         // ranks at the same strength, including their uses in expansions.
@@ -640,6 +733,7 @@ fn main() {
         ("hangul", 0x1100, 0x484b),
         ("kana", 0x3041, 0x49b0),
         ("bopomofo", 0x3105, 0x4b04),
+        ("yi", 0xa000, 0x4b3c),
     ];
     for (_, cp, primary) in groups {
         assert_eq!(table.entries[&[cp][..]][0].primary, Rank(primary, 0));
@@ -700,6 +794,22 @@ fn main() {
     for key in korean_search.entries.keys() {
         assert!(!search.entries.contains_key(&key[..1]));
     }
+    // Chinese and Japanese wide leads are reserved for tailored Han.
+    for e in table.entries.values().flatten() {
+        assert!(!(CHINESE_LEAD..=JIS_LEAD).contains(&e.primary.0) || e.tertiary.0 == 0);
+    }
+    assert!(xml["zh"].contains("<defaultCollation>pinyin</defaultCollation>"));
+    assert!(xml["zh_Hant"].contains("<defaultCollation>stroke</defaultCollation>"));
+    let tones = table.tailor(rules(&xml["zh"], "'private-pinyin'"));
+    let chinese = |kind| {
+        let data = Chinese::read(&xml["zh"], kind);
+        let (local, ordinals) = table.chinese(&data, &tones);
+        fs::write(directory.join(format!("{kind}.bin")), ordinals).unwrap();
+        local
+    };
+    let pinyin = chinese("pinyin");
+    let stroke = chinese("stroke");
+    let zhuyin = chinese("zhuyin");
     let tables = [
         (Tailoring::ROOT, table),
         (Tailoring::SEARCH, search),
@@ -720,6 +830,10 @@ fn main() {
         (Tailoring::ARABIC, arabic),
         (Tailoring::COMPAT, compat),
         (Tailoring::KOREAN_SEARCH, korean_search),
+        (Tailoring::CHINESE_TONES, tones),
+        (Tailoring::PINYIN, pinyin),
+        (Tailoring::STROKE, stroke),
+        (Tailoring::ZHUYIN, zhuyin),
     ];
     let mut roots = BTreeSet::new();
     for (root, table) in tables {
@@ -754,7 +868,7 @@ fn main() {
     let mut data = Vec::new();
     for element in elements {
         // The JIS prefix immediately preceding implicit Han is unused.
-        assert!(element.primary.0 != 0xfb3f || element.tertiary.0 == 0);
+        assert!(element.primary.0 != JIS_LEAD || element.tertiary.0 == 0);
         data.extend(primaries[&element.primary].to_le_bytes());
         data.extend(secondaries[&element.secondary].to_le_bytes());
         data.push(u8::try_from(tertiaries[&element.tertiary]).unwrap());
@@ -766,47 +880,6 @@ fn main() {
         data.push(u8::from(element.variable) | case);
     }
     fs::write(directory.join("elements.bin"), data).unwrap();
-}
-
-fn rules<'a>(xml: &'a str, kind: &str) -> &'a str {
-    let (_, xml) = xml.split_once(&format!("<collation type={kind}")).unwrap();
-    let (_, xml) = xml.split_once("<cr><![CDATA[").unwrap();
-    let (rules, _) = xml.split_once("]]></cr>").unwrap();
-    rules
-}
-
-/// LDML separates unquoted relation tokens with Unicode `Pattern_White_Space`.
-fn pattern_space(c: char) -> bool {
-    matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{2029}')
-}
-
-fn operand(text: &str) -> (String, &str) {
-    let mut value = String::new();
-    let mut rest = text;
-    if let Some(quoted) = text.strip_prefix('\'') {
-        let (literal, tail) = quoted.split_once('\'').unwrap();
-        if let Some(code) = literal.strip_prefix("\\u") {
-            assert_eq!(code.len(), 4);
-            value.push(char::from_u32(hex(code)).unwrap());
-        } else if literal == "\\\\" {
-            value.push('\\');
-        } else if literal.is_empty() {
-            value.push('\'');
-        } else {
-            value.push_str(literal);
-        }
-        rest = tail;
-    }
-    let end = rest.find(['<', '=', '#']).unwrap_or(rest.len());
-    let mut tail = rest[..end].trim_end_matches(pattern_space);
-    while let Some((literal, escape)) = tail.split_once("\\u") {
-        value.push_str(literal);
-        let (code, next) = escape.split_at(4);
-        value.push(char::from_u32(hex(code)).unwrap());
-        tail = next;
-    }
-    value.push_str(tail);
-    (value, &rest[end..])
 }
 
 fn ranks(elements: &[Element], pick: impl Fn(&Element) -> Rank) -> BTreeMap<Rank, u16> {
@@ -858,8 +931,4 @@ fn nfd(text: &str) -> Vec<u32> {
     char::decode_utf16(units)
         .map(|c| u32::from(c.unwrap()))
         .collect()
-}
-
-fn hex(text: &str) -> u32 {
-    u32::from_str_radix(text, 16).unwrap()
 }

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 
@@ -703,10 +704,103 @@ fn korean_readings() {
     assert_eq!(count, 7476);
 }
 
+/// Every adjacent pair in each full CLDR order stays distinct, including
+/// supplementary ideographs and characters with explicit root mappings.
+#[test]
+fn chinese_orders() {
+    let xml = fs::read_to_string(env::var_os("CHINESE").unwrap()).unwrap();
+    for (collation, count) in [
+        (Collation::Pinyin, 44_669),
+        (Collation::Stroke, 102_038),
+        (Collation::Zhuyin, 41_309),
+    ] {
+        let settings = Settings {
+            order: Order::new(Locale::Chinese, Usage::SortBy(collation)).unwrap(),
+            sensitivity: Sensitivity::Base,
+            ..Settings::default()
+        };
+        let header = format!("<collation type='{}'>", collation.name());
+        let section = xml
+            .split_once(&header)
+            .unwrap()
+            .1
+            .split_once("]]></cr>")
+            .unwrap()
+            .0;
+        let mut seen = BTreeSet::new();
+        let mut next = None;
+        // When a rule assigns a character twice, its last position wins.
+        for line in section.lines().rev() {
+            let Some(sequence) = line.trim().strip_prefix("<*") else {
+                continue;
+            };
+            let sequence = sequence.split('#').next().unwrap().trim();
+            for c in sequence.chars().rev() {
+                if !seen.insert(c) {
+                    continue;
+                }
+                if let Some(following) = next {
+                    check(
+                        settings,
+                        c.encode_utf8(&mut [0; 4]),
+                        char::encode_utf8(following, &mut [0; 4]),
+                        Ordering::Less,
+                    );
+                }
+                next = Some(c);
+            }
+        }
+        assert_eq!(seen.len(), count);
+    }
+}
+
+/// Multi-character index markers and exceptional word readings compare
+/// at their prescribed positions without losing truncated prefixes.
+#[test]
+fn chinese_contexts() {
+    let standard = Settings {
+        order: Order::sort(Locale::Chinese),
+        ..Settings::default()
+    };
+    check(standard, "\u{fdd0}A", "吖", Ordering::Less);
+    check(standard, "\u{fdd0}", "吖", Ordering::Greater);
+    check(standard, "𣐯", "重庆", Ordering::Less);
+    check(standard, "弞", "沈阳", Ordering::Less);
+    check(standard, "銺", "藏文", Ordering::Less);
+    check(standard, "重", "大", Ordering::Greater);
+    check(standard, "重庆", "大", Ordering::Less);
+    check(standard, "ê\u{301}", "ế", Ordering::Equal);
+    check(standard, "e\u{302}", "ê", Ordering::Equal);
+    // A lower combining class does not block either part of the
+    // circumflex plus acute contraction (UTS #10 WF5 and S2.1).
+    check(
+        standard,
+        "ế\u{316}",
+        "e\u{316}\u{302}\u{301}",
+        Ordering::Equal,
+    );
+    check(standard, "ế", "ế\u{316}", Ordering::Less);
+    check(standard, "ê\u{304}", "ế\u{316}", Ordering::Less);
+    let stroke = Settings {
+        order: Order::sort(Locale::TraditionalChinese),
+        ..standard
+    };
+    check(stroke, "\u{fdd0}\u{2801}", "一", Ordering::Less);
+    check(stroke, "一", "⼀", Ordering::Less);
+    check(stroke, "ㄅ", "a", Ordering::Less);
+    check(stroke, "a", "ꀀ", Ordering::Less);
+}
+
 /// Each visit to either input can be interrupted. Insufficient scratch
 /// aborts the comparison before returning any ordering.
 #[test]
 fn cancellation_and_capacity() {
+    interrupted(Order::sort(Locale::Chinese), "𣐯重庆ế⼀a");
+    interrupted(Order::sort(Locale::TraditionalChinese), "\u{fdd0}⠁一㈠ㄅ");
+    interrupted(
+        Order::new(Locale::Chinese, Usage::Locale(Collation::Zhuyin)).unwrap(),
+        "ㄅ略ˇ",
+    );
     interrupted(Order::sort(Locale::Korean), "가角伽佳韓國a");
     interrupted(Order::search(Locale::Korean), "ᆗᅴᅮᇺᄀᄂ");
     interrupted(Order::sort(Locale::Arabic), "أَ﷽ءَا");

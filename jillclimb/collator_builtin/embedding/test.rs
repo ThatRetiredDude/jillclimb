@@ -82,9 +82,9 @@ fn supported_collations() {
         const first = Intl.supportedValuesOf(key);
         first[0] = null;
         const orders = Intl.supportedValuesOf('collation');
-        const locales = ['ar', 'si', 'en', 'en', 'de', 'ln', 'es'];
+        const locales = ['ar', 'si', 'en', 'en', 'de', 'ln', 'zh-Hant', 'zh', 'es', 'zh'];
         count === 1 && first !== orders && orders.length === locales.length &&
-            orders.join() === 'compat,dict,emoji,eor,phonebk,phonetic,trad' &&
+            orders.join() === 'compat,dict,emoji,eor,phonebk,phonetic,pinyin,stroke,trad,zhuyin' &&
             orders.every((collation, index) =>
                 Intl.Collator(locales[index], {collation}).resolvedOptions().collation === collation);
     ";
@@ -222,6 +222,42 @@ fn korean() {
             search.compare('\u1197','\u1173\u1175\u116e') === 0 &&
             search.compare('가','伽') < 0 && search.compare('힣','a') > 0 &&
             '가'.localeCompare('a','ko-u-co-emoji') > 0;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Chinese default and keyword orders share pinyin tone mappings.
+/// Regional and script prefixes select stroke while search inherits root.
+#[test]
+fn chinese() {
+    let source = r"
+        const pinyin = Intl.Collator('zh');
+        const hant = Intl.Collator('zh-Hant-HK');
+        const tw = Intl.Collator('zh-TW');
+        const zhuyin = Intl.Collator('zh-u-co-zhuyin');
+        const search = Intl.Collator('zh-Hant-u-co-pinyin', {usage:'search'});
+        Intl.Collator.supportedLocalesOf(['zh-Hant','zh-MO','zh','zh-hant']).join() === 'zh-Hant,zh-MO,zh' &&
+            new Intl.Locale('zh-Hant').getCollations().join() === 'emoji,eor,pinyin,stroke,zhuyin' &&
+            hant.resolvedOptions().locale === 'zh-Hant' && tw.resolvedOptions().locale === 'zh-TW' &&
+            zhuyin.resolvedOptions().collation === 'zhuyin' &&
+            pinyin.compare('吖','一') < 0 && hant.compare('吖','一') > 0 && tw.compare('吖','一') > 0 &&
+            '吖'.localeCompare('一','zh-HK',{collation:'pinyin'}) < 0 &&
+            hant.compare('一','八') < 0 && zhuyin.compare('一','八') > 0 &&
+            pinyin.compare('重','大') > 0 && pinyin.compare('重庆','大') < 0 &&
+            pinyin.compare('ā','á') < 0 && pinyin.compare('ê\u0301','ế') === 0 &&
+            hant.compare('ㄅ','a') < 0 && pinyin.compare('ㄅ','a') > 0 &&
+            pinyin.compare('一','⼀') < 0 && '(一)'.localeCompare('㈠','zh',{sensitivity:'base'}) === 0 &&
+            search.resolvedOptions().locale === 'zh-Hant' && search.compare('中','a') > 0;
     ";
     let program = run(compile(
         &Local,
@@ -524,6 +560,9 @@ fn restored_comparator() {
             var arabic = ar.compare;
             var ko = Intl.Collator('ko', {sensitivity:'base'});
             var korean = ko.compare;
+            var zh = Intl.Collator('zh-Hant-u-co-pinyin-kf-upper-kn-false');
+            var chinese = zh.compare;
+            var tw = Intl.Collator('zh-TW');
         ",
         CompileOptions::default(),
         &policy,
@@ -550,6 +589,9 @@ fn restored_comparator() {
                 arabic('ة','ت') > 0 && arabic('ب','a') < 0 &&
                 ko.resolvedOptions().locale === 'ko' && korean === ko.compare &&
                 korean('한국','韓國') === 0 && korean('가','a') < 0 &&
+                zh.resolvedOptions().locale === 'zh-Hant-u-co-pinyin-kf-upper-kn-false' &&
+                chinese === zh.compare && chinese('重庆','大') < 0 && chinese('吖','一') < 0 &&
+                tw.resolvedOptions().locale === 'zh-TW' && tw.compare('吖','一') > 0 &&
                 cmp('🏳️‍🌈', '🏳‍🌈') === 0 &&
                 cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
         ",

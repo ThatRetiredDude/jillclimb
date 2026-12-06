@@ -70,6 +70,13 @@ macro_rules! collations {
 /// Canonical sort specializations in lexicographic order.
 pub const COLLATIONS: &[&str] = Collation::NAMES;
 const ROOT_COLLATIONS: &[&str] = &[Collation::Emoji.name(), Collation::Eor.name()];
+const CHINESE: &[&str] = &[
+    Collation::Emoji.name(),
+    Collation::Eor.name(),
+    Collation::Pinyin.name(),
+    Collation::Stroke.name(),
+    Collation::Zhuyin.name(),
+];
 const COMPAT: &[&str] = &[
     Collation::Compat.name(),
     Collation::Emoji.name(),
@@ -107,7 +114,7 @@ pub struct Options {
 }
 
 impl Options {
-    pub const LOCALE_WIDTH: usize = "ln-u-co-phonetic-kf-upper-kn-false".len();
+    pub const LOCALE_WIDTH: usize = "zh-Hant-u-co-stroke-kf-upper-kn-false".len();
 
     pub fn write_locale(self, output: &mut impl Write) -> fmt::Result {
         output.write_str(self.settings.order.locale.name())?;
@@ -189,6 +196,10 @@ impl Order {
                 Locale::Arabic => (!search).then_some(Tailoring::ARABIC),
                 Locale::Korean if search => Some(Tailoring::KOREAN_SEARCH),
                 Locale::Korean => Some(Tailoring::KOREAN),
+                Locale::Chinese => (!search).then_some(Tailoring::PINYIN),
+                Locale::TraditionalChinese | Locale::Taiwan | Locale::HongKong | Locale::Macao => {
+                    (!search).then_some(Tailoring::STROKE)
+                }
                 Locale::English | Locale::French | Locale::Italian => None,
             },
             Usage::SortBy(ordering) | Usage::Locale(ordering) => Some(match ordering {
@@ -197,6 +208,9 @@ impl Order {
                 Collation::Phonetic => Tailoring::PHONETIC,
                 Collation::Dictionary => Tailoring::DICTIONARY,
                 Collation::Compat => Tailoring::COMPAT,
+                Collation::Pinyin => Tailoring::PINYIN,
+                Collation::Stroke => Tailoring::STROKE,
+                Collation::Zhuyin => Tailoring::ZHUYIN,
                 Collation::Phonebook => Tailoring::PHONEBOOK,
                 Collation::Traditional if self.locale == Locale::Spanish => {
                     Tailoring::TRADITIONAL_SPANISH
@@ -231,6 +245,11 @@ pub enum Locale {
     Sinhala,
     Arabic,
     Korean,
+    Chinese,
+    TraditionalChinese,
+    Taiwan,
+    HongKong,
+    Macao,
 }
 
 impl Locale {
@@ -247,6 +266,11 @@ impl Locale {
             Self::Lingala => PHONETIC,
             Self::Sinhala => DICTIONARY,
             Self::Arabic => COMPAT,
+            Self::Chinese
+            | Self::TraditionalChinese
+            | Self::Taiwan
+            | Self::HongKong
+            | Self::Macao => CHINESE,
             Self::Spanish | Self::Swedish => TRADITIONAL,
         }
     }
@@ -266,6 +290,11 @@ choices!(Locale {
     10 Sinhala "si";
     11 Arabic "ar";
     12 Korean "ko";
+    13 Chinese "zh";
+    14 TraditionalChinese "zh-Hant";
+    15 Taiwan "zh-TW";
+    16 HongKong "zh-HK";
+    17 Macao "zh-MO";
 });
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -304,6 +333,9 @@ pub enum Collation {
     Phonetic,
     Dictionary,
     Compat,
+    Pinyin,
+    Stroke,
+    Zhuyin,
 }
 
 collations! {
@@ -313,7 +345,10 @@ collations! {
     3 5 Eor "eor";
     6 7 Phonebook "phonebk";
     10 11 Phonetic "phonetic";
+    16 17 Pinyin "pinyin";
+    18 19 Stroke "stroke";
     8 9 Traditional "trad";
+    20 21 Zhuyin "zhuyin";
 }
 
 impl Collation {
@@ -361,6 +396,10 @@ impl Tailoring {
     pub const COMPAT: Self = Self(u16::MAX - 17);
     pub const KOREAN: Self = Self(u16::MAX - 18);
     pub const KOREAN_SEARCH: Self = Self(u16::MAX - 19);
+    pub const CHINESE_TONES: Self = Self(u16::MAX - 20);
+    pub const PINYIN: Self = Self(u16::MAX - 21);
+    pub const STROKE: Self = Self(u16::MAX - 22);
+    pub const ZHUYIN: Self = Self(u16::MAX - 23);
 
     pub const fn root(self) -> u16 {
         self.0

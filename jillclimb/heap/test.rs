@@ -1890,6 +1890,12 @@ fn localized_collator() {
     locale.clear();
     longest.write_locale(&mut locale).unwrap();
     assert_eq!(locale, "ln-u-co-phonetic-kf-upper-kn-false");
+    assert!(locale.len() <= Options::LOCALE_WIDTH);
+    longest.settings.order =
+        Order::new(Locale::TraditionalChinese, Usage::Locale(Collation::Stroke)).unwrap();
+    locale.clear();
+    longest.write_locale(&mut locale).unwrap();
+    assert_eq!(locale, "zh-Hant-u-co-stroke-kf-upper-kn-false");
     assert_eq!(locale.len(), Options::LOCALE_WIDTH);
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Provider::default();

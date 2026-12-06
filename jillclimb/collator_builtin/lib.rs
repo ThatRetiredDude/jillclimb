@@ -259,7 +259,8 @@ impl<H: HeapHost> Context<'_, H> {
             |budget, units| {
                 let mut step = || budget.charge(host, Resource::Fuel, 1);
                 let tag = LanguageTag::parse(units, &mut step)?.ok_or(Fault::InvalidState)?;
-                let locale = Locale::parse(tag.language()).ok_or(Fault::InvalidState)?;
+                let locale =
+                    intl_available::lookup(units, Locale::parse).ok_or(Fault::InvalidState)?;
                 let mut options = Options::default();
                 options.settings.order = Order::sort(locale);
                 options.settings.ignore_punctuation = locale == Locale::Thai;
