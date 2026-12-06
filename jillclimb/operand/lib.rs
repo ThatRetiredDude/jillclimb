@@ -30,6 +30,7 @@ enum Continuation {
 
 #[derive(Clone, Copy, Debug)]
 enum Target {
+    String,
     Unary(UnaryOp),
     Left(BinaryOp, Value),
     Right(BinaryOp, Value),
@@ -39,7 +40,7 @@ impl Target {
     const fn hint(self) -> Option<Hint> {
         match self {
             Self::Unary(UnaryOp::Typeof | UnaryOp::Not | UnaryOp::Void) => None,
-            Self::Left(BinaryOp::In, _) => Some(Hint::String),
+            Self::String | Self::Left(BinaryOp::In, _) => Some(Hint::String),
             Self::Left(BinaryOp::Add | BinaryOp::Equal | BinaryOp::NotEqual, _)
             | Self::Right(BinaryOp::Add | BinaryOp::Equal | BinaryOp::NotEqual, _) => {
                 Some(Hint::Default)
@@ -51,6 +52,21 @@ impl Target {
     fn suspend(self, step: CallStep<primitive::Resume>) -> CallStep<Resume> {
         step.map_resume(|resume| Resume(Continuation::Convert(self, resume)))
     }
+}
+
+/// Evaluate `ToString` for one template substitution. Complete all
+/// observable coercions before the next substitution is evaluated.
+pub async fn begin_string<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &mut BigInts<H>,
+    value: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    pin!(advance(host, budget, heap, integers, Target::String, value)).await
 }
 
 pub async fn begin_unary<H>(
@@ -146,6 +162,17 @@ where
             value = primitive;
         }
         let result = match target {
+            Target::String => {
+                let id = if let Value::BigInt(id) = value {
+                    let integer = integers.get(id)?;
+                    pin!(bigint_format::format(host, budget, heap, integer, 10)).await?
+                } else if let Some(id) = pin!(coerce::to_string(host, budget, heap, value)).await? {
+                    id
+                } else {
+                    return Ok(CallStep::Complete(TYPE_ERROR));
+                };
+                BuiltinStep::Return(Value::String(id))
+            }
             Target::Unary(op) => {
                 if let Value::BigInt(id) = value
                     && op != UnaryOp::Typeof

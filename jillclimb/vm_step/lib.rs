@@ -430,34 +430,21 @@ impl Expression {
     where
         H: HeapHost + BigIntHost,
     {
-        Ok(match self {
-            Self::Unary(op, arg) => Step::operation(
-                Some(dst),
-                pin!(operand::begin_unary(host, budget, heap, integers, op, arg))
-                    .await?
-                    .map_resume(Resume::Operand),
-            ),
-            Self::Binary(op, left, right) => Step::operation(
-                Some(dst),
+        let step = match self {
+            Self::Unary(op, arg) => {
+                pin!(operand::begin_unary(host, budget, heap, integers, op, arg)).await?
+            }
+            Self::Binary(op, left, right) => {
                 pin!(operand::begin_binary(
                     host, budget, heap, integers, op, left, right
                 ))
                 .await?
-                .map_resume(Resume::Operand),
-            ),
-            Self::String(Value::BigInt(id)) => {
-                let integer = integers.get(id)?;
-                let id = pin!(bigint_format::format(host, budget, heap, integer, 10)).await?;
-                Step::Write(dst, Value::String(id))
             }
             Self::String(value) => {
-                if let Some(id) = pin!(coerce::to_string(host, budget, heap, value)).await? {
-                    Step::Write(dst, Value::String(id))
-                } else {
-                    Step::Error(ErrorKind::Type)
-                }
+                pin!(operand::begin_string(host, budget, heap, integers, value)).await?
             }
-        })
+        };
+        Ok(Step::operation(Some(dst), step.map_resume(Resume::Operand)))
     }
 }
 

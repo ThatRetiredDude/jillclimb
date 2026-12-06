@@ -224,3 +224,33 @@ fn nested_operand_frames() {
         .join()
         .unwrap();
 }
+
+/// Template substitution prefers the string hint, accepts arbitrary
+/// integers, and stops before the next expression on a Symbol result.
+#[test]
+fn template_coercion() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let options = CompileOptions::default();
+    let source = r"
+        let trace = 0;
+        let input = {
+            valueOf: function () { trace = 2; return 1n; },
+            toString: function () { trace = 1; return -9007199254740993n; }
+        };
+        `x${input}:${trace}` === 'x-9007199254740993:1'
+    ";
+    let program = run(compile(&Local, source, options, &policy)).unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    let source = r"
+        input.toString = function () { return Symbol(); };
+        `${input}${trace++}`
+    ";
+    let program = run(compile(&Local, source, options, &policy)).unwrap();
+    let Err(ExecutionError::Exception(reason)) = run(realm.execute(&program)) else {
+        panic!("expected a conversion error");
+    };
+    assert_eq!(realm.error_kind(reason).unwrap(), Some(ErrorKind::Type));
+    let program = run(compile(&Local, "trace", options, &policy)).unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(1.0));
+}
