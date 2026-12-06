@@ -10,7 +10,7 @@ use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::RegExpMethod;
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
-use regexp_exec::{MatchHost, native_exec, run};
+use regexp_exec::{MatchHost, MatchStack, native_exec};
 use regexp_index::{Modes, advance};
 use regexp_instance::{LastIndex, PatternSource, read, reset};
 use regexp_result::List;
@@ -63,17 +63,9 @@ impl Operation {
         let pattern = original
             .parse(host, &mut guard, slots.as_mut())?
             .ok_or(Fault::InvalidState)?;
-        let mut stack = None;
+        let mut stack = MatchStack::empty();
         let Self::Collect { unicode } = self else {
-            let found = pin!(run(
-                host,
-                &mut guard,
-                &mut stack,
-                size.subject(heap)?,
-                pattern,
-                0,
-            ))
-            .await?;
+            let found = pin!(stack.run(host, &mut guard, size.subject(heap)?, pattern, 0,)).await?;
             let position = if let Some(found) = found {
                 let index = found.capture(0).ok_or(Fault::InvalidState)?.start;
                 f64::from(u32::try_from(index).map_err(|_| Fault::Overflow)?)
@@ -125,7 +117,7 @@ impl Collection<'_> {
         host: &H,
         guard: &mut Reservation<'_>,
         heap: &mut Heap<H>,
-        stack: &mut Option<H::MatchBuffer>,
+        stack: &mut MatchStack<H>,
         list: &mut List,
     ) -> Result<(), Fault<H::Error>>
     where
@@ -133,15 +125,8 @@ impl Collection<'_> {
     {
         let mut index = 0;
         loop {
-            let Some(matched) = pin!(run(
-                host,
-                guard,
-                stack,
-                list.subject(heap)?,
-                self.pattern,
-                index,
-            ))
-            .await?
+            let Some(matched) =
+                pin!(stack.run(host, guard, list.subject(heap)?, self.pattern, index,)).await?
             else {
                 return Ok(());
             };

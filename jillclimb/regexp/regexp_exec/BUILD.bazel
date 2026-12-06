@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/heap",
+        "//jillclimb/heap_storage",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/regexp",

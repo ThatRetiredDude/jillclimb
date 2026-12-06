@@ -11,7 +11,7 @@ use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use length::Length;
 use policy::{Budget, Fault, Resource};
-use regexp_exec::{MatchHost, native_exec, run};
+use regexp_exec::{MatchHost, MatchStack, native_exec};
 use regexp_index::{Modes, advance};
 use regexp_instance::{LastIndex, PatternSource, read};
 use regexp_result::Captures;
@@ -169,16 +169,8 @@ where
     let pattern = original
         .parse(host, &mut guard, slots.as_mut())?
         .ok_or(Fault::InvalidState)?;
-    let mut stack = None;
-    let matched = pin!(run(
-        host,
-        &mut guard,
-        &mut stack,
-        heap.string(input)?,
-        pattern,
-        index,
-    ))
-    .await?;
+    let mut stack = MatchStack::empty();
+    let matched = pin!(stack.run(host, &mut guard, heap.string(input)?, pattern, index,)).await?;
     let track = pattern.flags().global() || pattern.flags().sticky();
     let mut update = track.then_some(0);
     let mut need_slots = iterator_result::SLOTS;

@@ -11,7 +11,7 @@ use coerce::Text;
 use heap::{Heap, HeapHost, ObjectKind, Strings};
 use policy::{Budget, Fault, Host, Resource};
 use regexp::Pattern;
-use regexp_exec::{MatchFrame, MatchHost};
+use regexp_exec::{MatchFrame, MatchHost, MatchStack};
 use regexp_index::{Modes, advance};
 use regexp_instance::{LastIndex, PatternSource, fault};
 use regexp_match::{Match, Matcher, Outcome};
@@ -96,13 +96,13 @@ impl Instance {
                 modes,
                 first,
             };
-            let mut stack: Option<H::MatchBuffer> = None;
+            let mut stack = MatchStack::empty();
             let mut pass = replacement.start(heap.strings()?)?;
             let size = loop {
-                let frames: &mut [MatchFrame] = stack.as_mut().map_or(&mut [], AsMut::as_mut);
+                let frames = stack.frames(host, &mut live)?;
                 match pass.run(host, &mut live, frames, None)? {
                     Progress::Grow(need) => {
-                        stack = Some(pin!(regexp_exec::grow(host, &mut live, stack, need)).await?);
+                        pin!(stack.grow(host, &mut live, need)).await?;
                     }
                     Progress::Done(size) => break size,
                 }
@@ -133,7 +133,7 @@ impl Instance {
             }
             let mut batch = heap.batch();
             let result = if size.matches != 0 {
-                let frames: &mut [MatchFrame] = stack.as_mut().map_or(&mut [], AsMut::as_mut);
+                let frames = stack.frames(host, &mut live)?;
                 batch.create_string(host, &mut live, size.len, |strings, output, budget| {
                     let mut pass = replacement.start(strings)?;
                     match pass.run(host, budget, frames, Some(output))? {

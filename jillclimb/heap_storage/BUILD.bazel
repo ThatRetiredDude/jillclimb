@@ -6,6 +6,7 @@ interpreter_library(
     visibility = [
         "//jillclimb/environment:__pkg__",
         "//jillclimb/heap:__pkg__",
+        "//jillclimb/regexp/regexp_exec:__pkg__",
     ],
     deps = ["//jillclimb/policy"],
 )

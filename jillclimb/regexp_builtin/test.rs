@@ -161,6 +161,7 @@ struct Provider {
     cancelled: Rc<Cell<bool>>,
     cancel_on_release: Cell<bool>,
     match_requests: Cell<usize>,
+    views: Rc<Views>,
     failure: Cell<Option<(usize, Mode)>>,
     pattern_requests: Cell<usize>,
     refuse_pattern: Cell<bool>,
@@ -202,9 +203,9 @@ impl PatternHost for Provider {
 }
 
 impl MatchHost for Provider {
-    type MatchBuffer = Vec<MatchFrame>;
+    type MatchBuffer = Frames;
 
-    async fn regexp_match(&self, count: usize) -> Result<Self::MatchBuffer, Self::Error> {
+    async fn regexp_match(&self, mut count: usize) -> Result<Self::MatchBuffer, Self::Error> {
         let request = self.match_requests.get() + 1;
         self.match_requests.set(request);
         if let Some((at, mode)) = self.failure.get()
@@ -212,11 +213,78 @@ impl MatchHost for Provider {
         {
             match mode {
                 Mode::Refuse => return Err(fmt::Error),
-                Mode::Short => return Ok(vec![MatchFrame::default(); count - 1]),
+                Mode::Short => count -= 1,
                 Mode::Suspend => pending::<()>().await,
             }
         }
-        Ok(vec![MatchFrame::default(); count])
+        self.views.live.set(self.views.live.get() + 1);
+        Ok(Frames {
+            data: vec![MatchFrame::default(); count + 1],
+            views: Rc::clone(&self.views),
+            cancelled: Rc::clone(&self.cancelled),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Views {
+    live: Cell<usize>,
+    count: Cell<usize>,
+    target: Cell<Option<(usize, Change)>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Short,
+    Long,
+    Cancel,
+    LongCancel,
+}
+
+struct Frames {
+    data: Vec<MatchFrame>,
+    views: Rc<Views>,
+    cancelled: Rc<Cell<bool>>,
+}
+
+impl Frames {
+    fn length(&self) -> usize {
+        let length = self.data.len() - 1;
+        let number = self.views.count.get() + 1;
+        self.views.count.set(number);
+        if let Some((at, change)) = self.views.target.get()
+            && at == number
+        {
+            match change {
+                Change::Short => return length - 1,
+                Change::Long => return length + 1,
+                Change::Cancel => self.cancelled.set(true),
+                Change::LongCancel => {
+                    self.cancelled.set(true);
+                    return length + 1;
+                }
+            }
+        }
+        length
+    }
+}
+
+impl AsRef<[MatchFrame]> for Frames {
+    fn as_ref(&self) -> &[MatchFrame] {
+        &self.data[..self.length()]
+    }
+}
+
+impl AsMut<[MatchFrame]> for Frames {
+    fn as_mut(&mut self) -> &mut [MatchFrame] {
+        let length = self.length();
+        &mut self.data[..length]
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        self.views.live.set(self.views.live.get() - 1);
     }
 }
 
@@ -856,4 +924,101 @@ fn fault_at_every_growth() {
         assert_eq!(realm.invoke(RegExpMethod::Test, receiver, &args), ok);
         assert_eq!(realm.last_index(id).value, Value::Number(5.0));
     }
+}
+
+/// Every view, including those on growth and during result publication,
+/// must still have its accepted extent. No failed view may change the index.
+#[test]
+fn fault_at_every_match_view() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for method in [
+            RegExpMethod::Exec,
+            RegExpMethod::Test,
+            RegExpMethod::Search,
+            RegExpMethod::Match,
+            RegExpMethod::Next,
+            RegExpMethod::Split,
+            RegExpMethod::Replace,
+        ] {
+            let views = check_views(&policy, method, None);
+            assert!(views > 2);
+            for at in 1..=views {
+                for change in [
+                    Change::Short,
+                    Change::Long,
+                    Change::Cancel,
+                    Change::LongCancel,
+                ] {
+                    check_views(&policy, method, Some((at, change)));
+                }
+            }
+        }
+    }
+}
+
+fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Change)>) -> usize {
+    let mut realm = Realm::new(policy);
+    let id = realm.regexp("(a|abc)+d", "g");
+    let name = PropertyKey::String(realm.string("flags"));
+    let flags = Value::String(realm.string("g"));
+    realm.define(id, name, Partial::value(flags));
+    let key = realm.last_index(id).key;
+    realm.define(id, key, Partial::value(Value::Number(-0.0)));
+    let input = realm.string("abcad ad");
+    let replacement = if method == RegExpMethod::Replace {
+        Value::String(realm.string("$1!"))
+    } else {
+        Value::Undefined
+    };
+    let args = [Value::String(input), replacement];
+    let receiver = if method == RegExpMethod::Next {
+        realm
+            .heap
+            .install_intrinsic(Intrinsic::ObjectPrototype, realm.prototype)
+            .unwrap();
+        realm.object(ObjectKind::RegExpStringIterator {
+            regexp: id,
+            input,
+            global: true,
+            unicode: false,
+            done: false,
+        })
+    } else {
+        Value::Object(id)
+    };
+    run(realm.heap.reserve(&realm.host, &mut realm.budget, 128, 256)).unwrap();
+    let memory = realm.budget.used(Resource::MemoryBytes);
+    let slots = realm.heap.slot_count().unwrap();
+    realm.host.views.target.set(target);
+    let result = realm.invoke(method, receiver, &args);
+    assert_eq!(realm.host.views.live.get(), 0);
+    assert_eq!(realm.budget.used(Resource::HostOperations), 0);
+    assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
+    let Some((at, change)) = target else {
+        assert!(
+            matches!(result, Ok(BuiltinStep::Return(_))),
+            "{method:?} {result:?}"
+        );
+        return realm.host.views.count.get();
+    };
+    let expected = match change {
+        Change::Short | Change::Long => Fault::Capacity,
+        Change::Cancel | Change::LongCancel => Fault::Cancelled,
+    };
+    assert_eq!(result, Err(expected), "{method:?} {at} {change:?}");
+    assert_eq!(realm.heap.slot_count().unwrap(), slots);
+    realm.host.cancelled.set(false);
+    let mut inspect = Budget::new(policy);
+    let last = LastIndex::get(&realm.host, &mut inspect, &realm.heap, id).unwrap();
+    assert!(last.value.same_value(Value::Number(-0.0)));
+    if matches!(change, Change::Cancel | Change::LongCancel) {
+        assert_eq!(realm.budget.check(&realm.host), Err(Fault::Cancelled));
+    } else {
+        realm.host.views.target.set(None);
+        assert!(matches!(
+            realm.invoke(method, receiver, &args),
+            Ok(BuiltinStep::Return(_))
+        ));
+    }
+    at
 }

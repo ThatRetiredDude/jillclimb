@@ -8,7 +8,7 @@ use call::{BuiltinStep, CallStep, Source, WorkStep};
 use coerce::Text;
 use heap::{Heap, HeapHost};
 use policy::{Budget, Fault, Resource};
-use regexp_exec::MatchHost;
+use regexp_exec::{MatchHost, MatchStack};
 use regexp_instance::PatternSource;
 use regexp_replace::Sequence;
 use regexp_result::Captures;
@@ -74,17 +74,10 @@ impl Cursor {
                 .ok_or(Fault::InvalidState)?;
             let text = Text::new(self.input)?.ok_or(Fault::InvalidState)?;
             let input = text.units(heap.strings()?)?;
-            let mut stack = None;
-            let matched = pin!(regexp_exec::run(
-                host,
-                &mut live,
-                &mut stack,
-                input,
-                pattern,
-                sequence.first
-            ))
-            .await?
-            .ok_or(Fault::InvalidState)?;
+            let mut stack = MatchStack::empty();
+            let matched = pin!(stack.run(host, &mut live, input, pattern, sequence.first))
+                .await?
+                .ok_or(Fault::InvalidState)?;
             let captures =
                 Captures::primitive(host, &mut live, heap, self.input, pattern, matched)?;
             let range = captures.range();

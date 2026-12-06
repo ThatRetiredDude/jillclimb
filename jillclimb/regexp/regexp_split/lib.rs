@@ -11,7 +11,7 @@ use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, RegExpMethod};
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
-use regexp_exec::{MatchHost, native_exec, run};
+use regexp_exec::{MatchHost, MatchStack, native_exec};
 use regexp_index::advance;
 use regexp_instance::{PatternSource, clone_arguments};
 use regexp_result::List;
@@ -42,7 +42,7 @@ impl Split<'_> {
     where
         H: HeapHost + MatchHost,
     {
-        let mut stack = None;
+        let mut stack = MatchStack::empty();
         pin!(self.collect(host, guard, heap, &mut stack, &mut size)).await?;
         pin!(size.reserve(host, guard, heap)).await?;
         let mut batch = heap.batch();
@@ -59,7 +59,7 @@ impl Split<'_> {
         host: &H,
         guard: &mut Reservation<'_>,
         heap: &mut Heap<H>,
-        stack: &mut Option<H::MatchBuffer>,
+        stack: &mut MatchStack<H>,
         list: &mut List,
     ) -> Result<(), Fault<H::Error>>
     where
@@ -73,15 +73,8 @@ impl Split<'_> {
         // search at the end, even if an empty match could succeed there.
         while search < size || size == 0 {
             guard.charge(host, Resource::Fuel, 1)?;
-            let found = pin!(run(
-                host,
-                guard,
-                stack,
-                list.subject(heap)?,
-                self.pattern,
-                search,
-            ))
-            .await?;
+            let found =
+                pin!(stack.run(host, guard, list.subject(heap)?, self.pattern, search,)).await?;
             if size == 0 {
                 if found.is_none() {
                     list.push(host, guard, heap, Some(0..0))?;

@@ -7,6 +7,7 @@ use core::pin::pin;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::Text;
 use heap::{Heap, HeapHost, ObjectKind};
+use heap_storage::Storage;
 use intrinsic::{Builtin, RegExpMethod};
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
@@ -144,12 +145,11 @@ impl Search {
                 .parse(host, &mut guard, slots.as_mut())?
                 .ok_or(Fault::InvalidState)?;
             let update = pattern.flags().global() || pattern.flags().sticky();
-            let mut stack = None;
+            let mut stack = MatchStack::empty();
             let text = Text::new(input)?.ok_or(Fault::InvalidState)?;
-            let result = pin!(run(
+            let result = pin!(stack.run(
                 host,
                 &mut guard,
-                &mut stack,
                 text.units(heap.strings()?)?,
                 pattern,
                 index,
@@ -229,6 +229,99 @@ enum Finished<'a, H: HeapHost> {
     Pending(regexp_result::Pending<'a, H>),
     Scalar(Value, Option<u32>),
     ReadOnly,
+}
+
+/// Reusable scratch under a single live pattern reservation. Every host
+/// view must expose exactly the extent accepted at the last growth.
+pub struct MatchStack<H>
+where
+    H: MatchHost,
+{
+    storage: Storage<H::MatchBuffer>,
+}
+
+impl<H> MatchStack<H>
+where
+    H: MatchHost,
+{
+    pub const fn empty() -> Self {
+        Self {
+            storage: Storage::empty(),
+        }
+    }
+
+    pub fn frames(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<&mut [MatchFrame], Fault<H::Error>> {
+        let frames = self.storage.write();
+        budget.check(host)?;
+        frames
+    }
+
+    /// A successful match borrows the saved captures until the next search.
+    pub async fn run(
+        &mut self,
+        host: &H,
+        guard: &mut Reservation<'_>,
+        input: &[u16],
+        pattern: Pattern<'_>,
+        index: usize,
+    ) -> Result<Option<Match<'_>>, Fault<H::Error>> {
+        let mut matcher = Matcher::new(pattern, input, index);
+        let found = loop {
+            let frames = self.frames(host, guard)?;
+            match matcher
+                .run(frames, || guard.charge(host, Resource::Fuel, 1))
+                .map_err(fault)?
+            {
+                Outcome::NeedSpace(need) => pin!(self.grow(host, guard, need)).await?,
+                Outcome::NoMatch => return Ok(None),
+                Outcome::Matched(matched) => break matched.descriptor(),
+            }
+        };
+        let frames = self.storage.read();
+        guard.check(host)?;
+        Ok(Some(found.bind(frames?).ok_or(Fault::Capacity)?))
+    }
+
+    /// Charge both buffers during transfer. On a failed view or copy, the
+    /// nested reservation drops with the replacement, preserving the prefix.
+    pub async fn grow(
+        &mut self,
+        host: &H,
+        guard: &mut Reservation<'_>,
+        need: usize,
+    ) -> Result<(), Fault<H::Error>> {
+        let previous = self.storage.capacity();
+        let old_bytes = previous
+            .checked_mul(size_of::<MatchFrame>())
+            .ok_or(Fault::Overflow)?;
+        if need <= previous || guard.storage_bytes().ok_or(Fault::InvalidState)? < old_bytes {
+            return Err(Fault::InvalidState);
+        }
+        let count = guard.growth::<MatchFrame, _>(previous, need, usize::MAX)?;
+        guard.charge(host, Resource::Fuel, count)?;
+        let (buffer, mut live) =
+            pin!(guard.storage(host, count, || host.regexp_match(count))).await?;
+        let mut fresh = Storage::accepted(buffer, count);
+        if previous != 0 {
+            let source = self.storage.read();
+            live.check(host)?;
+            let source = source?;
+            let target = fresh.write();
+            live.check(host)?;
+            heap_storage::copy(host, &mut live, source, target?)?;
+        }
+        live.check(host)?;
+        let bytes = live.storage_bytes().ok_or(Fault::InvalidState)?;
+        live.keep();
+        guard.reclaim_storage(bytes)?;
+        self.storage = fresh;
+        guard.shrink(old_bytes)?;
+        guard.check(host)
+    }
 }
 
 /// ECMA-262 `RegExpExec`. The result must be an object or null,
@@ -441,78 +534,4 @@ where
     } else {
         Ok(None)
     }
-}
-
-/// Search at a UTF-16 index. The stack may be reused for subsequent searches
-/// under the same reservation after its capture ranges have been consumed.
-pub async fn run<'w, H>(
-    host: &H,
-    guard: &mut Reservation<'_>,
-    stack: &'w mut Option<H::MatchBuffer>,
-    input: &[u16],
-    pattern: Pattern<'_>,
-    index: usize,
-) -> Result<Option<Match<'w>>, Fault<H::Error>>
-where
-    H: MatchHost,
-{
-    let mut matcher = Matcher::new(pattern, input, index);
-    let found = loop {
-        let scratch: &mut [MatchFrame] = stack.as_mut().map_or(&mut [], AsMut::as_mut);
-        match matcher
-            .run(scratch, || guard.charge(host, Resource::Fuel, 1))
-            .map_err(fault)?
-        {
-            Outcome::NeedSpace(need) => {
-                *stack = Some(pin!(grow(host, guard, stack.take(), need)).await?);
-            }
-            Outcome::NoMatch => return Ok(None),
-            Outcome::Matched(matched) => break matched.descriptor(),
-        }
-    };
-    // Borrow the unchanged capture prefix only after the last possible growth.
-    let frames = stack.as_ref().map_or(&[][..], AsRef::as_ref);
-    guard.check(host)?;
-    Ok(Some(found.bind(frames).ok_or(Fault::Capacity)?))
-}
-
-/// Keep both frame buffers charged until the complete prefix is copied.
-/// A dropped future releases the new request and the enclosing reservation.
-/// Supply the previous buffer only with its original reservation guard.
-pub async fn grow<H>(
-    host: &H,
-    guard: &mut Reservation<'_>,
-    old: Option<H::MatchBuffer>,
-    need: usize,
-) -> Result<H::MatchBuffer, Fault<H::Error>>
-where
-    H: MatchHost,
-{
-    let previous = old.as_ref().map_or(0, |buffer| buffer.as_ref().len());
-    if need <= previous {
-        return Err(Fault::InvalidState);
-    }
-    let count = guard.growth::<MatchFrame, _>(previous, need, usize::MAX)?;
-    guard.charge(host, Resource::Fuel, count)?;
-    let mut fresh = guard
-        .extend_storage(host, count, || host.regexp_match(count))
-        .await?;
-    if let Some(old) = old {
-        let from = old.as_ref();
-        let to = fresh.as_mut().get_mut(..previous).ok_or(Fault::Capacity)?;
-        if from.len() != previous {
-            return Err(Fault::Capacity);
-        }
-        for (&entry, slot) in from.iter().zip(to) {
-            guard.charge(host, Resource::Fuel, 1)?;
-            *slot = entry;
-        }
-        drop(old);
-        guard.shrink(
-            previous
-                .checked_mul(size_of::<MatchFrame>())
-                .ok_or(Fault::Overflow)?,
-        )?;
-    }
-    Ok(fresh)
 }
