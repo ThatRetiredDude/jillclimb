@@ -254,6 +254,7 @@ where
     .await?;
     let mut batch = heap.batch();
     let result = from_descriptor(host, budget, &mut batch, descriptor)?;
+    budget.check(host)?;
     batch.commit();
     Ok(Return(Value::Object(result)))
 }
