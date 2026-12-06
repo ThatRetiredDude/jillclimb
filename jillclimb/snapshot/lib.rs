@@ -49,8 +49,12 @@ impl Checkpoint {
         if budget.used(Resource::Frames) != 0 || budget.used(Resource::HostOperations) != 0 {
             return Err(Fault::InvalidState);
         }
+        let mut saved = Budget::new(budget.policy());
+        for &resource in Resource::ALL {
+            saved.charge(host, resource, budget.used(resource))?;
+        }
         Ok(Self {
-            budget: inherit(host, budget, budget.policy())?,
+            budget: saved,
             bytes,
         })
     }
@@ -185,6 +189,7 @@ pub struct Decoder<'a, H, R> {
     reader: &'a mut R,
     meter: Budget,
     remaining: usize,
+    memory: usize,
 }
 
 impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
@@ -205,6 +210,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             reader,
             meter,
             remaining: checkpoint.bytes,
+            memory: checkpoint.budget.used(Resource::MemoryBytes),
         };
         if stream.u32()? != version {
             return Err(SnapshotError::Version);
@@ -231,6 +237,24 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     ) -> Result<(), SnapshotError<H::Error, R::Error>> {
         if bytes > self.remaining {
             return Err(SnapshotError::Incomplete);
+        }
+        Ok(())
+    }
+
+    /// Bound untrusted retained capacities by the original allocation, even
+    /// when the host disables optional quotas. The realm must still reserve
+    /// actual storage under the new policy.
+    pub fn require_memory(
+        &self,
+        budget: &Budget,
+        additional: usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        let total = budget
+            .used(Resource::MemoryBytes)
+            .checked_add(additional)
+            .ok_or(SnapshotError::Invalid)?;
+        if total > self.memory {
+            return Err(SnapshotError::Invalid);
         }
         Ok(())
     }

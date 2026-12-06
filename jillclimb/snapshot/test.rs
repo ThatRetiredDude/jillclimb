@@ -117,6 +117,7 @@ fn authority_stays_outside_the_stream() {
     let mut budget = Budget::new(&policy);
     budget.charge(&host, Resource::Fuel, 9).unwrap();
     budget.charge(&host, Resource::Jobs, 1).unwrap();
+    budget.charge(&host, Resource::MemoryBytes, 16).unwrap();
     let mut tape = Fields::default();
     let checkpoint = Encoder::new(&host, &mut tape, &budget, VERSION)
         .unwrap()
@@ -140,6 +141,14 @@ fn authority_stays_outside_the_stream() {
         VERSION,
     )
     .unwrap();
+    assert_eq!(checkpoint.budget().used(Resource::MemoryBytes), 16);
+    assert_eq!(state.used(Resource::MemoryBytes), 0);
+    input.require_memory(&state, 16).unwrap();
+    state.charge(&host, Resource::MemoryBytes, 1).unwrap();
+    assert_eq!(
+        input.require_memory(&state, 16),
+        Err(SnapshotError::Invalid)
+    );
     input.finish().unwrap();
     assert_eq!(state.policy(), &policy);
     assert_eq!(state.used(Resource::Jobs), 0);
