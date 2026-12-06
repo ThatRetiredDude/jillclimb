@@ -34,3 +34,14 @@ host_test(
         "//jillclimb/syntax",
     ],
 )
+
+host_test(
+    name = "program_test",
+    size = "small",
+    src = "program_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+        "//jillclimb/bytecode",
+    ],
+)
