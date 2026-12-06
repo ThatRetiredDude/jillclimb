@@ -75,6 +75,9 @@
   default. All I/O, clocks, entropy, module access, scheduling and other
   external or nondeterministic effects require explicit capabilities from
   the embedder. Prevent recursive host re-entry.
+- Redact all frames in the built-in `Error.prototype.stack` getter. Its
+  empty trace on branded errors reveals no host paths or callers and
+  requires no reads of guest-controlled diagnostic properties.
 - `Realm::execute` denies module requests without a loader. Each
   `Realm::execute_module` call links a fresh graph. Module keys index an
   explicit registry of immutable programs and have meaning only within

@@ -7,7 +7,7 @@ use core::pin::pin;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::Heap;
 use intrinsic::{
-    ArrayMethod, AsyncIteratorMethod, Builtin, FunctionMethod, IteratorMethod, Key,
+    ArrayMethod, AsyncIteratorMethod, Builtin, ErrorMethod, FunctionMethod, IteratorMethod, Key,
     ModuleSourceMethod, Role, WellKnownSymbol,
 };
 use policy::{Budget, Fault, Resource};
@@ -102,6 +102,7 @@ enum Next {
     Date(date_builtin::Resume),
     Disposable(disposable_builtin::Resume),
     Error(error_builtin::Resume),
+    ErrorStack(error_stack::Resume),
     HasInstance(instanceof::Resume),
     Intl(intl_dispatch::Resume),
     Iterator(iterator_builtin::Resume),
@@ -281,6 +282,12 @@ where
         return invoke!(Date, date_builtin::begin(host, budget, heap, method, call));
     }
     if let Builtin::Error(method) = builtin {
+        if matches!(method, ErrorMethod::GetStack | ErrorMethod::SetStack) {
+            return invoke!(
+                ErrorStack,
+                error_stack::begin(host, budget, heap, method, call)
+            );
+        }
         return invoke!(
             Error,
             error_builtin::begin(host, budget, heap, method, call)
@@ -395,6 +402,9 @@ where
             Date,
             date_builtin::resume(host, budget, heap, next, call, result)
         ),
+        Next::ErrorStack(next) => {
+            invoke!(output, ErrorStack, next.resume(host, budget, heap, result))
+        }
         Next::Error(next) => invoke!(
             output,
             Error,

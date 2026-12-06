@@ -790,6 +790,8 @@ builtins! {
         }
         ErrorPrototype {
             1109 ToString(0, "toString");
+            1111 GetStack(0, get "stack");
+            1112 SetStack(1, set "stack");
         }
     }
     Promise(PromiseMethod) {

@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/date_builtin",
         "//jillclimb/disposable_builtin",
         "//jillclimb/error_builtin",
+        "//jillclimb/error_stack",
         "//jillclimb/forward",
         "//jillclimb/function_builtin",
         "//jillclimb/heap",
