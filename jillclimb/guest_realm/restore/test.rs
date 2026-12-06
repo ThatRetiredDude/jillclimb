@@ -9,7 +9,7 @@ use host::{Local, run};
 use jillclimb::{
     Atom, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, Policy, Realm, RealmSetup, SnapshotError, SnapshotReader,
-    Value, compile,
+    SnapshotWriter, Value, compile,
 };
 use snapshot_examples::{Encoding, Output};
 
@@ -226,4 +226,91 @@ fn authority_at_admission_and_publication() {
     );
     assert_eq!(other.signals.get(), 2);
     assert_eq!(host.signals.get(), 0);
+}
+
+/// Neither a header nor a parked generator may misstate its owner, even
+/// when the replacement names a real realm created before the generator.
+#[test]
+fn malformed_realm_links() {
+    let policy = Policy::permissive();
+    let host = Services::default();
+    let live = host.start(&policy);
+    let source = r"
+        let a=child(), b=child();
+        let x=a.eval('(function*(){yield globalThis})()');
+        let y=b.eval('(function*(){yield globalThis})()');
+        y.next().value===b
+    ";
+    assert_eq!(eval(&live, source).unwrap(), Value::Boolean(true));
+
+    let mut out = Output::new(Encoding::Fixed);
+    let checkpoint = live.snapshot(&mut out).unwrap();
+    let mut reader = out.input();
+    let mut fields = Vec::new();
+    while let Some(field) = reader.read().unwrap() {
+        fields.push(field);
+    }
+    let [Atom::U32(version), Atom::U8(1), ..] = *fields.as_slice() else {
+        panic!("expected a secondary snapshot");
+    };
+    let mut owners = Vec::new();
+    for (index, record) in fields.windows(6).enumerate() {
+        // Secondary object, owning realm, extensibility, prototype, generator.
+        if let [
+            Atom::U8(91),
+            Atom::U32(_),
+            Atom::U8(1),
+            Atom::U8(1),
+            Atom::U32(_),
+            Atom::U8(40),
+        ] = record
+        {
+            owners.push(index + 1);
+        }
+    }
+    let [first, second] = *owners.as_slice() else {
+        panic!("expected both generator records");
+    };
+    assert_ne!(fields[first], fields[second]);
+
+    for (at, value) in [
+        (0, Atom::U32(version - 1)),
+        (1, Atom::U8(0)),
+        (1, Atom::U8(2)),
+        (first, fields[second]),
+        (second, fields[first]),
+    ] {
+        let mut changed = Output::new(Encoding::Varint);
+        for (index, &field) in fields.iter().enumerate() {
+            changed
+                .write(if index == at { value } else { field })
+                .unwrap();
+        }
+        let result = run(Realm::restore(
+            &host,
+            &policy,
+            &checkpoint,
+            &mut changed.input(),
+        ));
+        if at == 0 {
+            assert!(matches!(result, Err(SnapshotError::Version)));
+        } else {
+            assert!(
+                matches!(result, Err(SnapshotError::Invalid)),
+                "field {at}, error {:?}",
+                result.err()
+            );
+        }
+    }
+    let retry = run(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut out.input(),
+    ))
+    .unwrap();
+    assert_eq!(
+        eval(&retry, "x.next().value===a && y.next().done").unwrap(),
+        Value::Boolean(true)
+    );
 }

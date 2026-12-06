@@ -129,10 +129,14 @@ where
         let ObjectKind::Generator(state) = self.heap.kind(owner)? else {
             return Err(Fault::InvalidState);
         };
+        let callee = cursor.callee.ok_or(Fault::InvalidState)?;
+        // The callable allocates its generator before returning to the
+        // caller. Its public prototype and eventual resumer can be foreign.
         if cursor.generator != Some(owner)
             || cursor.resumer.is_some()
             || cursor.destination.is_some()
-            || cursor.callee.ok_or(Fault::InvalidState)?.index() >= owner.index()
+            || callee.index() >= owner.index()
+            || self.heap.realm_of(callee)? != self.heap.realm_of(owner)?
         {
             return Err(Fault::InvalidState);
         }
