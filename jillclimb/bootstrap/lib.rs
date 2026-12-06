@@ -10,7 +10,7 @@ use intrinsic::{
     ArrayMethod, Builtin, DateMethod, FunctionMethod, Intrinsic, Key, NumberMethod, Role,
     StringMethod, TypedArrayMethod, WellKnownSymbol,
 };
-use policy::{Budget, Fault, Resource};
+use policy::{Budget, Fault, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -163,6 +163,43 @@ const UNSCOPABLES: &[&str] = &[
     "toSpliced",
     "values",
 ];
+
+/// An immutable initial object graph with no guest code or bound capabilities.
+/// Construction has its own budget. Each receiving realm pays for an
+/// independent copy, subject to its current policy and cancellation.
+pub struct Pristine<H: HeapHost> {
+    heap: Heap<H>,
+    fuel: usize,
+}
+
+impl<H: HeapHost> Pristine<H> {
+    pub async fn new(host: &H, policy: &Policy) -> Result<Self, Fault<H::Error>> {
+        let mut budget = Budget::new(policy);
+        let heap = initialize(host, &mut budget).await?;
+        Ok(Self {
+            heap,
+            fuel: budget.used(Resource::Fuel),
+        })
+    }
+
+    /// Copy only the original heap. Never transfer the template's policy.
+    pub async fn instantiate(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<Heap<H>, Fault<H::Error>> {
+        let memory = budget.used(Resource::MemoryBytes);
+        let fuel = budget.used(Resource::Fuel);
+        let heap = self.heap.duplicate(host, budget).await?;
+        // Count at least the work of fresh initialization, even on a cache hit.
+        let result = if let Some(copied) = budget.used(Resource::Fuel).checked_sub(fuel) {
+            budget.charge(host, Resource::Fuel, self.fuel.saturating_sub(copied))
+        } else {
+            Err(Fault::InvalidState)
+        };
+        publish(heap, budget, memory, result)
+    }
+}
 
 // Keys reused throughout installation. Interning each one here avoids repeated
 // searches while defining hundreds of function objects.
@@ -517,6 +554,20 @@ where
         .await?;
     let result =
         Installer::new(host, budget, &mut heap).and_then(|mut installer| installer.populate());
+    publish(heap, budget, before, result)
+}
+
+// Both paths own a private heap after their last await. On synchronous
+// failure, release only those allocations while retaining all charges for work.
+fn publish<H>(
+    heap: Heap<H>,
+    budget: &mut Budget,
+    before: usize,
+    result: Result<(), Fault<H::Error>>,
+) -> Result<Heap<H>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     if let Err(error) = result {
         let reserved = budget
             .used(Resource::MemoryBytes)

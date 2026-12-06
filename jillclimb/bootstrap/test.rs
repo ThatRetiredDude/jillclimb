@@ -2,7 +2,7 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use bootstrap::{guest_error, initialize};
+use bootstrap::{Pristine, guest_error, initialize};
 use call::ErrorKind;
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
@@ -205,4 +205,51 @@ fn failed_initialization() {
     assert_eq!(budget.used(Resource::MemoryBytes), 7);
     assert!(budget.used(Resource::Fuel) > 0);
     assert_eq!(budget.used(Resource::HostOperations), 0);
+}
+
+/// Instantiation keeps guest writes local and charges the same startup cost as a fresh realm.
+#[test]
+fn isolated_copies() {
+    let pristine = ready(Pristine::new(&Local, &Policy::permissive())).unwrap();
+    let policy = Policy::default();
+    let mut fresh = Budget::new(&policy);
+    let _normal = ready(initialize(&Local, &mut fresh)).unwrap();
+    let mut a = Budget::new(&policy);
+    let mut b = Budget::new(&policy);
+    let mut one = ready(pristine.instantiate(&Local, &mut a)).unwrap();
+    for &resource in Resource::ALL {
+        assert_eq!(a.used(resource), fresh.used(resource));
+    }
+    let global = one.intrinsic(Intrinsic::Global).unwrap();
+    let property = key(&one, &mut a, Key::String("JSON"));
+    assert!(one.delete(&Local, &mut a, global, property).unwrap());
+    let two = ready(pristine.instantiate(&Local, &mut b)).unwrap();
+    assert!(one.own(&Local, &mut a, global, property).unwrap().is_none());
+    assert_eq!(
+        object(own(&two, &mut b, Intrinsic::Global, Key::String("JSON"))),
+        two.intrinsic(Intrinsic::Json).unwrap()
+    );
+}
+
+/// A permissive template cannot replace the receiving policy or erase prior work.
+#[test]
+fn template_quotas() {
+    let pristine = ready(Pristine::new(&Local, &Policy::permissive())).unwrap();
+    let mut reference = Budget::new(&Policy::default());
+    let _heap = ready(pristine.instantiate(&Local, &mut reference)).unwrap();
+    for resource in [Resource::MemoryBytes, Resource::Fuel] {
+        let cost = reference.used(resource);
+        let mut policy = Policy::permissive();
+        policy.set(resource, Limit::Finite(cost));
+        let mut exact = Budget::new(&policy);
+        let _exact_heap = ready(pristine.instantiate(&Local, &mut exact)).unwrap();
+        let mut short = Budget::new(&policy);
+        short.charge(&Local, resource, 1).unwrap();
+        let original_memory = short.used(Resource::MemoryBytes);
+        assert!(
+            matches!(ready(pristine.instantiate(&Local, &mut short)),Err(Fault::Exhausted(which)) if which==resource)
+        );
+        assert_eq!(short.used(Resource::MemoryBytes), original_memory);
+        assert_eq!(short.used(Resource::HostOperations), 0);
+    }
 }
