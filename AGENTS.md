@@ -30,7 +30,12 @@
   native stack. Avoid speculative optimizations.
 - Expose compilation and async execution as separate entry points. Use
   typed instructions and operands. Make verified programs immutable and
-  reusable across runtimes. Verify imported bytecode before execution.
+  reusable across runtimes. Keep realm state, linking, capabilities and mutable
+  caches out of compiled programs. Verify imported bytecode within the caller's
+  limits before exposing an executable value. Bind compatibility to the exact
+  source, compilation options, script or module goal and bytecode version.
+  Structural verification cannot prove that instructions implement a source.
+  The embedder must control cache provenance.
 - Use only core in the interpreter. Obtain storage through fallible runtime
   operations specific to its purpose, such as providing a bytecode buffer or
   allocating a JS object. Use host-defined buffers and handles. Do not expose
@@ -46,11 +51,15 @@
   external or nondeterministic effects require explicit capabilities from
   the embedder. Prevent recursive host re-entry.
 - Make every resource quota configurable. Use finite defaults and offer a
-  permissive preset that disables optional quotas. Keep capability checks,
+  permissive preset that disables all optional quotas. Each limit has explicit
+  units and scope. Zero is a real limit and unlimited is a separate choice.
+  Unlimited execution can run forever or exhaust process resources. Keep
+  representation bounds, verification, build-time stack checks, capability checks,
   cancellation and fallible storage in both modes. Exhaustion must stop
   execution and be uncatchable by guest code. Account for work, memory,
   guest call depth and jobs across compilation, execution, suspension and
-  restore.
+  restore. Cache reuse, suspension and snapshots must never raise the host's
+  limits or replenish a depleted budget.
 - Use bounded explicit stacks. Eliminate recursion throughout the interpreter,
   including mutual calls, traversal and destruction.
 - Design for panic freedom. Allocate fallibly and reserve wrapping arithmetic
