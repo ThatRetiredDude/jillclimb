@@ -6,6 +6,7 @@
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::{Text, to_number};
 use date::{Time, full_year};
+use date_locale::Mode;
 use date_string::{Format, FormatError, MAX_UNITS, parse};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{DateMethod, Intrinsic};
@@ -21,7 +22,7 @@ enum DateOperation {
     Get(fn(Time) -> f64),
     Set(Setter),
     Format(Format),
-    Locale,
+    Locale(Mode),
 }
 
 #[derive(Clone, Copy)]
@@ -199,9 +200,9 @@ where
         DateMethod::ToUtcString => DateOperation::Format(Format::Utc),
         DateMethod::ToDateString => DateOperation::Format(Format::Date),
         DateMethod::ToTimeString => DateOperation::Format(Format::Time),
-        DateMethod::ToLocaleString
-        | DateMethod::ToLocaleDateString
-        | DateMethod::ToLocaleTimeString => DateOperation::Locale,
+        DateMethod::ToLocaleString => DateOperation::Locale(Mode::Both),
+        DateMethod::ToLocaleDateString => DateOperation::Locale(Mode::Date),
+        DateMethod::ToLocaleTimeString => DateOperation::Locale(Mode::Time),
     };
     let Value::Object(id) = call.receiver else {
         return Ok(TYPE_ERROR);
@@ -218,14 +219,39 @@ where
         }
         DateOperation::Set(setter) => return setter.apply(host, budget, heap, id, time, call.args),
         DateOperation::Format(format) => format,
-        DateOperation::Locale if time.is_none() => Format::Local,
-        // TODO(anp) Delegate valid dates to Intl.DateTimeFormat.
-        DateOperation::Locale => return Err(Fault::Unsupported),
+        DateOperation::Locale(mode) => {
+            // Invalid dates return without reading either argument.
+            if let Some(time) = time {
+                return locale_string(host, budget, heap, time, mode, call).await;
+            }
+            Format::Local
+        }
     };
     render(host, budget, heap, format, time).await
 }
 
-async fn now<H>(host: &H, budget: &mut Budget) -> Result<Time, Fault<H::Error>>
+async fn locale_string<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    time: Time,
+    mode: Mode,
+    call: Call<'_>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let resolved =
+        match date_locale::resolve(host, budget, heap, call.arg(0), call.arg(1), mode).await? {
+            Ok(resolved) => resolved,
+            Err(error) => return Ok(BuiltinStep::Error(error)),
+        };
+    let text = date_locale::format(host, budget, heap, time, resolved.options).await?;
+    Ok(BuiltinStep::Return(Value::String(text)))
+}
+
+/// Read the original clock service, including for Intl date formatting.
+pub async fn now<H>(host: &H, budget: &mut Budget) -> Result<Time, Fault<H::Error>>
 where
     H: Host,
 {

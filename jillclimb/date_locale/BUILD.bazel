@@ -1,0 +1,21 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "date_locale",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/call",
+        "//jillclimb/coerce",
+        "//jillclimb/date",
+        "//jillclimb/date_pattern",
+        "//jillclimb/date_style",
+        "//jillclimb/heap",
+        "//jillclimb/language_tag",
+        "//jillclimb/locale_list",
+        "//jillclimb/policy",
+        "//jillclimb/to_object",
+        "//jillclimb/utf16",
+        "//jillclimb/value",
+    ],
+)

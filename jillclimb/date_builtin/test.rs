@@ -7,11 +7,11 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use call::{BuiltinStep, Call, ErrorKind};
-use heap::{Heap, HeapHost};
+use heap::{Heap, HeapHost, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{DateMethod, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
-use property::Kind;
+use property::{Descriptor, Kind};
 use value::{PropertyKey, Value};
 
 struct Realm {
@@ -60,6 +60,32 @@ impl Realm {
             panic!("expected numeric result");
         };
         n
+    }
+
+    fn options(&mut self, fields: &[(&str, Value)]) -> Value {
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, 0)).unwrap();
+        let object = self
+            .heap
+            .create_object(&Local, &mut self.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        for &(name, value) in fields {
+            let Value::String(key) = self.string(name) else {
+                panic!("expected key");
+            };
+            ready(self.heap.reserve(&Local, &mut self.budget, 1, 0)).unwrap();
+            assert!(
+                self.heap
+                    .define(
+                        &Local,
+                        &mut self.budget,
+                        object,
+                        PropertyKey::String(key),
+                        Descriptor::data(value).into()
+                    )
+                    .unwrap()
+            );
+        }
+        Value::Object(object)
     }
 
     fn string(&mut self, text: &str) -> Value {
@@ -491,4 +517,118 @@ fn setter_clips_after_balancing() {
         BuiltinStep::Return(Value::Number(-62_167_219_200_000.0))
     );
     assert_eq!(realm.read(DateMethod::GetUtcFullYear, date), 0.0);
+}
+
+/// Explicit options override supported English locale extensions and the
+/// default UTC zone. Date and time methods choose different defaults.
+#[test]
+fn locale_fields() {
+    let mut realm = Realm::new();
+    let date = realm.create(&[Value::Number(0.0)]);
+    let tag = realm.string("en-US-u-ca-iso8601-hc-h23-nu-latn");
+    for (method, expected) in [
+        (DateMethod::ToLocaleDateString, "1970-01-01"),
+        (DateMethod::ToLocaleTimeString, "00:00:00"),
+        (DateMethod::ToLocaleString, "1970-01-01, 00:00:00"),
+    ] {
+        let expected = realm.string(expected);
+        assert_eq!(
+            realm.call(method, date, &[tag]),
+            BuiltinStep::Return(expected)
+        );
+    }
+    let offset = realm.string("-01");
+    let gregory = realm.string("gregory");
+    let options = realm.options(&[
+        ("timeZone", offset),
+        ("calendar", gregory),
+        ("hour12", Value::Boolean(true)),
+    ]);
+    let expected = realm.string("12/31/1969, 11:00:00 PM");
+    assert_eq!(
+        realm.call(DateMethod::ToLocaleString, date, &[tag, options]),
+        BuiltinStep::Return(expected)
+    );
+}
+
+/// Invalid dates short-circuit option reading. Valid dates reject malformed
+/// values and conflicting styles, including otherwise ignored hour cycles.
+#[test]
+fn locale_errors() {
+    let mut realm = Realm::new();
+    let invalid = realm.create(&[Value::Undefined]);
+    let text = realm.string("Invalid Date");
+    assert_eq!(
+        realm.call(
+            DateMethod::ToLocaleString,
+            invalid,
+            &[Value::Null, Value::Null]
+        ),
+        BuiltinStep::Return(text)
+    );
+    let date = realm.create(&[Value::Number(0.0)]);
+    for (name, value) in [
+        ("calendar", "x"),
+        ("hourCycle", "H23"),
+        ("timeZone", "+00:00:00"),
+        ("numberingSystem", ""),
+        ("month", "compact"),
+        ("fractionalSecondDigits", "3.1"),
+        ("formatMatcher", "lookup"),
+    ] {
+        let value = realm.string(value);
+        let options = realm.options(&[("hour12", Value::Boolean(true)), (name, value)]);
+        assert_eq!(
+            realm.call(
+                DateMethod::ToLocaleString,
+                date,
+                &[Value::Undefined, options]
+            ),
+            BuiltinStep::Error(ErrorKind::Range)
+        );
+    }
+    let style = realm.string("long");
+    let options = realm.options(&[("dateStyle", style)]);
+    assert_eq!(
+        realm.call(
+            DateMethod::ToLocaleTimeString,
+            date,
+            &[Value::Undefined, options]
+        ),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    let options = realm.options(&[("dateStyle", style), ("month", style)]);
+    assert_eq!(
+        realm.call(
+            DateMethod::ToLocaleString,
+            date,
+            &[Value::Undefined, options]
+        ),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+}
+
+/// Sparse locale selection, canonicalization, option parsing and rendering
+/// must compose on a small native stack.
+#[test]
+fn locale_stack() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let mut realm = Realm::new();
+            let date = realm.create(&[Value::Number(0.0)]);
+            let fr = realm.string("fr");
+            let en = realm.string("EN-u-Nu-Latn-Hc-H23");
+            let locales = realm.options(&[("length", Value::Number(4.0)), ("0", fr), ("3", en)]);
+            let zone = realm.string("+0530");
+            let options = realm.options(&[("timeZone", zone)]);
+            let expected = realm.string("05:30:00");
+            assert_eq!(
+                realm.call(DateMethod::ToLocaleTimeString, date, &[locales, options]),
+                BuiltinStep::Return(expected)
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
