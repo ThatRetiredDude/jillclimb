@@ -169,9 +169,6 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                     {
                         BindingKind::EvalVar
                     }
-                    Declaration::GlobalFunction | Declaration::LegacyVar => {
-                        return Err(Fault::InvalidState);
-                    }
                     Declaration::Var | Declaration::Let => BindingKind::Mutable,
                     Declaration::Const => BindingKind::Immutable,
                     Declaration::BodyVarCopy | Declaration::BodyVarShared => {
@@ -185,7 +182,9 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                     }
                     Declaration::FunctionName if !global => BindingKind::FunctionName,
                     Declaration::PrivateName if !global => return Err(Fault::Unsupported),
-                    Declaration::FunctionName | Declaration::PrivateName => return Err(Fault::InvalidState),
+                    Declaration::GlobalFunction | Declaration::LegacyVar | Declaration::FunctionName | Declaration::PrivateName => {
+                        return Err(Fault::InvalidState);
+                    }
                     _ => return Err(Fault::Unsupported),
                 };
                 let value = vars.then_some(Value::Undefined);
