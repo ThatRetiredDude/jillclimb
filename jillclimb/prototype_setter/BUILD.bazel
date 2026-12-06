@@ -1,0 +1,19 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "prototype_setter",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/call",
+        "//jillclimb/coerce",
+        "//jillclimb/descriptor_value",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/key_list",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/proxy_trap",
+        "//jillclimb/value",
+    ],
+)

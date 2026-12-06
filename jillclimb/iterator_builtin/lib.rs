@@ -4,16 +4,14 @@
 
 use core::pin::pin;
 
-use access_vm::Action;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{Intrinsic, IteratorMethod, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, IteratorMethod};
 use policy::{Budget, Fault, Resource};
 use to_object::Prototype;
-use value::{ObjectId, PropertyKey, Value};
+use value::{ObjectId, Value};
 
 const TYPE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
-const UNDEFINED: Step = Step::Complete(BuiltinStep::Return(Value::Undefined));
 type Step = CallStep<Resume>;
 
 #[derive(Clone, Copy, Debug)]
@@ -22,7 +20,7 @@ pub struct Resume(Next);
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Prototype,
-    Write(access_vm::Resume),
+    Write(prototype_setter::Resume),
     Wrap(iterator_wrap::Resume),
     Visit(iterator_visit::Resume),
     Lazy(iterator_lazy::Resume),
@@ -99,7 +97,15 @@ where
         method,
         IteratorMethod::SetConstructor | IteratorMethod::SetToStringTag
     ) {
-        return pin!(set(host, budget, heap, method, call)).await;
+        let step = pin!(prototype_setter::begin(
+            host,
+            budget,
+            heap,
+            Builtin::Iterator(method),
+            call
+        ))
+        .await?;
+        return Ok(step.map_resume(|r| Resume(Next::Write(r))));
     }
     let value = if method == IteratorMethod::GetConstructor {
         Value::Object(heap.intrinsic(Intrinsic::Iterator)?)
@@ -133,8 +139,8 @@ where
             Ok(step.map_resume(|r| Resume(Next::Visit(r))))
         }
         Next::Write(next) => {
-            let step = pin!(access_vm::resume_resolved(host, budget, heap, next, result)).await?;
-            Ok(written(step))
+            let step = pin!(next.resume(host, budget, heap, result)).await?;
+            Ok(step.map_resume(|r| Resume(Next::Write(r))))
         }
         Next::Wrap(next) => {
             let step = pin!(next.resume(host, budget, heap, result)).await?;
@@ -163,56 +169,4 @@ where
     pin!(heap.reserve(host, budget, 1, 0)).await?;
     let id = heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
     Ok(Step::Complete(BuiltinStep::Return(Value::Object(id))))
-}
-
-/// `SetterThatIgnoresPrototypeProperties` checks the receiver's own
-/// descriptor first. Define a new property or perform a strict set.
-async fn set<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    method: IteratorMethod,
-    call: Call<'_>,
-) -> Result<Step, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let Value::Object(id) = call.receiver else {
-        return Ok(TYPE_ERROR);
-    };
-    if id == heap.intrinsic(Intrinsic::IteratorPrototype)? {
-        return Ok(TYPE_ERROR);
-    }
-    let key = if method == IteratorMethod::SetConstructor {
-        PropertyKey::String(pin!(coerce::ascii_string(host, budget, heap, b"constructor")).await?)
-    } else {
-        PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToStringTag)?)
-    };
-    let value = call.arg(0);
-    let action = if heap.own(host, budget, id, key)?.is_none() {
-        Action::Define(value)
-    } else {
-        Action::Set {
-            value,
-            strict: true,
-        }
-    };
-    let step = pin!(access_vm::resolved(
-        host,
-        budget,
-        heap,
-        call.receiver,
-        key,
-        action
-    ))
-    .await?;
-    Ok(written(step))
-}
-
-fn written(step: CallStep<access_vm::Resume>) -> Step {
-    if let CallStep::Complete(BuiltinStep::Return(_)) = step {
-        UNDEFINED
-    } else {
-        step.map_resume(|r| Resume(Next::Write(r)))
-    }
 }
