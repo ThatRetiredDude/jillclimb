@@ -563,6 +563,31 @@ fn escaped_element_forwards_result_once() {
     );
 }
 
+/// The final `any` rejection and either final `allSettled` callback
+/// return the result of calling the capability, including its object identity.
+#[test]
+fn escaped_settlement_returns_the_capability_result() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let seen = eval(
+        &realm,
+        r#"
+        let yes, no;
+        const resolved = {}, rejected = {};
+        function C(executor) { executor(() => resolved, () => rejected); }
+        C.resolve = () => ({then(a,b){ yes=a; no=b; }});
+        Promise.any.call(C,[0]);
+        const a = no(1);
+        Promise.allSettled.call(C,[0]);
+        const b = yes(2);
+        Promise.allSettled.call(C,[0]);
+        const c = no(3);
+        a === rejected && b === resolved && c === resolved && yes(4) === undefined;
+    "#,
+    );
+    assert_eq!(seen, Value::Boolean(true));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
 /// Both encodings preserve partially filled collections, queued cleanup
 /// thunks, shared values and the exact work spent by the remaining jobs.
 #[test]
