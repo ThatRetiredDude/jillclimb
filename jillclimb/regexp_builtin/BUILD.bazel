@@ -34,3 +34,13 @@ host_test(
         "//jillclimb/value",
     ],
 )
+
+host_test(
+    name = "script_test",
+    size = "small",
+    src = "script.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
