@@ -134,3 +134,25 @@ fn nested_calls() {
         .join()
         .unwrap();
 }
+
+/// Generic replacement reads flags once and advances by a full code point
+/// for an empty match with Unicode sets, even when unicode is false.
+#[test]
+fn unicode_sets_advance() {
+    check(
+        r#"
+        let flagsReads = 0, first = true;
+        const re = {
+            global: true, unicode: false,
+            get flags() { flagsReads++; return "gv"; },
+            exec() {
+                if (!first) return null;
+                first = false;
+                return { 0: "", index: 0 };
+            }
+        };
+        const out = RegExp.prototype[Symbol.replace].call(re, "🐛", "x");
+        flagsReads === 1 && re.lastIndex === 2 && out === "x🐛"
+    "#,
+    );
+}
