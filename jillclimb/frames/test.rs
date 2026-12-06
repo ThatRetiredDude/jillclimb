@@ -434,3 +434,146 @@ fn park_and_resume() {
     drop(stack);
     clean(&host, &budget);
 }
+
+/// Native work windows preserve argument aliases and depth. A reused
+/// window never exposes a previous invocation's values.
+#[test]
+fn prepare_native_registers() {
+    let host = TestHost::default();
+    let mut limits = Policy::default();
+    limits.set(Resource::Frames, Limit::Finite(2));
+    let mut budget = Budget::new(&limits);
+    let mut stack = Stack::new(&mut budget);
+    assert!(matches!(
+        ready(stack.prepare(&host, 1)),
+        Err(Fault::InvalidState)
+    ));
+    ready(stack.push(&host, 1, 1, NONE)).unwrap();
+    stack.top().unwrap().registers[0] = Value::Null;
+    for _ in 0..2 {
+        ready(stack.push(&host, 2, 0, Arguments::Registers { first: 0, count: 1 })).unwrap();
+        ready(stack.prepare(&host, 3)).unwrap();
+        let top = stack.top().unwrap();
+        assert_eq!(top.arguments, [Value::Null]);
+        assert_eq!(top.registers, [Value::Undefined; 3]);
+        assert_eq!(top.budget.used(Resource::Frames), 2);
+        top.registers.fill(Value::Number(42.0));
+        assert!(matches!(
+            ready(stack.prepare(&host, 1)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(stack.pop().unwrap(), 2);
+        assert_eq!(stack.top().unwrap().registers, [Value::Null]);
+    }
+    drop(stack);
+    clean(&host, &budget);
+}
+
+/// A refused, malformed or dropped work request preserves the active
+/// frame and its memory charge. Retry is safe under either policy.
+#[test]
+fn retry_native_work() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut stack = Stack::new(&mut budget);
+        ready(stack.push(&host, 1, 0, Arguments::Values(&[Value::Boolean(true)]))).unwrap();
+        for failure in [
+            Failure::Refuse,
+            Failure::Short,
+            Failure::Long,
+            Failure::Pending,
+        ] {
+            host.inject.set(Some((Request::Registers, failure)));
+            {
+                let mut prepare = pin!(stack.prepare(&host, 5));
+                let result = prepare
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()));
+                match failure {
+                    Failure::Refuse => assert!(matches!(result, Poll::Ready(Err(Fault::Host(_))))),
+                    Failure::Short | Failure::Long => {
+                        assert!(matches!(result, Poll::Ready(Err(Fault::Capacity))))
+                    }
+                    Failure::Pending => assert!(result.is_pending()),
+                }
+            }
+            let top = stack.top().unwrap();
+            assert_eq!(*top.context, 1);
+            assert!(top.registers.is_empty());
+            assert_eq!(top.arguments, [Value::Boolean(true)]);
+            assert_eq!(top.budget.used(Resource::MemoryBytes), size_of::<Value>());
+            assert_eq!(top.budget.used(Resource::Frames), 1);
+            assert_eq!(top.budget.used(Resource::HostOperations), 0);
+            assert_eq!(host.live.get(), 1);
+        }
+        host.inject.set(None);
+        ready(stack.prepare(&host, 5)).unwrap();
+        assert_eq!(stack.top().unwrap().registers, [Value::Undefined; 5]);
+        drop(stack);
+        clean(&host, &budget);
+    }
+}
+
+/// Growth charges both old and replacement storage. Exact capacity
+/// wins over doubling at the boundary without charging another frame.
+#[test]
+fn native_work_peak_capacity() {
+    for slots in [4, 5] {
+        let host = TestHost::default();
+        let mut policy = Policy::permissive();
+        policy.set(
+            Resource::MemoryBytes,
+            Limit::Finite(slots * size_of::<Value>()),
+        );
+        let mut budget = Budget::new(&policy);
+        let mut stack = Stack::new(&mut budget);
+        ready(stack.push(&host, 1, 0, Arguments::Values(&[Value::Null; 2]))).unwrap();
+        let result = ready(stack.prepare(&host, 1));
+        if slots == 5 {
+            result.unwrap();
+            assert_eq!(
+                stack.budget().used(Resource::MemoryBytes),
+                3 * size_of::<Value>()
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(Fault::Exhausted(Resource::MemoryBytes))
+            ));
+            assert!(stack.top().unwrap().registers.is_empty());
+        }
+        drop(stack);
+        clean(&host, &budget);
+    }
+}
+
+/// Cancellation while acquiring work registers latches even without
+/// quotas. No part of the requested register window becomes active.
+#[test]
+fn cancelled_native_work() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut stack = Stack::new(&mut budget);
+    ready(stack.push(&host, 1, 0, NONE)).unwrap();
+    host.inject
+        .set(Some((Request::Registers, Failure::Pending)));
+    {
+        let mut prepare = pin!(stack.prepare(&host, 4));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(prepare.as_mut().poll(&mut cx).is_pending());
+        host.cancelled.set(true);
+        assert!(matches!(
+            prepare.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Fault::Cancelled))
+        ));
+    }
+    host.cancelled.set(false);
+    assert!(matches!(
+        ready(stack.prepare(&host, 0)),
+        Err(Fault::Cancelled)
+    ));
+    assert!(stack.top().unwrap().registers.is_empty());
+    drop(stack);
+    clean(&host, &budget);
+}

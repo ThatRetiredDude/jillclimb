@@ -89,11 +89,7 @@ where
                     budget.check(host)?;
                     *dst = *src;
                 }
-                for register in registers {
-                    budget.check(host)?;
-                    *register = Value::Undefined;
-                }
-                budget.check(host)?;
+                Self::initialize(host, budget, registers)?;
                 budget.release(Resource::MemoryBytes, refund)
             },
         )
@@ -213,6 +209,49 @@ where
         self.active = next;
         self.depth = depth;
         Ok(())
+    }
+
+    /// Prepare a native operation's work window once its size is known.
+    /// Call depth, arguments and suspended frames remain unchanged.
+    pub async fn prepare(&mut self, host: &H, registers: usize) -> Result<(), Fault<H::Error>> {
+        self.budget.check(host)?;
+        let start = self.active.end;
+        if self.active.context.is_none() || start != self.active.start {
+            return Err(Fault::InvalidState);
+        }
+        let end = start.checked_add(registers).ok_or(Fault::Overflow)?;
+        self.budget.charge(host, Resource::Fuel, registers)?;
+        let capacity = self
+            .budget
+            .growth::<Value, _>(self.values.capacity, end, usize::MAX)?;
+        let (mut values, mut charge) =
+            pin!(
+                self.values
+                    .prepare(host, self.budget, start, capacity, |n| host.registers(n))
+            )
+            .await?;
+        let buffer = values.as_mut().unwrap_or(&mut self.values).slots_mut()?;
+        let window = buffer.get_mut(start..end).ok_or(Fault::Capacity)?;
+        Self::initialize(host, &mut charge, window)?;
+        if let Some(values) = values {
+            charge.release(Resource::MemoryBytes, self.values.bytes)?;
+            self.values = values;
+        }
+        charge.keep();
+        self.active.end = end;
+        Ok(())
+    }
+
+    fn initialize(
+        host: &H,
+        budget: &mut Budget,
+        registers: &mut [Value],
+    ) -> Result<(), Fault<H::Error>> {
+        for register in registers {
+            budget.check(host)?;
+            *register = Value::Undefined;
+        }
+        budget.check(host)
     }
 
     /// Borrow only this frame's registers and read-only arguments.
