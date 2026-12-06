@@ -24,6 +24,7 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
+        "//jillclimb/number_builtin",
         "//jillclimb/operand",
         "//jillclimb/policy",
         "//jillclimb/programs",

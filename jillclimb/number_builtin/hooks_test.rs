@@ -1,0 +1,138 @@
+//! Observable numeric conversions through the public embedding API.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::thread;
+
+use host::{Local, run};
+use jillclimb::{
+    CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Pristine, Realm, Resource,
+    Value, compile,
+};
+
+/// Explicit conversion rounds to nearest binary64, including ties and
+/// overflow. Numeric predicates distinguish coercing and static methods.
+#[test]
+fn constructor_and_predicates() {
+    let policy = Policy::default();
+    let pristine = run(Pristine::new(&Local, &policy)).unwrap();
+    for source in [
+        "Number() === 0 && Number.isNaN(Number(undefined))",
+        "Number(9007199254740993n) === 9007199254740992",
+        "Number(-9007199254740995n) === -9007199254740996",
+        "Number(1n << 1024n) === Infinity",
+        "var a = {valueOf: function () { return 42n; }}; new Number(a).valueOf() === 42",
+        "var a = {valueOf: function () { throw 42; }}; \
+         !Number.isFinite(a) && !Number.isNaN(a) && !Number.isInteger(a) && !Number.isSafeInteger(a)",
+        "var a = {valueOf: function () { return '0x2a'; }}; isFinite(a) && !isNaN(a)",
+        "try { Number({valueOf: function () { throw 12n; }}) } catch (e) { e === 12n }",
+    ] {
+        let realm = Realm::from_template(&Local, &policy, &pristine);
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy))
+            .unwrap_or_else(|error| panic!("{source} failed to compile: {error}"));
+        assert_eq!(
+            run(realm.execute(&program)).unwrap(),
+            Value::Boolean(true),
+            "{source}"
+        );
+    }
+}
+
+/// A parser obtains the text primitive before converting the radix.
+/// A throwing or Symbol-valued text conversion must skip the radix.
+#[test]
+fn parser_order() {
+    let policy = Policy::default();
+    let pristine = run(Pristine::new(&Local, &policy)).unwrap();
+    for source in [
+        "parseInt(123n, 2) === 1 && Number.parseInt(-123n, 16) === -291",
+        "parseInt(9007199254740995n) === 9007199254740996",
+        "parseFloat({toString: function () { return -9007199254740993n; }}) === -9007199254740992",
+        "var log = 0; var a = {toString: function () { log = 1; return 122n; }}; \
+         var b = {valueOf: function () { log = log * 10 + 2; return 3; }}; \
+         parseInt(a, b) === 17 && log === 12",
+        "var log = 0; var b = {valueOf: function () { log = 1; return 10; }}; \
+         try { parseInt(Symbol(), b) } catch (e) { log === 0 && e instanceof TypeError }",
+        "var log = 0; var a = {toString: function () { throw 23; }}; \
+         var b = {valueOf: function () { log = 1; return 16; }}; \
+         try { parseInt(a, b) } catch (e) { log === 0 && e === 23 }",
+        "var log = ''; var a = {}; a[Symbol.toPrimitive] = function (hint) { log += hint; return 12n; }; \
+         var b = {}; b[Symbol.toPrimitive] = function (hint) { log += hint; return 16; }; \
+         parseInt(a, b) === 18 && log === 'stringnumber'",
+    ] {
+        let realm = Realm::from_template(&Local, &policy, &pristine);
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy))
+            .unwrap_or_else(|error| panic!("{source} failed to compile: {error}"));
+        assert_eq!(
+            run(realm.execute(&program)).unwrap(),
+            Value::Boolean(true),
+            "{source}"
+        );
+    }
+}
+
+/// Only explicit Number conversion accepts an integer. Format methods
+/// validate the receiver first and keep an object-supplied count present.
+#[test]
+fn number_errors() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    for (source, kind) in [
+        ("isFinite(1n)", ErrorKind::Type),
+        (
+            "isNaN({valueOf: function () { return 1n; }})",
+            ErrorKind::Type,
+        ),
+        ("Number(Symbol())", ErrorKind::Type),
+        ("parseInt(123n, 16n)", ErrorKind::Type),
+        (
+            "(42).toFixed({valueOf: function () { return 1n; }})",
+            ErrorKind::Type,
+        ),
+        (
+            "(42).toString({valueOf: function () { return undefined; }})",
+            ErrorKind::Range,
+        ),
+        (
+            "(42).toPrecision({valueOf: function () { return undefined; }})",
+            ErrorKind::Range,
+        ),
+        (
+            "Number.prototype.toFixed.call(null, {valueOf: function () { throw 23; }})",
+            ErrorKind::Type,
+        ),
+    ] {
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        let Err(ExecutionError::Exception(reason)) = run(realm.execute(&program)) else {
+            panic!("{source} did not throw");
+        };
+        assert_eq!(realm.error_kind(reason).unwrap(), Some(kind), "{source}");
+    }
+}
+
+/// Each nested Number call and conversion hook consumes a guest frame.
+/// Quota failure bypasses guest handlers on a fixed small native stack.
+#[test]
+fn nested_conversions() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = "var i = 120; var a = { valueOf: function () { \
+                      i -= 1; if (i === 0) return 1n; return Number(a) + 1; } }; \
+                      try { Number(a) } catch (e) { 0 }";
+            let mut policy = Policy::permissive();
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            policy.set(Resource::Frames, Limit::Finite(241));
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(120.0));
+            policy.set(Resource::Frames, Limit::Finite(240));
+            let realm = Realm::new(&Local, &policy);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -65,6 +65,7 @@ pub enum Resume {
         prepared: bool,
     },
     Forward(vm_forward::Resume),
+    Number(number_builtin::Resume),
     BigInt(bigint_builtin::Resume),
     Operand(operand::Resume),
     Property(access_vm::Resume),
@@ -419,6 +420,13 @@ where
             ))
             .await?;
             output = Ok(CallStep::Complete(done));
+        } else if let ObjectKind::Builtin(Builtin::Number(method)) = kind {
+            builtin::check_call(host, view.budget, self.heap, call)?;
+            invoke!(
+                output,
+                Resume::Number,
+                number_builtin::begin(host, view.budget, self.heap, self.integers, method, call)
+            );
         } else if let ObjectKind::Builtin(Builtin::BigInt(method)) = kind {
             invoke!(
                 output,
@@ -525,6 +533,11 @@ where
                     result,
                     constructor_check(host, self.programs)
                 )
+            ),
+            Resume::Number(next) => invoke!(
+                output,
+                Resume::Number,
+                number_builtin::resume(host, view.budget, self.heap, self.integers, next, result)
             ),
             Resume::BigInt(next) => invoke!(
                 output,
