@@ -662,6 +662,149 @@ fn module_declarations() {
     );
 }
 
+/// Default and named bindings, arbitrary module names and attributes keep
+/// distinct source spans, even for shorthand specifiers.
+#[test]
+fn import_entries() {
+    let source = r#"import a, {"x y" as b, c,} from "local" with { type: "json", };"#;
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let tree = run(parse(&host, &mut budget, source, true, false)).unwrap();
+    let tokens: Vec<_> = tree
+        .nodes()
+        .unwrap()
+        .iter()
+        .map(|node| (node.kind, node.token.text(source).unwrap()))
+        .collect();
+    assert_eq!(
+        tokens,
+        [
+            (Kind::BindingIdentifier, "a"),
+            (Kind::BindingIdentifier, "b"),
+            (Kind::NamedImport, r#""x y""#),
+            (Kind::BindingIdentifier, "c"),
+            (Kind::NamedImport, "c"),
+            (Kind::String, r#""local""#),
+            (Kind::String, r#""json""#),
+            (Kind::ImportAttribute, "type"),
+            (Kind::Import, ""),
+            (Kind::Module, ""),
+        ]
+    );
+}
+
+/// The surrounding grammar and line breaks determine which clauses and
+/// declarations form a module item. Static imports are top-level only.
+#[test]
+fn module_items() {
+    scope_cases(
+        true,
+        &[
+            (
+                true,
+                "import 'a'\nimport b, * as ns from 'b'\nexport {}\nexport {default as d}\nfrom 'c'\nwith {}\nexport * as '' from 'd'",
+            ),
+            (true, "export default function () {}"),
+            (true, "export default async function* () {}"),
+            (true, "export default class {}"),
+            (true, "export default async\nfunction f() {}"),
+            (true, "export var a = 1;"),
+            (false, "{import 'm'}"),
+            (false, "function f() { export {} }"),
+            (false, "import { 'name' } from 'm'"),
+            (false, "import a, b from 'm'"),
+            (false, "import *, {x} from 'm'"),
+            (false, "import x from m"),
+            (false, "import {}"),
+            (false, "import {x y} from 'm'"),
+            (false, "import 'm' with {a: true}"),
+            (false, "const x = 1; export {'x'};"),
+            (false, "const x = 1; export {'x' as y};"),
+            (false, "const a = 1; export {a} with {type: 'json'}"),
+            (false, "export *;"),
+            (false, "export using x = resource;"),
+            (false, "export await using x = resource;"),
+            (false, "export async\nfunction f() {}"),
+            (false, "export {x,,} from 'm'"),
+            (false, "export * as 42 from 'm'"),
+            (false, r"export {x as '\01'} from 'm'"),
+            (false, r"import x fr\u006fm 'm'"),
+        ],
+    );
+    scope_cases(false, &[(false, "export {};"), (false, "import 'm';")]);
+}
+
+/// Export names compare after decoding and must be well-formed Unicode.
+/// Each attribute clause has a separate set of string keys.
+#[test]
+fn module_names() {
+    scope_cases(
+        true,
+        &[
+            (
+                true,
+                r"import {'\ud83d\udc08' as x} from '\ud800' with {'\ud800': '\udfff'}",
+            ),
+            (
+                true,
+                "import 'm' with {type:'json'}; export {x as type} from 'm' with {type:'json'}",
+            ),
+            (true, "export {x as Aa, x as BB, y as x} from 'm'"),
+            (false, r"import {'\ud800' as x} from 'm'"),
+            (false, r"export {'\udccc' as x} from 'm'"),
+            (false, r"export * as '\ud800\ud800' from 'm'"),
+            (false, r"export {x as '\ud801'} from 'm'"),
+            (false, r"export {x as '\u{d800}'} from 'm'"),
+            (false, r"export * as '\x78' from 'm'; export {x} from 'n'"),
+            (
+                false,
+                r"export {a as '\u{1f408}', b as '\ud83d\udc08'} from 'm'",
+            ),
+            (false, r"export {x as '', y as ''} from 'm'"),
+            (false, r"import 'm' with {ty\u0070e: 'x', 'type': 'y'}"),
+            (false, r"export * from 'm' with {a:'x', '\u0061':'y'}"),
+            (
+                false,
+                r"export default 0; export {a as 'def\u0061ult'} from 'm'",
+            ),
+        ],
+    );
+}
+
+/// Even exhaustion at the final work unit releases the entire parse, and
+/// two deliberately colliding exported names remain distinct on retry.
+#[test]
+fn module_work() {
+    let source = "export {Aa, BB} from 'm'";
+    let host = Storage::default();
+    let mut policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    run(parse(&host, &mut budget, source, true, false)).unwrap();
+    let work = budget.used(Resource::ParseWork);
+    for limit in 0..work {
+        policy.set(Resource::ParseWork, Limit::Finite(limit));
+        let mut budget = Budget::new(&policy);
+        assert!(matches!(
+            run(parse(&host, &mut budget, source, true, false)),
+            Err(ParseError::Fault(Fault::Exhausted(Resource::ParseWork)))
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+    policy.set(Resource::ParseWork, Limit::Finite(work));
+    run(parse(&host, &mut Budget::new(&policy), source, true, false)).unwrap();
+    host.cancelled.set(true);
+    assert!(matches!(
+        run(parse(
+            &host,
+            &mut Budget::new(&Policy::permissive()),
+            source,
+            true,
+            false
+        )),
+        Err(ParseError::Fault(Fault::Cancelled))
+    ));
+}
+
 /// Source, work, live memory and host requests have independent inclusive
 /// limits. Exhaustion is a terminal fault even under an otherwise open policy.
 #[test]

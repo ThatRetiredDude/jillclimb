@@ -1,4 +1,4 @@
-load("//build:rust.bzl", "host_test", "interpreter_library")
+load("//build:rust.bzl", "interpreter_library")
 
 interpreter_library(
     name = "parse_module",
@@ -8,18 +8,6 @@ interpreter_library(
         "//jillclimb/lexer",
         "//jillclimb/parse_core",
         "//jillclimb/parse_name",
-        "//jillclimb/policy",
-        "//jillclimb/syntax",
-    ],
-)
-
-host_test(
-    name = "parse_module_test",
-    size = "small",
-    src = "test.rs",
-    deps = [
-        ":parse_module",
-        "//jillclimb/parse_core",
         "//jillclimb/policy",
         "//jillclimb/syntax",
     ],
