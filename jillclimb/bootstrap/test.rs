@@ -663,3 +663,37 @@ fn proxy_methods() {
     }
     assert_eq!(count, 11);
 }
+
+/// Atomics is an ordinary, non-callable namespace. Its own symbol tag
+/// is configurable but read-only, and the global binding is writable.
+#[test]
+fn atomics_namespace() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let global = own(
+        &heap,
+        &mut budget,
+        Intrinsic::Global,
+        Key::String("Atomics"),
+    );
+    assert!(global.configurable && !global.enumerable);
+    assert!(matches!(global.kind, Kind::Data { writable: true, .. }));
+    let id = object(global);
+    assert_eq!(id, heap.intrinsic(Intrinsic::Atomics).unwrap());
+    assert_eq!(heap.kind(id).unwrap(), ObjectKind::Ordinary);
+    let tag = own(
+        &heap,
+        &mut budget,
+        Intrinsic::Atomics,
+        Key::Symbol(WellKnownSymbol::ToStringTag),
+    );
+    assert!(tag.configurable && !tag.enumerable);
+    let Kind::Data {
+        value: Value::String(text),
+        writable: false,
+    } = tag.kind
+    else {
+        panic!()
+    };
+    assert_eq!(heap.string(text).unwrap(), b"Atomics".map(u16::from));
+}

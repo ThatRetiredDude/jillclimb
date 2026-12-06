@@ -353,6 +353,7 @@ intrinsics! {
     144 AsyncGeneratorFunction => Function;
     145 AsyncGeneratorFunctionPrototype => FunctionPrototype;
     146 AsyncGeneratorPrototype => AsyncIteratorPrototype;
+    147 Atomics => ObjectPrototype;
 }
 
 symbols! {
@@ -996,6 +997,24 @@ builtins! {
             2154 SetFromHex(1, "setFromHex");
             2155 ToBase64(0, "toBase64");
             2156 ToHex(0, "toHex");
+        }
+    }
+    Atomics(AtomicsMethod) {
+        Atomics {
+            4000 Add(3, "add");
+            4001 And(3, "and");
+            4002 CompareExchange(4, "compareExchange");
+            4003 Exchange(3, "exchange");
+            4004 IsLockFree(1, "isLockFree");
+            4005 Load(2, "load");
+            4006 Notify(3, "notify");
+            4007 Or(3, "or");
+            4008 Pause(0, "pause");
+            4009 Store(3, "store");
+            4010 Sub(3, "sub");
+            4011 Wait(4, "wait");
+            4012 WaitAsync(4, "waitAsync");
+            4013 Xor(3, "xor");
         }
     }
     Collection(CollectionMethod) {

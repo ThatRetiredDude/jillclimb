@@ -16,6 +16,7 @@ use value::{ObjectId, PropertyKey, StringId, Value};
 
 const GLOBALS: &[(Intrinsic, &str)] = &[
     (Intrinsic::Global, "globalThis"),
+    (Intrinsic::Atomics, "Atomics"),
     (Intrinsic::Intl, "Intl"),
     (Intrinsic::Temporal, "Temporal"),
     (Intrinsic::Json, "JSON"),
@@ -24,6 +25,7 @@ const GLOBALS: &[(Intrinsic, &str)] = &[
 ];
 
 const TAGS: &[(Intrinsic, &str)] = &[
+    (Intrinsic::Atomics, "Atomics"),
     (Intrinsic::Intl, "Intl"),
     (Intrinsic::Temporal, "Temporal"),
     (Intrinsic::Json, "JSON"),
