@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use access::{Get, Selection, Set};
+use bigint::BigInt;
 use bigint_store::{BigIntHost, BigInts};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use coerce::Text;
@@ -16,7 +17,7 @@ use primitive::Hint;
 use property::{Descriptor, Partial};
 use to_object::to_object_in;
 use typed_index::Index;
-use value::{ObjectId, PropertyKey, StringId, Value};
+use value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -67,6 +68,21 @@ enum Phase {
     },
 }
 
+/// Finish the name lookup before polling an operation that reserves
+/// storage or defines a property. Only the key or read result survives.
+enum Lookup<'a> {
+    Existing(PropertyKey),
+    Stage(Spelling<'a>),
+    Read(Get),
+    Indexed(ObjectId, Index),
+    Error(ErrorKind),
+}
+
+enum Spelling<'a> {
+    Integer(BigInt<'a>),
+    Inline(&'a [u16]),
+}
+
 /// Whether a key staged in a heap batch escapes through a guest call
 /// or must be published atomically with an own data property.
 enum Decision {
@@ -115,48 +131,76 @@ impl Reference {
     where
         H: HeapHost + BigIntHost,
     {
-        let CallStep::Complete(BuiltinStep::Return(key)) = step else {
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
             return Ok(step.map_resume(|next| Resume(Phase::Key(self, next))));
         };
+        let inline;
+        let lookup = if let Some(lookup) = self.stored_key(host, budget, integers, value)? {
+            lookup
+        } else {
+            inline = Text::new(value)?;
+            let Some(text) = &inline else {
+                return Err(Fault::InvalidState);
+            };
+            pin!(self.spelling(host, budget, heap, text)).await?
+        };
+        match lookup {
+            Lookup::Read(get) => Ok(getter(self.receiver, get)),
+            Lookup::Indexed(owner, index) => self.indexed(heap, owner, index),
+            Lookup::Error(error) => Ok(CallStep::Complete(BuiltinStep::Error(error))),
+            Lookup::Existing(key) => {
+                pin!(resolved(
+                    host,
+                    budget,
+                    heap,
+                    self.receiver,
+                    key,
+                    self.action
+                ))
+                .await
+            }
+            Lookup::Stage(name) => pin!(self.staged(host, budget, heap, name)).await,
+        }
+    }
+
+    /// Handle keys with existing storage. Otherwise charge for one
+    /// inline spelling and let the caller own its text.
+    fn stored_key<'a, H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        integers: &'a BigInts<H>,
+        key: Value,
+    ) -> Result<Option<Lookup<'a>>, Fault<H::Error>>
+    where
+        H: BigIntHost,
+    {
         if let Value::BigInt(id) = key {
             let integer = integers.get(id)?;
-            let capacity = bigint_format::capacity(integer, 10)?;
-            return pin!(self.staged(host, budget, heap, capacity, |budget, heap| {
-                bigint_format::format_in(host, budget, heap, integer, 10)
-            }))
-            .await;
+            return Ok(Some(Lookup::Stage(Spelling::Integer(integer))));
         }
         budget.check(host)?;
         if self.invalid() {
-            return Ok(CallStep::Complete(TYPE_ERROR));
+            return Ok(Some(Lookup::Error(ErrorKind::Type)));
         }
-        let Some(key) = PropertyKey::from_value(key) else {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let text = Text::new(key)?.ok_or(Fault::InvalidState)?;
-            let name = text.inline().ok_or(Fault::InvalidState)?;
-            return pin!(self.spelling(host, budget, heap, name)).await;
-        };
-        pin!(resolved(
-            host,
-            budget,
-            heap,
-            self.receiver,
-            key,
-            self.action
-        ))
-        .await
+        if let Some(property) = PropertyKey::from_value(key) {
+            return Ok(Some(Lookup::Existing(property)));
+        }
+        budget.charge(host, Resource::Fuel, 1)?;
+        Ok(None)
     }
 
-    async fn spelling<H>(
+    async fn spelling<'a, H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        name: &[u16],
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+        spelling: &'a Text,
+    ) -> Result<Lookup<'a>, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        let name = spelling.inline().ok_or(Fault::InvalidState)?;
         if matches!(self.action, Action::Get | Action::GetFrom(_)) {
             let selection = pin!(access::select_named_v(
                 host,
@@ -169,34 +213,23 @@ impl Reference {
             .ok_or(Fault::InvalidState)?;
             match selection {
                 Selection::Namespace(PropertyRead::Uninitialized) => {
-                    return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference)));
+                    return Ok(Lookup::Error(ErrorKind::Reference));
                 }
                 Selection::Absent | Selection::Namespace(PropertyRead::Absent) => {
-                    return Ok(getter(self.receiver, Get::Value(Value::Undefined)));
+                    return Ok(Lookup::Read(Get::Value(Value::Undefined)));
                 }
                 Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => {
-                    return Ok(getter(self.receiver, Get::from_descriptor(desc)));
+                    return Ok(Lookup::Read(Get::from_descriptor(desc)));
                 }
-                Selection::Indexed(owner, index) => return self.indexed(heap, owner, index),
+                Selection::Indexed(owner, index) => return Ok(Lookup::Indexed(owner, index)),
                 // The trap must see a real string, even for a numeric spelling.
                 Selection::Proxy(_) => {}
             }
         }
         if let Some(id) = heap.find(host, budget, name)? {
-            return pin!(resolved(
-                host,
-                budget,
-                heap,
-                self.receiver,
-                PropertyKey::String(id),
-                self.action
-            ))
-            .await;
+            return Ok(Lookup::Existing(PropertyKey::String(id)));
         }
-        pin!(self.staged(host, budget, heap, name.len(), |budget, heap| {
-            heap.intern(host, budget, name)
-        }))
-        .await
+        Ok(Lookup::Stage(Spelling::Inline(name)))
     }
 
     /// Primitive spellings cannot be "length". Stage the name with either
@@ -207,12 +240,15 @@ impl Reference {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        units: usize,
-        intern: impl FnOnce(&mut Budget, &mut Heap<H>) -> Result<StringId, Fault<H::Error>>,
+        spelling: Spelling<'_>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        let units = match spelling {
+            Spelling::Integer(integer) => bigint_format::capacity(integer, 10)?,
+            Spelling::Inline(text) => text.len(),
+        };
         let slots = match self.action {
             Action::ResolveKey | Action::GetFrom(_) => 1,
             Action::Get | Action::Delete { .. } if matches!(self.receiver, Value::Object(_)) => 1,
@@ -224,7 +260,12 @@ impl Reference {
         };
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
-        let name = intern(budget, &mut batch)?;
+        let name = match spelling {
+            Spelling::Integer(integer) => {
+                bigint_format::format_in(host, budget, &mut batch, integer, 10)
+            }
+            Spelling::Inline(name) => batch.intern(host, budget, name),
+        }?;
         let key = PropertyKey::String(name);
         let decision = pin!(self.prepare(host, budget, &mut batch, key)).await?;
         budget.check(host)?;
