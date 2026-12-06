@@ -42,6 +42,12 @@
   a general allocator. Apply the same rule to growth, scratch space, guest
   stacks and snapshot restore. Check returned capacities and propagate host
   errors without panicking or leaving partial guest state.
+- Route typed buffer requests through `Budget::storage` or
+  `Reservation::extend_storage`. Require stable, exclusive views of exactly
+  the requested length. Initialize guest data before reading it. Count both
+  buffers during replacement. Keep guards until storage is dropped, or
+  transfer the charge with `keep` and release it when storage is freed.
+  Never replace a budget through a guard.
 - Make the interpreter generic over an embedder-supplied runtime trait. Use
   associated types for locks and other host services. Top-level evaluation
   and host extension points must support async/await. Suspend without blocking
@@ -50,6 +56,10 @@
   default. All I/O, clocks, entropy, module access, scheduling and other
   external or nondeterministic effects require explicit capabilities from
   the embedder. Prevent recursive host re-entry.
+- Use `Budget::host_call` for async services. Start the request inside
+  the callback after admission. Keep clock and randomness disabled unless
+  the executing host supplies them. The embedder must wake suspended tasks
+  on cancellation. Check cancellation before publishing staged changes.
 - Make every resource quota configurable. Use finite defaults and offer a
   permissive preset that disables all optional quotas. Each limit has explicit
   units and scope. Zero is a real limit and unlimited is a separate choice.
@@ -60,6 +70,10 @@
   guest call depth and jobs across compilation, execution, suspension and
   restore. Cache reuse, suspension and snapshots must never raise the host's
   limits or replenish a depleted budget.
+- Add quotas to the `Resource` inventory in `policy`. Keep separate budgets
+  for compilation and cache import. Persist execution charges across calls
+  in the same realm. Release only live reservations. Cumulative work and the
+  first terminal budget failure survive cleanup.
 - Use bounded explicit stacks. Eliminate recursion throughout the interpreter,
   including mutual calls, traversal and destruction.
 - Design for panic freedom. Allocate fallibly and reserve wrapping arithmetic
