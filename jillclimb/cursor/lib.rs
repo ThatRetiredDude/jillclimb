@@ -81,8 +81,34 @@ impl Cursor {
         Ok(())
     }
 
+    /// Check the parameter scope shared by arguments and body instantiation.
+    /// Only sloppy parameter expressions need a lexical child of the base.
+    pub fn check_parameters<H>(
+        &self,
+        scopes: &Environments<H>,
+        nested: bool,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: EnvironmentHost,
+    {
+        if self.function.is_none()
+            || self.base == EnvironmentId::GLOBAL
+            || self.variable_scope != self.base
+        {
+            return Err(Fault::InvalidState);
+        }
+        let valid = if nested {
+            self.depth == 1 && scopes.outer(self.current)? == Some(self.base)
+        } else {
+            self.depth == 0 && self.current == self.base
+        };
+        if !valid {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
     /// Switch from parameter initialization to body variable declaration.
-    /// Sloppy parameter expressions ran one lexical scope above the base.
     pub async fn enter_body<H>(
         &mut self,
         host: &H,
@@ -94,20 +120,7 @@ impl Cursor {
     where
         H: EnvironmentHost,
     {
-        if self.function.is_none()
-            || self.base == EnvironmentId::GLOBAL
-            || self.variable_scope != self.base
-        {
-            return Err(Fault::InvalidState);
-        }
-        let valid = if parameter_expressions && !strict {
-            self.depth == 1 && scopes.outer(self.current)? == Some(self.base)
-        } else {
-            self.depth == 0 && self.current == self.base
-        };
-        if !valid {
-            return Err(Fault::InvalidState);
-        }
+        self.check_parameters(scopes, parameter_expressions && !strict)?;
         budget.check(host)?;
         if parameter_expressions {
             pin!(self.enter(host, budget, scopes)).await?;

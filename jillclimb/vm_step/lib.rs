@@ -345,14 +345,10 @@ impl HeapAction {
                         program.instruction(meta.entry),
                         Some(Instruction::EnterScope)
                     );
-                let valid = if separate {
-                    context.depth == 1 && bindings.env.outer(bindings.scope)? == Some(context.base)
-                } else {
-                    context.depth == 0 && bindings.scope == context.base
-                };
-                if !valid || context.variable_scope != context.base {
+                if bindings.scope != context.current {
                     return Err(Fault::InvalidState);
                 }
+                context.check_parameters(bindings.env, separate)?;
                 let callee = context.callee.ok_or(Fault::InvalidState)?;
                 let object = pin!(arguments::create(
                     &mut bindings,

@@ -46,13 +46,21 @@ fn parameter_environments() {
             "function f(a=arguments){var arguments=6;return arguments+a.length} f(undefined,9)",
             8,
         ),
+        (
+            "function f({[arguments[1]]:x}){let arguments;return x} f({p:6},'p')",
+            6,
+        ),
+        (
+            "function f(a=()=>arguments.length){let arguments;return a()} f(undefined,9)",
+            2,
+        ),
         ("function f({x}){arguments[0]=42;return x} f({x:6})", 6),
     ] {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let realm = Realm::from_template(&Local, &policy, &template);
         assert_eq!(
             run(realm.execute(&program))
-                .unwrap_or_else(|error| panic!("{source} returned {error}")),
+                .unwrap_or_else(|error| panic!("{source} failed with {error}")),
             Value::Number(f64::from(expected)),
             "{source}"
         );
