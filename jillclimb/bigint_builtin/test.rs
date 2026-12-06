@@ -78,7 +78,12 @@ impl Realm {
     }
 
     fn with_hooks() -> (Self, [Value; 2]) {
+        Self::with_policy(&Policy::permissive())
+    }
+
+    fn with_policy(policy: &Policy) -> (Self, [Value; 2]) {
         let mut r = Self::new();
+        r.budget = Budget::new(policy);
         let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
         finish(r.heap.reserve(&r.host, &mut r.budget, roots + 6, 0)).unwrap();
         r.heap.initialize_roots(&r.host, &mut r.budget).unwrap();
@@ -586,4 +591,87 @@ fn constructor_and_radix_hooks() {
         complete(r.resume(state, Ok(Value::Number(16.3)))),
         BuiltinStep::Return(r.text("ff"))
     );
+}
+
+/// Even after both guest conversion hooks, host suspension, cancellation
+/// and drop must release staged storage and preserve consumed fuel.
+#[test]
+fn suspended_resume() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for at in 1..=3 {
+            for cancel in [false, true] {
+                let (mut r, args) = Realm::with_policy(&policy);
+                let value = r.text("-3");
+                let frame = Call {
+                    receiver: Value::Undefined,
+                    new_target: None,
+                    args: &args,
+                };
+                let step = r.start(BigIntMethod::AsIntN, frame).unwrap();
+                let width = r.requested(step, args[0]);
+                let step = r.resume(width, Ok(Value::Number(1.0)));
+                let state = r.requested(step, args[1]);
+                let before = r.budget.used(Resource::MemoryBytes);
+                let fuel = r.budget.used(Resource::Fuel);
+                r.host.delay.set(at);
+                {
+                    let mut task = pin!(bigint_builtin::resume(
+                        &r.host,
+                        &mut r.budget,
+                        &mut r.heap,
+                        &mut r.integers,
+                        state,
+                        Ok(value)
+                    ));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(task.as_mut().poll(&mut cx).is_pending());
+                    if cancel {
+                        r.host.cancelled.set(true);
+                        assert!(matches!(
+                            task.as_mut().poll(&mut cx),
+                            Poll::Ready(Err(Fault::Cancelled))
+                        ));
+                    }
+                }
+                assert_eq!(r.budget.used(Resource::MemoryBytes), before);
+                assert_eq!(r.budget.used(Resource::HostOperations), 0);
+                assert!(r.budget.used(Resource::Fuel) > fuel);
+                assert!(!r.integers.contains(BigIntId::new(1)));
+                if !cancel {
+                    assert_eq!(
+                        complete(r.resume(state, Ok(value))),
+                        BuiltinStep::Return(r.integer(Value::Number(-1.0)))
+                    );
+                    assert!(!r.integers.contains(BigIntId::new(2)));
+                }
+            }
+        }
+    }
+}
+
+/// Terminal budget failure takes precedence over a resumed guest throw.
+#[test]
+fn exhausted_resume() {
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, policy::Limit::Finite(500_000));
+    let (mut r, args) = Realm::with_policy(&policy);
+    let frame = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &args,
+    };
+    let step = r.start(BigIntMethod::Constructor, frame).unwrap();
+    let state = r.requested(step, args[0]);
+    let remaining = 500_000 - r.budget.used(Resource::Fuel);
+    r.budget.charge(&r.host, Resource::Fuel, remaining).unwrap();
+    let result = finish(bigint_builtin::resume(
+        &r.host,
+        &mut r.budget,
+        &mut r.heap,
+        &mut r.integers,
+        state,
+        Err(args[1]),
+    ));
+    assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+    assert!(!r.integers.contains(BigIntId::new(1)));
 }
