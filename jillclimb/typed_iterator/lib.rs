@@ -76,14 +76,7 @@ pub async fn create<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    views.budget.charge(views.host, Resource::Fuel, 1)?;
-    let Value::Object(source) = call.receiver else {
-        return Ok(TYPE_ERROR);
-    };
-    if call.new_target.is_some()
-        || !matches!(views.heap.kind(source)?, ObjectKind::TypedArray { .. })
-        || views.length(source)?.is_none()
-    {
+    if views.receiver(call)?.is_none() {
         return Ok(TYPE_ERROR);
     }
     let method = if method == TypedArrayMethod::Keys {
