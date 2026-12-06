@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/disposal",
         "//jillclimb/duration_record",
         "//jillclimb/intrinsic",
+        "//jillclimb/iterator_state",
         "//jillclimb/jobs",
         "//jillclimb/number_record",
         "//jillclimb/object_kind",

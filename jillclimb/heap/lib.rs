@@ -3440,6 +3440,11 @@ impl<H: HeapHost> Heap<H> {
                     self.object(next)?;
                 }
             }
+            ObjectKind::IteratorHelper(state) => {
+                if !state.valid(index, |id| self.kind(id).map(ObjectKind::is_callable))? {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
             ObjectKind::IteratorReject(iterator) => {
                 if iterator.index() >= index {
                     return Err(SnapshotError::Invalid);

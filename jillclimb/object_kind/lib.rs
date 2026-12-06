@@ -45,6 +45,7 @@ pub enum ObjectKind {
         iterator: ObjectId,
         next: Option<ObjectId>,
     },
+    IteratorHelper(iterator_state::State),
     IteratorUnwrap(bool),
     IteratorReject(ObjectId),
     JointIterator(JointIterator),

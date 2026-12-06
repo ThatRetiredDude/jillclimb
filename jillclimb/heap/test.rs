@@ -18,6 +18,7 @@ use heap::{
 };
 use heap_record::{KeyRole, Record};
 use intrinsic::{Builtin, FunctionMethod, Intrinsic, WellKnownSymbol};
+use iterator_state::{Cursor, Operation, State};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -4752,4 +4753,166 @@ fn iterator_links() {
     for wrong in [0, 3, 4, u32::MAX] {
         image(1, None, wrong, false);
     }
+}
+
+/// Only the inner iterator can postdate a suspended helper. Reject
+/// fabricated cursors and release their storage even without quotas.
+#[test]
+fn iterator_helper_states() {
+    let object = |kind| Record::Object {
+        kind,
+        prototype: None,
+        extensible: true,
+    };
+    let callable = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call));
+    let image = |state, valid| {
+        let rows = [
+            Record::String { end: 0 },
+            object(ObjectKind::Ordinary),
+            object(callable),
+            object(ObjectKind::IteratorHelper(state)),
+            object(ObjectKind::Ordinary),
+            object(callable),
+        ];
+        check_image(&rows, &[], valid);
+    };
+    image(State::Completed, true);
+    let suspended = |cursor, valid| image(State::Suspended(cursor), valid);
+    let iterator = ObjectId::new(1);
+    let method = ObjectId::new(2);
+    let start = Cursor {
+        iterator,
+        next: Some(method),
+        operation: Operation::FlatMap(method),
+        count: 0.0,
+        yielded: false,
+    };
+    let inner = |id, next| Operation::Inner {
+        mapper: method,
+        iterator: ObjectId::new(id),
+        next: ObjectId::new(next),
+    };
+    let live = Cursor {
+        operation: inner(4, 5),
+        count: 1.0,
+        yielded: true,
+        ..start
+    };
+    suspended(start, true);
+    suspended(live, true);
+    for next in [None, Some(iterator)] {
+        suspended(Cursor { next, ..start }, true);
+        suspended(Cursor { next, ..live }, false);
+    }
+    for index in [0, 3, 5, u32::MAX] {
+        let id = ObjectId::new(index);
+        suspended(
+            Cursor {
+                iterator: id,
+                ..start
+            },
+            false,
+        );
+        suspended(
+            Cursor {
+                next: Some(id),
+                ..start
+            },
+            false,
+        );
+        suspended(
+            Cursor {
+                operation: Operation::Map(id),
+                ..start
+            },
+            false,
+        );
+    }
+    for operation in [
+        inner(0, 2),
+        inner(1, 4),
+        inner(4, 6),
+        Operation::FlatMap(method),
+    ] {
+        suspended(Cursor { operation, ..live }, false);
+    }
+    suspended(
+        Cursor {
+            operation: Operation::Filter(iterator),
+            ..start
+        },
+        false,
+    );
+    suspended(
+        Cursor {
+            operation: inner(4, 5),
+            ..start
+        },
+        false,
+    );
+    let last = 9_007_199_254_740_992.0;
+    for count in [-0.0, -1.0, f64::NAN, 0.5, f64::NEG_INFINITY, last + 2.0] {
+        suspended(Cursor { count, ..live }, false);
+    }
+    suspended(
+        Cursor {
+            count: last,
+            ..live
+        },
+        true,
+    );
+    suspended(Cursor { count: 0.0, ..live }, false);
+    for operation in [Operation::Take, Operation::Drop] {
+        let start = Cursor { operation, ..start };
+        suspended(
+            Cursor {
+                count: last - 1.0,
+                ..start
+            },
+            true,
+        );
+        suspended(
+            Cursor {
+                count: f64::INFINITY,
+                ..start
+            },
+            true,
+        );
+        suspended(
+            Cursor {
+                count: last,
+                ..start
+            },
+            false,
+        );
+        let live = Cursor { operation, ..live };
+        suspended(Cursor { count: 0.0, ..live }, true);
+        suspended(
+            Cursor {
+                count: last - 1.0,
+                ..live
+            },
+            false,
+        );
+        suspended(
+            Cursor {
+                count: last - 2.0,
+                ..live
+            },
+            operation == Operation::Take,
+        );
+    }
+}
+
+/// An executing native frame has no serializable cursor.
+#[test]
+fn reject_executing_helper() {
+    let host = Provider::default();
+    let budget = Budget::new(&Policy::permissive());
+    let mut data = Packet::default();
+    let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+    assert!(matches!(
+        State::Executing.write(&mut out),
+        Err(SnapshotError::Invalid)
+    ));
 }

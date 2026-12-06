@@ -546,6 +546,10 @@ where
             out.u32(iterator.index())?;
             write_index(out, next.map(ObjectId::index))
         }
+        ObjectKind::IteratorHelper(state) => {
+            out.u8(71)?;
+            state.write(out)
+        }
         ObjectKind::IteratorUnwrap(done) => {
             out.u8(62)?;
             out.flag(done)
@@ -767,6 +771,7 @@ where
                 ObjectKind::WrappedIterator { iterator, next }
             }
         }
+        71 => ObjectKind::IteratorHelper(iterator_state::State::read(input)?),
         62 => ObjectKind::IteratorUnwrap(input.flag()?),
         63 => ObjectKind::IteratorReject(ObjectId::new(input.u32()?)),
         72 => ObjectKind::JointIterator(read_joint(input)?),
