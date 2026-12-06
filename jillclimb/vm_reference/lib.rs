@@ -15,6 +15,50 @@ use lexical::{Access, Bindings, Candidate};
 use policy::{Budget, Fault};
 use value::Value;
 use vm_flow::{Resume, Step, read};
+use vm_private::Private;
+
+/// Operations that inspect an environment record or a class's private names.
+pub enum Binding<'a> {
+    Name(ConstantId, Name),
+    StoreBlockFunction(ConstantId, Value),
+    Resolved(Cursor, Resolved, &'a [Value]),
+    Private(ConstantId, Value, Private),
+}
+
+impl Binding<'_> {
+    pub async fn run<H, B>(
+        self,
+        mut bindings: Bindings<'_, H>,
+        program: &Program<B>,
+        context: &cursor::Cursor,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentHost,
+        B: AsRef<[u8]>,
+    {
+        let (id, op) = match self {
+            Self::Resolved(key, op, slots) => {
+                return pin!(op.run(&mut bindings, program, context.function, slots, key)).await;
+            }
+            Self::Private(id, receiver, op) => {
+                return Ok(pin!(op.run(&mut bindings, program, id, receiver))
+                    .await?
+                    .into());
+            }
+            Self::Name(id, op) => (id, op),
+            Self::StoreBlockFunction(id, value) => {
+                // Only a nested scope can project a function. Keep the caller's
+                // cursor intact when selecting the variable environment.
+                if context.depth == 0 || context.current == context.variable_scope {
+                    return Err(Fault::InvalidState);
+                }
+                bindings.scope = context.variable_scope;
+                (id, Name::StoreBlockFunction(context.base, value))
+            }
+        };
+        pin!(op.run(&mut bindings, program, id)).await
+    }
+}
 
 pub enum Name {
     Resolve(Cursor),
@@ -27,7 +71,7 @@ pub enum Name {
 }
 
 impl Name {
-    pub async fn run<H, B>(
+    async fn run<H, B>(
         self,
         bindings: &mut Bindings<'_, H>,
         program: &Program<B>,
@@ -86,7 +130,7 @@ pub enum Resolved {
 }
 
 impl Resolved {
-    pub async fn run<H, B>(
+    async fn run<H, B>(
         self,
         bindings: &mut Bindings<'_, H>,
         program: &Program<B>,

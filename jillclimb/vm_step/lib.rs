@@ -26,7 +26,7 @@ use value::{PropertyKey, Value};
 use vm_flow::{Input, Resume, Step, read};
 use vm_function::FunctionAction;
 use vm_private::Private;
-use vm_reference::{Name, Property, Resolved};
+use vm_reference::{Binding, Name, Property, Resolved};
 
 pub enum Action<'a> {
     Direct(Step<Infallible>),
@@ -146,67 +146,66 @@ impl<'a> Action<'a> {
                 Self::Heap(HeapAction::Property(op))
             }
             Instruction::Declare { .. } => Self::Heap(HeapAction::Declare),
-            Instruction::HasPrivate { dst, object, name } => Self::Heap(HeapAction::Private(
-                name,
-                read(slots, object)?,
-                Private::Has(dst),
-            )),
-            Instruction::GetPrivate { dst, object, name } => Self::Heap(HeapAction::Private(
-                name,
-                read(slots, object)?,
-                Private::Get(dst),
-            )),
+            Instruction::HasPrivate { dst, object, name } => {
+                return Self::private(slots, object, name, Private::Has(dst));
+            }
+            Instruction::GetPrivate { dst, object, name } => {
+                return Self::private(slots, object, name, Private::Get(dst));
+            }
             Instruction::SetPrivate {
                 object,
                 name,
                 value,
-            } => Self::Heap(HeapAction::Private(
-                name,
-                read(slots, object)?,
-                Private::Set(read(slots, value)?),
-            )),
-            Instruction::AddPrivate {
+            }
+            | Instruction::AddPrivate {
                 object,
                 name,
                 value,
-            } => Self::Heap(HeapAction::Private(
-                name,
-                read(slots, object)?,
-                Private::Add(read(slots, value)?),
-            )),
-            Instruction::Initialize { name, src } => {
-                Self::Heap(HeapAction::Name(name, Name::Initialize(read(slots, src)?)))
+            } => {
+                let value = read(slots, value)?;
+                let op = if matches!(instruction, Instruction::AddPrivate { .. }) {
+                    Private::Add(value)
+                } else {
+                    Private::Set(value)
+                };
+                return Self::private(slots, object, name, op);
             }
-            Instruction::StoreName { name, src, strict } => Self::Heap(HeapAction::Name(
-                name,
-                Name::Store(read(slots, src)?, strict),
-            )),
+            Instruction::Initialize { name, src } => {
+                Self::binding(Binding::Name(name, Name::Initialize(read(slots, src)?)))
+            }
+            Instruction::StoreName { name, src, strict } => {
+                Self::binding(Binding::Name(name, Name::Store(read(slots, src)?, strict)))
+            }
             Instruction::StoreBlockFunction { name, src } => {
-                Self::Heap(HeapAction::StoreBlockFunction(name, read(slots, src)?))
+                Self::binding(Binding::StoreBlockFunction(name, read(slots, src)?))
             }
             Instruction::LoadName { name, dst } => {
-                Self::Heap(HeapAction::Name(name, Name::Read(dst)))
+                Self::binding(Binding::Name(name, Name::Read(dst)))
             }
             Instruction::TypeofName { name, dst } => {
-                Self::Heap(HeapAction::Name(name, Name::Typeof(dst)))
+                Self::binding(Binding::Name(name, Name::Typeof(dst)))
             }
             Instruction::DeleteName { name, dst } => {
-                Self::Heap(HeapAction::Name(name, Name::Delete(dst)))
+                Self::binding(Binding::Name(name, Name::Delete(dst)))
             }
             Instruction::ResolveName { dst, name } => {
-                Self::Heap(HeapAction::Name(name, Name::Resolve(dst)))
+                Self::binding(Binding::Name(name, Name::Resolve(dst)))
             }
             Instruction::GetResolved { dst, reference } => {
-                Self::reference(slots, reference, Resolved::Read(dst))
+                Self::binding(Binding::Resolved(reference, Resolved::Read(dst), slots))
             }
             Instruction::WithBase { dst, reference } => {
-                Self::reference(slots, reference, Resolved::Receiver(dst))
+                Self::binding(Binding::Resolved(reference, Resolved::Receiver(dst), slots))
             }
             Instruction::PutResolved {
                 reference,
                 value,
                 strict,
-            } => Self::reference(slots, reference, Resolved::Store(value, strict)),
+            } => Self::binding(Binding::Resolved(
+                reference,
+                Resolved::Store(value, strict),
+                slots,
+            )),
             Instruction::StartList { list }
             | Instruction::AppendList { list, .. }
             | Instruction::CallList { list, .. } => {
@@ -399,8 +398,18 @@ impl<'a> Action<'a> {
         ))))
     }
 
-    const fn reference(slots: &'a [Value], key: bytecode::Cursor, op: Resolved) -> Self {
-        Self::Heap(HeapAction::Resolved(key, op, slots))
+    const fn binding(op: Binding<'a>) -> Self {
+        Self::Heap(HeapAction::Binding(op))
+    }
+
+    fn private<E>(
+        slots: &[Value],
+        object: Register,
+        name: ConstantId,
+        op: Private,
+    ) -> Result<Self, Fault<E>> {
+        let receiver = read(slots, object)?;
+        Ok(Self::binding(Binding::Private(name, receiver, op)))
     }
 
     fn member<E>(
@@ -463,10 +472,7 @@ impl<'a> Action<'a> {
 
 pub enum HeapAction<'a> {
     Declare,
-    Private(ConstantId, Value, Private),
-    Name(ConstantId, Name),
-    StoreBlockFunction(ConstantId, Value),
-    Resolved(bytecode::Cursor, Resolved, &'a [Value]),
+    Binding(Binding<'a>),
     Property(Property),
     Expression(Register, Expression),
     Literal(Register, Literal),
@@ -505,23 +511,7 @@ impl HeapAction<'_> {
                 Ok(next) => Step::Jump(next),
                 Err(kind) => Step::Error(kind),
             },
-            Self::Name(id, op) => return pin!(op.run(&mut bindings, program, id)).await,
-            Self::Private(id, receiver, op) => {
-                pin!(op.run(&mut bindings, program, id, receiver)).await?
-            }
-            Self::Resolved(key, op, slots) => {
-                return pin!(op.run(&mut bindings, program, context.function, slots, key)).await;
-            }
-            Self::StoreBlockFunction(id, value) => {
-                // Only a nested lexical scope can project a function. Use
-                // the frame's variable environment without moving its cursor.
-                if context.depth == 0 || context.current == context.variable_scope {
-                    return Err(Fault::InvalidState);
-                }
-                bindings.scope = context.variable_scope;
-                let op = Name::StoreBlockFunction(context.base, value);
-                return pin!(op.run(&mut bindings, program, id)).await;
-            }
+            Self::Binding(op) => return pin!(op.run(bindings, program, context)).await,
             Self::Property(op) => return pin!(op.run(host, budget, heap, integers, buffers)).await,
             Self::Expression(dst, op) => {
                 return pin!(op.run(host, budget, heap, integers, dst)).await;

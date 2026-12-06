@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/buffers",
         "//jillclimb/bytecode",
         "//jillclimb/call",
+        "//jillclimb/cursor",
         "//jillclimb/environment",
         "//jillclimb/expressions",
         "//jillclimb/heap",
@@ -20,6 +21,7 @@ interpreter_library(
         "//jillclimb/view_access",
         "//jillclimb/view_reference",
         "//jillclimb/vm_flow",
+        "//jillclimb/vm_private",
     ],
 )
 
