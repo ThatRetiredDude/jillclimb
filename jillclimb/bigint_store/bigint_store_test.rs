@@ -240,3 +240,24 @@ fn meter() {
         retained(&table, &budget);
     }
 }
+
+/// Reading a typed view respects signedness. Writes discard bits above 64
+/// and reduce negative values modulo 2⁶⁴.
+#[test]
+fn binary_views() {
+    let (host, mut budget, mut table) = populated(&Policy::default());
+    for bits in [0, 1, u64::MAX, 1 << 63, 1 << 32, 0x8000_0012_3456_789a] {
+        for signed in [false, true] {
+            let id = finish(table.intern64(&host, &mut budget, bits, signed)).unwrap();
+            assert_eq!(table.get(id).unwrap().negative(), signed && bits >> 63 != 0);
+            assert_eq!(table.bits64(id).unwrap(), bits);
+        }
+    }
+    let wide = BigInt::new(true, &[1, 0, 5]).unwrap();
+    let id = finish(table.intern(&host, &mut budget, wide)).unwrap();
+    assert_eq!(table.bits64(id).unwrap(), u64::MAX);
+    assert_eq!(
+        table.bits64(BigIntId::new(u32::MAX)),
+        Err(Fault::InvalidState)
+    );
+}

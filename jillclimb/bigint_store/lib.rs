@@ -65,6 +65,45 @@ impl<H: BigIntHost> BigInts<H> {
         BigInt::new(last & 1 != 0, magnitude).ok_or(Fault::InvalidState)
     }
 
+    /// The low 64 bits for typed-array and data-view writes.
+    pub fn bits64(&self, id: BigIntId) -> Result<u64, Fault<H::Error>> {
+        let value = self.get(id)?;
+        let magnitude = match value.limbs() {
+            [] => 0,
+            [low] => u64::from(*low),
+            [low, high, ..] => u64::from(*low) | (u64::from(*high) << 32),
+        };
+        Ok(if value.negative() {
+            magnitude.wrapping_neg()
+        } else {
+            magnitude
+        })
+    }
+
+    /// Interpret the 64 bits read from an unsigned or signed integer view.
+    pub async fn intern64(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        bits: u64,
+        signed: bool,
+    ) -> Result<BigIntId, Fault<H::Error>> {
+        let negative = signed && bits >> 63 != 0;
+        let magnitude = if negative { bits.wrapping_neg() } else { bits };
+        let low = u32::try_from(magnitude & u64::from(u32::MAX)).map_err(|_| Fault::Overflow)?;
+        let high = u32::try_from(magnitude >> 32).map_err(|_| Fault::Overflow)?;
+        let pair = [low, high];
+        let limbs: &[u32] = if high != 0 {
+            &pair
+        } else if low != 0 {
+            core::slice::from_ref(&low)
+        } else {
+            &[]
+        };
+        let value = BigInt::new(negative, limbs).ok_or(Fault::InvalidState)?;
+        self.intern(host, budget, value).await
+    }
+
     /// Reserve a temporary output buffer. Only a completed, canonical
     /// result can become visible. Failures also release temporary storage.
     pub async fn create(
