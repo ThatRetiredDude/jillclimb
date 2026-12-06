@@ -2,8 +2,8 @@
 #![cfg(test)]
 
 use date_style::{
-    Calendar, Digits, Fields, Fraction, HourCycle, Mode, Month, Name, Options, Settings, Style,
-    StyleConflict, TimeZone, ZoneName,
+    Calendar, Digits, Fields, Fraction, HourCycle, Mode, Month, Name, Options, Plain, Settings,
+    Style, StyleConflict, TimeZone, ZoneName,
 };
 
 fn units(text: &str) -> Vec<u16> {
@@ -137,6 +137,62 @@ fn canonical_tokens() {
         assert_eq!(TimeZone::from_token(0, token), None);
         for instant in [-8_640_000_000_000_000, 0, 8_640_000_000_000_000] {
             assert!(resolved.offset_seconds(instant).unwrap().unsigned_abs() < 86_400);
+        }
+    }
+}
+
+/// A plain pattern must inherit a relevant explicit component if any were
+/// supplied. Era and zone labels alone leave all default patterns available.
+#[test]
+fn temporal_components() {
+    for mask in 0..512 {
+        let fields = Fields {
+            weekday: (mask & 1 != 0).then_some(Name::Long),
+            year: (mask & 2 != 0).then_some(Digits::Numeric),
+            month: (mask & 4 != 0).then_some(Month::Long),
+            day: (mask & 8 != 0).then_some(Digits::Numeric),
+            day_period: (mask & 16 != 0).then_some(Name::Short),
+            hour: (mask & 32 != 0).then_some(Digits::Numeric),
+            minute: (mask & 64 != 0).then_some(Digits::Numeric),
+            second: (mask & 128 != 0).then_some(Digits::Numeric),
+            fraction: (mask & 256 != 0).then_some(Fraction::Three),
+            era: Some(Name::Narrow),
+            zone_name: Some(ZoneName::Long),
+        };
+        let settings = Settings {
+            fields,
+            ..Settings::default()
+        };
+        let options = Options::resolve(settings, Mode::Constructor).unwrap();
+        assert_eq!(options.constructor_request(), Some(settings));
+        let instant = options.instant(None).fields();
+        assert_eq!(instant.zone_name, fields.zone_name);
+        for (kind, allowed, era) in [
+            (Plain::Date, 15, true),
+            (Plain::Time, 496, false),
+            (Plain::DateTime, 511, true),
+            (Plain::YearMonth, 6, true),
+            (Plain::MonthDay, 12, false),
+        ] {
+            let selected = options.plain(kind);
+            if mask != 0 && mask & allowed == 0 {
+                assert!(selected.is_none());
+                continue;
+            }
+            let fields = selected.unwrap().fields();
+            let actual = i32::from(fields.weekday.is_some())
+                | (i32::from(fields.year.is_some()) << 1)
+                | (i32::from(fields.month.is_some()) << 2)
+                | (i32::from(fields.day.is_some()) << 3)
+                | (i32::from(fields.day_period.is_some()) << 4)
+                | (i32::from(fields.hour.is_some()) << 5)
+                | (i32::from(fields.minute.is_some()) << 6)
+                | (i32::from(fields.second.is_some()) << 7)
+                | (i32::from(fields.fraction.is_some()) << 8);
+            let expected = if mask == 0 { 238 } else { mask };
+            assert_eq!(actual, expected & allowed);
+            assert_eq!(fields.era.is_some(), era);
+            assert!(fields.zone_name.is_none());
         }
     }
 }

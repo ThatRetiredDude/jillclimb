@@ -37,65 +37,56 @@ macro_rules! choices {
 
 pub const CALENDAR_UNITS: usize = Calendar::UmAlQura.name().len();
 
-/// Immutable resolved options. No guest references or implicit time-zone state.
+/// Retain the validated request. An explicit year, month and day and a
+/// default date resolve alike for a Number, but differently for `PlainTime`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Options(Settings);
+pub struct Options {
+    request: Settings,
+    mode: Mode,
+}
 
 impl Options {
-    pub fn resolve(mut settings: Settings, mode: Mode) -> Result<Self, StyleConflict> {
-        if settings.date_style.is_some() || settings.time_style.is_some() {
-            if settings.fields != Fields::default()
+    pub fn resolve(settings: Settings, mode: Mode) -> Result<Self, StyleConflict> {
+        if (settings.date_style.is_some() || settings.time_style.is_some())
+            && (settings.fields != Fields::default()
                 || (mode == Mode::Date && settings.time_style.is_some())
-                || (mode == Mode::Time && settings.date_style.is_some())
-            {
-                return Err(StyleConflict);
-            }
-        } else {
-            let fields = &mut settings.fields;
-            // Neither era nor timeZoneName suppresses default components.
-            let has_date = fields.weekday.is_some()
-                || fields.year.is_some()
-                || fields.month.is_some()
-                || fields.day.is_some();
-            let has_time = fields.hour.is_some()
-                || fields.minute.is_some()
-                || fields.second.is_some()
-                || fields.day_period.is_some()
-                || fields.fraction.is_some();
-            let need_defaults = match mode {
-                Mode::Date => !has_date,
-                Mode::Time => !has_time,
-                Mode::Both | Mode::Constructor => !has_date && !has_time,
-            };
-            if need_defaults {
-                if mode != Mode::Time {
-                    fields.year = Some(Digits::Numeric);
-                    fields.month = Some(Month::Numeric);
-                    fields.day = Some(Digits::Numeric);
-                }
-                if matches!(mode, Mode::Time | Mode::Both) {
-                    fields.hour = Some(Digits::Numeric);
-                    fields.minute = Some(Digits::Numeric);
-                    fields.second = Some(Digits::Numeric);
-                }
-            }
-            fields.match_widths(settings.hour_cycle, settings.calendar);
+                || (mode == Mode::Time && settings.date_style.is_some()))
+        {
+            return Err(StyleConflict);
         }
-        Ok(Self(settings))
+        Ok(Self {
+            request: settings,
+            mode,
+        })
+    }
+
+    /// Only constructor requests belong in retained formatter slots.
+    pub fn constructor_request(self) -> Option<Settings> {
+        (self.mode == Mode::Constructor).then_some(self.request)
     }
 
     /// Data exposed by `resolvedOptions`. Styles never expose component options.
-    pub const fn settings(self) -> Settings {
-        self.0
+    pub fn settings(self) -> Settings {
+        let mut settings = self.request;
+        if settings.date_style.is_none() && settings.time_style.is_none() {
+            settings.fields.defaults(self.mode);
+            settings
+                .fields
+                .match_widths(settings.hour_cycle, settings.calendar);
+        }
+        settings
     }
 
     /// Components of the selected rendering pattern, including style expansion.
     pub fn fields(self) -> Fields {
-        let mut fields = self.0.fields;
-        if let Some(style) = self.0.date_style {
+        if self.request.date_style.is_none() && self.request.time_style.is_none() {
+            return self.settings().fields;
+        }
+        let mut fields = Fields::default();
+        if let Some(style) = self.request.date_style {
             fields.day = Some(Digits::Numeric);
             fields.year = Some(
-                if style == Style::Short && self.0.calendar == Calendar::Gregory {
+                if style == Style::Short && self.request.calendar == Calendar::Gregory {
                     Digits::Two
                 } else {
                     Digits::Numeric
@@ -110,7 +101,7 @@ impl Options {
                 fields.weekday = Some(Name::Long);
             }
         }
-        if let Some(style) = self.0.time_style {
+        if let Some(style) = self.request.time_style {
             fields.hour = Some(Digits::Numeric);
             fields.minute = Some(Digits::Two);
             if style != Style::Short {
@@ -122,19 +113,108 @@ impl Options {
                 Style::Medium | Style::Short => None,
             };
         }
-        fields.match_widths(self.0.hour_cycle, self.0.calendar);
+        fields.match_widths(self.request.hour_cycle, self.request.calendar);
         fields
+    }
+
+    /// `GetDateTimeFormat` inherits only relevant components for a plain
+    /// operand. `AdjustDateTimeStyleFormat` retains a compatible style.
+    pub fn plain(self, kind: Plain) -> Option<Self> {
+        let styled = self.request.date_style.is_some() || self.request.time_style.is_some();
+        let mut original = self.request.fields;
+        if styled {
+            original = self.fields();
+        } else {
+            original.defaults(Mode::Both);
+        }
+        let fields = kind.relevant(original);
+        if !fields.has_date() && !fields.has_time() {
+            return None;
+        }
+        if styled && fields == original {
+            return Some(self);
+        }
+        Some(Self {
+            request: Settings {
+                fields,
+                date_style: None,
+                time_style: None,
+                ..self.request
+            },
+            mode: Mode::Both,
+        })
+    }
+
+    /// An instant defaults to both date and time. A zoned locale method
+    /// additionally supplies its own zone and defaults to a short zone name.
+    pub const fn instant(mut self, zone: Option<TimeZone>) -> Self {
+        if let Some(zone) = zone {
+            self.request.time_zone = zone;
+            self.mode = Mode::Zoned;
+        } else {
+            self.mode = Mode::Both;
+        }
+        self
     }
 }
 
-/// Constructor defaults to a date. `Date.prototype` methods can request a date,
-/// a time, or both. Only their style options are restricted by this selection.
+/// Required fields and defaults selected by the calling intrinsic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
     Constructor,
     Date,
     Time,
     Both,
+    Zoned,
+}
+
+/// Component sets permitted for Temporal values with no time zone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Plain {
+    Date,
+    YearMonth,
+    MonthDay,
+    Time,
+    DateTime,
+}
+
+impl Plain {
+    fn relevant(self, fields: Fields) -> Fields {
+        let empty = Fields::default();
+        match self {
+            Self::Date => Fields {
+                weekday: fields.weekday,
+                era: fields.era,
+                year: fields.year,
+                month: fields.month,
+                day: fields.day,
+                ..empty
+            },
+            Self::YearMonth => Fields {
+                era: fields.era,
+                year: fields.year,
+                month: fields.month,
+                ..empty
+            },
+            Self::MonthDay => Fields {
+                month: fields.month,
+                day: fields.day,
+                ..empty
+            },
+            Self::Time => Fields {
+                day_period: fields.day_period,
+                hour: fields.hour,
+                minute: fields.minute,
+                second: fields.second,
+                fraction: fields.fraction,
+                ..empty
+            },
+            Self::DateTime => Fields {
+                zone_name: None,
+                ..fields
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,6 +258,43 @@ pub struct Fields {
 }
 
 impl Fields {
+    // Neither era nor timeZoneName suppresses default components.
+    const fn has_date(self) -> bool {
+        self.weekday.is_some() || self.year.is_some() || self.month.is_some() || self.day.is_some()
+    }
+
+    const fn has_time(self) -> bool {
+        self.hour.is_some()
+            || self.minute.is_some()
+            || self.second.is_some()
+            || self.day_period.is_some()
+            || self.fraction.is_some()
+    }
+
+    fn defaults(&mut self, mode: Mode) {
+        let supplied = match mode {
+            Mode::Date => self.has_date(),
+            Mode::Time => self.has_time(),
+            Mode::Constructor | Mode::Both | Mode::Zoned => self.has_date() || self.has_time(),
+        };
+        if supplied {
+            return;
+        }
+        if mode != Mode::Time {
+            self.year = Some(Digits::Numeric);
+            self.month = Some(Month::Numeric);
+            self.day = Some(Digits::Numeric);
+        }
+        if matches!(mode, Mode::Time | Mode::Both | Mode::Zoned) {
+            self.hour = Some(Digits::Numeric);
+            self.minute = Some(Digits::Numeric);
+            self.second = Some(Digits::Numeric);
+        }
+        if mode == Mode::Zoned && self.zone_name.is_none() {
+            self.zone_name = Some(ZoneName::Short);
+        }
+    }
+
     fn match_widths(&mut self, cycle: HourCycle, calendar: Calendar) {
         if self.hour.is_some() && !cycle.is_twelve_hour() {
             self.hour = Some(Digits::Two);

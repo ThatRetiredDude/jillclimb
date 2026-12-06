@@ -12,6 +12,9 @@ use policy::Host;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 
 const LONGEST: usize = date_style::CALENDAR_UNITS;
+// Earlier records started with zone tag 0, 1 or 2 and contained only
+// resolved widths. Their original Temporal patterns cannot be recovered.
+const VERSION: u8 = 3;
 
 /// The only valid locale extensions are retained, resolved keywords,
 /// in canonical order. Unsupported, duplicate and conflicting keys fail.
@@ -52,10 +55,12 @@ where
     H: Host,
     W: Writer,
 {
-    let s = options.settings();
+    let s = options
+        .constructor_request()
+        .ok_or(SnapshotError::Invalid)?;
     let f = s.fields;
-    // Preserve the existing numeric and UTC encodings. A regional
-    // identifier also binds to the revision of the pinned transition data.
+    out.u8(VERSION)?;
+    // A regional identifier also binds to the pinned transition data.
     match s.time_zone {
         TimeZone::Offset(offset) => {
             out.u8(0)?;
@@ -105,6 +110,9 @@ where
     H: Host,
     R: Reader,
 {
+    if input.u8()? != VERSION {
+        return Err(SnapshotError::Version);
+    }
     let time_zone = match input.u8()? {
         0 => TimeZone::from_minutes(input.u16()?.cast_signed()).ok_or(SnapshotError::Invalid)?,
         1 => TimeZone::UTC,
@@ -165,14 +173,7 @@ where
             fraction,
         },
     };
-    let options =
-        Options::resolve(settings, Mode::Constructor).map_err(|_| SnapshotError::Invalid)?;
-    // Reject omitted defaults and inconsistent pattern widths instead of
-    // quietly changing the object represented by an untrusted snapshot.
-    if options.settings() != settings {
-        return Err(SnapshotError::Invalid);
-    }
-    Ok(options)
+    Options::resolve(settings, Mode::Constructor).map_err(|_| SnapshotError::Invalid)
 }
 
 fn word<H, R, T>(

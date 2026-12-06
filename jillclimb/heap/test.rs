@@ -1331,8 +1331,8 @@ fn restored_duration_format() {
     }
 }
 
-/// Named zones must belong to the current data revision. A malformed
-/// token, a duplicate encoding of UTC or a revision mismatch aborts restore.
+/// Date patterns and named zones must belong to their current revisions.
+/// Malformed or partial records release all staging storage.
 #[test]
 fn restored_named_zone() {
     use date_style::{Mode, Options, Settings, TimeZone};
@@ -1370,22 +1370,39 @@ fn restored_named_zone() {
         drop(heap);
 
         let start = saved.0.iter().position(|a| *a == Atom::U8(24)).unwrap();
-        assert_eq!(saved.0[start + 3], Atom::U8(2));
+        assert_eq!(saved.0[start + 3], Atom::U8(3));
+        assert_eq!(saved.0[start + 4], Atom::U8(2));
+        for end in start + 3..saved.0.len() {
+            let mut data = saved.clone();
+            data.0.truncate(end);
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            assert!(matches!(
+                finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+                Err(SnapshotError::Incomplete)
+            ));
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
         let TimeZone::Named(utc) = TimeZone::UTC else {
             panic!("UTC is named")
         };
         for (offset, value) in [
-            (3, Atom::U8(3)),
-            (4, Atom::U32(0)),
-            (5, Atom::U16(utc.token())),
-            (5, Atom::U16(u16::MAX)),
+            (3, Atom::U8(0)),
+            (3, Atom::U8(1)),
+            (3, Atom::U8(2)),
+            (3, Atom::U8(4)),
+            (4, Atom::U8(3)),
+            (5, Atom::U32(0)),
+            (6, Atom::U16(utc.token())),
+            (6, Atom::U16(u16::MAX)),
         ] {
             let mut data = saved.clone();
             data.0[start + offset] = value;
             let (mut input, mut staging) =
                 Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
             let result = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
-            if offset == 4 {
+            if offset == 3 || offset == 5 {
                 assert!(matches!(result, Err(SnapshotError::Version)));
             } else {
                 assert!(matches!(result, Err(SnapshotError::Invalid)));
@@ -1541,11 +1558,11 @@ fn restored_date_formatter() {
             (digit, Atom::U16(u16::from(b'1'))), // locale disagrees with h12
             (start + 1, Atom::U32(function.index())),
             (start + 3, Atom::U32(other.index())),
-            (start + 5, Atom::U16(1440)), // offset outside ±23:59
-            (start + 6, Atom::U8(4)),     // invalid fraction
-            (start + 6, Atom::U8(1)),     // component conflicts with style
-            (start + 7, Atom::U8(255)),   // oversized field
-            (start + 8, Atom::U8(b'G')),  // noncanonical calendar
+            (start + 6, Atom::U16(1440)), // offset outside ±23:59
+            (start + 7, Atom::U8(4)),     // invalid fraction
+            (start + 7, Atom::U8(1)),     // component conflicts with style
+            (start + 8, Atom::U8(255)),   // oversized field
+            (start + 9, Atom::U8(b'G')),  // noncanonical calendar
             (function_tag + 1, Atom::U32(other.index())),
             (function_tag + 1, Atom::U32(function.index())),
         ] {

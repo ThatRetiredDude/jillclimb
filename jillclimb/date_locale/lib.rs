@@ -175,6 +175,10 @@ impl Reader {
         H: HeapHost,
     {
         while let Some(&(name, key, kind)) = KEYS.get(self.index) {
+            // A ZonedDateTime supplies its own zone. Read the option once
+            // and reject a defined override before any ToString effects.
+            let reject_zone = self.mode == Mode::Zoned && key == Key::TimeZone;
+            let kind = if reject_zone { Kind::Raw } else { kind };
             let step = if let Some(reply) = pending.take() {
                 reply
             } else {
@@ -188,6 +192,9 @@ impl Reader {
             match step {
                 intl_option::Step::Ready(None) => {}
                 intl_option::Step::Ready(Some(value)) => {
+                    if reject_zone {
+                        return Ok(Step::error(ErrorKind::Type));
+                    }
                     if let Err(error) = self.request.option(host, budget, heap, key, value)? {
                         return Ok(Step::error(error));
                     }
