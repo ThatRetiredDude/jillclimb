@@ -38,6 +38,17 @@ fn identity_and_order() {
     );
     let mut cursor = Array::new(&heap, Value::Object(array)).unwrap();
     assert_eq!(cursor.length(), 4);
+    let excluded = [key_list::as_value(second), Value::String(name)];
+    let mut captured = ready(cursor.capture(&Local, &mut budget, &mut heap, &excluded)).unwrap();
+    for key in [first, zero] {
+        assert_eq!(
+            captured.next(&Local, &mut budget, &heap).unwrap(),
+            Some(key)
+        );
+    }
+    assert_eq!(captured.next(&Local, &mut budget, &heap).unwrap(), None);
+    captured.release(&mut budget, &mut heap).unwrap();
+    list.keys().check(&heap).unwrap();
     for key in entries {
         assert_eq!(cursor.next(&Local, &mut budget, &heap).unwrap(), Some(key));
     }
@@ -85,6 +96,11 @@ fn invalid_internal_elements() {
         )
         .unwrap();
     let mut cursor = Array::new(&heap, Value::Object(id)).unwrap();
+    assert!(matches!(
+        ready(cursor.capture(&Local, &mut budget, &mut heap, &[])),
+        Err(Fault::InvalidState)
+    ));
+    assert!(!heap.has_work());
     assert!(matches!(
         cursor.next(&Local, &mut budget, &heap),
         Err(Fault::InvalidState)

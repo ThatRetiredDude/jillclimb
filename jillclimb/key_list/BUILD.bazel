@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/array_like",
         "//jillclimb/heap",
+        "//jillclimb/key_scope",
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/value",

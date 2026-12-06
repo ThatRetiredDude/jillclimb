@@ -5,7 +5,8 @@
 use core::pin::pin;
 
 use array_like::{array_from_list, create_index, list_capacity};
-use heap::{Heap, HeapHost, Keys, ObjectKind};
+use heap::{Heap, HeapHost, KeyBuilder, Keys, ObjectKind};
+use key_scope::KeyScope;
 use policy::{Budget, Fault, Resource};
 use property::Kind;
 use value::{ObjectId, PropertyKey, Value};
@@ -125,6 +126,41 @@ impl Array {
 
     pub const fn length(self) -> u32 {
         self.length
+    }
+
+    /// Acquire the same temporary list used for ordinary own properties.
+    /// The caller owns the returned frame and must release or transfer it.
+    pub async fn capture<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        excluded: &[Value],
+    ) -> Result<Keys, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        for &value in excluded {
+            budget.charge(host, Resource::Fuel, 1)?;
+            if as_key(value).is_none() {
+                return Err(Fault::InvalidState);
+            }
+            heap.check_value(value)?;
+        }
+        let mut builder = KeyBuilder::begin(host, budget, heap)?;
+        let mut scope = KeyScope::new(builder.keys(), budget, heap)?;
+        let (budget, heap) = scope.parts();
+        'keys: while let Some(key) = self.next(host, budget, heap)? {
+            for &exclude in excluded {
+                budget.charge(host, Resource::Fuel, 1)?;
+                if as_key(exclude) == Some(key) {
+                    continue 'keys;
+                }
+            }
+            pin!(builder.push(host, budget, heap, key)).await?;
+        }
+        budget.check(host)?;
+        scope.transfer()
     }
 
     /// Internal results are dense arrays of own data properties. Neither

@@ -40,6 +40,14 @@ impl<'a, H: HeapHost> KeyScope<'a, H> {
         (self.budget, self.heap)
     }
 
+    /// The next phase or native frame takes ownership of a completed list.
+    pub fn transfer(mut self) -> Result<Keys, Fault<H::Error>> {
+        let keys = self.keys.ok_or(Fault::InvalidState)?;
+        keys.check(self.heap)?;
+        self.keys = None;
+        Ok(keys)
+    }
+
     /// The resume token in a guest call must carry a copy of the
     /// cursor. All other outcomes end this list's lifetime.
     pub fn finish<R>(
