@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/access",
+        "//jillclimb/binary",
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/heap",
@@ -14,6 +15,7 @@ interpreter_library(
         "//jillclimb/primitive",
         "//jillclimb/property",
         "//jillclimb/regexp/regexp_get",
+        "//jillclimb/regexp/regexp_index",
         "//jillclimb/text_primitive",
         "//jillclimb/value",
     ],

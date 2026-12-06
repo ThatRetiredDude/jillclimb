@@ -347,3 +347,74 @@ fn temporary_text_and_integer_formatter() {
         assert!(matches!(wrong, Err(Fault::InvalidState)));
     }
 }
+
+/// Advancing an empty global match reads an observable length and writes
+/// exactly once, including at the end of input and the largest length.
+#[test]
+fn advance_after_empty_match() {
+    let mut r = Realm::new();
+    let id = r.object(None);
+    let input = r
+        .heap
+        .intern(&Local, &mut r.budget, &[0xd83d, 0xdc1b, 0xdc00])
+        .unwrap();
+    let key = r.key("lastIndex");
+    let fun = r.heap.intrinsic(Intrinsic::String).unwrap();
+    r.define(
+        id,
+        key,
+        Kind::Accessor {
+            get: Some(fun),
+            set: Some(fun),
+        },
+    );
+    for (unicode, read, written) in [
+        (false, -0.0, 1.0),
+        (true, -0.0, 2.0),
+        (true, 1.125, 2.0),
+        (true, 2.0, 3.0),
+        (true, 3.0, 4.0),
+        (true, f64::INFINITY, 9_007_199_254_740_992.0),
+    ] {
+        let op = Op::Advance {
+            receiver: id,
+            input,
+            unicode,
+        };
+        let get = called(r.start(op), fun, id, &[]);
+        let set = called(
+            r.send(get, Value::Number(read)),
+            fun,
+            id,
+            &[Value::Number(written)],
+        );
+        assert_eq!(
+            returned(r.send(set, Value::Boolean(false))),
+            Value::Undefined
+        );
+    }
+    let op = Op::Advance {
+        receiver: id,
+        input,
+        unicode: true,
+    };
+    let get = called(r.start(op), fun, id, &[]);
+    let key = r.key("0");
+    let number = Value::Number(-0.0);
+    r.define(
+        id,
+        key,
+        Kind::Data {
+            value: number,
+            writable: true,
+        },
+    );
+    let before = r.heap.slot_count().unwrap();
+    assert!(returned(r.start(Op::WholeText(id))).same_value(number));
+    assert_eq!(r.heap.slot_count().unwrap(), before);
+    let sym = r.heap.well_known(WellKnownSymbol::Match).unwrap();
+    assert!(matches!(
+        r.send(get, Value::Symbol(sym)),
+        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+    ));
+}

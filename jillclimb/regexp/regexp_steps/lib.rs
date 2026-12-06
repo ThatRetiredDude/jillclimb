@@ -13,7 +13,7 @@ use length::Length;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
 use property::Descriptor;
-use value::{ObjectId, PropertyKey, Value};
+use value::{ObjectId, PropertyKey, StringId, Value};
 
 const LAST_INDEX: &[u8; 9] = b"lastIndex";
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -31,7 +31,14 @@ pub enum Op {
     LastIndex(ObjectId),
     LastLength(ObjectId),
     SetIndex(ObjectId, Value),
+    /// Advance a dynamic lastIndex after a global zero-length match.
+    Advance {
+        receiver: ObjectId,
+        input: StringId,
+        unicode: bool,
+    },
     Whole(ObjectId),
+    WholeText(ObjectId),
     Index(ObjectId),
     Groups(ObjectId),
     GetLength(ObjectId),
@@ -57,6 +64,7 @@ enum Conversion {
     Text,
     Number,
     Length,
+    Advance(ObjectId, StringId, bool),
 }
 
 impl Conversion {
@@ -75,7 +83,7 @@ impl Conversion {
             Self::String | Self::Text => pin!(text_primitive::begin(host, budget, heap, value))
                 .await?
                 .map_resume(|after| Resume(After::Text(self, after))),
-            Self::Number | Self::Length => {
+            Self::Number | Self::Length | Self::Advance(..) => {
                 pin!(primitive::begin(host, budget, heap, value, Hint::Number))
                     .await?
                     .map_resume(|after| Resume(After::Number(self, after)))
@@ -105,6 +113,17 @@ impl Conversion {
             Self::Number => coerce::to_number(host, budget, heap, value)?.map(Value::Number),
             Self::Length => coerce::to_number(host, budget, heap, value)?
                 .map(|number| Value::Number(Length::from_number(number).number())),
+            Self::Advance(receiver, input, unicode) => {
+                let Some(n) = coerce::to_number(host, budget, heap, value)? else {
+                    return Ok(CallStep::Complete(TYPE_ERROR));
+                };
+                let index = Length::from_number(n).get();
+                let next = regexp_index::advance(heap.string(input)?, index, unicode)
+                    .ok_or(Fault::Overflow)?;
+                // Advancing the maximum length can produce exactly 2^53.
+                let number = binary::from_int64(i64::try_from(next).map_err(|_| Fault::Overflow)?);
+                return pin!(assign(host, budget, heap, receiver, Value::Number(number))).await;
+            }
             Self::Raw => return Err(Fault::InvalidState),
         };
         budget.check(host)?;
@@ -147,7 +166,17 @@ where
         Op::SetIndex(id, value) => return pin!(assign(host, budget, heap, id, value)).await,
         Op::LastIndex(id) => (id, last.as_slice(), Conversion::Raw),
         Op::LastLength(id) => (id, last.as_slice(), Conversion::Length),
+        Op::Advance {
+            receiver,
+            input,
+            unicode,
+        } => (
+            receiver,
+            last.as_slice(),
+            Conversion::Advance(receiver, input, unicode),
+        ),
         Op::Whole(id) => (id, zero.as_slice(), Conversion::String),
+        Op::WholeText(id) => (id, zero.as_slice(), Conversion::Text),
         Op::Index(id) => (id, index.as_slice(), Conversion::Raw),
         Op::Groups(id) => (id, groups.as_slice(), Conversion::Raw),
         Op::GetLength(id) => (id, length.as_slice(), Conversion::Length),
