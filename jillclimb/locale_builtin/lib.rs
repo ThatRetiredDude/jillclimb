@@ -64,7 +64,7 @@ impl Stage {
 #[derive(Debug, Clone, Copy)]
 struct Progress {
     prototype: ObjectId,
-    options: ObjectId,
+    options: Value,
     settings: Settings,
 }
 
@@ -120,7 +120,7 @@ where
                 }
             }
 
-            let progress = match waiting.stage {
+            let mut progress = match waiting.stage {
                 Stage::Prototype { tag, options } => {
                     let prototype = if let Value::Object(id) = value {
                         id
@@ -159,14 +159,6 @@ where
                         let result = pin!(self.create(prototype, Source::New(&settings))).await?;
                         return Ok(CallStep::Complete(result));
                     }
-                    let options = pin!(to_object::to_object(
-                        self.host,
-                        self.budget,
-                        self.heap,
-                        options
-                    ))
-                    .await?
-                    .ok_or(Fault::InvalidState)?;
                     Progress {
                         prototype,
                         options,
@@ -197,22 +189,44 @@ where
                     pin!(self.create(progress.prototype, Source::New(&progress.settings))).await?;
                 return Ok(CallStep::Complete(result));
             };
-            waiting = Resume::at(Stage::Option(progress));
-            match self.get(progress.options, name)? {
-                Get::Getter(callee) => return Ok(waiting.getter(callee, progress.options)),
+            let property = pin!(self.get(progress.options, name)).await?;
+            match property {
+                Get::Getter(callee) => {
+                    // Only a getter can observe the options wrapper. Retain
+                    // that exact receiver, including any later mutations.
+                    let receiver = pin!(to_object::to_object(
+                        self.host,
+                        self.budget,
+                        self.heap,
+                        progress.options
+                    ))
+                    .await?
+                    .ok_or(Fault::InvalidState)?;
+                    progress.options = Value::Object(receiver);
+                    return Ok(Resume::at(Stage::Option(progress)).getter(callee, receiver));
+                }
                 Get::Value(v) => value = v,
             }
+            waiting = Resume::at(Stage::Option(progress));
         }
     }
 
-    fn get(&mut self, object: ObjectId, name: &str) -> Result<Get, Fault<H::Error>> {
+    async fn get(&mut self, options: Value, name: &str) -> Result<Get, Fault<H::Error>> {
         // All option keys are fixed ASCII names in the specification.
         let mut units = [0; 16];
         let target = units.get_mut(..name.len()).ok_or(Fault::InvalidState)?;
         for (unit, byte) in target.iter_mut().zip(name.bytes()) {
             *unit = u16::from(byte);
         }
-        access::named(self.host, self.budget, self.heap, object, target)
+        pin!(access::named_v(
+            self.host,
+            self.budget,
+            self.heap,
+            options,
+            target
+        ))
+        .await?
+        .ok_or(Fault::InvalidState)
     }
 
     async fn create(
@@ -390,7 +404,13 @@ where
             tag: call.arg(0),
             options: call.arg(1),
         });
-        return match context.get(target, "prototype")? {
+        return match access::named(
+            host,
+            context.budget,
+            context.heap,
+            target,
+            &b"prototype".map(u16::from),
+        )? {
             Get::Value(value) => pin!(context.advance(waiting, value)).await,
             Get::Getter(callee) => Ok(waiting.getter(callee, target)),
         };

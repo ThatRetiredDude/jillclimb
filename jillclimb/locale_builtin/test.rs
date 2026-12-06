@@ -464,3 +464,85 @@ fn small_stack() {
         .join()
         .unwrap();
 }
+
+/// A primitive options object is unobservable if there are no getters.
+/// Terminal failure during construction must not publish its wrapper.
+#[test]
+fn exhausted_primitive() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Fixture::new(&policy);
+        let tag = f.text("hy-SU");
+        let options = Value::Boolean(true);
+        object(done(f.make(tag, options)));
+        let mut nofinish = policy.clone();
+        nofinish.set(
+            Resource::Fuel,
+            Limit::Finite(f.budget.used(Resource::Fuel) - 1),
+        );
+        let mut probe = Fixture::new(&nofinish);
+        let tag = probe.text("hy-SU");
+        let args = [tag, options];
+        let before = probe.heap.slot_count().unwrap();
+        let result = ready(begin(
+            &Local,
+            &mut probe.budget,
+            &mut probe.heap,
+            LocaleMethod::Constructor,
+            Call {
+                receiver: Value::Undefined,
+                new_target: Some(probe.constructor),
+                args: &args,
+            },
+        ));
+        assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+        assert_eq!(before, probe.heap.slot_count().unwrap());
+    }
+}
+
+/// An invalid inherited data option must leave no published wrapper
+/// when no getter, coercion hook or callback has received that object.
+#[test]
+fn invalid_primitive() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Fixture::new(&policy);
+        let tag = f.text("de");
+        let prototype = f.heap.intrinsic(Intrinsic::NumberPrototype).unwrap();
+        f.define(prototype, "hourCycle", Partial::value(Value::Null));
+        let before = f.heap.slot_count().unwrap();
+        for _ in 0..10 {
+            assert_eq!(
+                done(f.make(tag, Value::Number(3.0))),
+                BuiltinStep::Error(ErrorKind::Range)
+            );
+        }
+        assert_eq!(before, f.heap.slot_count().unwrap());
+    }
+}
+
+/// Suspend after a primitive receiver becomes observable. Later getter
+/// calls must reuse precisely the same boxed object and see its mutations.
+#[test]
+fn exposed_primitive() {
+    let mut f = Fixture::new(&Policy::default());
+    let tag = f.text("en");
+    let prototype = f.heap.intrinsic(Intrinsic::NumberPrototype).unwrap();
+    let get_lang = f.getter(prototype, "language");
+    let get_cal = f.getter(prototype, "calendar");
+    let step = f.make(tag, Value::Number(5.0));
+    let CallStep::Call {
+        receiver: Value::Object(wrapper),
+        ..
+    } = step
+    else {
+        panic!("expected getter")
+    };
+    assert_ne!(wrapper, prototype);
+    let state = waiting(step, get_lang, wrapper, &[]);
+    let region = f.text("TW");
+    f.define(wrapper, "region", Partial::value(region));
+    let zh = f.text("zh");
+    let step = f.resume(state, Ok(zh));
+    let state = waiting(step, get_cal, wrapper, &[]);
+    let id = object(done(f.resume(state, Ok(Value::Undefined))));
+    f.assert_text(id, LocaleMethod::ToString, "zh-TW");
+}
