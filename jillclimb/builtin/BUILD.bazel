@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/array_iterator",
         "//jillclimb/boolean_builtin",
         "//jillclimb/call",
+        "//jillclimb/collator_builtin",
         "//jillclimb/date_builtin",
         "//jillclimb/date_format_call",
         "//jillclimb/disposable_builtin",

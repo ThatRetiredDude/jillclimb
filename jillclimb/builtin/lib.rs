@@ -49,6 +49,7 @@ enum Next {
     ArrayIterator(array_iterator::Resume),
     Bind(function_builtin::Bind),
     Boolean(boolean_builtin::Resume),
+    Collator(collator_builtin::Resume),
     Date(date_builtin::Resume),
     DateTimeFormat(date_format_call::Resume),
     Disposable(disposable_builtin::Resume),
@@ -164,6 +165,15 @@ where
     }
     if let Builtin::Uri(method) = builtin {
         return invoke!(Uri, uri_builtin::begin(host, budget, heap, method, call));
+    }
+    if matches!(
+        builtin,
+        Builtin::Collator(_) | Builtin::String(intrinsic::StringMethod::LocaleCompare)
+    ) {
+        return invoke!(
+            Collator,
+            collator_builtin::begin(host, budget, heap, builtin, call)
+        );
     }
     if let Builtin::Date(method) = builtin {
         return invoke!(Date, date_builtin::begin(host, budget, heap, method, call));
@@ -285,6 +295,10 @@ where
             DateTimeFormat,
             date_format_call::resume(host, budget, heap, next, call, result)
         ),
+        Next::Collator(next) => invoke!(
+            Collator,
+            collator_builtin::resume(host, budget, heap, next, call, result)
+        ),
         Next::Error(next) => invoke!(
             Error,
             error_builtin::resume(host, budget, heap, next, call, result)
@@ -324,7 +338,7 @@ where
     }
 }
 
-/// Route a cached Intl format function through the original formatter's brand.
+/// Route cached date and comparison functions through their original objects.
 pub async fn format<H>(
     host: &H,
     budget: &mut Budget,
@@ -337,6 +351,12 @@ where
 {
     check_call(host, budget, heap, call)?;
     let kind = heap.kind(formatter)?;
+    if matches!(kind, ObjectKind::Collator { .. }) {
+        return invoke!(
+            Collator,
+            collator_builtin::invoke(host, budget, heap, formatter, call)
+        );
+    }
     if matches!(kind, ObjectKind::DateTimeFormat { .. }) {
         return invoke!(
             DateTimeFormat,

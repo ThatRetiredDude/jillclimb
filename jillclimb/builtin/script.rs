@@ -54,6 +54,37 @@ fn nested_throw() {
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
 
+/// Bound comparators and format functions retain their brands across
+/// nested calls with unrelated receivers.
+#[test]
+fn mixed_intl_callbacks() {
+    let policy = Policy::default();
+    let source = r#"
+        const date = Intl.DateTimeFormat("en", { timeZone: "UTC", year: "numeric" });
+        const number = Intl.NumberFormat("en", { useGrouping: false });
+        const compare = Intl.Collator("en", { numeric: true }).compare;
+        let trace = "";
+        const a = {
+            toString() {
+                trace += "a";
+                return date.format.call(number, { valueOf() { trace += "d"; return 0; } });
+            }
+        };
+        const b = {
+            toString() {
+                trace += "b";
+                return number.format.call(date, { valueOf() { trace += "n"; return 20; } });
+            }
+        };
+        compare.call(number, a, b) > 0 && trace === "adbn"
+    "#;
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for policy in [policy, Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Fresh regular expression instances preserve captures, update the
 /// global match position and reset it after an unsuccessful match.
 #[test]
