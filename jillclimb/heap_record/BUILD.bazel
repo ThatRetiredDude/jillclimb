@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/buffers",
         "//jillclimb/date",
+        "//jillclimb/date_record",
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
         "//jillclimb/object_kind",

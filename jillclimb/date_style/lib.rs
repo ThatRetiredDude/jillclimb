@@ -272,6 +272,15 @@ pub struct TimeZone(Option<i16>);
 impl TimeZone {
     pub const UTC: Self = Self(None);
 
+    /// Construct an explicit minute offset. Zero keeps its numeric identity.
+    pub const fn from_minutes(minutes: i16) -> Option<Self> {
+        if minutes.unsigned_abs() < 1440 {
+            Some(Self(Some(minutes)))
+        } else {
+            None
+        }
+    }
+
     /// Parses `±HH`, `±HHmm` and `±HH:mm` (no seconds or fractional minutes).
     pub fn parse_offset(input: &[u16]) -> Option<Self> {
         let (&sign, input) = input.split_first()?;
@@ -294,7 +303,7 @@ impl TimeZone {
             .checked_mul(60)?
             .checked_add(minutes)?
             .checked_mul(sign)?;
-        Some(Self(Some(minutes)))
+        Self::from_minutes(minutes)
     }
 
     pub const fn offset_minutes(self) -> i16 {

@@ -286,6 +286,20 @@ where
             out.u8(23)?;
             out.u32(id.index())
         }
+        ObjectKind::DateTimeFormat {
+            locale,
+            options,
+            bound,
+        } => {
+            out.u8(24)?;
+            out.u32(locale.index())?;
+            write_index(out, bound.map(ObjectId::index))?;
+            date_record::write(out, options)
+        }
+        ObjectKind::FormatFunction(formatter) => {
+            out.u8(25)?;
+            out.u32(formatter.index())
+        }
         ObjectKind::Symbol(id) => {
             out.u8(8)?;
             out.u32(id.index())
@@ -385,9 +399,7 @@ where
         | ObjectKind::Generator(_)
         | ObjectKind::Collection(_)
         | ObjectKind::CollectionIterator(_)
-        | ObjectKind::DateTimeFormat { .. }
-        | ObjectKind::NumberFormat { .. }
-        | ObjectKind::FormatFunction(_) => Err(Fault::Unsupported.into()),
+        | ObjectKind::NumberFormat { .. } => Err(Fault::Unsupported.into()),
     }
 }
 
@@ -423,6 +435,12 @@ where
         }
         7 => ObjectKind::String(StringId::new(input.u32()?)),
         23 => ObjectKind::Locale(StringId::new(input.u32()?)),
+        24 => ObjectKind::DateTimeFormat {
+            locale: StringId::new(input.u32()?),
+            bound: read_index(input)?.map(ObjectId::new),
+            options: date_record::read(input)?,
+        },
+        25 => ObjectKind::FormatFunction(ObjectId::new(input.u32()?)),
         8 => ObjectKind::Symbol(SymbolId::new(input.u32()?)),
         9 => ObjectKind::StringIterator {
             string: StringId::new(input.u32()?),

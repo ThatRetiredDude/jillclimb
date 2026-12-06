@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/canonical_tag",
+        "//jillclimb/date_record",
         "//jillclimb/heap_record",
         "//jillclimb/heap_storage",
         "//jillclimb/intrinsic",
@@ -28,6 +29,7 @@ host_test(
     deps = [
         ":heap",
         "//jillclimb/bootstrap",
+        "//jillclimb/date_style",
         "//jillclimb/enumerate",
         "//jillclimb/heap_record",
         "//jillclimb/intrinsic",

@@ -699,6 +699,92 @@ fn enumeration_storage_faults() {
     }
 }
 
+/// Formatter slots round-trip through typed options. Reject forged cache
+/// references, locale spellings and fields without retaining any storage.
+#[test]
+fn restored_date_formatter() {
+    use date_style::{Mode, Options, Settings, Style, TimeZone};
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let name = "en-u-ca-gregory-hc-h12-nu-latn";
+        finish(heap.reserve(&host, &mut budget, 4, name.len())).unwrap();
+        let locale = heap.intern_str(&host, &mut budget, name).unwrap();
+        let options = Options::resolve(
+            Settings {
+                time_zone: TimeZone::from_minutes(-1439).unwrap(),
+                time_style: Some(Style::Full),
+                ..Settings::default()
+            },
+            Mode::Constructor,
+        )
+        .unwrap();
+        let fresh = ObjectKind::DateTimeFormat {
+            locale,
+            options,
+            bound: None,
+        };
+        let formatter = heap.create_object(&host, &mut budget, fresh, None).unwrap();
+        let other = heap.create_object(&host, &mut budget, fresh, None).unwrap();
+        let callable = ObjectKind::FormatFunction(formatter);
+        let function = heap
+            .create_object(&host, &mut budget, callable, None)
+            .unwrap();
+        let cached = ObjectKind::DateTimeFormat {
+            locale,
+            options,
+            bound: Some(function),
+        };
+        heap.set_kind(formatter, cached).unwrap();
+        let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+
+        let mut data = saved.clone();
+        let (mut input, mut restored) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let heap = finish(Heap::read_snapshot(&host, &mut restored, &mut input)).unwrap();
+        input.finish().unwrap();
+        assert_eq!(heap.kind(formatter).unwrap(), cached);
+        assert_eq!(heap.kind(function).unwrap(), callable);
+        assert_eq!(heap.kind(other).unwrap(), fresh);
+        assert_eq!(Packet::capture(&host, &restored, &heap).0.0, saved.0);
+        drop(heap);
+
+        let start = saved.0.iter().position(|a| *a == Atom::U8(24)).unwrap();
+        let function_tag = saved.0.iter().position(|a| *a == Atom::U8(25)).unwrap();
+        let digit = saved
+            .0
+            .iter()
+            .position(|a| *a == Atom::U16(u16::from(b'2')))
+            .unwrap();
+        for (index, replacement) in [
+            (digit, Atom::U16(u16::from(b'1'))), // locale disagrees with h12
+            (start + 1, Atom::U32(function.index())),
+            (start + 3, Atom::U32(other.index())),
+            (start + 5, Atom::U16(1440)), // offset outside ±23:59
+            (start + 6, Atom::U8(4)),     // invalid fraction
+            (start + 6, Atom::U8(1)),     // component conflicts with style
+            (start + 7, Atom::U8(255)),   // oversized field
+            (start + 8, Atom::U8(b'G')),  // noncanonical calendar
+            (function_tag + 1, Atom::U32(other.index())),
+            (function_tag + 1, Atom::U32(function.index())),
+        ] {
+            let mut data = saved.clone();
+            data.0[index] = replacement;
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            assert!(matches!(
+                finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+                Err(SnapshotError::Invalid)
+            ));
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
+    }
+}
+
 /// A Locale retains a canonical string handle. Reject wrong slot kinds,
 /// malformed and noncanonical spelling, and interrupted validation.
 #[test]

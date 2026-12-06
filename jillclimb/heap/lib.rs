@@ -2049,6 +2049,17 @@ impl<H: HeapHost> Heap<H> {
                     Err(canonical_tag::Error::Capacity) => return Err(Fault::Capacity.into()),
                 }
             }
+            ObjectKind::DateTimeFormat {
+                locale,
+                options,
+                bound,
+            } => {
+                if !date_record::valid_locale(self.string(locale)?, options) {
+                    return Err(SnapshotError::Invalid);
+                }
+                self.check_bound(index, bound)?;
+            }
+            ObjectKind::FormatFunction(formatter) => self.check_formatter(index, formatter)?,
             ObjectKind::Symbol(id) => {
                 self.symbol(id)?;
             }
@@ -2138,9 +2149,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Arguments { .. }
             | ObjectKind::Collection(_)
             | ObjectKind::CollectionIterator(_)
-            | ObjectKind::DateTimeFormat { .. }
-            | ObjectKind::NumberFormat { .. }
-            | ObjectKind::FormatFunction(_) => {
+            | ObjectKind::NumberFormat { .. } => {
                 return Err(SnapshotError::Invalid);
             }
         }
@@ -2179,6 +2188,29 @@ impl<H: HeapHost> Heap<H> {
             next = property.previous;
         }
         Err(SnapshotError::Invalid)
+    }
+
+    // Cache entries must be mutual and unique. Function properties and
+    // prototypes are mutable guest data and cannot establish these links.
+    fn check_bound(&self, index: u32, bound: Option<ObjectId>) -> Result<(), Fault<H::Error>> {
+        if let Some(function) = bound
+            && self.kind(function)? != ObjectKind::FormatFunction(ObjectId::new(index))
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
+    fn check_formatter(&self, index: u32, formatter: ObjectId) -> Result<(), Fault<H::Error>> {
+        let (ObjectKind::DateTimeFormat { bound, .. } | ObjectKind::NumberFormat { bound, .. }) =
+            self.kind(formatter)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        if bound != Some(ObjectId::new(index)) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
     }
 
     // JSON.stringify trusts this brand to bypass quoting. The object must
