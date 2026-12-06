@@ -4,7 +4,6 @@
 
 use core::pin::pin;
 
-use access::Get;
 use access_vm::Action;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
@@ -24,8 +23,7 @@ pub struct Resume(Next);
 enum Next {
     Prototype,
     Write(access_vm::Resume),
-    ReturnMethod(Value),
-    Disposed,
+    Wrap(iterator_wrap::Resume),
     Visit(iterator_visit::Resume),
 }
 
@@ -50,9 +48,12 @@ where
         return match to_object::prototype(host, budget, heap, target, Intrinsic::IteratorPrototype)?
         {
             Prototype::Ready(prototype) => pin!(construct(host, budget, heap, prototype)).await,
-            Prototype::Getter(callee) => {
-                Ok(request(callee, Value::Object(target), Next::Prototype))
-            }
+            Prototype::Getter(callee) => Ok(Step::Call {
+                callee,
+                receiver: Value::Object(target),
+                args: Arguments::None,
+                resume: Resume(Next::Prototype),
+            }),
         };
     }
     if call.new_target.is_some() {
@@ -70,23 +71,15 @@ where
         let step = iterator_visit::begin(host, budget, heap, method, call)?;
         return Ok(step.map_resume(|r| Resume(Next::Visit(r))));
     }
-    if method == IteratorMethod::Dispose {
-        let receiver = call.receiver;
-        let got = pin!(access::named_v(
-            host,
-            budget,
-            heap,
-            receiver,
-            &b"return".map(u16::from)
-        ))
-        .await?;
-        return match got {
-            Some(Get::Value(method)) => dispose(heap, receiver, method),
-            Some(Get::Getter(callee)) => {
-                Ok(request(callee, receiver, Next::ReturnMethod(receiver)))
-            }
-            None => Ok(TYPE_ERROR),
-        };
+    if matches!(
+        method,
+        IteratorMethod::Dispose
+            | IteratorMethod::From
+            | IteratorMethod::WrapNext
+            | IteratorMethod::WrapReturn
+    ) {
+        let step = pin!(iterator_wrap::begin(host, budget, heap, method, call)).await?;
+        return Ok(step.map_resume(|r| Resume(Next::Wrap(r))));
     }
     if matches!(
         method,
@@ -99,7 +92,7 @@ where
     } else if method == IteratorMethod::GetToStringTag {
         Value::String(pin!(coerce::ascii_string(host, budget, heap, b"Iterator")).await?)
     } else {
-        // TODO(anp) Dispatch wrappers and lazy helpers when their slots land.
+        // TODO(anp) Dispatch lazy helpers when their slots land.
         return Err(Fault::Unsupported);
     };
     Ok(Step::Complete(BuiltinStep::Return(value)))
@@ -125,14 +118,10 @@ where
             let step = pin!(access_vm::resume_resolved(host, budget, heap, next, result)).await?;
             Ok(written(step))
         }
-        Next::ReturnMethod(receiver) => match result {
-            Ok(method) => dispose(heap, receiver, method),
-            Err(reason) => Ok(Step::Complete(BuiltinStep::Throw(reason))),
-        },
-        Next::Disposed => match result {
-            Ok(_) => Ok(UNDEFINED),
-            Err(reason) => Ok(Step::Complete(BuiltinStep::Throw(reason))),
-        },
+        Next::Wrap(next) => {
+            let step = pin!(next.resume(host, budget, heap, result)).await?;
+            Ok(step.map_resume(|r| Resume(Next::Wrap(r))))
+        }
         Next::Prototype => match result {
             Ok(value) => {
                 let prototype =
@@ -141,15 +130,6 @@ where
             }
             Err(reason) => Ok(Step::Complete(BuiltinStep::Throw(reason))),
         },
-    }
-}
-
-const fn request(callee: ObjectId, receiver: Value, next: Next) -> Step {
-    Step::Call {
-        callee,
-        receiver,
-        args: Arguments::None,
-        resume: Resume(next),
     }
 }
 
@@ -165,22 +145,6 @@ where
     pin!(heap.reserve(host, budget, 1, 0)).await?;
     let id = heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
     Ok(Step::Complete(BuiltinStep::Return(Value::Object(id))))
-}
-
-fn dispose<H>(heap: &Heap<H>, receiver: Value, method: Value) -> Result<Step, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    if matches!(method, Value::Undefined | Value::Null) {
-        return Ok(UNDEFINED);
-    }
-    if let Value::Object(callee) = method
-        && heap.kind(callee)?.is_callable()
-    {
-        // Symbol.dispose ignores the return value, even a primitive.
-        return Ok(request(callee, receiver, Next::Disposed));
-    }
-    Ok(TYPE_ERROR)
 }
 
 /// `SetterThatIgnoresPrototypeProperties` checks the receiver's own
