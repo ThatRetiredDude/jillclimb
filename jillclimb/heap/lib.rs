@@ -2969,6 +2969,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Number(_)
             | ObjectKind::Boolean(_)
             | ObjectKind::Temporal(_)
+            | ObjectKind::IteratorUnwrap(_)
             | ObjectKind::Date(_)
             | ObjectKind::DisposableStack(_)
             | ObjectKind::ArrayIterator { array: None, .. } => {}
@@ -2986,6 +2987,25 @@ impl<H: HeapHost> Heap<H> {
                 if cleanup.index() >= index || !self.kind(cleanup)?.is_callable() {
                     return Err(SnapshotError::Invalid);
                 }
+            }
+            ObjectKind::AsyncFromSync { iterator, next } => {
+                if iterator.index() >= index {
+                    return Err(SnapshotError::Invalid);
+                }
+                self.object(iterator)?;
+                if let Some(next) = next {
+                    if next.index() >= index {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    // A cached non-callable next method is valid until stepped.
+                    self.object(next)?;
+                }
+            }
+            ObjectKind::IteratorReject(iterator) => {
+                if iterator.index() >= index {
+                    return Err(SnapshotError::Invalid);
+                }
+                self.object(iterator)?;
             }
             ObjectKind::BoundFunction { target, .. } => {
                 if target.index() >= index || !self.kind(target)?.is_callable() {

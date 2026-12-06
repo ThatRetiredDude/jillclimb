@@ -440,6 +440,19 @@ where
             out.u32(string.index())?;
             out.size(index)
         }
+        ObjectKind::AsyncFromSync { iterator, next } => {
+            out.u8(61)?;
+            out.u32(iterator.index())?;
+            write_index(out, next.map(ObjectId::index))
+        }
+        ObjectKind::IteratorUnwrap(done) => {
+            out.u8(62)?;
+            out.flag(done)
+        }
+        ObjectKind::IteratorReject(iterator) => {
+            out.u8(63)?;
+            out.u32(iterator.index())
+        }
         ObjectKind::ArrayIterator { array, index, kind } => {
             out.u8(10)?;
             write_index(out, array.map(ObjectId::index))?;
@@ -603,6 +616,12 @@ where
             string: StringId::new(input.u32()?),
             index: input.size()?,
         },
+        61 => ObjectKind::AsyncFromSync {
+            iterator: ObjectId::new(input.u32()?),
+            next: read_index(input)?.map(ObjectId::new),
+        },
+        62 => ObjectKind::IteratorUnwrap(input.flag()?),
+        63 => ObjectKind::IteratorReject(ObjectId::new(input.u32()?)),
         10 => {
             let array = read_index(input)?.map(ObjectId::new);
             let index = input.size()?;

@@ -34,6 +34,14 @@ pub enum ObjectKind {
         index: usize,
         kind: ArrayIteration,
     },
+    AsyncFromSync {
+        iterator: ObjectId,
+        // All primitives fail when called. Preserve the timing of that
+        // failure without retaining a primitive that cannot be observed.
+        next: Option<ObjectId>,
+    },
+    IteratorUnwrap(bool),
+    IteratorReject(ObjectId),
     Function {
         program: u32,
         function: u32,
@@ -130,6 +138,8 @@ impl ObjectKind {
         matches!(
             self,
             Self::Builtin(_)
+                | Self::IteratorUnwrap(_)
+                | Self::IteratorReject(_)
                 | Self::HostFunction(_)
                 | Self::HtmlDda(_)
                 | Self::FormatFunction(_)
