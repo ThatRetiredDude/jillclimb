@@ -7,7 +7,7 @@ use call::ErrorKind;
 use canonical_tag::{Error, Overrides};
 use coerce::Text;
 use heap::Strings;
-use language_tag::{Keyword, LanguageField, LanguageTag};
+use language_tag::{Keyword, LanguageField, LanguageTag, weekday_name};
 use policy::{Budget, Fault, Host, Resource};
 use value::{BigIntId, StringId, Value};
 
@@ -92,7 +92,7 @@ impl Settings {
             };
             let units = text.units(strings)?;
             let saved = if let Field::Key(Keyword::FirstDayOfWeek) = field
-                && let Some(day) = weekday(units)
+                && let Some(day) = weekday_name(units)
             {
                 Saved::Day(day)
             } else {
@@ -253,18 +253,5 @@ pub fn fault<E>(error: Error<Fault<E>>) -> Fault<E> {
         Error::Overflow => Fault::Overflow,
         Error::Capacity => Fault::Capacity,
         Error::Step(e) => e,
-    }
-}
-
-const fn weekday(input: &[u16]) -> Option<[u8; 3]> {
-    match input {
-        [0x30 | 0x37] => Some(*b"sun"),
-        [0x31] => Some(*b"mon"),
-        [0x32] => Some(*b"tue"),
-        [0x33] => Some(*b"wed"),
-        [0x34] => Some(*b"thu"),
-        [0x35] => Some(*b"fri"),
-        [0x36] => Some(*b"sat"),
-        _ => None,
     }
 }

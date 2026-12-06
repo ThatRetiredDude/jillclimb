@@ -351,3 +351,57 @@ fn keyword_overrides() {
     );
     assert_eq!(update("en", &options), "en-u-ca-islamic-civil-kn-nu-latn");
 }
+
+/// Region overrides, subdivisions, numeric territory aliases and
+/// likely subtags are considered in the ECMA-402 preference order.
+#[test]
+fn region_preferences() {
+    for (tag, expected) in [
+        ("en-CA-u-rg-ukzzzz-sd-auvic", "GB,CA"),
+        ("de-u-sd-fr75", "FR"),
+        ("en-u-rg-419zzzz", "419,US"),
+        ("zh-Hant-u-rg-840zzzz", "US,TW"),
+        ("hy-u-sd-suzzzz", "RU"),
+        ("zzzzz", "001"),
+        ("en-u-rg-usabcde-sd-fraaa-foo", "US"),
+        ("en-x-u-rg-gbzzzz", "US"),
+    ] {
+        let raw: Vec<_> = tag.encode_utf16().collect();
+        let p = canonical_tag::RegionPreference::of(parse(&raw), || Ok::<_, ()>(())).unwrap();
+        let observed: Vec<_> = p
+            .regions()
+            .map(|key| {
+                String::from_utf8(key.to_vec())
+                    .unwrap()
+                    .trim_end_matches('\0')
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(observed.join(","), expected, "{tag}");
+        assert!(matches!(
+            canonical_tag::RegionPreference::of(parse(&raw), || Err("halt")),
+            Err(canonical_tag::Error::Step("halt"))
+        ));
+    }
+}
+
+/// Explicit unknown scripts stay unknown. Region overrides never
+/// determine the writing system.
+#[test]
+fn script_preferences() {
+    for (tag, expected) in [
+        ("und", Some(*b"Latn")),
+        ("ar-Latn", Some(*b"Latn")),
+        ("ar-Zzzz", Some(*b"Zzzz")),
+        ("en-u-rg-egzzzz", Some(*b"Latn")),
+        ("az-IR", Some(*b"Arab")),
+        ("zh-TW", Some(*b"Hant")),
+        ("zzzzz", None),
+    ] {
+        let raw: Vec<_> = tag.encode_utf16().collect();
+        assert_eq!(
+            canonical_tag::writing_system(parse(&raw), || Ok::<_, ()>(())).unwrap(),
+            expected
+        );
+    }
+}

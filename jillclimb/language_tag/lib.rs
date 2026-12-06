@@ -4,6 +4,9 @@
 #![no_std]
 
 const HYPHEN: u16 = 0x2d;
+const WEEKDAYS: [[u8; 3]; 7] = [
+    *b"mon", *b"tue", *b"wed", *b"thu", *b"fri", *b"sat", *b"sun",
+];
 
 /// A well-formed tag. Subtags retain the caller's spelling and order.
 #[derive(Clone, Copy, Debug)]
@@ -69,11 +72,45 @@ impl<'a> LanguageTag<'a> {
     pub fn keyword<E>(
         &self,
         key: Keyword,
+        step: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<&'a [u16]>, E> {
+        self.unicode_value(key.name(), step)
+    }
+
+    /// Region prefix of a syntactically valid Unicode subdivision ID.
+    /// ECMA-402 tests its grammar independently of registry membership.
+    pub fn subdivision<E>(
+        &self,
+        key: RegionKey,
+        step: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<&'a [u16]>, E> {
+        let name = match key {
+            RegionKey::Subdivision => *b"sd",
+            RegionKey::Override => *b"rg",
+        };
+        let Some(text) = self.unicode_value(name, step)? else {
+            return Ok(None);
+        };
+        for width in [2, 3] {
+            if let Some((code, suffix)) = text.split_at_checked(width)
+                && region(code)
+                && (1..=4).contains(&suffix.len())
+                && suffix.iter().all(|&u| letter(u) || digit(u))
+            {
+                return Ok(Some(code));
+            }
+        }
+        Ok(None)
+    }
+
+    fn unicode_value<E>(
+        &self,
+        key: [u8; 2],
         mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<Option<&'a [u16]>, E> {
         let mut subtags = Subtags(self.extensions);
         let mut unicode = false;
-        let name = key.name().map(u16::from);
+        let name = key.map(u16::from);
         step()?;
         while let Some(tag) = subtags.take_if(|_| true) {
             step()?;
@@ -273,6 +310,34 @@ impl Keyword {
             Self::FirstDayOfWeek => *b"fw",
         }
     }
+}
+
+/// Unicode locale extension keys that carry a subdivision ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegionKey {
+    Subdivision,
+    Override,
+}
+
+/// Recognize the numeric spellings in ECMA-402 `WeekdayToUValue`.
+/// Preserve any other input so the caller can check its Unicode type.
+pub fn weekday_name(text: &[u16]) -> Option<[u8; 3]> {
+    let [digit] = text else { return None };
+    if *digit == 0x30 {
+        return WEEKDAYS.last().copied();
+    }
+    let index = digit.checked_sub(0x31)?;
+    WEEKDAYS.get(usize::from(index)).copied()
+}
+
+/// Return the ISO day number of a canonical Unicode First Day Identifier.
+pub fn weekday_number(text: &[u16]) -> Option<u8> {
+    for (day, name) in (1..=7).zip(WEEKDAYS) {
+        if name.map(u16::from) == text {
+            return Some(day);
+        }
+    }
+    None
 }
 
 /// A Unicode BCP 47 type contains one or more ASCII alphanumeric subtags

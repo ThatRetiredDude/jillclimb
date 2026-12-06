@@ -220,3 +220,22 @@ fn option_types() {
     );
     assert_eq!(steps, 3);
 }
+
+/// The two Sunday spellings produce the same ISO day. All other
+/// numeric and noncanonical strings remain outside the conversion table.
+#[test]
+fn weekday_mapping() {
+    for n in 0_u8..=7 {
+        let name = language_tag::weekday_name(&[u16::from(b'0' + n)]).unwrap();
+        let expected = if n == 0 { 7 } else { n };
+        assert_eq!(
+            language_tag::weekday_number(&name.map(u16::from)),
+            Some(expected)
+        );
+    }
+    for invalid in ["01", "8", "sunday", "", "MON", "Ⅳ", "sun-day"] {
+        let text: Vec<_> = invalid.encode_utf16().collect();
+        assert_eq!(language_tag::weekday_name(&text), None);
+        assert_eq!(language_tag::weekday_number(&text), None);
+    }
+}

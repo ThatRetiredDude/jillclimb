@@ -6,7 +6,7 @@
 use core::cmp::Ordering;
 use core::fmt;
 
-use language_tag::{Keyword, LanguageField, LanguageTag, is_well_formed_type};
+use language_tag::{Keyword, LanguageField, LanguageTag, RegionKey, is_well_formed_type};
 
 const EMPTY: Subtag = [0; 8];
 const UND: Subtag = *b"und\0\0\0\0\0";
@@ -89,6 +89,51 @@ impl Likely {
             }
         }
         maximal
+    }
+}
+
+/// ECMA-402 `RegionPreference` for a canonical locale. CLDR region table
+/// keys are three ASCII digits or two uppercase letters padded with zero.
+pub struct RegionPreference {
+    region: [u8; 3],
+    alternate: Option<[u8; 3]>,
+}
+
+impl RegionPreference {
+    /// Prefer an explicit region, then a subdivision, then likely subtags.
+    /// A separate regional override may have more specific service data.
+    pub fn of<E>(
+        tag: LanguageTag<'_>,
+        step: impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, Error<E>> {
+        let mut out = Output::new(None, step);
+        let region = if let Some(code) = tag.region() {
+            part(code)?
+        } else if let Some(code) = out.subdivision(tag, RegionKey::Subdivision)? {
+            code
+        } else {
+            let mut id = out.identity(tag)?;
+            out.likely(&mut id, Likely::Maximize)?;
+            let [_, _, region] = id.base;
+            region
+        };
+        let alternate = out.subdivision(tag, RegionKey::Override)?;
+        let key = |[a, b, c, ..]: Subtag| [a.to_ascii_uppercase(), b.to_ascii_uppercase(), c];
+        Ok(Self {
+            region: if region == EMPTY {
+                *b"001"
+            } else {
+                key(region)
+            },
+            alternate: alternate.map(key),
+        })
+    }
+
+    /// A service tries the override first, then the locale's own region.
+    pub fn regions(&self) -> impl Iterator<Item = [u8; 3]> {
+        self.alternate
+            .into_iter()
+            .chain(core::iter::once(self.region))
     }
 }
 
@@ -290,24 +335,49 @@ where
         Ok(mask)
     }
 
-    fn language(&mut self, tag: LanguageTag<'_>, change: Change<'_>) -> Result<(), Error<E>> {
+    fn identity(&mut self, tag: LanguageTag<'_>) -> Result<Id, Error<E>> {
         let language = part(tag.language())?;
-        let mut variants = tag.variants();
         let mut id = Id {
             base: [
                 if language == UND { EMPTY } else { language },
                 part(tag.script().unwrap_or_default())?,
                 part(tag.region().unwrap_or_default())?,
             ],
-            variants: self.known_variants(variants)?,
+            variants: self.known_variants(tag.variants())?,
         };
         self.aliases(&mut id)?;
+        Ok(id)
+    }
+
+    fn likely(&mut self, id: &mut Id, form: Likely) -> Result<(), Error<E>> {
+        self.tick()?;
+        id.base = form.replace(id.base);
+        self.aliases(id)
+    }
+
+    fn subdivision(
+        &mut self,
+        tag: LanguageTag<'_>,
+        key: RegionKey,
+    ) -> Result<Option<Subtag>, Error<E>> {
+        let Some(code) = tag.subdivision(key, &mut self.step).map_err(Error::Step)? else {
+            return Ok(None);
+        };
+        // Canonicalize "und-" plus the region independently of the tag.
+        let mut id = Id {
+            base: [EMPTY, EMPTY, part(code)?],
+            variants: 0,
+        };
+        self.aliases(&mut id)?;
+        let [_, _, region] = id.base;
+        Ok((region != EMPTY).then_some(region))
+    }
+
+    fn language(&mut self, tag: LanguageTag<'_>, change: Change<'_>) -> Result<(), Error<E>> {
+        let mut id = self.identity(tag)?;
+        let mut variants = tag.variants();
         match change {
-            Change::Likely(likely) => {
-                self.tick()?;
-                id.base = likely.replace(id.base);
-                self.aliases(&mut id)?;
-            }
+            Change::Likely(likely) => self.likely(&mut id, likely)?,
             Change::Options(options) => {
                 for (current, new) in id.base.iter_mut().zip(options.base) {
                     if let Some(value) = new {
@@ -691,6 +761,27 @@ pub fn is_canonical<E>(
     };
     writer.run(tag, Change::None)?;
     Ok(matches!(writer.sink, Sink::Compare(Some([]))))
+}
+
+/// Script identifier for `TextDirectionOfLocale`. Infer it only when
+/// absent. Unrecognized languages need not have a likely script.
+pub fn writing_system<E>(
+    tag: LanguageTag<'_>,
+    step: impl FnMut() -> Result<(), E>,
+) -> Result<Option<[u8; 4]>, Error<E>> {
+    let mut out = Output::new(None, step);
+    out.tick()?;
+    let script = if let Some(script) = tag.script() {
+        part(script)?
+    } else {
+        let id = out.identity(tag)?;
+        let Some([_, script, _]) = maximize(id.base) else {
+            return Ok(None);
+        };
+        script
+    };
+    let [a, b, c, d, ..] = script;
+    Ok((script != EMPTY).then_some([a.to_ascii_uppercase(), b, c, d]))
 }
 
 fn maximize([lang, mut script, mut region]: [Subtag; 3]) -> Option<[Subtag; 3]> {
