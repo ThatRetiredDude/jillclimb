@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
         "//jillclimb/policy",
+        "//jillclimb/promise_objects",
         "//jillclimb/property",
         "//jillclimb/to_object",
         "//jillclimb/value",

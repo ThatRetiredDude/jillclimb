@@ -9,6 +9,7 @@ use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, PromiseMethod, WellKnownSymbol};
 use jobs::{Callbacks, Function, Job, JobHost, Jobs, Promise, Reactions, Resolver, Settlement};
 use policy::{Budget, Fault, Resource};
+use promise_objects::{Functions, attach, new_capability, new_promise, with_resolvers};
 use property::{Descriptor, Kind};
 use to_object::to_object;
 use value::{ObjectId, PropertyKey, Value};
@@ -283,18 +284,16 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
     }
 
     fn read(&mut self, object: ObjectId, key: Key, next: Next) -> Result<Action, Fault<H::Error>> {
-        let key = match key {
-            Key::Then => self.find(b"then")?,
-            Key::Constructor => self.find(b"constructor")?,
-            Key::Prototype => self.find(b"prototype")?,
-            Key::Species => Some(PropertyKey::Symbol(
-                self.heap.well_known(WellKnownSymbol::Species)?,
-            )),
-        };
-        let descriptor = if let Some(key) = key {
-            self.heap.lookup(self.host, self.budget, object, key)?
-        } else {
-            None
+        let descriptor = match key {
+            Key::Then => self.named(object, b"then")?,
+            Key::Constructor => self.named(object, b"constructor")?,
+            Key::Prototype => self.named(object, b"prototype")?,
+            Key::Species => self.heap.lookup(
+                self.host,
+                self.budget,
+                object,
+                PropertyKey::Symbol(self.heap.well_known(WellKnownSymbol::Species)?),
+            )?,
         };
         let value = match descriptor.map(|d| d.kind) {
             Some(Kind::Data { value, .. }) => value,
@@ -320,14 +319,13 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         self.advance(next, Ok(value))
     }
 
-    fn find<const N: usize>(
+    fn named<const N: usize>(
         &mut self,
+        object: ObjectId,
         ascii: &[u8; N],
-    ) -> Result<Option<PropertyKey>, Fault<H::Error>> {
-        Ok(self
-            .heap
-            .find(self.host, self.budget, &ascii.map(u16::from))?
-            .map(PropertyKey::String))
+    ) -> Result<Option<Descriptor>, Fault<H::Error>> {
+        self.heap
+            .lookup_units(self.host, self.budget, object, &ascii.map(u16::from))
     }
 
     /// Called only for guest completions. A storage, policy or cancellation
@@ -493,73 +491,48 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
             .reserve(self.host, self.budget, slots, units)
             .await?;
         let mut batch = self.heap.batch();
-        let object = batch.create_object(
-            self.host,
-            self.budget,
-            ObjectKind::Ordinary,
-            Some(prototype),
-        )?;
-        let (promise, pair) = Promise::new(object);
-        batch.set_kind(object, ObjectKind::Promise(promise))?;
-        let returns = Value::Object(object);
         match purpose {
             Purpose::Settle(result) => {
-                self.budget.check(self.host)?;
+                let pair = new_promise(self.host, self.budget, &mut batch, prototype)?;
                 batch.commit();
-                self.resolve(pair, result, returns)
+                self.resolve(pair, result, Value::Object(pair.promise()))
             }
             Purpose::Construct(executor) => {
-                let callbacks = callbacks(self.host, self.budget, &mut batch, pair)?;
+                let pair = new_promise(self.host, self.budget, &mut batch, prototype)?;
+                let callbacks =
+                    Functions::new(self.host, self.budget, &mut batch)?.callbacks(pair)?;
                 self.budget.check(self.host)?;
                 batch.commit();
                 Ok(Action::call(
                     executor,
                     Value::Undefined,
                     arguments(callbacks),
-                    Next::Executor { pair, returns },
+                    Next::Executor {
+                        pair,
+                        returns: Value::Object(pair.promise()),
+                    },
                 ))
             }
             Purpose::Then(then) => {
-                let callbacks = callbacks(self.host, self.budget, &mut batch, pair)?;
-                let ObjectKind::Promise(mut source) = batch.kind(then.source)? else {
-                    return Err(Fault::InvalidState);
-                };
+                let cap = new_capability(self.host, self.budget, &mut batch)?;
                 let reactions = Reactions {
                     fulfilled: then.fulfilled,
                     rejected: then.rejected,
-                    capability: Some(callbacks),
+                    capability: Some(cap.callbacks),
                 };
-                batch.commit_transition(self.host, self.budget, then.source, |budget| {
-                    self.jobs.then(self.host, budget, &mut source, reactions)?;
-                    Ok(ObjectKind::Promise(source))
-                })?;
-                Ok(Action::returned(returns))
-            }
-            Purpose::WithResolvers => {
-                let callbacks = callbacks(self.host, self.budget, &mut batch, pair)?;
-                let prototype = batch.intrinsic(Intrinsic::ObjectPrototype)?;
-                let record = batch.create_object(
+                attach(
                     self.host,
                     self.budget,
-                    ObjectKind::Ordinary,
-                    Some(prototype),
+                    batch,
+                    self.jobs,
+                    then.source,
+                    reactions,
                 )?;
-                for (name, value) in [
-                    ("promise", object),
-                    ("resolve", callbacks.resolve),
-                    ("reject", callbacks.reject),
-                ] {
-                    let key = batch.intern_str(self.host, self.budget, name)?;
-                    if !batch.define(
-                        self.host,
-                        self.budget,
-                        record,
-                        PropertyKey::String(key),
-                        Descriptor::data(Value::Object(value)).into(),
-                    )? {
-                        return Err(Fault::InvalidState);
-                    }
-                }
+                Ok(Action::returned(Value::Object(cap.promise)))
+            }
+            Purpose::WithResolvers => {
+                let cap = new_capability(self.host, self.budget, &mut batch)?;
+                let record = with_resolvers(self.host, self.budget, &mut batch, cap)?;
                 self.budget.check(self.host)?;
                 batch.commit();
                 Ok(Action::returned(Value::Object(record)))
@@ -673,7 +646,7 @@ where
             }
             heap.reserve(host, budget, 9, 10).await?;
             let mut batch = heap.batch();
-            let pair = callbacks(host, budget, &mut batch, resolver)?;
+            let pair = Functions::new(host, budget, &mut batch)?.callbacks(resolver)?;
             batch.commit_transition(host, budget, resolver.promise(), |budget| {
                 jobs.pop(host, budget)?;
                 Ok(ObjectKind::Promise(promise))
@@ -741,53 +714,4 @@ const fn forward<E>(
 
 const fn arguments(pair: Callbacks) -> Arguments {
     Arguments::Two([Value::Object(pair.resolve), Value::Object(pair.reject)])
-}
-
-/// Create fresh, non-constructible resolving functions with anonymous
-/// names, arity one, and the original Function prototype.
-fn callbacks<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    pair: Resolver,
-) -> Result<Callbacks, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let prototype = heap.intrinsic(Intrinsic::FunctionPrototype)?;
-    let length = heap.intern_str(host, budget, "length")?;
-    let name = heap.intern_str(host, budget, "name")?;
-    let empty = heap.intern_str(host, budget, "")?;
-    let mut function = |kind| {
-        let id = heap.create_object(
-            host,
-            budget,
-            ObjectKind::PromiseFunction(kind),
-            Some(prototype),
-        )?;
-        for (key, value) in [(length, Value::Number(1.0)), (name, Value::String(empty))] {
-            let descriptor = Descriptor {
-                configurable: true,
-                enumerable: false,
-                kind: Kind::Data {
-                    value,
-                    writable: false,
-                },
-            };
-            if !heap.define(
-                host,
-                budget,
-                id,
-                PropertyKey::String(key),
-                descriptor.into(),
-            )? {
-                return Err(Fault::InvalidState);
-            }
-        }
-        Ok(id)
-    };
-    Ok(Callbacks {
-        resolve: function(Function::Resolve(pair))?,
-        reject: function(Function::Reject(pair))?,
-    })
 }
