@@ -93,13 +93,14 @@ impl Input {
             Self::First(mut slice, end) => {
                 slice.start = slice.length.clamped_index(state.inputs().integer(value)?);
                 if matches!(end, Value::Undefined) {
-                    slice.bound(slice.length.get())
+                    slice.bound(state, slice.length.get())
                 } else {
                     Ok(Action::Convert(Self::Last(slice), end))
                 }
             }
             Self::Last(slice) => {
-                slice.bound(slice.length.clamped_index(state.inputs().integer(value)?))
+                let end = slice.length.clamped_index(state.inputs().integer(value)?);
+                slice.bound(state, end)
             }
         }
     }
@@ -135,19 +136,49 @@ struct Slice {
     source: ObjectId,
     start: usize,
     length: Length,
-    shared: bool,
+    kind: SliceKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SliceKind {
+    Ordinary,
+    Shared,
+    Immutable,
 }
 
 impl Slice {
     /// Relative indices use the original length, even if conversion
     /// detached or resized the source. Only the copy uses live bounds.
-    fn bound<E>(mut self, end: usize) -> Result<Action, Failure<E>> {
+    fn bound<H>(mut self, state: &mut State<'_, H>, end: usize) -> Result<Action, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost,
+    {
         self.length = Length::new(end.saturating_sub(self.start)).ok_or(Fault::InvalidState)?;
+        if matches!(self.kind, SliceKind::Immutable) {
+            // sliceToImmutable skips species construction and rejects any
+            // loss of the requested end, even when the new length is zero.
+            let source = state.inputs().buffer(Value::Object(self.source))?;
+            if source.shape.is_detached() {
+                return Err(Failure::Guest(ErrorKind::Type));
+            }
+            if source.shape.byte_length() < end {
+                return Err(Failure::Guest(ErrorKind::Range));
+            }
+            return Ok(Action::Create(
+                Buffer::immutable(self.length.get())?,
+                state.heap.intrinsic(Intrinsic::ArrayBufferPrototype)?,
+                Source::Slice(source.id, self.start),
+            ));
+        }
         Ok(Action::Species(self))
     }
 
+    const fn is_shared(self) -> bool {
+        matches!(self.kind, SliceKind::Shared)
+    }
+
     const fn default(self) -> Intrinsic {
-        if self.shared {
+        if self.is_shared() {
             Intrinsic::SharedArrayBuffer
         } else {
             Intrinsic::ArrayBuffer
@@ -184,13 +215,13 @@ impl Slice {
             return Ok(TYPE_ERROR);
         }
         let n = self.length.get();
-        let shape = if self.shared {
+        let shape = if self.is_shared() {
             Buffer::shared(n, None)
         } else {
             Buffer::new(n, None)
         }
         .map_err(|_| Fault::InvalidState)?;
-        let prototype = state.heap.intrinsic(prototype(self.shared))?;
+        let prototype = state.heap.intrinsic(prototype(self.is_shared()))?;
         let value =
             pin!(state.create(shape, prototype, Source::Slice(source.id, self.start))).await?;
         Ok(Complete(Return(Value::Object(value))))
@@ -212,7 +243,7 @@ impl Slice {
             Ok(source) => source,
             Err(error) => return Ok(Complete(error.completion()?)),
         };
-        if target.shape.is_shared() != self.shared
+        if target.shape.is_shared() != self.is_shared()
             || target.shape.is_detached()
             || target.shape.is_immutable()
             || target.id == source.id
@@ -459,6 +490,7 @@ where
     let value = match method {
         Method::ByteLength => Value::Number(length.number()),
         Method::Detached => Value::Boolean(shape.is_detached()),
+        Method::Immutable => Value::Boolean(shape.is_immutable()),
         Method::MaxByteLength => {
             let max = Length::new(shape.max_byte_length()).ok_or(Fault::InvalidState)?;
             Value::Number(max.number())
@@ -470,9 +502,11 @@ where
             }
             return Ok(Action::Convert(Input::Resize(id), first));
         }
-        Method::Transfer | Method::TransferToFixedLength => {
+        Method::Transfer | Method::TransferToFixedLength | Method::TransferToImmutable => {
             let mode = if method == Method::Transfer {
                 Transfer::Preserve
+            } else if method == Method::TransferToImmutable {
+                Transfer::Immutable
             } else {
                 Transfer::Fixed
             };
@@ -481,15 +515,22 @@ where
             }
             return Ok(Action::Convert(Input::Transfer(id, mode), first));
         }
-        Method::Slice => {
+        Method::Slice | Method::SliceToImmutable => {
             if shape.is_detached() {
                 return Err(Failure::Guest(ErrorKind::Type));
             }
+            let kind = if method == Method::SliceToImmutable {
+                SliceKind::Immutable
+            } else if shared {
+                SliceKind::Shared
+            } else {
+                SliceKind::Ordinary
+            };
             let slice = Slice {
                 source: object,
                 start: 0,
                 length,
-                shared,
+                kind,
             };
             return Ok(Action::Convert(Input::First(slice, call.arg(1)), first));
         }

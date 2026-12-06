@@ -963,6 +963,9 @@ builtins! {
             1808 Slice(2, "slice");
             1809 Transfer(0, "transfer");
             1810 TransferToFixedLength(0, "transferToFixedLength");
+            1811 Immutable(0, get "immutable");
+            1812 SliceToImmutable(2, "sliceToImmutable");
+            1813 TransferToImmutable(0, "transferToImmutable");
         }
     }
     SharedArrayBuffer(SharedArrayBufferMethod) {

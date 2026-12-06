@@ -45,3 +45,14 @@ host_test(
         "//jillclimb",
     ],
 )
+
+host_test(
+    name = "immutable_test",
+    size = "small",
+    src = "immutable.rs",
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
+        "//jillclimb",
+    ],
+)
