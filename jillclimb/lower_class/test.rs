@@ -3,7 +3,7 @@
 
 use bytecode::{Constant, FunctionId, FunctionKind, Instruction, MethodKind, Register, Target};
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, Program, compile};
+use jillclimb::{CompileError, CompileOptions, Fault, Limit, Policy, Program, Resource, compile};
 
 fn program(source: &str) -> Program<Vec<u8>> {
     run(compile(
@@ -95,4 +95,65 @@ fn class_regions() {
         let end = usize::try_from(meta.source_end).unwrap();
         assert_eq!(&program.source().unwrap()[start..end], text);
     }
+}
+
+/// Only a non-static literal name selects a constructor. Computed and
+/// static occurrences of the same key still define ordinary methods.
+#[test]
+fn constructor_keys() {
+    let source =
+        r#"class C { ["constructor"](){} static constructor(){} "cons\u0074ructor"(x){} }"#;
+    let program = program(source);
+    assert_eq!(program.sections().functions, 3);
+    let constructor = program.function(FunctionId(0)).unwrap();
+    assert_eq!(constructor.kind, FunctionKind::Class);
+    assert_eq!(constructor.length, 1);
+    let first = program.function(FunctionId(1)).unwrap();
+    let second = program.function(FunctionId(2)).unwrap();
+    assert_eq!(first.kind, FunctionKind::Method);
+    assert_eq!(second.kind, FunctionKind::Method);
+    let start = usize::try_from(first.source_start).unwrap();
+    let end = usize::try_from(first.source_end).unwrap();
+    assert_eq!(&source[start..end], r#"["constructor"](){}"#);
+}
+
+/// Deeply nested computed class keys use the compiler's explicit work stack.
+#[test]
+fn nested_computed_class_keys() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = format!("{}0{}", "class C { [".repeat(512), "](){} }".repeat(512));
+            let program = run(compile(
+                &Local,
+                &source,
+                CompileOptions::default(),
+                &Policy::permissive(),
+            ))
+            .unwrap();
+            assert_eq!(program.sections().functions, 1024);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Every lower compilation budget exits with the same typed fault.
+#[test]
+fn compilation_cutoffs() {
+    let source = "class C { [k](){} get p(){} constructor(x){} static set p(v){} }";
+    for fuel in 0..2000 {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::CompileWork, Limit::Finite(fuel));
+        match run(compile(&Local, source, CompileOptions::default(), &policy)) {
+            Err(CompileError::Fault(Fault::Exhausted(Resource::CompileWork))) => {}
+            Ok(program) => {
+                assert!(fuel > 0);
+                assert_eq!(program.sections().functions, 4);
+                return;
+            }
+            Err(error) => panic!("unexpected fault at budget {fuel}: {error:?}"),
+        }
+    }
+    panic!("compile budget exceeded");
 }
