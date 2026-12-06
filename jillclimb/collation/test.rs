@@ -898,10 +898,57 @@ fn leading_jamo() {
     }
 }
 
+/// Danish and Norwegian place aa with å at primary strength.
+/// Finnish distinguishes v and w in its standard order only.
+#[test]
+fn nordic_orders() {
+    for locale in [
+        Locale::Danish,
+        Locale::Norwegian,
+        Locale::Bokmal,
+        Locale::Nynorsk,
+    ] {
+        for order in [Order::sort(locale), Order::search(locale)] {
+            let settings = Settings {
+                order,
+                ..Settings::default()
+            };
+            check(settings, "z", "æ", Ordering::Less);
+            check(settings, "æ", "ø", Ordering::Less);
+            check(settings, "ø", "å", Ordering::Less);
+            check(settings, "å", "aa", Ordering::Less);
+            check(settings, "a\u{316}\u{30a}", "å\u{316}", Ordering::Equal);
+            let base = Settings {
+                sensitivity: Sensitivity::Base,
+                ..settings
+            };
+            check(base, "Aa", "Å", Ordering::Equal);
+            check(base, "þ", "th", Ordering::Equal);
+            check(base, "a-a", "aa", Ordering::Less);
+        }
+    }
+    let base = Settings {
+        order: Order::sort(Locale::Finnish),
+        sensitivity: Sensitivity::Base,
+        ..Settings::default()
+    };
+    check(base, "v", "w", Ordering::Less);
+    check(base, "å", "ä", Ordering::Less);
+    check(base, "ä", "ö", Ordering::Less);
+    let trad = Settings {
+        order: Order::new(Locale::Finnish, Usage::SortBy(Collation::Traditional)).unwrap(),
+        ..base
+    };
+    check(trad, "v", "w", Ordering::Equal);
+    check(trad, "õ", "ö", Ordering::Equal);
+}
+
 /// Each visit to either input can be interrupted. Insufficient scratch
 /// aborts the comparison before returning any ordering.
 #[test]
 fn cancellation_and_capacity() {
+    interrupted(Order::sort(Locale::Maltese), "ċgħgĦĠħĦ");
+    interrupted(Order::search(Locale::Danish), "aaAAæøŰÞ");
     interrupted(
         Order::new(Locale::Korean, Usage::SortBy(Collation::Jamo)).unwrap(),
         "ᄀᄀᄀᄀ각ㄲ깎",

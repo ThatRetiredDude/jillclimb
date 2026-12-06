@@ -752,6 +752,18 @@ fn main() {
     let swedish = table.tailor(rules(&xml["sv"], "\"standard\""));
     let traditional_sv = table.tailor(rules(&xml["sv"], "\"traditional\""));
     let turkish = table.tailor(rules(&xml["tr"], "\"standard\""));
+    let upper_first = |language: &str| {
+        let local = rules(&xml[language], "\"standard\"")
+            .trim_start()
+            .strip_prefix("[caseFirst upper]")
+            .unwrap();
+        table.tailor(local)
+    };
+    let danish = upper_first("da");
+    let maltese = upper_first("mt");
+    let finnish = table.tailor(rules(&xml["fi"], "\"standard\""));
+    let traditional_fi = table.tailor(rules(&xml["fi"], "\"traditional\""));
+    let norwegian = table.tailor(rules(&xml["no"], "\"standard\""));
     let (japanese, jis) = table.japanese(&xml["ja"]);
     fs::write(directory.join("jis.bin"), jis).unwrap();
     let lingala = table.tailor(rules(&xml["ln"], "\"standard\""));
@@ -800,21 +812,26 @@ fn main() {
     // These imports have disjoint first-point trees. Search can consult
     // them in precedence order without copying either one.
     for (language, delta, local) in [
+        ("da", "[import da-u-co-standard]\n[caseFirst off]", &danish),
         ("de", "[import de-u-co-phonebk]", &phonebook),
         ("es", spanish_rules.trim(), &spanish),
+        ("fi", "[import fi-u-co-standard]", &finnish),
+        ("no", "[import no-u-co-standard]", &norwegian),
         ("sv", "[import sv-u-co-standard]", &swedish),
         ("tr", "[import tr-u-co-standard]", &turkish),
     ] {
-        let imports = rules(&xml[language], "\"search\"")
+        let mut imports = rules(&xml[language], "\"search\"")
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#'));
-        assert!(imports.eq(["[import und-u-co-search]", delta]));
+        assert_eq!(imports.next(), Some("[import und-u-co-search]"));
+        assert!(imports.eq(delta.lines()));
         for key in local.entries.keys() {
             assert!(!search.entries.contains_key(&key[..1]));
         }
     }
-    for language in ["fr", "it"] {
+    // Bokmål and Nynorsk inherit no. French and Italian inherit the root.
+    for language in ["fr", "it", "nb", "nn"] {
         assert!(!xml[language].contains("<collations"));
     }
     let (options, thai) = rules(&xml["th"], "\"standard\"")
@@ -933,6 +950,11 @@ fn main() {
         (Tailoring::ZHUYIN, zhuyin),
         (Tailoring::UNIHAN, unihan),
         (Tailoring::JAMO, jamo),
+        (Tailoring::DANISH, danish),
+        (Tailoring::MALTESE, maltese),
+        (Tailoring::FINNISH, finnish),
+        (Tailoring::TRADITIONAL_FINNISH, traditional_fi),
+        (Tailoring::NORWEGIAN, norwegian),
     ];
     let mut roots = BTreeSet::new();
     for (root, table) in tables {

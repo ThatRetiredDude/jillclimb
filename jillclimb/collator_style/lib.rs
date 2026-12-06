@@ -125,6 +125,22 @@ pub struct Options {
 impl Options {
     pub const LOCALE_WIDTH: usize = "zh-Hant-u-co-stroke-kf-upper-kn-false".len();
 
+    /// Select sort or search locale data before reading explicit options.
+    /// A supported Unicode case keyword takes precedence over either default.
+    pub fn select(&mut self, order: Order) {
+        self.settings.order = order;
+        let sort = order.usage() != Usage::Search;
+        self.settings.ignore_punctuation = sort && order.locale() == Locale::Thai;
+        if !self.retain_case_first {
+            self.settings.case_first =
+                if sort && matches!(order.locale(), Locale::Danish | Locale::Maltese) {
+                    CaseFirst::Upper
+                } else {
+                    CaseFirst::False
+                };
+        }
+    }
+
     pub fn write_locale(self, output: &mut impl Write) -> fmt::Result {
         output.write_str(self.settings.order.locale.name())?;
         if let Usage::Locale(collation) = self.settings.order.usage {
@@ -209,6 +225,10 @@ impl Order {
                 Locale::TraditionalChinese | Locale::Taiwan | Locale::HongKong | Locale::Macao => {
                     (!search).then_some(Tailoring::STROKE)
                 }
+                Locale::Danish => Some(Tailoring::DANISH),
+                Locale::Maltese => (!search).then_some(Tailoring::MALTESE),
+                Locale::Finnish => Some(Tailoring::FINNISH),
+                Locale::Norwegian | Locale::Bokmal | Locale::Nynorsk => Some(Tailoring::NORWEGIAN),
                 Locale::English | Locale::French | Locale::Italian => None,
             },
             Usage::SortBy(ordering) | Usage::Locale(ordering) => Some(match ordering {
@@ -225,6 +245,9 @@ impl Order {
                 Collation::Phonebook => Tailoring::PHONEBOOK,
                 Collation::Traditional if self.locale == Locale::Spanish => {
                     Tailoring::TRADITIONAL_SPANISH
+                }
+                Collation::Traditional if self.locale == Locale::Finnish => {
+                    Tailoring::TRADITIONAL_FINNISH
                 }
                 Collation::Traditional => Tailoring::TRADITIONAL_SWEDISH,
             }),
@@ -261,14 +284,27 @@ pub enum Locale {
     Taiwan,
     HongKong,
     Macao,
+    Danish,
+    Maltese,
+    Finnish,
+    Norwegian,
+    Bokmal,
+    Nynorsk,
 }
 
 impl Locale {
     pub const fn collations(self) -> &'static [&'static str] {
         match self {
-            Self::English | Self::Thai | Self::French | Self::Italian | Self::Turkish => {
-                ROOT_COLLATIONS
-            }
+            Self::English
+            | Self::Thai
+            | Self::French
+            | Self::Italian
+            | Self::Turkish
+            | Self::Danish
+            | Self::Maltese
+            | Self::Norwegian
+            | Self::Bokmal
+            | Self::Nynorsk => ROOT_COLLATIONS,
             Self::Japanese => UNIHAN,
             Self::Korean => KOREAN,
             Self::German => PHONEBOOK,
@@ -280,7 +316,7 @@ impl Locale {
             | Self::Taiwan
             | Self::HongKong
             | Self::Macao => CHINESE,
-            Self::Spanish | Self::Swedish => TRADITIONAL,
+            Self::Spanish | Self::Swedish | Self::Finnish => TRADITIONAL,
         }
     }
 }
@@ -304,6 +340,12 @@ choices!(Locale {
     15 Taiwan "zh-TW";
     16 HongKong "zh-HK";
     17 Macao "zh-MO";
+    18 Danish "da";
+    19 Maltese "mt";
+    20 Finnish "fi";
+    21 Norwegian "no";
+    22 Bokmal "nb";
+    23 Nynorsk "nn";
 });
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -415,6 +457,11 @@ impl Tailoring {
     pub const ZHUYIN: Self = Self(u16::MAX - 23);
     pub const UNIHAN: Self = Self(u16::MAX - 24);
     pub const JAMO: Self = Self(u16::MAX - 25);
+    pub const DANISH: Self = Self(u16::MAX - 26);
+    pub const MALTESE: Self = Self(u16::MAX - 27);
+    pub const FINNISH: Self = Self(u16::MAX - 28);
+    pub const TRADITIONAL_FINNISH: Self = Self(u16::MAX - 29);
+    pub const NORWEGIAN: Self = Self(u16::MAX - 30);
 
     pub const fn root(self) -> u16 {
         self.0

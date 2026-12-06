@@ -403,6 +403,43 @@ fn installed_locales() {
     }
 }
 
+/// Sort and search have separate defaults. Supported case keywords and
+/// explicit options override them in both modes, including localeCompare.
+#[test]
+fn upper_first_locales() {
+    let source = r"
+        const da = Intl.Collator('da-DK');
+        const search = Intl.Collator('da', {usage:'search'});
+        const mt = Intl.Collator('mt');
+        const keyword = Intl.Collator('mt-u-kf-upper', {usage:'search'});
+        const override = Intl.Collator('da-u-kf-lower-kn', {usage:'search', caseFirst:'upper'});
+        const fi = Intl.Collator('fi-u-co-trad', {sensitivity:'base'});
+        Intl.Collator.supportedLocalesOf(['da','mt','fi','no','nb','nn']).join() === 'da,mt,fi,no,nb,nn' &&
+            new Intl.Locale('fi').getCollations().join() === 'emoji,eor,trad' &&
+            da.resolvedOptions().caseFirst === 'upper' && da.compare('A','a') < 0 &&
+            search.resolvedOptions().caseFirst === 'false' && search.compare('A','a') > 0 &&
+            da.compare('z','å') < 0 && search.compare('æ','ø') < 0 &&
+            'A'.localeCompare('a','da',{caseFirst:'lower'}) > 0 &&
+            mt.compare('A','a') < 0 && mt.compare('ġ','g') < 0 && mt.compare('għ','h') < 0 &&
+            keyword.resolvedOptions().locale === 'mt-u-kf-upper' && keyword.compare('A','a') < 0 &&
+            override.resolvedOptions().locale === 'da-u-kn' && override.compare('A','a') < 0 &&
+            fi.resolvedOptions().collation === 'trad' && fi.compare('w','v') === 0 &&
+            'w'.localeCompare('v','fi',{sensitivity:'base'}) > 0 &&
+            ['no','nb','nn'].every(tag => Intl.Collator(tag).compare('ø','å') < 0);
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Thai sort uses shifted punctuation by default. Search uses distinct
 /// locale data, and an explicit boolean overrides either default.
 #[test]
@@ -631,6 +668,8 @@ fn restored_comparator() {
             var uni = Intl.Collator('ja-u-co-unihan');
             var byRadical = uni.compare;
             var jl = Intl.Collator('ko-u-co-searchjl', {sensitivity:'base'});
+            var da = Intl.Collator('da'), upper = da.compare;
+            var fi = Intl.Collator('fi-u-co-trad', {sensitivity:'base'});
         ",
         CompileOptions::default(),
         &policy,
@@ -663,6 +702,8 @@ fn restored_comparator() {
                 uni.resolvedOptions().locale === 'ja-u-co-unihan' && byRadical === uni.compare &&
                 byRadical('𠀀','中') < 0 && byRadical('㋿','令和') > 0 &&
                 jl.resolvedOptions().locale === 'ko-u-co-searchjl' && jl.compare('ᄀᄀᄀ','깍') === 0 &&
+                da.resolvedOptions().caseFirst === 'upper' && da.compare === upper && upper('A','a') < 0 &&
+                fi.resolvedOptions().locale === 'fi-u-co-trad' && fi.compare('v','w') === 0 &&
                 cmp('🏳️‍🌈', '🏳‍🌈') === 0 &&
                 cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
         ",

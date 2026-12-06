@@ -262,8 +262,7 @@ impl<H: HeapHost> Context<'_, H> {
                 let locale =
                     intl_available::lookup(units, Locale::parse).ok_or(Fault::InvalidState)?;
                 let mut options = Options::default();
-                options.settings.order = Order::sort(locale);
-                options.settings.ignore_punctuation = locale == Locale::Thai;
+                options.select(Order::sort(locale));
                 if let Some(collation) = tag
                     .keyword(Keyword::Collation, &mut step)?
                     .and_then(Collation::parse)
@@ -320,8 +319,8 @@ impl<H: HeapHost> Context<'_, H> {
                 match field {
                     Field::Usage => {
                         if units == b"search".map(u16::from) {
-                            settings.order = Order::search(settings.order.locale());
-                            settings.ignore_punctuation = false;
+                            let order = Order::search(settings.order.locale());
+                            options.select(order);
                         } else if units != b"sort".map(u16::from) {
                             return Ok(Err(ErrorKind::Range));
                         }
