@@ -519,3 +519,57 @@ fn private_operands() {
         }
     }
 }
+
+/// No control transfer may skip scope entry and enter a private declaration
+/// batch. An object environment also cannot substitute for a class's scope.
+#[test]
+fn private_declaration_edges() {
+    let declare = Instruction::Declare {
+        name: ConstantId(0),
+        kind: Declaration::PrivateName,
+    };
+    let kind = FunctionKind::Normal;
+    for dest in [1, 2] {
+        let target = Target(dest);
+        for edge in [
+            Instruction::Jump { target },
+            Instruction::Branch {
+                test: Register(0),
+                target,
+                when: Condition::Truthy,
+            },
+        ] {
+            let script = [
+                edge,
+                Instruction::EnterScope,
+                declare,
+                Instruction::LeaveScope,
+                RETURN,
+            ];
+            assert_eq!(private_program(&script, kind, &[RETURN]).is_ok(), dest == 1);
+        }
+    }
+    for dest in [2, 3] {
+        let script = [
+            Instruction::Handler {
+                target: Target(dest),
+                dst: Register(0),
+                scopes: 0,
+            },
+            Instruction::Throw { src: Register(0) },
+            Instruction::EnterScope,
+            declare,
+            Instruction::LeaveScope,
+            RETURN,
+        ];
+        assert_eq!(private_program(&script, kind, &[RETURN]).is_ok(), dest == 2);
+    }
+    let script = [
+        Instruction::EnterWith {
+            object: Register(0),
+        },
+        declare,
+        RETURN,
+    ];
+    assert!(private_program(&script, kind, &[RETURN]).is_err());
+}
