@@ -4,22 +4,37 @@ host_binary(
     name = "generate",
     src = "generate.rs",
     deps = [
+        "//jillclimb/number_data/layout_source",
         "//jillclimb/number_unit",
         "//jillclimb/ucd/cldr_xml",
+    ],
+)
+
+filegroup(
+    name = "locales",
+    srcs = [
+        "@cldr//:common/main/de.xml",
+        "@cldr//:common/main/en.xml",
+        "@cldr//:common/main/en_001.xml",
+        "@cldr//:common/main/en_IN.xml",
+        "@cldr//:common/main/ja.xml",
+        "@cldr//:common/main/ko.xml",
+        "@cldr//:common/main/pt.xml",
+        "@cldr//:common/main/pt_PT.xml",
+        "@cldr//:common/main/root.xml",
+        "@cldr//:common/main/zh.xml",
+        "@cldr//:common/main/zh_Hant.xml",
     ],
 )
 
 genrule(
     name = "tables",
     srcs = [
-        "@cldr//:common/main/en.xml",
-        "@cldr//:common/main/root.xml",
+        ":locales",
         "@cldr//:common/supplemental/supplementalData.xml",
     ],
     outs = ["tables.in"],
-    cmd = "$(location :generate) $(location @cldr//:common/main/en.xml) " +
-          "$(location @cldr//:common/main/root.xml) " +
-          "$(location @cldr//:common/supplemental/supplementalData.xml) > $@",
+    cmd = "$(location :generate) $(location @cldr//:common/supplemental/supplementalData.xml) $(locations :locales) > $@",
     tools = [":generate"],
 )
 
@@ -28,6 +43,7 @@ interpreter_library(
     src = "lib.rs",
     compile_data = [":tables"],
     visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/number_locale"],
 )
 
 host_test(
@@ -35,6 +51,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":number_data",
+        "//jillclimb/number_locale",
         "//jillclimb/number_unit",
     ],
 )

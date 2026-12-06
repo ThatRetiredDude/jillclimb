@@ -7,7 +7,10 @@ use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
 
-use number_style::{Notation, Options, Precision, Range, Style, TrailingZero};
+use number_data::{Compact, Table};
+use number_style::{
+    CompactDisplay, CurrencyDisplay, Notation, Options, Precision, Range, Style, TrailingZero,
+};
 use policy::Fault;
 
 /// A nonzero String converted to a finite Intl mathematical value has at
@@ -97,7 +100,7 @@ where
         if options.style == Style::Percent && self.digits != [D::from(b'0')] {
             scaled.exponent = scaled.exponent.saturating_add(2);
         }
-        let mut power = exponent_for(options.notation, scaled.exponent);
+        let mut power = exponent_for(options, scaled.exponent);
         let mut base = scaled;
         base.exponent = scaled.exponent.saturating_sub(power);
         if options.notation != Notation::Standard {
@@ -105,7 +108,7 @@ where
             // require a larger power, e.g. 999.9 rounded to "1K".
             let probe = base.precision(false, options, output, &mut tick)?;
             if !probe.is_zero() && probe.exponent != base.exponent {
-                power = exponent_for(options.notation, scaled.exponent.saturating_add(1));
+                power = exponent_for(options, scaled.exponent.saturating_add(1));
                 base.exponent = scaled.exponent.saturating_sub(power);
             }
         }
@@ -370,13 +373,23 @@ pub fn integer_capacity<E>(digits: usize) -> Result<usize, Fault<E>> {
     Ok(width)
 }
 
-fn exponent_for(notation: Notation, magnitude: i32) -> i32 {
-    match notation {
+/// Use the same compact pattern when choosing the rounding exponent and
+/// emitting its label. CLDR currency symbols and codes have short scales.
+pub fn compact(options: Options, magnitude: i32) -> Option<&'static Compact> {
+    let Notation::Compact(display) = options.notation else {
+        return None;
+    };
+    let long = display == CompactDisplay::Long
+        && !matches!(options.style, Style::Currency { display, .. } if display != CurrencyDisplay::Name);
+    Table::get(options.locale).compact(magnitude, long)
+}
+
+fn exponent_for(options: Options, magnitude: i32) -> i32 {
+    match options.notation {
         Notation::Standard => 0,
         Notation::Scientific => magnitude,
         Notation::Engineering => magnitude.div_euclid(3).saturating_mul(3),
-        // English compact patterns stop at trillion.
-        Notation::Compact(_) => magnitude.clamp(0, 12).div_euclid(3).saturating_mul(3),
+        Notation::Compact(_) => compact(options, magnitude).map_or(0, |row| row.power),
     }
 }
 

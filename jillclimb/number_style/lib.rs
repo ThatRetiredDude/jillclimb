@@ -234,15 +234,15 @@ pub enum Grouping {
 }
 
 impl Grouping {
-    /// English groups whole triples from the right. Min2 suppresses
-    /// grouping below five integer digits, including any leading zeros.
-    pub const fn separators(self, integer_digits: usize) -> usize {
+    /// The bundled patterns all have a three-digit primary group.
+    /// The locale minimum counts digits to its left, including padding.
+    pub const fn enabled(self, integer_digits: usize, minimum: usize) -> bool {
+        let left = integer_digits.saturating_sub(3);
         match self {
-            Self::Off => 0,
-            Self::Min2 if integer_digits < 5 => 0,
-            Self::Always | Self::Auto | Self::Min2 => {
-                integer_digits.saturating_sub(1).div_euclid(3)
-            }
+            Self::Off => false,
+            Self::Always => left >= 1,
+            Self::Auto => left >= minimum,
+            Self::Min2 => left >= 2 && left >= minimum,
         }
     }
 }

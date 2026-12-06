@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "layout_source",
+    src = "lib.rs",
+    visibility = ["//jillclimb/number_data:__pkg__"],
+    deps = ["//jillclimb/ucd/cldr_xml"],
+)

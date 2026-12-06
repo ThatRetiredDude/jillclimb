@@ -1,14 +1,91 @@
-//! English number formatting data from the pinned CLDR release.
+//! Immutable number patterns and labels from the pinned CLDR release.
 #![no_std]
 #![forbid(unsafe_code)]
 
 use core::iter::Copied;
 use core::slice::Iter;
 
-const TABLES: Tables = include!("tables.in");
+use number_locale::Locale;
 
-/// Upper bound in UTF-8 bytes for two unit labels joined by " per ".
+const TABLES: &Tables = &include!("tables.in");
+
+/// Maximum UTF-8 storage needed to compose a numerator and denominator.
 pub const LABEL_WIDTH: usize = TABLES.width;
+
+pub struct Table {
+    pub plural: &'static [u16],
+    pub decimal: &'static str,
+    pub group: &'static str,
+    pub nan: &'static str,
+    pub approx: &'static str,
+    pub range: &'static str,
+    pub percent_space: &'static str,
+    pub name_space: &'static str,
+    pub secondary: usize,
+    pub minimum: usize,
+    pub standard: CurrencyPattern,
+    pub accounting: CurrencyPattern,
+    pub arabic: CurrencyPattern,
+    short: &'static [Compact],
+    long: &'static [Compact],
+    currencies: &'static [Currency],
+    units: &'static [Unit],
+}
+
+impl Table {
+    pub const fn get(locale: Locale) -> &'static Self {
+        match locale {
+            Locale::German => &TABLES.de,
+            Locale::English => &TABLES.en,
+            Locale::IndianEnglish => &TABLES.en_in,
+            Locale::Japanese => &TABLES.ja,
+            Locale::Korean => &TABLES.ko,
+            Locale::Portuguese => &TABLES.pt,
+            Locale::EuropeanPortuguese => &TABLES.pt_pt,
+            Locale::Chinese => &TABLES.zh,
+            Locale::TraditionalChinese | Locale::Taiwan => &TABLES.zh_hant,
+        }
+    }
+
+    pub fn currency(&self, code: &str) -> Option<&'static Currency> {
+        let index = self
+            .currencies
+            .binary_search_by_key(&code, |c| c.code)
+            .ok()?;
+        self.currencies.get(index)
+    }
+
+    /// Some complete ratios have their own patterns, such as "mph".
+    pub fn unit(&self, name: &str) -> Option<&'static Unit> {
+        let index = self.units.binary_search_by_key(&name, |u| u.name).ok()?;
+        self.units.get(index)
+    }
+
+    /// Extend the largest available scale for arbitrarily large integers.
+    pub fn compact(&self, magnitude: i32, long: bool) -> Option<&'static Compact> {
+        let scales = if long { self.long } else { self.short };
+        scales.iter().rev().find(|scale| scale.power <= magnitude)
+    }
+}
+
+pub struct Compact {
+    pub power: i32,
+    pub one: &'static str,
+    pub other: &'static str,
+}
+
+pub struct CurrencyPattern {
+    pub placement: Placement,
+    pub parentheses: bool,
+    pub secondary: usize,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Placement {
+    Prefix,
+    SpacedPrefix,
+    Suffix,
+}
 
 pub struct Currency {
     code: &'static str,
@@ -22,11 +99,7 @@ pub struct Currency {
 
 impl Currency {
     pub fn get(code: &str) -> Option<&'static Self> {
-        let index = TABLES
-            .currencies
-            .binary_search_by_key(&code, |c| c.code)
-            .ok()?;
-        TABLES.currencies.get(index)
+        TABLES.en.currency(code)
     }
 }
 
@@ -37,26 +110,31 @@ pub struct Unit {
     pub long: Patterns,
 }
 
-impl Unit {
-    /// Some complete ratios have patterns of their own, such as "mph".
-    pub fn get(name: &str) -> Option<&'static Self> {
-        let index = TABLES.units.binary_search_by_key(&name, |u| u.name).ok()?;
-        TABLES.units.get(index)
-    }
+pub struct Patterns {
+    pub one: Label,
+    pub other: Label,
+    pub per: Label,
 }
 
-/// Suffixes including spacing. All three follow the number in English.
-pub struct Patterns {
-    pub one: &'static str,
-    pub other: &'static str,
-    pub per: Option<&'static str>,
+/// A pattern split at its numeric placeholder, including spacing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Label {
+    pub before: &'static str,
+    pub after: &'static str,
 }
 
 struct Tables {
-    currencies: &'static [Currency],
     active: &'static [&'static str],
-    units: &'static [Unit],
     width: usize,
+    de: Table,
+    en: Table,
+    en_in: Table,
+    ja: Table,
+    ko: Table,
+    pt: Table,
+    pt_pt: Table,
+    zh: Table,
+    zh_hant: Table,
 }
 
 /// Currencies with an open-ended tender record in the pinned data.

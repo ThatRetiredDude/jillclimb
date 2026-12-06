@@ -1,14 +1,14 @@
-//! English Intl number patterns, shared by string and parts output.
+//! Intl number patterns, shared by string and parts output.
 #![no_std]
 #![forbid(unsafe_code)]
 
 use core::convert::Infallible;
 use core::str;
 
-use number_data::{LABEL_WIDTH, Patterns};
+use number_data::{CurrencyPattern, LABEL_WIDTH, Patterns, Placement, Table};
 use number_round::{Invalid, Magnitude, Rounded, WIDTH};
 use number_style::{
-    CompactDisplay, CurrencyDisplay, CurrencySign, Notation, Options, PluralCategory, PluralKind,
+    CurrencyDisplay, CurrencySign, Notation, Options, PluralCategory, PluralKind, PluralLocale,
     PluralSelector, Sign, Style, UnitDisplay,
 };
 use number_unit::{UNIT_WIDTH, Unit};
@@ -110,16 +110,19 @@ impl<'a> Localized<'a> {
         let mut emit = |kind, text: &str| visit(kind, Part::Text(text));
         let style = self.options.style;
         let system = self.options.system;
-        let suffix = system == System::Arab;
+        let table = Table::get(self.options.locale);
+        let pattern = self.currency_pattern(table);
+        let mut buffer = [0; LABEL_WIDTH];
+        let mut unit_after = "";
+        if let Style::Unit { unit, display } = style {
+            let one = self.label_is_one(table, false)?;
+            let (before, after) =
+                unit_label(table, unit, display, one, &mut buffer).ok_or(Fault::InvalidState)?;
+            label("unit", before, &mut emit)?;
+            unit_after = after;
+        }
         let show_sign = self.show_sign();
-        let parentheses = show_sign
-            && self.negative
-            && !suffix
-            && matches!(
-                style,
-                Style::Currency { sign: CurrencySign::Accounting, display, .. }
-                if display != CurrencyDisplay::Name
-            );
+        let parentheses = show_sign && self.negative && pattern.is_some_and(|p| p.parentheses);
         if show_sign {
             if parentheses {
                 emit("literal", "(")?;
@@ -135,7 +138,7 @@ impl<'a> Localized<'a> {
             && display != CurrencyDisplay::Name
         {
             let code = code.code().ok_or(Fault::InvalidState)?;
-            Some(match (display, number_data::Currency::get(code)) {
+            Some(match (display, table.currency(code)) {
                 (CurrencyDisplay::Symbol, Some(data)) => data.symbol,
                 (CurrencyDisplay::NarrowSymbol, Some(data)) => data.narrow,
                 _ => code,
@@ -143,20 +146,21 @@ impl<'a> Localized<'a> {
         } else {
             None
         };
-        if let Some(symbol) = symbol
-            && !suffix
+        if let (Some(symbol), Some(pattern)) = (symbol, pattern)
+            && pattern.placement != Placement::Suffix
         {
             emit("currency", symbol)?;
-            // English currency spacing separates alphabetic prefixes
-            // from digits, including a code used for an unknown symbol.
-            if matches!(self.amount, Amount::Finite(_) | Amount::Integer(..))
-                && symbol.chars().next_back().is_some_and(char::is_alphabetic)
+            // CLDR currencySpacing can separate an alphabetic prefix
+            // from digits even in a pattern without explicit spacing.
+            if pattern.placement == Placement::SpacedPrefix
+                || (matches!(self.amount, Amount::Finite(_) | Amount::Integer(..))
+                    && symbol.chars().next_back().is_some_and(char::is_alphabetic))
             {
                 emit("literal", "\u{a0}")?;
             }
         }
         match self.amount {
-            Amount::Nan => emit("nan", "NaN")?,
+            Amount::Nan => emit("nan", table.nan)?,
             Amount::Infinity => emit("infinity", "∞")?,
             Amount::Finite(n) => {
                 let mut units = [0; WIDTH * 2];
@@ -166,19 +170,17 @@ impl<'a> Localized<'a> {
             Amount::Integer(n, numeral) => self.finite(numeral, n.power, &mut visit)?,
         }
         let mut emit = |kind, text: &str| visit(kind, Part::Text(text));
-        if let Some(symbol) = symbol
-            && suffix
+        if let (Some(symbol), Some(pattern)) = (symbol, pattern)
+            && pattern.placement == Placement::Suffix
         {
             emit("literal", "\u{a0}")?;
             emit("currency", symbol)?;
         }
-        let one = match self.amount {
-            Amount::Finite(n) => one(n),
-            Amount::Integer(n, _) => one(n),
-            Amount::Nan | Amount::Infinity => false,
-        };
         match style {
             Style::Percent => {
+                if system != System::Arab && !table.percent_space.is_empty() {
+                    emit("literal", table.percent_space)?;
+                }
                 if matches!(system, System::Arab | System::Arabext) {
                     emit("percentSign", "٪")?;
                     if system == System::Arab {
@@ -194,32 +196,59 @@ impl<'a> Localized<'a> {
                 ..
             } => {
                 let code = code.code().ok_or(Fault::InvalidState)?;
-                let label = match number_data::Currency::get(code) {
-                    Some(data) if one => data.one,
+                let label = match table.currency(code) {
+                    Some(data) if self.label_is_one(table, false)? => data.one,
                     Some(data) => data.other,
                     None => code,
                 };
-                emit("literal", " ")?;
+                if !table.name_space.is_empty() {
+                    emit("literal", table.name_space)?;
+                }
                 emit("currency", label)?;
             }
-            Style::Unit { unit, display } => {
-                let mut buffer = [0; LABEL_WIDTH];
-                let label =
-                    unit_label(unit, display, one, &mut buffer).ok_or(Fault::InvalidState)?;
-                let text = if let Some(word) = label.strip_prefix(' ') {
-                    emit("literal", " ")?;
-                    word
-                } else {
-                    label
-                };
-                emit("unit", text)?;
-            }
+            Style::Unit { .. } => label("unit", unit_after, &mut emit)?,
             Style::Decimal | Style::Currency { .. } => {}
         }
         if parentheses {
             emit("literal", ")")?;
         }
         Ok(())
+    }
+
+    pub const fn approximately_sign(&self) -> &'static str {
+        if matches!(self.options.system, System::Arab | System::Arabext) {
+            "~"
+        } else {
+            Table::get(self.options.locale).approx
+        }
+    }
+
+    pub const fn range_separator(&self) -> &'static str {
+        Table::get(self.options.locale).range
+    }
+
+    fn currency_pattern(&self, table: &'static Table) -> Option<&'static CurrencyPattern> {
+        let Style::Currency { display, sign, .. } = self.options.style else {
+            return None;
+        };
+        if display == CurrencyDisplay::Name {
+            None
+        } else if self.options.system == System::Arab {
+            Some(&table.arabic)
+        } else if sign == CurrencySign::Accounting {
+            Some(&table.accounting)
+        } else {
+            Some(&table.standard)
+        }
+    }
+
+    fn label_is_one<E>(&self, table: &Table, mantissa: bool) -> Result<bool, Fault<E>> {
+        let locale = PluralLocale::lookup(table.plural).ok_or(Fault::InvalidState)?;
+        match self.amount {
+            Amount::Nan | Amount::Infinity => Ok(false),
+            Amount::Finite(number) => cardinal_one(locale, number, mantissa),
+            Amount::Integer(number, _) => cardinal_one(locale, number, mantissa),
+        }
     }
 
     /// Range endpoints use identical options. Normalized digits, visible
@@ -320,9 +349,8 @@ impl<'a> Localized<'a> {
         power: i32,
         visit: &mut impl FnMut(&'static str, Part<'_>) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
+        let table = Table::get(self.options.locale);
         let arabic = matches!(self.options.system, System::Arab | System::Arabext);
-        let groups = self.options.grouping.separators(numeral.digits);
-        let group_width = if numeral.stride == 2 { 6 } else { 3 };
         let offset = numeral
             .digits
             .checked_mul(numeral.stride)
@@ -331,19 +359,34 @@ impl<'a> Localized<'a> {
             .units
             .split_at_checked(offset)
             .ok_or(Fault::InvalidState)?;
-        let grouped = groups.checked_mul(group_width).ok_or(Fault::Overflow)?;
-        let leader = whole
-            .len()
-            .checked_sub(grouped)
-            .ok_or(Fault::InvalidState)?;
-        let (first, rest) = whole.split_at_checked(leader).ok_or(Fault::InvalidState)?;
-        visit("integer", Part::Digits(first))?;
-        for group in rest.chunks(group_width) {
-            visit("group", Part::Text(if arabic { "٬" } else { "," }))?;
-            visit("integer", Part::Digits(group))?;
+        if self.options.grouping.enabled(numeral.digits, table.minimum) {
+            // The rightmost group uses three digits. All groups to its
+            // left use the secondary width, measured in whole digits.
+            let tail = numeral.stride.checked_mul(3).ok_or(Fault::Overflow)?;
+            let start = offset.checked_sub(tail).ok_or(Fault::InvalidState)?;
+            let (leading, last) = whole.split_at_checked(start).ok_or(Fault::InvalidState)?;
+            let secondary = self
+                .currency_pattern(table)
+                .map_or(table.secondary, |p| p.secondary);
+            let width = secondary
+                .checked_mul(numeral.stride)
+                .ok_or(Fault::Overflow)?;
+            if width == 0 {
+                return Err(Fault::InvalidState);
+            }
+            for group in leading.rchunks(width).rev() {
+                visit("integer", Part::Digits(group))?;
+                visit("group", Part::Text(if arabic { "٬" } else { table.group }))?;
+            }
+            visit("integer", Part::Digits(last))?;
+        } else {
+            visit("integer", Part::Digits(whole))?;
         }
         if !fraction.is_empty() {
-            visit("decimal", Part::Text(if arabic { "٫" } else { "." }))?;
+            visit(
+                "decimal",
+                Part::Text(if arabic { "٫" } else { table.decimal }),
+            )?;
             visit("fraction", Part::Digits(fraction))?;
         }
         let mut emit = |kind, text: &str| visit(kind, Part::Text(text));
@@ -371,21 +414,16 @@ impl<'a> Localized<'a> {
                     .ok_or(Fault::InvalidState)?;
                 emit("exponentInteger", text)?;
             }
-            Notation::Compact(display) => {
-                let (short, long) = match power {
-                    0 => return Ok(()),
-                    3 => ("K", "thousand"),
-                    6 => ("M", "million"),
-                    9 => ("B", "billion"),
-                    12 => ("T", "trillion"),
-                    _ => return Err(Fault::InvalidState),
-                };
-                match display {
-                    CompactDisplay::Short => emit("compact", short)?,
-                    CompactDisplay::Long => {
-                        emit("literal", " ")?;
-                        emit("compact", long)?;
-                    }
+            Notation::Compact(_) => {
+                if power != 0 {
+                    let scale =
+                        number_round::compact(self.options, power).ok_or(Fault::InvalidState)?;
+                    let text = if self.label_is_one(table, true)? {
+                        scale.one
+                    } else {
+                        scale.other
+                    };
+                    label("compact", text, &mut emit)?;
                 }
             }
         }
@@ -478,16 +516,6 @@ pub fn integer_capacity<E>(digits: usize, options: Options) -> Result<usize, Fau
         .ok_or(Fault::Overflow)
 }
 
-fn one<D>(number: Rounded<'_, D>) -> bool
-where
-    D: Copy + Eq + From<u8>,
-{
-    number.digits == [D::from(b'1')]
-        && number.exponent == 0
-        && number.power == 0
-        && number.fraction == 0
-}
-
 fn plural<D, E>(
     number: Rounded<'_, D>,
     rules: PluralSelector,
@@ -538,14 +566,62 @@ where
     Ok(true)
 }
 
-fn unit_label(
+fn cardinal_one<D, E>(
+    locale: PluralLocale,
+    number: Rounded<'_, D>,
+    mantissa: bool,
+) -> Result<bool, Fault<E>>
+where
+    D: Copy + Into<u16>,
+{
+    // A compact scale describes the rounded coefficient. Measurement
+    // and currency names describe the expanded quantity.
+    let power = if mantissa { 0 } else { number.power };
+    let exponent = number.exponent.checked_add(power).ok_or(Fault::Overflow)?;
+    let places = i32::from(number.fraction)
+        .checked_sub(power)
+        .ok_or(Fault::Overflow)?;
+    let fraction = u16::try_from(places.max(0)).map_err(|_| Fault::Overflow)?;
+    let category = locale.select(
+        PluralKind::Cardinal,
+        number.digits,
+        exponent,
+        fraction,
+        u32::try_from(power).unwrap_or(0),
+    );
+    Ok(category == PluralCategory::One)
+}
+
+fn label<E>(
+    kind: &'static str,
+    value: &str,
+    emit: &mut impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
+) -> Result<(), Fault<E>> {
+    let tail = value.trim_start();
+    let text = tail.trim_end();
+    let before = value.strip_suffix(tail).ok_or(Fault::InvalidState)?;
+    let after = tail.strip_prefix(text).ok_or(Fault::InvalidState)?;
+    if !before.is_empty() {
+        emit("literal", before)?;
+    }
+    if !text.is_empty() {
+        emit(kind, text)?;
+    }
+    if !after.is_empty() {
+        emit("literal", after)?;
+    }
+    Ok(())
+}
+
+fn unit_label<'a>(
+    table: &Table,
     unit: Unit,
     display: UnitDisplay,
     one: bool,
-    output: &mut [u8; LABEL_WIDTH],
-) -> Option<&str> {
+    output: &'a mut [u8; LABEL_WIDTH],
+) -> Option<(&'a str, &'a str)> {
     let patterns = |name: &str| -> Option<&'static Patterns> {
-        let data = number_data::Unit::get(name)?;
+        let data = table.unit(name)?;
         Some(match display {
             UnitDisplay::Short => &data.short,
             UnitDisplay::Narrow => &data.narrow,
@@ -555,28 +631,22 @@ fn unit_label(
     let label = |p: &Patterns| if one { p.one } else { p.other };
     let mut name = [0; UNIT_WIDTH];
     if let Some(complete) = patterns(unit.identifier(&mut name)?) {
-        return Some(label(complete));
+        let direct = label(complete);
+        return Some((direct.before, direct.after));
     }
     let (first, last) = unit.names()?;
     let first = label(patterns(first)?);
-    let last = patterns(last?)?;
-    let (separator, denominator) = if let Some(per) = last.per {
-        ("", per)
-    } else {
-        let separator = if display == UnitDisplay::Long {
-            " per "
-        } else {
-            "/"
-        };
-        (separator, last.one.trim_start())
-    };
+    let last = patterns(last?)?.per;
+    let split = last.before.len().checked_add(first.before.len())?;
     let mut end = 0_usize;
-    for text in [first, separator, denominator] {
+    for text in [last.before, first.before, first.after, last.after] {
         let start = end;
         end = end.checked_add(text.len())?;
         output.get_mut(start..end)?.copy_from_slice(text.as_bytes());
     }
-    str::from_utf8(output.get(..end)?).ok()
+    str::from_utf8(output.get(..end)?)
+        .ok()?
+        .split_at_checked(split)
 }
 
 fn exponent<E>(power: i32, output: &mut [u8; 10]) -> Result<&str, Fault<E>> {

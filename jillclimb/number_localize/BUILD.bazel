@@ -27,3 +27,16 @@ host_test(
         "//jillclimb/policy",
     ],
 )
+
+host_test(
+    name = "locale_test",
+    src = "locales.rs",
+    deps = [
+        ":number_localize",
+        "//jillclimb/number_round",
+        "//jillclimb/number_style",
+        "//jillclimb/number_unit",
+        "//jillclimb/numbering_system",
+        "//jillclimb/policy",
+    ],
+)

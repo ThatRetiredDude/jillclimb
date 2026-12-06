@@ -78,21 +78,18 @@ fn rounding_increments() {
     }
 }
 
-/// Min2 changes the threshold only; larger integers still group triples.
+/// Auto honors both locale thresholds and Always overrides the minimum.
 #[test]
-fn separators() {
-    for (digits, automatic, min2) in [
-        (0, 0, 0),
-        (3, 0, 0),
-        (4, 1, 0),
-        (5, 1, 1),
-        (6, 1, 1),
-        (7, 2, 2),
-    ] {
-        assert_eq!(Grouping::Auto.separators(digits), automatic);
-        assert_eq!(Grouping::Always.separators(digits), automatic);
-        assert_eq!(Grouping::Min2.separators(digits), min2);
-        assert_eq!(Grouping::Off.separators(digits), 0);
+fn grouping() {
+    for digits in [0, 3, 4, 5, 6, 7, usize::MAX] {
+        for minimum in [1, 2] {
+            assert_eq!(
+                Grouping::Auto.enabled(digits, minimum),
+                digits >= 3 + minimum
+            );
+            assert_eq!(Grouping::Always.enabled(digits, minimum), digits >= 4);
+            assert_eq!(Grouping::Min2.enabled(digits, minimum), digits >= 5);
+            assert!(!Grouping::Off.enabled(digits, minimum));
+        }
     }
-    assert_eq!(Grouping::Auto.separators(usize::MAX), (usize::MAX - 1) / 3);
 }

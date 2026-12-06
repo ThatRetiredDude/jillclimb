@@ -2,7 +2,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use number_data::{Currency, LABEL_WIDTH, Unit, available_currencies};
+use number_data::{Currency, LABEL_WIDTH, Table, available_currencies};
+use number_locale::Locale;
 use number_unit::available_units;
 
 /// Currency defaults include fractional, whole, and three-place amounts.
@@ -12,10 +13,13 @@ fn currencies() {
     let active = available_currencies();
     assert_eq!(active.len(), 153);
     assert!(active.clone().is_sorted());
-    for code in active {
-        let data = Currency::get(code).unwrap();
-        assert!(!data.one.is_empty() && !data.other.is_empty());
-        assert!(!data.symbol.is_empty() && !data.narrow.is_empty());
+    for &locale in Locale::ALL {
+        for code in active.clone() {
+            let data = Table::get(locale).currency(code).unwrap();
+            assert_eq!(data.digits, Currency::get(code).unwrap().digits);
+            assert!(!data.one.is_empty() && !data.other.is_empty());
+            assert!(!data.symbol.is_empty() && !data.narrow.is_empty());
+        }
     }
     let usd = Currency::get("USD").unwrap();
     assert_eq!(usd.symbol, "$");
@@ -34,20 +38,53 @@ fn currencies() {
 /// patterns and denominator suffixes selected independently.
 #[test]
 fn labels() {
-    for name in available_units() {
-        let label = Unit::get(name).unwrap();
-        for width in [&label.short, &label.narrow, &label.long] {
-            for suffix in [Some(width.one), Some(width.other), width.per]
-                .into_iter()
-                .flatten()
-            {
-                assert!(!suffix.is_empty());
-                assert!(2 * suffix.len() + 5 <= LABEL_WIDTH);
+    for &locale in Locale::ALL {
+        let table = Table::get(locale);
+        for name in available_units() {
+            let unit = table.unit(name).unwrap();
+            for width in [&unit.short, &unit.narrow, &unit.long] {
+                for label in [width.one, width.other, width.per] {
+                    let len = label.before.len() + label.after.len();
+                    assert!(len > 0 && 2 * len <= LABEL_WIDTH);
+                }
             }
         }
     }
-    assert_eq!(Unit::get("mile-per-hour").unwrap().short.one, " mph");
-    assert_eq!(Unit::get("hour").unwrap().short.per, Some("/h"));
-    assert_eq!(Unit::get("foot").unwrap().long.other, " feet");
-    assert_eq!(Unit::get("celsius").unwrap().short.one, "°C");
+    let english = Table::get(Locale::English);
+    assert_eq!(
+        english.unit("mile-per-hour").unwrap().short.one.after,
+        " mph"
+    );
+    assert_eq!(english.unit("hour").unwrap().short.per.after, "/h");
+    assert_eq!(english.unit("foot").unwrap().long.other.after, " feet");
+    assert_eq!(english.unit("celsius").unwrap().short.one.after, "°C");
+    let japanese = Table::get(Locale::Japanese);
+    let label = japanese.unit("mile-per-hour").unwrap().long.other;
+    assert_eq!((label.before, label.after), ("時速 ", " マイル"));
+}
+
+/// Inheritance preserves local overrides, explicit unscaled patterns
+/// and the highest available compact power in each display width.
+#[test]
+fn layouts() {
+    for &locale in Locale::ALL {
+        let table = Table::get(locale);
+        assert!(matches!(table.secondary, 2 | 3));
+        assert!(matches!(table.minimum, 1 | 2));
+        for long in [false, true] {
+            assert!(table.compact(i32::MIN, long).is_none());
+            assert!(table.compact(i32::MAX, long).is_some());
+        }
+    }
+    let de = Table::get(Locale::German);
+    assert!(de.compact(5, false).is_none());
+    assert_eq!(de.compact(5, true).unwrap().power, 3);
+    let india = Table::get(Locale::IndianEnglish);
+    assert_eq!(
+        (india.standard.secondary, india.accounting.secondary),
+        (2, 3)
+    );
+    assert_eq!(india.compact(11, false).unwrap().power, 10);
+    assert_eq!(india.compact(11, true).unwrap().power, 7);
+    assert_eq!(Table::get(Locale::Taiwan).nan, "非數值");
 }
