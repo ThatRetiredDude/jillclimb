@@ -52,6 +52,17 @@ fn definitions() {
             first:{ value: 2 }, fixed:{ value: 3 }, later:{ value: 4 }
          }) } catch(e) {caught=e.name==='TypeError'}
          caught && target.first===2 && target.fixed===1 && !Object.hasOwn(target,'later')",
+        "let seen='', a=[0,1,2], len={valueOf(){seen+='v';return 2}};
+         Object.defineProperties(a,{
+            length:{ value:len },
+            get done(){seen+='d';return { value:true }}
+         });
+         seen==='dvv' && a.length===2 && a.done && !(2 in a)",
+        "let chars=Object.preventExtensions(new String('x'));
+         Object.defineProperties(chars,{0:{ value:'x' },length:{ value:1 }});
+         let cause;
+         try {Object.defineProperties(chars,{0:{ value:'z' }})}catch(e){cause=e}
+         cause instanceof TypeError && chars[0]==='x'",
     ]);
 }
 
@@ -351,7 +362,21 @@ fn intercepted_stack() {
                     return 'x'
                 }}}
             }); Object.getOwnPropertyNames(p)[0]==='x' && n===32";
-            check(&[source]);
+            check(&[
+                source,
+                "let n=0, count=0, t={}, p=new Proxy(t,{
+                    defineProperty(obj,k,d) {
+                       count++;
+                       return Reflect.defineProperty(obj,k,d);
+                    }
+                 });
+                 let attrs={get key(){
+                    n++;
+                    if (n<64) Object.defineProperties(n%2?t:p,attrs);
+                    return { value:1 };
+                 }};
+                 Object.defineProperties(p,attrs)===p && t.key===1 && n===64 && count===32",
+            ]);
             let mut policy = Policy::permissive();
             policy.set(Resource::Frames, Limit::Finite(8));
             let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();

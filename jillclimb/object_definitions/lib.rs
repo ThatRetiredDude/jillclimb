@@ -7,7 +7,7 @@ use core::pin::pin;
 
 use call::BuiltinStep::{Error, Return, Throw};
 use call::CallStep::Complete;
-use call::{Arguments, CallStep, ErrorKind};
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use descriptor_read::Read;
 use descriptor_value::requires_dispatch;
 use heap::{Heap, HeapHost, Keys, ObjectKind, snapshot_keys};
@@ -74,78 +74,86 @@ struct Plan {
 }
 
 impl Plan {
-    async fn begin<H>(
-        self,
+    /// Collection, reservation and definition are separate phases. Do
+    /// not keep a collection or reservation poll on the native stack
+    /// while applying a descriptor to an exotic target.
+    async fn advance<H>(
+        mut self,
         host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
+        mut scope: KeyScope<'_, H>,
+        returned: Option<(Phase, Value)>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let mut scope = KeyScope::new(self.keys, budget, heap)?;
         let (budget, heap) = scope.parts();
-        let step = pin!(self.collect(host, budget, heap, None)).await;
+        let step = 'advance: {
+            let definition = match self.progress(host, budget, heap, returned)? {
+                Progress::Step(step) => break 'advance Ok(step),
+                Progress::Collect(read) => {
+                    let collected = pin!(self.collect(host, budget, heap, read)).await?;
+                    if let Some(step) = collected {
+                        break 'advance Ok(step);
+                    }
+                    let done = pin!(self.prepare(host, budget, heap)).await?;
+                    if let Some(result) = done {
+                        break 'advance Ok(Complete(result));
+                    }
+                    None
+                }
+                Progress::Apply(resumed) => resumed,
+            };
+            pin!(self.apply(host, budget, heap, definition)).await
+        };
         scope.finish(step)
     }
 
-    async fn resume<H>(
+    fn progress<H>(
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
-        phase: Phase,
-        value: Value,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+        heap: &Heap<H>,
+        returned: Option<(Phase, Value)>,
+    ) -> Result<Progress, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let read = match phase {
-            Phase::Descriptor(key) => {
+        let progress = match returned {
+            None => Progress::Collect(None),
+            Some((Phase::Descriptor(key), value)) => {
                 let desc = proxy_trap::descriptor(host, budget, heap, value)?;
                 if desc.is_some_and(|d| d.enumerable) {
-                    return reflect(
+                    let step = reflect(
                         heap,
                         ReflectMethod::Get,
                         Arguments::Two([Value::Object(self.source), as_value(key)]),
                         Resume(Next::Plan(self, Phase::Attributes)),
                     );
+                    return Ok(Progress::Step(step?));
                 }
-                None
+                Progress::Collect(None)
             }
-            Phase::Attributes => Some(attributes(host, budget, heap, value)?),
-            Phase::Read(next) => Some(next.read(host, budget, heap, value)?),
-            Phase::Define(next) => {
-                let step = pin!(property_definition::resume(
-                    host,
-                    budget,
-                    heap,
-                    next,
-                    Ok(value)
-                ))
-                .await?;
-                return pin!(self.apply(host, budget, heap, Some(step))).await;
+            Some((Phase::Attributes, value)) => {
+                Progress::Collect(Some(attributes(host, budget, heap, value)?))
             }
-            Phase::Applied => {
-                let Value::Boolean(success) = value else {
-                    return Err(Fault::InvalidState);
-                };
-                if !success {
-                    return Ok(TYPE_ERROR);
-                }
-                return pin!(self.apply(host, budget, heap, None)).await;
+            Some((Phase::Read(next), value)) => {
+                Progress::Collect(Some(next.read(host, budget, heap, value)?))
             }
+            Some((Phase::Define(next), value)) => Progress::Apply(Some((next, value))),
+            Some((Phase::Applied, Value::Boolean(true))) => Progress::Apply(None),
+            Some((Phase::Applied, Value::Boolean(false))) => Progress::Step(TYPE_ERROR),
+            Some((Phase::Applied, _)) => return Err(Fault::InvalidState),
         };
-        pin!(self.collect(host, budget, heap, read)).await
+        Ok(progress)
     }
 
     async fn collect<H>(
-        mut self,
+        &mut self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
         mut resumed: Option<Read>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<Option<CallStep<Resume>>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -157,12 +165,13 @@ impl Plan {
                     break;
                 };
                 if requires_dispatch(heap.kind(self.source)?) {
-                    return reflect(
+                    let step = reflect(
                         heap,
                         ReflectMethod::GetOwnPropertyDescriptor,
                         Arguments::Two([Value::Object(self.source), as_value(key)]),
-                        Resume(Next::Plan(self, Phase::Descriptor(key))),
-                    );
+                        Resume(Next::Plan(*self, Phase::Descriptor(key))),
+                    )?;
+                    return Ok(Some(step));
                 }
                 // Earlier getters can delete an own property or change its
                 // enumerability. Newly added names are absent from the list.
@@ -177,27 +186,29 @@ impl Plan {
                     Kind::Accessor { get: None, .. } => Value::Undefined,
                     Kind::Accessor {
                         get: Some(callee), ..
-                    } => return Ok(self.getter(callee, self.source, Phase::Attributes)),
+                    } => return Ok(Some(self.getter(callee, self.source, Phase::Attributes))),
                 };
                 attributes(host, budget, heap, value)?
             };
             match read {
                 Read::Complete(update) => self.keys.stage(host, budget, heap, update)?,
-                Read::Invalid => return Ok(TYPE_ERROR),
+                Read::Invalid => return Ok(Some(TYPE_ERROR)),
                 Read::Intercept(next) => {
                     let step = pin!(next.intercept(host, budget, heap)).await?;
-                    return Ok(step.map_resume(|next| Resume(Next::Plan(self, Phase::Read(next)))));
+                    return Ok(Some(
+                        step.map_resume(|next| Resume(Next::Plan(*self, Phase::Read(next)))),
+                    ));
                 }
                 Read::Getter {
                     callee,
                     receiver,
                     resume,
                 } => {
-                    return Ok(self.getter(callee, receiver, Phase::Read(resume)));
+                    return Ok(Some(self.getter(callee, receiver, Phase::Read(resume))));
                 }
             }
         }
-        pin!(self.prepare(host, budget, heap)).await
+        Ok(None)
     }
 
     const fn getter(self, callee: ObjectId, receiver: ObjectId, phase: Phase) -> CallStep<Resume> {
@@ -210,11 +221,11 @@ impl Plan {
     }
 
     async fn prepare<H>(
-        mut self,
+        &mut self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<Option<BuiltinStep>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -227,7 +238,7 @@ impl Plan {
         {
             // Probing an exotic target before applying its definitions
             // would add observable internal-method calls.
-            return pin!(self.apply(host, budget, heap, None)).await;
+            return Ok(None);
         }
         while let Some(key) = self.keys.next(host, budget, heap)? {
             if self.keys.staged(heap)?.is_none() {
@@ -242,21 +253,52 @@ impl Plan {
         }
         pin!(heap.reserve(host, budget, slots, 0)).await?;
         self.keys.rewind();
-        if let Target::Create(prototype) = self.target {
-            let mut batch = heap.batch();
-            let id = batch.create_object(host, budget, ObjectKind::Ordinary, prototype)?;
-            while let Some(key) = self.keys.next(host, budget, &batch)? {
-                if let Some(update) = self.keys.staged(&batch)?
-                    && !batch.define(host, budget, id, key, update)?
-                {
+        let object = match self.target {
+            Target::Create(prototype) => {
+                let mut batch = heap.batch();
+                let id = batch.create_object(host, budget, ObjectKind::Ordinary, prototype)?;
+                if !self.define_reserved(host, budget, &mut batch, id)? {
                     return Err(Fault::InvalidState);
                 }
+                budget.check(host)?;
+                batch.commit();
+                id
             }
-            budget.check(host)?;
-            batch.commit();
-            return Ok(Complete(Return(Value::Object(id))));
+            Target::Existing(id) => {
+                // A length conversion can run guest code. All other
+                // non-intercepted targets have sufficient capacity now.
+                if matches!(heap.kind(id)?, ObjectKind::Array { .. }) {
+                    return Ok(None);
+                }
+                if !self.define_reserved(host, budget, heap, id)? {
+                    return Ok(Some(Error(ErrorKind::Type)));
+                }
+                id
+            }
+        };
+        Ok(Some(Return(Value::Object(object))))
+    }
+
+    /// An existing target keeps earlier writes if a later property
+    /// rejects a descriptor. A new target stays inside its batch.
+    fn define_reserved<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        object: ObjectId,
+    ) -> Result<bool, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        while let Some(key) = self.keys.next(host, budget, heap)? {
+            if let Some(update) = self.keys.staged(heap)?
+                && !heap.define(host, budget, object, key, update)?
+            {
+                return Ok(false);
+            }
         }
-        pin!(self.apply(host, budget, heap, None)).await
+        Ok(true)
     }
 
     async fn apply<H>(
@@ -264,7 +306,7 @@ impl Plan {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        mut resumed: Option<CallStep<property_definition::Resume>>,
+        mut resumed: Option<(property_definition::Resume, Value)>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
@@ -273,8 +315,15 @@ impl Plan {
             return Err(Fault::InvalidState);
         };
         loop {
-            let step = if let Some(step) = resumed.take() {
-                step
+            let step = if let Some((next, value)) = resumed.take() {
+                pin!(property_definition::resume(
+                    host,
+                    budget,
+                    heap,
+                    next,
+                    Ok(value)
+                ))
+                .await?
             } else {
                 let Some(key) = self.keys.next(host, budget, heap)? else {
                     return Ok(Complete(Return(Value::Object(id))));
@@ -310,6 +359,12 @@ impl Plan {
             }
         }
     }
+}
+
+enum Progress {
+    Step(CallStep<Resume>),
+    Collect(Option<Read>),
+    Apply(Option<(property_definition::Resume, Value)>),
 }
 
 pub async fn begin<H>(
@@ -363,7 +418,8 @@ where
         source,
         target,
     };
-    pin!(plan.begin(host, budget, heap)).await
+    let scope = KeyScope::new(keys, budget, heap)?;
+    pin!(plan.advance(host, scope, None)).await
 }
 
 pub fn resume<'a, H>(
@@ -386,7 +442,7 @@ where
         if result.is_err() {
             return scope.finish(Ok(Complete(Throw(value))));
         }
-        let step = match state.0 {
+        let (plan, scope, returned) = match state.0 {
             Next::List(source, target) => {
                 let array = Array::new(heap, value)?;
                 let keys = pin!(array.capture(host, budget, heap, &[])).await?;
@@ -395,11 +451,11 @@ where
                     source,
                     target,
                 };
-                pin!(plan.begin(host, budget, heap)).await
+                (plan, KeyScope::new(keys, budget, heap)?, None)
             }
-            Next::Plan(plan, phase) => pin!(plan.resume(host, budget, heap, phase, value)).await,
+            Next::Plan(plan, phase) => (plan, scope, Some((phase, value))),
         };
-        scope.finish(step)
+        pin!(plan.advance(host, scope, returned)).await
     }
 }
 
