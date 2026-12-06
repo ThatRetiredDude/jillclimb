@@ -4,7 +4,10 @@
 #![cfg(test)]
 
 use host::{Local, run};
-use jillclimb::{CompileOptions, ErrorKind, ExecutionError, Policy, Realm, Value, compile};
+use jillclimb::{
+    CompileOptions, ErrorKind, ExecutionError, Policy, Realm, Value, compile, export_cache,
+    import_cache,
+};
 
 /// One program can run in independent realms after dropping its input.
 /// The boundary on the astral character uses its UTF-16 offset.
@@ -262,5 +265,62 @@ fn segmenter_selection() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// A suspended presence check can change a later element. An early locale
+/// match cannot hide a subsequent thrown identity or run option getters.
+#[test]
+fn iterate_past_a_resumed_match() {
+    let options = CompileOptions::default();
+    let policy = Policy::default();
+    let source = String::from(
+        r"
+        let log = '';
+        const marker = {};
+        const target = {
+            get length() {
+                log += 'L';
+                return {valueOf() { log += 'N'; return 3; }};
+            },
+            0: { toString() {
+                log += 'S';
+                return new Intl.ListFormat(['en']).resolvedOptions().locale;
+            }}
+        };
+        const list = new Proxy(target, {
+            has(t,k) {
+                log += 'h' + k;
+                if (k === '1') t[2] = {toString() { log += 'X'; throw marker; }};
+                return k in t;
+            },
+            get(t,k) { if (k !== 'length') log += 'g' + k; return t[k]; }
+        });
+        const opts = {get localeMatcher() { log += 'M'; return 'lookup'; }};
+        let first = false;
+        try { new Intl.NumberFormat(list, opts); }
+        catch(e) { first = e === marker && log === 'LNh0g0Sh1h2g2X'; }
+        log = '';
+        let second = false;
+        try { Intl.ListFormat.supportedLocalesOf(list, opts); }
+        catch(e) { second = e === marker && log === 'LNh0g0Sh1h2g2X'; }
+        first && second
+    ",
+    );
+    let fresh = run(compile(&Local, &source, options, &policy)).unwrap();
+    let cached = run(import_cache(
+        &Local,
+        &source,
+        options,
+        &policy,
+        &mut export_cache(&fresh),
+    ))
+    .unwrap();
+    drop(source);
+    for program in [&fresh, &cached] {
+        for preset in [Policy::default(), Policy::permissive()] {
+            let realm = Realm::new(&Local, &preset);
+            assert_eq!(run(realm.execute(program)).unwrap(), Value::Boolean(true));
+        }
     }
 }
