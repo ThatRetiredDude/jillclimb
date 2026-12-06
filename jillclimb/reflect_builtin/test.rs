@@ -50,6 +50,24 @@ impl Realm {
         completion
     }
 
+    fn resume(&mut self, resume: Resume, result: Result<Value, Value>) -> CallStep<Resume> {
+        ready(reflect_builtin::resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            resume,
+            result,
+        ))
+        .unwrap()
+    }
+
+    fn finish(&mut self, resume: Resume, result: Result<Value, Value>) -> BuiltinStep {
+        let CallStep::Complete(completion) = self.resume(resume, result) else {
+            panic!("unexpected invocation after resuming");
+        };
+        completion
+    }
+
     fn object(&mut self, kind: ObjectKind) -> Value {
         ready(self.heap.reserve(&Local, &mut self.budget, 1, 0)).unwrap();
         Value::Object(
@@ -272,8 +290,8 @@ fn inherited_accessors() {
         assert_eq!(callee, function);
         assert_eq!(receiver, expected);
         assert!(args.as_ref().is_empty());
-        assert_eq!(resume.finish(Ok(key)), Return(key));
-        assert_eq!(resume.finish(Err(key)), BuiltinStep::Throw(key));
+        assert_eq!(realm.finish(resume, Ok(key)), Return(key));
+        assert_eq!(realm.finish(resume, Err(key)), BuiltinStep::Throw(key));
     }
     let CallStep::Call {
         callee,
@@ -287,8 +305,8 @@ fn inherited_accessors() {
     assert_eq!(callee, function);
     assert_eq!(receiver, Value::Null);
     assert_eq!(args.as_ref(), &[base]);
-    assert_eq!(resume.finish(Ok(Value::Boolean(false))), TRUE);
-    assert_eq!(resume.finish(Err(base)), BuiltinStep::Throw(base));
+    assert_eq!(realm.finish(resume, Ok(Value::Boolean(false))), TRUE);
+    assert_eq!(realm.finish(resume, Err(base)), BuiltinStep::Throw(base));
 }
 
 /// Invocation forwards the original argument source and new target to the
@@ -344,8 +362,8 @@ fn invocation() {
         assert_eq!(receiver, this);
         assert_eq!(new_target, expected);
         assert_eq!(Value::Object(source), list);
-        assert_eq!(resume.finish(Ok(list)), Return(list));
-        assert_eq!(resume.finish(Err(list)), BuiltinStep::Throw(list));
+        assert_eq!(realm.finish(resume, Ok(list)), Return(list));
+        assert_eq!(realm.finish(resume, Err(list)), BuiltinStep::Throw(list));
     }
 }
 
@@ -384,4 +402,124 @@ fn ordered_keys() {
             Return(expected)
         );
     }
+}
+
+/// Object keys use the string hint before descriptor getters run.
+/// An exotic hook may return a symbol, preserving its identity.
+#[test]
+fn object_key_before_descriptor() {
+    let mut realm = Realm::new();
+    let target = realm.object(ObjectKind::Ordinary);
+    let key = realm.object(ObjectKind::Ordinary);
+    let attributes = realm.object(ObjectKind::Ordinary);
+    let hook = realm.heap.intrinsic(Intrinsic::Number).unwrap();
+    let symbol = Value::Symbol(realm.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    assert_eq!(
+        realm.call(ReflectMethod::Set, &[key, symbol, Value::Object(hook)]),
+        TRUE
+    );
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = realm.step(ReflectMethod::DefineProperty, &[target, key, attributes])
+    else {
+        panic!("missing key conversion");
+    };
+    assert_eq!(callee, hook);
+    assert_eq!(receiver, key);
+    assert_eq!(args.as_ref(), &[realm.string("string")]);
+    assert_eq!(realm.finish(resume, Err(key)), BuiltinStep::Throw(key));
+    assert_eq!(realm.finish(resume, Ok(key)), TYPE_ERROR);
+    // Install an accessor during key conversion.
+    let getter = realm.heap.intrinsic(Intrinsic::Boolean).unwrap();
+    let descriptor = realm.object(ObjectKind::Ordinary);
+    let name = realm.string("value");
+    let get = realm.string("get");
+    assert_eq!(
+        realm.call(
+            ReflectMethod::Set,
+            &[descriptor, get, Value::Object(getter)]
+        ),
+        TRUE
+    );
+    assert_eq!(
+        realm.call(
+            ReflectMethod::DefineProperty,
+            &[attributes, name, descriptor]
+        ),
+        TRUE
+    );
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = realm.resume(resume, Ok(symbol))
+    else {
+        panic!("missing descriptor getter");
+    };
+    assert_eq!(callee, getter);
+    assert_eq!(receiver, attributes);
+    assert!(args.as_ref().is_empty());
+    assert_eq!(
+        realm.finish(resume, Err(attributes)),
+        BuiltinStep::Throw(attributes)
+    );
+    assert_eq!(realm.call(ReflectMethod::Has, &[target, symbol]), FALSE);
+    assert_eq!(realm.finish(resume, Ok(key)), TRUE);
+    assert_eq!(
+        realm.call(ReflectMethod::Get, &[target, symbol]),
+        Return(key)
+    );
+}
+
+/// Setting an inherited data property on an array receiver converts an
+/// object-valued length twice, while a read-only target rejects it first.
+#[test]
+fn assignment_length_receiver() {
+    let mut realm = Realm::new();
+    let target = realm.object(ObjectKind::Ordinary);
+    let array = realm.object(ObjectKind::Array {
+        length: 5,
+        writable: true,
+    });
+    let length = realm.string("length");
+    let object = realm.object(ObjectKind::Ordinary);
+    let method = realm.string("valueOf");
+    let callee = realm.heap.intrinsic(Intrinsic::Number).unwrap();
+    assert_eq!(
+        realm.call(ReflectMethod::Set, &[object, method, Value::Object(callee)]),
+        TRUE
+    );
+    assert_eq!(
+        realm.call(ReflectMethod::Set, &[target, length, Value::Null]),
+        TRUE
+    );
+    let CallStep::Call { resume, .. } =
+        realm.step(ReflectMethod::Set, &[target, length, object, array])
+    else {
+        panic!("missing first conversion");
+    };
+    let CallStep::Call { resume, .. } = realm.resume(resume, Ok(Value::Number(1.75))) else {
+        panic!("missing second conversion");
+    };
+    assert_eq!(realm.finish(resume, Ok(Value::Number(1.0))), TRUE);
+    assert_eq!(
+        realm.call(ReflectMethod::Get, &[array, length]),
+        Return(Value::Number(1.0))
+    );
+    assert_eq!(
+        realm.call(ReflectMethod::Get, &[target, length]),
+        Return(Value::Null)
+    );
+    let frozen = realm.object(ObjectKind::Array {
+        length: 5,
+        writable: false,
+    });
+    assert_eq!(
+        realm.call(ReflectMethod::Set, &[frozen, length, object, array]),
+        FALSE
+    );
 }
