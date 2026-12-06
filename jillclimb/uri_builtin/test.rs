@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use call::{BuiltinStep, Call, ErrorKind};
-use heap::Heap;
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::UriMethod;
+use intrinsic::{Builtin, Intrinsic, ObjectMethod, UriMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
-use uri_builtin::call;
-use value::Value;
+use property::Partial;
+use uri_builtin::{begin, call, resume};
+use value::{PropertyKey, Value};
 
 fn frame(args: &[Value]) -> Call<'_> {
     Call {
@@ -81,6 +82,90 @@ fn guest_errors() {
         .unwrap();
         assert_eq!(result, BuiltinStep::Error(error));
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    }
+}
+
+/// The original operation survives a guest hook. Conversion receives
+/// the string hint and a guest throw takes precedence over URI decoding.
+#[test]
+fn guest_conversion() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    ready(heap.reserve(&Local, &mut budget, roots + 8, 64)).unwrap();
+    heap.initialize_roots(&Local, &mut budget).unwrap();
+    let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
+    heap.install_symbol(WellKnownSymbol::ToPrimitive, symbol)
+        .unwrap();
+    let object = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let function = ObjectKind::Builtin(Builtin::Object(ObjectMethod::ValueOf));
+    let hook = heap
+        .create_object(&Local, &mut budget, function, None)
+        .unwrap();
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            object,
+            PropertyKey::Symbol(symbol),
+            Partial::value(Value::Object(hook)),
+        )
+        .unwrap()
+    );
+    let encoded = string(&mut heap, &mut budget, &b"%2f".map(u16::from));
+    let slash = string(&mut heap, &mut budget, &[47]);
+    let invalid = string(&mut heap, &mut budget, &[37]);
+    let input = [Value::Object(object)];
+    for (method, result, expected) in [
+        (
+            UriMethod::DecodeUri,
+            Ok(encoded),
+            BuiltinStep::Return(encoded),
+        ),
+        (
+            UriMethod::DecodeUriComponent,
+            Ok(encoded),
+            BuiltinStep::Return(slash),
+        ),
+        (
+            UriMethod::DecodeUri,
+            Ok(invalid),
+            BuiltinStep::Error(ErrorKind::Uri),
+        ),
+        (
+            UriMethod::EncodeUri,
+            Ok(Value::Symbol(symbol)),
+            BuiltinStep::Error(ErrorKind::Type),
+        ),
+        (
+            UriMethod::DecodeUri,
+            Err(invalid),
+            BuiltinStep::Throw(invalid),
+        ),
+    ] {
+        let step = ready(begin(&Local, &mut budget, &mut heap, method, frame(&input))).unwrap();
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume: next,
+        } = step
+        else {
+            panic!("expected callback")
+        };
+        assert_eq!(callee, hook);
+        assert_eq!(receiver, Value::Object(object));
+        let [Value::String(hint)] = args.as_ref() else {
+            panic!("expected one hint")
+        };
+        assert_eq!(heap.string(*hint).unwrap(), &b"string".map(u16::from));
+        let step = ready(resume(&Local, &mut budget, &mut heap, next, result)).unwrap();
+        let CallStep::Complete(result) = step else {
+            panic!("expected completion")
+        };
+        assert_eq!(result, expected);
     }
 }
 
