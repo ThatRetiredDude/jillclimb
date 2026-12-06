@@ -4,6 +4,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use iterator_record::{Progress as Iteration, Record};
@@ -56,7 +58,7 @@ impl Mode {
     where
         H: HeapHost,
     {
-        pending(Record::open(host, budget, heap, items).await?, |r| {
+        pending(pin!(Record::open(host, budget, heap, items)).await?, |r| {
             Stage::Open(self, r)
         })
     }
@@ -309,7 +311,7 @@ where
         return Err(Fault::Overflow);
     }
     heap.check_value(item)?;
-    heap.reserve(host, budget, 2, 10).await?;
+    pin!(heap.reserve(host, budget, 2, 10)).await?;
     let mut batch = heap.batch();
     let name = PropertyKey::String(batch.intern_index(host, budget, length)?);
     if !batch.commit_define(host, budget, target, name, Descriptor::data(item).into())? {

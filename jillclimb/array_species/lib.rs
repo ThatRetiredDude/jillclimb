@@ -46,7 +46,7 @@ where
     } else {
         heap.intrinsic(Intrinsic::ArrayPrototype)?
     };
-    heap.reserve(host, budget, 1, 0).await?;
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
     let mut batch = heap.batch();
     let array = create_in(host, budget, &mut batch, length, prototype)?;
     budget.check(host)?;
@@ -233,7 +233,7 @@ where
         // A null constructor throws. A null species selects the default.
         return Ok(TYPE_ERROR);
     };
-    construct(host, budget, heap, length, species).await
+    pin!(construct(host, budget, heap, length, species)).await
 }
 
 async fn construct<H>(
@@ -269,6 +269,6 @@ where
         return Ok(TYPE_ERROR);
     }
     Ok(CallStep::Complete(
-        array_create(host, budget, heap, length.get(), None).await?,
+        pin!(array_create(host, budget, heap, length.get(), None)).await?,
     ))
 }

@@ -76,7 +76,7 @@ impl Input {
         let current = heap.own(host, budget, self.target, key)?;
         if !self.cursor.grouping() {
             if current.is_none() {
-                heap.reserve(host, budget, 1, 0).await?;
+                pin!(heap.reserve(host, budget, 1, 0)).await?;
             }
             if heap.define(
                 host,
@@ -114,12 +114,12 @@ impl Input {
     {
         heap.check_value(self.value)?;
         let (slots, units) = array_like::list_capacity(1).ok_or(Fault::Overflow)?;
-        heap.reserve(
+        pin!(heap.reserve(
             host,
             budget,
             slots.checked_add(1).ok_or(Fault::Overflow)?,
             units,
-        )
+        ))
         .await?;
         let mut batch = heap.batch();
         let array = array_like::array_from_list(host, budget, &mut batch, &[self.value])?;
@@ -169,7 +169,7 @@ where
     } else {
         return Err(Fault::InvalidState);
     };
-    heap.reserve(host, budget, 1, 0).await?;
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
     let target = heap.create_object(host, budget, ObjectKind::Ordinary, proto)?;
     let step = pin!(mode.open(host, budget, heap, items)).await?;
     Ok(follow(target, step))
