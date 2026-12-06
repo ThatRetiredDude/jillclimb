@@ -15,7 +15,7 @@ use Identity::{Function, Getter};
 
 // Callable identities for new and partially implemented API families.
 // The probes check presence. Only the actual subject can test behavior.
-const CALLABLES: &[Identity] = &[
+const CALLABLES: &[Identity<'static>] = &[
     Function("Array.from"),
     Function("Array.fromAsync"),
     Function("Array.isArray"),
@@ -141,13 +141,7 @@ impl Support {
     pub fn probe(mut report: impl Write, mut locales: impl Write) -> Result<Self, Box<dyn Error>> {
         let policy = Policy::default();
         let realm = Realm::new(&Probe, &policy);
-        let evaluate = |source: &str| -> Result<bool, Box<dyn Error>> {
-            let code = run(compile(&Probe, source, CompileOptions::default(), &policy))?;
-            let Value::Boolean(value) = run(realm.execute(&code))? else {
-                return Err("missing boolean probe result".into());
-            };
-            Ok(value)
-        };
+        let evaluate = |source: &str| boolean_probe(&realm, &policy, source);
         if !evaluate(&Function("Object.keys").source())?
             || evaluate(&Function("Object.absent").source())?
         {
@@ -238,20 +232,20 @@ impl Support {
     }
 }
 
-enum Identity {
-    Function(&'static str),
-    Getter(&'static str),
+enum Identity<'a> {
+    Function(&'a str),
+    Getter(&'a str),
 }
 
-impl Identity {
-    fn name(&self) -> &'static str {
+impl<'a> Identity<'a> {
+    fn name(&self) -> &'a str {
         match self {
             Self::Function(name) | Self::Getter(name) => name,
         }
     }
 
     // Read the own descriptor so an inherited method or throwing getter
-    // cannot impersonate a required function. Every name comes from above.
+    // cannot impersonate a required function. Table names are simple ASCII.
     fn source(&self) -> String {
         let path = self.name();
         let field = match self {
@@ -340,13 +334,30 @@ pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<
         && !flags.contains(&"module")
         && ((end.ends_with('}') && body.contains("function"))
             || (end.trim_end_matches(';').ends_with("()") && body.contains("async")));
-    if !(global || locale || dormant) || !body.contains("assert") {
+    let methods = body.contains(".prototype[")
+        && body.contains("assert.throws")
+        && body.contains("TypeError")
+        && (body.contains("null") || body.contains("undefined"))
+        && (body.contains("].call(") || body.contains("].apply("));
+    if !(global || locale || dormant || methods) || !body.contains("assert") {
         return Ok(None);
     }
     let policy = Policy::default();
     let options = CompileOptions::default();
     let tree = run(parse(&Probe, body, options, &policy))?;
     let nodes = tree.nodes().ok_or("missing prerequisite syntax tree")?;
+    if methods && let Some(names) = declared_methods(body, nodes) {
+        let realm = Realm::new(&Probe, &policy);
+        let mut missing = Vec::new();
+        for name in names {
+            if !boolean_probe(&realm, &policy, &Function(&name).source())? {
+                missing.push(name);
+            }
+        }
+        if !missing.is_empty() {
+            return Ok(Some(missing.join(",")));
+        }
+    }
     if dormant && let Some(reason) = unobserved_assertions(body, nodes) {
         return Ok(Some(reason.to_owned()));
     }
@@ -357,13 +368,96 @@ pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<
         return Ok(None);
     };
     let probe = format!("{prefix}\nif ({condition}) true; else false;");
-    let code = run(compile(&Probe, &probe, options, &policy))?;
     let realm = Realm::new(&Probe, &policy);
-    match run(realm.execute(&code))? {
-        Value::Boolean(true) => Ok(None),
-        Value::Boolean(false) => Ok(Some(format!("guard[{}]", condition.escape_debug()))),
-        _ => Err("missing boolean guard result".into()),
+    if boolean_probe(&realm, &policy, &probe)? {
+        Ok(None)
+    } else {
+        Ok(Some(format!("guard[{}]", condition.escape_debug())))
     }
+}
+
+fn boolean_probe(
+    realm: &Realm<'_, Probe>,
+    policy: &Policy,
+    source: &str,
+) -> Result<bool, Box<dyn Error>> {
+    let code = run(compile(&Probe, source, CompileOptions::default(), policy))?;
+    let Value::Boolean(value) = run(realm.execute(&code))? else {
+        return Err("missing boolean probe result".into());
+    };
+    Ok(value)
+}
+
+// Receiver checks enumerate constructor-to-method tables. An absent
+// method can cause the expected TypeError before receiver validation.
+// Require a literal table that the subject iterates, not arbitrary uses
+// of a missing property. Never splice unchecked subject text into a probe.
+fn declared_methods(body: &str, nodes: &[Node]) -> Option<BTreeSet<String>> {
+    let declaration = nodes.get(nodes.last()?.first_child?.index())?;
+    if !matches!(declaration.kind, Kind::Var | Kind::Let | Kind::Const) {
+        return None;
+    }
+    let binding = nodes.get(declaration.first_child?.index())?;
+    let name = nodes.get(binding.first_child?.index())?;
+    let table = nodes.get(name.next?.index())?;
+    if name.kind != Kind::BindingIdentifier || table.kind != Kind::Object {
+        return None;
+    }
+    let mut iterated = false;
+    for node in nodes {
+        if node.kind == Kind::ForIn {
+            let key = nodes.get(node.first_child?.index())?;
+            let target = nodes.get(key.next?.index())?;
+            if target.kind == Kind::Identifier
+                && target.token.text(body)? == name.token.text(body)?
+            {
+                iterated = true;
+            }
+        }
+    }
+    if !iterated {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    let mut entry = table.first_child;
+    while let Some(id) = entry {
+        let property = nodes.get(id.index())?;
+        entry = property.next;
+        let key = nodes.get(property.first_child?.index())?;
+        let array = nodes.get(key.next?.index())?;
+        if property.kind != Kind::Property
+            || key.kind != Kind::PropertyName
+            || array.kind != Kind::Array
+        {
+            return None;
+        }
+        let constructor = simple_name(key.token.text(body)?)?;
+        let mut method = array.first_child;
+        while let Some(id) = method {
+            let item = nodes.get(id.index())?;
+            method = item.next;
+            if item.kind != Kind::String {
+                return None;
+            }
+            let member = simple_name(item.token.text(body)?)?;
+            names.insert(format!("{constructor}.prototype.{member}"));
+        }
+    }
+    Some(names)
+}
+
+fn simple_name(token: &str) -> Option<&str> {
+    let name = match token.chars().next()? {
+        quote @ ('\'' | '"') => token.strip_prefix(quote)?.strip_suffix(quote)?,
+        _ => token,
+    };
+    let mut bytes = name.bytes();
+    if !matches!(bytes.next()?, b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$')
+        || !bytes.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+    {
+        return None;
+    }
+    Some(name)
 }
 
 // No ordinary calls or observable completion handlers. In synchronous

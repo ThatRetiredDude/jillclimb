@@ -188,6 +188,35 @@ fn guarded_setup() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A missing method and a genuine invalid receiver can both throw
+/// `TypeError`. Require each declared method, even in mixed tables.
+#[test]
+fn receiver_prerequisites() -> Result<(), Box<dyn Error>> {
+    let subject = |names| {
+        format!(
+            "const methods = {{ Array: [{names}] }};
+         for (var key in methods) for (var name of methods[key]) {{
+           assert.throws(TypeError, function() {{ Array.prototype[name].call(null); }});
+         }}"
+        )
+    };
+    assert_eq!(skipped_checks(&subject("'map'"), &[])?, None);
+    assert_eq!(
+        skipped_checks(&subject("'map', 'absent', 'absent'"), &[])?.as_deref(),
+        Some("Array.prototype.absent")
+    );
+    // An inherited method cannot establish an own callable identity.
+    assert_eq!(
+        skipped_checks(&subject("'hasOwnProperty'"), &[])?.as_deref(),
+        Some("Array.prototype.hasOwnProperty")
+    );
+    let unrelated = "var unused = {Array:['missing']};
+                     assert.throws(TypeError, function(){ Array.prototype['missing'].call(null); });";
+    assert_eq!(skipped_checks(unrelated, &[])?, None);
+    assert_eq!(skipped_checks(&subject("\"'absent'\""), &[])?, None);
+    Ok(())
+}
+
 /// Discarded rejections and uncalled functions cannot signal a failed
 /// assertion to a synchronous script. Keep real invocations and handlers.
 #[test]
