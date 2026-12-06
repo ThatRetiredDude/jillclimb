@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use core::num::NonZeroU32;
 use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 
@@ -10,13 +11,15 @@ use heap_record::{KeyRole, Record};
 use heap_storage::Storage;
 use intrinsic::{Builtin, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
+use private_element::Link;
 use property::{Change, Descriptor, Kind, Partial, array_index};
 use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, ParameterId, PropertyKey, StringId, SymbolId, Value};
+use value::{ObjectId, ParameterId, PrivateId, PropertyKey, StringId, SymbolId, Value};
 
 pub use heap_storage::copy;
 pub use object_kind::{ArrayIteration, GeneratorState, ObjectKind};
+pub use private_element::{PrivateElement, PrivateSet};
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 
@@ -367,6 +370,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::Object(_)
             | Entry::Parameter(_)
             | Entry::ClassField(_)
+            | Entry::Private(_)
             | Entry::ForIn(_)
             | Entry::ForInKey(_)
             | Entry::Property(_) => Err(Fault::InvalidState),
@@ -420,6 +424,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::Object(_)
             | Entry::Parameter(_)
             | Entry::ClassField(_)
+            | Entry::Private(_)
             | Entry::ForIn(_)
             | Entry::ForInKey(_)
             | Entry::Property(_) => Err(Fault::InvalidState),
@@ -693,6 +698,7 @@ impl<H: HeapHost> Heap<H> {
             prototype,
             extensible: true,
             last: None,
+            private: None,
         };
         Ok(ObjectId::new(self.push(
             host,
@@ -771,6 +777,108 @@ impl<H: HeapHost> Heap<H> {
             return Err(Fault::InvalidState);
         };
         Ok(object)
+    }
+
+    /// Only the receiver participates in a private name lookup.
+    pub fn private(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        object: ObjectId,
+        name: PrivateId,
+    ) -> Result<Option<PrivateElement>, Fault<H::Error>> {
+        let result = self.private_link(object, name, || budget.charge(host, Resource::Fuel, 1))?;
+        budget.check(host)?;
+        Ok(result.map(|(_, element)| element))
+    }
+
+    fn private_link<F>(
+        &self,
+        object: ObjectId,
+        name: PrivateId,
+        mut charge: impl FnMut() -> Result<(), F>,
+    ) -> Result<Option<(u32, PrivateElement)>, F>
+    where
+        F: From<Fault<H::Error>>,
+    {
+        charge()?;
+        Link::find(object, name, self.object(object)?.private, |index| {
+            charge()?;
+            let Entry::Private(link) = self.slot(index)? else {
+                return Err(Fault::InvalidState.into());
+            };
+            Ok(link)
+        })
+    }
+
+    fn check_private_functions(&self, element: PrivateElement) -> Result<(), Fault<H::Error>> {
+        element.check_functions(|id| {
+            if !matches!(self.kind(id)?, ObjectKind::Function { .. }) {
+                return Err(Fault::InvalidState);
+            }
+            Ok(())
+        })
+    }
+
+    /// Reserve one slot first. A duplicate brand returns false. Ordinary
+    /// property extensibility and integrity have no effect on private names.
+    pub fn add_private(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: ObjectId,
+        name: PrivateId,
+        element: PrivateElement,
+    ) -> Result<bool, Fault<H::Error>> {
+        self.writable(offset(owner.index())?)?;
+        if self.private(host, budget, owner, name)?.is_some() {
+            return Ok(false);
+        }
+        self.check_private_functions(element)?;
+        if let PrivateElement::Field(value) = element {
+            self.check_value(value)?;
+        }
+        let mut object = self.object(owner)?;
+        let index = NonZeroU32::new(encode(self.cursor.slots)?).ok_or(Fault::InvalidState)?;
+        let previous = object.private.replace(index);
+        let link = Link {
+            owner,
+            name,
+            element,
+            previous,
+        };
+        self.link_entry(host, budget, owner, object, Entry::Private(link))?;
+        Ok(true)
+    }
+
+    /// A missing brand, method or getter-only accessor rejects assignment.
+    /// The VM turns rejection into a `TypeError` even outside strict mode.
+    pub fn set_private(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: ObjectId,
+        name: PrivateId,
+        value: Value,
+    ) -> Result<PrivateSet, Fault<H::Error>> {
+        let found = self.private_link(owner, name, || budget.charge(host, Resource::Fuel, 1))?;
+        self.check_value(value)?;
+        budget.check(host)?;
+        match found {
+            None
+            | Some((_, PrivateElement::Method(_) | PrivateElement::Accessor { set: None, .. })) => {
+                Ok(PrivateSet::Reject)
+            }
+            Some((_, PrivateElement::Accessor { set: Some(id), .. })) => Ok(PrivateSet::Setter(id)),
+            Some((index, PrivateElement::Field(_))) => {
+                let Entry::Private(link) = self.slot_mut(offset(index)?)? else {
+                    return Err(Fault::InvalidState);
+                };
+                budget.check(host)?;
+                link.element = PrivateElement::Field(value);
+                Ok(PrivateSet::Written)
+            }
+        }
     }
 
     pub fn kind(&self, id: ObjectId) -> Result<ObjectKind, Fault<H::Error>> {
@@ -1153,18 +1261,31 @@ impl<H: HeapHost> Heap<H> {
             parameter: None,
             previous: object.last,
         };
+        object.last = Some(encode(self.cursor.slots)?);
+        self.link_entry(host, budget, id, object, Entry::Property(property))?;
+        Ok(true)
+    }
+
+    /// Publish the new list head and its storage in one checked write.
+    fn link_entry(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        object: Object,
+        entry: Entry,
+    ) -> Result<(), Fault<H::Error>> {
         let index = self.cursor.slots;
-        object.last = Some(encode(index)?);
         let next = index.checked_add(1).ok_or(Fault::Overflow)?;
         let slots = self.available_slots()?;
         let [obj, prop] = slots
             .get_disjoint_mut([offset(id.index())?, index])
             .map_err(|_| Fault::Capacity)?;
         budget.check(host)?;
-        prop.0 = Entry::Property(property);
+        prop.0 = entry;
         obj.0 = Entry::Object(object);
         self.cursor.slots = next;
-        Ok(true)
+        Ok(())
     }
 
     /// Set an Array's virtual length after checking numeric bounds. Ordinary
@@ -1531,8 +1652,10 @@ impl<H: HeapHost> Heap<H> {
                         role,
                     }
                 }
+                // TODO(anp) Restore private elements once lexical names are checked.
+                Entry::Private(_)
                 // TODO(anp) Encode live parameter references when restore validates aliases.
-                Entry::Parameter(_)
+                | Entry::Parameter(_)
                 | Entry::Property(Property {
                     parameter: Some(_), ..
                 }) => return Err(Fault::Unsupported.into()),
@@ -1751,6 +1874,7 @@ impl<H: HeapHost> Heap<H> {
                     prototype,
                     extensible,
                     last: None,
+                    private: None,
                 }),
                 Record::Property {
                     owner,
@@ -1815,6 +1939,7 @@ impl<H: HeapHost> Heap<H> {
                 }
                 Entry::Empty
                 | Entry::Pending(..)
+                | Entry::Private(_)
                 | Entry::Parameter(_)
                 | Entry::ClassField(_)
                 | Entry::Template { .. } => {
@@ -3253,6 +3378,7 @@ enum Entry {
     Property(Property),
     Parameter(Value),
     ClassField(FieldLink),
+    Private(Link),
     ForIn(ForIn),
     ForInKey(ForInKey),
 }
@@ -3263,6 +3389,7 @@ struct Object {
     prototype: Option<ObjectId>,
     extensible: bool,
     last: Option<u32>,
+    private: Option<NonZeroU32>,
 }
 
 impl Object {

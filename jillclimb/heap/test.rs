@@ -2916,3 +2916,59 @@ fn reject_invalid_parameter_writes() {
     );
     assert_eq!(m.heap.parameter(m.cell).unwrap(), Value::Null);
 }
+
+/// Neither addition nor mutation can survive a cancelled host view.
+#[test]
+fn cancel_private_elements() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        let object = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let name = value::PrivateId::new(1).unwrap();
+        let element = heap::PrivateElement::Field(Value::Null);
+        assert_eq!(
+            heap.add_private(&host, &mut budget, object, name, element),
+            Err(Fault::Capacity)
+        );
+        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        let mut attempt = Budget::new(&policy);
+        host.cancel_on_write.set(true);
+        assert_eq!(
+            heap.add_private(&host, &mut attempt, object, name, element),
+            Err(Fault::Cancelled)
+        );
+        host.cancelled.set(false);
+        assert_eq!(attempt.check(&host), Err(Fault::Cancelled));
+        assert_eq!(heap.private(&host, &mut budget, object, name), Ok(None));
+        assert_eq!(heap.slot_count(), Ok(1));
+        assert!(
+            heap.add_private(&host, &mut budget, object, name, element)
+                .unwrap()
+        );
+        assert_eq!(
+            heap.batch()
+                .set_private(&host, &mut budget, object, name, Value::Undefined),
+            Err(Fault::InvalidState)
+        );
+        let mut attempt = Budget::new(&policy);
+        host.cancel_on_write.set(true);
+        assert_eq!(
+            heap.set_private(&host, &mut attempt, object, name, Value::Undefined),
+            Err(Fault::Cancelled)
+        );
+        host.cancelled.set(false);
+        assert_eq!(attempt.check(&host), Err(Fault::Cancelled));
+        assert_eq!(
+            heap.private(&host, &mut budget, object, name),
+            Ok(Some(element))
+        );
+        assert_eq!(
+            heap.set_private(&host, &mut budget, object, name, Value::Undefined),
+            Ok(heap::PrivateSet::Written)
+        );
+    }
+}

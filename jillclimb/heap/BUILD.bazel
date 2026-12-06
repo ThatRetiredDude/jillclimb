@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/length",
         "//jillclimb/object_kind",
         "//jillclimb/policy",
+        "//jillclimb/private_element",
         "//jillclimb/property",
         "//jillclimb/segment",
         "//jillclimb/snapshot",
