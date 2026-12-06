@@ -44,7 +44,9 @@ enum Next {
     Array(array_builtin::Resume),
     ArrayCallback(array_callback::Resume),
     ArrayIterator(array_iterator::Resume),
+    Bind(function_builtin::Bind),
     Error(error_builtin::Resume),
+    HasInstance(instanceof::Resume),
     Math(math_builtin::Resume),
     Object(object_builtin::Resume),
     Reflect(reflect_builtin::Resume),
@@ -101,6 +103,13 @@ where
     if let Builtin::Function(method @ (FunctionMethod::Call | FunctionMethod::Apply)) = builtin {
         let step = forward::begin(host, budget, heap, method, call)?;
         return Ok(step.map_resume(|()| Resume(Next::Forward)));
+    }
+    if builtin == Builtin::Function(FunctionMethod::Bind) {
+        return invoke!(Bind, function_builtin::bind(host, budget, heap, call));
+    }
+    if builtin == Builtin::Function(FunctionMethod::HasInstance) {
+        let step = instanceof::ordinary(host, budget, heap, call.receiver, call.arg(0))?;
+        return Ok(step.map_resume(|next| Resume(Next::HasInstance(next))));
     }
     if let Builtin::Array(method) = builtin {
         if array_callback::handles(method) {
@@ -198,6 +207,14 @@ where
             ArrayIterator,
             array_iterator::resume(host, budget, heap, next, result)
         ),
+        Next::Bind(next) => invoke!(
+            Bind,
+            function_builtin::resume_bind(host, budget, heap, call, next, result)
+        ),
+        Next::HasInstance(next) => {
+            let step = instanceof::resume(host, budget, heap, next, result)?;
+            Ok(step.map_resume(|next| Resume(Next::HasInstance(next))))
+        }
         Next::Error(next) => invoke!(
             Error,
             error_builtin::resume(host, budget, heap, next, call, result)
