@@ -453,7 +453,10 @@ builtins! {
             200 Constructor(0, "Iterator", Iterator, IteratorPrototype);
         }
         Iterator {
+            227 Concat(0, "concat");
             213 From(1, "from");
+            228 Zip(1, "zip");
+            229 ZipKeyed(1, "zipKeyed");
         }
         IteratorPrototype {
             201 Iterator(0, [Iterator]);
