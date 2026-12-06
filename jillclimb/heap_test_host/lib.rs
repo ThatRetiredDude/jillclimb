@@ -6,6 +6,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bigint_store::BigIntHost;
+use buffers::{BufferHost, BufferSlot};
 use environment::{EnvironmentHost, EnvironmentSlot};
 use heap::{HeapHost, HeapSlot};
 use jobs::{JobHost, JobSlot};
@@ -61,6 +62,19 @@ impl BigIntHost for Local {
 
     async fn bigint_buffer(&self, words: usize) -> Result<Self::BigIntBuffer, Self::Error> {
         slots(words)
+    }
+}
+
+impl BufferHost for Local {
+    type BufferBytes = Vec<u8>;
+    type BufferSlots = Vec<BufferSlot<Self::BufferBytes>>;
+
+    async fn buffer_bytes(&self, count: usize) -> Result<Self::BufferBytes, Self::Error> {
+        slots(count)
+    }
+
+    async fn buffer_slots(&self, count: usize) -> Result<Self::BufferSlots, Self::Error> {
+        slots(count)
     }
 }
 

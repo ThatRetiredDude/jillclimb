@@ -1624,7 +1624,11 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::HostFunction(Some(_))
             | ObjectKind::BigInt(_)
             | ObjectKind::Arguments { .. }
-            | ObjectKind::RegExp { .. } => {
+            | ObjectKind::RegExp { .. }
+            | ObjectKind::RegExpStringIterator { .. }
+            | ObjectKind::ArrayBuffer(_)
+            | ObjectKind::TypedArray { .. }
+            | ObjectKind::DataView { .. } => {
                 return Err(SnapshotError::Invalid);
             }
         }

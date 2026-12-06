@@ -2,8 +2,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use buffers::BufferId;
 use intrinsic::Builtin;
 use jobs::{Function, Promise};
+use typed_array::{DataView, TypedArray};
 use value::{BigIntId, ObjectId, StringId, SymbolId};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +45,22 @@ pub enum ObjectKind {
     RegExp {
         source: StringId,
         flags: StringId,
+    },
+    RegExpStringIterator {
+        regexp: ObjectId,
+        input: StringId,
+        global: bool,
+        unicode: bool,
+        done: bool,
+    },
+    ArrayBuffer(BufferId),
+    TypedArray {
+        buffer: ObjectId,
+        view: TypedArray,
+    },
+    DataView {
+        buffer: ObjectId,
+        view: DataView,
     },
     Segmenter {
         granularity: StringId,

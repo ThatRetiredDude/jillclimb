@@ -291,9 +291,13 @@ where
         ObjectKind::RawJson => out.u8(21),
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
-        ObjectKind::BigInt(_) | ObjectKind::Arguments { .. } | ObjectKind::RegExp { .. } => {
-            Err(Fault::Unsupported.into())
-        }
+        ObjectKind::BigInt(_)
+        | ObjectKind::Arguments { .. }
+        | ObjectKind::RegExp { .. }
+        | ObjectKind::RegExpStringIterator { .. }
+        | ObjectKind::ArrayBuffer(_)
+        | ObjectKind::TypedArray { .. }
+        | ObjectKind::DataView { .. } => Err(Fault::Unsupported.into()),
     }
 }
 
