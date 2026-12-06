@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_escape",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/character"],
+)
+
+host_test(
+    name = "regexp_escape_test",
+    size = "small",
+    src = "test.rs",
+    deps = [":regexp_escape"],
+)
