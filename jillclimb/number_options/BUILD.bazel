@@ -9,14 +9,15 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/heap",
+        "//jillclimb/intl_option",
         "//jillclimb/language_tag",
         "//jillclimb/locale_list",
+        "//jillclimb/locale_request",
         "//jillclimb/number_data",
         "//jillclimb/number_style",
         "//jillclimb/number_unit",
         "//jillclimb/numbering_system",
         "//jillclimb/policy",
-        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )
@@ -36,5 +37,14 @@ host_test(
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "guest_test",
+    src = "guest_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
     ],
 )

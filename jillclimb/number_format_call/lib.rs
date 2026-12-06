@@ -23,6 +23,7 @@ pub struct Resume(Next);
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Prototype,
+    Options(ObjectId, number_options::Resume),
     Convert(Display, primitive::Resume),
 }
 
@@ -239,6 +240,10 @@ where
                 to_object::prototype_value(heap, value, Intrinsic::NumberFormatPrototype)?;
             pin!(construct(host, budget, heap, prototype, call)).await
         }
+        Next::Options(prototype, next) => {
+            let step = pin!(number_options::resume(host, budget, heap, next, Ok(value))).await?;
+            pin!(configured(host, budget, heap, prototype, step)).await
+        }
         Next::Convert(display, next) => {
             let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
             pin!(display.advance(host, budget, heap, step)).await
@@ -256,17 +261,32 @@ async fn construct<H>(
 where
     H: HeapHost,
 {
-    let resolved = match pin!(number_options::resolve(
+    let step = pin!(number_options::begin(
         host,
         budget,
         heap,
         call.arg(0),
         call.arg(1)
     ))
-    .await?
-    {
-        Ok(resolved) => resolved,
-        Err(error) => return Ok(CallStep::Complete(BuiltinStep::Error(error))),
+    .await?;
+    pin!(configured(host, budget, heap, prototype, step)).await
+}
+
+async fn configured<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    prototype: ObjectId,
+    step: number_options::Step,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let resolved = match step {
+        number_options::Step::Ready(resolved) => resolved,
+        number_options::Step::Invoke(call) => {
+            return Ok(call.map_resume(|next| Resume(Next::Options(prototype, next))));
+        }
     };
     let outcome = pin!(number_format_builtin::construct(
         host, budget, heap, prototype, resolved

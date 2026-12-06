@@ -2,10 +2,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use call::ErrorKind;
+use core::pin::pin;
+
+use call::{BuiltinStep, CallStep, ErrorKind};
 use coerce::{Text, to_boolean, to_number};
 use heap::{Heap, HeapHost};
+use intl_option::Kind;
 use language_tag::{Keyword, LanguageTag, is_well_formed_type};
+use locale_request::Goal;
 use number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, OptionError,
     Options, Precision, Range, RoundingMode, Sign, Style, TrailingZero, UnitDisplay,
@@ -13,8 +17,7 @@ use number_style::{
 use number_unit::{Currency, Unit};
 use numbering_system::System;
 use policy::{Budget, Fault, Resource};
-use to_object::to_object_in;
-use value::{ObjectId, Value};
+use value::Value;
 
 macro_rules! choices {
     ($ty:ident, $($variant:ident = $name:literal),+ $(,)?) => {
@@ -26,6 +29,19 @@ macro_rules! choices {
 
         impl Choice for $ty {
             const VALUES: &'static [Self] = &[$(Self::$variant,)+];
+        }
+    };
+}
+
+macro_rules! keys {
+    ($($key:ident: $kind:ident = $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug)]
+        enum Key { $($key,)+ }
+
+        impl Key {
+            const fn property(self) -> (&'static str, Kind) {
+                match self { $(Self::$key => ($name, Kind::$kind),)+ }
+            }
         }
     };
 }
@@ -45,168 +61,489 @@ pub struct Resolved {
     pub options: Options,
 }
 
+/// Resolution returns immutable options, requests guest code, or completes
+/// abruptly. Only property receivers and pending values survive guest entry.
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    Ready(Resolved),
+    Invoke(CallStep<Resume>),
+}
+
+impl Step {
+    const fn error(kind: ErrorKind) -> Self {
+        Self::Invoke(CallStep::Complete(BuiltinStep::Error(kind)))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Next);
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    List(locale_request::Resume, Value),
+    Option(Builder, Field, intl_option::Resume),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Builder {
+    input: intl_option::Options,
+    extension: Option<System>,
+    options: Options,
+    style: StyleName,
+    digits: Digits,
+}
+
+impl Builder {
+    fn resolved(self) -> Resolved {
+        let locale = if Some(self.options.system) == self.extension {
+            self.options.system.locale()
+        } else {
+            "en"
+        };
+        Resolved {
+            locale,
+            options: self.options,
+        }
+    }
+
+    async fn advance<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        mut field: Field,
+        mut step: intl_option::Step,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        loop {
+            let value = match step {
+                intl_option::Step::Ready(value) => value,
+                intl_option::Step::Invoke(call) => {
+                    return Ok(Step::Invoke(
+                        call.map_resume(|next| Resume(Next::Option(self, field, next))),
+                    ));
+                }
+            };
+            let mut reader = Reader {
+                host,
+                budget,
+                heap,
+                value,
+            };
+            let request = match self.accept(field, &mut reader) {
+                Ok(request) => request,
+                Err(Error::Guest(error)) => return Ok(Step::error(error)),
+                Err(Error::Terminal(fault)) => return Err(fault),
+            };
+            match request {
+                Request::Get(key) => {
+                    field = Field::Property(key);
+                    step = pin!(key.read(host, budget, heap, &mut self.input)).await?;
+                }
+                Request::Bound(bound, value) => {
+                    field = Field::Number(bound);
+                    step = if matches!(value, Value::Undefined) {
+                        intl_option::Step::Ready(None)
+                    } else {
+                        pin!(intl_option::convert(
+                            host,
+                            budget,
+                            heap,
+                            value,
+                            Kind::Number
+                        ))
+                        .await?
+                    };
+                }
+                Request::Group(value) => {
+                    field = Field::Group;
+                    step = pin!(intl_option::convert(
+                        host,
+                        budget,
+                        heap,
+                        value,
+                        Kind::String
+                    ))
+                    .await?;
+                }
+                Request::Done => {
+                    budget.check(host)?;
+                    return Ok(Step::Ready(self.resolved()));
+                }
+            }
+        }
+    }
+
+    fn accept<H>(&mut self, field: Field, r: &mut Reader<'_, H>) -> Result<Request, Error<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let key = match field {
+            Field::Number(bound) => return self.digits.bound(bound, r, &mut self.options),
+            Field::Group => {
+                self.options.grouping = r.grouping(self.options.grouping)?;
+                return Ok(Request::Get(Key::SignDisplay));
+            }
+            Field::Property(key) => key,
+        };
+        let next = match key {
+            Key::LocaleMatcher => {
+                locale_list::parse_matcher(r.host, r.budget, r.heap, r.value)??;
+                Key::NumberingSystem
+            }
+            Key::NumberingSystem => {
+                if let Some(text) = r.text()? {
+                    let units = text.units(r.heap.strings()?)?;
+                    if !is_well_formed_type(units, || r.budget.charge(r.host, Resource::Fuel, 1))? {
+                        return Err(ErrorKind::Range.into());
+                    }
+                    if let Some(requested) = System::parse(units) {
+                        self.options.system = requested;
+                    }
+                }
+                Key::Style
+            }
+            Key::Style => {
+                self.style = r.choice()?;
+                if self.style == StyleName::Percent {
+                    self.options.style = Style::Percent;
+                }
+                Key::Currency
+            }
+            Key::Currency => {
+                if let Some(text) = r.text()? {
+                    let units = text.units(r.heap.strings()?)?;
+                    let code = Currency::parse(units).ok_or(ErrorKind::Range)?;
+                    if self.style == StyleName::Currency {
+                        self.options.style = Style::Currency {
+                            code,
+                            display: CurrencyDisplay::default(),
+                            sign: CurrencySign::default(),
+                        };
+                    }
+                } else if self.style == StyleName::Currency {
+                    return Err(ErrorKind::Type.into());
+                }
+                Key::CurrencyDisplay
+            }
+            Key::CurrencyDisplay => {
+                let value = r.choice()?;
+                if let Style::Currency { display, .. } = &mut self.options.style {
+                    *display = value;
+                }
+                Key::CurrencySign
+            }
+            Key::CurrencySign => {
+                let value = r.choice()?;
+                if let Style::Currency { sign, .. } = &mut self.options.style {
+                    *sign = value;
+                }
+                Key::Unit
+            }
+            Key::Unit => {
+                if let Some(text) = r.text()? {
+                    let units = text.units(r.heap.strings()?)?;
+                    let unit = Unit::parse(units).ok_or(ErrorKind::Range)?;
+                    if self.style == StyleName::Unit {
+                        self.options.style = Style::Unit {
+                            unit,
+                            display: UnitDisplay::default(),
+                        };
+                    }
+                } else if self.style == StyleName::Unit {
+                    return Err(ErrorKind::Type.into());
+                }
+                Key::UnitDisplay
+            }
+            Key::UnitDisplay => {
+                let value = r.choice()?;
+                if let Style::Unit { display, .. } = &mut self.options.style {
+                    *display = value;
+                }
+                Key::Notation
+            }
+            Key::Notation => {
+                self.options.notation = r.choice()?;
+                Key::MinimumInteger
+            }
+            Key::MinimumInteger => {
+                self.digits.integer = r.digit(1, 21)?.unwrap_or(1);
+                Key::MinimumFraction
+            }
+            // Save the original values. Later getters can replace the
+            // properties, and inactive bounds must never be coerced.
+            Key::MinimumFraction => {
+                self.digits.fmin = r.raw();
+                Key::MaximumFraction
+            }
+            Key::MaximumFraction => {
+                self.digits.fmax = r.raw();
+                Key::MinimumSignificant
+            }
+            Key::MinimumSignificant => {
+                self.digits.smin = r.raw();
+                Key::MaximumSignificant
+            }
+            Key::MaximumSignificant => {
+                self.digits.smax = r.raw();
+                Key::Increment
+            }
+            Key::Increment => {
+                self.digits.increment = r.number(1, 5000)?.unwrap_or(1);
+                if !DigitOptions::valid_increment(self.digits.increment) {
+                    return Err(ErrorKind::Range.into());
+                }
+                Key::RoundingMode
+            }
+            Key::RoundingMode => {
+                self.options.mode = r.choice()?;
+                Key::Priority
+            }
+            Key::Priority => {
+                self.digits.priority = r.choice()?;
+                Key::TrailingZero
+            }
+            Key::TrailingZero => {
+                self.options.trailing = r.choice()?;
+                return self.digits.start(&mut self.options);
+            }
+            Key::CompactDisplay => {
+                let value = r.choice()?;
+                if matches!(self.options.notation, Notation::Compact(_)) {
+                    self.options.notation = Notation::Compact(value);
+                    self.options.grouping = Grouping::Min2;
+                }
+                Key::Grouping
+            }
+            Key::Grouping => {
+                if let Some(value) = r.value {
+                    if matches!(value, Value::Boolean(true)) {
+                        self.options.grouping = Grouping::Always;
+                    } else if !to_boolean(r.heap, value)? {
+                        self.options.grouping = Grouping::Off;
+                    } else {
+                        return Ok(Request::Group(value));
+                    }
+                }
+                Key::SignDisplay
+            }
+            Key::SignDisplay => {
+                self.options.sign = r.choice()?;
+                return Ok(Request::Done);
+            }
+        };
+        Ok(Request::Get(next))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Field {
+    Property(Key),
+    Number(Bound),
+    Group,
+}
+
+enum Request {
+    Get(Key),
+    Bound(Bound, Value),
+    Group(Value),
+    Done,
+}
+
+keys!(
+    LocaleMatcher: String = "localeMatcher",
+    NumberingSystem: String = "numberingSystem",
+    Style: String = "style",
+    Currency: String = "currency",
+    CurrencyDisplay: String = "currencyDisplay",
+    CurrencySign: String = "currencySign",
+    Unit: String = "unit",
+    UnitDisplay: String = "unitDisplay",
+    Notation: String = "notation",
+    MinimumInteger: Number = "minimumIntegerDigits",
+    MinimumFraction: Raw = "minimumFractionDigits",
+    MaximumFraction: Raw = "maximumFractionDigits",
+    MinimumSignificant: Raw = "minimumSignificantDigits",
+    MaximumSignificant: Raw = "maximumSignificantDigits",
+    Increment: Number = "roundingIncrement",
+    RoundingMode: String = "roundingMode",
+    Priority: String = "roundingPriority",
+    TrailingZero: String = "trailingZeroDisplay",
+    CompactDisplay: String = "compactDisplay",
+    Grouping: Raw = "useGrouping",
+    SignDisplay: String = "signDisplay",
+);
+
+impl Key {
+    async fn read<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        input: &mut intl_option::Options,
+    ) -> Result<intl_option::Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (key, kind) = self.property();
+        let mut buffer = [0_u16; "minimumSignificantDigits".len()];
+        let name = buffer.get_mut(..key.len()).ok_or(Fault::InvalidState)?;
+        for (unit, byte) in name.iter_mut().zip(key.bytes()) {
+            *unit = u16::from(byte);
+        }
+        pin!(input.read(host, budget, heap, name, kind)).await
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Bound {
+    MinSignificant,
+    MaxSignificant,
+    MinFraction,
+    MaxFraction,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Digits {
+    integer: u8,
+    increment: u16,
+    priority: Priority,
+    fmin: Value,
+    fmax: Value,
+    smin: Value,
+    smax: Value,
+    significant: Range,
+    min: Option<u8>,
+}
+
+impl Digits {
+    const fn new() -> Self {
+        Self {
+            integer: 1,
+            increment: 1,
+            priority: Priority::Auto,
+            fmin: Value::Undefined,
+            fmax: Value::Undefined,
+            smin: Value::Undefined,
+            smax: Value::Undefined,
+            significant: Range { min: 1, max: 21 },
+            min: None,
+        }
+    }
+
+    fn start<E>(&self, options: &mut Options) -> Result<Request, Error<E>> {
+        let has_sig = !matches!((self.smin, self.smax), (Value::Undefined, Value::Undefined));
+        if has_sig {
+            return Ok(Request::Bound(Bound::MinSignificant, self.smin));
+        }
+        let has_frac = !matches!((self.fmin, self.fmax), (Value::Undefined, Value::Undefined));
+        if self.priority == Priority::Auto
+            && !has_frac
+            && matches!(options.notation, Notation::Compact(_))
+        {
+            let precision = Precision::More {
+                fraction: Range { min: 0, max: 0 },
+                significant: Range { min: 1, max: 2 },
+            };
+            return self.finish(options, precision);
+        }
+        Ok(Request::Bound(Bound::MinFraction, self.fmin))
+    }
+
+    fn bound<H>(
+        &mut self,
+        bound: Bound,
+        r: &mut Reader<'_, H>,
+        options: &mut Options,
+    ) -> Result<Request, Error<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let precision = match bound {
+            Bound::MinSignificant => {
+                self.significant.min = r.digit(1, 21)?.unwrap_or(1);
+                return Ok(Request::Bound(Bound::MaxSignificant, self.smax));
+            }
+            Bound::MaxSignificant => {
+                self.significant.max = r.digit(self.significant.min, 21)?.unwrap_or(21);
+                if self.priority != Priority::Auto {
+                    return Ok(Request::Bound(Bound::MinFraction, self.fmin));
+                }
+                Precision::Significant(self.significant)
+            }
+            Bound::MinFraction => {
+                self.min = r.digit(0, 100)?;
+                return Ok(Request::Bound(Bound::MaxFraction, self.fmax));
+            }
+            Bound::MaxFraction => {
+                let max = r.digit(0, 100)?;
+                let defaults = fraction_defaults(options.style, options.notation, self.increment)?;
+                let min = self
+                    .min
+                    .unwrap_or_else(|| defaults.min.min(max.unwrap_or(100)));
+                let max = max.unwrap_or_else(|| defaults.max.max(min));
+                let fraction = Range { min, max };
+                match self.priority {
+                    Priority::Auto => Precision::Fraction(fraction),
+                    Priority::More => Precision::More {
+                        fraction,
+                        significant: self.significant,
+                    },
+                    Priority::Less => Precision::Less {
+                        fraction,
+                        significant: self.significant,
+                    },
+                }
+            }
+        };
+        self.finish(options, precision)
+    }
+
+    fn finish<E>(&self, options: &mut Options, precision: Precision) -> Result<Request, Error<E>> {
+        options.digits = DigitOptions::new(self.integer, precision, self.increment)?;
+        Ok(Request::Get(Key::CompactDisplay))
+    }
+}
+
 struct Reader<'a, H: HeapHost> {
     host: &'a H,
     budget: &'a mut Budget,
     heap: &'a Heap<H>,
-    object: ObjectId,
+    value: Option<Value>,
 }
 
 impl<H: HeapHost> Reader<'_, H> {
-    fn read(&mut self, extension: Option<System>) -> Result<Options, Error<H::Error>> {
-        locale_list::matcher(self.host, self.budget, self.heap, self.object)??;
-        let mut system = extension.unwrap_or_default();
-        if let Some(text) = self.text("numberingSystem")? {
-            let units = text.units(self.heap.strings()?)?;
-            if !is_well_formed_type(units, || self.budget.charge(self.host, Resource::Fuel, 1))? {
-                return Err(ErrorKind::Range.into());
-            }
-            if let Some(requested) = System::parse(units) {
-                system = requested;
-            }
-        }
-        let style = self.style()?;
-        let notation = self.choice("notation")?;
-        let mut options = Options {
-            system,
-            style,
-            notation,
-            ..Options::default()
+    fn raw(&self) -> Value {
+        self.value.unwrap_or(Value::Undefined)
+    }
+
+    fn text(&self) -> Result<Option<Text>, Error<H::Error>> {
+        let Some(value) = self.value else {
+            return Ok(None);
         };
-        self.digits(&mut options)?;
-        let compact = self.choice("compactDisplay")?;
-        if matches!(notation, Notation::Compact(_)) {
-            options.notation = Notation::Compact(compact);
-            options.grouping = Grouping::Min2;
-        }
-        options.grouping = self.grouping(options.grouping)?;
-        options.sign = self.choice("signDisplay")?;
-        Ok(options)
+        Ok(Some(Text::new(value)?.ok_or(ErrorKind::Type)?))
     }
 
-    fn style(&mut self) -> Result<Style, Error<H::Error>> {
-        let style = self.choice("style")?;
-        let currency = if let Some(text) = self.text("currency")? {
-            let units = text.units(self.heap.strings()?)?;
-            Some(Currency::parse(units).ok_or(ErrorKind::Range)?)
-        } else if matches!(style, StyleName::Currency) {
-            return Err(ErrorKind::Type.into());
-        } else {
-            None
+    fn choice<T>(&self) -> Result<T, Error<H::Error>>
+    where
+        T: Choice,
+    {
+        let Some(text) = self.text()? else {
+            return Ok(T::default());
         };
-        let currency_display = self.choice("currencyDisplay")?;
-        let sign = self.choice("currencySign")?;
-        let unit = if let Some(text) = self.text("unit")? {
-            let units = text.units(self.heap.strings()?)?;
-            Some(Unit::parse(units).ok_or(ErrorKind::Range)?)
-        } else if matches!(style, StyleName::Unit) {
-            return Err(ErrorKind::Type.into());
-        } else {
-            None
-        };
-        let unit_display = self.choice("unitDisplay")?;
-        Ok(match style {
-            StyleName::Decimal => Style::Decimal,
-            StyleName::Percent => Style::Percent,
-            StyleName::Currency => Style::Currency {
-                code: currency.ok_or(Fault::InvalidState)?,
-                display: currency_display,
-                sign,
-            },
-            StyleName::Unit => Style::Unit {
-                unit: unit.ok_or(Fault::InvalidState)?,
-                display: unit_display,
-            },
-        })
-    }
-
-    fn digits(&mut self, options: &mut Options) -> Result<(), Error<H::Error>> {
-        let integer = self.value("minimumIntegerDigits")?;
-        let integer = self.number(integer, 1, 21)?.unwrap_or(1);
-        // Read all four properties now. Coerce only the active ranges,
-        // after the rounding options and with significant digits first.
-        let fmin = self.value("minimumFractionDigits")?;
-        let fmax = self.value("maximumFractionDigits")?;
-        let smin = self.value("minimumSignificantDigits")?;
-        let smax = self.value("maximumSignificantDigits")?;
-        let increment = self.value("roundingIncrement")?;
-        let increment = self.number(increment, 1, 5000)?.unwrap_or(1);
-        if !DigitOptions::valid_increment(increment) {
-            return Err(ErrorKind::Range.into());
-        }
-        options.mode = self.choice("roundingMode")?;
-        let priority = self.choice("roundingPriority")?;
-        options.trailing = self.choice("trailingZeroDisplay")?;
-        let has_sig = !matches!((smin, smax), (Value::Undefined, Value::Undefined));
-        let has_frac = !matches!((fmin, fmax), (Value::Undefined, Value::Undefined));
-        let precision = if priority == Priority::Auto && has_sig {
-            Precision::Significant(self.significant(smin, smax)?)
-        } else if priority == Priority::Auto
-            && !has_frac
-            && matches!(options.notation, Notation::Compact(_))
-        {
-            Precision::More {
-                fraction: Range { min: 0, max: 0 },
-                significant: Range { min: 1, max: 2 },
+        let units = text.units(self.heap.strings()?)?;
+        for &choice in T::VALUES {
+            if units.iter().copied().eq(choice.name().encode_utf16()) {
+                return Ok(choice);
             }
-        } else {
-            let significant = self.significant(smin, smax)?;
-            let defaults = fraction_defaults(options.style, options.notation, increment)?;
-            let fraction = self.fraction(fmin, fmax, defaults)?;
-            match priority {
-                Priority::Auto => Precision::Fraction(fraction),
-                Priority::More => Precision::More {
-                    fraction,
-                    significant,
-                },
-                Priority::Less => Precision::Less {
-                    fraction,
-                    significant,
-                },
-            }
-        };
-        let integer = u8::try_from(integer).map_err(|_| Fault::InvalidState)?;
-        options.digits = DigitOptions::new(integer, precision, increment)?;
-        Ok(())
+        }
+        Err(ErrorKind::Range.into())
     }
 
-    fn significant(&mut self, min: Value, max: Value) -> Result<Range, Error<H::Error>> {
-        let min = self.number(min, 1, 21)?.unwrap_or(1);
-        let max = self.number(max, min, 21)?.unwrap_or(21);
-        Ok(Range {
-            min: u8::try_from(min).map_err(|_| Fault::InvalidState)?,
-            max: u8::try_from(max).map_err(|_| Fault::InvalidState)?,
-        })
-    }
-
-    fn fraction(
-        &mut self,
-        min: Value,
-        max: Value,
-        defaults: Range,
-    ) -> Result<Range, Error<H::Error>> {
-        let min = self.number(min, 0, 100)?;
-        let max = self.number(max, 0, 100)?;
-        let resolved_min = min.unwrap_or_else(|| u16::from(defaults.min).min(max.unwrap_or(100)));
-        let resolved_max = max.unwrap_or_else(|| u16::from(defaults.max).max(resolved_min));
-        Ok(Range {
-            min: u8::try_from(resolved_min).map_err(|_| Fault::InvalidState)?,
-            max: u8::try_from(resolved_max).map_err(|_| Fault::InvalidState)?,
-        })
-    }
-
-    fn grouping(&mut self, fallback: Grouping) -> Result<Grouping, Error<H::Error>> {
-        let value = self.value("useGrouping")?;
-        if matches!(value, Value::Undefined) {
-            return Ok(fallback);
-        }
-        if matches!(value, Value::Boolean(true)) {
-            return Ok(Grouping::Always);
-        }
-        if !to_boolean(self.heap, value)? {
-            return Ok(Grouping::Off);
-        }
-        let text = Text::new(value)?.ok_or(ErrorKind::Type)?;
+    fn grouping(&self, fallback: Grouping) -> Result<Grouping, Error<H::Error>> {
+        let text = self.text()?.ok_or(Fault::InvalidState)?;
         let units = text.units(self.heap.strings()?)?;
         if units == b"true".map(u16::from) || units == b"false".map(u16::from) {
             Ok(fallback)
@@ -221,10 +558,10 @@ impl<H: HeapHost> Reader<'_, H> {
         }
     }
 
-    fn number(&mut self, value: Value, min: u16, max: u16) -> Result<Option<u16>, Error<H::Error>> {
-        if matches!(value, Value::Undefined) {
+    fn number(&mut self, min: u16, max: u16) -> Result<Option<u16>, Error<H::Error>> {
+        let Some(value) = self.value else {
             return Ok(None);
-        }
+        };
         let n = to_number(self.host, self.budget, self.heap, value)?.ok_or(ErrorKind::Type)?;
         if !(f64::from(min)..=f64::from(max)).contains(&n) {
             return Err(ErrorKind::Range.into());
@@ -234,41 +571,16 @@ impl<H: HeapHost> Reader<'_, H> {
         Ok(Some(integer))
     }
 
-    fn choice<T>(&mut self, key: &'static str) -> Result<T, Error<H::Error>>
-    where
-        T: Choice,
-    {
-        let Some(text) = self.text(key)? else {
-            return Ok(T::default());
-        };
-        let units = text.units(self.heap.strings()?)?;
-        for &choice in T::VALUES {
-            if units.iter().copied().eq(choice.name().encode_utf16()) {
-                return Ok(choice);
-            }
-        }
-        Err(ErrorKind::Range.into())
-    }
-
-    fn text(&mut self, key: &'static str) -> Result<Option<Text>, Error<H::Error>> {
-        let value = self.value(key)?;
-        if matches!(value, Value::Undefined) {
+    fn digit(&mut self, min: u8, max: u8) -> Result<Option<u8>, Error<H::Error>> {
+        let Some(n) = self.number(u16::from(min), u16::from(max))? else {
             return Ok(None);
-        }
-        Ok(Some(Text::new(value)?.ok_or(ErrorKind::Type)?))
-    }
-
-    fn value(&mut self, key: &'static str) -> Result<Value, Fault<H::Error>> {
-        let mut buffer = [0_u16; "minimumSignificantDigits".len()];
-        let name = buffer.get_mut(..key.len()).ok_or(Fault::InvalidState)?;
-        for (unit, byte) in name.iter_mut().zip(key.bytes()) {
-            *unit = u16::from(byte);
-        }
-        locale_list::get_option(self.host, self.budget, self.heap, self.object, name)
+        };
+        let n = u8::try_from(n).map_err(|_| Fault::InvalidState)?;
+        Ok(Some(n))
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum StyleName {
     #[default]
     Decimal,
@@ -316,7 +628,7 @@ impl Choice for Notation {
     ];
 }
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Priority {
     #[default]
     Auto,
@@ -412,8 +724,7 @@ impl<E> From<Fault<E>> for Error<E> {
     }
 }
 
-/// Resolve the entire locale list before reading the options object.
-/// Inherited properties participate only when an options value was supplied.
+/// Entry point for callers without a guest stack.
 pub async fn resolve<H>(
     host: &H,
     budget: &mut Budget,
@@ -424,47 +735,106 @@ pub async fn resolve<H>(
 where
     H: HeapHost,
 {
-    let request = locale_list::with_english(host, budget, heap, locales, |budget, tag| {
-        extension(host, budget, tag)
-    })
+    match pin!(begin(host, budget, heap, locales, options)).await? {
+        Step::Ready(resolved) => Ok(Ok(resolved)),
+        Step::Invoke(CallStep::Complete(BuiltinStep::Error(error))) => Ok(Err(error)),
+        Step::Invoke(_) => Err(Fault::Unsupported),
+    }
+}
+
+/// Validate the complete locale list before touching any options.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    locales: Value,
+    options: Value,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let selection = pin!(locale_request::begin(
+        host,
+        budget,
+        heap,
+        locales,
+        Goal::English
+    ))
     .await?;
-    let extension = match request {
-        Ok(extension) => extension,
-        Err(error) => return Ok(Err(error)),
+    pin!(selected(host, budget, heap, selection, options)).await
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    match resume.0 {
+        Next::List(next, options) => {
+            let selection = pin!(locale_request::resume(host, budget, heap, next, result)).await?;
+            pin!(selected(host, budget, heap, selection, options)).await
+        }
+        Next::Option(builder, field, next) => {
+            let step = pin!(intl_option::resume(host, budget, heap, next, result)).await?;
+            pin!(builder.advance(host, budget, heap, field, step)).await
+        }
+    }
+}
+
+async fn selected<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    selection: locale_request::Step,
+    options: Value,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let extension = match selection {
+        locale_request::Step::Ready(None) => None,
+        locale_request::Step::Ready(Some(id)) => {
+            let request = pin!(locale_list::with_english(
+                host,
+                budget,
+                heap,
+                Value::String(id),
+                |budget, tag| { extension(host, budget, tag) }
+            ))
+            .await?;
+            request.map_err(|_| Fault::InvalidState)?
+        }
+        locale_request::Step::Invoke(call) => {
+            return Ok(Step::Invoke(
+                call.map_resume(|next| Resume(Next::List(next, options))),
+            ));
+        }
     };
-    let options = if matches!(options, Value::Undefined) {
-        Options {
+    let Some(input) = intl_option::Options::coerce(options) else {
+        return Ok(Step::error(ErrorKind::Type));
+    };
+    let mut builder = Builder {
+        input,
+        extension,
+        options: Options {
             system: extension.unwrap_or_default(),
             ..Options::default()
-        }
-    } else {
-        if !matches!(options, Value::Object(_) | Value::Null) {
-            heap.reserve(host, budget, 1, 0).await?;
-        }
-        // Data-only reads cannot publish a temporary wrapper.
-        let mut scratch = heap.batch();
-        let Some(object) = to_object_in(host, budget, &mut scratch, options)? else {
-            return Ok(Err(ErrorKind::Type));
-        };
-        let mut reader = Reader {
-            host,
-            budget,
-            heap: &scratch,
-            object,
-        };
-        match reader.read(extension) {
-            Ok(options) => options,
-            Err(Error::Guest(error)) => return Ok(Err(error)),
-            Err(Error::Terminal(fault)) => return Err(fault),
-        }
+        },
+        digits: Digits::new(),
+        style: StyleName::Decimal,
     };
-    let locale = if Some(options.system) == extension {
-        options.system.locale()
-    } else {
-        "en"
-    };
-    budget.check(host)?;
-    Ok(Ok(Resolved { locale, options }))
+    if matches!(options, Value::Undefined) {
+        budget.check(host)?;
+        return Ok(Step::Ready(builder.resolved()));
+    }
+    let first = Key::LocaleMatcher;
+    let step = pin!(first.read(host, budget, heap, &mut builder.input)).await?;
+    pin!(builder.advance(host, budget, heap, Field::Property(first), step)).await
 }
 
 fn extension<H>(
