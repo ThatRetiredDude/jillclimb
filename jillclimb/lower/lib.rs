@@ -66,6 +66,7 @@ steps! {
     Reference(lower_ref::Step),
     Statement(lower_stmt::Step),
     Try(lower_try::Step),
+    Member(lower_member::Step),
 }
 
 /// Lower the parser's postorder tree. The program retains no syntax nodes.
@@ -125,6 +126,7 @@ where
     lower_binding::scope(&mut pass, COMPLETION, *root)?;
     while let Some(LowerFrame { dst, step }) = pass.pop()? {
         match step {
+            Step::Member(step) => lower_member::resume(&mut pass, dst, step)?,
             Step::Statement(step) => lower_stmt::resume(&mut pass, dst, step)?,
             Step::Try(step) => lower_try::resume(&mut pass, dst, step)?,
             Step::Expression(step) => lower_expr::resume(&mut pass, dst, step)?,
@@ -212,6 +214,13 @@ where
         Kind::Assignment | Kind::PrefixUpdate | Kind::PostfixUpdate
     ) {
         return lower_ref::start(pass, dst, node);
+    }
+    if matches!(
+        node.kind,
+        Kind::Member | Kind::Call | Kind::New | Kind::Chain | Kind::Template | Kind::TaggedTemplate
+    ) || (node.kind == Kind::Unary && pass.token(node)? == "delete")
+    {
+        return lower_member::start(pass, dst, node);
     }
     lower_expr::start(pass, dst, node)
 }
