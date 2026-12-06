@@ -340,3 +340,103 @@ fn flags_conversion_after_default_species() {
     assert_eq!(heap.string(request.flags).unwrap(), [51]);
     assert_eq!(request.modes, Default::default());
 }
+
+/// A VM that owns the code table decides guest constructability before
+/// any flag getter. An inert caller cannot infer it from callability.
+#[test]
+fn ask_before_flags() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = run(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let id = instance(&mut heap, &mut budget, b"g");
+    let func = heap.intrinsic(Intrinsic::String).unwrap();
+    let flags =
+        PropertyKey::String(run(ascii_string(&Local, &mut budget, &mut heap, b"flags")).unwrap());
+    let ctor = PropertyKey::String(
+        run(ascii_string(&Local, &mut budget, &mut heap, b"constructor")).unwrap(),
+    );
+    let species = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species).unwrap());
+    install_getter(&mut heap, &mut budget, id, flags, func);
+    define(&mut heap, &mut budget, id, ctor, Value::Object(id));
+    for kind in [
+        ObjectKind::Function {
+            program: 0,
+            function: 0,
+            environment: 0,
+        },
+        ObjectKind::BoundFunction {
+            target: func,
+            count: 0,
+        },
+    ] {
+        run(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
+        let target = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+        define(&mut heap, &mut budget, id, species, Value::Object(target));
+        assert!(matches!(
+            run(begin(&Local, &mut budget, &mut heap, id)),
+            Err(Fault::Unsupported)
+        ));
+        let rejected = run(regexp_species::begin_with(
+            &Local,
+            &mut budget,
+            &mut heap,
+            id,
+            |_, _, object| {
+                assert_eq!(object, target);
+                Ok(false)
+            },
+        ))
+        .unwrap();
+        assert!(matches!(
+            rejected,
+            Step::Other(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
+        ));
+        let step = run(regexp_species::begin_with(
+            &Local,
+            &mut budget,
+            &mut heap,
+            id,
+            |_, _, object| {
+                assert_eq!(object, target);
+                Ok(true)
+            },
+        ))
+        .unwrap();
+        let after = called(step, func, id);
+        // Once the constructor has passed its check, do not repeat it.
+        let step = run(regexp_species::resume_with(
+            &Local,
+            &mut budget,
+            &mut heap,
+            after,
+            Ok(Value::Undefined),
+            |_, _, _| panic!(),
+        ))
+        .unwrap();
+        let Step::Ready(request) = step else {
+            panic!("{step:?}")
+        };
+        assert_eq!(request.constructor, target);
+        install_getter(&mut heap, &mut budget, id, species, func);
+        let step = run(regexp_species::begin_with(
+            &Local,
+            &mut budget,
+            &mut heap,
+            id,
+            |_, _, _| panic!(),
+        ))
+        .unwrap();
+        let after = called(step, func, id);
+        let result = run(regexp_species::resume_with(
+            &Local,
+            &mut budget,
+            &mut heap,
+            after,
+            Ok(Value::Object(target)),
+            |_, _, obj| {
+                assert_eq!(obj, target);
+                Err(Fault::Exhausted(Resource::Fuel))
+            },
+        ));
+        assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+    }
+}

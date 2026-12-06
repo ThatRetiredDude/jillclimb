@@ -107,20 +107,20 @@ where
     H: HeapHost,
 {
     if matches!(value, Value::Undefined) {
-        return selected(heap, Value::Undefined);
+        return Ok(CallStep::Complete(BuiltinStep::Return(value)));
     }
     let Value::Object(ctor) = value else {
         return Ok(CallStep::Complete(TYPE_ERROR));
     };
     let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species)?);
     match access::get(host, budget, heap, ctor, key)? {
-        Get::Value(value) => selected(heap, value),
+        Get::Value(value) => Ok(CallStep::Complete(BuiltinStep::Return(value))),
         Get::Getter(callee) => {
             if matches!(
                 heap.kind(callee)?,
                 ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Species))
             ) {
-                return selected(heap, Value::Object(ctor));
+                return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(ctor))));
             }
             Ok(CallStep::Call {
                 callee,
@@ -135,28 +135,44 @@ where
     }
 }
 
-fn selected<H>(heap: &Heap<H>, value: Value) -> Result<CallStep<Resume>, Fault<H::Error>>
+/// Without program metadata a direct caller cannot classify a guest
+/// function or walk a bound target. Defer both to the VM before reading flags.
+pub fn check_inert<H>(
+    _budget: &mut Budget,
+    heap: &Heap<H>,
+    id: ObjectId,
+) -> Result<bool, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let kind = heap.kind(id)?;
+    if matches!(
+        kind,
+        ObjectKind::Function { .. } | ObjectKind::BoundFunction { .. }
+    ) {
+        return Err(Fault::Unsupported);
+    }
+    Ok(matches!(kind, ObjectKind::Builtin(method) if method.is_constructor()))
+}
+
+fn selected<H>(
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    value: Value,
+    check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
+) -> Result<Option<ObjectId>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     if matches!(value, Value::Undefined | Value::Null) {
-        let id = heap.intrinsic(Intrinsic::RegExp)?;
-        return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(id))));
+        return Ok(Some(heap.intrinsic(Intrinsic::RegExp)?));
     }
-    if let Value::Object(id) = value {
-        let kind = heap.kind(id)?;
-        if let ObjectKind::Builtin(method) = kind
-            && method.is_constructor()
-        {
-            return Ok(CallStep::Complete(BuiltinStep::Return(value)));
-        }
-        // TODO(anp) Query the program metadata before reading flags when
-        // the VM makes IsConstructor available to resumable built-ins.
-        if matches!(kind, ObjectKind::Function { .. }) {
-            return Err(Fault::Unsupported);
-        }
+    if let Value::Object(id) = value
+        && check(budget, heap, id)?
+    {
+        return Ok(Some(id));
     }
-    Ok(CallStep::Complete(TYPE_ERROR))
+    Ok(None)
 }
 
 /// Native split uses only the constructor and keeps flags in temporary storage.
@@ -172,33 +188,58 @@ where
     let step = selection(host, budget, heap, receiver)?;
     budget.check(host)?;
     match regexp_get::immediate(step)? {
-        BuiltinStep::Return(Value::Object(id)) => Ok(Some(id)),
+        BuiltinStep::Return(value) => selected(budget, heap, value, check_inert),
         BuiltinStep::Error(ErrorKind::Type) => Ok(None),
-        BuiltinStep::Return(_) | BuiltinStep::Throw(_) | BuiltinStep::Error(_) => {
-            Err(Fault::InvalidState)
-        }
+        BuiltinStep::Throw(_) | BuiltinStep::Error(_) => Err(Fault::InvalidState),
     }
 }
 
-pub async fn begin<H>(
+pub fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     receiver: ObjectId,
+) -> impl Future<Output = Result<Step, Fault<H::Error>>>
+where
+    H: HeapHost,
+{
+    begin_with(host, budget, heap, receiver, check_inert)
+}
+
+pub async fn begin_with<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: ObjectId,
+    check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let step = selection(host, budget, heap, receiver)?;
-    pin!(prepare(host, budget, heap, receiver, step)).await
+    pin!(prepare(host, budget, heap, receiver, step, check)).await
 }
 
-pub async fn resume<H>(
+pub fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     state: Resume,
     result: Result<Value, Value>,
+) -> impl Future<Output = Result<Step, Fault<H::Error>>>
+where
+    H: HeapHost,
+{
+    resume_with(host, budget, heap, state, result, check_inert)
+}
+
+pub async fn resume_with<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    state: Resume,
+    result: Result<Value, Value>,
+    check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
@@ -212,13 +253,13 @@ where
     let receiver = state.receiver;
     let selection = match state.after {
         After::Constructor => from_constructor(host, budget, heap, receiver, value)?,
-        After::Species => selected(heap, value)?,
+        After::Species => CallStep::Complete(BuiltinStep::Return(value)),
         After::Flags(ctor, pending) => {
             let step = pin!(regexp_steps::resume(host, budget, heap, pending, Ok(value))).await?;
             return finish(host, budget, heap, receiver, ctor, step);
         }
     };
-    pin!(prepare(host, budget, heap, receiver, selection)).await
+    pin!(prepare(host, budget, heap, receiver, selection, check)).await
 }
 
 async fn prepare<H>(
@@ -227,13 +268,19 @@ async fn prepare<H>(
     heap: &mut Heap<H>,
     receiver: ObjectId,
     selection: CallStep<Resume>,
+    check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
     budget.check(host)?;
-    let CallStep::Complete(BuiltinStep::Return(Value::Object(ctor))) = selection else {
+    let CallStep::Complete(BuiltinStep::Return(value)) = selection else {
         return Ok(Step::Other(selection));
+    };
+    let target = selected(budget, heap, value, check)?;
+    budget.check(host)?;
+    let Some(ctor) = target else {
+        return Ok(Step::Other(CallStep::Complete(TYPE_ERROR)));
     };
     let step = pin!(regexp_steps::begin(host, budget, heap, Op::Flags(receiver))).await?;
     finish(host, budget, heap, receiver, ctor, step)
