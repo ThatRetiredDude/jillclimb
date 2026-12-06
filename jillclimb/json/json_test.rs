@@ -1,0 +1,218 @@
+//! JSON syntax, source records and interruption through the parser API.
+
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::convert::Infallible;
+
+use json::{Kind, Member, ParseError, Record, Text};
+
+const UNLIMITED: fn() -> Result<(), Infallible> = || Ok(());
+
+fn read(source: &[u16]) -> Result<Vec<Record<()>>, ParseError<Infallible>> {
+    let count = json::measure(source, UNLIMITED)?;
+    let mut records = vec![Record::default(); count];
+    assert_eq!(json::parse(source, &mut records, UNLIMITED)?, count);
+    Ok(records)
+}
+
+fn decode(text: Text, source: &[u16]) -> Vec<u16> {
+    let mut out = vec![0; text.units()];
+    text.decode(source, &mut out, UNLIMITED).unwrap();
+    out
+}
+
+fn units(source: &str) -> Vec<u16> {
+    source.encode_utf16().collect()
+}
+
+/// Parent links and source ranges survive nested empty containers, punctuation
+/// within strings and duplicate names with different source spellings.
+#[test]
+fn records_follow_source_order() {
+    let source = units(r#" {"a":[ {"[\"],:": {}}, [] ],"\u0061":-0.0E+30,"__proto__":null} "#);
+    let records = read(&source).unwrap();
+    assert_eq!(records.len(), 7);
+    assert_eq!(records[0].member(), Member::Root);
+    assert_eq!(records[0].span(), 1..source.len() - 1);
+    assert_eq!(records[1].kind(), Kind::Array(2));
+    assert_eq!(
+        records[2].member(),
+        Member::Element {
+            parent: 1,
+            index: 0
+        }
+    );
+    assert_eq!(records[3].kind(), Kind::Object);
+    assert_eq!(records[4].kind(), Kind::Array(0));
+    assert_eq!(
+        records[4].member(),
+        Member::Element {
+            parent: 1,
+            index: 1
+        }
+    );
+    assert_eq!(records[5].kind(), Kind::Number);
+    assert_eq!(source[records[5].span()], units("-0.0E+30"));
+    assert_eq!(records[6].kind(), Kind::Null);
+    for (child, expected_parent, name) in [
+        (1, 0, "a"),
+        (3, 2, "[\"],:"),
+        (5, 0, "a"),
+        (6, 0, "__proto__"),
+    ] {
+        let Member::Property { parent, key } = records[child].member() else {
+            panic!("expected named member")
+        };
+        assert_eq!(parent, expected_parent);
+        assert_eq!(decode(key, &source), units(name));
+    }
+}
+
+/// Decoding preserves lone surrogates, Unicode separators and escaped controls.
+#[test]
+fn strings_are_code_units() {
+    let mut source = units(r#""\uDEAD\uD834\uDd1e\b\f\n\r\t\/\\\"\u0000"#);
+    source.extend([0x2028, 0x2029, 0xd800, 34]);
+    let Kind::String(text) = read(&source).unwrap()[0].kind() else {
+        panic!("expected string")
+    };
+    assert_eq!(
+        decode(text, &source),
+        [
+            0xdead, 0xd834, 0xdd1e, 8, 12, 10, 13, 9, 47, 92, 34, 0, 0x2028, 0x2029, 0xd800
+        ]
+    );
+}
+
+/// Only JSON grammar is accepted. Script expression syntax and replacement
+/// characters outside strings cannot substitute for JSON tokens.
+#[test]
+fn rejects_non_json() {
+    for input in [
+        "",
+        " \r\n ",
+        "\u{feff}{}",
+        "0\u{a0}",
+        "truefalse",
+        "nullx",
+        "[0 1]",
+        "[0,]",
+        "[,0]",
+        "[}",
+        "[{]}",
+        "[]{}",
+        "{ a : 0 }",
+        r#"{"a"0}"#,
+        r#"{"":0,}"#,
+        "({})",
+        "+1",
+        "-01",
+        ".1",
+        "0.",
+        "0x10",
+        "1_000",
+        "1e",
+        "1e+",
+        "NaN",
+        "Infinity",
+        "-",
+        "'x'",
+        "\"\n\"",
+        "\"\0\"",
+        "\"unfinished",
+        r#""\v""#,
+        r#""\u000""#,
+        r#""\uZ000""#,
+        "1\u{fffd}",
+        "/* */[]",
+    ] {
+        assert!(
+            matches!(read(&units(input)), Err(ParseError::Syntax(_))),
+            "{input:?}"
+        );
+    }
+    for input in [
+        " \ttrue\r\n",
+        "false",
+        "-0",
+        "0e-1",
+        "-10.20E+99",
+        "1e10000",
+    ] {
+        assert!(read(&units(input)).is_ok(), "{input:?}");
+    }
+}
+
+/// The storage requirement tracks nesting while the native stack remains flat.
+#[test]
+fn deep_nesting_is_iterative() {
+    let depth = 100_000;
+    let mut source = vec![u16::from(b'['); depth];
+    assert_eq!(
+        json::measure(&source, UNLIMITED),
+        Err(ParseError::Syntax(depth))
+    );
+    source.resize(depth * 2, u16::from(b']'));
+    let records = read(&source).unwrap();
+    assert_eq!(records.len(), depth);
+    assert_eq!(records[depth - 1].kind(), Kind::Array(0));
+    assert_eq!(records[0].span(), 0..source.len());
+}
+
+/// Every input unit in each pass can be interrupted. A short buffer is
+/// reported separately from invalid JSON and from exhausted fuel.
+#[test]
+fn work_and_storage_are_checked() {
+    let source = units(r#""\u0000X""#);
+    let mut records = [Record::<()>::default()];
+    assert_eq!(
+        json::parse(&source, &mut records[..0], UNLIMITED),
+        Err(ParseError::Capacity)
+    );
+    let Kind::String(text) = read(&source).unwrap()[0].kind() else {
+        panic!("expected string")
+    };
+    assert_eq!(
+        text.decode(&source, &mut [0], UNLIMITED),
+        Err(ParseError::Capacity)
+    );
+    for stop in 0..source.len() {
+        let charge = || {
+            let mut at = 0;
+            move || {
+                if at == stop {
+                    return Err(at);
+                }
+                at += 1;
+                Ok(())
+            }
+        };
+        assert_eq!(
+            json::measure(&source, charge()),
+            Err(ParseError::Interrupted(stop))
+        );
+        assert_eq!(
+            json::parse(&source, &mut records, charge()),
+            Err(ParseError::Interrupted(stop))
+        );
+        assert_eq!(
+            text.decode(&source, &mut [0; 2], charge()),
+            Err(ParseError::Interrupted(stop))
+        );
+    }
+}
+
+/// Raw JSON accepts exactly one unpadded primitive, including huge numbers.
+#[test]
+fn raw_json_is_primitive() {
+    for input in ["true", "null", "1e400", "9007199254740993", r#"" x ""#] {
+        assert_eq!(json::raw(&units(input), UNLIMITED), Ok(()));
+    }
+    for input in ["", " 0", "0\n", "false\t", "[]", "{}", "1e", "false true"] {
+        assert!(matches!(
+            json::raw(&units(input), UNLIMITED),
+            Err(ParseError::Syntax(_))
+        ));
+    }
+}
