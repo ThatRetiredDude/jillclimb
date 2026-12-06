@@ -3,7 +3,7 @@
 
 use std::collections::TryReserveError;
 
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{DateTimeFormatMethod, Intrinsic};
@@ -29,7 +29,7 @@ impl Realm {
         receiver: Value,
         args: &[Value],
     ) -> BuiltinStep {
-        ready(date_format_builtin::call(
+        ready(date_format_call::begin(
             &Local,
             &mut self.budget,
             &mut self.heap,
@@ -40,6 +40,7 @@ impl Realm {
                 new_target: None,
             },
         ))
+        .map(complete)
         .unwrap()
     }
 
@@ -67,7 +68,7 @@ impl Realm {
         let ObjectKind::FormatFunction(formatter) = self.heap.kind(id(bound)).unwrap() else {
             panic!("expected callable");
         };
-        ready(date_format_builtin::invoke(
+        ready(date_format_call::invoke(
             &Local,
             &mut self.budget,
             &mut self.heap,
@@ -78,6 +79,7 @@ impl Realm {
                 args: &[value],
             },
         ))
+        .map(complete)
     }
 
     fn get(&mut self, object: Value, name: &str) -> Value {
@@ -153,6 +155,13 @@ impl Realm {
         }
         (text, sources)
     }
+}
+
+fn complete(step: CallStep<date_format_call::Resume>) -> BuiltinStep {
+    let CallStep::Complete(value) = step else {
+        panic!("unexpected callback")
+    };
+    value
 }
 
 fn id(value: Value) -> ObjectId {
@@ -376,7 +385,7 @@ fn exhausted_result() {
         js.budget
             .charge(&Local, Resource::Fuel, limit - end + 1)
             .unwrap();
-        let step = ready(date_format_builtin::call(
+        let step = ready(date_format_call::begin(
             &Local,
             &mut js.budget,
             &mut js.heap,

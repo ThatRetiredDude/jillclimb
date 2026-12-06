@@ -50,6 +50,7 @@ enum Next {
     Bind(function_builtin::Bind),
     Boolean(boolean_builtin::Resume),
     Date(date_builtin::Resume),
+    DateTimeFormat(date_format_call::Resume),
     Disposable(disposable_builtin::Resume),
     Error(error_builtin::Resume),
     HasInstance(instanceof::Resume),
@@ -158,6 +159,12 @@ where
     if let Builtin::Date(method) = builtin {
         return invoke!(Date, date_builtin::begin(host, budget, heap, method, call));
     }
+    if let Builtin::DateTimeFormat(method) = builtin {
+        return invoke!(
+            DateTimeFormat,
+            date_format_call::begin(host, budget, heap, method, call)
+        );
+    }
     if let Builtin::Error(method) = builtin {
         return invoke!(
             Error,
@@ -252,6 +259,10 @@ where
             Date,
             date_builtin::resume(host, budget, heap, next, call, result)
         ),
+        Next::DateTimeFormat(next) => invoke!(
+            DateTimeFormat,
+            date_format_call::resume(host, budget, heap, next, call, result)
+        ),
         Next::Error(next) => invoke!(
             Error,
             error_builtin::resume(host, budget, heap, next, call, result)
@@ -297,11 +308,10 @@ where
     check_call(host, budget, heap, call)?;
     let kind = heap.kind(formatter)?;
     if matches!(kind, ObjectKind::DateTimeFormat { .. }) {
-        let outcome = pin!(date_format_builtin::invoke(
-            host, budget, heap, formatter, call
-        ))
-        .await?;
-        return Ok(CallStep::Complete(outcome));
+        return invoke!(
+            DateTimeFormat,
+            date_format_call::invoke(host, budget, heap, formatter, call)
+        );
     }
     Err(Fault::InvalidState)
 }
@@ -344,9 +354,6 @@ where
     // IntoFuture temporaries would otherwise reserve stack space for every arm.
     if let Builtin::Intl(method) = builtin {
         return pin!(intl_builtin::call(host, budget, heap, method, call)).await;
-    }
-    if let Builtin::DateTimeFormat(method) = builtin {
-        return pin!(date_format_builtin::call(host, budget, heap, method, call)).await;
     }
     if let Builtin::RegExp(method) = builtin {
         return pin!(regexp_builtin::dispatch(host, budget, heap, method, call)).await;

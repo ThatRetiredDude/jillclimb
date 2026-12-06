@@ -4,8 +4,9 @@
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Display, Formatter, Write};
+use core::pin::pin;
 
-use call::ErrorKind;
+use call::{BuiltinStep, CallStep, ErrorKind};
 use coerce::{Text, to_boolean, to_number};
 use date::Time;
 use date_pattern::Buffer;
@@ -14,9 +15,10 @@ use date_style::{
     TimeZone, ZoneName,
 };
 use heap::{Heap, HeapHost};
+use intl_option::Kind;
 use language_tag::{Keyword, LanguageTag, is_well_formed_type};
+use locale_request::Goal;
 use policy::{Budget, Fault, Resource};
-use to_object::to_object;
 use utf16::Writer;
 use value::{StringId, Value};
 
@@ -24,26 +26,27 @@ pub use date_style::Mode;
 
 // ECMA-402 CreateDateTimeFormat and Table 16. Property reading and conversion
 // must stay interleaved, even when an override makes an option redundant.
-const KEYS: &[(&str, Key)] = &[
-    ("calendar", Key::Calendar),
-    ("numberingSystem", Key::NumberingSystem),
-    ("hour12", Key::Hour12),
-    ("hourCycle", Key::HourCycle),
-    ("timeZone", Key::TimeZone),
-    ("weekday", Key::Weekday),
-    ("era", Key::Era),
-    ("year", Key::Year),
-    ("month", Key::Month),
-    ("day", Key::Day),
-    ("dayPeriod", Key::DayPeriod),
-    ("hour", Key::Hour),
-    ("minute", Key::Minute),
-    ("second", Key::Second),
-    ("fractionalSecondDigits", Key::Fraction),
-    ("timeZoneName", Key::ZoneName),
-    ("formatMatcher", Key::Matcher),
-    ("dateStyle", Key::DateStyle),
-    ("timeStyle", Key::TimeStyle),
+const KEYS: &[(&str, Key, Kind)] = &[
+    ("localeMatcher", Key::LocaleMatcher, Kind::String),
+    ("calendar", Key::Calendar, Kind::String),
+    ("numberingSystem", Key::NumberingSystem, Kind::String),
+    ("hour12", Key::Hour12, Kind::Raw),
+    ("hourCycle", Key::HourCycle, Kind::String),
+    ("timeZone", Key::TimeZone, Kind::String),
+    ("weekday", Key::Weekday, Kind::String),
+    ("era", Key::Era, Kind::String),
+    ("year", Key::Year, Kind::String),
+    ("month", Key::Month, Kind::String),
+    ("day", Key::Day, Kind::String),
+    ("dayPeriod", Key::DayPeriod, Kind::String),
+    ("hour", Key::Hour, Kind::String),
+    ("minute", Key::Minute, Kind::String),
+    ("second", Key::Second, Kind::String),
+    ("fractionalSecondDigits", Key::Fraction, Kind::Number),
+    ("timeZoneName", Key::ZoneName, Kind::String),
+    ("formatMatcher", Key::Matcher, Kind::String),
+    ("dateStyle", Key::DateStyle, Kind::String),
+    ("timeStyle", Key::TimeStyle, Kind::String),
 ];
 
 /// Relevant locale keywords that survived option resolution.
@@ -57,17 +60,12 @@ pub struct Locale {
 impl Locale {
     pub const MAX_UNITS: usize = "en-u-ca-iso8601-hc-h24-nu-mathbold".len();
 
-    fn requested<H>(
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        id: StringId,
-    ) -> Result<Self, Fault<H::Error>>
+    fn requested<H>(host: &H, budget: &mut Budget, units: &[u16]) -> Result<Self, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let mut step = || budget.charge(host, Resource::Fuel, 1);
-        let tag = LanguageTag::parse(heap.string(id)?, &mut step)?.ok_or(Fault::InvalidState)?;
+        let tag = LanguageTag::parse(units, &mut step)?.ok_or(Fault::InvalidState)?;
         let calendar = tag
             .keyword(Keyword::Calendar, &mut step)?
             .and_then(Calendar::parse);
@@ -112,6 +110,7 @@ pub struct Resolved {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Key {
+    LocaleMatcher,
     Calendar,
     NumberingSystem,
     Hour12,
@@ -133,6 +132,83 @@ enum Key {
     TimeStyle,
 }
 
+/// Locale and option getters run on guest frames. Only a completed
+/// request yields immutable settings.
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    Ready(Resolved),
+    Invoke(CallStep<Resume>),
+}
+
+impl Step {
+    const fn error(kind: ErrorKind) -> Self {
+        Self::Invoke(CallStep::Complete(BuiltinStep::Error(kind)))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Next);
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    List(locale_request::Resume, Value, Mode),
+    Option(Reader, intl_option::Resume),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Reader {
+    request: Request,
+    source: intl_option::Options,
+    mode: Mode,
+    index: usize,
+}
+
+impl Reader {
+    async fn advance<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        mut pending: Option<intl_option::Step>,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        while let Some(&(name, key, kind)) = KEYS.get(self.index) {
+            let step = if let Some(reply) = pending.take() {
+                reply
+            } else {
+                let mut units = [0; "fractionalSecondDigits".len()];
+                let units = units.get_mut(..name.len()).ok_or(Fault::InvalidState)?;
+                Writer::new(units)
+                    .write_str(name)
+                    .map_err(|_| Fault::InvalidState)?;
+                pin!(self.source.read(host, budget, heap, units, kind)).await?
+            };
+            match step {
+                intl_option::Step::Ready(None) => {}
+                intl_option::Step::Ready(Some(value)) => {
+                    if let Err(error) = self.request.option(host, budget, heap, key, value)? {
+                        return Ok(Step::error(error));
+                    }
+                }
+                intl_option::Step::Invoke(call) => {
+                    return Ok(Step::Invoke(
+                        call.map_resume(|next| Resume(Next::Option(self, next))),
+                    ));
+                }
+            }
+            self.index = self.index.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        budget.check(host)?;
+        Ok(match self.request.finish(self.mode) {
+            Ok(resolved) => Step::Ready(resolved),
+            Err(error) => Step::error(error),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Request {
     locale: Locale,
     settings: Settings,
@@ -165,8 +241,9 @@ impl Request {
     where
         H: HeapHost,
     {
-        if matches!(value, Value::Undefined) {
-            return Ok(Ok(()));
+        if key == Key::LocaleMatcher {
+            let matcher = locale_list::parse_matcher(host, budget, heap, Some(value))?;
+            return Ok(matcher.map(|_| ()));
         }
         if key == Key::Hour12 {
             self.hour12 = Some(to_boolean(heap, value)?);
@@ -245,7 +322,7 @@ impl Request {
                     return None;
                 }
             }
-            Key::TimeZone | Key::Hour12 | Key::Fraction => return None,
+            Key::TimeZone | Key::Hour12 | Key::Fraction | Key::LocaleMatcher => return None,
         }
         Some(())
     }
@@ -267,45 +344,98 @@ impl Request {
     }
 }
 
-/// Read locale and option data in specification order. Guest errors stay
-/// distinct from unsupported callbacks and terminal storage or policy faults.
-pub async fn resolve<H>(
+/// Validate the complete locale request before reading any options.
+pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     locales: Value,
     options: Value,
     mode: Mode,
-) -> Result<Result<Resolved, ErrorKind>, Fault<H::Error>>
+) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let locale = match locale_list::first_english(host, budget, heap, locales).await? {
-        Ok(Some(id)) => Locale::requested(host, budget, heap, id)?,
-        Ok(None) => Locale::default(),
-        Err(error) => return Ok(Err(error)),
-    };
-    let mut request = Request::new(locale);
-    if !matches!(options, Value::Undefined) {
-        let Some(options) = to_object(host, budget, heap, options).await? else {
-            return Ok(Err(ErrorKind::Type));
-        };
-        if let Err(error) = locale_list::matcher(host, budget, heap, options)? {
-            return Ok(Err(error));
+    let list = pin!(locale_request::begin(
+        host,
+        budget,
+        heap,
+        locales,
+        Goal::English
+    ))
+    .await?;
+    pin!(selected(host, budget, heap, list, options, mode)).await
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    match resume.0 {
+        Next::List(next, options, mode) => {
+            let list = pin!(locale_request::resume(host, budget, heap, next, result)).await?;
+            pin!(selected(host, budget, heap, list, options, mode)).await
         }
-        for &(name, key) in KEYS {
-            let mut units = [0; "fractionalSecondDigits".len()];
-            let name_units = units.get_mut(..name.len()).ok_or(Fault::InvalidState)?;
-            Writer::new(name_units)
-                .write_str(name)
-                .map_err(|_| Fault::InvalidState)?;
-            let value = locale_list::get_option(host, budget, heap, options, name_units)?;
-            if let Err(error) = request.option(host, budget, heap, key, value)? {
-                return Ok(Err(error));
-            }
+        Next::Option(reader, next) => {
+            let step = pin!(intl_option::resume(host, budget, heap, next, result)).await?;
+            pin!(reader.advance(host, budget, heap, Some(step))).await
         }
     }
-    Ok(request.finish(mode))
+}
+
+async fn selected<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    list: locale_request::Step,
+    options: Value,
+    mode: Mode,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let locale = match list {
+        locale_request::Step::Ready(None) => Locale::default(),
+        locale_request::Step::Ready(Some(id)) => {
+            // Extract only supported keywords. Discard the canonical spelling
+            // before any option getter can enter guest code.
+            let locale = pin!(locale_list::with_english(
+                host,
+                budget,
+                heap,
+                Value::String(id),
+                |budget, units| Locale::requested(host, budget, units.ok_or(Fault::InvalidState)?)
+            ))
+            .await?;
+            locale.map_err(|_| Fault::InvalidState)?
+        }
+        locale_request::Step::Invoke(step) => {
+            return Ok(Step::Invoke(
+                step.map_resume(|next| Resume(Next::List(next, options, mode))),
+            ));
+        }
+    };
+    let Some(source) = intl_option::Options::coerce(options) else {
+        return Ok(Step::error(ErrorKind::Type));
+    };
+    let reader = Reader {
+        request: Request::new(locale),
+        source,
+        mode,
+        // Undefined options are equivalent to a fresh null-prototype object.
+        index: if matches!(options, Value::Undefined) {
+            KEYS.len()
+        } else {
+            0
+        },
+    };
+    pin!(reader.advance(host, budget, heap, None)).await
 }
 
 /// Write a selected pattern into a host-provided guest string.

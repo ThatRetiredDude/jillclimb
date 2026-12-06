@@ -15,6 +15,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/primitive",
+        "//jillclimb/text_primitive",
         "//jillclimb/to_object",
         "//jillclimb/value",
     ],

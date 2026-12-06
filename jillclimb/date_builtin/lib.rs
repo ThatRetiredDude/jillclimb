@@ -15,9 +15,17 @@ use intrinsic::DateMethod;
 use policy::{Budget, Capability, Fault, Host, Resource};
 use value::Value;
 
-pub use date_call::{Resume, resume};
-
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+
+/// Retains the original instant even if a getter changes the Date.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Next);
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    Date(date_call::Resume),
+    Locale(Time, date_locale::Resume),
+}
 
 enum Action {
     Clock,
@@ -84,12 +92,48 @@ where
         Action::Done(result) => result,
         Action::Format(format, time) => pin!(render(host, budget, heap, format, time)).await?,
         Action::Locale(mode, time) => {
-            pin!(locale_string(host, budget, heap, time, mode, call)).await?
+            let step = pin!(date_locale::begin(
+                host,
+                budget,
+                heap,
+                call.arg(0),
+                call.arg(1),
+                mode
+            ))
+            .await?;
+            return pin!(locale_string(host, budget, heap, time, step)).await;
         }
-        Action::Convert(input) => return pin!(input.begin(host, budget, heap, call)).await,
+        Action::Convert(input) => {
+            let step = pin!(input.begin(host, budget, heap, call)).await?;
+            return Ok(step.map_resume(|next| Resume(Next::Date(next))));
+        }
         Action::Clock => return Err(Fault::InvalidState),
     };
     Ok(CallStep::Complete(result))
+}
+
+/// Complete a nested invocation from the original Date frame.
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    call: Call<'_>,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    match resume.0 {
+        Next::Date(next) => {
+            let step = pin!(date_call::resume(host, budget, heap, next, call, result)).await?;
+            Ok(step.map_resume(|next| Resume(Next::Date(next))))
+        }
+        Next::Locale(time, next) => {
+            let step = pin!(date_locale::resume(host, budget, heap, next, result)).await?;
+            pin!(locale_string(host, budget, heap, time, step)).await
+        }
+    }
 }
 
 fn select<H>(heap: &Heap<H>, method: DateMethod, call: Call<'_>) -> Result<Action, Fault<H::Error>>
@@ -181,19 +225,27 @@ async fn locale_string<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     time: Time,
-    mode: Mode,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
+    step: date_locale::Step,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let resolved =
-        match date_locale::resolve(host, budget, heap, call.arg(0), call.arg(1), mode).await? {
-            Ok(resolved) => resolved,
-            Err(error) => return Ok(BuiltinStep::Error(error)),
-        };
-    let text = date_locale::format(host, budget, heap, time, resolved.options).await?;
-    Ok(BuiltinStep::Return(Value::String(text)))
+    match step {
+        date_locale::Step::Invoke(call) => {
+            Ok(call.map_resume(|next| Resume(Next::Locale(time, next))))
+        }
+        date_locale::Step::Ready(resolved) => {
+            let text = pin!(date_locale::format(
+                host,
+                budget,
+                heap,
+                time,
+                resolved.options
+            ))
+            .await?;
+            Ok(CallStep::Complete(BuiltinStep::Return(Value::String(text))))
+        }
+    }
 }
 
 /// Read the original clock service, including for Intl date formatting.

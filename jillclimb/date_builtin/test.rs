@@ -689,3 +689,25 @@ fn locale_stack() {
         .join()
         .unwrap();
 }
+
+/// Repeating an unobservable options conversion must not retain a
+/// canonical locale spelling or boxed primitive alongside the result.
+#[test]
+fn disposable_options() {
+    let mut js = Realm::new();
+    let time = js.create(&[Value::Number(0.0)]);
+    let locale = js.string("eng-US-u-HC-h24-NU-latn");
+    for _ in 0..10 {
+        let slots = js.heap.slot_count().unwrap();
+        let output = js.call(
+            DateMethod::ToLocaleTimeString,
+            time,
+            &[locale, Value::Number(17.0)],
+        );
+        let BuiltinStep::Return(Value::String(id)) = output else {
+            panic!("missing result")
+        };
+        assert_eq!(js.heap.string(id).unwrap(), b"24:00:00".map(u16::from));
+        assert!(js.heap.slot_count().unwrap() <= slots + 1);
+    }
+}

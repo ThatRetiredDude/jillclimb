@@ -5,111 +5,25 @@
 
 use core::fmt::{Display, Write};
 
-use call::{BuiltinStep, Call, ErrorKind};
-use coerce::to_number;
-use date::Time;
-use date_locale::{Locale, Mode};
-use date_parts::Request;
+use date_locale::{Locale, Resolved};
 use date_style::{Options, TimeZone};
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_record::{Data, Size, record};
-use intrinsic::{DateTimeFormatMethod, Intrinsic};
-use policy::{Budget, Fault, Resource};
-use to_object::get_prototype_from_constructor;
+use policy::{Budget, Fault};
 use utf16::Writer;
 use value::{ObjectId, StringId, Value};
 
-const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
-
-/// The constructor works with or without `new`. Legacy construction on
-/// an existing receiver is optional and deliberately left disabled.
-pub async fn call<H>(
+/// Install resolved slots only after all observable constructor steps.
+pub async fn construct<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: DateTimeFormatMethod,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
+    prototype: ObjectId,
+    resolved: Resolved,
+) -> Result<ObjectId, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
-    if call.new_target.is_some() && method != DateTimeFormatMethod::Constructor {
-        return Ok(TYPE_ERROR);
-    }
-    match method {
-        DateTimeFormatMethod::Constructor => construct(host, budget, heap, call).await,
-        DateTimeFormatMethod::SupportedLocalesOf => {
-            locale_list::supported(host, budget, heap, call.arg(0), call.arg(1)).await
-        }
-        DateTimeFormatMethod::Format
-        | DateTimeFormatMethod::ResolvedOptions
-        | DateTimeFormatMethod::FormatToParts
-        | DateTimeFormatMethod::FormatRange
-        | DateTimeFormatMethod::FormatRangeToParts => {
-            prototype(host, budget, heap, method, call).await
-        }
-    }
-}
-
-/// Invoke a cached format function. Its receiver is ignored.
-pub async fn invoke<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    formatter: ObjectId,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    budget.charge(host, Resource::Fuel, 1)?;
-    if call.new_target.is_some() {
-        return Ok(TYPE_ERROR);
-    }
-    let ObjectKind::DateTimeFormat { options, .. } = heap.kind(formatter)? else {
-        return Err(Fault::InvalidState);
-    };
-    let time = match instant(host, budget, heap, call.arg(0)).await? {
-        Ok(time) => time,
-        Err(error) => return Ok(BuiltinStep::Error(error)),
-    };
-    let id = date_locale::format(host, budget, heap, time, options).await?;
-    Ok(BuiltinStep::Return(Value::String(id)))
-}
-
-async fn construct<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let target = call
-        .new_target
-        .unwrap_or(heap.intrinsic(Intrinsic::DateTimeFormat)?);
-    let prototype = get_prototype_from_constructor(
-        host,
-        budget,
-        heap,
-        target,
-        Intrinsic::DateTimeFormatPrototype,
-    )?;
-    let resolved = match date_locale::resolve(
-        host,
-        budget,
-        heap,
-        call.arg(0),
-        call.arg(1),
-        Mode::Constructor,
-    )
-    .await?
-    {
-        Ok(resolved) => resolved,
-        Err(error) => return Ok(BuiltinStep::Error(error)),
-    };
     let mut buffer = [0; Locale::MAX_UNITS];
     let spelling = spelling(&mut buffer, resolved.locale)?;
     heap.reserve(host, budget, 2, spelling.len()).await?;
@@ -123,111 +37,11 @@ where
     let id = batch.create_object(host, budget, kind, Some(prototype))?;
     budget.check(host)?;
     batch.commit();
-    Ok(BuiltinStep::Return(Value::Object(id)))
+    Ok(id)
 }
 
-async fn prototype<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    method: DateTimeFormatMethod,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let Value::Object(id) = call.receiver else {
-        return Ok(TYPE_ERROR);
-    };
-    let ObjectKind::DateTimeFormat {
-        locale, options, ..
-    } = heap.kind(id)?
-    else {
-        return Ok(TYPE_ERROR);
-    };
-    let request = match method {
-        DateTimeFormatMethod::Format => {
-            let function = format_object::bound(host, budget, heap, id).await?;
-            return Ok(BuiltinStep::Return(Value::Object(function)));
-        }
-        DateTimeFormatMethod::ResolvedOptions => {
-            let value = resolved_options(host, budget, heap, locale, options).await?;
-            return Ok(BuiltinStep::Return(value));
-        }
-        DateTimeFormatMethod::FormatToParts => {
-            match instant(host, budget, heap, call.arg(0)).await? {
-                Ok(time) => Request::Parts(time),
-                Err(error) => return Ok(BuiltinStep::Error(error)),
-            }
-        }
-        DateTimeFormatMethod::FormatRange | DateTimeFormatMethod::FormatRangeToParts => {
-            match range(host, budget, heap, method, call)? {
-                Ok(request) => request,
-                Err(error) => return Ok(BuiltinStep::Error(error)),
-            }
-        }
-        DateTimeFormatMethod::SupportedLocalesOf | DateTimeFormatMethod::Constructor => {
-            return Err(Fault::InvalidState);
-        }
-    };
-    Ok(BuiltinStep::Return(
-        request.render(host, budget, heap, options).await?,
-    ))
-}
-
-async fn instant<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    value: Value,
-) -> Result<Result<Time, ErrorKind>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    if matches!(value, Value::Undefined) {
-        return Ok(Ok(date_builtin::now(host, budget).await?));
-    }
-    // TODO(anp) Resume object-to-number conversions in a guest frame.
-    let Some(number) = to_number(host, budget, heap, value)? else {
-        return Ok(Err(ErrorKind::Type));
-    };
-    Ok(Time::clip(number).ok_or(ErrorKind::Range))
-}
-
-fn range<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    method: DateTimeFormatMethod,
-    call: Call<'_>,
-) -> Result<Result<Request, ErrorKind>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let x = call.arg(0);
-    let y = call.arg(1);
-    if matches!(x, Value::Undefined) || matches!(y, Value::Undefined) {
-        return Ok(Err(ErrorKind::Type));
-    }
-    let Some(x) = to_number(host, budget, heap, x)? else {
-        return Ok(Err(ErrorKind::Type));
-    };
-    let Some(y) = to_number(host, budget, heap, y)? else {
-        return Ok(Err(ErrorKind::Type));
-    };
-    // Both conversions precede TimeClip. The two dates need not be ordered.
-    let (Some(start), Some(end)) = (Time::clip(x), Time::clip(y)) else {
-        return Ok(Err(ErrorKind::Range));
-    };
-    let request = if method == DateTimeFormatMethod::FormatRange {
-        Request::Range(start, end)
-    } else {
-        Request::RangeParts(start, end)
-    };
-    Ok(Ok(request))
-}
-
-async fn resolved_options<H>(
+/// Return a fresh, ordered record from the immutable internal slots.
+pub async fn resolved_options<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,

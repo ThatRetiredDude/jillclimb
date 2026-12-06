@@ -30,6 +30,7 @@ pub struct Resume(Next);
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Convert(primitive::Resume, Conversion),
+    Parse(text_primitive::Resume),
     IsoGetter(ObjectId),
     IsoMethod,
     Prototype(f64),
@@ -74,7 +75,10 @@ impl Input {
             }
             Self::Construct | Self::Utc => Conversion::Numbers(Fields::construct()),
             Self::Set(setter, time) => Conversion::Numbers(Fields::set(setter, time)),
-            Self::Parse => Conversion::Parse,
+            Self::Parse => {
+                let step = pin!(text_primitive::begin(host, budget, heap, value)).await?;
+                return parsed(heap, step);
+            }
             Self::Primitive => {
                 // Date's generic exotic hook maps "default" to string order.
                 let (Value::Object(object), Value::String(name)) = (call.receiver, value) else {
@@ -107,7 +111,6 @@ impl Input {
 enum Conversion {
     Primitive,
     Json(ObjectId),
-    Parse,
     Single,
     Numbers(Fields),
 }
@@ -116,7 +119,6 @@ impl Conversion {
     const fn hint(self) -> Hint {
         match self {
             Self::Primitive | Self::Single => Hint::Default,
-            Self::Parse => Hint::String,
             Self::Numbers(_) | Self::Json(_) => Hint::Number,
         }
     }
@@ -145,6 +147,10 @@ where
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
     match resume.0 {
+        Next::Parse(next) => {
+            let step = pin!(text_primitive::resume(host, budget, heap, next, Ok(value))).await?;
+            parsed(heap, step)
+        }
         Next::IsoMethod => Ok(returned(value)),
         Next::IsoGetter(object) => invoke_iso(heap, object, value),
         Next::Prototype(number) => pin!(allocate(host, budget, heap, number, value)).await,
@@ -202,13 +208,6 @@ where
                     Get::Value(method) => invoke_iso(heap, *object, method),
                 };
             }
-            Conversion::Parse => {
-                let Some(text) = Text::new(value)? else {
-                    return Ok(TYPE_ERROR);
-                };
-                let time = parse(text.units(heap.strings()?)?);
-                return Ok(returned(Value::Number(time.map_or(f64::NAN, Time::number))));
-            }
             Conversion::Single => {
                 let time = if let Value::String(id) = value {
                     parse(heap.string(id)?)
@@ -251,6 +250,23 @@ where
         }
     };
     pin!(create(host, budget, heap, call, number)).await
+}
+
+fn parsed<H>(
+    heap: &Heap<H>,
+    step: CallStep<text_primitive::Resume>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+        return Ok(step.map_resume(|next| Resume(Next::Parse(next))));
+    };
+    let Some(text) = Text::new(value)? else {
+        return Ok(TYPE_ERROR);
+    };
+    let time = parse(text.units(heap.strings()?)?);
+    Ok(returned(Value::Number(time.map_or(f64::NAN, Time::number))))
 }
 
 fn invoke_iso<H>(
