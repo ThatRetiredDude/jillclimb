@@ -114,6 +114,19 @@ impl<H: EnvironmentHost> Environments<H> {
         Ok(self.scope(id)?.realm)
     }
 
+    /// The primary global lives outside the slot array. A scope with
+    /// no outer link in the array is an additional global.
+    pub fn has_secondary(&self, host: &H, budget: &mut Budget) -> Result<bool, Fault<H::Error>> {
+        let slots = self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)?;
+        for slot in slots {
+            budget.charge(host, Resource::Fuel, 1)?;
+            if matches!(slot.0, Record::Scope(Scope { outer: None, .. })) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn is_global(&self, id: EnvironmentId) -> Result<bool, Fault<H::Error>> {
         Ok(self.scope(id)?.outer.is_none())
     }

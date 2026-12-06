@@ -312,3 +312,68 @@ fn crossed_stack_depth() {
         .join()
         .unwrap();
 }
+
+/// The queued function chooses the realm for allocations made before
+/// calling it, including resolving functions and proxy argument arrays.
+#[test]
+fn deferred_callback_realms() {
+    let host = Services::default();
+    let realm = host.start(&Policy::default());
+    check(
+        &realm,
+        r"
+        let other = create();
+        let then = other.Function('ok', 'bad',
+            'globalThis.resolvers = ok instanceof Function && bad instanceof Function; ok(3)');
+        let seen;
+        let target = Function.prototype.bind.call(other.Function(''), null);
+        let handler = new Proxy(target, {
+            apply(t, r, args) { seen = args instanceof other.Array && args[0] === 3 }
+        });
+        Promise.resolve({then}).then(handler);
+        seen === undefined && other.resolvers === undefined
+    ",
+    );
+    assert!(run(realm.run_next_job()).unwrap());
+    check(&realm, "other.resolvers && seen === undefined");
+    assert!(run(realm.run_next_job()).unwrap());
+    check(&realm, "seen");
+    // Reverse the globals and use the rejection handler.
+    check(
+        &realm,
+        r"
+        let reverse;
+        let cb = new other.Proxy(function(){}, {
+            apply(t, r, args) { reverse = args instanceof Array && args[0] === 5 }
+        });
+        other.Promise.reject(5).catch(cb);
+        reverse === undefined
+    ",
+    );
+    assert!(run(realm.run_next_job()).unwrap());
+    check(&realm, "reverse");
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// A callback revoked after scheduling still rejects in the unique
+/// realm. The job must run the rejection handler on a separate turn.
+#[test]
+fn revoked_single_realm() {
+    let host = Services::default();
+    let realm = host.start(&Policy::permissive());
+    check(
+        &realm,
+        r"
+        let pair = Proxy.revocable(() => 1, {});
+        let rejected = false;
+        Promise.resolve(1).then(pair.proxy).catch(error => rejected = error instanceof TypeError);
+        pair.revoke();
+        !rejected
+    ",
+    );
+    assert!(run(realm.run_next_job()).unwrap());
+    check(&realm, "!rejected");
+    assert!(run(realm.run_next_job()).unwrap());
+    check(&realm, "rejected");
+    assert!(!run(realm.run_next_job()).unwrap());
+}
