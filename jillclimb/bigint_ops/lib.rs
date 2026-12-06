@@ -176,11 +176,7 @@ where
     let (mut scratch, mut guard) = budget
         .storage(host, size, || host.bigint_buffer(size))
         .await?;
-    let words = scratch.as_mut();
-    if words.len() != size {
-        return Err(Fault::Capacity);
-    }
-    let Some(value) = parse(host, &mut guard, units, words)? else {
+    let Some(value) = parse(host, &mut guard, units, scratch.as_mut())? else {
         return Ok(None);
     };
     let result = pin!(store.intern_with(host, &mut guard, value, stage)).await?;
@@ -300,6 +296,9 @@ fn parse<'a, H>(
 where
     H: BigIntHost,
 {
+    if dest.len() != bigint_convert::parse_capacity(units.len()) {
+        return Err(Fault::Capacity);
+    }
     match bigint_convert::parse(units, dest, &mut || budget.charge(host, Resource::Fuel, 1)) {
         Ok(value) => Ok(Some(value)),
         Err(Error::InvalidSyntax) => Ok(None),

@@ -19,3 +19,13 @@ host_test(
     src = "bigint_store_test.rs",
     deps = [":bigint_store"] + _DEPS,
 )
+
+host_test(
+    name = "capacity_test",
+    size = "small",
+    src = "capacity_test.rs",
+    deps = [
+        ":bigint_store",
+        "//jillclimb/bigint_ops",
+    ] + _DEPS,
+)

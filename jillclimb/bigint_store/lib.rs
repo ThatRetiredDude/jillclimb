@@ -140,7 +140,8 @@ impl<H: BigIntHost> BigInts<H> {
             .storage(host, capacity, || host.bigint_buffer(capacity))
             .await
             .map_err(Error::Interrupted)?;
-        let value = write(self, scratch.as_mut(), &mut guard)?;
+        let words = writable(&mut scratch, capacity).map_err(Error::Interrupted)?;
+        let value = write(self, words, &mut guard)?;
         self.intern(host, &mut guard, value)
             .await
             .map_err(Error::Interrupted)
@@ -196,7 +197,7 @@ impl<H: BigIntHost> BigInts<H> {
         let old_bytes = size_of_val(ends)
             .checked_add(size_of_val(limbs))
             .ok_or(Fault::Overflow)?;
-        let mut target = replacement.as_mut().iter_mut();
+        let mut target = writable(&mut replacement, size)?.iter_mut();
         for source in ends
             .iter()
             .chain(iter::once(&word))
@@ -205,6 +206,9 @@ impl<H: BigIntHost> BigInts<H> {
         {
             guard.charge(host, Resource::Fuel, 1)?;
             *target.next().ok_or(Fault::Capacity)? = *source;
+        }
+        if replacement.as_ref().len() != size {
+            return Err(Fault::Capacity);
         }
         guard.check(host)?;
         let result = stage(&mut guard, BigIntId::new(last))?;
@@ -268,8 +272,7 @@ impl<H: BigIntHost> BigInts<H> {
         let (mut buffer, mut guard) = budget
             .storage(host, size, || host.bigint_buffer(size))
             .await?;
-        let (ends, mut remaining) = buffer
-            .as_mut()
+        let (ends, mut remaining) = writable(&mut buffer, size)?
             .split_at_mut_checked(count)
             .ok_or(Fault::Capacity)?;
         for end in ends {
@@ -299,6 +302,8 @@ impl<H: BigIntHost> BigInts<H> {
             last,
             used,
         };
+        // A single entry has no deduplication reads. Check its storage too.
+        store.view()?;
         for index in 2..=last {
             let value = store.get(BigIntId::new(index))?;
             if store
@@ -382,6 +387,18 @@ impl<'a> View<'a> {
         }
         BigInt::new(last & 1 != 0, magnitude).ok_or(Fault::InvalidState)
     }
+}
+
+/// Check the slice being used even if admission saw the correct extent.
+fn writable<B, E>(buffer: &mut B, count: usize) -> Result<&mut [u32], Fault<E>>
+where
+    B: AsMut<[u32]>,
+{
+    let words = buffer.as_mut();
+    if words.len() != count {
+        return Err(Fault::Capacity);
+    }
+    Ok(words)
 }
 
 fn encode<E>(end: usize, negative: bool) -> Result<u32, Fault<E>> {
