@@ -4,12 +4,11 @@
 
 use core::pin::pin;
 
-use access::Get;
 use bigint_store::BigIntHost;
 use binary::ElementType;
 use buffer_builtin::Failure;
 use buffers::BufferHost;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, TypedArrayMethod};
 use length::Length;
@@ -20,42 +19,19 @@ use uint8_codec::{Alphabet, Decode, Decoded, Encode, LastChunk};
 use value::{ObjectId, PropertyKey, StringId, Value};
 use view_access::Views;
 
-pub struct Plan(Operation);
+enum Operation {
+    Decode(Option<ObjectId>, StringId, Decode),
+    Encode(ObjectId, Encode),
+}
 
-impl Plan {
-    /// Single-step dispatch for callers without a guest callback stack.
-    pub fn prepare<H>(
-        state: &mut Views<'_, H>,
-        method: TypedArrayMethod,
-        call: Call<'_>,
-    ) -> Result<Option<Self>, Failure<H::Error>>
-    where
-        H: HeapHost + BufferHost + BigIntHost,
-    {
-        use TypedArrayMethod::{FromHex, SetFromHex, ToHex};
-        if handles(method) {
-            return match Action::prepare(state, method, call)? {
-                Action::Run(plan) => Ok(Some(plan)),
-                Action::Getter(..) => Err(Fault::Unsupported.into()),
-            };
-        }
-        if !matches!(method, FromHex | SetFromHex | ToHex) {
-            return Ok(None);
-        }
-        let operation = match Input::new(state.heap, method, call)? {
-            Input::Decode(target, string) => Operation::Decode(target, string, Decode::Hex),
-            Input::Encode(target) => Operation::Encode(target, Encode::Hex),
-        };
-        Ok(Some(Self(operation)))
-    }
-
-    pub async fn finish<H>(self, state: &mut Views<'_, H>) -> Result<Value, Failure<H::Error>>
+impl Operation {
+    async fn finish<H>(self, state: &mut Views<'_, H>) -> Result<Value, Failure<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
         let host = state.host;
-        match self.0 {
-            Operation::Decode(None, string, codec) => {
+        match self {
+            Self::Decode(None, string, codec) => {
                 let input = state.heap.string(string)?;
                 let result = codec.measure(host, state.budget, input, input.len())?;
                 if result.invalid() {
@@ -69,7 +45,7 @@ impl Plan {
                 };
                 Ok(Value::Object(pin!(plan.finish(state)).await?))
             }
-            Operation::Decode(Some(target), string, codec) => {
+            Self::Decode(Some(target), string, codec) => {
                 let view = state.indexed(target)?;
                 let bounds = view.view.bounds(view.backing.shape)?;
                 let input = state.heap.string(string)?;
@@ -105,7 +81,7 @@ impl Plan {
                 batch.commit();
                 outcome
             }
-            Operation::Encode(target, codec) => {
+            Self::Encode(target, codec) => {
                 let view = state.indexed(target)?;
                 let bounds = view.view.bounds(view.backing.shape)?;
                 let length = codec.size(bounds.len()).ok_or(Fault::Overflow)?;
@@ -129,11 +105,6 @@ impl Plan {
     }
 }
 
-enum Operation {
-    Decode(Option<ObjectId>, StringId, Decode),
-    Encode(ObjectId, Encode),
-}
-
 /// Continuations retain IDs, never borrowed options, input or buffer bounds.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
@@ -143,33 +114,15 @@ pub struct Resume {
 }
 
 impl Resume {
-    fn advance<H>(
-        mut self,
-        state: &mut Views<'_, H>,
-        mut supplied: Option<Value>,
-    ) -> Result<Action, Failure<H::Error>>
+    fn received<H>(mut self, heap: &Heap<H>, value: Value) -> Result<Action, Failure<H::Error>>
     where
-        H: HeapHost + BufferHost + BigIntHost,
+        H: HeapHost,
     {
-        loop {
-            let value = if let Some(value) = supplied.take() {
-                value
-            } else {
-                let name: &[u16] = match (self.alphabet, self.input) {
-                    (None, _) => &b"alphabet".map(u16::from),
-                    (Some(_), Input::Decode(..)) => &b"lastChunkHandling".map(u16::from),
-                    (Some(_), Input::Encode(_)) => &b"omitPadding".map(u16::from),
-                };
-                match access::named(state.host, state.budget, state.heap, self.options, name)? {
-                    Get::Value(value) => value,
-                    Get::Getter(callee) => return Ok(Action::Getter(callee, self)),
-                }
-            };
-            if let Some(alphabet) = self.alphabet {
-                return Ok(Action::Run(self.input.base64(state.heap, alphabet, value)?));
-            }
-            self.alphabet = Some(alphabet(state.heap, value)?);
+        if let Some(alphabet) = self.alphabet {
+            return Ok(Action::Run(self.input.base64(heap, alphabet, value)?));
         }
+        self.alphabet = Some(alphabet(heap, value)?);
+        Ok(Action::Read(self))
     }
 }
 
@@ -211,11 +164,11 @@ impl Input {
         heap: &Heap<H>,
         alphabet: Alphabet,
         option: Value,
-    ) -> Result<Plan, Failure<H::Error>>
+    ) -> Result<Operation, Failure<H::Error>>
     where
         H: HeapHost,
     {
-        Ok(Plan(match self {
+        Ok(match self {
             Self::Decode(target, string) => {
                 let codec = Decode::Base64(alphabet, last_chunk(heap, option)?);
                 Operation::Decode(target, string, codec)
@@ -230,32 +183,40 @@ impl Input {
                     },
                 )
             }
-        }))
+        })
     }
 }
 
 enum Action {
-    Run(Plan),
-    Getter(ObjectId, Resume),
+    Read(Resume),
+    Run(Operation),
 }
 
 impl Action {
     fn prepare<H>(
-        state: &mut Views<'_, H>,
+        heap: &Heap<H>,
         method: TypedArrayMethod,
         call: Call<'_>,
     ) -> Result<Self, Failure<H::Error>>
     where
-        H: HeapHost + BufferHost + BigIntHost,
+        H: HeapHost,
     {
-        let input = Input::new(state.heap, method, call)?;
+        use TypedArrayMethod::{FromHex, SetFromHex, ToHex};
+        let input = Input::new(heap, method, call)?;
+        if matches!(method, FromHex | SetFromHex | ToHex) {
+            let operation = match input {
+                Input::Decode(target, string) => Operation::Decode(target, string, Decode::Hex),
+                Input::Encode(target) => Operation::Encode(target, Encode::Hex),
+            };
+            return Ok(Self::Run(operation));
+        }
         let options = match input {
             Input::Decode(..) => call.arg(1),
             Input::Encode(_) => call.arg(0),
         };
         if matches!(options, Value::Undefined) {
             return Ok(Self::Run(input.base64(
-                state.heap,
+                heap,
                 Alphabet::Standard,
                 Value::Undefined,
             )?));
@@ -263,32 +224,43 @@ impl Action {
         let Value::Object(options) = options else {
             return Err(Failure::Guest(ErrorKind::Type));
         };
-        Resume {
+        Ok(Self::Read(Resume {
             input,
             options,
             alphabet: None,
-        }
-        .advance(state, None)
+        }))
     }
 
     async fn step<H>(
         state: &mut Views<'_, H>,
-        action: Result<Self, Failure<H::Error>>,
+        mut action: Result<Self, Failure<H::Error>>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        let outcome = match action {
-            Ok(Self::Getter(callee, resume)) => {
-                return Ok(CallStep::Call {
-                    callee,
-                    receiver: Value::Object(resume.options),
-                    args: Arguments::None,
-                    resume,
-                });
-            }
-            Ok(Self::Run(plan)) => pin!(plan.finish(state)).await,
-            Err(error) => Err(error),
+        let outcome = loop {
+            let next = match action {
+                Err(error) => break Err(error),
+                Ok(Self::Run(operation)) => break pin!(operation.finish(state)).await,
+                Ok(Self::Read(next)) => next,
+            };
+            let name: &[u16] = match (next.alphabet, next.input) {
+                (None, _) => &b"alphabet".map(u16::from),
+                (Some(_), Input::Decode(..)) => &b"lastChunkHandling".map(u16::from),
+                (Some(_), Input::Encode(_)) => &b"omitPadding".map(u16::from),
+            };
+            let step = pin!(proxy_trap::read_named(
+                state.host,
+                state.budget,
+                state.heap,
+                next.options,
+                name
+            ))
+            .await?;
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(step.map_resume(|()| next));
+            };
+            action = next.received(state.heap, value);
         };
         Ok(CallStep::Complete(match outcome {
             Ok(value) => BuiltinStep::Return(value),
@@ -297,10 +269,12 @@ impl Action {
     }
 }
 
-/// Only Base64 methods can invoke option accessors.
 pub const fn handles(method: TypedArrayMethod) -> bool {
-    use TypedArrayMethod::{FromBase64, SetFromBase64, ToBase64};
-    matches!(method, FromBase64 | SetFromBase64 | ToBase64)
+    use TypedArrayMethod::{FromBase64, FromHex, SetFromBase64, SetFromHex, ToBase64, ToHex};
+    matches!(
+        method,
+        FromBase64 | FromHex | SetFromBase64 | SetFromHex | ToBase64 | ToHex
+    )
 }
 
 /// Validate the brand and string before reading options. A getter can
@@ -317,7 +291,7 @@ where
     if !handles(method) {
         return Err(Fault::InvalidState);
     }
-    let action = Action::prepare(state, method, call);
+    let action = Action::prepare(state.heap, method, call);
     pin!(Action::step(state, action)).await
 }
 
@@ -333,9 +307,13 @@ where
     state.budget.charge(state.host, Resource::Fuel, 1)?;
     let value = match result {
         Ok(value) => value,
-        Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
+        Err(thrown) => {
+            state.heap.check_value(thrown)?;
+            return Ok(CallStep::Complete(BuiltinStep::Throw(thrown)));
+        }
     };
-    let action = resume.advance(state, Some(value));
+    state.heap.check_value(value)?;
+    let action = resume.received(state.heap, value);
     pin!(Action::step(state, action)).await
 }
 

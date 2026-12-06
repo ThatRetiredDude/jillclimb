@@ -22,7 +22,6 @@ use view_access::Views;
 enum Action<'a> {
     Name(&'static str),
     Update(Update<'a>),
-    Codec(uint8_builtin::Plan),
     Typed(Creation<'a>),
     Return(Value),
     Read(Numeric),
@@ -90,6 +89,9 @@ where
     if let Some(edit) = typed_mutation::Method::select(method) {
         return direct(pin!(edit.begin(&mut state, call)).await?);
     }
+    if uint8_builtin::handles(method) {
+        return direct(pin!(uint8_builtin::begin(&mut state, method, call)).await?);
+    }
     let value = match typed(&mut state, method, call) {
         Err(error) => return error.completion(),
         Ok(Action::Return(value)) => value,
@@ -104,10 +106,6 @@ where
             Value::String(id)
         }
         Ok(Action::Update(plan)) => match pin!(plan.finish(&mut state)).await {
-            Ok(value) => value,
-            Err(error) => return error.completion(),
-        },
-        Ok(Action::Codec(plan)) => match pin!(plan.finish(&mut state)).await {
             Ok(value) => value,
             Err(error) => return error.completion(),
         },
@@ -141,9 +139,6 @@ where
     }
     if matches!(method, TypedArrayMethod::From | TypedArrayMethod::Of) {
         return Ok(Action::Typed(typed_create::factory(state, method, call)?));
-    }
-    if let Some(plan) = uint8_builtin::Plan::prepare(state, method, call)? {
-        return Ok(Action::Codec(plan));
     }
     if method == TypedArrayMethod::ToStringTag {
         if let Value::Object(id) = call.receiver

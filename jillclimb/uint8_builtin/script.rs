@@ -110,3 +110,38 @@ fn nested_options() {
         .join()
         .unwrap();
 }
+
+/// Proxy-backed options use the original receiver and read each property
+/// once. Inherited traps can resize the destination before decoding.
+#[test]
+fn intercepted_options() {
+    check(
+        "var b=new ArrayBuffer(1,{maxByteLength: 3}),a=new Uint8Array(b),log=''; \
+         var p=new Proxy({}, {get:function(t,k,r){if(r!==opt)throw 1;log+=k; \
+         if(k==='alphabet')return 'base64url';b.resize(3);return 'strict';}}); \
+         var opt=Object.create(p); var result=a.setFromBase64('-_8=',opt); \
+         log==='alphabetlastChunkHandling' && result.written===2 && a.toHex()==='fbff00'",
+    );
+    check(
+        "var log='',a=Uint8Array.fromHex('ff'),p=new Proxy({}, {get:function(t,k,r){ \
+         if(r!==p)throw 1;log+=k;if(k==='alphabet')return 'base64url';return true;}}); \
+         a.toBase64(p)==='_w' && log==='alphabetomitPadding' && a.toHex(p)==='ff' && log==='alphabetomitPadding'",
+    );
+}
+
+/// A bad alphabet suppresses the second read. A revoked proxy and a
+/// getter that lies about a frozen property both throw before any write.
+#[test]
+fn rejected_traps() {
+    check(
+        "var n=0,a=Uint8Array.fromHex('ab'); \
+         var p=new Proxy({}, {get:function(t,k,r){if(k==='alphabet')return 'other';throw 1;}}); \
+         try{a.setFromBase64('AA==',p);}catch(e){if(e instanceof TypeError)n++;} \
+         var h=Proxy.revocable({}, {get:function(){h.revoke();return 'base64';}}); \
+         try{a.setFromBase64('AA==',h.proxy);}catch(e){if(e instanceof TypeError)n++;} \
+         var target={}; Object.defineProperty(target,'alphabet',{value:'base64'}); \
+         var bad=new Proxy(target,{get:function(){return 'base64url';}}); \
+         try{a.setFromBase64('AA==',bad);}catch(e){if(e instanceof TypeError)n++;} \
+         n===3 && a.toHex()==='ab'",
+    );
+}
