@@ -23,7 +23,8 @@ pub trait BufferHost: Host {
     type BufferBytes: AsRef<[u8]> + AsMut<[u8]> + Send;
     type BufferSlots: AsRef<[BufferSlot<Self::BufferBytes>]>
         + AsMut<[BufferSlot<Self::BufferBytes>]>
-        + Send;
+        + Send
+        + Sync;
 
     fn buffer_slots(
         &self,

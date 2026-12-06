@@ -97,6 +97,14 @@
   associated types for locks and other host services. Top-level evaluation
   and host extension points must support async/await. Suspend without blocking
   an OS thread or holding a lock or mutable borrow across an await.
+- Keep every interpreter and host service future `Send`, including compilation,
+  module linking, jobs, cache import and snapshot restore. Use `Send` for
+  owned state and exclusively borrowed readers, and `Sync` for shared
+  references that cross a suspension. Keep the generic client checks in
+  `//tests/suites/send_futures` current. Poll and drop suspended operations
+  on different threads in tests. A thread switch preserves the exclusive
+  realm lease, cancellation and budget. Hold the host's realm lock only
+  while transferring state, never while calling a service or polling a future.
 - Isolate untrusted scripts in-process. Keep execution deterministic by
   default. All I/O, clocks, entropy, module access, scheduling and other
   external or nondeterministic effects require explicit capabilities from

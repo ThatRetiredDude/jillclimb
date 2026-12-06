@@ -15,7 +15,7 @@ use parked_owner::Role;
 use policy::{Budget, Fault};
 use programs::{CodeId, ProgramHost, Programs};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use suspension::{Saved, SuspensionHost, Suspensions};
+use suspension::{ContextReader, Saved, SuspensionHost, Suspensions};
 use value::{ObjectId, Value};
 use vm_call::{Activation, Native};
 
@@ -97,28 +97,11 @@ where
     where
         R: Reader,
     {
-        let result = pin!(Suspensions::read_linked_snapshot(
+        let result = pin!(Suspensions::read_snapshot(
             host,
             budget,
             input,
-            async |meter, input, owner, registers| {
-                let (role, context) = self.read_context(input, owner)?;
-                if Role::derive(
-                    self.heap,
-                    self.programs,
-                    self.jobs,
-                    owner,
-                    &context,
-                    registers,
-                )? != role
-                {
-                    return Err(SnapshotError::Invalid);
-                }
-                if let Activation::Guest(cursor) = context {
-                    pin!(self.check_scopes(host, meter, input, cursor)).await?;
-                }
-                Ok(context)
-            },
+            self,
             |input, earlier, saved| self.check_values(input, earlier, saved),
         ))
         .await;
@@ -378,5 +361,39 @@ where
             return Err(Fault::InvalidState);
         }
         self.heap.check_value(value)
+    }
+}
+
+impl<H> ContextReader<H, Activation> for Links<'_, H>
+where
+    H: HeapHost + ProgramHost + EnvironmentHost + BigIntHost + JobHost + SuspensionHost<Activation>,
+{
+    async fn context<R>(
+        &self,
+        host: &H,
+        meter: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        owner: ObjectId,
+        registers: usize,
+    ) -> Result<Activation, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let (role, context) = self.read_context(input, owner)?;
+        if Role::derive(
+            self.heap,
+            self.programs,
+            self.jobs,
+            owner,
+            &context,
+            registers,
+        )? != role
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        if let Activation::Guest(cursor) = context {
+            pin!(self.check_scopes(host, meter, input, cursor)).await?;
+        }
+        Ok(context)
     }
 }

@@ -783,21 +783,6 @@ where
         Ok(Entry::Push)
     }
 
-    async fn enter_native(
-        &self,
-        stack: &mut Stack<'_, H, Activation>,
-        target: &mut Invocation,
-        registers: usize,
-        args: Arguments<'_>,
-    ) -> Result<(), Fault<H::Error>> {
-        let entry = self.entry(stack, target)?;
-        let frame = Activation::Native(Native {
-            tail: matches!(entry, Entry::Replace(_)),
-            ..Native::new(self.heap.realm(), Some(*target))
-        });
-        pin!(entry.enter(self.host, stack, frame, registers, args)).await
-    }
-
     /// Stage spread and reflection arguments only after the target checks.
     /// Ordinary calls never hold these working values on the native stack.
     async fn stage(
@@ -811,7 +796,16 @@ where
             PendingArgs::List(list) => self.heap.argument_count(list)?,
             PendingArgs::ArrayLike(_) => 0,
         };
-        pin!(self.enter_native(stack, &mut target, count, Arguments::Values(&[]))).await?;
+        let entry = self.entry(stack, &mut target)?;
+        pin!(entry.enter_native(
+            host,
+            stack,
+            self.heap.realm(),
+            &target,
+            count,
+            Arguments::Values(&[])
+        ))
+        .await?;
         let step = match args {
             PendingArgs::List(list) => {
                 let view = stack.top()?;
@@ -934,7 +928,8 @@ where
         ) {
             self.heap.enter_realm(self.heap.realm_of(target.callee)?)?;
         }
-        pin!(self.enter_native(stack, &mut target, 0, args)).await?;
+        let entry = self.entry(stack, &mut target)?;
+        pin!(entry.enter_native(host, stack, self.heap.realm(), &target, 0, args)).await?;
         if matches!(kind, ObjectKind::BoundFunction { .. }) {
             let step = pin!(vm_forward::bound(host, self.heap, stack, target)).await?;
             return advance(host, stack, &step, Resume::Forward);
@@ -1574,6 +1569,27 @@ enum Entry {
 }
 
 impl Entry {
+    // Frame admission can suspend. Borrow only the target and stack, so
+    // unrelated scratch buffers never need to be shared between threads.
+    async fn enter_native<H>(
+        self,
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        realm: RealmId,
+        target: &Invocation,
+        registers: usize,
+        args: Arguments<'_>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: FrameHost<Activation>,
+    {
+        let frame = Activation::Native(Native {
+            tail: matches!(self, Self::Replace(_)),
+            ..Native::new(realm, Some(*target))
+        });
+        pin!(self.enter(host, stack, frame, registers, args)).await
+    }
+
     async fn enter<H>(
         self,
         host: &H,

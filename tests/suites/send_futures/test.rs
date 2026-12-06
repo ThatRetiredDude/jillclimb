@@ -1,0 +1,120 @@
+//! The public trait bounds must suffice to move each interpreter future.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::collections::TryReserveError;
+use std::future::Future;
+
+use host::Local;
+use jillclimb::{
+    Checkpoint, CompileOptions, Goal, HostBinding, LowerHost, ModuleKey, ModuleLoader,
+    ModuleRequest, ModuleResolution, ModuleSlot, ParseHost, Policy, Pristine, Program, Realm,
+    Runtime, SnapshotReader, Timeout, Value, compile, parse,
+};
+use snapshot_examples::{Encoding, Output};
+
+struct Loader;
+
+impl ModuleLoader for Loader {
+    type Error = TryReserveError;
+    type ModuleBuffer = Vec<ModuleSlot>;
+
+    async fn module_buffer(&self, count: usize) -> Result<Self::ModuleBuffer, Self::Error> {
+        host::storage(count)
+    }
+
+    async fn resolve(
+        &self,
+        referrer: ModuleKey,
+        request: ModuleRequest<'_>,
+    ) -> Result<ModuleResolution, Self::Error> {
+        assert_eq!(referrer, ModuleKey(0));
+        assert_eq!(request.attributes(), 0);
+        assert!(request.specifier().unwrap().eq("counter".encode_utf16()));
+        Ok(ModuleResolution::Module(ModuleKey(1)))
+    }
+}
+
+// All call sites are generic. The Send assertion applies to the original
+// future before it is polled, even if the concrete test host never suspends.
+fn run<F>(future: F) -> F::Output
+where
+    F: Future + Send,
+{
+    host::run(future)
+}
+
+fn program<H>(host: &H, policy: &Policy, goal: Goal, source: &str) -> Program<H::BytecodeBuffer>
+where
+    H: ParseHost + LowerHost,
+{
+    let options = CompileOptions {
+        goal,
+        ..CompileOptions::default()
+    };
+    let tree = run(parse(host, source, options, policy)).unwrap();
+    assert!(!tree.nodes().unwrap().is_empty());
+    run(compile(host, source, options, policy)).unwrap()
+}
+
+fn restore<'h, H, R>(
+    host: &'h H,
+    policy: &Policy,
+    checkpoint: &Checkpoint,
+    input: &mut R,
+) -> Realm<'h, H>
+where
+    H: Runtime,
+    R: SnapshotReader,
+{
+    run(Realm::restore(host, policy, checkpoint, input)).unwrap()
+}
+
+fn observe<H, B>(realm: &Realm<'_, H>, script: &Program<B>) -> Value
+where
+    H: Runtime,
+    B: AsRef<[u8]> + Sync,
+{
+    let Value::Object(id) = run(realm.execute(script)).unwrap() else {
+        panic!("expected a function");
+    };
+    run(realm.call(id, Value::Undefined, &[])).unwrap()
+}
+
+fn evaluate<H, L>(host: &H, loader: &L)
+where
+    H: Runtime,
+    L: ModuleLoader<Error = H::Error>,
+{
+    let policy = Policy::default();
+    let template = run(Pristine::new(host, &policy)).unwrap();
+    let realm = Realm::from_template(host, &policy, &template);
+    run(realm.install(None, "alias", HostBinding::Global)).unwrap();
+    let sources = [
+        "import { n } from 'counter'; alias.read = () => n;",
+        "export let n = 41; Promise.resolve().then(() => { n++; });",
+    ];
+    let modules = sources.map(|source| program(host, &policy, Goal::Module, source));
+    run(realm.execute_module(ModuleKey(0), &modules, loader)).unwrap();
+    let script = program(host, &policy, Goal::Script, "read");
+    assert_eq!(observe(&realm, &script), Value::Number(41.0));
+    let mut output = Output::new(Encoding::Varint);
+    let checkpoint = realm.snapshot(&mut output).unwrap();
+    let restored = restore(host, &policy, &checkpoint, &mut output.input());
+    assert!(run(restored.run_next_job()).unwrap());
+    assert!(!run(restored.run_next_job()).unwrap());
+    assert_eq!(run(restored.poll_timeout()).unwrap(), Timeout::Idle);
+    assert_eq!(
+        run(restored.parse_json(b"42")).unwrap(),
+        Value::Number(42.0)
+    );
+    assert_eq!(observe(&restored, &script), Value::Number(42.0));
+    assert_eq!(observe(&realm, &script), Value::Number(41.0));
+}
+
+/// Generic clients can move compile, execution, module, job and restore
+/// futures. Only the scheduled realm sees the job update its imported binding.
+#[test]
+fn queued_module_update_stays_isolated_after_restore() {
+    evaluate(&Local, &Loader);
+}

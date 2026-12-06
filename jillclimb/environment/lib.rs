@@ -14,7 +14,7 @@ use value::{ExportId, ObjectId, ParameterId, PrivateId, RealmId, StringId, Value
 
 /// Buffers must be exclusive and both views must expose the same storage.
 pub trait EnvironmentHost: Host {
-    type EnvironmentBuffer: AsRef<[EnvironmentSlot]> + AsMut<[EnvironmentSlot]> + Send;
+    type EnvironmentBuffer: AsRef<[EnvironmentSlot]> + AsMut<[EnvironmentSlot]> + Send + Sync;
 
     fn environment_buffer(
         &self,

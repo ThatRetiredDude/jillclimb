@@ -18,7 +18,8 @@ use value::ObjectId;
 pub trait ProgramHost: CodeHost {
     type ProgramBuffer: AsRef<[ProgramSlot<Self::BytecodeBuffer>]>
         + AsMut<[ProgramSlot<Self::BytecodeBuffer>]>
-        + Send;
+        + Send
+        + Sync;
 
     fn program_buffer(
         &self,

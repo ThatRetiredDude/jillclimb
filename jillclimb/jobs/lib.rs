@@ -15,7 +15,7 @@ use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, RealmId, Value};
 
 pub trait JobHost: Host {
-    type JobBuffer: AsRef<[JobSlot]> + AsMut<[JobSlot]> + Send;
+    type JobBuffer: AsRef<[JobSlot]> + AsMut<[JobSlot]> + Send + Sync;
 
     fn job_buffer(
         &self,

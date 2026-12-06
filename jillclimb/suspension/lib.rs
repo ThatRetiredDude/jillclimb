@@ -25,6 +25,25 @@ where
     ) -> impl Future<Output = Result<Self::Suspensions, Self::Error>> + Send;
 }
 
+/// Verify one parked cursor before reserving its register window.
+/// The returned future may borrow the live decoder and spend its budget.
+pub trait ContextReader<H, C>: Sync
+where
+    H: SuspensionHost<C>,
+    C: Copy,
+{
+    fn context<R>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        owner: ObjectId,
+        registers: usize,
+    ) -> impl Future<Output = Result<C, SnapshotError<H::Error, R::Error>>> + Send
+    where
+        R: Reader;
+}
+
 /// Each live frame belongs to exactly one object. Moving an entry in this
 /// table never changes its guest identity.
 pub struct Suspensions<H, C>
@@ -389,53 +408,20 @@ where
         Ok(())
     }
 
-    /// Reconstruct the table directly. Hold every reservation until all
-    /// owners, cursors and register contents have passed the caller's checks.
+    /// A realm can verify each continuation with temporary host storage
+    /// before reserving its window. Links to other frames are checked against
+    /// the already validated prefix while both reservations are still armed.
     pub async fn read_snapshot<R>(
         host: &H,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
-        context: impl Fn(
-            &mut Decoder<'_, H, R>,
-            ObjectId,
-            usize,
-        ) -> Result<C, SnapshotError<H::Error, R::Error>>,
-        validate: impl Fn(
-            &mut Decoder<'_, H, R>,
-            &Saved<'_, C>,
-        ) -> Result<(), SnapshotError<H::Error, R::Error>>,
-    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
-    where
-        R: Reader,
-    {
-        pin!(Self::read_linked_snapshot(
-            host,
-            budget,
-            input,
-            async |_, input, owner, registers| context(input, owner, registers),
-            |input, _, saved| validate(input, saved),
-        ))
-        .await
-    }
-
-    /// A realm can verify each continuation with temporary host storage
-    /// before reserving its window. Links to other frames are checked against
-    /// the already validated prefix while both reservations are still armed.
-    pub async fn read_linked_snapshot<R>(
-        host: &H,
-        budget: &mut Budget,
-        input: &mut Decoder<'_, H, R>,
-        context: impl AsyncFn(
-            &mut Budget,
-            &mut Decoder<'_, H, R>,
-            ObjectId,
-            usize,
-        ) -> Result<C, SnapshotError<H::Error, R::Error>>,
+        reader: &impl ContextReader<H, C>,
         validate: impl Fn(
             &mut Decoder<'_, H, R>,
             &Self,
             &Saved<'_, C>,
-        ) -> Result<(), SnapshotError<H::Error, R::Error>>,
+        ) -> Result<(), SnapshotError<H::Error, R::Error>>
+        + Send,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -461,7 +447,7 @@ where
             }
             let arguments = input.size()?;
             let registers = input.size()?;
-            let context = pin!(context(&mut memory, input, owner, registers)).await?;
+            let context = pin!(reader.context(host, &mut memory, input, owner, registers)).await?;
             let total = arguments
                 .checked_add(registers)
                 .ok_or(SnapshotError::Invalid)?;

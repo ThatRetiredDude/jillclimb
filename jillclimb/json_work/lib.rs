@@ -22,7 +22,7 @@ pub use json_output::{Children, Key};
 
 /// Storage for JSON parse and serialization records, live only for the duration of the call.
 pub trait JsonHost: HeapHost {
-    type JsonBuffer: AsRef<[JsonRecord]> + AsMut<[JsonRecord]> + Send;
+    type JsonBuffer: AsRef<[JsonRecord]> + AsMut<[JsonRecord]> + Send + Sync;
 
     fn json_buffer(
         &self,
