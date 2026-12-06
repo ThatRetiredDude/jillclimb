@@ -5,7 +5,7 @@
 
 use core::cmp::Ordering;
 
-use number_data::Table;
+use number_data::{Forms, Label, Table};
 use number_localize::{Localized, Part};
 use number_round::WIDTH;
 use number_style::{Options as Number, PluralCategory, PluralLocale, PluralSelector, Sign};
@@ -56,11 +56,7 @@ impl<'a> Relative<'a> {
                 .ok_or(Fault::InvalidState)?,
             ..PluralSelector::default()
         };
-        let pattern = if amount.select(rules, charge)? == PluralCategory::One {
-            forms.one
-        } else {
-            forms.other
-        };
+        let pattern = forms.get(amount.select(rules, charge)?);
         Ok(Self(Body::Number {
             amount,
             pattern,
@@ -97,7 +93,7 @@ enum Body<'a> {
     Literal(&'static str),
     Number {
         amount: Localized<'a>,
-        pattern: Pattern,
+        pattern: Label,
         unit: &'static str,
     },
 }
@@ -154,17 +150,6 @@ struct Widths {
 
 struct Fields {
     names: &'static [(i8, &'static str)],
-    past: Forms,
-    future: Forms,
-}
-
-struct Forms {
-    one: Pattern,
-    other: Pattern,
-}
-
-#[derive(Clone, Copy)]
-struct Pattern {
-    before: &'static str,
-    after: &'static str,
+    past: Forms<Label>,
+    future: Forms<Label>,
 }

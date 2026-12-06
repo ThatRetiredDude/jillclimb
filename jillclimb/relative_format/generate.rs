@@ -31,7 +31,10 @@ impl<'a> Field<'a> {
             assert!(matches!(tense, "past" | "future"));
             for item in select(time.body(), "relativeTimePattern") {
                 let count = item.attr("count").unwrap();
-                assert!(matches!(count, "one" | "other"));
+                assert!(matches!(
+                    count,
+                    "zero" | "one" | "two" | "few" | "many" | "other"
+                ));
                 self.patterns.insert((tense, count), item.text());
             }
         }
@@ -45,17 +48,30 @@ impl<'a> Field<'a> {
         println!("],");
         for tense in ["past", "future"] {
             let fallback = &self.patterns[&(tense, "other")];
-            println!("{tense}: Forms {{");
-            for count in ["one", "other"] {
-                let text = self.patterns.get(&(tense, count)).unwrap_or(fallback);
-                let (before, after) = text.split_once("{0}").unwrap();
-                assert!(!before.contains(['{', '}']) && !after.contains(['{', '}']));
-                println!("{count}: Pattern {{ before: {before:?}, after: {after:?} }},");
+            println!("{tense}: Forms {{ other: {}, more: &[", pattern(fallback));
+            for (count, category) in [
+                ("zero", "Zero"),
+                ("one", "One"),
+                ("two", "Two"),
+                ("few", "Few"),
+                ("many", "Many"),
+            ] {
+                if let Some(text) = self.patterns.get(&(tense, count))
+                    && text != fallback
+                {
+                    println!("(PluralCategory::{category}, {}),", pattern(text));
+                }
             }
-            println!("}},");
+            println!("] }},");
         }
         println!("}},");
     }
+}
+
+fn pattern(text: &str) -> String {
+    let (before, after) = text.split_once("{0}").unwrap();
+    assert!(!before.contains(['{', '}']) && !after.contains(['{', '}']));
+    format!("Label {{ before: {before:?}, after: {after:?} }}")
 }
 
 fn main() {
