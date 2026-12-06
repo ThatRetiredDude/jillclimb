@@ -2079,7 +2079,8 @@ impl<H: HeapHost> Heap<H> {
         {
             return Ok(!self.read_own(host, budget, id, key)?.is_present());
         }
-        let Some(Located { index, descriptor }) = self.locate(host, budget, id, object, key)? else {
+        let Some(Located { index, descriptor }) = self.locate(host, budget, id, object, key)?
+        else {
             return Ok(true);
         };
         if !descriptor.configurable {

@@ -9,7 +9,9 @@ use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
 use call::{Call, CallStep, WorkStep};
 use heap::Heap;
-use intrinsic::{ArrayMethod, Builtin, DurationMethod, MathMethod, RegExpMethod, StringMethod, TypedArrayMethod};
+use intrinsic::{
+    ArrayMethod, Builtin, DurationMethod, MathMethod, RegExpMethod, StringMethod, TypedArrayMethod,
+};
 use policy::{Budget, Fault};
 use programs::{ProgramHost, Programs};
 use value::{ObjectId, Value};
@@ -307,7 +309,9 @@ where
                 integers: context.integers,
             };
             pin!(wrap(
-                pin!(temporal_compare::resume(&mut cx, call, registers, next, result)),
+                pin!(temporal_compare::resume(
+                    &mut cx, call, registers, next, result
+                )),
                 compare_result,
                 &mut output,
             ))
