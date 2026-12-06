@@ -5,13 +5,13 @@
 use core::pin::pin;
 
 use bigint_store::{BigIntHost, BigInts};
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::{Text, ascii_string, to_number};
+use constructor_prototype::Step;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, NumberMethod};
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
-use to_object::Prototype;
 use value::{BigIntId, ObjectId, Value};
 
 const TYPE_ERROR: Outcome = Outcome::Step(BuiltinStep::Error(ErrorKind::Type));
@@ -26,7 +26,7 @@ pub struct Resume(Next);
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Convert(primitive::Resume, Input),
-    Prototype(f64),
+    Prototype(f64, ObjectId),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -128,8 +128,7 @@ impl Input {
 /// All primitive coercions and checks finish before storage is requested.
 enum Outcome {
     Step(BuiltinStep),
-    Boxed(f64, ObjectId),
-    PrototypeGetter(f64, ObjectId, ObjectId),
+    Construct(f64, ObjectId),
     Localized(f64),
     Text(usize),
 }
@@ -211,12 +210,22 @@ where
             let step = pin!(primitive::resume(host, budget, heap, state, result)).await?;
             pin!(input.advance(host, budget, heap, integers, step)).await
         }
-        Next::Prototype(number) => {
+        Next::Prototype(number, target) => {
             let value = match result {
                 Ok(value) => value,
                 Err(reason) => return Ok(CallStep::Complete(BuiltinStep::Throw(reason))),
             };
-            let prototype = to_object::prototype_value(heap, value, Intrinsic::NumberPrototype)?;
+            let Some(prototype) = constructor_prototype::finish(
+                host,
+                budget,
+                heap,
+                target,
+                value,
+                Intrinsic::NumberPrototype,
+            )?
+            else {
+                return Ok(TYPE);
+            };
             pin!(wrap(host, budget, heap, number, prototype)).await
         }
     }
@@ -254,16 +263,21 @@ where
     let outcome = prepare(host, budget, heap, method, call, &mut bytes)?;
     let text = match outcome {
         Outcome::Step(step) => return Ok(CallStep::Complete(step)),
-        Outcome::Boxed(number, prototype) => {
-            return pin!(wrap(host, budget, heap, number, prototype)).await;
-        }
-        Outcome::PrototypeGetter(number, target, callee) => {
-            return Ok(CallStep::Call {
-                callee,
-                receiver: Value::Object(target),
-                args: Arguments::None,
-                resume: Resume(Next::Prototype(number)),
-            });
+        Outcome::Construct(number, target) => {
+            let step = pin!(constructor_prototype::begin(
+                host,
+                budget,
+                heap,
+                target,
+                Intrinsic::NumberPrototype,
+            ))
+            .await?;
+            return match step {
+                Step::Ready(proto) => pin!(wrap(host, budget, heap, number, proto)).await,
+                Step::Invoke(step) => {
+                    Ok(step.map_resume(|()| Resume(Next::Prototype(number, target))))
+                }
+            };
         }
         Outcome::Localized(number) => {
             let step = pin!(number_format_builtin::locale_string(
@@ -422,12 +436,7 @@ where
     let Some(target) = call.new_target else {
         return Ok(Outcome::Step(BuiltinStep::Return(Value::Number(number))));
     };
-    Ok(
-        match to_object::prototype(host, budget, heap, target, Intrinsic::NumberPrototype)? {
-            Prototype::Ready(id) => Outcome::Boxed(number, id),
-            Prototype::Getter(callee) => Outcome::PrototypeGetter(number, target, callee),
-        },
-    )
+    Ok(Outcome::Construct(number, target))
 }
 
 async fn wrap<H>(

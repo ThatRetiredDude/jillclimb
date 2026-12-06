@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/binary",
         "//jillclimb/call",
         "//jillclimb/coerce",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/number",
@@ -19,7 +20,6 @@ interpreter_library(
         "//jillclimb/number_parse",
         "//jillclimb/policy",
         "//jillclimb/primitive",
-        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )
