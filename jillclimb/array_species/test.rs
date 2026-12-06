@@ -266,3 +266,79 @@ fn proxy_reads() {
         BuiltinStep::Error(ErrorKind::Type)
     );
 }
+
+/// A revoked constructor inside a bound chain throws before an own species
+/// getter runs. A callable without [[Construct]] still runs that getter.
+#[test]
+fn revoked_bound_constructor() {
+    use heap::{ProxyKind, ProxySlots};
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let array = object(ready(array_create(&Local, &mut budget, &mut heap, 1, None)).unwrap());
+    let key = constructor(&heap, &mut budget);
+    let species = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species).unwrap());
+    let handler = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    let getter = heap.intrinsic(Intrinsic::Object).unwrap();
+    for (kind, target) in [
+        (ProxyKind::Constructor, getter),
+        (
+            ProxyKind::Function,
+            heap.intrinsic(Intrinsic::ReflectGet).unwrap(),
+        ),
+    ] {
+        ready(heap.reserve(&Local, &mut budget, 8, 0)).unwrap();
+        let slots = Some(ProxySlots { target, handler });
+        let proxy = heap
+            .create_object(&Local, &mut budget, ObjectKind::Proxy { kind, slots }, None)
+            .unwrap();
+        let revoker = heap
+            .create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::ProxyRevoker(Some(proxy)),
+                None,
+            )
+            .unwrap();
+        let bound = heap
+            .create_bound_function(&Local, &mut budget, proxy, None, Value::Null, &[])
+            .unwrap();
+        let bound = heap
+            .create_bound_function(&Local, &mut budget, bound, None, Value::Null, &[])
+            .unwrap();
+        let descriptor = Descriptor {
+            kind: Kind::Accessor {
+                get: Some(getter),
+                set: None,
+            },
+            ..Descriptor::data(Value::Null)
+        };
+        assert!(
+            heap.define(&Local, &mut budget, bound, species, descriptor.into())
+                .unwrap()
+        );
+        assert!(
+            heap.define(
+                &Local,
+                &mut budget,
+                array,
+                key,
+                Descriptor::data(Value::Object(bound)).into()
+            )
+            .unwrap()
+        );
+        heap.revoke_proxy(&Local, &mut budget, revoker).unwrap();
+        let step = ready(begin(&Local, &mut budget, &mut heap, array, 0)).unwrap();
+        if kind == ProxyKind::Constructor {
+            assert_eq!(complete(step), BuiltinStep::Error(ErrorKind::Type));
+        } else {
+            let CallStep::Call {
+                callee, receiver, ..
+            } = step
+            else {
+                panic!("unexpected {step:?}")
+            };
+            assert_eq!(callee, getter);
+            assert_eq!(receiver, Value::Object(bound));
+        }
+    }
+}

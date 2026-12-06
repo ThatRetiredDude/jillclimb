@@ -6,6 +6,7 @@ use core::pin::pin;
 
 use array_like::{array_with_prototype, list_capacity};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind, Source};
+use constructor_prototype::RealmCheck;
 use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
 use length::Length;
@@ -188,6 +189,9 @@ where
     H: HeapHost,
 {
     let species = if let Value::Object(id) = constructor {
+        if !constructor_prototype::valid_realm(host, budget, heap, id, RealmCheck::IfConstructor)? {
+            return Ok(TYPE_ERROR);
+        }
         // TODO(anp) add the foreign intrinsic Array check when objects
         // can be shared between realms.
         let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species)?);
