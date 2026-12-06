@@ -32,13 +32,19 @@ impl Record {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
-        let Some(object) = to_object::to_object(host, budget, heap, source).await? else {
+        if !matches!(source, Value::Null | Value::Undefined | Value::Object(_)) {
+            heap.reserve(host, budget, 1, 0).await?;
+        }
+        // The lookup result cannot refer to the temporary wrapper. Keep
+        // its slot unpublished even when lookup succeeds.
+        let mut batch = heap.batch();
+        let Some(object) = to_object::to_object_in(host, budget, &mut batch, source)? else {
             return Ok(Progress::complete(TYPE_ERROR));
         };
-        let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);
-        match access::get(host, budget, heap, object, key)? {
+        let key = PropertyKey::Symbol(batch.well_known(WellKnownSymbol::Iterator)?);
+        match access::get(host, budget, &batch, object, key)? {
             Get::Getter(callee) => Ok(Progress::call(callee, source, Stage::Method(source))),
-            Get::Value(method) => Self::from_method(host, budget, heap, source, method),
+            Get::Value(method) => Self::from_method(host, budget, &batch, source, method),
         }
     }
 
@@ -289,6 +295,7 @@ fn named<H>(
 where
     H: HeapHost,
 {
+    heap.check_value(Value::Object(object))?;
     let Some(key) = heap.find(host, budget, name)? else {
         return Ok(Get::Value(Value::Undefined));
     };

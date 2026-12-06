@@ -255,3 +255,44 @@ fn invalid_result_and_exhaustion() {
         Err(Fault::Exhausted(Resource::Fuel))
     ));
 }
+
+/// Primitive @@iterator lookup may box the receiver temporarily,
+/// but must release that wrapper even on exhaustion.
+#[test]
+fn wrapper_cleanup() {
+    for fuel in 0..10 {
+        let mut t = Test::new();
+        let prototype = t.object();
+        t.heap
+            .install_intrinsic(Intrinsic::BooleanPrototype, prototype)
+            .unwrap();
+        let expected = t
+            .heap
+            .batch()
+            .create_object(&Local, &mut t.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let mut budget = Budget::new(&policy);
+        let result = ready(Record::open(
+            &Local,
+            &mut budget,
+            &mut t.heap,
+            Value::Boolean(true),
+        ));
+        assert!(
+            matches!(t.heap.kind(expected), Err(Fault::InvalidState)),
+            "hidden wrapper at fuel={fuel} result={result:?}"
+        );
+    }
+}
+
+/// Missing names cannot mask a malformed iterator handle.
+#[test]
+fn bad_iterator() {
+    let mut t = Test::new();
+    assert!(matches!(
+        Record::direct(&Local, &mut t.budget, &t.heap, ObjectId::new(u32::MAX)),
+        Err(Fault::InvalidState)
+    ));
+}
