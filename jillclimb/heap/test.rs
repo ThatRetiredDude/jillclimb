@@ -3368,3 +3368,44 @@ fn restore_temporal() {
         assert_eq!(resumed.used(Resource::MemoryBytes), 0);
     }
 }
+
+/// Named zone tokens are bound to the version of the static transitions.
+/// Restore rejects unknown tokens, stale versions and alternate UTC encodings.
+#[test]
+fn restore_named_zone() {
+    let host = Provider::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+    let zone = Zone::parse(&b"US/Eastern".map(u16::from)).unwrap();
+    let slots = Slots::ZonedDateTime(Instant::new(1).unwrap(), zone, Calendar::Iso);
+    let kind = ObjectKind::Temporal(Temporal::new(slots).unwrap());
+    check_image(
+        &[Record::Object {
+            kind,
+            prototype: None,
+            extensible: true,
+        }],
+        &[],
+        true,
+    );
+    heap.create_object(&host, &mut budget, kind, None).unwrap();
+    let (packet, checkpoint) = Packet::capture(&host, &budget, &heap);
+    for (back, replacement) in [
+        (1, Atom::U16(u16::MAX)),
+        (1, Atom::U16(Zone::UTC.token().unwrap())),
+        (2, Atom::U32(Zone::VERSION + 1)),
+    ] {
+        let mut data = packet.clone();
+        let index = data.0.len() - back;
+        data.0[index] = replacement;
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        assert!(matches!(
+            finish(Heap::read_snapshot(&host, &mut resumed, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+    }
+}

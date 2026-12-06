@@ -41,8 +41,12 @@ where
         if let Some(minutes) = zone.minutes() {
             out.u8(1)?;
             out.u16(minutes.cast_unsigned())?;
-        } else {
+        } else if zone == Zone::UTC {
             out.u8(0)?;
+        } else {
+            out.u8(2)?;
+            out.u32(Zone::VERSION)?;
+            out.u16(zone.token().ok_or(SnapshotError::Invalid)?)?;
         }
     }
     Ok(())
@@ -67,6 +71,9 @@ where
                 let zone = match input.u8()? {
                     0 => Zone::UTC,
                     1 => Zone::offset(input.u16()?.cast_signed()).ok_or(SnapshotError::Invalid)?,
+                    2 => Zone::from_token(input.u32()?, input.u16()?)
+                        .filter(|&z| z != Zone::UTC)
+                        .ok_or(SnapshotError::Invalid)?,
                     _ => return Err(SnapshotError::Invalid),
                 };
                 Slots::ZonedDateTime(instant, zone, calendar)

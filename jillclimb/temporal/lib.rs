@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use date_style::TimeZone;
+use zone_rules::{Possible, Rules};
 
 pub use gregorian::Date;
 
@@ -185,51 +186,224 @@ impl Calendar {
     }
 }
 
-/// A named UTC zone and an offset of +00:00 have distinct identities.
-// TODO(anp) Use the shared named-zone catalog when transitions are available.
+/// Preserve the requested identifier of a named zone, including a Link.
+/// Equality for Temporal methods compares primary identities separately.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Zone(Option<i16>);
+pub struct Zone(ZoneKind);
 
 impl Zone {
-    pub const UTC: Self = Self(None);
+    pub const UTC: Self = Self(ZoneKind::Named(time_zone::Zone::UTC));
+    pub const VERSION: u32 = time_zone::Zone::VERSION;
 
     pub fn offset(minutes: i16) -> Option<Self> {
         (-1439..=1439)
             .contains(&minutes)
-            .then_some(Self(Some(minutes)))
+            .then_some(Self(ZoneKind::Offset(minutes)))
+    }
+
+    pub fn from_token(version: u32, token: u16) -> Option<Self> {
+        let name = time_zone::Zone::from_token(version, token)?;
+        Some(Self(ZoneKind::Named(name)))
     }
 
     pub fn parse(text: &[u16]) -> Option<Self> {
-        if ascii_equal(text, "UTC") {
-            return Some(Self::UTC);
+        if let Some(offset) = TimeZone::parse_offset(text) {
+            return Self::offset(offset.offset_minutes());
         }
-        let offset = TimeZone::parse_offset(text)?;
-        Self::offset(offset.offset_minutes())
+        let name = time_zone::Zone::parse(text)?;
+        Some(Self(ZoneKind::Named(name)))
+    }
+
+    pub const fn name(self) -> Option<&'static str> {
+        match self.0 {
+            ZoneKind::Named(zone) => Some(zone.name()),
+            ZoneKind::Offset(_) => None,
+        }
+    }
+
+    pub const fn token(self) -> Option<u16> {
+        match self.0 {
+            ZoneKind::Named(zone) => Some(zone.token()),
+            ZoneKind::Offset(_) => None,
+        }
     }
 
     pub const fn minutes(self) -> Option<i16> {
-        self.0
+        match self.0 {
+            ZoneKind::Named(_) => None,
+            ZoneKind::Offset(m) => Some(m),
+        }
     }
 
-    pub fn offset_nanoseconds(self) -> i64 {
-        i64::from(self.0.unwrap_or(0)).saturating_mul(NS_PER_MINUTE)
+    pub fn equivalent(self, other: Self) -> bool {
+        if let (ZoneKind::Named(a), ZoneKind::Named(b)) = (self.0, other.0) {
+            return a.primary() == b.primary();
+        }
+        self == other
+    }
+
+    pub fn offset_at(self, instant: Instant) -> i64 {
+        match self.0 {
+            ZoneKind::Named(zone) => {
+                let seconds = Rules::new(zone).offset_seconds(instant.nanoseconds());
+                i64::from(seconds).saturating_mul(NS_PER_SECOND)
+            }
+            ZoneKind::Offset(m) => i64::from(m).saturating_mul(NS_PER_MINUTE),
+        }
+    }
+
+    pub fn next_transition(self, instant: Instant) -> Option<Instant> {
+        let ZoneKind::Named(zone) = self.0 else {
+            return None;
+        };
+        Instant::new(Rules::new(zone).next_transition(instant.nanoseconds())?)
+    }
+
+    pub fn previous_transition(self, instant: Instant) -> Option<Instant> {
+        let ZoneKind::Named(zone) = self.0 else {
+            return None;
+        };
+        Instant::new(Rules::new(zone).previous_transition(instant.nanoseconds())?)
     }
 
     pub fn local(self, instant: Instant) -> Option<DateTime> {
         DateTime::from_nanoseconds(
             instant
                 .nanoseconds()
-                .checked_add(i128::from(self.offset_nanoseconds()))?,
+                .checked_add(i128::from(self.offset_at(instant)))?,
         )
     }
 
     pub fn instant(self, local: DateTime) -> Option<Instant> {
-        Instant::new(
-            local
-                .nanoseconds()
-                .checked_sub(i128::from(self.offset_nanoseconds()))?,
-        )
+        self.resolve(local, Disambiguation::Compatible, Offset::Wall)
     }
+
+    pub fn start_of_day(self, date: Date) -> Option<Instant> {
+        let midnight = DateTime {
+            date,
+            time: Time::MIDNIGHT,
+        };
+        match self.possible(midnight)? {
+            Possible::Single(ns) | Possible::Gap { transition: ns, .. } => Instant::new(ns),
+            Possible::Pair(first, last) => {
+                Instant::new(last)?;
+                Instant::new(first)
+            }
+        }
+    }
+
+    /// Interpret a local clock reading with an optional explicit offset.
+    /// Explicit offsets are considered before gap or fold disambiguation.
+    pub fn resolve(
+        self,
+        local: DateTime,
+        disambiguation: Disambiguation,
+        offset: Offset,
+    ) -> Option<Instant> {
+        if let Offset::Use(ns) = offset {
+            if ns.unsigned_abs() >= NS_PER_DAY.unsigned_abs() {
+                return None;
+            }
+            return Instant::new(local.nanoseconds().checked_sub(i128::from(ns))?);
+        }
+        let (first, last) = match self.possible(local)? {
+            Possible::Single(ns) => (Instant::new(ns)?, None),
+            Possible::Pair(a, b) => (Instant::new(a)?, Some(Instant::new(b)?)),
+            Possible::Gap { before, after, .. } => {
+                if matches!(offset, Offset::Reject(_)) {
+                    return None;
+                }
+                // Applying the later offset moves the wall clock backwards.
+                let seconds = match disambiguation {
+                    Disambiguation::Reject => return None,
+                    Disambiguation::Earlier => after,
+                    Disambiguation::Compatible | Disambiguation::Later => before,
+                };
+                let ns = i128::from(seconds).checked_mul(i128::from(NS_PER_SECOND))?;
+                return Instant::new(local.nanoseconds().checked_sub(ns)?);
+            }
+        };
+        if let Offset::Prefer(expected) | Offset::Reject(expected) = offset {
+            for candidate in [Some(first), last].into_iter().flatten() {
+                if expected.matches(self.offset_at(candidate)) {
+                    return Some(candidate);
+                }
+            }
+            if matches!(offset, Offset::Reject(_)) {
+                return None;
+            }
+        }
+        if let Some(last) = last {
+            match disambiguation {
+                Disambiguation::Earlier | Disambiguation::Compatible => Some(first),
+                Disambiguation::Later => Some(last),
+                Disambiguation::Reject => None,
+            }
+        } else {
+            Some(first)
+        }
+    }
+
+    fn possible(self, local: DateTime) -> Option<Possible> {
+        let ns = local.nanoseconds();
+        match self.0 {
+            ZoneKind::Named(name) => Rules::new(name).possible(ns),
+            ZoneKind::Offset(minutes) => {
+                let offset = i128::from(minutes).checked_mul(i128::from(NS_PER_MINUTE))?;
+                Some(Possible::Single(ns.checked_sub(offset)?))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ZoneKind {
+    Named(time_zone::Zone),
+    Offset(i16),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Disambiguation {
+    #[default]
+    Compatible,
+    Earlier,
+    Later,
+    Reject,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Offset {
+    Wall,
+    Use(i64),
+    Prefer(OffsetMatch),
+    Reject(OffsetMatch),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OffsetMatch {
+    Exact(i64),
+    Minutes(i64),
+}
+
+impl OffsetMatch {
+    const fn matches(self, ns: i64) -> bool {
+        match self {
+            Self::Exact(expected) => ns == expected,
+            Self::Minutes(expected) => ns == expected || round_offset(ns) == expected,
+        }
+    }
+}
+
+/// RFC 9557 minute precision uses half-expand rounding, including historical
+/// offsets west of UTC. All IANA offsets have magnitude below one day.
+pub const fn round_offset(ns: i64) -> i64 {
+    let minutes = ns
+        .saturating_abs()
+        .saturating_add(30_000_000_000)
+        .div_euclid(NS_PER_MINUTE);
+    minutes
+        .saturating_mul(NS_PER_MINUTE)
+        .saturating_mul(ns.signum())
 }
 
 fn ascii_equal(text: &[u16], name: &str) -> bool {

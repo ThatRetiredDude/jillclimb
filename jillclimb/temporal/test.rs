@@ -2,7 +2,10 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use temporal::{Calendar, Date, DateTime, Instant, NS_PER_DAY, Slots, Temporal, Time, Zone};
+use temporal::{
+    Calendar, Date, DateTime, Disambiguation, Instant, NS_PER_DAY, Offset, OffsetMatch, Slots,
+    Temporal, Time, Zone,
+};
 
 /// Clock fields and UTC epoch values have exact nanosecond precision.
 #[test]
@@ -109,4 +112,81 @@ fn identifiers() {
         Some(Calendar::Gregory)
     );
     assert!(Calendar::parse(&[0xd800]).is_none());
+}
+
+/// Requested aliases are preserved. A fold accepts either matching
+/// offset, including when disambiguation rejects unresolved folds.
+#[test]
+fn resolve_new_york() {
+    let ny = Zone::parse(&b"US/eastern".map(u16::from)).unwrap();
+    let primary = Zone::parse(&b"America/New_York".map(u16::from)).unwrap();
+    assert_eq!(ny.name(), Some("US/Eastern"));
+    assert_ne!(ny, primary);
+    assert!(ny.equivalent(primary));
+    assert!(!ny.equivalent(Zone::offset(-300).unwrap()));
+    let fold = DateTime {
+        date: Date::new(2024, 11, 3).unwrap(),
+        time: Time::new([1, 30, 0, 0, 0, 1]).unwrap(),
+    };
+    let early = ny.instant(fold).unwrap();
+    let late = ny
+        .resolve(fold, Disambiguation::Later, Offset::Wall)
+        .unwrap();
+    assert_eq!(late.nanoseconds() - early.nanoseconds(), 3_600_000_000_000);
+    assert_eq!(ny.resolve(fold, Disambiguation::Reject, Offset::Wall), None);
+    assert_eq!(
+        ny.resolve(
+            fold,
+            Disambiguation::Reject,
+            Offset::Reject(OffsetMatch::Exact(-18_000_000_000_000))
+        ),
+        Some(late)
+    );
+    assert_eq!(ny.next_transition(early), ny.previous_transition(late));
+    let gap = DateTime {
+        date: Date::new(2024, 3, 10).unwrap(),
+        time: Time::new([2, 30, 0, 0, 0, 1]).unwrap(),
+    };
+    assert_eq!(ny.resolve(gap, Disambiguation::Reject, Offset::Wall), None);
+    let later = ny.local(ny.instant(gap).unwrap()).unwrap();
+    assert_eq!(later.time.fields(), [3, 30, 0, 0, 0, 1]);
+    let earlier = ny
+        .local(
+            ny.resolve(gap, Disambiguation::Earlier, Offset::Wall)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(earlier.time.fields(), [1, 30, 0, 0, 0, 1]);
+}
+
+/// A minute-only string may match a sub-minute historical offset;
+/// an object or explicit seconds field requires an exact offset.
+#[test]
+fn historical_offsets() {
+    let paris = Zone::parse(&b"Europe/Paris".map(u16::from)).unwrap();
+    let local = DateTime {
+        date: Date::new(1900, 1, 1).unwrap(),
+        time: Time::MIDNIGHT,
+    };
+    let instant = paris.instant(local).unwrap();
+    assert_eq!(paris.offset_at(instant), 561_000_000_000);
+    let rounded = OffsetMatch::Minutes(540_000_000_000);
+    let exact = OffsetMatch::Exact(540_000_000_000);
+    assert_eq!(
+        paris.resolve(local, Disambiguation::Reject, Offset::Reject(rounded)),
+        Some(instant)
+    );
+    assert_eq!(
+        paris.resolve(local, Disambiguation::Reject, Offset::Reject(exact)),
+        None
+    );
+    assert_eq!(
+        paris.resolve(local, Disambiguation::Reject, Offset::Prefer(exact)),
+        Some(instant)
+    );
+    let apia = Zone::parse(&b"Pacific/Apia".map(u16::from)).unwrap();
+    assert_eq!(
+        apia.start_of_day(Date::new(2011, 12, 30).unwrap()),
+        apia.start_of_day(Date::new(2011, 12, 31).unwrap())
+    );
 }
