@@ -10,8 +10,9 @@ use std::sync::Mutex;
 use jillclimb_cache::import_with_budget;
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::bytecode::{
-    BYTECODE_VERSION, BytecodeError, Constant, ConstantId, Cursor, Declaration, Instruction,
-    Layout, ModuleEntry, Register, Sections, Target, Text,
+    BYTECODE_VERSION, BytecodeError, CodeMigrationError, CodeRecord, CodeStep, Constant,
+    ConstantId, Cursor, Declaration, Instruction, Layout, ModuleEntry, Register, Sections, Target,
+    Text,
 };
 use jillclimb_interpreter::{
     Budget, CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, Capability,
@@ -281,10 +282,10 @@ fn module_records() {
 fn compatibility() {
     let h = header("1");
     let mut changed = h;
-    changed.version ^= 1;
+    changed.version = BYTECODE_VERSION + 1;
     assert_eq!(
         reject("1", &[CacheRecord::Header(changed)]),
-        CacheError::Version
+        CacheError::Migration(CodeMigrationError::FutureVersion)
     );
     changed = h;
     changed.options.goal = Goal::Module;
@@ -717,4 +718,92 @@ fn invalid_call_target() {
         reject("", &records),
         CacheError::Fault(Fault::Bytecode(BytecodeError::ControlFlow))
     );
+}
+
+/// A hand-built earlier cache preserves its binary64 payload and pays for
+/// each schema edge, then executes and exports only under current rules.
+#[test]
+fn historical_records_preserve_bits_and_charge_work() {
+    let mut h = header("-0");
+    h.version = 4;
+    h.layout.constants = 1;
+    h.layout.instructions = 2;
+    let records = [
+        CacheRecord::Header(h),
+        CacheRecord::Source(b"-0"),
+        CacheRecord::Constant(Constant::Number(-0.0)),
+        CacheRecord::Instruction(Instruction::LoadConstant {
+            dst: Register(0),
+            constant: ConstantId(0),
+        }),
+        RETURN,
+    ];
+    // One header, two source bytes, four structural units and four
+    // records per edge. Source bytes are unchanged across these edges.
+    let work = 7 + 4 * usize::try_from(BYTECODE_VERSION - 4).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for limit in [0, work - 1, work, work + 1] {
+            let mut limited = policy.clone();
+            limited.set(Resource::VerifyWork, Limit::Finite(limit));
+            let mut budget = Budget::new(&limited);
+            let result = run(import_with_budget(
+                &Local,
+                &mut budget,
+                "-0",
+                h.options,
+                &mut Tape::new(&records),
+            ));
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            if limit < work {
+                assert_eq!(
+                    result.err(),
+                    Some(CacheError::Fault(Fault::Exhausted(Resource::VerifyWork)))
+                );
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                continue;
+            }
+            let program = result.unwrap();
+            assert_eq!(program.source(), Some("-0"));
+            assert_eq!(program.verify_work(), 4);
+            assert_eq!(budget.used(Resource::VerifyWork), work);
+            let mut stream = export_cache(&program);
+            let Some(CacheRecord::Header(current)) = stream.next_record().unwrap() else {
+                panic!("missing migrated header");
+            };
+            assert_eq!(current.version, BYTECODE_VERSION);
+            let realm = Realm::new(&Local, &limited);
+            let Value::Number(value) = run(realm.execute(&program)).unwrap() else {
+                panic!("expected a number");
+            };
+            assert_eq!(value.to_bits(), (-0.0f64).to_bits());
+        }
+    }
+}
+
+/// An old tag cannot authorize newer instructions, even at unreachable
+/// sites. Errors carry the exact edge independently of the stream codec.
+#[test]
+fn mixed_versions_are_rejected() {
+    let mut h = header("");
+    for version in [0, 1, 2, 3] {
+        h.version = version;
+        assert_eq!(
+            reject("", &[CacheRecord::Header(h), RETURN]),
+            CacheError::Migration(CodeMigrationError::UnknownVersion)
+        );
+    }
+    h.version = 12;
+    h.layout.instructions = 2;
+    let error = reject(
+        "",
+        &[
+            CacheRecord::Header(h),
+            RETURN,
+            CacheRecord::Instruction(Instruction::InvalidAssignmentTarget),
+        ],
+    );
+    let cause = CodeStep::AssignmentTargets.incompatible(CodeRecord::Instruction);
+    assert_eq!(error, CacheError::Migration(cause));
+    assert_eq!(error.source().unwrap().downcast_ref(), Some(&cause));
+    assert_eq!(error.to_string(), cause.to_string());
 }

@@ -15,6 +15,9 @@ use jillclimb_sections::Image;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError};
 use jillclimb_validation::verify;
 
+pub use jillclimb_code_history::{
+    BYTECODE_VERSION, CodeMigrationError, CodeRecord, Step as CodeStep, Upgrade as CodeUpgrade,
+};
 pub use jillclimb_errors::BytecodeError;
 pub use jillclimb_flow::VerificationSlot;
 pub use jillclimb_patches::Forward;
@@ -26,10 +29,6 @@ pub use jillclimb_records::{
 pub use jillclimb_regexp_host::{PatternHost, PatternSlot};
 pub use jillclimb_sections::{CompileOptions, Goal, Layout, Sections};
 pub use jillclimb_validation::accepts_private_method;
-
-/// Compatibility version of the typed instruction set and cache metadata.
-/// Bump for incompatible changes, including changes in opcode semantics.
-pub const BYTECODE_VERSION: u32 = 13;
 
 /// The two slice views must refer to the same exclusively owned, stable bytes.
 /// Dropping the buffer or a pending allocation must release its reservation.

@@ -104,6 +104,19 @@ impl Upgrade {
     pub const fn steps(self) -> &'static [Step] {
         self.steps
     }
+
+    /// Apply a record type's local, fallible rule once for every prepaid
+    /// edge. No intermediate result has executable authority.
+    pub fn apply<T>(
+        self,
+        mut record: T,
+        next: impl Fn(T, Step) -> Result<T, CodeMigrationError>,
+    ) -> Result<T, CodeMigrationError> {
+        for &step in self.steps {
+            record = next(record, step)?;
+        }
+        Ok(record)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

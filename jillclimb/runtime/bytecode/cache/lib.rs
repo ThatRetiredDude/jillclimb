@@ -15,6 +15,7 @@ use jillclimb_bytecode::{
     Function, FunctionId, Goal, Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Sections,
     Target, Text,
 };
+use jillclimb_code_history::{CodeMigrationError, Upgrade};
 use jillclimb_policy::{Budget, Fault, Policy, Resource};
 
 // Version (4), goal and strictness (1 each), six counts (4 each), source length (8).
@@ -64,12 +65,18 @@ pub enum CacheRecord<'a> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum CacheError<H, R> {
-    Version,
+    Migration(CodeMigrationError),
     Options,
     Source,
     Record(CacheRecordError),
     Fault(Fault<H>),
     Codec(R),
+}
+
+impl<H, R> From<CodeMigrationError> for CacheError<H, R> {
+    fn from(error: CodeMigrationError) -> Self {
+        Self::Migration(error)
+    }
 }
 
 impl<H, R> From<Fault<H>> for CacheError<H, R> {
@@ -81,7 +88,7 @@ impl<H, R> From<Fault<H>> for CacheError<H, R> {
 impl<H, R> fmt::Display for CacheError<H, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Version => f.write_str("incompatible bytecode version"),
+            Self::Migration(error) => error.fmt(f),
             Self::Options => f.write_str("incompatible compilation options"),
             Self::Source => f.write_str("cache source does not match"),
             Self::Record(error) => error.fmt(f),
@@ -97,7 +104,8 @@ impl<H: Error + 'static, R: Error + 'static> Error for CacheError<H, R> {
             Self::Record(error) => Some(error),
             Self::Fault(error) => Some(error),
             Self::Codec(error) => Some(error),
-            Self::Version | Self::Options | Self::Source => None,
+            Self::Migration(error) => Some(error),
+            Self::Options | Self::Source => None,
         }
     }
 }
@@ -183,6 +191,13 @@ impl CacheReader for Export<'_> {
     }
 }
 
+/// Counts and an admitted upgrade path for one source-bound cache stream.
+struct Incoming {
+    layout: Layout,
+    sections: Sections,
+    upgrade: Upgrade,
+}
+
 struct Import<'a, H, R> {
     host: &'a H,
     reader: &'a mut R,
@@ -212,7 +227,7 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         budget: &mut Budget,
         source: &str,
         options: CompileOptions,
-    ) -> Result<CacheHeader, CacheError<H::Error, R::Error>> {
+    ) -> Result<Incoming, CacheError<H::Error, R::Error>> {
         budget.check(self.host)?;
         if !matches!(options.goal, Goal::Script | Goal::Module) {
             return Err(CacheError::Options);
@@ -224,9 +239,7 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         let CacheRecord::Header(header) = self.record(budget)? else {
             return Err(CacheError::Record(CacheRecordError::Order));
         };
-        if header.version != BYTECODE_VERSION {
-            return Err(CacheError::Version);
-        }
+        let upgrade = Upgrade::cache(header.version)?;
         if header.options != options {
             return Err(CacheError::Options);
         }
@@ -242,12 +255,23 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
             .minimum_work(header.sections, options.goal)
             .ok_or(CacheError::Record(CacheRecordError::Layout))?;
         budget.charge(self.host, Resource::ImportBytes, bytes)?;
+        if !upgrade.steps().is_empty() {
+            let extra = header
+                .layout
+                .migration_work(header.sections, upgrade)
+                .ok_or(Fault::Overflow)?;
+            budget.charge(self.host, Resource::VerifyWork, extra)?;
+        }
         // Builder charges these requirements and meters additional work
         // dependent on individual operands during verification.
         budget.check_charge(self.host, Resource::BytecodeBytes, bytes)?;
         budget.check_charge(self.host, Resource::VerifyWork, work)?;
         budget.check_charge(self.host, Resource::MemoryBytes, bytes)?;
-        Ok(header)
+        Ok(Incoming {
+            layout: header.layout,
+            sections: header.sections,
+            upgrade,
+        })
     }
 
     fn compare_source(
@@ -280,7 +304,7 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
     fn body(
         &mut self,
         budget: &mut Budget,
-        header: CacheHeader,
+        header: &Incoming,
         builder: &mut Builder<H>,
     ) -> Result<(), CacheError<H::Error, R::Error>> {
         for _ in 0..header.sections.text_units {
@@ -293,25 +317,25 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
             let CacheRecord::Constant(value) = self.record(budget)? else {
                 return Err(CacheError::Record(CacheRecordError::Order));
             };
-            builder.constant(value)?;
+            builder.constant(header.upgrade.apply(value, Constant::upgrade)?)?;
         }
         for _ in 0..header.sections.functions {
             let CacheRecord::Function(function) = self.record(budget)? else {
                 return Err(CacheError::Record(CacheRecordError::Order));
             };
-            builder.function(function)?;
+            builder.function(header.upgrade.apply(function, Function::upgrade)?)?;
         }
         for _ in 0..header.sections.module_entries {
             let CacheRecord::ModuleEntry(entry) = self.record(budget)? else {
                 return Err(CacheError::Record(CacheRecordError::Order));
             };
-            builder.module_entry(entry)?;
+            builder.module_entry(header.upgrade.apply(entry, ModuleEntry::upgrade)?)?;
         }
         for _ in 0..header.layout.instructions {
             let CacheRecord::Instruction(instruction) = self.record(budget)? else {
                 return Err(CacheError::Record(CacheRecordError::Order));
             };
-            builder.emit(instruction)?;
+            builder.emit(header.upgrade.apply(instruction, Instruction::upgrade)?)?;
         }
         if self.next(budget)?.is_some() {
             return Err(CacheError::Record(CacheRecordError::Trailing));
@@ -371,9 +395,10 @@ where
 }
 
 /// Import against an existing budget. Verification charges one header, each
-/// expected source byte and the program's structural work. On success the
-/// caller owns the live memory charge of `Program::byte_len()` bytes and must
-/// release it when dropping the program. Failure releases all live charges.
+/// expected source byte, historical record upgrades and current structural
+/// work. On success the caller owns the live charge of `Program::byte_len()`
+/// bytes and must release it when dropping the program. Failure releases
+/// all live charges.
 pub async fn import_with_budget<H, R>(
     host: &H,
     budget: &mut Budget,
@@ -398,7 +423,7 @@ where
     ))
     .await?;
     let mut builder = builder;
-    stream.body(&mut memory, header, &mut builder)?;
+    stream.body(&mut memory, &header, &mut builder)?;
     let program = pin!(builder.finish(host, &mut memory)).await?;
     memory.check(host)?;
     memory.keep();

@@ -3,6 +3,7 @@
 
 use core::ops::Range;
 
+use jillclimb_code_history::Upgrade;
 use jillclimb_records::{
     CONSTANT_BYTES, ConstantId, FUNCTION_BYTES, FunctionId, INSTRUCTION_BYTES, Limbs,
     MODULE_ENTRY_BYTES, ModuleEntryId, Target, Text,
@@ -34,6 +35,22 @@ pub struct Layout {
 impl Layout {
     pub fn byte_len(self, source_bytes: usize, sections: Sections) -> Option<usize> {
         Some(Image::new(source_bytes, self, sections)?.bytes)
+    }
+
+    /// One unit per header or typed record on each forward edge. Source
+    /// and pool bytes retain their representation and are charged once
+    /// when copied and checked.
+    pub fn migration_work(self, sections: Sections, upgrade: Upgrade) -> Option<usize> {
+        let mut count = 1usize;
+        for records in [
+            self.constants,
+            sections.functions,
+            sections.module_entries,
+            self.instructions,
+        ] {
+            count = count.checked_add(usize::try_from(records).ok()?)?;
+        }
+        count.checked_mul(upgrade.steps().len())
     }
 
     /// Invalid section counts cannot describe an executable program.
