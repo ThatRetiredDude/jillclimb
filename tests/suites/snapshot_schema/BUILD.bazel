@@ -1,0 +1,7 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "snapshot_schema_test",
+    src = "test.rs",
+    deps = ["//jillclimb/runtime/snapshot_schema"],
+)
