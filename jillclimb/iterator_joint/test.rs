@@ -374,6 +374,29 @@ fn protected_step() {
     );
 }
 
+/// A value getter failure removes only its own iterator. The remaining
+/// inputs close in reverse order and the first error completes the helper.
+#[test]
+fn failed_row() {
+    check(
+        r"
+        const cause = {};
+        let log = '';
+        function normal(tag) {
+            return {next(){ return {value: tag}; }, return(){ log += tag; throw 1; }};
+        }
+        const broken = {
+            next(){ return {get value(){ throw cause; }}; },
+            return(){ log += 'bad'; return {}; }
+        };
+        const h = Iterator.zipKeyed({a: normal('a'), b: broken, c: normal('c')});
+        let thrown;
+        try { h.next(); } catch(e) { thrown = e; }
+        thrown === cause && log === 'ca' && h.next().done && h.return().done
+    ",
+    );
+}
+
 /// Options are inspected before acquiring any iterator. Reject invalid
 /// mode types without coercion and do not read padding outside longest.
 #[test]
