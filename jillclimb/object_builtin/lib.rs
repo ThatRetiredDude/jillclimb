@@ -1,0 +1,427 @@
+//! ECMA-262 native methods of the realm's Object constructor and prototype.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use call::BuiltinStep::Return;
+use call::{BuiltinStep, Call, ErrorKind};
+use coerce::to_property_key;
+use descriptor_value::{from_descriptor, normalize_length, to_descriptor};
+use heap::{Heap, HeapHost, Integrity, ObjectKind};
+use intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
+use policy::{Budget, Fault, Resource};
+use property::{Change, Kind, Partial};
+use to_object::{get_prototype_from_constructor, to_object};
+use value::{PropertyKey, Value};
+
+const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+
+/// Run with the same heap and budget as the calling guest frame.
+pub async fn call<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: ObjectMethod,
+    call: Call<'_>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let arg = call.arg(0);
+    match method {
+        ObjectMethod::Constructor => construct(host, budget, heap, call).await,
+        ObjectMethod::Create => {
+            let prototype = if let Value::Object(id) = arg {
+                Some(id)
+            } else if matches!(arg, Value::Null) {
+                None
+            } else {
+                return Ok(TYPE_ERROR);
+            };
+            if matches!(call.arg(1), Value::Null) {
+                return Ok(TYPE_ERROR);
+            }
+            if !matches!(call.arg(1), Value::Undefined) {
+                // TODO(anp) stage the descriptor list for ObjectDefineProperties.
+                return Err(Fault::Unsupported);
+            }
+            heap.reserve(host, budget, 1, 0).await?;
+            let object = heap.create_object(host, budget, ObjectKind::Ordinary, prototype)?;
+            Ok(Return(Value::Object(object)))
+        }
+        ObjectMethod::Is => Ok(Return(Value::Boolean(arg.same_value(call.arg(1))))),
+        ObjectMethod::IsExtensible => {
+            let extensible = if let Value::Object(id) = arg {
+                heap.extensible(id)?
+            } else {
+                false
+            };
+            Ok(Return(Value::Boolean(extensible)))
+        }
+        ObjectMethod::PreventExtensions => {
+            if let Value::Object(id) = arg {
+                heap.prevent_extensions(host, budget, id)?;
+            }
+            Ok(Return(arg))
+        }
+        ObjectMethod::Seal | ObjectMethod::Freeze => {
+            if let Value::Object(id) = arg {
+                let level = if method == ObjectMethod::Seal {
+                    Integrity::Sealed
+                } else {
+                    Integrity::Frozen
+                };
+                heap.set_integrity(host, budget, id, level)?;
+            }
+            Ok(Return(arg))
+        }
+        ObjectMethod::IsSealed | ObjectMethod::IsFrozen => {
+            let level = if method == ObjectMethod::IsSealed {
+                Integrity::Sealed
+            } else {
+                Integrity::Frozen
+            };
+            let holds = if let Value::Object(id) = arg {
+                heap.test_integrity(host, budget, id, level)?
+            } else {
+                true
+            };
+            Ok(Return(Value::Boolean(holds)))
+        }
+        ObjectMethod::GetPrototypeOf | ObjectMethod::ProtoGet | ObjectMethod::ValueOf => {
+            let target = if method == ObjectMethod::GetPrototypeOf {
+                arg
+            } else {
+                call.receiver
+            };
+            let Some(id) = to_object(host, budget, heap, target).await? else {
+                return Ok(TYPE_ERROR);
+            };
+            if method == ObjectMethod::ValueOf {
+                return Ok(Return(Value::Object(id)));
+            }
+            Ok(Return(
+                heap.prototype(id)?.map_or(Value::Null, Value::Object),
+            ))
+        }
+        ObjectMethod::SetPrototypeOf | ObjectMethod::ProtoSet => {
+            set_prototype(host, budget, heap, method, call)
+        }
+        ObjectMethod::IsPrototypeOf => {
+            let Value::Object(mut current) = arg else {
+                return Ok(Return(Value::Boolean(false)));
+            };
+            let Some(prototype) = to_object(host, budget, heap, call.receiver).await? else {
+                return Ok(TYPE_ERROR);
+            };
+            while let Some(parent) = heap.prototype(current)? {
+                budget.charge(host, Resource::Fuel, 1)?;
+                if parent == prototype {
+                    return Ok(Return(Value::Boolean(true)));
+                }
+                current = parent;
+            }
+            Ok(Return(Value::Boolean(false)))
+        }
+        ObjectMethod::HasOwn
+        | ObjectMethod::HasOwnProperty
+        | ObjectMethod::PropertyIsEnumerable
+        | ObjectMethod::GetOwnPropertyDescriptor => query(host, budget, heap, method, call).await,
+        ObjectMethod::DefineProperty => define_property(host, budget, heap, call).await,
+        ObjectMethod::DefineGetter
+        | ObjectMethod::DefineSetter
+        | ObjectMethod::LookupGetter
+        | ObjectMethod::LookupSetter => legacy_accessor(host, budget, heap, method, call).await,
+        ObjectMethod::ToString => object_string(host, budget, heap, call.receiver).await,
+        // TODO(anp) support own-key snapshots and resumable guest operations.
+        ObjectMethod::Assign
+        | ObjectMethod::DefineProperties
+        | ObjectMethod::Entries
+        | ObjectMethod::FromEntries
+        | ObjectMethod::GetOwnPropertyDescriptors
+        | ObjectMethod::GetOwnPropertyNames
+        | ObjectMethod::GetOwnPropertySymbols
+        | ObjectMethod::GroupBy
+        | ObjectMethod::Keys
+        | ObjectMethod::ToLocaleString
+        | ObjectMethod::Values => Err(Fault::Unsupported),
+    }
+}
+
+async fn construct<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let prototype = if let Some(target) = call.new_target
+        && target != heap.intrinsic(Intrinsic::Object)?
+    {
+        get_prototype_from_constructor(host, budget, heap, target, Intrinsic::ObjectPrototype)?
+    } else if let Some(object) = to_object(host, budget, heap, call.arg(0)).await? {
+        return Ok(Return(Value::Object(object)));
+    } else {
+        heap.intrinsic(Intrinsic::ObjectPrototype)?
+    };
+    heap.reserve(host, budget, 1, 0).await?;
+    let id = heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
+    Ok(Return(Value::Object(id)))
+}
+
+fn set_prototype<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: ObjectMethod,
+    call: Call<'_>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let legacy = method == ObjectMethod::ProtoSet;
+    let (target, proto, result) = if legacy {
+        (call.receiver, call.arg(0), Value::Undefined)
+    } else {
+        (call.arg(0), call.arg(1), call.arg(0))
+    };
+    if matches!(target, Value::Undefined | Value::Null) {
+        return Ok(TYPE_ERROR);
+    }
+    let prototype = if let Value::Object(id) = proto {
+        Some(id)
+    } else if matches!(proto, Value::Null) {
+        None
+    } else {
+        return Ok(if legacy { Return(result) } else { TYPE_ERROR });
+    };
+    if let Value::Object(id) = target
+        && !heap.set_prototype(host, budget, id, prototype)?
+    {
+        return Ok(TYPE_ERROR);
+    }
+    Ok(Return(result))
+}
+
+async fn query<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: ObjectMethod,
+    call: Call<'_>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    // Static methods coerce the object first. The two prototype methods
+    // coerce the key before checking for a nullish receiver.
+    let (object, key) = if matches!(
+        method,
+        ObjectMethod::HasOwn | ObjectMethod::GetOwnPropertyDescriptor
+    ) {
+        let Some(object) = to_object(host, budget, heap, call.arg(0)).await? else {
+            return Ok(TYPE_ERROR);
+        };
+        (
+            object,
+            to_property_key(host, budget, heap, call.arg(1)).await?,
+        )
+    } else {
+        let key = to_property_key(host, budget, heap, call.arg(0)).await?;
+        let Some(object) = to_object(host, budget, heap, call.receiver).await? else {
+            return Ok(TYPE_ERROR);
+        };
+        (object, key)
+    };
+    let own = heap.own(host, budget, object, key)?;
+    if method == ObjectMethod::PropertyIsEnumerable {
+        return Ok(Return(Value::Boolean(own.is_some_and(|d| d.enumerable))));
+    }
+    if method != ObjectMethod::GetOwnPropertyDescriptor {
+        return Ok(Return(Value::Boolean(own.is_some())));
+    }
+    let Some(descriptor) = own else {
+        return Ok(Return(Value::Undefined));
+    };
+    heap.reserve(
+        host,
+        budget,
+        descriptor_value::SLOTS,
+        descriptor_value::UNITS,
+    )
+    .await?;
+    let mut batch = heap.batch();
+    let result = from_descriptor(host, budget, &mut batch, descriptor)?;
+    batch.commit();
+    Ok(Return(Value::Object(result)))
+}
+
+async fn define_property<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Value::Object(object) = call.arg(0) else {
+        return Ok(TYPE_ERROR);
+    };
+    let key = to_property_key(host, budget, heap, call.arg(1)).await?;
+    let Value::Object(attributes) = call.arg(2) else {
+        return Ok(TYPE_ERROR);
+    };
+    let Some(mut update) = to_descriptor(host, budget, heap, attributes)? else {
+        return Ok(TYPE_ERROR);
+    };
+    if let Some(error) = normalize_length(host, budget, heap, object, key, &mut update)? {
+        return Ok(BuiltinStep::Error(error));
+    }
+    heap.reserve(host, budget, 1, 0).await?;
+    if !heap.define(host, budget, object, key, update)? {
+        return Ok(TYPE_ERROR);
+    }
+    Ok(Return(Value::Object(object)))
+}
+
+async fn legacy_accessor<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: ObjectMethod,
+    call: Call<'_>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some(object) = to_object(host, budget, heap, call.receiver).await? else {
+        return Ok(TYPE_ERROR);
+    };
+    if matches!(
+        method,
+        ObjectMethod::DefineGetter | ObjectMethod::DefineSetter
+    ) {
+        let Value::Object(function) = call.arg(1) else {
+            return Ok(TYPE_ERROR);
+        };
+        if !heap.kind(function)?.is_callable() {
+            return Ok(TYPE_ERROR);
+        }
+        let key = to_property_key(host, budget, heap, call.arg(0)).await?;
+        let change = if method == ObjectMethod::DefineGetter {
+            Change::Accessor {
+                get: Some(Some(function)),
+                set: None,
+            }
+        } else {
+            Change::Accessor {
+                get: None,
+                set: Some(Some(function)),
+            }
+        };
+        let descriptor = Partial {
+            configurable: Some(true),
+            enumerable: Some(true),
+            change,
+        };
+        heap.reserve(host, budget, 1, 0).await?;
+        if !heap.define(host, budget, object, key, descriptor)? {
+            return Ok(TYPE_ERROR);
+        }
+        return Ok(Return(Value::Undefined));
+    }
+    let key = to_property_key(host, budget, heap, call.arg(0)).await?;
+    if let Some(property) = heap.lookup(host, budget, object, key)?
+        && let Kind::Accessor { get, set } = property.kind
+    {
+        let function = if method == ObjectMethod::LookupGetter {
+            get
+        } else {
+            set
+        };
+        return Ok(Return(function.map_or(Value::Undefined, Value::Object)));
+    }
+    Ok(Return(Value::Undefined))
+}
+
+async fn object_string<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: Value,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let tag = if let Some(object) = to_object(host, budget, heap, receiver).await? {
+        let fallback = builtin_tag(heap.kind(object)?);
+        let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToStringTag)?);
+        if let Some(descriptor) = heap.lookup(host, budget, object, key)? {
+            if let Kind::Data {
+                value: Value::String(tag),
+                ..
+            } = descriptor.kind
+            {
+                let count = heap
+                    .string(tag)?
+                    .len()
+                    .checked_add("[object ]".len())
+                    .ok_or(Fault::Overflow)?;
+                heap.reserve(host, budget, 1, count).await?;
+                let id = heap.create_string(host, budget, count, |strings, output, budget| {
+                    let text = strings.get(tag).ok_or(Fault::InvalidState)?;
+                    let mut dest = output.iter_mut();
+                    for unit in "[object "
+                        .encode_utf16()
+                        .chain(text.iter().copied())
+                        .chain("]".encode_utf16())
+                    {
+                        budget.charge(host, Resource::Fuel, 1)?;
+                        *dest.next().ok_or(Fault::Capacity)? = unit;
+                    }
+                    if dest.next().is_some() {
+                        return Err(Fault::InvalidState);
+                    }
+                    Ok(count)
+                })?;
+                return Ok(Return(Value::String(id)));
+            }
+            // TODO(anp) resume after evaluating an inherited Symbol.toStringTag getter.
+            if matches!(descriptor.kind, Kind::Accessor { get: Some(_), .. }) {
+                return Err(Fault::Unsupported);
+            }
+        }
+        fallback
+    } else if matches!(receiver, Value::Undefined) {
+        "[object Undefined]"
+    } else {
+        "[object Null]"
+    };
+    heap.reserve(host, budget, 1, tag.len()).await?;
+    Ok(Return(Value::String(heap.intern_str(host, budget, tag)?)))
+}
+
+const fn builtin_tag(kind: ObjectKind) -> &'static str {
+    if kind.is_callable() {
+        "[object Function]"
+    } else if matches!(kind, ObjectKind::Array { .. }) {
+        "[object Array]"
+    } else if matches!(kind, ObjectKind::Boolean(_)) {
+        "[object Boolean]"
+    } else if matches!(kind, ObjectKind::Error) {
+        "[object Error]"
+    } else if matches!(kind, ObjectKind::Number(_)) {
+        "[object Number]"
+    } else if matches!(kind, ObjectKind::String(_)) {
+        "[object String]"
+    } else if matches!(kind, ObjectKind::Date(_)) {
+        "[object Date]"
+    } else if matches!(kind, ObjectKind::RegExp { .. }) {
+        "[object RegExp]"
+    } else {
+        "[object Object]"
+    }
+}
