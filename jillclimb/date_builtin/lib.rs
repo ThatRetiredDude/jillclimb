@@ -3,19 +3,29 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use call::{BuiltinStep, Call, ErrorKind};
-use coerce::{Text, to_number};
-use date::{Time, full_year};
+use core::pin::pin;
+
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use date::Time;
+use date_call::{Input, Setter};
 use date_locale::Mode;
-use date_string::{Format, FormatError, MAX_UNITS, parse};
+use date_string::{Format, FormatError, MAX_UNITS};
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{DateMethod, Intrinsic};
+use intrinsic::DateMethod;
 use policy::{Budget, Capability, Fault, Host, Resource};
-use to_object::get_prototype_from_constructor;
-use value::{ObjectId, Value};
+use value::Value;
+
+pub use date_call::{Resume, resume};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
-const EPOCH: [f64; 7] = [1970.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+
+enum Action {
+    Clock,
+    Done(BuiltinStep),
+    Convert(Input),
+    Format(Format, Option<Time>),
+    Locale(Mode, Time),
+}
 
 /// Operations which require a `[[DateValue]]` internal slot.
 enum DateOperation {
@@ -25,82 +35,7 @@ enum DateOperation {
     Locale(Mode),
 }
 
-#[derive(Clone, Copy)]
-enum Setter {
-    Year,
-    FullYear,
-    Month,
-    Day,
-    Hour,
-    Minute,
-    Second,
-    Millisecond,
-    Time,
-}
-
-impl Setter {
-    fn apply<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        id: ObjectId,
-        time: Option<Time>,
-        args: &[Value],
-    ) -> Result<BuiltinStep, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let mut fields = if let Some(time) = time {
-            let parts = time.components();
-            [
-                f64::from(parts.year),
-                f64::from(parts.month),
-                f64::from(parts.day),
-                f64::from(parts.hour),
-                f64::from(parts.minute),
-                f64::from(parts.second),
-                f64::from(parts.millisecond),
-            ]
-        } else {
-            EPOCH
-        };
-        let range = match self {
-            Self::Time | Self::Year => 0..1,
-            Self::FullYear => 0..3,
-            Self::Month => 1..3,
-            Self::Day => 2..3,
-            Self::Hour => 3..7,
-            Self::Minute => 4..7,
-            Self::Second => 5..7,
-            Self::Millisecond => 6..7,
-        };
-        let update = fields.get_mut(range).ok_or(Fault::InvalidState)?;
-        if !numbers(host, budget, heap, args, update)? {
-            return Ok(TYPE_ERROR);
-        }
-        // Even for an invalid date, coercion (including optional arguments)
-        // precedes the early return. Only these three setters can restore it.
-        if time.is_none() && !matches!(self, Self::Time | Self::Year | Self::FullYear) {
-            return Ok(BuiltinStep::Return(Value::Number(f64::NAN)));
-        }
-        let [year, month, day, hour, minute, second, millisecond] = fields;
-        let result = if matches!(self, Self::Time) {
-            Time::clip(year)
-        } else {
-            let year = if matches!(self, Self::Year) {
-                full_year(year)
-            } else {
-                year
-            };
-            Time::make(year, month, day, hour, minute, second, millisecond)
-        };
-        let number = result.map_or(f64::NAN, Time::number);
-        heap.transition(host, budget, id, |_| Ok(ObjectKind::Date(number)))?;
-        Ok(BuiltinStep::Return(Value::Number(number)))
-    }
-}
-
+/// A single-step adapter for callers without an interpreter frame stack.
 pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
@@ -111,49 +46,66 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
+    match pin!(begin(host, budget, heap, method, call)).await? {
+        CallStep::Complete(value) => Ok(value),
+        CallStep::Call { .. } | CallStep::Forward { .. } => Err(Fault::Unsupported),
+    }
+}
+
+/// Select a date operation. Guest code is always issued through a frame.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: DateMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     budget.charge(host, Resource::Fuel, 1)?;
     if call.new_target.is_some() && method != DateMethod::Constructor {
-        return Ok(TYPE_ERROR);
+        return Ok(CallStep::Complete(TYPE_ERROR));
     }
+    let mut action = select(heap, method, call)?;
+    budget.check(host)?;
+    if matches!(action, Action::Clock) {
+        let time = pin!(now(host, budget)).await?;
+        action = if method == DateMethod::Now {
+            Action::Done(BuiltinStep::Return(Value::Number(time.number())))
+        } else if call.new_target.is_some() {
+            Action::Convert(Input::Create(time))
+        } else {
+            // Date(...) ignores its arguments.
+            Action::Format(Format::Local, Some(time))
+        };
+    }
+    let result = match action {
+        Action::Done(result) => result,
+        Action::Format(format, time) => pin!(render(host, budget, heap, format, time)).await?,
+        Action::Locale(mode, time) => {
+            pin!(locale_string(host, budget, heap, time, mode, call)).await?
+        }
+        Action::Convert(input) => return pin!(input.begin(host, budget, heap, call)).await,
+        Action::Clock => return Err(Fault::InvalidState),
+    };
+    Ok(CallStep::Complete(result))
+}
+
+fn select<H>(heap: &Heap<H>, method: DateMethod, call: Call<'_>) -> Result<Action, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     let operation = match method {
-        DateMethod::Constructor | DateMethod::Utc => {
-            return construct(host, budget, heap, method, call).await;
+        DateMethod::Now => return Ok(Action::Clock),
+        DateMethod::Constructor if call.new_target.is_none() || call.args.is_empty() => {
+            return Ok(Action::Clock);
         }
-        DateMethod::Parse => {
-            let Some(text) = Text::new(call.arg(0))? else {
-                return Ok(TYPE_ERROR);
-            };
-            let time = parse(text.units(heap.strings()?)?);
-            return Ok(BuiltinStep::Return(Value::Number(
-                time.map_or(f64::NAN, Time::number),
-            )));
-        }
-        DateMethod::Now => {
-            let time = now(host, budget).await?;
-            return Ok(BuiltinStep::Return(Value::Number(time.number())));
-        }
-        DateMethod::ToPrimitive => {
-            // This method is generic. No Date internal slot is required.
-            let (Value::Object(_), Value::String(hint)) = (call.receiver, call.arg(0)) else {
-                return Ok(TYPE_ERROR);
-            };
-            let hint = heap.string(hint)?;
-            if !["number", "default", "string"]
-                .into_iter()
-                .any(|name| hint.iter().copied().eq(name.encode_utf16()))
-            {
-                return Ok(TYPE_ERROR);
-            }
-            // TODO(anp) Resume OrdinaryToPrimitive through the guest frame stack.
-            return Err(Fault::Unsupported);
-        }
-        DateMethod::ToJson => {
-            if matches!(call.receiver, Value::Undefined | Value::Null) {
-                return Ok(TYPE_ERROR);
-            }
-            // TODO(anp) Resume ToPrimitive and Invoke through the guest frame stack.
-            return Err(Fault::Unsupported);
-        }
+        DateMethod::Constructor => return Ok(Action::Convert(Input::Construct)),
+        DateMethod::Utc => return Ok(Action::Convert(Input::Utc)),
+        DateMethod::Parse => return Ok(Action::Convert(Input::Parse)),
+        DateMethod::ToJson => return Ok(Action::Convert(Input::Json)),
+        DateMethod::ToPrimitive => return Ok(Action::Convert(Input::Primitive)),
         DateMethod::GetTime | DateMethod::ValueOf => DateOperation::Get(Time::number),
         DateMethod::GetTimezoneOffset => DateOperation::Get(|_| 0.0),
         DateMethod::GetYear => DateOperation::Get(|t| f64::from(t.components().year) - 1900.0),
@@ -204,29 +156,24 @@ where
         DateMethod::ToLocaleTimeString => DateOperation::Locale(Mode::Time),
     };
     let Value::Object(id) = call.receiver else {
-        return Ok(TYPE_ERROR);
+        return Ok(Action::Done(TYPE_ERROR));
     };
     let ObjectKind::Date(number) = heap.kind(id)? else {
-        return Ok(TYPE_ERROR);
+        return Ok(Action::Done(TYPE_ERROR));
     };
     let time = Time::clip(number);
-    let format = match operation {
-        DateOperation::Get(read) => {
-            return Ok(BuiltinStep::Return(Value::Number(
-                time.map_or(f64::NAN, read),
-            )));
-        }
-        DateOperation::Set(setter) => return setter.apply(host, budget, heap, id, time, call.args),
-        DateOperation::Format(format) => format,
-        DateOperation::Locale(mode) => {
-            // Invalid dates return without reading either argument.
-            if let Some(time) = time {
-                return locale_string(host, budget, heap, time, mode, call).await;
-            }
-            Format::Local
-        }
-    };
-    render(host, budget, heap, format, time).await
+    Ok(match operation {
+        DateOperation::Get(read) => Action::Done(BuiltinStep::Return(Value::Number(
+            time.map_or(f64::NAN, read),
+        ))),
+        DateOperation::Set(setter) => Action::Convert(Input::Set(setter, time)),
+        DateOperation::Format(format) => Action::Format(format, time),
+        DateOperation::Locale(mode) => match time {
+            Some(time) => Action::Locale(mode, time),
+            // Invalid dates never read locale or option arguments.
+            None => Action::Format(Format::Local, None),
+        },
+    })
 }
 
 async fn locale_string<H>(
@@ -281,96 +228,4 @@ where
     Ok(BuiltinStep::Return(Value::String(
         heap.intern(host, budget, text)?,
     )))
-}
-
-async fn construct<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    method: DateMethod,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    if method == DateMethod::Constructor && call.new_target.is_none() {
-        // Date(...) as a function ignores all arguments and reads the clock.
-        let time = now(host, budget).await?;
-        return render(host, budget, heap, Format::Local, Some(time)).await;
-    }
-    let time = if method == DateMethod::Constructor && call.args.is_empty() {
-        Some(now(host, budget).await?)
-    } else if method == DateMethod::Constructor && call.args.len() == 1 {
-        match call.arg(0) {
-            Value::Object(id) => {
-                // Copy a Date without invoking any user-defined conversions.
-                let ObjectKind::Date(number) = heap.kind(id)? else {
-                    // TODO(anp) ToPrimitive with the default hint must resume guest code.
-                    return Err(Fault::Unsupported);
-                };
-                Time::clip(number)
-            }
-            Value::String(id) => parse(heap.string(id)?),
-            value @ (Value::Number(_)
-            | Value::Boolean(_)
-            | Value::Undefined
-            | Value::Null
-            | Value::BigInt(_)
-            | Value::Symbol(_)) => {
-                let Some(number) = to_number(host, budget, heap, value)? else {
-                    return Ok(TYPE_ERROR);
-                };
-                Time::clip(number)
-            }
-        }
-    } else {
-        let mut fields = EPOCH;
-        if !numbers(host, budget, heap, call.args, &mut fields)? {
-            return Ok(TYPE_ERROR);
-        }
-        let [year, month, day, hour, minute, second, millisecond] = fields;
-        Time::make(
-            full_year(year),
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            millisecond,
-        )
-    };
-    let number = time.map_or(f64::NAN, Time::number);
-    if method == DateMethod::Utc {
-        return Ok(BuiltinStep::Return(Value::Number(number)));
-    }
-    let constructor = call.new_target.ok_or(Fault::InvalidState)?;
-    let prototype =
-        get_prototype_from_constructor(host, budget, heap, constructor, Intrinsic::DatePrototype)?;
-    heap.reserve(host, budget, 1, 0).await?;
-    let id = heap.create_object(host, budget, ObjectKind::Date(number), Some(prototype))?;
-    Ok(BuiltinStep::Return(Value::Object(id)))
-}
-
-// The first argument is required. Omitted optional fields retain their
-// defaults, but explicit undefined converts to NaN. Extra arguments are ignored.
-fn numbers<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    args: &[Value],
-    fields: &mut [f64],
-) -> Result<bool, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    if args.is_empty() {
-        *fields.first_mut().ok_or(Fault::InvalidState)? = f64::NAN;
-    }
-    for (field, arg) in fields.iter_mut().zip(args) {
-        let Some(number) = to_number(host, budget, heap, *arg)? else {
-            return Ok(false);
-        };
-        *field = number;
-    }
-    Ok(true)
 }

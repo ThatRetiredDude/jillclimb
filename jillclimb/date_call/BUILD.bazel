@@ -1,0 +1,21 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "date_call",
+    src = "lib.rs",
+    visibility = ["//jillclimb/date_builtin:__pkg__"],
+    deps = [
+        "//jillclimb/access",
+        "//jillclimb/call",
+        "//jillclimb/coerce",
+        "//jillclimb/date",
+        "//jillclimb/date_fields",
+        "//jillclimb/date_string",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/primitive",
+        "//jillclimb/to_object",
+        "//jillclimb/value",
+    ],
+)
