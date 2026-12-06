@@ -4,8 +4,7 @@
 
 use core::pin::pin;
 
-use access::Get;
-use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use length::Length;
 use object_receiver::Receiver;
@@ -55,15 +54,11 @@ where
     H: HeapHost,
 {
     let name = b"length".map(u16::from);
-    let got = pin!(receiver.lookup(host, budget, heap, &name)).await?;
-    match got.unwrap_or(Get::Value(Value::Undefined)) {
-        Get::Getter(callee) => Ok(Step::Invoke(CallStep::Call {
-            callee,
-            receiver: receiver.value(),
-            args: Arguments::None,
-            resume: Resume::getter(),
-        })),
-        Get::Value(value) => pin!(resume(host, budget, heap, Resume::getter(), Ok(value))).await,
+    let step = pin!(receiver.get(host, budget, heap, &name)).await?;
+    if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+        pin!(resume(host, budget, heap, Resume::getter(), Ok(value))).await
+    } else {
+        Ok(Step::Invoke(step.map_resume(|()| Resume::getter())))
     }
 }
 
