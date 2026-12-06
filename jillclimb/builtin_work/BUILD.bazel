@@ -26,6 +26,7 @@ interpreter_library(
         "//jillclimb/regexp/regexp_split_call",
         "//jillclimb/string_arguments",
         "//jillclimb/string_call",
+        "//jillclimb/temporal_compare",
         "//jillclimb/typed_sort",
         "//jillclimb/value",
         "//jillclimb/view_access",

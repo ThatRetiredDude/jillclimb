@@ -1,0 +1,31 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "temporal_compare",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bigint_store",
+        "//jillclimb/call",
+        "//jillclimb/duration",
+        "//jillclimb/heap",
+        "//jillclimb/policy",
+        "//jillclimb/temporal",
+        "//jillclimb/temporal_input",
+        "//jillclimb/temporal_object",
+        "//jillclimb/temporal_read",
+        "//jillclimb/temporal_relative",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "compare_test",
+    src = "test.rs",
+    deps = [
+        ":temporal_compare",
+        "//conformance/host",
+        "//jillclimb",
+        "//jillclimb/temporal_test",
+    ],
+)

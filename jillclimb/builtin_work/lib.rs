@@ -9,7 +9,7 @@ use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
 use call::{Call, CallStep, WorkStep};
 use heap::Heap;
-use intrinsic::{ArrayMethod, Builtin, MathMethod, RegExpMethod, StringMethod, TypedArrayMethod};
+use intrinsic::{ArrayMethod, Builtin, DurationMethod, MathMethod, RegExpMethod, StringMethod, TypedArrayMethod};
 use policy::{Budget, Fault};
 use programs::{ProgramHost, Programs};
 use value::{ObjectId, Value};
@@ -80,6 +80,7 @@ pub enum Method {
     TypedJoin(TypedArrayMethod),
     Sum,
     RegExp(RegExpMethod),
+    CompareDurations,
     From(ArrayMethod),
     Flat,
     Sort(ArrayMethod),
@@ -98,6 +99,7 @@ pub enum Resume {
     RegExpProtocol(regexp_protocol::Resume),
     RegExpReplace(regexp_replace_call::Resume),
     RegExpSplit(regexp_split_call::Resume),
+    CompareDurations(temporal_compare::Resume),
     From(array_from::Resume),
     Flat(array_flat::Resume),
     Sort(array_sort::Resume),
@@ -107,6 +109,9 @@ pub enum Resume {
 }
 
 pub const fn resolve(builtin: Builtin) -> Option<Method> {
+    if let Builtin::Duration(DurationMethod::Compare) = builtin {
+        return Some(Method::CompareDurations);
+    }
     if let Builtin::Error(intrinsic::ErrorMethod::AggregateError) = builtin {
         return Some(Method::Aggregate);
     }
@@ -184,6 +189,9 @@ where
     let host = context.host;
     let mut output = Err(Fault::InvalidState);
     match method {
+        Method::CompareDurations => {
+            return Ok(temporal_compare::begin(call).map_resume(Resume::CompareDurations));
+        }
         Method::Aggregate => invoke!(
             output,
             Resume::Aggregate,
@@ -291,6 +299,20 @@ where
     let host = context.host;
     let mut output = Err(Fault::InvalidState);
     match next {
+        Resume::CompareDurations(next) => {
+            let mut cx = temporal_compare::Context {
+                host,
+                budget,
+                heap,
+                integers: context.integers,
+            };
+            pin!(wrap(
+                pin!(temporal_compare::resume(&mut cx, call, registers, next, result)),
+                compare_result,
+                &mut output,
+            ))
+            .await
+        }
         Resume::Aggregate(next) => invoke!(
             output,
             Resume::Aggregate,
@@ -418,4 +440,8 @@ async fn wrap<S, E>(
         Ok(step) => Ok(map(step)),
         Err(error) => Err(error),
     };
+}
+
+fn compare_result(step: CallStep<temporal_compare::Resume>) -> WorkStep<Resume> {
+    WorkStep::Run(step.map_resume(Resume::CompareDurations))
 }
