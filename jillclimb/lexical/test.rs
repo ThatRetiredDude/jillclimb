@@ -163,6 +163,20 @@ fn decoded_names_and_literals() {
     assert_eq!(heap.string(first), other.string(third));
 }
 
+fn callee(heap: &mut Heap<Local>, budget: &mut Budget) -> value::ObjectId {
+    heap.create_object(
+        &READY,
+        budget,
+        ObjectKind::Function {
+            program: 0,
+            function: 0,
+            environment: 0,
+        },
+        None,
+    )
+    .unwrap()
+}
+
 fn global() -> (Heap<Local>, Environments<Local>, Budget) {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = Heap::new();
@@ -384,7 +398,10 @@ fn failed_instantiation_releases_all_replacements() {
             }
             assert_eq!(b.budget.used(Resource::MemoryBytes), bytes);
             assert_eq!(b.budget.used(Resource::HostOperations), 0);
-            assert_eq!(b.env.nest(b.scope), Err(Fault::Capacity));
+            assert_eq!(
+                b.env.nest_checked(b.host, b.budget, b.scope),
+                Err(Fault::Capacity)
+            );
             assert_eq!(b.heap.find(b.host, b.budget, &units[..2]).unwrap(), None);
         }
         b.host = &READY;
@@ -400,18 +417,7 @@ fn mapped_parameters_and_capture() {
     let name = heap.intern_str(&READY, &mut budget, "arg").unwrap();
     let index = heap.intern_index(&READY, &mut budget, 0).unwrap();
     run(env.reserve(&READY, &mut budget, 3)).unwrap();
-    let callee = heap
-        .create_object(
-            &READY,
-            &mut budget,
-            ObjectKind::Function {
-                program: 0,
-                function: 0,
-                environment: 0,
-            },
-            None,
-        )
-        .unwrap();
+    let callee = callee(&mut heap, &mut budget);
     let params = env
         .nest_callee(
             &READY,
@@ -427,7 +433,7 @@ fn mapped_parameters_and_capture() {
         .unwrap();
     env.initialize(&READY, &mut budget, binding, Value::Null)
         .unwrap();
-    let capture = env.nest(params).unwrap();
+    let capture = env.nest_checked(&READY, &mut budget, params).unwrap();
     let mut batch = heap.batch();
     let args = batch
         .create_object(
@@ -524,11 +530,19 @@ fn direct_eval_in_a_function() {
     let y = heap.intern_str(&READY, &mut budget, "y").unwrap();
     let z = heap.intern_str(&READY, &mut budget, "z").unwrap();
     run(env.reserve(&READY, &mut budget, 10)).unwrap();
+    let function = callee(&mut heap, &mut budget);
     let caller = env
-        .nest_function(EnvironmentId::GLOBAL, Value::Null, None)
+        .nest_callee(
+            &READY,
+            &mut budget,
+            EnvironmentId::GLOBAL,
+            function,
+            Value::Null,
+            None,
+        )
         .unwrap();
-    let block = env.nest(caller).unwrap();
-    let base = env.nest(block).unwrap();
+    let block = env.nest_checked(&READY, &mut budget, caller).unwrap();
+    let base = env.nest_checked(&READY, &mut budget, block).unwrap();
     let mut b = Bindings {
         host: &READY,
         budget: &mut budget,
@@ -596,16 +610,16 @@ fn global_and_strict_eval() {
     let var_x = prologue(&[(b'x', D::Var)]);
     run(b.instantiate(&var_x, Target(0))).unwrap().unwrap();
     run(b.store(x, Value::Number(9.0), true)).unwrap();
-    b.scope = b.env.nest(global).unwrap();
+    b.scope = b.env.nest_checked(b.host, b.budget, global).unwrap();
     run(b.instantiate_eval(&var_x, b.scope)).unwrap().unwrap();
     assert_eq!(b.load(x, false).unwrap(), Access::Value(Value::Undefined));
-    b.scope = b.env.nest(global).unwrap();
+    b.scope = b.env.nest_checked(b.host, b.budget, global).unwrap();
     let var_y = prologue(&[(b'y', D::Var), (b'x', D::Var)]);
     run(b.instantiate_eval(&var_y, global)).unwrap().unwrap();
     assert_eq!(b.load(x, false).unwrap(), Access::Value(Value::Number(9.0)));
     assert!(!b.delete(x).unwrap());
     assert!(b.delete(y).unwrap());
-    b.scope = b.env.nest(global).unwrap();
+    b.scope = b.env.nest_checked(b.host, b.budget, global).unwrap();
     run(b.instantiate_eval(
         &prologue(&[(b'x', D::Let), (b'y', D::GlobalFunction)]),
         global,
@@ -691,7 +705,7 @@ fn replace_existing_global_after_all_checks() {
         run(env.reserve(&READY, &mut budget, 1)).unwrap();
         let parent = EnvironmentId::GLOBAL;
         let scope = if eval {
-            env.nest(parent).unwrap()
+            env.nest_checked(&READY, &mut budget, parent).unwrap()
         } else {
             parent
         };
@@ -745,15 +759,23 @@ fn block_function_arguments_in_separate_body() {
     let (mut heap, mut env, mut budget) = global();
     let name = heap.intern_str(&READY, &mut budget, "arguments").unwrap();
     run(env.reserve(&READY, &mut budget, 3)).unwrap();
+    let function = callee(&mut heap, &mut budget);
     let outer = env
-        .nest_function(EnvironmentId::GLOBAL, Value::Null, None)
+        .nest_callee(
+            &READY,
+            &mut budget,
+            EnvironmentId::GLOBAL,
+            function,
+            Value::Null,
+            None,
+        )
         .unwrap();
     let original = env
         .create(&READY, &mut budget, outer, name, BindingKind::Mutable)
         .unwrap();
     env.initialize(&READY, &mut budget, original, Value::Null)
         .unwrap();
-    let body = env.nest(outer).unwrap();
+    let body = env.nest_checked(&READY, &mut budget, outer).unwrap();
     let mut b = Bindings {
         host: &READY,
         heap: &mut heap,

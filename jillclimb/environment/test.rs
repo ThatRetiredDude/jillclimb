@@ -124,12 +124,19 @@ fn restore_capture_and_alias() {
         .unwrap();
     let target = ObjectId::new(7);
     let outer = env
-        .nest_function(GLOBAL, Value::Number(-0.0), Some(target))
+        .nest_callee(
+            &host,
+            &mut budget,
+            GLOBAL,
+            target,
+            Value::Number(-0.0),
+            Some(target),
+        )
         .unwrap();
     let alias = env
         .create(&host, &mut budget, outer, Y, BindingKind::Import(cell))
         .unwrap();
-    let child = env.nest(outer).unwrap();
+    let child = env.nest_checked(&host, &mut budget, outer).unwrap();
     let mut tape = Tape::default();
     let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
     env.write_snapshot(&mut out).unwrap();
@@ -139,23 +146,27 @@ fn restore_capture_and_alias() {
         let mut data = tape.clone();
         let (mut input, mut restored) =
             Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
-        let result = done(Environments::read_snapshot(
+        let result = done(Environments::read_mapped_snapshot(
             &host,
             &mut restored,
             &mut input,
             |_| accept_values,
-            |_| accept_ctor,
+            |_, _| Ok(accept_ctor),
+            |_| false,
+            |id| id == target,
         ));
         assert!(matches!(result, Err(SnapshotError::Invalid)));
         assert_eq!(restored.used(Resource::MemoryBytes), 0);
     }
     let (mut input, mut restored) =
         Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
-    let mut copy = done(Environments::read_snapshot(
+    let mut copy = done(Environments::read_mapped_snapshot(
         &host,
         &mut restored,
         &mut input,
         |_| true,
+        |_, id| Ok(id == target),
+        |_| false,
         |id| id == target,
     ))
     .unwrap();
@@ -282,12 +293,12 @@ fn shadowing_and_capture() {
         .unwrap();
     env.initialize(&host, &mut budget, outer, Value::Number(1.0))
         .unwrap();
-    let capture = env.nest(GLOBAL).unwrap();
+    let capture = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
     assert_eq!(env.own(&host, &mut budget, capture, X), Ok(None));
     assert_eq!(env.resolve(&host, &mut budget, capture, X), Ok(Some(outer)));
 
     done(env.reserve(&host, &mut budget, 2)).unwrap();
-    let block = env.nest(capture).unwrap();
+    let block = env.nest_checked(&host, &mut budget, capture).unwrap();
     let local = env
         .create(&host, &mut budget, block, X, BindingKind::Immutable)
         .unwrap();
@@ -351,8 +362,8 @@ fn live_imports() {
     let mut budget = Budget::new(&Policy::default());
     let mut env = Environments::new();
     done(env.reserve(&host, &mut budget, 4)).unwrap();
-    let a = env.nest(GLOBAL).unwrap();
-    let b = env.nest(GLOBAL).unwrap();
+    let a = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    let b = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
     let target = env
         .create(&host, &mut budget, a, X, BindingKind::Mutable)
         .unwrap();
@@ -479,7 +490,7 @@ fn growth_counts_peak_bytes() {
         let mut budget = Budget::new(&policy);
         let mut env = Environments::new();
         done(env.reserve(&host, &mut budget, 1)).unwrap();
-        let child = env.nest(GLOBAL).unwrap();
+        let child = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
         let growth = done(env.reserve(&host, &mut budget, 1));
         if limit < 3 * width {
             assert_eq!(growth, Err(Fault::Exhausted(Resource::MemoryBytes)));
@@ -505,7 +516,7 @@ fn deep_empty_scopes() {
     done(env.reserve(&host, &mut budget, depth)).unwrap();
     let mut scope = GLOBAL;
     for _ in 0..depth {
-        scope = env.nest(scope).unwrap();
+        scope = env.nest_checked(&host, &mut budget, scope).unwrap();
     }
     assert_eq!(env.resolve(&host, &mut budget, scope, X), Ok(None));
     assert_eq!(budget.used(Resource::Fuel), depth + 1);
@@ -523,7 +534,7 @@ fn loop_scope() {
     let mut budget = Budget::new(&Policy::default());
     let mut env = Environments::new();
     done(env.reserve(&host, &mut budget, 3)).unwrap();
-    let first = env.nest(GLOBAL).unwrap();
+    let first = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
     {
         let mut group = env.declarations(first).unwrap();
         group
@@ -564,15 +575,33 @@ fn function_scope() {
     let mut env = Environments::new();
     done(env.reserve(&host, &mut budget, 3)).unwrap();
     let target = Some(value::ObjectId::new(42));
-    let base = env.nest_function(GLOBAL, Value::Undefined, target).unwrap();
-    let arrow = env.nest(base).unwrap();
-    let nested = env.nest_function(arrow, Value::Null, None).unwrap();
+    let base = env
+        .nest_callee(
+            &host,
+            &mut budget,
+            GLOBAL,
+            ObjectId::new(42),
+            Value::Undefined,
+            target,
+        )
+        .unwrap();
+    let arrow = env.nest_checked(&host, &mut budget, base).unwrap();
+    let nested = env
+        .nest_callee(
+            &host,
+            &mut budget,
+            arrow,
+            ObjectId::new(17),
+            Value::Null,
+            None,
+        )
+        .unwrap();
     assert_eq!(env.this(&host, &mut budget, GLOBAL), Ok(None));
     assert_eq!(
         env.this(&host, &mut budget, arrow),
         Ok(Some(environment::FunctionBinding {
             this: Value::Undefined,
-            callee: None,
+            callee: Some(ObjectId::new(42)),
             new_target: target
         }))
     );
@@ -580,7 +609,7 @@ fn function_scope() {
         env.this(&host, &mut budget, nested),
         Ok(Some(environment::FunctionBinding {
             this: Value::Null,
-            callee: None,
+            callee: Some(ObjectId::new(17)),
             new_target: None
         }))
     );
@@ -595,7 +624,7 @@ fn grouped_growth() {
         let mut budget = Budget::new(&policy);
         let mut env = Environments::new();
         done(env.reserve(&host, &mut budget, 1)).unwrap();
-        let id = env.nest(GLOBAL).unwrap();
+        let id = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
         let bytes = size_of::<EnvironmentSlot>();
         assert_eq!(
             done(env.reserve_with(&host, &mut budget, 1, async |meter| {
@@ -618,7 +647,10 @@ fn grouped_growth() {
         }
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
         assert_eq!(budget.used(Resource::Fuel), 2);
-        assert_eq!(env.nest(id), Err(Fault::Capacity));
+        assert_eq!(
+            env.nest_checked(&host, &mut budget, id),
+            Err(Fault::Capacity)
+        );
         done(env.reserve(&host, &mut budget, 1)).unwrap();
         assert_eq!(budget.used(Resource::MemoryBytes), 2 * bytes);
         assert_eq!(env.outer(id), Ok(Some(GLOBAL)));
@@ -634,13 +666,22 @@ fn body_parameter_overlap() {
         let mut budget = Budget::new(&Policy::default());
         let mut env = Environments::new();
         done(env.reserve(&host, &mut budget, 5)).unwrap();
-        let params = env.nest_function(GLOBAL, Value::Null, None).unwrap();
+        let params = env
+            .nest_callee(
+                &host,
+                &mut budget,
+                GLOBAL,
+                ObjectId::new(1),
+                Value::Null,
+                None,
+            )
+            .unwrap();
         let param = env
             .create(&host, &mut budget, params, X, BindingKind::Mutable)
             .unwrap();
         env.initialize(&host, &mut budget, param, Value::Number(1.0))
             .unwrap();
-        let body = env.nest(params).unwrap();
+        let body = env.nest_checked(&host, &mut budget, params).unwrap();
         let mut batch = env.declarations(body).unwrap();
         for name in [X, Y, X, Y] {
             batch.body_var(&host, &mut budget, name, copy).unwrap();
@@ -690,7 +731,7 @@ fn parameter_mapping_is_atomic() {
         let x = env
             .create(&host, &mut budget, base, X, BindingKind::Mutable)
             .unwrap();
-        let child = env.nest(base).unwrap();
+        let child = env.nest_checked(&host, &mut budget, base).unwrap();
         let nested = env
             .create(&host, &mut budget, child, X, BindingKind::Mutable)
             .unwrap();
@@ -814,7 +855,7 @@ fn cancellation_at_publication() {
             let mut budget = Budget::new(&policy);
             let mut env = Environments::new();
             done(env.reserve(&host, &mut budget, 5)).unwrap();
-            let block = env.nest(GLOBAL).unwrap();
+            let block = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
             let id = env
                 .create(&host, &mut budget, block, X, BindingKind::Mutable)
                 .unwrap();
@@ -865,9 +906,18 @@ fn grouped_eval_scopes() {
             let mut budget = Budget::new(&policy);
             let mut env = Environments::new();
             done(env.reserve(&host, &mut budget, 6)).unwrap();
-            let caller = env.nest_function(GLOBAL, Value::Null, None).unwrap();
-            let block = env.nest(caller).unwrap();
-            let nested = env.nest(block).unwrap();
+            let caller = env
+                .nest_callee(
+                    &host,
+                    &mut budget,
+                    GLOBAL,
+                    ObjectId::new(1),
+                    Value::Null,
+                    None,
+                )
+                .unwrap();
+            let block = env.nest_checked(&host, &mut budget, caller).unwrap();
+            let nested = env.nest_checked(&host, &mut budget, block).unwrap();
             assert!(matches!(
                 env.eval_declarations(&host, &mut budget, nested, GLOBAL),
                 Err(Fault::InvalidState)
@@ -923,8 +973,8 @@ fn snapshot_of_deleted_eval_bindings() {
     let mut budget = Budget::new(&policy);
     let mut env = Environments::new();
     done(env.reserve(&host, &mut budget, 6)).unwrap();
-    let outer = env.nest_function(GLOBAL, Value::Null, None).unwrap();
-    let child = env.nest(outer).unwrap();
+    let outer = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    let child = env.nest_checked(&host, &mut budget, outer).unwrap();
     let create = |env: &mut Environments<TestHost>, meter: &mut Budget| {
         let mut group = env.eval_declarations(&host, meter, child, outer).unwrap();
         let id = group
@@ -1098,6 +1148,47 @@ fn cancelled_scope_creation() {
             };
             assert_eq!(result, Err(Fault::Cancelled));
             assert_eq!(env.environment(1), Err(Fault::InvalidState));
+        }
+    }
+}
+
+/// A module scope has no callee and a fixed undefined receiver.
+#[test]
+fn reject_impossible_module_scope() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let mut env = Environments::new();
+    let mut budget = Budget::new(&policy);
+    done(env.reserve(&host, &mut budget, 2)).unwrap();
+    env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    let module = env.nest_module(&host, &mut budget).unwrap();
+    let mut data = Tape::default();
+    let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+    env.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    for change in [Some((7, Atom::U32(1))), Some((9, Atom::U8(1))), None] {
+        let mut tape = data.clone();
+        if let Some((pos, atom)) = change {
+            tape.0[pos] = atom;
+        }
+        let (mut input, mut staged) =
+            Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+        let result = done(Environments::read_snapshot(
+            &host,
+            &mut staged,
+            &mut input,
+            |_| true,
+            |_| true,
+        ));
+        if change.is_some() {
+            assert!(matches!(result, Err(SnapshotError::Invalid)));
+            assert_eq!(staged.used(Resource::MemoryBytes), 0);
+        } else {
+            let restored = result.unwrap();
+            input.finish().unwrap();
+            let receiver = restored.this(&host, &mut staged, module).unwrap().unwrap();
+            assert_eq!(receiver.callee, None);
+            assert_eq!(receiver.this, Value::Undefined);
         }
     }
 }

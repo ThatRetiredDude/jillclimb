@@ -101,34 +101,13 @@ impl<H: EnvironmentHost> Environments<H> {
         Ok(())
     }
 
-    pub fn nest(&mut self, outer: EnvironmentId) -> Result<EnvironmentId, Fault<H::Error>> {
-        self.push_scope(outer, ScopeKind::Lexical, || Ok(()))
-    }
-
-    pub fn nest_function(
-        &mut self,
-        outer: EnvironmentId,
-        this: Value,
-        new_target: Option<ObjectId>,
-    ) -> Result<EnvironmentId, Fault<H::Error>> {
-        self.push_scope(
-            outer,
-            ScopeKind::Function(FunctionBinding {
-                this,
-                new_target,
-                callee: None,
-            }),
-            || Ok(()),
-        )
-    }
-
     pub fn nest_checked(
         &mut self,
         host: &H,
         budget: &mut Budget,
         outer: EnvironmentId,
     ) -> Result<EnvironmentId, Fault<H::Error>> {
-        self.push_scope(outer, ScopeKind::Lexical, || budget.check(host))
+        self.push_scope(host, budget, outer, ScopeKind::Lexical)
     }
 
     pub fn nest_callee(
@@ -145,7 +124,7 @@ impl<H: EnvironmentHost> Environments<H> {
             this,
             new_target,
         };
-        self.push_scope(outer, ScopeKind::Function(binding), || budget.check(host))
+        self.push_scope(host, budget, outer, ScopeKind::Function(binding))
     }
 
     pub fn nest_module(
@@ -158,9 +137,12 @@ impl<H: EnvironmentHost> Environments<H> {
             this: Value::Undefined,
             new_target: None,
         };
-        self.push_scope(EnvironmentId::GLOBAL, ScopeKind::Function(binding), || {
-            budget.check(host)
-        })
+        self.push_scope(
+            host,
+            budget,
+            EnvironmentId::GLOBAL,
+            ScopeKind::Function(binding),
+        )
     }
 
     pub fn nest_with(
@@ -170,7 +152,7 @@ impl<H: EnvironmentHost> Environments<H> {
         outer: EnvironmentId,
         object: ObjectId,
     ) -> Result<EnvironmentId, Fault<H::Error>> {
-        self.push_scope(outer, ScopeKind::With(object), || budget.check(host))
+        self.push_scope(host, budget, outer, ScopeKind::With(object))
     }
 
     pub fn with_object(&self, id: EnvironmentId) -> Result<Option<ObjectId>, Fault<H::Error>> {
@@ -182,17 +164,19 @@ impl<H: EnvironmentHost> Environments<H> {
 
     fn push_scope(
         &mut self,
+        host: &H,
+        budget: &mut Budget,
         outer: EnvironmentId,
         kind: ScopeKind,
-        check: impl FnOnce() -> Result<(), Fault<H::Error>>,
     ) -> Result<EnvironmentId, Fault<H::Error>> {
+        budget.check(host)?;
         self.scope(outer)?;
         let (index, len) = self.stage(Record::Scope(Scope {
             outer: Some(outer),
             kind,
             head: None,
         }))?;
-        check()?;
+        budget.check(host)?;
         self.len = len;
         Ok(EnvironmentId(index.get()))
     }
@@ -764,7 +748,18 @@ impl<H: EnvironmentHost> Environments<H> {
             if matches!(tag, 0 | 7 | 8) {
                 let kind =
                     ScopeKind::read(tag, input, &valid_value, &is_constructor, &is_function)?;
-                env.push_scope(parent, kind, || guard.check(host))?;
+                if let ScopeKind::Function(FunctionBinding {
+                    callee: None,
+                    this,
+                    new_target,
+                }) = kind
+                    && (parent != EnvironmentId::GLOBAL
+                        || this != Value::Undefined
+                        || new_target.is_some())
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+                env.push_scope(host, &mut guard, parent, kind)?;
                 continue;
             }
             if env.with_object(parent)?.is_some() {
