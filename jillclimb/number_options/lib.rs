@@ -298,7 +298,10 @@ impl Builder {
                 Key::RoundingMode
             }
             Key::RoundingMode => {
-                self.options.mode = r.choice()?;
+                if let Some(text) = r.text()? {
+                    let units = text.units(r.heap.strings()?)?;
+                    self.options.mode = RoundingMode::parse(units).ok_or(ErrorKind::Range)?;
+                }
                 Key::Priority
             }
             Key::Priority => {
@@ -653,18 +656,6 @@ impl Name for Precision {
     }
 }
 
-choices!(
-    RoundingMode,
-    Ceil = "ceil",
-    Floor = "floor",
-    Expand = "expand",
-    Trunc = "trunc",
-    HalfCeil = "halfCeil",
-    HalfFloor = "halfFloor",
-    HalfExpand = "halfExpand",
-    HalfTrunc = "halfTrunc",
-    HalfEven = "halfEven",
-);
 choices!(
     Sign,
     Auto = "auto",
