@@ -7,7 +7,7 @@ use core::cmp::Ordering;
 use core::fmt::Write;
 use core::pin::pin;
 
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::{Text, to_boolean};
 use collator_style::{CaseFirst, Collation, Options, Sensitivity, Usage};
 use heap::{Heap, HeapHost, ObjectKind};
@@ -16,7 +16,6 @@ use intl_record::{Data, Size};
 use intrinsic::{Builtin, CollatorMethod, Intrinsic, StringMethod};
 use language_tag::{Keyword, LanguageTag, is_well_formed_type};
 use policy::{Budget, Fault, Resource};
-use to_object::{Prototype, prototype, prototype_value};
 use utf16::Writer;
 use value::{ObjectId, StringId, Value};
 
@@ -38,7 +37,7 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Prototype,
+    Prototype(ObjectId),
     Strings(Comparison, Option<Value>, intl_option::Resume),
     Locales(Target, locale_request::Resume),
     Options(Request, intl_option::Resume),
@@ -469,16 +468,21 @@ where
             } else {
                 context.heap.intrinsic(Intrinsic::Collator)?
             };
-            match prototype(host, context.budget, context.heap, target, PROTOTYPE)? {
-                Prototype::Ready(proto) => {
+            let step = pin!(constructor_prototype::begin(
+                host,
+                context.budget,
+                context.heap,
+                target,
+                PROTOTYPE
+            ))
+            .await?;
+            match step {
+                constructor_prototype::Step::Ready(proto) => {
                     pin!(context.select(Target::Construct(proto), None)).await
                 }
-                Prototype::Getter(callee) => Ok(CallStep::Call {
-                    callee,
-                    receiver: Value::Object(target),
-                    args: Arguments::None,
-                    resume: Resume(Phase::Prototype),
-                }),
+                constructor_prototype::Step::Invoke(step) => {
+                    Ok(step.map_resume(|()| Resume(Phase::Prototype(target))))
+                }
             }
         }
         // The shared Intl list operation owns this method's guest work window.
@@ -555,8 +559,18 @@ where
         call,
     };
     match next.0 {
-        Phase::Prototype => {
-            let proto = prototype_value(context.heap, value, PROTOTYPE)?;
+        Phase::Prototype(target) => {
+            let Some(proto) = constructor_prototype::finish(
+                host,
+                context.budget,
+                context.heap,
+                target,
+                value,
+                PROTOTYPE,
+            )?
+            else {
+                return Ok(TYPE);
+            };
             pin!(context.select(Target::Construct(proto), None)).await
         }
         Phase::Strings(mode, first, next) => {

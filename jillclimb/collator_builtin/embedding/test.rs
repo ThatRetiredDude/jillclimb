@@ -150,6 +150,38 @@ fn options_receiver() {
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
 
+/// A prototype trap can revoke the new target. A primitive result requires
+/// a realm lookup and fails before options, while an object result succeeds.
+#[test]
+fn revoked_new_target() {
+    let policy = Policy::default();
+    let source = r"
+        let seen = '';
+        const proto = Object.create(Intl.Collator.prototype);
+        const a = Proxy.revocable(function () {}, { get(t, k, receiver) {
+            if (k !== 'prototype' || receiver !== a.proxy) throw 1;
+            seen += 'a';
+            a.revoke();
+            return proto;
+        } });
+        const settings = { get numeric() { seen += 'n'; return 1n; } };
+        const c = Reflect.construct(Intl.Collator, ['en', settings], a.proxy);
+        const b = Proxy.revocable(function () {}, { get(t, k) {
+            seen += 'b';
+            b.revoke();
+            return null;
+        } });
+        let failed = false;
+        try { Reflect.construct(Intl.Collator, ['en', settings], b.proxy); }
+        catch (error) { failed = error instanceof TypeError; }
+        failed && seen === 'anb' && Object.getPrototypeOf(c) === proto &&
+            c.compare(9007199254740993n, 9007199254740992n) > 0;
+    ";
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
 /// Wrong brands, malformed options and abrupt conversions raise guest
 /// errors. The complete locale list must be checked before any options.
 #[test]
