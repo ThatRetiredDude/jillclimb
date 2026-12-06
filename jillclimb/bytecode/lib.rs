@@ -18,6 +18,7 @@ pub use records::{
     Register, Target, Text, UnaryOp,
 };
 pub use sections::{CompileOptions, Goal, Layout, Sections};
+pub use validation::accepts_private_method;
 
 /// Compatibility version of the typed instruction set and cache metadata.
 /// Bump for incompatible changes, including changes in opcode semantics.

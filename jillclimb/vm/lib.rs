@@ -20,7 +20,7 @@ use extension::{ExtensionHost, ExtensionId, HostBinding};
 use frames::{Arguments, Stack, View};
 use functions::Invocation;
 use handler::Handler;
-use heap::{Heap, ObjectKind, PrivateBinding, ProxyKind};
+use heap::{Heap, ObjectKind, ProxyKind};
 use intrinsic::{Builtin, JsonMethod};
 use jobs::{JobHost, Jobs};
 use lexical::Bindings;
@@ -986,14 +986,8 @@ impl<H: Runtime> State<H> {
             for index in 0..heap.slot_count()? {
                 input.work(1)?;
                 if let Some(binding) = heap.private_at(index)? {
-                    // TODO(anp) Validate method and accessor roles together
-                    // with the corresponding class definitions.
-                    let PrivateBinding::Field(name) = binding else {
-                        return Err(SnapshotError::Invalid);
-                    };
-                    self.environments
-                        .check_private(name)
-                        .map_err(|_| SnapshotError::Invalid)?;
+                    vm_private::check_binding(binding, heap, &self.environments, programs)
+                        .map_err(SnapshotError::link)?;
                 }
                 let kind = heap.object_at(index)?;
                 if kind.is_some_and(activation_snapshot::parked) {
@@ -1058,7 +1052,7 @@ impl<H: Runtime> State<H> {
                     }
                     self.environments
                         .environment(environment)
-                        .map_err(|_| SnapshotError::Invalid)?;
+                        .map_err(SnapshotError::link)?;
                 }
             }
             if unclaimed != 0 {

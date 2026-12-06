@@ -5,16 +5,19 @@
 use core::convert::Infallible;
 use core::pin::pin;
 
-use bytecode::{ConstantId, FunctionId, PrivateMethodKind, Program, Register};
+use bytecode::{
+    ConstantId, Function, FunctionId, MethodKind, PrivateMethodKind, Program, Register,
+};
 use call::{Arguments, ErrorKind, Source};
 use cursor::Cursor;
-use environment::EnvironmentHost;
+use environment::{EnvironmentHost, EnvironmentId, Environments};
 use functions::{Closure, Invocation};
-use heap::{HeapHost, ObjectKind, PrivateElement, PrivateSet};
+use heap::{Heap, HeapHost, ObjectKind, PrivateBinding, PrivateElement, PrivateSet};
 use lexical::Bindings;
 use method::Definition;
 use policy::Fault;
-use value::{ObjectId, Value};
+use programs::{CodeId, ProgramHost, Programs};
+use value::{ObjectId, PrivateId, StringId, Value};
 use vm_flow::{Input, Step};
 
 pub enum Private {
@@ -50,37 +53,22 @@ impl Private {
         let heap = &mut *bindings.heap;
         Ok(match self {
             Self::Define(function, kind) => {
-                let code = context.code.ok_or(Fault::InvalidState)?;
-                let (owner, spelling) = bindings.env.check_private(id)?;
-                let ObjectKind::Function {
-                    program: retained,
-                    environment,
-                    function: class,
-                    home: Some(_),
-                } = heap.kind(object)?
-                else {
-                    return Err(Fault::InvalidState);
-                };
-                let constructor = program
-                    .function(FunctionId(class))
-                    .ok_or(Fault::InvalidState)?;
-                if !constructor.kind.is_class()
-                    || retained != code.0
-                    || owner != context.current
-                    || environment != owner.index()
-                {
+                let class = Class::declaring(heap, bindings.env, object, id)?;
+                if Some(class.code) != context.code || class.scope != context.current {
                     return Err(Fault::InvalidState);
                 }
-                let meta = program.function(function).ok_or(Fault::InvalidState)?;
+                let meta = class
+                    .method(program, function, kind.method_kind())
+                    .ok_or(Fault::InvalidState)?;
                 let closure = Closure {
-                    code,
+                    code: class.code,
                     function,
-                    environment: owner,
+                    environment: class.scope,
                 };
                 let definition = Definition::Private {
                     class: object,
                     id,
-                    spelling,
+                    spelling: class.spelling,
                     kind,
                 };
                 if pin!(definition.install(host, budget, heap, closure, meta)).await? {
@@ -120,6 +108,107 @@ impl Private {
                 Step::Write(dst, Value::Boolean(found))
             }
         })
+    }
+}
+
+struct Class {
+    code: CodeId,
+    constructor: FunctionId,
+    scope: EnvironmentId,
+    spelling: StringId,
+}
+
+impl Class {
+    fn declaring<H>(
+        heap: &Heap<H>,
+        env: &Environments<H>,
+        class: ObjectId,
+        id: PrivateId,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentHost,
+    {
+        let (scope, spelling) = env.check_private(id)?;
+        let ObjectKind::Function {
+            program,
+            function,
+            environment,
+            home: Some(_),
+        } = heap.kind(class)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        if environment != scope.index() {
+            return Err(Fault::InvalidState);
+        }
+        Ok(Self {
+            code: CodeId(program),
+            constructor: FunctionId(function),
+            scope,
+            spelling,
+        })
+    }
+
+    fn method<B>(&self, program: &Program<B>, id: FunctionId, kind: MethodKind) -> Option<Function>
+    where
+        B: AsRef<[u8]>,
+    {
+        let meta = program.function(id)?;
+        if !program.function(self.constructor)?.kind.is_class()
+            || !bytecode::accepts_private_method(kind, meta)
+        {
+            return None;
+        }
+        Some(meta)
+    }
+}
+
+/// The provisional heap verifies the home, code and capture of each
+/// closure and the complete group of earlier definitions behind each
+/// installed brand. Check external identities and code roles before use.
+pub fn check_binding<H>(
+    binding: PrivateBinding,
+    heap: &Heap<H>,
+    env: &Environments<H>,
+    programs: &Programs<H>,
+) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost + EnvironmentHost + ProgramHost,
+{
+    let (class, element) = match binding {
+        PrivateBinding::Field(name) | PrivateBinding::Instance(name) => {
+            env.check_private(name)?;
+            return Ok(());
+        }
+        PrivateBinding::Method {
+            name,
+            class,
+            element,
+            ..
+        } => (Class::declaring(heap, env, class, name)?, element),
+    };
+    let code = programs.get(class.code).ok_or(Fault::InvalidState)?;
+    let check = |id, role| {
+        let ObjectKind::Function { function, .. } = heap.kind(id)? else {
+            return Err(Fault::InvalidState);
+        };
+        class
+            .method(code, FunctionId(function), role)
+            .ok_or(Fault::InvalidState)?;
+        Ok(())
+    };
+    match element {
+        PrivateElement::Method(id) => check(id, MethodKind::ClassMethod),
+        PrivateElement::Accessor { get, set } => {
+            if let Some(id) = get {
+                check(id, MethodKind::ClassGetter)?;
+            }
+            if let Some(id) = set {
+                check(id, MethodKind::ClassSetter)?;
+            }
+            Ok(())
+        }
+        PrivateElement::Field(_) => Err(Fault::InvalidState),
     }
 }
 

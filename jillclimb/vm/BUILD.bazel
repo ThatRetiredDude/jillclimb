@@ -44,6 +44,7 @@ interpreter_library(
         "//jillclimb/vm_forward",
         "//jillclimb/vm_function",
         "//jillclimb/vm_generator",
+        "//jillclimb/vm_private",
         "//jillclimb/vm_step",
     ],
 )

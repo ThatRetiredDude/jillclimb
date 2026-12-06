@@ -370,6 +370,18 @@ pub enum SnapshotError<E, C> {
     Codec(C),
 }
 
+impl<E, C> SnapshotError<E, C> {
+    /// Invalid links in an image are input errors. Storage and policy
+    /// failures while checking those links retain their original types.
+    pub fn link(fault: Fault<E>) -> Self {
+        if matches!(fault, Fault::InvalidState) {
+            Self::Invalid
+        } else {
+            Self::Fault(fault)
+        }
+    }
+}
+
 impl<E, C> From<Fault<E>> for SnapshotError<E, C> {
     fn from(fault: Fault<E>) -> Self {
         Self::Fault(fault)

@@ -325,9 +325,9 @@ impl Verifier<'_> {
             } => {
                 register(class)
                     && self.private_name(name)
-                    && self.function(function).is_some_and(|body| {
-                        body.name.is_none() && accepts_method(kind.method_kind(), body)
-                    })
+                    && self
+                        .function(function)
+                        .is_some_and(|body| accepts_private_method(kind.method_kind(), body))
             }
             Instruction::Unary { dst, src, .. }
             | Instruction::ToString { dst, src }
@@ -788,6 +788,16 @@ fn valid_span(function: Function, source: &[u8]) -> bool {
     function.source_start <= function.source_end
         && boundary(function.source_start)
         && boundary(function.source_end)
+}
+
+/// Bytecode and a restored private definition must agree on anonymity,
+/// strictness, function kind and accessor arity.
+pub fn accepts_private_method(kind: MethodKind, function: Function) -> bool {
+    matches!(
+        kind,
+        MethodKind::ClassMethod | MethodKind::ClassGetter | MethodKind::ClassSetter
+    ) && function.name.is_none()
+        && accepts_method(kind, function)
 }
 
 fn accepts_method(kind: MethodKind, function: Function) -> bool {

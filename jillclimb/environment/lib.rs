@@ -989,9 +989,7 @@ impl<H: EnvironmentHost> Environments<H> {
         let mut largest_parameter = 0;
         for _ in 0..len {
             let tag = input.u8()?;
-            let parent = env
-                .environment(input.u32()?)
-                .map_err(|_| SnapshotError::Invalid)?;
+            let parent = env.environment(input.u32()?).map_err(SnapshotError::link)?;
             if matches!(tag, 0 | 7 | 8 | 10) {
                 let kind = ScopeKind::read(tag, input, &valid_value, &is_constructor)?;
                 if let ScopeKind::Function(binding) = kind {
