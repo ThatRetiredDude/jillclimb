@@ -459,7 +459,7 @@ builtins! {
         }
         BigIntPrototype {
             703 ToLocaleString(0, "toLocaleString");
-            704 ToString(1, "toString");
+            704 ToString(0, "toString");
             705 ValueOf(0, "valueOf");
         }
     }

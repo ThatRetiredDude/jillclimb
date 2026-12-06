@@ -2,7 +2,7 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use intrinsic::{Builtin, Intrinsic, Role, WellKnownSymbol};
+use intrinsic::{BigIntMethod, Builtin, Intrinsic, NumberMethod, Role, WellKnownSymbol};
 
 /// The original-object table can be populated without recursion or forward links.
 #[test]
@@ -61,4 +61,17 @@ fn snapshot_tokens() {
         assert_eq!(Builtin::from_id(builtin.id()), Some(builtin));
     }
     assert_eq!(Builtin::from_id(u32::MAX), None);
+}
+
+/// The optional radix counts toward the function length for Number only.
+#[test]
+fn radix_method_lengths() {
+    assert_eq!(
+        Builtin::BigInt(BigIntMethod::ToString).definition().length,
+        0
+    );
+    assert_eq!(
+        Builtin::Number(NumberMethod::ToString).definition().length,
+        1
+    );
 }
