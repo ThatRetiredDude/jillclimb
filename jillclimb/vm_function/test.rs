@@ -11,7 +11,7 @@ fn expect(source: &str) {
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy))
         .unwrap_or_else(|e| panic!("{source}: {e}"));
-    for _ in 0..2 {
+    for policy in [policy, Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         let value = run(realm.execute(&program)).unwrap_or_else(|e| panic!("{source}: {e}"));
         assert_eq!(value, Value::Boolean(true), "{source}");
@@ -186,4 +186,81 @@ fn nested_instances() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Distinct evaluations of an anonymous class never share private brands.
+/// Neither a string nor the same property on the prototype grants access.
+#[test]
+fn separate_private_brands() {
+    expect(
+        r"let make=key=>class {
+            #\u0078=key;
+            ['#x']='public';
+            static has(o){return #x in o}
+            read(o=this){return o.#x}
+            increment(){return ++this.#x}
+        };
+        let A=make(1), B=make(10), a=new A, b=new B;
+        let wrong=0;
+        try { a.read(b) } catch(e){ if(e.name==='TypeError') wrong++ }
+        try { A.has(1) } catch(e){ if(e.name==='TypeError') wrong++ }
+        wrong===2 && a.increment()===2 && a.read()===2 && b.read()===10 &&
+          A.has(a) && !A.has(b) && B.has(b) && !B.has(a) &&
+          !A.has(Object.create(a)) && !A.has({'#x':1}) && a['#x']==='public'",
+    );
+}
+
+/// Private static fields are absent until their initializer completes.
+/// Inferred private names include the hash and exist before class static code.
+#[test]
+fn static_private_order() {
+    expect(
+        r"class C {
+            static before = #empty in this;
+            static #empty;
+            static #self = #self in this;
+            static #Inner = class { static seen=this.name };
+            #\u{1d49c}=()=>this;
+            name(){return this.#\u{1d49c}.name}
+            static check(){return !this.before && this.#empty===undefined &&
+                (#empty in this) && !this.#self && this.#Inner.seen==='#Inner' }
+        }
+        C.check() && (new C).name()==='#\u{1d49c}' && !('#empty' in C)",
+    );
+}
+
+/// A nested class can capture an outer brand, and a private declaration in
+/// a nested class shadows that brand from the first computed key onward.
+#[test]
+fn nested_private_scopes() {
+    expect(
+        r"class Outer {
+            #x=12;
+            capture(){return class { read=o=>o.#x }}
+            shadow(){return class {
+                [#x in this ? 'outer':'inner']=1;
+                #x=23;
+                read(){return this.#x}
+            }}
+        }
+        let o=new Outer, A=o.capture(), B=o.shadow(), b=new B;
+        (new A).read(o)===12 && b.inner===1 && b.read()===23",
+    );
+}
+
+/// A failed field initializer leaves only earlier private elements present.
+/// Ordinary non-extensibility does not block the addition of private elements.
+#[test]
+fn partial_private_instance() {
+    expect(
+        r"let saved, caught=false;
+        class C {
+            #x=(saved=this, Object.preventExtensions(this), 1);
+            #y=this.#later;
+            #later=3;
+            static check(o){return (#x in o) && o.#x===1 && !(#y in o) && !(#later in o)}
+        }
+        try { new C } catch(e){ caught=e.name==='TypeError' }
+        caught && C.check(saved) && !('#x' in saved)",
+    );
 }
