@@ -41,6 +41,11 @@ where
         };
         return pass.load(dst, Constant::Number(value));
     }
+    if node.kind == Kind::BigInt {
+        let constant = pass.bigint(token)?;
+        pass.emit(Instruction::LoadConstant { dst, constant })?;
+        return Ok(());
+    }
     if node.kind == Kind::RegExp {
         let (pattern, flags) = token
             .strip_prefix('/')

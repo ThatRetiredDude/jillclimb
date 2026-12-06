@@ -3,8 +3,8 @@
 #![no_std]
 
 use bytecode::{
-    Builder, CodeHost, Constant, ConstantId, Function, FunctionId, Instruction, Layout, Register,
-    Sections, Target, Text,
+    Builder, CodeHost, Constant, ConstantId, Function, FunctionId, Instruction, Layout, Limbs,
+    Register, Sections, Target, Text,
 };
 use policy::{Budget, Fault, Resource};
 use syntax::{Id, Kind, Node};
@@ -319,6 +319,32 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         let constant = self.constant(value)?;
         self.emit(Instruction::LoadConstant { dst, constant })?;
         Ok(())
+    }
+
+    /// Decode directly into the bytecode pool. Each limb occupies two units.
+    /// The sizing pass reserves a bound, and only emission converts digits.
+    pub fn bigint(&mut self, token: &str) -> Result<ConstantId, Fault<H::Error>> {
+        let capacity = u32::try_from(bigint_convert::parse_capacity(token.len()))
+            .map_err(|_| Fault::Overflow)?;
+        let start = self.sections.text_units;
+        let units = capacity.checked_mul(2).ok_or(Fault::Overflow)?;
+        self.sections.text_units = start.checked_add(units).ok_or(Fault::Overflow)?;
+        let limbs = if let Some(builder) = &mut self.builder {
+            let host = self.host;
+            builder.limbs(host, self.budget, capacity, |bytes, budget| {
+                let mut tick = || budget.charge(host, Resource::CompileWork, 1);
+                match bigint_convert::encode_literal(token.as_bytes(), bytes, &mut tick) {
+                    Ok(len) => Ok(len),
+                    Err(bigint::Error::Interrupted(error)) => Err(error),
+                    Err(bigint::Error::SizeOverflow) => Err(Fault::Overflow),
+                    Err(bigint::Error::Capacity) => Err(Fault::Capacity),
+                    Err(_) => Err(Fault::InvalidState),
+                }
+            })?
+        } else {
+            Limbs { start, len: 0 }
+        };
+        self.constant(Constant::BigInt(limbs))
     }
 }
 

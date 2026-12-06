@@ -399,6 +399,67 @@ fn nested_statement_jumps() {
     );
 }
 
+/// Adjacent strings and `BigInt` constants share the pool without exposing
+/// padding as digits. All compile-work cutoffs release the provisional image.
+#[test]
+fn bigint_pool() {
+    let source = "'a'; 0x0123_4567_89ab_cdefn; 0n; 'b'";
+    let mut nodes = Vec::new();
+    let mut statements = Vec::new();
+    for (kind, token) in [
+        (Kind::String, "'a'"),
+        (Kind::BigInt, "0x0123_4567_89ab_cdefn"),
+        (Kind::BigInt, "0n"),
+        (Kind::String, "'b'"),
+    ] {
+        let value = append(&mut nodes, source, kind, token, &[]);
+        statements.push(append(
+            &mut nodes,
+            source,
+            Kind::ExpressionStatement,
+            "",
+            &[value],
+        ));
+    }
+    append(&mut nodes, source, Kind::Script, "", &statements);
+    let host = Storage::default();
+    let options = CompileOptions::default();
+    let mut policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let Poll::Ready(Ok(program)) = poll(lower(&host, &mut budget, source, options, &nodes)) else {
+        panic!("lowering failed")
+    };
+    for (index, ch) in [(0, b'a'), (3, b'b')] {
+        let Some(Constant::String(text)) = program.constant(ConstantId(index)) else {
+            panic!("missing string")
+        };
+        assert_eq!(
+            program.text(text).unwrap().collect::<Vec<_>>(),
+            [u16::from(ch)]
+        );
+    }
+    let Some(Constant::BigInt(wide)) = program.constant(ConstantId(1)) else {
+        panic!("missing wide integer")
+    };
+    assert_eq!(
+        program.limbs(wide).unwrap().collect::<Vec<_>>(),
+        [0x89ab_cdef, 0x0123_4567]
+    );
+    let Some(Constant::BigInt(zero)) = program.constant(ConstantId(2)) else {
+        panic!("missing zero")
+    };
+    assert_eq!(program.limbs(zero).unwrap().len(), 0);
+    for work in 0..budget.used(Resource::CompileWork) {
+        policy.set(Resource::CompileWork, Limit::Finite(work));
+        let mut budget = Budget::new(&policy);
+        assert!(matches!(
+            poll(lower(&host, &mut budget, source, options, &nodes)),
+            Poll::Ready(Err(Fault::Exhausted(Resource::CompileWork)))
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
 /// Block lexicals enter an inner scope, while var bindings are created at
 /// script entry. Literal constants preserve isolated UTF-16 surrogates.
 #[test]

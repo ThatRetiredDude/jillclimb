@@ -5,6 +5,8 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/bigint",
+        "//jillclimb/bigint_convert",
         "//jillclimb/bytecode",
         "//jillclimb/lexer",
         "//jillclimb/literal",
