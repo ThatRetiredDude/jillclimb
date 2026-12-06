@@ -154,3 +154,66 @@ fn queued_integer_view_updates() {
         }
     }
 }
+
+/// After a snapshot, a queued closure and its replacers share the same
+/// iterator, byte storage and protected integer formatter.
+#[test]
+fn captured_replacement_effects() {
+    let setup = r#"
+        let matches = "012".matchAll(/(?<n>[0-9])/g);
+        matches.next();
+        let bytes = new ArrayBuffer(16);
+        let writer = new DataView(bytes);
+        let reader = new BigUint64Array(bytes);
+        let text;
+        BigInt.prototype.toString = function() { throw 7; };
+        Promise.resolve(18446744073709551616n).then(function(base) {
+            text = "xx".replaceAll("x", function(part, offset) {
+                let digit = matches.next().value.groups.n;
+                let value = base + BigInt(digit);
+                writer.setBigUint64(8 * offset, value, true);
+                return value;
+            });
+        });
+    "#;
+    let check = r#"
+        text === "1844674407370955161718446744073709551618"
+            && matches.next().done
+            && reader.at(0) === 1n && reader.at(1) === 2n
+    "#;
+    let limits = Policy::default();
+    let options = CompileOptions::default();
+    let setup = run(compile(&Local, setup, options, &limits)).unwrap();
+    let check = run(compile(&Local, check, options, &limits)).unwrap();
+    for policy in [limits, Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let live = Realm::new(&Local, &policy);
+            run(live.execute(&setup)).unwrap();
+            let mut image = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut image).unwrap();
+            let restored = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut image.input(),
+            ))
+            .unwrap();
+            for realm in [&live, &restored] {
+                assert!(run(realm.run_next_job()).unwrap());
+                assert!(!run(realm.run_next_job()).unwrap());
+                assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+            }
+            let mut left = Output::new(encoding);
+            let mut right = Output::new(encoding);
+            let before = live.snapshot(&mut left).unwrap();
+            let after = restored.snapshot(&mut right).unwrap();
+            assert_eq!(left.bytes(), right.bytes());
+            for &resource in Resource::ALL {
+                assert_eq!(
+                    before.budget().used(resource),
+                    after.budget().used(resource)
+                );
+            }
+        }
+    }
+}
