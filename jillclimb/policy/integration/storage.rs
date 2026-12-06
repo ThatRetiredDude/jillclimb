@@ -434,6 +434,39 @@ fn installation_storage() {
     }
 }
 
+/// Direct JSON parsing excludes host grants while suspended. Each
+/// interrupted reservation must release its storage under either preset.
+#[test]
+fn direct_json_storage() {
+    for (preset, policy) in presets() {
+        exercise(
+            preset,
+            "parse-json",
+            &["heap_slots", "string_units", "json_buffer"],
+            |host| {
+                let realm = Realm::new(host, &policy);
+                let busy = || {
+                    assert!(matches!(
+                        run(realm.install(None, "hooks", HostBinding::Object)),
+                        Err(ExecutionError::Busy)
+                    ));
+                };
+                let parse = realm.parse_json(br#"{"x":7,"nested":[null]}"#);
+                host.drive(parse, busy).map(|value| match value {
+                    Ok(Value::Object(id)) => {
+                        let key = [u16::from(b'x')];
+                        let prop = realm.inspect_ordinary(id, &key).unwrap().unwrap();
+                        assert_eq!(prop.value(), OwnValue::Data(Value::Number(7.0)));
+                        Ok(())
+                    }
+                    Err(ExecutionError::Fault(error)) => Err(error),
+                    other => panic!("{other:?}"),
+                })
+            },
+        );
+    }
+}
+
 /// A borrowed guest string or integer excludes all other readers and
 /// releases the realm when the callback returns.
 #[test]
