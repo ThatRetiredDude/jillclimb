@@ -457,3 +457,147 @@ fn auto_accessor_homes_after_restore() {
         ],
     );
 }
+
+/// References and keys are evaluated before reverse application. The inner
+/// binding, static fields and extra initializers all use the final class.
+#[test]
+fn class_decorator_order() {
+    expect(
+        "let log='', original;
+         let d={
+             get replace() {
+                 log+='g';
+                 return function(C, ctx) {
+                     if (this!==d || ctx.name!=='C' || ctx.kind!=='class') throw 1;
+                     original=C;
+                     log+='r';
+                     ctx.addInitializer(function(){ log+='z'; this.count++; });
+                     return class Wrapped extends C {};
+                 }
+             },
+             factory(n) {
+                 log+='f';
+                 return function(C, ctx) {
+                     'use strict';
+                     if(this!==undefined || n!==3 || ctx.name!=='C') throw 2;
+                     log+='d';
+                     ctx.addInitializer(function(){ log+='x'; this.count+=n; });
+                     ctx.addInitializer(function(){ if (arguments.length!==0) throw 3; log+='y'; });
+                 }
+             }
+         };
+         @d.replace @d.factory(3) class C extends (log+='h', Object) {
+             constructor() { super() }
+             [(log+='k','read')]() { return C }
+             static name() { throw 4 }
+             static count=(log+='s', 1);
+             static { if (this!==C) throw 5; log+='b'; }
+         }
+         log==='gfhkdrsbxyz' && C!==original && C.count===5 &&
+         !Object.hasOwn(original, 'count') && (new C).read()===C",
+    );
+}
+
+/// A private reference, a parenthesized property and a value-producing
+/// comma expression have distinct receivers and share the inferred key.
+#[test]
+fn class_decorator_references() {
+    expect(
+        "let key=Symbol('q'), log='';
+         class Outer {
+             static #dec(C, ctx) {
+                 log += this===Outer && ctx.name===key ? 'a' : '-';
+             }
+             static make() {
+                 let d={ m(C, ctx) { log+=this===d?'b':this===undefined?'c':'-'; } };
+                 return { [key]: @Outer.#dec @(d['m']) @(0, d.m) class {} };
+             }
+         }
+         let o=Outer.make(); log==='cba' && o[key].name==='[q]'",
+    );
+    expect(
+        "let expected;
+         function dec(C, ctx) {
+             'use strict';
+             if(this!==expected || ctx.name!=='Bound') throw 1;
+             return C;
+         }
+         let Bound={dec}; expected=Bound;
+         let C = @Bound.dec class Bound {};
+         C.name==='Bound' && C.toString()==='@Bound.dec class Bound {}'",
+    );
+}
+
+/// Invalid callbacks and replacements throw, and saved registration
+/// methods expire separately even on abrupt completion.
+#[test]
+fn class_decorator_lifetime() {
+    expect(
+        "let saved, log='';
+         function before(C, ctx) {
+             try { saved(()=>{}) } catch (e) { if(e instanceof TypeError) log+='b' }
+             saved=ctx.addInitializer;
+             if (saved.name!=='addInitializer' || saved.length!==1) throw 1;
+             saved(()=>{log+='!'});
+             throw 7;
+         }
+         function after(C, ctx) {
+             saved=ctx.addInitializer;
+             try { saved(3) } catch (e) { if(e instanceof TypeError) log+='a' }
+         }
+         try { @before @after class X { static { log+='!' } } } catch(e) { log+=e }
+         try { saved(()=>{}) } catch(e) { if(e instanceof TypeError) log+='c' }
+         try { @(()=>null) class Y {} } catch(e) { if(e instanceof TypeError) log+='n' }
+         try { @(0) class Z {} } catch(e) { if(e instanceof TypeError) log+='t' }
+         log==='ab7cnt'",
+    );
+}
+
+/// Prototype hooks cannot observe the internal initializer list. A failing
+/// initializer stops later callbacks and does not complete the declaration.
+#[test]
+fn class_initializer_isolation() {
+    expect(
+        "let log='', prior=1, saved;
+         for (let key of ['next','tail','value']) {
+             Object.defineProperty(Object.prototype,key,{
+                 __proto__: null, get(){throw 3}, set(){throw 4}
+             });
+         }
+         function dec(C,ctx) {
+             saved=ctx.addInitializer;
+             saved(function(){ log+=this.x; throw 2 });
+             saved(function(){ log+='bad' });
+         }
+         try { prior = @dec class { static x=5 }; } catch(e) { log+=e }
+         try { saved(()=>{}) } catch(e) { if (e instanceof TypeError) log+='x' }
+         log==='52x' && prior===1",
+    );
+}
+
+/// Suspended evaluation preserves the captured receiver, then both codecs
+/// restore the replacement class and the expired registration method.
+#[test]
+fn class_decorators_after_restore() {
+    expect_resumed(
+        "let saved, C, log='';
+         let d={ m(original, ctx) {
+             if (this!==d) throw 1;
+             saved=ctx.addInitializer;
+             saved(function(){this.y=this.x+1; log+='i'});
+             return class R extends original {};
+         }};
+         function* f() {
+             return @d.m @(yield 1) class N {
+                 static x=4; accessor value=7; read(){return N}
+             };
+         }
+         let g=f(), result=g.next();",
+        [
+            "d.m=null; C=g.next(()=>{log+='d'}).value;
+             result.value===1 && !result.done && log==='di' && C.y===5",
+            "let bad=false; try { saved(()=>{}) } catch(e) {bad=e instanceof TypeError}
+             let obj=new C; bad && obj.value===7 && obj.read()===C && g.next().done",
+        ],
+    );
+}

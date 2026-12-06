@@ -523,7 +523,7 @@ where
         statement = node.next;
         let node = pass.unlabel(node)?;
         if is_declaration(node.kind) || node.kind == Kind::ClassDeclaration {
-            let name = node.first_child.ok_or(Fault::InvalidState)?;
+            let name = pass.definition_head(node)?;
             if lower_pattern::inspect(pass, name)?.binds_arguments {
                 return Ok(true);
             }

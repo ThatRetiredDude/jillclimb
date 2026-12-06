@@ -172,6 +172,9 @@ impl State {
             reader.bump()?;
             return self.finish(reader, kind);
         }
+        if kind == Kind::Module && next.raw == "@" {
+            return Ok(self.call(Rule::Class(Form::ModuleClass), Phase::List(kind)));
+        }
         if kind == Kind::Module
             && (next.raw == "export"
                 || (next.raw == "import" && !matches!(reader.lookahead()?.raw, "(" | ".")))
@@ -234,9 +237,9 @@ impl State {
                 reader.bump()?;
                 Ok(self.call(Rule::Block, Phase::Try))
             }
-            "class" if list => Ok(self.call(Rule::Class(Form::Declaration), Phase::Pass)),
+            "class" | "@" if list => Ok(self.call(Rule::Class(Form::Declaration), Phase::Pass)),
             "function" if list => Ok(self.call(Rule::Function(Form::Declaration), Phase::Pass)),
-            "const" | "class" | "function" => Err(Error::Syntax(token.start)),
+            "const" | "class" | "function" | "@" => Err(Error::Syntax(token.start)),
             "async" if reader.lookahead()?.raw == "function" && !reader.lookahead()?.newline => {
                 if !list {
                     return Err(Error::Syntax(token.start));

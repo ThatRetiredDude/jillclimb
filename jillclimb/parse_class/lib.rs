@@ -3,9 +3,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use parse_core::{Action, Context, Error, Form, FunctionKind, Mark, Reader, Rule};
+use parse_core::{Action, Context, Error, Form, FunctionKind, Mark, Reader, Rule, span};
 use parse_name::{Method, method_prefix, starts_name, static_name};
-use syntax::{Kind, Span};
+use syntax::{Id, Kind, Span};
 
 /// A frame for one class. Heritage, names, initializers and method bodies
 /// all run on the parser's explicit work stack.
@@ -39,20 +39,35 @@ impl State {
             Phase::Invalid => Err(Error::InvalidState),
             Phase::Start(form) => {
                 self.start = reader.mark()?;
-                reader.expect("class")?;
                 reader.context.strict = true;
-                if form == Form::Expression {
-                    self.kind = Kind::ClassExpression;
+                if reader.eat("@")? {
+                    return Ok(self.decorator(form));
                 }
-                let name = reader.peek()?;
-                if name.kind == lexer::Kind::Identifier && name.raw != "extends" {
-                    reader.bump()?;
-                    reader.leaf(Kind::BindingIdentifier, name)?;
-                } else if form == Form::Declaration {
-                    return Err(Error::Syntax(name.start));
+                self.bind(reader, form)
+            }
+            Phase::Decorator(form) => {
+                let id = reader.last()?;
+                let expression = reader.node(id)?;
+                if expression.kind == Kind::Group {
+                    return self.end_decorator(reader, form);
                 }
-                self.phase = Phase::Tail;
-                Ok(Action::Next)
+                let head = if expression.kind == Kind::Call {
+                    expression.first_child.ok_or(Error::InvalidState)?
+                } else {
+                    id
+                };
+                self.check_reference(reader, form, head)
+            }
+            Phase::Reference(form, id) => self.check_reference(reader, form, id),
+            Phase::Bind(form) => self.bind(reader, form),
+            Phase::Export(default) => {
+                let (kind, token) = if let Some(token) = default {
+                    (Kind::ExportDefault, token)
+                } else {
+                    (Kind::ExportDeclaration, Span::default())
+                };
+                reader.emit(kind, self.start, token)?;
+                Ok(Action::Done)
             }
             Phase::Tail => {
                 let mark = reader.mark()?;
@@ -96,6 +111,84 @@ impl State {
         }
     }
 
+    const fn decorator(&mut self, form: Form) -> Action {
+        self.phase = Phase::Decorator(form);
+        Action::Call(Rule::Expression {
+            min: 16,
+            allow_in: true,
+        })
+    }
+
+    /// Without outer parentheses the grammar permits only an identifier,
+    /// dot properties and one final arguments list. Inspect one member per
+    /// metered step, reusing the ordinary parser for calls and parentheses.
+    fn check_reference(
+        &mut self,
+        reader: &mut Reader<'_, '_>,
+        form: Form,
+        id: Id,
+    ) -> Result<Action, Error> {
+        let node = reader.node(id)?;
+        if node.kind == Kind::Identifier {
+            return self.end_decorator(reader, form);
+        }
+        if node.kind != Kind::Member || reader.text(node.token)? != "." {
+            let at = usize::try_from(node.span.start).map_err(|_| Error::Overflow)?;
+            return Err(Error::Syntax(at));
+        }
+        let base = node.first_child.ok_or(Error::InvalidState)?;
+        if base >= id {
+            return Err(Error::InvalidState);
+        }
+        self.phase = Phase::Reference(form, base);
+        Ok(Action::Next)
+    }
+
+    fn end_decorator(&mut self, reader: &mut Reader<'_, '_>, form: Form) -> Result<Action, Error> {
+        if reader.eat("@")? {
+            return Ok(self.decorator(form));
+        }
+        reader.emit(Kind::Decorators, self.start, Span::default())?;
+        self.phase = Phase::Bind(form);
+        Ok(Action::Next)
+    }
+
+    fn bind(&mut self, reader: &mut Reader<'_, '_>, form: Form) -> Result<Action, Error> {
+        if form == Form::ModuleClass && reader.eat("export")? {
+            let default = if reader.peek()?.raw == "default" {
+                Some(span(reader.bump()?)?)
+            } else {
+                None
+            };
+            // Decorators can appear on either side of export, never both.
+            // Keep this prefix outside the constructor's source text.
+            let keyword = reader.peek()?;
+            if keyword.raw != "class" {
+                return Err(Error::Syntax(keyword.start));
+            }
+            self.phase = Phase::Export(default);
+            let inner = if default.is_some() {
+                Form::Default
+            } else {
+                Form::Declaration
+            };
+            return Ok(Action::Call(Rule::Class(inner)));
+        }
+        reader.expect("class")?;
+        if form == Form::Expression {
+            self.kind = Kind::ClassExpression;
+        }
+        let name = reader.peek()?;
+        if name.kind == lexer::Kind::Identifier && name.raw != "extends" {
+            reader.bump()?;
+            reader.leaf(Kind::BindingIdentifier, name)?;
+        } else if matches!(form, Form::Declaration | Form::ModuleClass) {
+            return Err(Error::Syntax(name.start));
+        }
+        self.phase = Phase::Tail;
+        Ok(Action::Next)
+    }
+
     fn open_body(&mut self, reader: &mut Reader<'_, '_>) -> Result<Action, Error> {
         self.body = reader.mark()?;
         reader.expect("{")?;
@@ -111,6 +204,11 @@ impl State {
         }
         if reader.eat(";")? {
             return Ok(Action::Next);
+        }
+        if reader.peek()?.raw == "@" {
+            // TODO(anp) Add element decorators with separate field, method
+            // and accessor initializer timing.
+            return Err(Error::Unsupported);
         }
         let mut element = Element {
             start: reader.mark()?,
@@ -214,6 +312,10 @@ impl State {
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Start(Form),
+    Decorator(Form),
+    Reference(Form, Id),
+    Bind(Form),
+    Export(Option<Span>),
     Tail,
     Heritage(Mark),
     Element,

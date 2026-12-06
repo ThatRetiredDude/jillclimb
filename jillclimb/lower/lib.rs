@@ -66,6 +66,7 @@ impl Default for LowerFrame {
 steps! {
     Core(Task),
     Accessor(lower_class_method::Step),
+    Decorator(lower_decorator::Step),
     Class(lower_class::Step),
     Expression(lower_expr::Step),
     Function(lower_function::Step),
@@ -95,12 +96,12 @@ where
     ) {
         return Err(Fault::InvalidState);
     }
-    // Each suspended operation has a syntax node except the two synthetic
-    // method bodies of an auto-accessor. The initializer owns the field node.
+    // A class decorator list and an auto-accessor each introduce two
+    // synthetic bodies in addition to their own suspended operation.
     let mut slots = nodes.len();
     for node in children {
         budget.charge(host, Resource::CompileWork, 1)?;
-        if node.kind == Kind::AutoAccessor {
+        if matches!(node.kind, Kind::AutoAccessor | Kind::Decorators) {
             slots = slots.checked_add(2).ok_or(Fault::Overflow)?;
         }
     }
@@ -159,6 +160,7 @@ where
     while let Some(LowerFrame { dst, step }) = pass.pop()? {
         match step {
             Step::Accessor(step) => step.resume(&mut pass, dst)?,
+            Step::Decorator(step) => step.resume(&mut pass, dst)?,
             Step::Class(step) => lower_class::resume(&mut pass, dst, step)?,
             Step::Member(step) => lower_member::resume(&mut pass, dst, step)?,
             Step::Statement(step) => lower_stmt::resume(&mut pass, dst, step)?,
@@ -210,6 +212,7 @@ where
                         visit(&mut pass, dst, node)?;
                     }
                 }
+                Task::Callee(id) => lower_member::capture(&mut pass, dst, id)?,
                 Task::Node(id) => {
                     let node = pass.take(id)?;
                     if node.legacy == Legacy::Overridden {
