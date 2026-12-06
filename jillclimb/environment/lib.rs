@@ -698,7 +698,7 @@ impl<H: EnvironmentHost> Environments<H> {
             valid_value,
             move |_, id| Ok(is_constructor(id)),
             |_| false,
-            |_| false,
+            |_, _, _| false,
         )
     }
 
@@ -715,7 +715,7 @@ impl<H: EnvironmentHost> Environments<H> {
             ObjectId,
         ) -> Result<bool, SnapshotError<H::Error, R::Error>>,
         valid_parameter: impl Fn(ParameterId) -> bool,
-        is_function: impl Fn(ObjectId) -> bool,
+        valid_callee: impl Fn(EnvironmentId, ObjectId, &FunctionBinding) -> bool,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -746,18 +746,18 @@ impl<H: EnvironmentHost> Environments<H> {
                 .environment(input.u32()?)
                 .map_err(|_| SnapshotError::Invalid)?;
             if matches!(tag, 0 | 7 | 8) {
-                let kind =
-                    ScopeKind::read(tag, input, &valid_value, &is_constructor, &is_function)?;
-                if let ScopeKind::Function(FunctionBinding {
-                    callee: None,
-                    this,
-                    new_target,
-                }) = kind
-                    && (parent != EnvironmentId::GLOBAL
-                        || this != Value::Undefined
-                        || new_target.is_some())
-                {
-                    return Err(SnapshotError::Invalid);
+                let kind = ScopeKind::read(tag, input, &valid_value, &is_constructor)?;
+                if let ScopeKind::Function(binding) = kind {
+                    if let Some(callee) = binding.callee {
+                        if !valid_callee(parent, callee, &binding) {
+                            return Err(SnapshotError::Invalid);
+                        }
+                    } else if parent != EnvironmentId::GLOBAL
+                        || binding.this != Value::Undefined
+                        || binding.new_target.is_some()
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
                 }
                 env.push_scope(host, &mut guard, parent, kind)?;
                 continue;
@@ -1178,7 +1178,6 @@ impl ScopeKind {
             &mut Decoder<'_, H, R>,
             ObjectId,
         ) -> Result<bool, SnapshotError<H::Error, R::Error>>,
-        is_function: impl Fn(ObjectId) -> bool,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         H: Host,
@@ -1194,9 +1193,6 @@ impl ScopeKind {
                 }
                 if tag == 8 {
                     return Ok(Self::With(id));
-                }
-                if !is_function(id) {
-                    return Err(SnapshotError::Invalid);
                 }
                 Some(id)
             }

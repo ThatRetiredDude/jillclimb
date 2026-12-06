@@ -153,7 +153,7 @@ fn restore_capture_and_alias() {
             |_| accept_values,
             |_, _| Ok(accept_ctor),
             |_| false,
-            |id| id == target,
+            |_, id, _| id == target,
         ));
         assert!(matches!(result, Err(SnapshotError::Invalid)));
         assert_eq!(restored.used(Resource::MemoryBytes), 0);
@@ -167,7 +167,7 @@ fn restore_capture_and_alias() {
         |_| true,
         |_, id| Ok(id == target),
         |_| false,
-        |id| id == target,
+        |_, id, _| id == target,
     ))
     .unwrap();
     input.finish().unwrap();
@@ -1105,7 +1105,7 @@ fn mapped_scope_snapshot() {
                     Ok(id == target)
                 },
                 |id| [10, 20].contains(&id.index()),
-                |id| id == callee,
+                |_, id, _| id == callee,
             ));
             if mutation.is_some() {
                 assert!(

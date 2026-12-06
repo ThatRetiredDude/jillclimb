@@ -608,3 +608,73 @@ fn invalid_bigint_references() {
         })
         .unwrap();
 }
+
+/// Valid object handles alone cannot authenticate a function scope. An
+/// arrow cannot own a receiver, and the callee must capture its parent.
+#[test]
+fn restored_function_scope() {
+    let policy = Policy::permissive();
+    let original = Realm::new(&Local, &policy);
+    let program = run(compile(
+        &Local,
+        "(function() { const arrow = () => 1; return function() { return arrow; }; })()",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let Value::Object(callee) = run(original.execute(&program)).unwrap() else {
+        panic!("expected function");
+    };
+    let Value::Object(arrow) = run(original.call(callee, Value::Undefined, &[])).unwrap() else {
+        panic!("expected arrow");
+    };
+    let mut output = Output::new(Encoding::Fixed);
+    let checkpoint = original.snapshot(&mut output).unwrap();
+    let mut input = output.input();
+    let mut records = Vec::new();
+    while let Some(record) = input.read().unwrap() {
+        records.push(record);
+    }
+    let mut positions = records
+        .windows(3)
+        .enumerate()
+        .filter_map(|(index, window)| {
+            matches!(window, [Atom::U8(7), Atom::U32(parent), Atom::U32(id)]
+            if *parent != 0 && *id == callee.index())
+            .then_some(index)
+        });
+    let scope = positions.next().unwrap();
+    assert!(positions.next().is_none());
+    for (offset, id) in [(1, 0), (2, arrow.index())] {
+        let mut invalid = Output::new(Encoding::Varint);
+        for (index, &atom) in records.iter().enumerate() {
+            invalid
+                .write(if index == scope + offset {
+                    Atom::U32(id)
+                } else {
+                    atom
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut invalid.input()
+            )),
+            Err(SnapshotError::Invalid)
+        ));
+    }
+    let copy = run(Realm::restore(
+        &Local,
+        &policy,
+        &checkpoint,
+        &mut output.input(),
+    ))
+    .unwrap();
+    assert_eq!(
+        run(copy.call(callee, Value::Undefined, &[])).unwrap(),
+        Value::Object(arrow)
+    );
+}

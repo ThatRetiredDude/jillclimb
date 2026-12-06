@@ -697,27 +697,41 @@ impl<H: Runtime> State<H> {
             }
             Value::BigInt(id) => valid_bigint(id),
         };
-        let is_constructor = |id| match heap.and_then(|h| h.kind(id).ok()) {
-            Some(ObjectKind::Builtin(b)) => b.is_constructor(),
-            Some(ObjectKind::Function {
-                program, function, ..
-            }) => {
+        self.environments = pin!(Environments::read_mapped_snapshot(
+            host,
+            &mut self.budget,
+            &mut input,
+            valid_value,
+            |input, id| {
+                let heap = heap.ok_or(SnapshotError::Invalid)?;
+                vm_forward::is_constructor_with(heap, programs, id, || input.work(1))
+            },
+            // TODO(anp) Accept mapped cells after linking to restored arguments.
+            |_| false,
+            |parent, id, binding| {
+                let Some(ObjectKind::Function {
+                    program,
+                    function,
+                    environment,
+                }) = heap.and_then(|h| h.kind(id).ok())
+                else {
+                    return false;
+                };
                 let Some(code) = programs.get(CodeId(program)) else {
                     return false;
                 };
                 let Some(meta) = code.function(FunctionId(function)) else {
                     return false;
                 };
-                matches!(meta.kind, FunctionKind::Normal | FunctionKind::Class)
-            }
-            _ => false,
-        };
-        self.environments = pin!(Environments::read_snapshot(
-            host,
-            &mut self.budget,
-            &mut input,
-            valid_value,
-            is_constructor,
+                if environment != parent.index() || meta.kind.is_arrow() {
+                    return false;
+                }
+                if binding.new_target.is_some() {
+                    meta.kind.is_constructor() && matches!(binding.this, Value::Object(_))
+                } else {
+                    meta.kind != FunctionKind::Class
+                }
+            },
         ))
         .await?;
         // Captures can refer forward to bindings decoded after the heap.
