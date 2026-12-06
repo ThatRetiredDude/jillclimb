@@ -6,7 +6,7 @@
 use core::pin::pin;
 
 use bootstrap::guest_error;
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, PromiseMethod, WellKnownSymbol};
 use jobs::{
@@ -17,14 +17,12 @@ use promise_elements::Kind as Collection;
 use promise_objects::{
     Capability, Functions, attach, capture, new_capability, new_promise, with_resolvers,
 };
-use property::{Descriptor, Kind};
-use to_object::to_object;
 use value::{ObjectId, PropertyKey, Value};
 
 pub use call::Arguments;
 
 /// Steps carry no borrows into guest storage.
-pub type Step = call::CallStep<Resume>;
+pub type Step = CallStep<Resume>;
 
 /// Only guest completions can be passed to a suspended builtin.
 #[derive(Clone, Copy, Debug)]
@@ -154,13 +152,12 @@ impl Create {
 
 enum Action {
     Yield(Step),
-    Get(ObjectId, Key, Next),
-    InvokeThen(Value, Value),
+    Get(Value, Key, Next),
     Create(Create),
     Iterate(promise_iterate::Task),
     Element(ObjectId, bool, Value),
     Adopt(Resolver, ObjectId, ObjectId, Delivery),
-    RejectTypeError(Next),
+    Error(Next, ErrorKind),
 }
 
 impl Action {
@@ -174,12 +171,12 @@ impl Action {
         Self::Yield(Step::Complete(BuiltinStep::Throw(reason)))
     }
 
-    const fn then(source: ObjectId, first: Value, second: Option<Value>) -> Self {
+    const fn then(receiver: Value, first: Value, second: Option<Value>) -> Self {
         Self::Get(
-            source,
+            receiver,
             Key::Then,
             Next::InvokeThen {
-                receiver: Value::Object(source),
+                receiver,
                 first,
                 second,
             },
@@ -226,13 +223,13 @@ where
                 return Ok(Action::TYPE_ERROR);
             };
             return Ok(Action::Get(
-                target,
+                Value::Object(target),
                 Key::Prototype,
                 Next::Prototype { executor },
             ));
         }
         let first = call.arg(0);
-        let catch = || Action::InvokeThen(call.receiver, first);
+        let catch = || Action::then(call.receiver, Value::Undefined, Some(first));
         let Value::Object(receiver) = call.receiver else {
             if method == PromiseMethod::Species {
                 return Ok(Action::returned(call.receiver));
@@ -254,7 +251,7 @@ where
             PromiseMethod::Try => {
                 let next = Next::Try(receiver);
                 let Some(callee) = self.callable(first)? else {
-                    return Ok(Action::RejectTypeError(next));
+                    return Ok(Action::Error(next, ErrorKind::Type));
                 };
                 Ok(Action::Yield(Step::Forward {
                     callee,
@@ -278,14 +275,14 @@ where
                     rejected: self.callable(call.arg(1))?,
                 };
                 Ok(Action::Get(
-                    receiver,
+                    Value::Object(receiver),
                     Key::Constructor,
                     Next::Constructor(Chain::Then(then)),
                 ))
             }
             PromiseMethod::Catch => Ok(catch()),
             PromiseMethod::Finally => Ok(Action::Get(
-                receiver,
+                Value::Object(receiver),
                 Key::Constructor,
                 Next::Constructor(Chain::Finally {
                     source: receiver,
@@ -327,7 +324,7 @@ where
             && matches!(self.heap.kind(promise)?, ObjectKind::Promise(_))
         {
             return Ok(Action::Get(
-                promise,
+                Value::Object(promise),
                 Key::Constructor,
                 Next::CheckIdentity {
                     ctor,
@@ -350,7 +347,7 @@ where
                     return Ok(Action::TYPE_ERROR);
                 }
                 let Some(callback) = self.callable(handler)? else {
-                    return Ok(Action::then(source, handler, Some(handler)));
+                    return Ok(Action::then(Value::Object(source), handler, Some(handler)));
                 };
                 Ok(Action::Create(Create::Finally {
                     source,
@@ -384,10 +381,13 @@ where
         }
         if let Settlement::Fulfilled(Value::Object(target)) = outcome {
             if target == pair.promise() {
-                return Ok(Action::RejectTypeError(Next::Executor { pair, returns }));
+                return Ok(Action::Error(
+                    Next::Executor { pair, returns },
+                    ErrorKind::Type,
+                ));
             }
             return Ok(Action::Get(
-                target,
+                Value::Object(target),
                 Key::Then,
                 Next::Then {
                     pair,
@@ -424,23 +424,50 @@ where
         Ok(returns.finish())
     }
 
-    fn read(&mut self, object: ObjectId, key: Key, next: Next) -> Result<Action, Fault<H::Error>> {
-        let descriptor = match key {
-            Key::Then => self.named(object, b"then")?,
-            Key::Constructor => self.named(object, b"constructor")?,
-            Key::Prototype => self.named(object, b"prototype")?,
-            Key::Species => self.heap.lookup(
-                self.host,
-                self.budget,
-                object,
-                PropertyKey::Symbol(self.heap.well_known(WellKnownSymbol::Species)?),
-            )?,
+    async fn read(
+        &mut self,
+        receiver: Value,
+        key: Key,
+        next: Next,
+    ) -> Result<Action, Fault<H::Error>> {
+        let name: &[u16] = match key {
+            Key::Then => &b"then".map(u16::from),
+            Key::Constructor => &b"constructor".map(u16::from),
+            Key::Prototype => &b"prototype".map(u16::from),
+            Key::Species => {
+                let Value::Object(id) = receiver else {
+                    return Err(Fault::InvalidState);
+                };
+                let species = PropertyKey::Symbol(self.heap.well_known(WellKnownSymbol::Species)?);
+                let step =
+                    proxy_trap::read_key(self.host, self.budget, self.heap, id, species, receiver)?;
+                return self.property(step, next);
+            }
         };
-        let value = match descriptor.map(|d| d.kind) {
-            Some(Kind::Data { value, .. }) => value,
-            Some(Kind::Accessor {
-                get: Some(callee), ..
-            }) => {
+        let step = pin!(proxy_trap::read_named_v(
+            self.host,
+            self.budget,
+            self.heap,
+            receiver,
+            name
+        ))
+        .await?;
+        self.property(step, next)
+    }
+
+    fn property(&mut self, step: CallStep<()>, next: Next) -> Result<Action, Fault<H::Error>> {
+        match step {
+            CallStep::Complete(BuiltinStep::Return(value)) => self.advance(next, Ok(value)),
+            CallStep::Complete(BuiltinStep::Throw(reason)) => self.advance(next, Err(reason)),
+            CallStep::Complete(BuiltinStep::Error(kind)) => {
+                if matches!(next, Next::Then { .. }) {
+                    return Ok(Action::Error(next, kind));
+                }
+                Ok(Action::Yield(Step::Complete(BuiltinStep::Error(kind))))
+            }
+            CallStep::Call { .. } | CallStep::Forward { .. } => {
+                // A getter or proxy trap may re-enter either resolver.
+                // Publish the claim before transferring control to the VM.
                 if let Next::Then { pair, .. } = next {
                     let claimed = self.resolving(pair)?;
                     self.heap
@@ -448,25 +475,9 @@ where
                             Ok(ObjectKind::Promise(claimed))
                         })?;
                 }
-                let receiver = if let Next::InvokeThen { receiver, .. } = next {
-                    receiver
-                } else {
-                    Value::Object(object)
-                };
-                return Ok(Action::call(callee, receiver, Arguments::None, next));
+                Ok(Action::Yield(step.map_resume(|()| Resume(next))))
             }
-            None | Some(Kind::Accessor { get: None, .. }) => Value::Undefined,
-        };
-        self.advance(next, Ok(value))
-    }
-
-    fn named<const N: usize>(
-        &mut self,
-        object: ObjectId,
-        ascii: &[u8; N],
-    ) -> Result<Option<Descriptor>, Fault<H::Error>> {
-        self.heap
-            .lookup_units(self.host, self.budget, object, &ascii.map(u16::from))
+        }
     }
 
     /// Called only for guest completions. A storage, policy or cancellation
@@ -577,7 +588,11 @@ where
             }
             Next::Constructor(then) => {
                 if let Value::Object(ctor) = value {
-                    return Ok(Action::Get(ctor, Key::Species, Next::Species(then)));
+                    return Ok(Action::Get(
+                        Value::Object(ctor),
+                        Key::Species,
+                        Next::Species(then),
+                    ));
                 }
                 if value != Value::Undefined {
                     return Ok(Action::TYPE_ERROR);
@@ -617,24 +632,7 @@ where
             self.budget.charge(self.host, Resource::Fuel, 1)?;
             action = match action {
                 Action::Yield(step) => return Ok(step),
-                Action::Get(object, key, next) => self.read(object, key, next),
-                Action::InvokeThen(receiver, handler) => {
-                    if let Some(target) =
-                        pin!(to_object(self.host, self.budget, self.heap, receiver)).await?
-                    {
-                        Ok(Action::Get(
-                            target,
-                            Key::Then,
-                            Next::InvokeThen {
-                                receiver,
-                                first: Value::Undefined,
-                                second: Some(handler),
-                            },
-                        ))
-                    } else {
-                        Ok(Action::TYPE_ERROR)
-                    }
-                }
+                Action::Get(receiver, key, next) => pin!(self.read(receiver, key, next)).await,
                 Action::Element(id, secondary, value) => {
                     if let Some(delivery) = pin!(promise_aggregate::settle(
                         self.host,
@@ -678,14 +676,8 @@ where
                         })?;
                     Ok(returns.finish())
                 }
-                Action::RejectTypeError(next) => {
-                    let error = pin!(guest_error(
-                        self.host,
-                        self.budget,
-                        self.heap,
-                        ErrorKind::Type
-                    ))
-                    .await?;
+                Action::Error(next, kind) => {
+                    let error = pin!(guest_error(self.host, self.budget, self.heap, kind)).await?;
                     self.advance(next, Err(error))
                 }
             }?;
@@ -726,7 +718,7 @@ where
                 self.budget.check(self.host)?;
                 batch.commit();
                 return Ok(Action::then(
-                    source,
+                    Value::Object(source),
                     Value::Object(fulfilled),
                     Some(Value::Object(rejected)),
                 ));
@@ -735,7 +727,11 @@ where
                 let thunk = Functions::new(self.host, self.budget, &mut batch)?.thunk(original)?;
                 self.budget.check(self.host)?;
                 batch.commit();
-                return Ok(Action::then(promise, Value::Object(thunk), None));
+                return Ok(Action::then(
+                    Value::Object(promise),
+                    Value::Object(thunk),
+                    None,
+                ));
             }
             Create::Custom(ctor, purpose) => {
                 let executor = Functions::new(self.host, self.budget, &mut batch)?.executor()?;

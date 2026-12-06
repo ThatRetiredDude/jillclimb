@@ -6,7 +6,6 @@
 
 use core::pin::pin;
 
-use access::Get;
 use bootstrap::guest_error;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
@@ -156,7 +155,7 @@ struct Context<'a, H: HeapHost> {
 }
 
 impl<H: HeapHost> Context<'_, H> {
-    fn start(&mut self, task: Task) -> Result<Action, Fault<H::Error>> {
+    async fn start(&mut self, task: Task) -> Result<Action, Fault<H::Error>> {
         match task {
             Task::Start {
                 capability,
@@ -164,27 +163,37 @@ impl<H: HeapHost> Context<'_, H> {
                 iterable,
                 kind,
             } => {
-                let method = access::named(
+                let step = pin!(proxy_trap::read_named(
                     self.host,
                     self.budget,
                     self.heap,
                     ctor,
-                    &b"resolve".map(u16::from),
-                )?;
+                    &b"resolve".map(u16::from)
+                ))
+                .await?;
                 self.read(
-                    Value::Object(ctor),
-                    method,
+                    step,
                     Next::Resolve(capability, ctor, iterable, kind),
+                    |kind| Action::Error(capability, kind),
                 )
             }
             Task::Resume(next, result) => self.advance(next.0, result),
         }
     }
 
-    fn read(&mut self, receiver: Value, get: Get, next: Next) -> Result<Action, Fault<H::Error>> {
-        match get {
-            Get::Getter(callee) => Ok(Action::call(callee, receiver, Arguments::None, next)),
-            Get::Value(value) => self.advance(next, Ok(value)),
+    fn read(
+        &mut self,
+        step: CallStep<()>,
+        next: Next,
+        error: impl FnOnce(ErrorKind) -> Action,
+    ) -> Result<Action, Fault<H::Error>> {
+        match step {
+            CallStep::Complete(BuiltinStep::Return(value)) => self.advance(next, Ok(value)),
+            CallStep::Complete(BuiltinStep::Throw(reason)) => self.advance(next, Err(reason)),
+            CallStep::Complete(BuiltinStep::Error(kind)) => Ok(error(kind)),
+            CallStep::Call { .. } | CallStep::Forward { .. } => {
+                Ok(Action::Yield(step.map_resume(|()| Resume(next))))
+            }
         }
     }
 
@@ -272,7 +281,7 @@ where
     H: HeapHost,
 {
     let mut c = Context { host, budget, heap };
-    let mut action = c.start(task)?;
+    let mut action = pin!(c.start(task)).await?;
     loop {
         c.budget.charge(host, Resource::Fuel, 1)?;
         action = match action {
@@ -306,7 +315,7 @@ where
                 if let Some(collector) = &mut consumer.config.collector {
                     pair = pin!(collector.register(host, c.budget, c.heap, pair)).await?;
                 }
-                let get = pin!(access::named_v(
+                let step = pin!(proxy_trap::read_named_v(
                     host,
                     c.budget,
                     c.heap,
@@ -314,11 +323,9 @@ where
                     &b"then".map(u16::from)
                 ))
                 .await?;
-                if let Some(get) = get {
-                    c.read(receiver, get, Next::Then(consumer, receiver, pair))
-                } else {
-                    Ok(Action::Close(consumer, BuiltinStep::Error(ErrorKind::Type)))
-                }
+                c.read(step, Next::Then(consumer, receiver, pair), |kind| {
+                    Action::Close(consumer, BuiltinStep::Error(kind))
+                })
             }
             Action::Close(consumer, reason) => {
                 let progress = consumer.record.close(host, c.budget, c.heap, reason)?;

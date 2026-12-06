@@ -691,3 +691,46 @@ fn cancel_during_publication_preserves_heap_and_queue() {
         }
     }
 }
+
+/// An inherited proxy's get trap receives the actual thenable. Both
+/// resolving functions are already consumed when the trap is invoked.
+#[test]
+fn intercepted_then_claims_before_reentry() {
+    let mut i = Instance::new();
+    let [promise, yes, no] = i.deferred();
+    ready(i.heap.reserve(&Local, &mut i.budget, 2, 0)).unwrap();
+    let exotic = ObjectKind::Proxy {
+        kind: heap::ProxyKind::Object,
+        slots: Some(heap::ProxySlots {
+            target: promise,
+            handler: promise,
+        }),
+    };
+    let proxy = i
+        .heap
+        .create_object(&Local, &mut i.budget, exotic, None)
+        .unwrap();
+    let thenable = i
+        .heap
+        .create_object(&Local, &mut i.budget, ObjectKind::Ordinary, Some(proxy))
+        .unwrap();
+    let Step::Call {
+        callee,
+        args: Arguments::Three([owner, Value::String(key), receiver]),
+        resume,
+        ..
+    } = i.invoke(yes, &[Value::Object(thenable)])
+    else {
+        panic!("missing protected get")
+    };
+    assert_eq!(callee, i.heap.intrinsic(Intrinsic::ReflectGet).unwrap());
+    assert_eq!(owner, Value::Object(proxy));
+    assert_eq!(receiver, Value::Object(thenable));
+    assert_eq!(i.heap.string(key).unwrap(), b"then".map(u16::from));
+    undefined(i.invoke(no, &[Value::Null]));
+    undefined(i.invoke(yes, &[Value::Null]));
+    assert!(i.result(promise).is_none());
+    undefined(i.resume(resume, Err(receiver)));
+    assert_eq!(i.result(promise), Some(Settlement::Rejected(receiver)));
+    assert!(i.next().is_none());
+}

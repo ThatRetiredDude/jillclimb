@@ -15,8 +15,7 @@ interpreter_library(
         "//jillclimb/promise_elements",
         "//jillclimb/promise_iterate",
         "//jillclimb/promise_objects",
-        "//jillclimb/property",
-        "//jillclimb/to_object",
+        "//jillclimb/proxy_trap",
         "//jillclimb/value",
     ],
 )

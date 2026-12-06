@@ -677,3 +677,35 @@ fn opposite_callback_never_completes_a_pending_element() {
         }
     }
 }
+
+/// A borrowed catch and a combinator's Invoke both send the primitive
+/// receiver to the inherited getter and to the resulting then function.
+#[test]
+fn primitive_then_keeps_its_receiver() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let seen = eval(
+        &realm,
+        r#"
+        let trace=0;
+        Object.defineProperty(Number.prototype,"then",{get:function(){
+            "use strict";
+            if (typeof this!=="number") throw 1;
+            trace=trace*10+this;
+            return function(yes,no) {
+                "use strict";
+                if(this===2 && yes===undefined && no===7)return this;
+                if(this===3){yes(4);return;}
+                throw 1;
+            };
+        }});
+        const n=Promise.prototype.catch.call(2,7);
+        function C(e){e(x=>{trace=trace*10+x[0]},e=>{throw e})}
+        C.resolve=x=>x;
+        C.all=Promise.all;
+        C.all([3]);
+        n===2 && trace===234;
+    "#,
+    );
+    assert_eq!(seen, Value::Boolean(true));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
