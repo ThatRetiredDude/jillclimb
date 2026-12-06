@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/activation_snapshot",
         "//jillclimb/arguments",
+        "//jillclimb/atomics_wait",
         "//jillclimb/bigint_store",
         "//jillclimb/bootstrap",
         "//jillclimb/buffer_snapshot",

@@ -7,6 +7,7 @@ use core::error::Error;
 use core::fmt;
 use core::pin::pin;
 
+use atomics_wait::NextTimeout;
 use bigint_store::{BigIntHost, BigInts};
 use bootstrap::Pristine;
 use buffers::{BufferHost, Buffers};
@@ -514,6 +515,43 @@ impl<'h, H: Runtime> Realm<'h, H> {
         };
         let result = pin!(self.drive(state, Entry::Call(call, args), &mut lease.dirty)).await;
         state.finish(host, &mut lease.dirty, result)
+    }
+
+    /// Poll the earliest atomic timeout once, using the executing host's
+    /// UTC clock. Ties follow registration order. A due wait resolves to
+    /// "timed-out" and its reactions enter the usual Promise job queue.
+    pub async fn poll_timeout(&self) -> Result<Timeout, ExecutionError<H::Error>> {
+        let Some(mut lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
+        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let host = self.host;
+        state.budget.check(host)?;
+        let Some(heap) = state.heap.as_mut() else {
+            return Ok(Timeout::Idle);
+        };
+        let promise = match pin!(atomics_wait::poll(host, &mut state.budget, heap)).await? {
+            NextTimeout::Idle => return Ok(Timeout::Idle),
+            NextTimeout::PendingAt(at) => return Ok(Timeout::PendingAt(at)),
+            NextTimeout::Due(id) => id,
+        };
+        pin!(heap.reserve(host, &mut state.budget, 1, 9)).await?;
+        lease.dirty = true;
+        let message = heap.intern_str(host, &mut state.budget, "timed-out")?;
+        let callee = atomics_wait::wake(host, &mut state.budget, heap, promise)?;
+        let call = Invocation {
+            callee,
+            receiver: Value::Undefined,
+            new_target: None,
+            destination: None,
+        };
+        let args = [Value::String(message)];
+        let result = pin!(self.drive(state, Entry::Call(call, &args), &mut lease.dirty)).await?;
+        if result != Value::Undefined {
+            return Err(Fault::InvalidState.into());
+        }
+        state.finish(host, &mut lease.dirty, Ok(result))?;
+        Ok(Timeout::Fired)
     }
 
     /// Run the oldest ready Promise job. Returns false for an empty queue.
@@ -1282,6 +1320,18 @@ impl<T, L: Lock<Option<T>>> Drop for Lease<'_, T, L> {
         }
         self.lock.release(self.owned.take());
     }
+}
+
+/// Result of one embedder-scheduled atomic timeout poll.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Timeout {
+    /// No timeout job exists. No clock service was requested.
+    Idle,
+    /// Earliest deadline in UTC milliseconds since the Unix epoch.
+    /// `i64::MAX` denotes a deadline beyond every supported clock value.
+    PendingAt(i64),
+    /// One wait expired. Run its reactions with `Realm::run_next_job`.
+    Fired,
 }
 
 /// Linking failures are separate from exceptions thrown during evaluation.

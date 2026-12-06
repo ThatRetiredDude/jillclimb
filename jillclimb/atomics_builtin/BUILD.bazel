@@ -48,6 +48,17 @@ host_test(
 )
 
 host_test(
+    name = "timer_test",
+    size = "small",
+    src = "timer.rs",
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
+        "//jillclimb",
+    ],
+)
+
+host_test(
     name = "wait_test",
     size = "small",
     src = "wait.rs",

@@ -1,0 +1,217 @@
+//! Explicit single-agent schedules through the public embedding API.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::collections::TryReserveError;
+
+use host::{Local, implement_storage, run};
+use jillclimb::{
+    Capability, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit, Policy, Program,
+    Realm, Resource, SnapshotError, Timeout, Value, compile,
+};
+use snapshot_examples::{Encoding, Output};
+
+const EDGE: i64 = 8_640_000_000_000_000;
+
+#[derive(Default)]
+struct Clock {
+    now: Cell<i64>,
+    reads: Cell<usize>,
+}
+
+impl Host for Clock {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
+        self.reads.set(self.reads.get() + 1);
+        Ok(Some(self.now.get()))
+    }
+}
+
+impl ExtensionHost for Clock {}
+implement_storage!(Clock);
+
+fn script(source: &str) -> Program<Vec<u8>> {
+    run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap()
+}
+
+/// Notify wins until the host actually polls. A positive subnormal delay
+/// still queues a job. Equal deadlines expire in registration order.
+#[test]
+fn deadlines_and_notifications() {
+    let setup = script(
+        "var b=new SharedArrayBuffer(16), a=new Int32Array(b), z=new BigInt64Array(b,8), log='';\
+         function track(w,k){if(w.async!==true)throw 1;\
+             w.value.then(function(v){log+=k+(v==='timed-out'?'t':v==='ok'?'n':'?');});}\
+         track(Atomics.waitAsync(a,2,0,5.01),'A');\
+         track(Atomics.waitAsync(z,0,0n,Number.MIN_VALUE),'B');\
+         track(Atomics.waitAsync(a,2,0,0.5),'C');\
+         track(Atomics.waitAsync(a,2,0),'D');\
+         Atomics.waitAsync(a,2,1,9).value==='not-equal' && \
+         Atomics.waitAsync(a,2,0,0).value==='timed-out'",
+    );
+    let notify = script("log==='Bt' && Atomics.notify(z,0)===2 && log==='Bt'");
+    let result = script("log==='BtCtAnDn' && Atomics.notify(a,2)===0");
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Jobs, Limit::Finite(3));
+        let host = Clock::default();
+        let realm = Realm::new(&host, &policy);
+        let start = EDGE - 100;
+        host.now.set(start);
+        assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Idle);
+        assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
+        assert_eq!(host.reads.get(), 3);
+        for now in [start, start, start - 1] {
+            host.now.set(now);
+            assert_eq!(
+                run(realm.poll_timeout()).unwrap(),
+                Timeout::PendingAt(start + 1)
+            );
+            assert!(!run(realm.run_next_job()).unwrap());
+        }
+        host.now.set(start + 1);
+        assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
+        assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
+        assert_eq!(
+            run(realm.poll_timeout()).unwrap(),
+            Timeout::PendingAt(start + 6)
+        );
+        let reads = host.reads.get();
+        host.now.set(EDGE);
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(run(realm.execute(&notify)).unwrap(), Value::Boolean(true));
+        assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Idle);
+        for _ in 0..3 {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(run(realm.execute(&result)).unwrap(), Value::Boolean(true));
+        assert_eq!(host.reads.get(), reads);
+    }
+}
+
+/// Restore preserves absolute deadlines and the live job charge. It
+/// cannot grant a clock, move a deadline, or increase a tighter quota.
+#[test]
+fn round_trip_and_rebind() {
+    let setup = script(
+        "var a=new Int32Array(new SharedArrayBuffer(4)), answer;\
+         var p=Atomics.waitAsync(a,0,0,2.1).value; p.then(v=>answer=v);",
+    );
+    let notify = script("Atomics.notify(a,0)===1");
+    let ok = script("answer==='ok'");
+    let expired = script("answer==='timed-out' && Atomics.notify(a,0)===0");
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Jobs, Limit::Finite(1));
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let host = Clock::default();
+            host.now.set(-5);
+            let live = Realm::new(&host, &policy);
+            run(live.execute(&setup)).unwrap();
+            let mut stream = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut stream).unwrap();
+            assert_eq!(checkpoint.budget().used(Resource::Jobs), 1);
+
+            let mut tighter = policy.clone();
+            tighter.set(Resource::Jobs, Limit::Finite(0));
+            assert!(matches!(
+                run(Realm::restore(
+                    &Local,
+                    &tighter,
+                    &checkpoint,
+                    &mut stream.input()
+                )),
+                Err(SnapshotError::Fault(Fault::Exhausted(Resource::Jobs)))
+            ));
+            let denied = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut stream.input(),
+            ))
+            .unwrap();
+            assert!(matches!(
+                run(denied.poll_timeout()),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::Clock
+                )))
+            ));
+            assert_eq!(run(denied.execute(&notify)).unwrap(), Value::Boolean(true));
+            assert!(run(denied.run_next_job()).unwrap());
+            assert_eq!(run(denied.execute(&ok)).unwrap(), Value::Boolean(true));
+
+            let second = Clock::default();
+            let restored = run(Realm::restore(
+                &second,
+                &policy,
+                &checkpoint,
+                &mut stream.input(),
+            ))
+            .unwrap();
+            assert_eq!(second.reads.get(), 0);
+            for (realm, clock) in [(&live, &host), (&restored, &second)] {
+                clock.now.set(-3);
+                assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::PendingAt(-2));
+                clock.now.set(-2);
+                assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
+                assert!(run(realm.run_next_job()).unwrap());
+                assert!(!run(realm.run_next_job()).unwrap());
+                assert_eq!(run(realm.execute(&expired)).unwrap(), Value::Boolean(true));
+            }
+            let mut original = Output::new(encoding);
+            let mut resumed = Output::new(encoding);
+            let left = live.snapshot(&mut original).unwrap();
+            let right = restored.snapshot(&mut resumed).unwrap();
+            assert_eq!(original.bytes(), resumed.bytes());
+            assert_eq!(left.budget().used(Resource::Jobs), 0);
+            for &resource in Resource::ALL {
+                assert_eq!(left.budget().used(resource), right.budget().used(resource));
+            }
+        }
+    }
+}
+
+/// Overflow never causes an early wake. Even an unreachable finite timer
+/// is a job until notification, and job exhaustion bypasses guest catch.
+#[test]
+fn outside_clock_range() {
+    let setup = script(
+        "var a=new Int32Array(new SharedArrayBuffer(4));\
+         try { Atomics.waitAsync(a,0,0,Number.MAX_VALUE).async; } catch(e) { false; }",
+    );
+    let notify = script("Atomics.notify(a,0)");
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let host = Clock::default();
+        policy.set(Resource::Jobs, Limit::Finite(0));
+        assert!(matches!(
+            run(Realm::new(&host, &policy).execute(&setup)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Jobs)))
+        ));
+        assert_eq!(host.reads.get(), 0);
+        policy.set(Resource::Jobs, Limit::Finite(1));
+        for start in [-EDGE, EDGE] {
+            host.now.set(start);
+            let realm = Realm::new(&host, &policy);
+            assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
+            host.now.set(EDGE);
+            assert_eq!(
+                run(realm.poll_timeout()).unwrap(),
+                Timeout::PendingAt(i64::MAX)
+            );
+            assert_eq!(run(realm.execute(&notify)).unwrap(), Value::Number(1.0));
+            assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Idle);
+            assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
+        }
+    }
+}

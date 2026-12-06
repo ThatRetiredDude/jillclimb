@@ -6,6 +6,7 @@
 use core::future::Future;
 use core::pin::pin;
 
+use date::Time;
 use heap_storage::Storage;
 use policy::{Budget, Fault, Host, Resource};
 use promise_elements::Element;
@@ -463,7 +464,7 @@ impl Promise {
         )
     }
 
-    /// Record an indefinite wait on a fresh intrinsic promise. Both
+    /// Record an atomic wait on a fresh intrinsic promise. Both
     /// stores publish in order, with the buffer first and the resolver last.
     pub const fn waiting(id: ObjectId, waiter: Waiter) -> Option<Self> {
         if !waiter.byte_offset.is_multiple_of(4)
@@ -492,6 +493,25 @@ impl Promise {
         }
     }
 
+    /// Enable just the resolving pair that immediately follows removal of
+    /// this atomic waiter. Even a restored alias cannot resolve it earlier.
+    pub fn wake<E>(&mut self, budget: &mut Budget, pair: Resolver) -> Result<(), Fault<E>> {
+        let State::Pending { phase, .. } = &mut self.state else {
+            return Err(Fault::InvalidState);
+        };
+        let Phase::Waiting(waiter) = phase else {
+            return Err(Fault::InvalidState);
+        };
+        if self.pair != pair {
+            return Err(Fault::InvalidState);
+        }
+        if waiter.deadline.is_some() {
+            budget.release(Resource::Jobs, 1)?;
+        }
+        *phase = Phase::Open;
+        Ok(())
+    }
+
     /// A fresh, settled intrinsic promise with no reactions. Only undefined
     /// can fulfill it here, so a thenable can never bypass assimilation.
     pub const fn completed(id: ObjectId, result: Result<(), Value>) -> Self {
@@ -510,7 +530,7 @@ impl Promise {
         let State::Pending { phase, .. } = &mut self.state else {
             return false;
         };
-        if !matches!(phase, Phase::Open | Phase::Waiting(_)) || self.pair != pair {
+        if *phase != Phase::Open || self.pair != pair {
             return false;
         }
         *phase = Phase::Claimed;
@@ -586,7 +606,12 @@ impl Promise {
                 phase: Phase::Waiting(waiter),
                 ..
             } => {
-                out.u8(5)?;
+                if let Some(deadline) = waiter.deadline {
+                    out.u8(6)?;
+                    out.u64(deadline.as_millis().cast_unsigned())?;
+                } else {
+                    out.u8(5)?;
+                }
                 out.u32(waiter.buffer.index())?;
                 out.size(waiter.byte_offset)?;
                 out.u32(waiter.resolve.index())
@@ -638,8 +663,15 @@ impl Promise {
                 State::Settled(Settlement::Fulfilled(value))
             }
             3 => State::Settled(Settlement::Rejected(input.value()?)),
-            5 if pair.round == 0 => {
+            tag @ (5 | 6) if pair.round == 0 => {
+                let deadline = if tag == 6 {
+                    let millis = input.u64()?.cast_signed();
+                    Some(Deadline::from_millis(millis).ok_or(SnapshotError::Invalid)?)
+                } else {
+                    None
+                };
                 let waiter = Waiter {
+                    deadline,
                     buffer: ObjectId::new(input.u32()?),
                     byte_offset: input.size()?,
                     resolve: ObjectId::new(input.u32()?),
@@ -713,6 +745,29 @@ pub struct Waiter {
     pub buffer: ObjectId,
     pub byte_offset: usize,
     pub resolve: ObjectId,
+    pub deadline: Option<Deadline>,
+}
+
+/// UTC milliseconds when a timeout can first fire. A deadline beyond
+/// the clock's range is still a finite job that notification can cancel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Deadline(i64);
+
+impl Deadline {
+    pub const BEYOND_CLOCK: Self = Self(i64::MAX);
+
+    pub fn from_millis(millis: i64) -> Option<Self> {
+        if millis != Self::BEYOND_CLOCK.0 {
+            Time::from_millis(millis)?;
+            // A queued delay is at least one millisecond beyond a valid start.
+            Time::from_millis(millis.checked_sub(1)?)?;
+        }
+        Some(Self(millis))
+    }
+
+    pub const fn as_millis(self) -> i64 {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -9,7 +9,7 @@ use buffer_snapshot::{external, validate};
 use buffers::{BufferId, Buffers};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use jobs::{Function, Promise, Waiter};
+use jobs::{Deadline, Function, Promise, Waiter};
 use policy::{Budget, Policy, Resource};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use typed_array::{Buffer, DataView, TypedArray};
@@ -301,6 +301,7 @@ fn wait_links() {
             buffer,
             byte_offset: 4,
             resolve,
+            deadline: None,
         };
         assert!(
             Promise::waiting(
@@ -387,6 +388,57 @@ fn wait_links() {
             let result = validate(&mut input, &heap, &buffers);
             if value == waiter {
                 result.unwrap();
+                input.finish().unwrap();
+            } else {
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
+            }
+        }
+    }
+}
+
+/// A queued timeout must be reachable from some valid clock sample, or
+/// use the one canonical representation for deadlines beyond the clock.
+#[test]
+fn timed_wait_wire_bounds() {
+    let limit: i64 = 8_640_000_000_000_000;
+    let waiter = Waiter {
+        buffer: ObjectId::new(1),
+        byte_offset: 4,
+        resolve: ObjectId::new(3),
+        deadline: Deadline::from_millis(-1),
+    };
+    let promise = Promise::waiting(ObjectId::new(2), waiter).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut tape = Tape::default();
+        let mut budget = Budget::new(&policy);
+        budget.charge(&Local, Resource::Jobs, 1).unwrap();
+        let mut out = Encoder::new(&Local, &mut tape, &budget, 1).unwrap();
+        promise.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        for (millis, valid) in [
+            (i64::MIN, false),
+            (-limit, false),
+            (-limit + 1, true),
+            (-1, true),
+            (0, true),
+            (limit, true),
+            (limit + 1, false),
+            (i64::MAX - 1, false),
+            (i64::MAX, true),
+        ] {
+            let mut candidate = tape.clone();
+            let field = candidate
+                .0
+                .iter_mut()
+                .find(|a| **a == Atom::U64(u64::MAX))
+                .unwrap();
+            *field = Atom::U64(millis.cast_unsigned());
+            let (mut input, _) =
+                Decoder::new(&Local, &mut candidate, &checkpoint, &policy, 1).unwrap();
+            let result = Promise::read_snapshot(&mut input);
+            if valid {
+                let restored = result.unwrap().waiter().unwrap();
+                assert_eq!(restored.deadline.unwrap().as_millis(), millis);
                 input.finish().unwrap();
             } else {
                 assert!(matches!(result, Err(SnapshotError::Invalid)));

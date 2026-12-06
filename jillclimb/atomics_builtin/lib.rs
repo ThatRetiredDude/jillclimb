@@ -181,12 +181,10 @@ impl Pending {
                 if timeout <= 0.0 {
                     return Ok(Action::Wait(Outcome::TimedOut));
                 }
-                if timeout.is_finite() {
-                    // TODO(anp) support positive deadlines when the embedder
-                    // can explicitly schedule and snapshot their timers.
-                    return Err(Fault::Unsupported.into());
-                }
-                Ok(Action::Wait(Outcome::Pending(access.address(state)?)))
+                Ok(Action::Wait(Outcome::Pending(
+                    access.address(state)?,
+                    timeout,
+                )))
             }
         }
     }

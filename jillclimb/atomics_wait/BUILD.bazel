@@ -6,10 +6,13 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/atomics",
+        "//jillclimb/binary",
         "//jillclimb/call",
+        "//jillclimb/date_builtin",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
+        "//jillclimb/math",
         "//jillclimb/policy",
         "//jillclimb/promise_objects",
         "//jillclimb/property",

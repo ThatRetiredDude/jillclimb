@@ -9,8 +9,8 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use jobs::{
-    Callback, Callbacks, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request, Requests,
-    Resumption, Settlement,
+    Callback, Callbacks, Deadline, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request,
+    Requests, Resumption, Settlement, Waiter,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use value::{ObjectId, RealmId, Value};
@@ -688,5 +688,46 @@ fn interrupted_realm_selection() {
         assert_eq!(budget.used(Resource::Jobs), 0);
         assert_eq!(promise.dormant().count(), 1);
         assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+    }
+}
+
+/// Aliased resolving pairs stay inert until a checked wake. Only a
+/// finite wait releases a job charge, exactly once and before claiming.
+#[test]
+fn atomic_resolver_requires_wake() {
+    let id = ObjectId::new(5);
+    let pair = Promise::new(id).1;
+    let wrong = Promise::new(ObjectId::new(4)).1;
+    let host = Store::default();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Jobs, Limit::Finite(1));
+        for deadline in [None, Deadline::from_millis(1)] {
+            let mut budget = Budget::new(&policy);
+            let jobs = usize::from(deadline.is_some());
+            budget.charge(&host, Resource::Jobs, jobs).unwrap();
+            let wait = Waiter {
+                buffer: ObjectId::new(2),
+                byte_offset: 0,
+                resolve: ObjectId::new(6),
+                deadline,
+            };
+            let mut promise = Promise::waiting(id, wait).unwrap();
+            assert!(!promise.claim(pair));
+            assert!(matches!(
+                promise.wake::<io::Error>(&mut budget, wrong),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(promise.waiter(), Some(wait));
+            assert_eq!(budget.used(Resource::Jobs), jobs);
+            promise.wake::<io::Error>(&mut budget, pair).unwrap();
+            assert_eq!(budget.used(Resource::Jobs), 0);
+            assert!(matches!(
+                promise.wake::<io::Error>(&mut budget, pair),
+                Err(Fault::InvalidState)
+            ));
+            assert!(promise.claim(pair));
+            assert!(!promise.claim(pair));
+            budget.check(&host).unwrap();
+        }
     }
 }

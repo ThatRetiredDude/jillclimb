@@ -117,9 +117,20 @@
   before the first poll. Transfer ownership only after validating the incoming
   guest result. Host calls use
   realm-local handles. Promise executors run synchronously and reactions run
-  FIFO when the embedder calls `Realm::run_next_job`. Charge ready jobs
-  and queued async generator requests against `Resource::Jobs`. Count
+  FIFO when the embedder calls `Realm::run_next_job`. Charge ready jobs,
+  queued async generator requests and pending finite atomic timeouts
+  against `Resource::Jobs`. Count
   dormant promise reactions against memory until they become ready.
+- Treat each instance as one nonblocking agent. Match atomic waits by shared
+  backing object and absolute byte offset. Notify in registration order.
+  A matching `Atomics.waitAsync` with a finite positive delay needs the
+  host's UTC clock. Round up to whole milliseconds. Keep the absolute
+  deadline and queued job charge on restore. Only the embedder advances
+  timeouts by calling `Realm::poll_timeout`. Poll the earliest deadline
+  first, breaking ties in registration order. Require the executing host
+  to grant each clock read. Indefinite waits, notifications and immediate
+  results need no clock. Release a timeout's job charge before enqueueing
+  its reactions. Never invoke a guest-supplied callback to wake a waiter.
 - Use `Budget::host_call` for async services. Start the request inside
   the callback after admission. Keep clock and randomness disabled unless
   the executing host supplies them. The embedder must wake suspended tasks

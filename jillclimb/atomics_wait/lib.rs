@@ -1,4 +1,4 @@
-//! Infinite asynchronous waits and FIFO notifications within a single agent.
+//! Atomic waits, embedder-polled timeouts and FIFO notifications in a single agent.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -8,7 +8,7 @@ use atomics::Address;
 use call::{Arguments, BuiltinStep, CallStep};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
-use jobs::{Function, Promise, Waiter};
+use jobs::{Deadline, Function, Promise, Waiter};
 use policy::{Budget, Fault, Resource};
 use property::Descriptor;
 use value::{ObjectId, PropertyKey, StringId, Value};
@@ -16,7 +16,7 @@ use value::{ObjectId, PropertyKey, StringId, Value};
 pub enum Outcome {
     NotEqual,
     TimedOut,
-    Pending(Address),
+    Pending(Address, f64),
 }
 
 impl Outcome {
@@ -31,7 +31,28 @@ impl Outcome {
     where
         H: HeapHost,
     {
-        let pending = matches!(self, Self::Pending(_));
+        let pending = matches!(self, Self::Pending(..));
+        let mut scheduled = budget.reserve(host, Resource::Jobs, 0)?;
+        let deadline = if let Self::Pending(_, delay) = self
+            && delay.is_finite()
+        {
+            if delay <= 0.0 {
+                return Err(Fault::InvalidState);
+            }
+            scheduled.grow(host, 1)?;
+            let now = pin!(date_builtin::now(host, &mut scheduled))
+                .await?
+                .as_millis();
+            // Pad a fractional delay up to the next whole millisecond.
+            // Add as integers so even subnormal delays at a large epoch
+            // cannot round down. Overflow is beyond every valid clock.
+            let duration = binary::to_integer_saturating(math::ceil(delay));
+            let at = now.saturating_add(duration);
+            Some(Deadline::from_millis(at).unwrap_or(Deadline::BEYOND_CLOCK))
+        } else {
+            None
+        };
+        let budget = &mut *scheduled;
         // One object, two names and two data properties, plus either
         // a short string or a capability (ten slots and ten code units).
         let (slots, units) = if pending { (15, 20) } else { (6, 19) };
@@ -40,12 +61,13 @@ impl Outcome {
         let value = match self {
             Self::NotEqual => Value::String(batch.intern_str(host, budget, "not-equal")?),
             Self::TimedOut => Value::String(batch.intern_str(host, budget, "timed-out")?),
-            Self::Pending(address) => {
+            Self::Pending(address, _) => {
                 let cap = promise_objects::new_capability(host, budget, &mut batch)?;
                 let waiter = Waiter {
                     buffer: address.buffer,
                     byte_offset: address.byte_offset,
                     resolve: cap.callbacks.resolve,
+                    deadline,
                 };
                 let promise = Promise::waiting(cap.promise, waiter).ok_or(Fault::InvalidState)?;
                 batch.set_kind(cap.promise, ObjectKind::Promise(promise))?;
@@ -62,6 +84,7 @@ impl Outcome {
         }
         budget.check(host)?;
         batch.commit();
+        scheduled.keep();
         Ok(Value::Object(object))
     }
 }
@@ -128,15 +151,6 @@ impl Notify {
             {
                 continue;
             }
-            // Never route a wake through an arbitrary guest callable.
-            let expected = Promise::new(ObjectId::new(index)).1;
-            let ObjectKind::PromiseFunction(Function::Resolve(pair)) = heap.kind(waiter.resolve)?
-            else {
-                return Err(Fault::InvalidState);
-            };
-            if pair != expected {
-                return Err(Fault::InvalidState);
-            }
             let message = if let Some(id) = self.message {
                 id
             } else {
@@ -146,8 +160,9 @@ impl Notify {
                 id
             };
             self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+            let callee = wake(host, budget, heap, ObjectId::new(index))?;
             return Ok(CallStep::Call {
-                callee: waiter.resolve,
+                callee,
                 receiver: Value::Undefined,
                 args: Arguments::One(Value::String(message)),
                 resume: self,
@@ -157,4 +172,78 @@ impl Notify {
             f64::from(self.count),
         ))))
     }
+}
+
+/// The next atomic timeout, without changing a guest object.
+pub enum NextTimeout {
+    Idle,
+    PendingAt(i64),
+    Due(ObjectId),
+}
+
+/// The oldest registration wins ties across the whole realm. Clock
+/// queries occur only on the embedder's explicit poll of a live timer.
+pub async fn poll<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+) -> Result<NextTimeout, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    if budget.used(Resource::Jobs) == 0 {
+        return Ok(NextTimeout::Idle);
+    }
+    let mut next = None;
+    for slot in 0..heap.slot_count()? {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let Some(ObjectKind::Promise(promise)) = heap.object_at(slot)? else {
+            continue;
+        };
+        let Some(deadline) = promise.waiter().and_then(|waiter| waiter.deadline) else {
+            continue;
+        };
+        if next.is_none_or(|(at, _)| deadline < at) {
+            next = Some((deadline, slot));
+        }
+    }
+    let Some((at, slot)) = next else {
+        return Ok(NextTimeout::Idle);
+    };
+    let now = pin!(date_builtin::now(host, budget)).await?;
+    if now.as_millis() < at.as_millis() {
+        Ok(NextTimeout::PendingAt(at.as_millis()))
+    } else {
+        Ok(NextTimeout::Due(ObjectId::new(slot)))
+    }
+}
+
+/// Release a single pending registration. The caller holds the realm
+/// lease and invokes this intrinsic resolver with a primitive immediately.
+/// The resolver cannot call guest code or assimilate a thenable.
+pub fn wake<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let ObjectKind::Promise(mut promise) = heap.kind(id)? else {
+        return Err(Fault::InvalidState);
+    };
+    let waiter = promise.waiter().ok_or(Fault::InvalidState)?;
+    let ObjectKind::PromiseFunction(Function::Resolve(pair)) = heap.kind(waiter.resolve)? else {
+        return Err(Fault::InvalidState);
+    };
+    if pair != Promise::new(id).1 {
+        return Err(Fault::InvalidState);
+    }
+    heap.transition(host, budget, id, |budget| {
+        promise.wake(budget, pair)?;
+        Ok(ObjectKind::Promise(promise))
+    })?;
+    Ok(waiter.resolve)
 }

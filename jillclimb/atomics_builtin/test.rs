@@ -11,7 +11,7 @@ use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::ObjectKind;
 use heap_test_host::{Local, ready};
 use intrinsic::{AtomicsMethod as Method, Intrinsic, WellKnownSymbol};
-use policy::{Budget, Fault, Limit, Policy, Resource};
+use policy::{Budget, Capability, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use typed_array::{Buffer, TypedArray};
 use value::{PropertyKey, Value};
@@ -165,7 +165,7 @@ fn notification_order() {
 }
 
 /// Sync wait cannot block this agent. Immediate async outcomes are ordinary
-/// data properties and an unavailable deadline never consults a clock.
+/// data properties. Positive finite delays need an explicit clock grant.
 #[test]
 fn immediate_waits() {
     realm(
@@ -182,6 +182,7 @@ fn immediate_waits() {
             );
             for (expected, time, message) in [
                 (1.0, 0.0, "not-equal"),
+                (1.0, f64::MAX, "not-equal"),
                 (0.0, 0.0, "timed-out"),
                 (0.0, f64::NEG_INFINITY, "timed-out"),
             ] {
@@ -220,7 +221,10 @@ fn immediate_waits() {
                     Method::WaitAsync,
                     call(&[array, n(0.0), n(0.0), time]),
                 ));
-                assert!(matches!(result, Err(Fault::Unsupported)));
+                assert!(matches!(
+                    result,
+                    Err(Fault::MissingCapability(Capability::Clock))
+                ));
             }
         },
     );
