@@ -69,6 +69,7 @@ fn eval_identity() {
 #[test]
 fn eval_spread() {
     for source in [
+        "function f(){let q=42;return eval(...['q'])} f()===42",
         "function f(){let x=3;return eval(...['x'],x=42)} f()===42",
         "function f(){let x=17;return (eval)(...[],...['x'])} f()===17",
         "function f(eval){return eval(...[40,2])} f((a,b)=>a+b)===42",
@@ -338,6 +339,8 @@ fn isolated_capabilities() {
     for policy in [Policy::default(), Policy::permissive()] {
         for source in [
             "try {eval('42')} catch(e){-1}",
+            "try {eval(...['42'])} catch(e){-1}",
+            "eval?.(...['42'])",
             "(0,eval)('42')",
             "Function('return 42')()",
             "new Function('return 42')()",
