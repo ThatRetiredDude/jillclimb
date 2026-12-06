@@ -116,7 +116,7 @@ fn main() {
             }
             measures.read(source);
         }
-        layout_source::emit(&numbers, plural);
+        layout_source::emit(&numbers);
         currencies(&numbers, &digits);
         width = width.max(measures.emit());
         println!("}},");

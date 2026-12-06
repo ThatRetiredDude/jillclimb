@@ -67,7 +67,8 @@ impl Format {
     const fn pattern(self) -> &'static Pattern {
         let [and, or, unit] = match self.locale {
             Locale::German => &TABLES.de,
-            Locale::English => &TABLES.en,
+            Locale::English | Locale::AmericanEnglish => &TABLES.en,
+            Locale::Spanish => &TABLES.es,
             Locale::IndianEnglish => &TABLES.en_in,
             Locale::Japanese => &TABLES.ja,
             Locale::Korean => &TABLES.ko,
@@ -186,6 +187,7 @@ struct Tables {
     de: Patterns,
     en: Patterns,
     en_in: Patterns,
+    es: Patterns,
     ja: Patterns,
     ko: Patterns,
     pt: Patterns,

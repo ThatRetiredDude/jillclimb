@@ -15,7 +15,7 @@ struct Scale {
 ///
 /// # Panics
 /// Aborts generation if a required field or supported pattern is missing.
-pub fn emit(numbers: &[&str], plural: &str) {
+pub fn emit(numbers: &[&str]) {
     let symbols = sections(numbers, "symbols", "latn");
     for (field, key) in [
         ("decimal", "decimal"),
@@ -95,8 +95,8 @@ pub fn emit(numbers: &[&str], plural: &str) {
     let short = compact(&decimal, "short");
     let long = compact(&decimal, "long");
     assert!(!short.is_empty());
-    scales("short", &short, plural);
-    scales("long", if long.is_empty() { &short } else { &long }, plural);
+    scales("short", &short);
+    scales("long", if long.is_empty() { &short } else { &long });
 }
 
 fn marks(numbers: &[&str], system: &str) {
@@ -190,7 +190,7 @@ fn compact(groups: &[Element<'_>], width: &str) -> BTreeMap<usize, Scale> {
     map
 }
 
-fn scales(width: &str, entries: &BTreeMap<usize, Scale>, plural: &str) {
+fn scales(width: &str, entries: &BTreeMap<usize, Scale>) {
     println!("{width}: &[");
     let mut prior = None;
     for (&magnitude, scale) in entries {
@@ -209,18 +209,13 @@ fn scales(width: &str, entries: &BTreeMap<usize, Scale>, plural: &str) {
         let (power, other) = fields(pattern);
         let (first, one) = fields(scale.one.as_ref().unwrap_or(pattern));
         assert_eq!(first, power);
-        if power == magnitude {
-            println!("Compact {{ power: {power}, one: {one:?}, other: {other:?} }},");
-            prior = Some((power, one, other));
-        } else {
-            let (previous, singular, suffix) = prior.as_ref().unwrap();
-            assert_eq!(*previous, power);
-            assert_eq!(*suffix, other);
-            // German and European Portuguese require i = 1 and v = 0
-            // for singular. Their 10+ rows repeat the plural label.
-            if *singular != one {
-                assert!(matches!(plural, "de" | "pt-PT") && one == other);
-            }
+        let row = (power, one, other);
+        if prior.as_ref() != Some(&row) {
+            println!(
+                "Compact {{ first: {magnitude}, power: {power}, one: {:?}, other: {:?} }},",
+                row.1, row.2
+            );
+            prior = Some(row);
         }
     }
     println!("],");

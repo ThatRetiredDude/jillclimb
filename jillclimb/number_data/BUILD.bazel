@@ -18,6 +18,7 @@ filegroup(
         "@cldr//:common/main/en.xml",
         "@cldr//:common/main/en_001.xml",
         "@cldr//:common/main/en_IN.xml",
+        "@cldr//:common/main/es.xml",
         "@cldr//:common/main/ja.xml",
         "@cldr//:common/main/ko.xml",
         "@cldr//:common/main/pt.xml",

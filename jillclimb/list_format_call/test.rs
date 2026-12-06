@@ -37,7 +37,7 @@ fn list_elements() {
         const r = f.resolvedOptions();
         const pair = f.formatToParts(['', '']);
         Object.keys(r).join() === 'locale,type,style' &&
-            r.locale === 'en' && r.type === 'conjunction' && r.style === 'long' &&
+            r.locale === 'en-US' && r.type === 'conjunction' && r.style === 'long' &&
             r !== f.resolvedOptions() && p.length === 5 &&
             p[0].value === a[0] && p[2].type === 'element' && p[2].value === '' &&
             Object.keys(p[1]).join() === 'type,value' &&

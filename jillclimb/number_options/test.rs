@@ -201,7 +201,7 @@ fn errors() {
         js.parse(tag, Value::Undefined)
             .unwrap()
             .locale_units()
-            .eq("en-u-nu-latn".encode_utf16())
+            .eq("en-US-u-nu-latn".encode_utf16())
     );
 }
 

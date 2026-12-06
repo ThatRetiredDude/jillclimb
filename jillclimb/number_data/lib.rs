@@ -38,7 +38,8 @@ impl Table {
     pub const fn get(locale: Locale) -> &'static Self {
         match locale {
             Locale::German => &TABLES.de,
-            Locale::English => &TABLES.en,
+            Locale::English | Locale::AmericanEnglish => &TABLES.en,
+            Locale::Spanish => &TABLES.es,
             Locale::IndianEnglish => &TABLES.en_in,
             Locale::Japanese => &TABLES.ja,
             Locale::Korean => &TABLES.ko,
@@ -66,11 +67,13 @@ impl Table {
     /// Extend the largest available scale for arbitrarily large integers.
     pub fn compact(&self, magnitude: i32, long: bool) -> Option<&'static Compact> {
         let scales = if long { self.long } else { self.short };
-        scales.iter().rev().find(|scale| scale.power <= magnitude)
+        scales.iter().rev().find(|scale| scale.first <= magnitude)
     }
 }
 
 pub struct Compact {
+    // The first decimal magnitude selecting this row may exceed its exponent.
+    pub first: i32,
     pub power: i32,
     pub one: &'static str,
     pub other: &'static str,
@@ -137,6 +140,7 @@ struct Tables {
     de: Table,
     en: Table,
     en_in: Table,
+    es: Table,
     ja: Table,
     ko: Table,
     pt: Table,

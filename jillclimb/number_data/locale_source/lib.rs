@@ -11,11 +11,12 @@ use cldr_xml::without_comments;
 /// The first key of each chain names a pattern table. Append root as
 /// the final parent. The second field selects a cardinal rule set.
 /// CLDR places `en_IN` under `en_001` and `zh_Hant` directly under root.
-/// `zh_Hant_TW` contributes no overrides to these pattern families.
+/// `en_US` and `zh_Hant_TW` contribute no overrides to these families.
 pub const SOURCES: &[(&[&str], &str)] = &[
     (&["de"], "de"),
     (&["en"], "en"),
     (&["en_IN", "en_001", "en"], "en"),
+    (&["es"], "es"),
     (&["ja"], "ja"),
     (&["ko"], "ko"),
     (&["pt"], "pt"),

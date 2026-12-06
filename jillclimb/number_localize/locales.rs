@@ -249,3 +249,21 @@ fn all_ratios() {
         }
     }
 }
+
+/// Spanish omits grouping in four-digit numbers and distinguishes a
+/// compact singular million. US English retains the original patterns.
+#[test]
+fn spanish_and_us() {
+    let mut o = options(Locale::Spanish);
+    assert_eq!(format(1234.5, o), "1234,5");
+    assert_eq!(format(12345.5, o), "12.345,5");
+    o.notation = Notation::Compact(CompactDisplay::Long);
+    assert_eq!(format(1e6, o), "1 millón");
+    assert_eq!(format(2e6, o), "2 millones");
+    assert_eq!(format(1e7, o), "10 millones");
+    o.notation = Notation::Compact(CompactDisplay::Short);
+    assert_eq!(format(1e9, o), "1000\u{a0}M");
+    assert_eq!(format(1e10, o), "10\u{a0}mil\u{a0}M");
+    o = options(Locale::AmericanEnglish);
+    assert_eq!(format(-1234.5, o), "-1,234.5");
+}

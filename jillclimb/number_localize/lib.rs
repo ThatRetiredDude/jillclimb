@@ -173,9 +173,11 @@ impl<'a> Localized<'a> {
             Amount::Finite(n) => {
                 let mut units = [0; WIDTH * 2];
                 let numeral = Numeral::new(n, self.options, &mut units, || Ok(()))?;
-                self.finite(numeral, n.power, &mut visit)?;
+                self.finite(numeral, n.power, n.magnitude, &mut visit)?;
             }
-            Amount::Integer(n, numeral) => self.finite(numeral, n.power, &mut visit)?,
+            Amount::Integer(n, numeral) => {
+                self.finite(numeral, n.power, n.magnitude, &mut visit)?
+            }
         }
         let mut emit = |kind, text: &str| visit(kind, Part::Text(text));
         if let (Some(symbol), Some(pattern)) = (symbol, pattern)
@@ -371,6 +373,7 @@ impl<'a> Localized<'a> {
         &self,
         numeral: Numeral<'_>,
         power: i32,
+        magnitude: i32,
         visit: &mut impl FnMut(&'static str, Part<'_>) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
         let table = Table::get(self.options.locale);
@@ -444,8 +447,8 @@ impl<'a> Localized<'a> {
             }
             Notation::Compact(_) => {
                 if power != 0 {
-                    let scale =
-                        number_round::compact(self.options, power).ok_or(Fault::InvalidState)?;
+                    let scale = number_round::compact(self.options, magnitude)
+                        .ok_or(Fault::InvalidState)?;
                     let text = if scale.one != scale.other && self.label_is_one(table, true)? {
                         scale.one
                     } else {
@@ -580,6 +583,7 @@ where
 {
     if left.exponent != right.exponent
         || left.power != right.power
+        || left.magnitude != right.magnitude
         || left.fraction != right.fraction
         || left.digits.len() != right.digits.len()
     {

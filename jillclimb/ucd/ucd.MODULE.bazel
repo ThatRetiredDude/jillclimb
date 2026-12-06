@@ -126,6 +126,7 @@ exports_files([
     "common/main/en.xml",
     "common/main/en_001.xml",
     "common/main/en_IN.xml",
+    "common/main/es.xml",
     "common/main/ja.xml",
     "common/main/ko.xml",
     "common/main/pt.xml",
