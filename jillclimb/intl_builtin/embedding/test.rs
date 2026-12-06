@@ -57,6 +57,46 @@ fn canonical_lists() {
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
 
+/// A proxy's prototype trap precedes locale reads. A revoked new target
+/// can provide an object but cannot supply the realm for a default prototype.
+#[test]
+fn segmenter_prototype() {
+    let source = r"
+        const S = Intl.Segmenter, sentinel = {}, custom = Object.create(S.prototype);
+        let trace = '';
+        const locales = {get length(){ trace += 'L'; return 0; }};
+        const options = {get granularity(){ trace += 'G'; return 'word'; }};
+        function make(value) {
+            const rev = Proxy.revocable(function(){}, {
+                get(target, key, receiver) {
+                    if (key !== 'prototype' || receiver !== rev.proxy) throw 1;
+                    trace += 'P';
+                    rev.revoke();
+                    if (value === sentinel) throw sentinel;
+                    return value;
+                }
+            });
+            return Reflect.construct(S, [locales, options], rev.proxy);
+        }
+        try { make(sentinel); throw 2; } catch (e) { if (e !== sentinel) throw e; }
+        try { make(42); throw 3; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+        const s = make(custom);
+        Object.getPrototypeOf(s) === custom && s.resolvedOptions().granularity === 'word'
+            && trace === 'PPPLG';
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Language and option errors reach the embedder as typed guest
 /// exceptions, and the realm remains usable for the next evaluation.
 #[test]

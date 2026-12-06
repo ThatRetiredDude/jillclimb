@@ -4,16 +4,17 @@
 
 use core::pin::pin;
 
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::Text;
+use constructor_prototype::Step as Prototype;
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_option::{Kind, Options};
 use intrinsic::{IntlMethod, Intrinsic};
 use policy::{Budget, Fault, Resource};
 use segment::{Granularity, Locale};
-use to_object::Prototype;
 use value::{ObjectId, Value};
 
+const DEFAULT: Intrinsic = Intrinsic::SegmenterPrototype;
 const TYPE: Step = Step::Invoke(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 const RANGE: Step = Step::Invoke(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range)));
 
@@ -45,7 +46,7 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Prototype,
+    Prototype(ObjectId),
     Locales(ObjectId, locale_request::Resume),
     Option(Settings, intl_option::Resume),
     Argument(IntlMethod, intl_option::Resume),
@@ -139,20 +140,15 @@ where
             let Some(target) = call.new_target else {
                 return Ok(TYPE);
             };
-            return match to_object::prototype(
-                host,
-                budget,
-                heap,
-                target,
-                Intrinsic::SegmenterPrototype,
-            )? {
+            let step = pin!(constructor_prototype::begin(
+                host, budget, heap, target, DEFAULT
+            ))
+            .await?;
+            return match step {
                 Prototype::Ready(id) => pin!(locales(host, budget, heap, call, id)).await,
-                Prototype::Getter(callee) => Ok(Step::Invoke(CallStep::Call {
-                    callee,
-                    receiver: Value::Object(target),
-                    args: Arguments::None,
-                    resume: Resume(Phase::Prototype),
-                })),
+                Prototype::Invoke(next) => Ok(Step::Invoke(
+                    next.map_resume(|()| Resume(Phase::Prototype(target))),
+                )),
             };
         }
         IntlMethod::Segment | IntlMethod::Containing => {
@@ -199,8 +195,12 @@ where
         }
     };
     match next.0 {
-        Phase::Prototype => {
-            let id = to_object::prototype_value(heap, value, Intrinsic::SegmenterPrototype)?;
+        Phase::Prototype(target) => {
+            let Some(id) =
+                constructor_prototype::finish(host, budget, heap, target, value, DEFAULT)?
+            else {
+                return Ok(TYPE);
+            };
             pin!(locales(host, budget, heap, call, id)).await
         }
         Phase::Locales(id, next) => {
