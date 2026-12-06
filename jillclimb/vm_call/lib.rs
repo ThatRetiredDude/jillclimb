@@ -92,6 +92,7 @@ pub enum Method {
     Buffer(view_vm::Resume),
     Promise(promise_builtin::Resume),
     ProxyCall(proxy_call::Resume),
+    AsyncIterator(async_iterator::Resume),
     Builtin(builtin::Resume),
     Json(json_builtin::Resume),
     Numeric(numeric_call::Resume),
@@ -575,6 +576,12 @@ where
                     constructor_check(host, self.programs)
                 )
             );
+        } else if let Some(operation) = async_iterator::Operation::select(kind) {
+            invoke!(
+                output,
+                Method::AsyncIterator,
+                operation.invoke(host, view.budget, self.heap, call)
+            );
         } else if let ObjectKind::PromiseFunction(function) = kind {
             invoke!(
                 output,
@@ -883,6 +890,11 @@ where
                     )
                 );
             }
+            Method::AsyncIterator(next) => invoke!(
+                output,
+                Method::AsyncIterator,
+                next.resume(host, view.budget, self.heap, self.jobs, result)
+            ),
             Method::Promise(next) => invoke!(
                 output,
                 Method::Promise,

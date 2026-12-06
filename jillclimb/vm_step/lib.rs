@@ -22,7 +22,7 @@ use lexical::Bindings;
 use method::Definition;
 use operators::{binary, to_boolean, unary};
 use policy::{Budget, Fault};
-use value::{PropertyKey, Value};
+use value::{ObjectId, PropertyKey, Value};
 use vm_flow::{Input, Resume, Step, read};
 use vm_function::FunctionAction;
 use vm_private::Private;
@@ -62,7 +62,7 @@ impl<'a> Action<'a> {
             Instruction::LeaveScope => Self::Leave,
             Instruction::Handler { .. } => Self::Direct(Step::Next),
             // TODO(anp) Supply the remaining object and iteration operations.
-            Instruction::AsyncFromSync { .. } | Instruction::EnterWith { .. } => {
+            Instruction::EnterWith { .. } => {
                 return Err(Fault::Unsupported);
             }
             Instruction::Closure { dst, function } => {
@@ -228,6 +228,7 @@ impl<'a> Action<'a> {
             Instruction::NewTarget { dst } => Self::Heap(HeapAction::NewTarget(dst)),
             Instruction::IteratorKey { .. }
             | Instruction::AsyncIteratorKey { .. }
+            | Instruction::AsyncFromSync { .. }
             | Instruction::DisposeKey { .. }
             | Instruction::DisposeResult { .. }
             | Instruction::RequireCallable { .. }
@@ -321,7 +322,17 @@ impl<'a> Action<'a> {
             }
             return Ok(Self::Direct(Step::Error(ErrorKind::Type)));
         }
-        let action = if let Instruction::SuppressedError {
+        let action = if let Instruction::AsyncFromSync {
+            dst,
+            iterator,
+            next,
+        } = instruction
+        {
+            let Value::Object(iterator) = read(slots, iterator)? else {
+                return Err(Fault::InvalidState);
+            };
+            HeapAction::AsyncFromSync(dst, iterator, read(slots, next)?)
+        } else if let Instruction::SuppressedError {
             dst,
             error,
             suppressed,
@@ -523,6 +534,7 @@ pub enum HeapAction<'a> {
     ForInStart(Register, Value),
     ForInNext(Register, Value),
     List(Register, Option<(ArgumentList, Value)>),
+    AsyncFromSync(Register, ObjectId, Value),
     Symbol(Register, WellKnownSymbol),
     DisposeResult(Register, Result<(), Value>),
     SuppressedError(Register, Value, Value),
@@ -601,6 +613,11 @@ impl HeapAction<'_> {
                 pin!(heap.reserve(host, budget, 1, 0)).await?;
                 let list = heap.extend_list(host, budget, item)?;
                 Step::Write(dst, list.token())
+            }
+            Self::AsyncFromSync(dst, iterator, next) => {
+                let wrapper =
+                    pin!(async_iterator::wrap(host, budget, heap, iterator, next)).await?;
+                Step::Write(dst, Value::Object(wrapper))
             }
             Self::Symbol(dst, key) => Step::Write(dst, Value::Symbol(heap.well_known(key)?)),
             Self::DisposeResult(dst, result) => {
