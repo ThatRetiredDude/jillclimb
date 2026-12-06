@@ -79,8 +79,10 @@ fn fuel_is_realm_local() {
 fn check(source: &str) {
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let realm = Realm::new(&Local, &policy);
-    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    for policy in [policy, Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
 }
 
 /// Constructing a String reads an inherited prototype getter after
@@ -229,6 +231,86 @@ fn pattern_creation_reads_only_the_selected_hook() {
         other[Symbol.match] = true;
         first === 0 && searches === 0 && reads === 1 &&
             matched[0] === "a" && "aba".search(other) === 0
+        "#,
+    );
+}
+
+/// Revocation during a prototype read permits an explicit object
+/// result but prevents fallback to the constructor's intrinsic realm.
+#[test]
+fn constructor_revocation_during_prototype_read() {
+    check(
+        r#"
+        var marker = {}, selected = {}, log = "";
+        var input = { toString: function(){ log += "s"; return 32.5; } };
+        Reflect.get = function(){ throw 1; };
+        function attempt(value) {
+            var pair = Proxy.revocable(function(){}, {get: function(target,key,receiver){
+                if (key !== "prototype" || receiver !== pair.proxy) throw 2;
+                log += "g";
+                pair.revoke();
+                if (value === marker) throw marker;
+                return value;
+            }});
+            return Reflect.construct(String, [input], pair.proxy);
+        }
+        var a = attempt(selected);
+        var bad = false, thrown = false;
+        try { attempt(7); } catch(e) { bad = e instanceof TypeError; }
+        try { attempt(marker); } catch(e) { thrown = e === marker; }
+        log === "sgsgsg" && bad && thrown && Object.getPrototypeOf(a) === selected &&
+            String.prototype.valueOf.call(a) === "32.5"
+        "#,
+    );
+}
+
+/// String.raw interleaves inherited reads with conversions. It never
+/// tests indexed presence and cannot be redirected by replacing Reflect.
+#[test]
+fn intercepted_raw_literals() {
+    check(
+        r#"
+        var log = "";
+        var data = Object.create(new Proxy({}, {
+            has: function(){ throw 1; },
+            get: function(target,key,receiver) {
+                if (receiver !== data) throw 2;
+                log += key;
+                if (key === "raw") return receiver;
+                if (key === "length") return {valueOf: function(){ log += "n"; return 2; }};
+                if (key === "0") return "x";
+            }
+        }));
+        var separator = {toString: function(){ log += "s"; return "*"; }};
+        Reflect.get = function(){ throw 3; };
+        String.raw(data, separator) === "x*undefined" && log === "rawlengthn0s1"
+        "#,
+    );
+}
+
+/// A locale list skips absent entries, sees data installed by a presence
+/// trap and still validates later entries before selecting the first tag.
+#[test]
+fn intercepted_locale_order() {
+    check(
+        r#"
+        var log = "";
+        var list = Object.create(new Proxy({}, {
+            has: function(target,key) {
+                log += "h" + key;
+                if (key === "1") Object.defineProperty(list, key, {value:"tr"});
+                return key !== "0";
+            },
+            get: function(target,key,receiver) {
+                if (receiver !== list) throw 1;
+                log += "g" + key;
+                if (key === "length") return 3;
+                if (key === "2") return "en";
+                throw 2;
+            }
+        }));
+        Reflect.has = Reflect.get = function(){ throw 3; };
+        "I".toLocaleLowerCase(list) === "ı" && log === "glengthh0h1h2g2"
         "#,
     );
 }
