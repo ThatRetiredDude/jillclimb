@@ -297,7 +297,7 @@ where
 {
     budget.charge(host, Resource::Fuel, 1)?;
     match resume.0 {
-        Stage::Weak(r) => pin!(r.resume(host, budget, heap, result))
+        Stage::Weak(r) => pin!(r.resume(host, budget, heap, call, result))
             .await
             .map(|s| s.map_resume(|r| Resume(Stage::Weak(r)))),
         Stage::Construct(r) => pin!(r.resume(host, budget, heap, tables, call, result))

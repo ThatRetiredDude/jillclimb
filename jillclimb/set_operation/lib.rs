@@ -4,7 +4,6 @@
 
 use core::pin::pin;
 
-use access::Get;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use collection::{CollectionHost, CollectionId, CollectionIterator, Collections, Kind, Mode};
 use heap::{Heap, HeapHost, ObjectKind};
@@ -52,10 +51,18 @@ impl Method {
             task,
             stage: Stage::Query(Query::Size(None)),
         };
-        match access::named(host, budget, heap, other, &b"size".map(u16::from))? {
-            Get::Getter(callee) => Ok(resume.getter(callee)),
-            Get::Value(value) => pin!(resume.resume(host, budget, heap, tables, Ok(value))).await,
-        }
+        let step = pin!(proxy_trap::read_named(
+            host,
+            budget,
+            heap,
+            other,
+            &b"size".map(u16::from)
+        ))
+        .await?;
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            return Ok(step.map_resume(|()| resume));
+        };
+        pin!(resume.resume(host, budget, heap, tables, Ok(value))).await
     }
 }
 
@@ -66,15 +73,6 @@ pub struct Resume {
 }
 
 impl Resume {
-    const fn getter(self, callee: ObjectId) -> CallStep<Self> {
-        CallStep::Call {
-            callee,
-            receiver: Value::Object(self.task.other),
-            args: Arguments::None,
-            resume: self,
-        }
-    }
-
     pub async fn resume<H>(
         self,
         host: &H,
@@ -166,9 +164,11 @@ impl Resume {
         H: HeapHost + CollectionHost,
     {
         // GetSetRecord orders size conversion, has and keys before
-        // comparing sizes. Each read can suspend on a guest getter.
+        // comparing sizes. Each read can suspend on a getter or trap.
+        let has_name = b"has".map(u16::from);
+        let keys_name = b"keys".map(u16::from);
         loop {
-            let get = match query {
+            let name: &[u16] = match query {
                 Query::Size(resume) => {
                     let step = pin!(coerce_size(host, budget, heap, value, resume)).await?;
                     let CallStep::Complete(BuiltinStep::Return(raw)) = step else {
@@ -190,7 +190,7 @@ impl Resume {
                         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range)));
                     }
                     query = Query::Has(size);
-                    access::named(host, budget, heap, task.other, &b"has".map(u16::from))?
+                    &has_name
                 }
                 Query::Has(size) => {
                     let Value::Object(has) = value else {
@@ -200,7 +200,7 @@ impl Resume {
                         return Ok(TYPE_ERROR);
                     }
                     query = Query::Keys(size, has);
-                    access::named(host, budget, heap, task.other, &b"keys".map(u16::from))?
+                    &keys_name
                 }
                 Query::Keys(size, has) => {
                     let Value::Object(keys) = value else {
@@ -213,16 +213,14 @@ impl Resume {
                     return pin!(task.start(host, budget, heap, tables, other)).await;
                 }
             };
-            match get {
-                Get::Getter(callee) => {
-                    return Ok(Self {
-                        task,
-                        stage: Stage::Query(query),
-                    }
-                    .getter(callee));
-                }
-                Get::Value(data) => value = data,
-            }
+            let step = pin!(proxy_trap::read_named(host, budget, heap, task.other, name)).await?;
+            let CallStep::Complete(BuiltinStep::Return(data)) = step else {
+                return Ok(step.map_resume(|()| Self {
+                    task,
+                    stage: Stage::Query(query),
+                }));
+            };
+            value = data;
         }
     }
 }

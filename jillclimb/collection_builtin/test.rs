@@ -6,7 +6,7 @@ use access::Get;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use collection::Collections;
 use collection_builtin::{Resume, begin, resume};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, CollectionMethod as Method, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
@@ -741,4 +741,122 @@ fn map_group_failures() {
         outcome(t.resume(r, c, Err(Value::Null))),
         BuiltinStep::Throw(items)
     );
+}
+
+/// Revoking a constructor while its prototype is read prevents a fallback
+/// to its realm. An object result needs no fallback and remains usable.
+#[test]
+fn revoked_new_target() {
+    let mut t = Test::new();
+    let target = t.heap.intrinsic(Intrinsic::Object).unwrap();
+    let target = t
+        .heap
+        .create_bound_function(&Local, &mut t.budget, target, None, Value::Null, &[])
+        .unwrap();
+    let get = t.heap.intrinsic(Intrinsic::ReflectGet).unwrap();
+    let handler = t.object();
+    let name = t
+        .heap
+        .intern_str(&Local, &mut t.budget, "prototype")
+        .unwrap();
+    for (method, item) in [
+        (Method::Map, Value::Undefined),
+        (Method::Set, Value::Null),
+        (Method::WeakMap, Value::Null),
+        (Method::WeakSet, Value::Undefined),
+        (Method::WeakRef, Value::Object(handler)),
+        (Method::FinalizationRegistry, Value::Object(target)),
+    ] {
+        let proxy = t
+            .heap
+            .create_object(
+                &Local,
+                &mut t.budget,
+                ObjectKind::Proxy {
+                    kind: ProxyKind::Constructor,
+                    slots: Some(ProxySlots { target, handler }),
+                },
+                None,
+            )
+            .unwrap();
+        let revoke = t
+            .heap
+            .create_object(
+                &Local,
+                &mut t.budget,
+                ObjectKind::ProxyRevoker(Some(proxy)),
+                None,
+            )
+            .unwrap();
+        let args = [item];
+        let c = Call {
+            new_target: Some(proxy),
+            ..call(Value::Undefined, &args)
+        };
+        let r = requested(
+            t.begin(method, c),
+            get,
+            Value::Undefined,
+            &[
+                Value::Object(proxy),
+                Value::String(name),
+                Value::Object(proxy),
+            ],
+        );
+        t.heap.revoke_proxy(&Local, &mut t.budget, revoke).unwrap();
+        assert_eq!(outcome(t.resume(r, c, Ok(Value::Null))), TYPE_ERROR);
+        let result = returned(t.resume(r, c, Ok(Value::Object(handler))));
+        assert_eq!(t.heap.prototype(object(result)).unwrap(), Some(handler));
+    }
+}
+
+/// Set size shortcuts cannot bypass the ordered `GetSetRecord` reads.
+/// An inherited proxy observes the original set-like object each time.
+#[test]
+fn intercepted_set_record() {
+    let mut t = Test::new();
+    let source = set(&mut t, &[1]);
+    let get = t.heap.intrinsic(Intrinsic::ReflectGet).unwrap();
+    let target = t.object();
+    let proxy = t
+        .heap
+        .create_object(
+            &Local,
+            &mut t.budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: Some(ProxySlots {
+                    target,
+                    handler: target,
+                }),
+            },
+            None,
+        )
+        .unwrap();
+    let other = t
+        .heap
+        .create_object(&Local, &mut t.budget, ObjectKind::Ordinary, Some(proxy))
+        .unwrap();
+    let args = [Value::Object(other)];
+    let c = call(source, &args);
+    let mut step = t.begin(Method::SetIsSubsetOf, c);
+    for (name, result) in [
+        ("size", Value::Number(0.0)),
+        ("has", Value::Object(get)),
+        ("keys", Value::Object(get)),
+    ] {
+        let key = t.heap.intern_str(&Local, &mut t.budget, name).unwrap();
+        let r = requested(
+            step,
+            get,
+            Value::Undefined,
+            &[Value::Object(proxy), Value::String(key), args[0]],
+        );
+        assert_eq!(
+            outcome(t.resume(r, c, Err(source))),
+            BuiltinStep::Throw(source)
+        );
+        step = t.resume(r, c, Ok(result));
+    }
+    assert_eq!(returned(step), Value::Boolean(false));
 }

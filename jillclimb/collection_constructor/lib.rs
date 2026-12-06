@@ -5,9 +5,9 @@
 
 use core::pin::pin;
 
-use access::Get;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use collection::{CollectionHost, Collections, Kind};
+use constructor_prototype::Step;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use iterable_entries::{Cursor, Entry, Mode, Progress};
@@ -35,7 +35,19 @@ impl Resume {
         budget.charge(host, Resource::Fuel, 1)?;
         match self.0 {
             After::Prototype(kind) => match result {
-                Ok(proto) => {
+                Ok(value) => {
+                    let target = call.new_target.ok_or(Fault::InvalidState)?;
+                    let Some(proto) = constructor_prototype::finish(
+                        host,
+                        budget,
+                        heap,
+                        target,
+                        value,
+                        prototype(kind),
+                    )?
+                    else {
+                        return Ok(CallStep::Complete(TYPE_ERROR));
+                    };
                     pin!(initialize(
                         host,
                         budget,
@@ -179,9 +191,17 @@ where
     let Some(new_target) = call.new_target else {
         return Ok(CallStep::Complete(TYPE_ERROR));
     };
-    match access::named(host, budget, heap, new_target, &b"prototype".map(u16::from))? {
-        Get::Getter(callee) => Ok(getter(callee, new_target, After::Prototype(kind))),
-        Get::Value(proto) => {
+    let step = pin!(constructor_prototype::begin(
+        host,
+        budget,
+        heap,
+        new_target,
+        prototype(kind)
+    ))
+    .await?;
+    match step {
+        Step::Invoke(step) => Ok(step.map_resume(|()| Resume(After::Prototype(kind)))),
+        Step::Ready(proto) => {
             pin!(initialize(
                 host,
                 budget,
@@ -202,17 +222,12 @@ async fn initialize<H>(
     heap: &mut Heap<H>,
     tables: &mut Collections<H>,
     kind: Kind,
-    proto: Value,
+    proto: ObjectId,
     items: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + CollectionHost,
 {
-    let proto = if let Value::Object(proto) = proto {
-        proto
-    } else {
-        heap.intrinsic(prototype(kind))?
-    };
     let target = pin!(create(host, budget, heap, tables, kind, proto)).await?;
     if matches!(items, Value::Null | Value::Undefined) {
         return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
@@ -220,10 +235,18 @@ where
         ))));
     }
     let name = if kind.is_set() { b"add" } else { b"set" };
-    match access::named(host, budget, heap, target, &name.map(u16::from))? {
-        Get::Getter(callee) => Ok(getter(callee, target, After::Adder(target, kind))),
-        Get::Value(method) => pin!(open(host, budget, heap, target, kind, method, items)).await,
-    }
+    let step = pin!(proxy_trap::read_named(
+        host,
+        budget,
+        heap,
+        target,
+        &name.map(u16::from)
+    ))
+    .await?;
+    let CallStep::Complete(BuiltinStep::Return(method)) = step else {
+        return Ok(step.map_resume(|()| Resume(After::Adder(target, kind))));
+    };
+    pin!(open(host, budget, heap, target, kind, method, items)).await
 }
 
 async fn open<H>(
@@ -253,13 +276,4 @@ where
     pin!(mode.open(host, budget, heap, items))
         .await
         .map(|step| adder.follow(step))
-}
-
-const fn getter(callee: ObjectId, receiver: ObjectId, stage: After) -> CallStep<Resume> {
-    CallStep::Call {
-        callee,
-        receiver: Value::Object(receiver),
-        args: Arguments::None,
-        resume: Resume(stage),
-    }
 }

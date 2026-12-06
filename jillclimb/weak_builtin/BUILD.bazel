@@ -5,8 +5,8 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb/collection_builtin:__pkg__"],
     deps = [
-        "//jillclimb/access",
         "//jillclimb/call",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
