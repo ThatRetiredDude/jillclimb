@@ -4716,28 +4716,32 @@ fn private_snapshot_links() {
     }
 }
 
-/// Async iterator wrappers and rejection handlers retain earlier objects.
+/// Iterator wrappers and rejection handlers retain earlier objects.
 /// A non-callable next is valid on acquisition. Forged links fail on restore.
 #[test]
-fn async_iterator_links() {
+fn iterator_links() {
     let object = |kind| Record::Object {
         kind,
         prototype: None,
         extensible: true,
     };
     let image = |iterator, next: Option<u32>, rejected, valid| {
-        let records = [
-            Record::String { end: 0 },
-            object(ObjectKind::Ordinary),
-            object(ObjectKind::AsyncFromSync {
-                iterator: ObjectId::new(iterator),
-                next: next.map(ObjectId::new),
-            }),
-            object(ObjectKind::IteratorReject(ObjectId::new(rejected))),
-            object(ObjectKind::IteratorUnwrap(true)),
-            object(ObjectKind::IteratorUnwrap(false)),
-        ];
-        check_image(&records, &[], valid);
+        let iterator = ObjectId::new(iterator);
+        let next = next.map(ObjectId::new);
+        for wrapper in [
+            ObjectKind::AsyncFromSync { iterator, next },
+            ObjectKind::WrappedIterator { iterator, next },
+        ] {
+            let records = [
+                Record::String { end: 0 },
+                object(ObjectKind::Ordinary),
+                object(wrapper),
+                object(ObjectKind::IteratorReject(ObjectId::new(rejected))),
+                object(ObjectKind::IteratorUnwrap(true)),
+                object(ObjectKind::IteratorUnwrap(false)),
+            ];
+            check_image(&records, &[], valid);
+        }
     };
     image(1, Some(1), 1, true);
     image(1, None, 2, true);

@@ -536,8 +536,13 @@ where
             out.u32(string.index())?;
             out.size(index)
         }
-        ObjectKind::AsyncFromSync { iterator, next } => {
-            out.u8(61)?;
+        ObjectKind::AsyncFromSync { iterator, next }
+        | ObjectKind::WrappedIterator { iterator, next } => {
+            out.u8(if matches!(kind, ObjectKind::AsyncFromSync { .. }) {
+                61
+            } else {
+                70
+            })?;
             out.u32(iterator.index())?;
             write_index(out, next.map(ObjectId::index))
         }
@@ -753,10 +758,15 @@ where
             string: StringId::new(input.u32()?),
             index: input.size()?,
         },
-        61 => ObjectKind::AsyncFromSync {
-            iterator: ObjectId::new(input.u32()?),
-            next: read_index(input)?.map(ObjectId::new),
-        },
+        tag @ (61 | 70) => {
+            let iterator = ObjectId::new(input.u32()?);
+            let next = read_index(input)?.map(ObjectId::new);
+            if tag == 61 {
+                ObjectKind::AsyncFromSync { iterator, next }
+            } else {
+                ObjectKind::WrappedIterator { iterator, next }
+            }
+        }
         62 => ObjectKind::IteratorUnwrap(input.flag()?),
         63 => ObjectKind::IteratorReject(ObjectId::new(input.u32()?)),
         72 => ObjectKind::JointIterator(read_joint(input)?),

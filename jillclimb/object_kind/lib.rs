@@ -40,6 +40,11 @@ pub enum ObjectKind {
         // failure without retaining a primitive that cannot be observed.
         next: Option<ObjectId>,
     },
+    /// Immutable iterator record of an Iterator.from wrapper.
+    WrappedIterator {
+        iterator: ObjectId,
+        next: Option<ObjectId>,
+    },
     IteratorUnwrap(bool),
     IteratorReject(ObjectId),
     JointIterator(JointIterator),

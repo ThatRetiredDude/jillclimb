@@ -3426,7 +3426,8 @@ impl<H: HeapHost> Heap<H> {
                     return Err(SnapshotError::Invalid);
                 }
             }
-            ObjectKind::AsyncFromSync { iterator, next } => {
+            ObjectKind::AsyncFromSync { iterator, next }
+            | ObjectKind::WrappedIterator { iterator, next } => {
                 if iterator.index() >= index {
                     return Err(SnapshotError::Invalid);
                 }
