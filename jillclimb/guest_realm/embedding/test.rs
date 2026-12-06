@@ -189,6 +189,41 @@ fn constructor_and_species_fallback() {
     );
 }
 
+/// A borrowed @@hasInstance runs in its own realm, even through a bound
+/// target. An absent handler uses the caller's. Guest throws keep their identity.
+#[test]
+fn instance_error_realm() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let realm = host.start(&policy);
+        check(
+            &realm,
+            r"
+            const other = create();
+            const key = Symbol.hasInstance;
+            const target = () => 0;
+            let handler = other.Function.prototype[key];
+            Object.defineProperty(target, key, {get() { return handler }});
+            const bound = target.bind(null);
+            function failsIn(ctor, expected) {
+                try { ({}) instanceof ctor }
+                catch (e) { return Object.getPrototypeOf(e) === expected.prototype }
+                return false;
+            }
+            const crossed = failsIn(target, other.TypeError) &&
+                failsIn(bound, other.TypeError) && failsIn(other.parseInt, other.TypeError);
+            handler = null;
+            const fallback = failsIn(bound, TypeError) && !(0 instanceof other.parseInt);
+            handler = other.Function.prototype[key];
+            const reason = {};
+            Object.defineProperty(target, 'prototype', {get() { throw reason }});
+            try { ({}) instanceof bound; false }
+            catch (e) { e === reason && crossed && fallback }
+        ",
+        );
+    }
+}
+
 /// Promise scheduling stays FIFO across globals. Result promises use the
 /// constructor's realm, while handler results and errors use each handler's.
 #[test]
