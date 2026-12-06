@@ -2,10 +2,10 @@
 #![cfg(test)]
 
 use array_callback::{Resume, Step};
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, ErrorKind, Source};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{ArrayMethod, Builtin};
+use intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, Value};
@@ -46,6 +46,68 @@ impl Realm {
         };
         realm.define(object, "length", Descriptor::data(Value::Number(length)));
         realm
+    }
+
+    fn array(length: u32) -> Self {
+        let mut budget = Budget::new(&Policy::default());
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 20, 32)).unwrap();
+        let parent = heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
+        let callback = heap.intrinsic(Intrinsic::Object).unwrap();
+        let object = heap
+            .create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::Array {
+                    length,
+                    writable: true,
+                },
+                Some(parent),
+            )
+            .unwrap();
+        Self {
+            budget,
+            heap,
+            object,
+            parent,
+            callback,
+        }
+    }
+
+    fn collected(&mut self, step: Step, values: &[Option<Value>]) {
+        let BuiltinStep::Return(Value::Object(output)) = finished(step) else {
+            panic!("missing output")
+        };
+        assert_ne!(output, self.object);
+        assert_eq!(
+            self.heap.kind(output).unwrap(),
+            ObjectKind::Array {
+                length: u32::try_from(values.len()).unwrap(),
+                writable: true
+            }
+        );
+        for (index, value) in values.iter().enumerate() {
+            let key = self
+                .heap
+                .intern_index(&Local, &mut self.budget, u32::try_from(index).unwrap())
+                .unwrap();
+            let own = self
+                .heap
+                .own(&Local, &mut self.budget, output, PropertyKey::String(key))
+                .unwrap();
+            let actual = own.map(|descriptor| {
+                assert!(descriptor.configurable && descriptor.enumerable);
+                let Kind::Data {
+                    value,
+                    writable: true,
+                } = descriptor.kind
+                else {
+                    panic!("expected writable data")
+                };
+                value
+            });
+            assert_eq!(actual, *value);
+        }
     }
 
     fn define(&mut self, object: ObjectId, key: &str, descriptor: Descriptor) {
@@ -300,4 +362,140 @@ fn sparse_large_ranges_are_metered() {
         )),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
+}
+
+/// Map retains holes and defines own data properties. Filter compacts
+/// selected original values despite callback mutation.
+#[test]
+fn collect_sparse_and_inherited_values() {
+    for method in [ArrayMethod::Map, ArrayMethod::Filter] {
+        let mut r = Realm::array(3);
+        let object = Value::Object(r.object);
+        r.define(r.parent, "1", r.getter());
+        r.define(r.object, "2", Descriptor::data(Value::Null));
+        let getter = r.start(method, &[Value::Object(r.callback)]);
+        let next = r.requested(getter, object, &[]);
+        let step = r.resume(next, Ok(Value::Boolean(false)));
+        let next = r.requested(
+            step,
+            Value::Undefined,
+            &[Value::Boolean(false), Value::Number(1.0), object],
+        );
+        r.define(r.object, "1", Descriptor::data(Value::Boolean(true)));
+        let step = r.resume(next, Ok(object));
+        let next = r.requested(
+            step,
+            Value::Undefined,
+            &[Value::Null, Value::Number(2.0), object],
+        );
+        let result = r.resume(next, Ok(Value::Undefined));
+        if method == ArrayMethod::Map {
+            r.collected(result, &[None, Some(object), Some(Value::Undefined)]);
+        } else {
+            r.collected(result, &[Some(Value::Boolean(false))]);
+        }
+    }
+}
+
+/// `flatMap` skips holes, runs inner getters on the mapped array, and
+/// leaves a nested array intact after exactly one level of flattening.
+#[test]
+fn flatten_once_after_callback() {
+    let mut r = Realm::array(2);
+    let object = Value::Object(r.object);
+    r.define(r.object, "1", Descriptor::data(Value::Null));
+    let inner = r
+        .heap
+        .create_object(
+            &Local,
+            &mut r.budget,
+            ObjectKind::Array {
+                length: 3,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+    r.define(inner, "0", r.getter());
+    let step = r.start(ArrayMethod::FlatMap, &[Value::Object(r.callback)]);
+    let next = r.requested(
+        step,
+        Value::Undefined,
+        &[Value::Null, Value::Number(1.0), object],
+    );
+    let step = r.resume(next, Ok(Value::Object(inner)));
+    let next = r.requested(step, Value::Object(inner), &[]);
+    r.define(inner, "2", Descriptor::data(Value::Undefined));
+    r.define(inner, "3", r.getter());
+    let result = r.resume(next, Ok(Value::Object(inner)));
+    r.collected(
+        result,
+        &[Some(Value::Object(inner)), Some(Value::Undefined)],
+    );
+}
+
+/// Callback validation precedes species lookup. A custom constructor
+/// receives the right length and an unwritable output raises a guest error.
+#[test]
+fn species_and_output_rejection() {
+    let mut r = Realm::array(1);
+    let callback = Value::Object(r.callback);
+    let object = Value::Object(r.object);
+    r.define(r.object, "constructor", r.getter());
+    r.define(r.object, "0", Descriptor::data(Value::Null));
+    assert_eq!(
+        finished(r.start(ArrayMethod::Map, &[])),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    let ctor = r
+        .heap
+        .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let species = PropertyKey::Symbol(r.heap.well_known(WellKnownSymbol::Species).unwrap());
+    assert!(
+        r.heap
+            .define(
+                &Local,
+                &mut r.budget,
+                ctor,
+                species,
+                Descriptor::data(callback).into()
+            )
+            .unwrap()
+    );
+    r.heap
+        .prevent_extensions(&Local, &mut r.budget, ctor)
+        .unwrap();
+    for (method, length) in [
+        (ArrayMethod::Map, 1.0),
+        (ArrayMethod::Filter, 0.0),
+        (ArrayMethod::FlatMap, 0.0),
+    ] {
+        let getter = r.start(method, &[callback]);
+        let next = r.requested(getter, object, &[]);
+        let step = r.resume(next, Ok(Value::Object(ctor)));
+        let Step::Forward {
+            callee,
+            new_target,
+            args: Source::Values(args),
+            resume,
+            ..
+        } = step
+        else {
+            panic!("missing construction")
+        };
+        assert_eq!(callee, r.callback);
+        assert_eq!(new_target, Some(callee));
+        assert_eq!(args.as_ref(), [Value::Number(length)]);
+        let step = r.resume(resume, Ok(Value::Object(ctor)));
+        let next = r.requested(
+            step,
+            Value::Undefined,
+            &[Value::Null, Value::Number(0.0), object],
+        );
+        assert_eq!(
+            finished(r.resume(next, Ok(Value::Boolean(true)))),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+    }
 }

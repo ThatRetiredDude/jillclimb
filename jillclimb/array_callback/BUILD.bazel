@@ -6,7 +6,10 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/access",
+        "//jillclimb/array_length",
         "//jillclimb/array_like",
+        "//jillclimb/array_species",
+        "//jillclimb/array_write",
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/heap",
@@ -24,6 +27,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":array_callback",
+        "//jillclimb/bootstrap",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",

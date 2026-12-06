@@ -1,11 +1,13 @@
-//! Array predicates and reductions. Getter and callback calls use VM frames.
+//! Array iteration, reductions, and mapping. All guest calls use VM frames.
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use access::Get;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use coerce::{to_boolean, to_number};
-use heap::{Heap, HeapHost};
+use coerce::to_boolean;
+use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::ArrayMethod;
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -22,9 +24,11 @@ pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Length(Start),
+    Length(Start, array_length::Resume),
+    Species(Items, Transform, array_species::Resume),
     Element(Iteration, Length),
-    Callback(Iteration, Value),
+    Callback(Iteration, Length, Value),
+    Inner(Iteration, Indices),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -32,24 +36,205 @@ struct Start {
     object: ObjectId,
     callback: Value,
     argument: Option<Value>,
-    method: Method,
+    method: Method<Transform>,
     reverse: bool,
+}
+
+impl Start {
+    fn length<H>(self, heap: &Heap<H>, step: array_length::Step) -> Result<Work, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let length = match step {
+            array_length::Step::Length(length) => length,
+            array_length::Step::Invoke(step) => {
+                return Ok(Work::Yield(
+                    step.map_resume(|next| Resume(Next::Length(self, next))),
+                ));
+            }
+        };
+        let Value::Object(callback) = self.callback else {
+            return Ok(Work::Yield(TYPE_ERROR));
+        };
+        if !heap.kind(callback)?.is_callable() {
+            return Ok(Work::Yield(TYPE_ERROR));
+        }
+        let items = Items {
+            indices: Indices {
+                object: self.object,
+                start: 0,
+                end: length.get(),
+                reverse: self.reverse,
+            },
+            callback,
+            argument: self.argument,
+        };
+        Ok(match self.method {
+            Method::Visit(visit) => Work::Scan(Iteration {
+                items,
+                method: Method::Visit(visit),
+            }),
+            Method::Collect(kind) => Work::Species(items, kind),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Iteration {
-    object: ObjectId,
+    items: Items,
+    method: Method<Output>,
+}
+
+impl Iteration {
+    fn element(mut self, index: Length, value: Value) -> Work {
+        let number = Value::Number(index.number());
+        let object = Value::Object(self.items.indices.object);
+        let (receiver, args) = if matches!(self.method, Method::Visit(Visit::Reduce)) {
+            let Some(accumulator) = self.items.argument else {
+                self.items.argument = Some(value);
+                return Work::Scan(self);
+            };
+            (
+                Value::Undefined,
+                Arguments::Four([accumulator, value, number, object]),
+            )
+        } else {
+            (
+                self.items.argument.unwrap_or(Value::Undefined),
+                Arguments::Three([value, number, object]),
+            )
+        };
+        Work::Yield(Step::Call {
+            callee: self.items.callback,
+            receiver,
+            args,
+            resume: Resume(Next::Callback(self, index, value)),
+        })
+    }
+
+    fn returned<H>(
+        mut self,
+        heap: &Heap<H>,
+        index: Length,
+        element: Value,
+        result: Value,
+    ) -> Result<Work, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let visit = match &mut self.method {
+            Method::Visit(visit) => *visit,
+            Method::Collect(output) => match output.kind {
+                Transform::Map => {
+                    output.next = index.get();
+                    return Ok(Work::Write(self, result, None));
+                }
+                Transform::Filter => {
+                    return Ok(if to_boolean(heap, result)? {
+                        Work::Write(self, element, None)
+                    } else {
+                        Work::Scan(self)
+                    });
+                }
+                Transform::FlatMap => {
+                    if let Value::Object(object) = result
+                        && let ObjectKind::Array { length, .. } = heap.kind(object)?
+                    {
+                        let end = usize::try_from(length).map_err(|_| Fault::Overflow)?;
+                        let inner = Indices {
+                            object,
+                            start: 0,
+                            end,
+                            reverse: false,
+                        };
+                        return Ok(Work::Flatten(self, inner));
+                    }
+                    return Ok(Work::Write(self, result, None));
+                }
+            },
+        };
+        let value = match visit {
+            Visit::ForEach => None,
+            Visit::Reduce => {
+                self.items.argument = Some(result);
+                None
+            }
+            Visit::Find => to_boolean(heap, result)?.then_some(element),
+            Visit::FindIndex => to_boolean(heap, result)?.then_some(Value::Number(index.number())),
+            Visit::Some => to_boolean(heap, result)?.then_some(Value::Boolean(true)),
+            Visit::Every => (!to_boolean(heap, result)?).then_some(Value::Boolean(false)),
+        };
+        Ok(if let Some(value) = value {
+            Work::Yield(Step::Complete(BuiltinStep::Return(value)))
+        } else {
+            Work::Scan(self)
+        })
+    }
+
+    const fn finish(self) -> Step {
+        let value = match self.method {
+            Method::Collect(output) => Value::Object(output.object),
+            Method::Visit(visit) => match visit {
+                Visit::ForEach | Visit::Find => Value::Undefined,
+                Visit::FindIndex => Value::Number(-1.0),
+                Visit::Some => Value::Boolean(false),
+                Visit::Every => Value::Boolean(true),
+                Visit::Reduce => {
+                    let Some(accumulator) = self.items.argument else {
+                        return TYPE_ERROR;
+                    };
+                    accumulator
+                }
+            },
+        };
+        Step::Complete(BuiltinStep::Return(value))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Items {
+    indices: Indices,
     callback: ObjectId,
     argument: Option<Value>,
-    method: Method,
+}
+
+impl Items {
+    fn species<E>(
+        self,
+        kind: Transform,
+        step: CallStep<array_species::Resume>,
+    ) -> Result<Work, Fault<E>> {
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            return Ok(Work::Yield(
+                step.map_resume(|next| Resume(Next::Species(self, kind, next))),
+            ));
+        };
+        let Value::Object(object) = value else {
+            return Err(Fault::InvalidState);
+        };
+        let method = Method::Collect(Output {
+            kind,
+            object,
+            next: 0,
+        });
+        Ok(Work::Scan(Iteration {
+            items: self,
+            method,
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Indices {
+    object: ObjectId,
     reverse: bool,
     start: usize,
     end: usize,
 }
 
-impl Iteration {
-    /// Take one position from the captured range. No property value is
-    /// captured until its turn, including after an intervening guest call.
+impl Indices {
+    /// Take one position from the captured range. Values are read live,
+    /// including after an intervening guest call.
     fn next<E>(&mut self) -> Result<Option<Length>, Fault<E>> {
         if self.start == self.end {
             return Ok(None);
@@ -64,78 +249,42 @@ impl Iteration {
         };
         Ok(Some(Length::new(index).ok_or(Fault::InvalidState)?))
     }
+}
 
-    fn element(&mut self, index: Length, value: Value) -> Option<Step> {
-        let index = Value::Number(index.number());
-        let object = Value::Object(self.object);
-        let (receiver, args) = if self.method == Method::Reduce {
-            let Some(accumulator) = self.argument else {
-                self.argument = Some(value);
-                return None;
-            };
-            (
-                Value::Undefined,
-                Arguments::Four([accumulator, value, index, object]),
-            )
+#[derive(Clone, Copy, Debug)]
+enum Method<T> {
+    Visit(Visit),
+    Collect(T),
+}
+
+impl Method<Transform> {
+    const fn from_array(method: ArrayMethod) -> Option<Self> {
+        if let ArrayMethod::ForEach = method {
+            Some(Self::Visit(Visit::ForEach))
+        } else if let ArrayMethod::Some = method {
+            Some(Self::Visit(Visit::Some))
+        } else if let ArrayMethod::Every = method {
+            Some(Self::Visit(Visit::Every))
+        } else if matches!(method, ArrayMethod::Find | ArrayMethod::FindLast) {
+            Some(Self::Visit(Visit::Find))
+        } else if matches!(method, ArrayMethod::FindIndex | ArrayMethod::FindLastIndex) {
+            Some(Self::Visit(Visit::FindIndex))
+        } else if matches!(method, ArrayMethod::Reduce | ArrayMethod::ReduceRight) {
+            Some(Self::Visit(Visit::Reduce))
+        } else if let ArrayMethod::Map = method {
+            Some(Self::Collect(Transform::Map))
+        } else if let ArrayMethod::Filter = method {
+            Some(Self::Collect(Transform::Filter))
+        } else if let ArrayMethod::FlatMap = method {
+            Some(Self::Collect(Transform::FlatMap))
         } else {
-            (
-                self.argument.unwrap_or(Value::Undefined),
-                Arguments::Three([value, index, object]),
-            )
-        };
-        let found = if self.method == Method::FindIndex {
-            index
-        } else {
-            value
-        };
-        Some(Step::Call {
-            callee: self.callback,
-            receiver,
-            args,
-            resume: Resume(Next::Callback(*self, found)),
-        })
-    }
-
-    fn returned<H>(
-        &mut self,
-        heap: &Heap<H>,
-        found: Value,
-        result: Value,
-    ) -> Result<Option<Value>, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        Ok(match self.method {
-            Method::ForEach => None,
-            Method::Reduce => {
-                self.argument = Some(result);
-                None
-            }
-            Method::Find | Method::FindIndex => to_boolean(heap, result)?.then_some(found),
-            Method::Some => to_boolean(heap, result)?.then_some(Value::Boolean(true)),
-            Method::Every => (!to_boolean(heap, result)?).then_some(Value::Boolean(false)),
-        })
-    }
-
-    const fn finish(self) -> Step {
-        let value = match self.method {
-            Method::ForEach | Method::Find => Value::Undefined,
-            Method::FindIndex => Value::Number(-1.0),
-            Method::Some => Value::Boolean(false),
-            Method::Every => Value::Boolean(true),
-            Method::Reduce => {
-                let Some(accumulator) = self.argument else {
-                    return TYPE_ERROR;
-                };
-                accumulator
-            }
-        };
-        Step::Complete(BuiltinStep::Return(value))
+            None
+        }
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Method {
+#[derive(Clone, Copy, Debug)]
+enum Visit {
     ForEach,
     Some,
     Every,
@@ -144,22 +293,137 @@ enum Method {
     Reduce,
 }
 
-impl Method {
-    const fn from_array(method: ArrayMethod) -> Option<Self> {
-        if let ArrayMethod::ForEach = method {
-            Some(Self::ForEach)
-        } else if let ArrayMethod::Some = method {
-            Some(Self::Some)
-        } else if let ArrayMethod::Every = method {
-            Some(Self::Every)
-        } else if matches!(method, ArrayMethod::Find | ArrayMethod::FindLast) {
-            Some(Self::Find)
-        } else if matches!(method, ArrayMethod::FindIndex | ArrayMethod::FindLastIndex) {
-            Some(Self::FindIndex)
-        } else if matches!(method, ArrayMethod::Reduce | ArrayMethod::ReduceRight) {
-            Some(Self::Reduce)
-        } else {
-            None
+#[derive(Clone, Copy, Debug)]
+enum Transform {
+    Map,
+    Filter,
+    FlatMap,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Output {
+    kind: Transform,
+    object: ObjectId,
+    next: usize,
+}
+
+enum Work {
+    Yield(Step),
+    Species(Items, Transform),
+    Scan(Iteration),
+    Flatten(Iteration, Indices),
+    Write(Iteration, Value, Option<Indices>),
+}
+
+impl Work {
+    async fn run<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        loop {
+            budget.charge(host, Resource::Fuel, 1)?;
+            self = match self {
+                Self::Yield(step) => return Ok(step),
+                Self::Species(items, kind) => {
+                    let length = if matches!(kind, Transform::Map) {
+                        items.indices.end
+                    } else {
+                        0
+                    };
+                    let step = pin!(array_species::begin(
+                        host,
+                        budget,
+                        heap,
+                        items.indices.object,
+                        length
+                    ))
+                    .await?;
+                    items.species(kind, step)?
+                }
+                Self::Scan(mut iteration) => {
+                    let Some(index) = iteration.items.indices.next()? else {
+                        return Ok(iteration.finish());
+                    };
+                    let object = iteration.items.indices.object;
+                    match pin!(array_like::element_get(
+                        host,
+                        budget,
+                        heap,
+                        object,
+                        index.get()
+                    ))
+                    .await?
+                    {
+                        Some(Get::Getter(callee)) => {
+                            return Ok(getter(callee, object, Next::Element(iteration, index)));
+                        }
+                        Some(Get::Value(value)) => iteration.element(index, value),
+                        None if matches!(
+                            iteration.method,
+                            Method::Visit(Visit::Find | Visit::FindIndex)
+                        ) =>
+                        {
+                            iteration.element(index, Value::Undefined)
+                        }
+                        None => Self::Scan(iteration),
+                    }
+                }
+                Self::Flatten(iteration, mut inner) => {
+                    if let Some(index) = inner.next()? {
+                        match pin!(array_like::element_get(
+                            host,
+                            budget,
+                            heap,
+                            inner.object,
+                            index.get()
+                        ))
+                        .await?
+                        {
+                            Some(Get::Getter(callee)) => {
+                                return Ok(getter(
+                                    callee,
+                                    inner.object,
+                                    Next::Inner(iteration, inner),
+                                ));
+                            }
+                            Some(Get::Value(value)) => Self::Write(iteration, value, Some(inner)),
+                            None => Self::Flatten(iteration, inner),
+                        }
+                    } else {
+                        Self::Scan(iteration)
+                    }
+                }
+                Self::Write(mut iteration, value, inner) => {
+                    let Method::Collect(output) = &mut iteration.method else {
+                        return Err(Fault::InvalidState);
+                    };
+                    // FlattenIntoArray rejects an additional element at 2^53 - 1.
+                    if output.next >= Length::MAX.get()
+                        || !pin!(array_write::define(
+                            host,
+                            budget,
+                            heap,
+                            output.object,
+                            output.next,
+                            value
+                        ))
+                        .await?
+                    {
+                        return Ok(TYPE_ERROR);
+                    }
+                    output.next = output.next.checked_add(1).ok_or(Fault::Overflow)?;
+                    if let Some(inner) = inner {
+                        Self::Flatten(iteration, inner)
+                    } else {
+                        Self::Scan(iteration)
+                    }
+                }
+            }
         }
     }
 }
@@ -195,20 +459,18 @@ where
     if let Some(value) = argument {
         heap.check_value(value)?;
     }
-    let Some(object) = to_object(host, budget, heap, call.receiver).await? else {
+    let Some(object) = pin!(to_object(host, budget, heap, call.receiver)).await? else {
         return Ok(TYPE_ERROR);
     };
-    let next = Next::Length(Start {
+    let start = Start {
         object,
         callback,
         argument,
         method,
         reverse,
-    });
-    match array_like::length_get(host, budget, heap, object).await? {
-        Get::Getter(callee) => Ok(getter(callee, object, next)),
-        Get::Value(length) => resume(host, budget, heap, Resume(next), Ok(length)).await,
-    }
+    };
+    let step = pin!(array_length::begin(host, budget, heap, object)).await?;
+    pin!(start.length(heap, step)?.run(host, budget, heap)).await
 }
 
 pub async fn resume<H>(
@@ -230,59 +492,22 @@ where
         }
     };
     heap.check_value(value)?;
-    let mut iteration = match resume.0 {
-        Next::Length(start) => {
-            // TODO(anp) resume object-to-number conversion through the coercion continuation.
-            let Some(number) = to_number(host, budget, heap, value)? else {
-                return Ok(TYPE_ERROR);
-            };
-            let Value::Object(callback) = start.callback else {
-                return Ok(TYPE_ERROR);
-            };
-            if !heap.kind(callback)?.is_callable() {
-                return Ok(TYPE_ERROR);
-            }
-            Iteration {
-                object: start.object,
-                callback,
-                argument: start.argument,
-                method: start.method,
-                reverse: start.reverse,
-                start: 0,
-                end: Length::from_number(number).get(),
-            }
+    let work = match resume.0 {
+        Next::Length(start, next) => {
+            let step = pin!(array_length::resume(host, budget, heap, next, Ok(value))).await?;
+            start.length(heap, step)?
         }
-        Next::Element(mut iteration, index) => {
-            if let Some(step) = iteration.element(index, value) {
-                return Ok(step);
-            }
-            iteration
+        Next::Species(items, kind, next) => {
+            let step = pin!(array_species::resume(host, budget, heap, next, Ok(value))).await?;
+            items.species(kind, step)?
         }
-        Next::Callback(mut iteration, found) => {
-            if let Some(value) = iteration.returned(heap, found, value)? {
-                return Ok(Step::Complete(BuiltinStep::Return(value)));
-            }
-            iteration
+        Next::Element(iteration, index) => iteration.element(index, value),
+        Next::Callback(iteration, index, element) => {
+            iteration.returned(heap, index, element, value)?
         }
+        Next::Inner(iteration, inner) => Work::Write(iteration, value, Some(inner)),
     };
-    while let Some(index) = iteration.next()? {
-        budget.charge(host, Resource::Fuel, 1)?;
-        let object = iteration.object;
-        let value = match array_like::element_get(host, budget, heap, object, index.get()).await? {
-            Some(Get::Getter(callee)) => {
-                return Ok(getter(callee, object, Next::Element(iteration, index)));
-            }
-            Some(Get::Value(value)) => value,
-            None if matches!(iteration.method, Method::Find | Method::FindIndex) => {
-                Value::Undefined
-            }
-            None => continue,
-        };
-        if let Some(step) = iteration.element(index, value) {
-            return Ok(step);
-        }
-    }
-    Ok(iteration.finish())
+    pin!(work.run(host, budget, heap)).await
 }
 
 const fn getter(callee: ObjectId, object: ObjectId, next: Next) -> Step {
