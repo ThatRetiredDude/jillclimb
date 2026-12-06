@@ -29,6 +29,7 @@ pub struct Resume(Phase);
 enum Phase {
     Prototype,
     Deque(array_deque::Resume),
+    Slice(array_slice::Resume),
     Length(Search, array_length::Resume),
     Index(Search, Length, primitive::Resume),
     Element(Cursor),
@@ -244,6 +245,11 @@ where
             let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
             return pin!(list(host, budget, heap, call, prototype)).await;
         }
+        ArrayMethod::Slice => {
+            return Ok(pin!(array_slice::begin(host, budget, heap, call))
+                .await?
+                .map_resume(|next| Resume(Phase::Slice(next))));
+        }
         ArrayMethod::Push => {
             return pin!(deque(host, budget, heap, array_deque::Method::Push, call)).await;
         }
@@ -289,7 +295,6 @@ where
         | ArrayMethod::Reduce
         | ArrayMethod::ReduceRight
         | ArrayMethod::Reverse
-        | ArrayMethod::Slice
         | ArrayMethod::Some
         | ArrayMethod::Sort
         | ArrayMethod::Splice
@@ -330,6 +335,11 @@ where
     };
     heap.check_value(value)?;
     match resume.0 {
+        Phase::Slice(next) => Ok(
+            pin!(array_slice::resume(host, budget, heap, next, call, value))
+                .await?
+                .map_resume(|next| Resume(Phase::Slice(next))),
+        ),
         Phase::Deque(next) => Ok(pin!(array_deque::resume(
             host,
             budget,
