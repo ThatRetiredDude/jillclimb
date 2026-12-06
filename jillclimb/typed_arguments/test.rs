@@ -81,6 +81,11 @@ fn replacement() {
         "var b=new ArrayBuffer(1,{ maxByteLength: 2 });var a=new Uint8Array(b); \
          var r=a.with(1,{ valueOf:function(){b.resize(2);return 9;} }); \
          r.length===1 && r[0]===0 && a[1]===0",
+        "var b=new ArrayBuffer(0,{ maxByteLength: 2 }), a=new Uint8Array(b), err; \
+         var v={valueOf(){b.resize(2);return 9}}; \
+         var r=a.with(-0.5,v); b.resize(0); \
+         try { a.with(-1,v); } catch(e) {err=e} \
+         r.length===0 && err instanceof RangeError && a.length===2",
         "var b=new ArrayBuffer(16,{ maxByteLength: 16 }); var a=new Float64Array(b); \
          var r=a.with(0,{valueOf:function(){b.resize(8);return 1;}}); \
          r.length===2 && r[0]===1 && Number.isNaN(r[1])",
