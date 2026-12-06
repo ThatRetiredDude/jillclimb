@@ -42,6 +42,7 @@ const TAGS: &[(Intrinsic, &str)] = &[
     (Intrinsic::SegmenterPrototype, "Intl.Segmenter"),
     (Intrinsic::NumberFormatPrototype, "Intl.NumberFormat"),
     (Intrinsic::DateTimeFormatPrototype, "Intl.DateTimeFormat"),
+    (Intrinsic::LocalePrototype, "Intl.Locale"),
     (Intrinsic::GeneratorFunctionPrototype, "GeneratorFunction"),
     (Intrinsic::GeneratorPrototype, "Generator"),
     (Intrinsic::ArrayIteratorPrototype, "Array Iterator"),

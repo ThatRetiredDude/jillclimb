@@ -368,3 +368,46 @@ fn generator_intrinsics() {
         assert_eq!(object(descriptor), heap.intrinsic(target).unwrap());
     }
 }
+
+/// Locale is exposed only on Intl. `SuppressedError` inherits both Error
+/// chains and starts with a distinct, ordinary prototype.
+#[test]
+fn locale_and_suppressed_error() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let global = heap.intrinsic(Intrinsic::Global).unwrap();
+    let name = key(&heap, &mut budget, Key::String("Locale"));
+    assert!(
+        heap.own(&Local, &mut budget, global, name)
+            .unwrap()
+            .is_none()
+    );
+    let mut lookup = |root, key| own(&heap, &mut budget, root, key);
+    assert_eq!(
+        object(lookup(Intrinsic::Intl, Key::String("Locale"))),
+        heap.intrinsic(Intrinsic::Locale).unwrap()
+    );
+    for name in ["firstDayOfWeek", "variants"] {
+        let getter = lookup(Intrinsic::LocalePrototype, Key::String(name));
+        assert!(!getter.enumerable && getter.configurable);
+        assert!(matches!(
+            getter.kind,
+            Kind::Accessor {
+                get: Some(_),
+                set: None
+            }
+        ));
+    }
+    let constructor = object(lookup(Intrinsic::Global, Key::String("SuppressedError")));
+    let prototype = object(lookup(Intrinsic::SuppressedError, Key::String("prototype")));
+    assert_eq!(heap.kind(prototype).unwrap(), ObjectKind::Ordinary);
+    for (object, parent) in [
+        (constructor, Intrinsic::Error),
+        (prototype, Intrinsic::ErrorPrototype),
+    ] {
+        assert_eq!(
+            heap.prototype(object).unwrap(),
+            Some(heap.intrinsic(parent).unwrap())
+        );
+    }
+}

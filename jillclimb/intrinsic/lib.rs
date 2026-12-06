@@ -290,6 +290,10 @@ intrinsics! {
     101 GeneratorFunctionPrototype => FunctionPrototype;
     102 GeneratorPrototype => IteratorPrototype;
     103 Eval => FunctionPrototype;
+    104 Locale => FunctionPrototype;
+    105 LocalePrototype => ObjectPrototype;
+    106 SuppressedError => Error;
+    107 SuppressedErrorPrototype => ErrorPrototype;
 }
 
 symbols! {
@@ -665,6 +669,7 @@ builtins! {
             1105 SyntaxError(1, "SyntaxError", SyntaxError, SyntaxErrorPrototype);
             1106 UriError(1, "URIError", UriError, UriErrorPrototype);
             1107 AggregateError(2, "AggregateError", AggregateError, AggregateErrorPrototype);
+            1110 SuppressedError(3, "SuppressedError", SuppressedError, SuppressedErrorPrototype);
         }
         Error {
             1108 IsError(1, "isError");
@@ -1027,6 +1032,35 @@ builtins! {
             2501 Next(1, "next");
             2502 Return(1, "return");
             2503 Throw(1, "throw");
+        }
+    }
+    Locale(LocaleMethod) {
+        Intl {
+            2600 Constructor(1, "Locale", Locale, LocalePrototype);
+        }
+        LocalePrototype {
+            2601 BaseName(0, get "baseName");
+            2602 Calendar(0, get "calendar");
+            2603 CaseFirst(0, get "caseFirst");
+            2604 Collation(0, get "collation");
+            2605 FirstDayOfWeek(0, get "firstDayOfWeek");
+            2606 HourCycle(0, get "hourCycle");
+            2607 Language(0, get "language");
+            2608 Maximize(0, "maximize");
+            2609 Minimize(0, "minimize");
+            2610 NumberingSystem(0, get "numberingSystem");
+            2611 Numeric(0, get "numeric");
+            2612 Region(0, get "region");
+            2613 Script(0, get "script");
+            2614 ToString(0, "toString");
+            2615 GetCalendars(0, "getCalendars");
+            2616 GetCollations(0, "getCollations");
+            2617 GetHourCycles(0, "getHourCycles");
+            2618 GetNumberingSystems(0, "getNumberingSystems");
+            2619 GetTimeZones(0, "getTimeZones");
+            2620 GetTextInfo(0, "getTextInfo");
+            2621 GetWeekInfo(0, "getWeekInfo");
+            2622 Variants(0, get "variants");
         }
     }
 }
