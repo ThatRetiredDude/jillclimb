@@ -1,0 +1,33 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "temporal_builtin",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bigint_store",
+        "//jillclimb/binary",
+        "//jillclimb/call",
+        "//jillclimb/date",
+        "//jillclimb/date_builtin",
+        "//jillclimb/duration",
+        "//jillclimb/gregorian",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/temporal",
+        "//jillclimb/temporal_construct",
+        "//jillclimb/temporal_object",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "temporal_script_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

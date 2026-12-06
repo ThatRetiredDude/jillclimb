@@ -87,6 +87,7 @@ pub enum Resume {
 /// to another activation. Polling them separately bounds dispatch stack use.
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
+    Temporal(temporal_builtin::Resume),
     Buffer(view_vm::Resume),
     Promise(promise_builtin::Resume),
     Builtin(builtin::Resume),
@@ -544,6 +545,14 @@ where
                     call
                 )
             );
+        } else if let ObjectKind::Builtin(builtin) = kind
+            && temporal_builtin::handles(builtin)
+        {
+            invoke!(
+                output,
+                Method::Temporal,
+                temporal_builtin::begin(host, view.budget, self.heap, self.integers, builtin, call)
+            );
         } else if let ObjectKind::Builtin(Builtin::BigInt(method)) = kind {
             invoke!(
                 output,
@@ -770,6 +779,22 @@ where
                         view.budget,
                         self.heap,
                         self.collections,
+                        next,
+                        call,
+                        result
+                    )
+                );
+            }
+            Method::Temporal(next) => {
+                let call = native.call(view.arguments)?;
+                invoke!(
+                    output,
+                    Method::Temporal,
+                    temporal_builtin::resume(
+                        host,
+                        view.budget,
+                        self.heap,
+                        self.integers,
                         next,
                         call,
                         result
