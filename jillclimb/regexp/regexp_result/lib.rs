@@ -40,6 +40,79 @@ where
     }
 }
 
+/// Captures and their measured storage needs. The immutable pattern and
+/// search buffers are borrowed until the result has been written.
+pub struct Captures<'p, 'w> {
+    input: StringId,
+    pattern: Pattern<'p>,
+    matched: Match<'w>,
+    whole: Range<usize>,
+    layout: Layout,
+}
+
+impl<'p, 'w> Captures<'p, 'w> {
+    pub fn measure<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        input: StringId,
+        pattern: Pattern<'p>,
+        matched: Match<'w>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
+        let layout = Layout::measure(host, budget, heap.string(input)?.len(), pattern, &matched)?;
+        Ok(Self {
+            input,
+            pattern,
+            matched,
+            whole,
+            layout,
+        })
+    }
+
+    pub const fn slots(&self) -> usize {
+        self.layout.slots
+    }
+
+    pub const fn units(&self) -> usize {
+        self.layout.units
+    }
+
+    pub const fn range(&self) -> &Range<usize> {
+        &self.whole
+    }
+
+    /// Write into pre-reserved, unpublished storage. The caller may stage
+    /// an iterator result in the same transaction before releasing scratch.
+    pub fn write<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        batch: &mut Batch<'_, H>,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let prototype = batch.intrinsic(Intrinsic::ArrayPrototype)?;
+        let mut builder = Builder {
+            host,
+            budget,
+            heap: batch,
+            prototype,
+        };
+        builder.build(
+            self.input,
+            self.pattern,
+            &self.matched,
+            &self.layout,
+            self.whole.start,
+        )
+    }
+}
+
 /// An array of matched substrings and non-participating captures for native
 /// symbol methods. The first pass sizes storage. The second runs inside the
 /// caller's batch and must repeat the same inert search.
@@ -489,24 +562,16 @@ pub async fn prepare<'h, H>(
 where
     H: HeapHost,
 {
-    let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
-    let layout = Layout::measure(host, budget, heap.string(input)?.len(), pattern, &matched)?;
-    let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
-    heap.reserve(host, budget, layout.slots, layout.units)
-        .await?;
-    let mut batch = heap.batch();
-    let mut builder = Builder {
-        host,
-        budget,
-        heap: &mut batch,
-        prototype,
-    };
-    let result = builder.build(input, pattern, &matched, &layout, whole.start)?;
+    let captured = Captures::measure(host, budget, heap, input, pattern, matched)?;
     let update = if let Some((id, key)) = update {
-        Some((id, key, number(whole.end)?))
+        Some((id, key, number(captured.range().end)?))
     } else {
         None
     };
+    heap.reserve(host, budget, captured.slots(), captured.units())
+        .await?;
+    let mut batch = heap.batch();
+    let result = captured.write(host, budget, &mut batch)?;
     Ok(Pending {
         batch,
         result,
