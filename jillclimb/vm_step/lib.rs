@@ -54,6 +54,18 @@ impl Action {
             Instruction::Handler { .. } => Self::Direct(Step::Next),
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::RegExp { .. }
+            | Instruction::AsyncIteratorKey { .. }
+            | Instruction::AsyncFromSync { .. }
+            | Instruction::RequireCallable { .. }
+            | Instruction::DisposeKey { .. }
+            | Instruction::SuppressedError { .. }
+            | Instruction::YieldResult { .. }
+            | Instruction::AddField { .. }
+            | Instruction::RunField { .. }
+            | Instruction::ResolveName { .. }
+            | Instruction::GetResolved { .. }
+            | Instruction::PutResolved { .. }
+            | Instruction::EnterWith { .. }
             | Instruction::CallEval { .. }
             | Instruction::Template { .. }
             | Instruction::NamedClosure { .. }
