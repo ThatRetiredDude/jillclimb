@@ -9,6 +9,7 @@ interpreter_library(
         "//jillclimb/array_length",
         "//jillclimb/array_like",
         "//jillclimb/array_species",
+        "//jillclimb/array_visit",
         "//jillclimb/array_write",
         "//jillclimb/call",
         "//jillclimb/coerce",
