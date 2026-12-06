@@ -17,7 +17,8 @@ use jillclimb_environment::{
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
-    Atom, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+    Atom, Checkpoint, Decoder, Encoder, LayoutError, MigrationError, MigrationIssue, Reader,
+    Section, SnapshotError, SnapshotOrigin, SnapshotRecordError, Store, Writer, WriterLayout,
 };
 use jillclimb_value::{ObjectId, StringId, Value};
 
@@ -234,6 +235,205 @@ fn restore_capture_and_alias() {
     assert!(bound.receiver().unwrap().same_value(Value::Number(-0.0)));
 }
 
+// Hand-authored section. A mutable global, one nested scope and its live
+// alias occupy three slots. The trusted writer used 48 bytes per slot.
+fn historical_alias(host: &TestHost, policy: &Policy, width: usize) -> (Checkpoint, Tape) {
+    use Atom::{U8, U32};
+
+    let mut saved = Budget::new(policy);
+    saved.charge(host, Resource::MemoryBytes, 144).unwrap();
+    saved.charge(host, Resource::Fuel, 42).unwrap();
+    let origin = SnapshotOrigin::historical(315).unwrap();
+    let mut layout = WriterLayout::empty();
+    layout.set(Store::Environment, width);
+    let checkpoint = Checkpoint::from_historical_parts(host, &saved, 42, origin, layout).unwrap();
+    let tape = Tape(VecDeque::from([
+        U32(2),
+        U32(3),
+        U32(3),
+        U8(1),
+        U32(0),
+        U32(0),
+        U8(0),
+        U8(0),
+        U32(0),
+        U8(0),
+        U8(4),
+        U32(2),
+        U32(1),
+        U32(1),
+        U8(0),
+    ]));
+    (checkpoint, tape)
+}
+
+/// Historical migration preserves IDs and spent fuel. It charges exactly
+/// the receiving slot widths and every realm, field and local upgrade step.
+#[test]
+fn historical_alias_and_limits() {
+    let host = TestHost::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (checkpoint, original) = historical_alias(&host, &policy, 48);
+        let bytes = 3 * size_of::<EnvironmentSlot>();
+        // 15 fields, 7 realm steps, 4 local steps per record, 2 name
+        // lookups and 2 ledger checks.
+        let mut exact = policy.clone();
+        exact.set(Resource::SnapshotWork, Limit::Finite(38));
+        exact.set(Resource::MemoryBytes, Limit::Finite(bytes));
+        for (quota, limit) in [
+            (Resource::SnapshotWork, 36),
+            (Resource::SnapshotWork, 37),
+            (Resource::MemoryBytes, bytes - 1),
+        ] {
+            let mut ceiling = exact.clone();
+            ceiling.set(quota, Limit::Finite(limit));
+            let mut tape = original.clone();
+            let (mut input, mut budget) =
+                Decoder::realm(&host, &mut tape, &checkpoint, &ceiling).unwrap();
+            let result = done(Environments::read_snapshot(
+                &host,
+                &mut budget,
+                &mut input,
+                |_| true,
+                |_| false,
+            ));
+            let error = SnapshotError::Fault(Fault::Exhausted(quota));
+            if quota == Resource::SnapshotWork && limit == 37 {
+                let staged = result.unwrap();
+                assert_eq!(input.reconcile(&budget), Err(error));
+                drop(staged);
+            } else {
+                assert_eq!(result.err(), Some(error));
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            }
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        let mut tape = original;
+        let (mut input, mut budget) =
+            Decoder::realm(&host, &mut tape, &checkpoint, &exact).unwrap();
+        let mut env = done(Environments::read_snapshot(
+            &host,
+            &mut budget,
+            &mut input,
+            |_| true,
+            |_| false,
+        ))
+        .unwrap();
+        input.reconcile(&budget).unwrap();
+        input.finish().unwrap();
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(budget.used(Resource::Fuel), 42);
+        let scope = env.environment(2).unwrap();
+        let cell = env.resolve(&host, &mut budget, scope, X).unwrap().unwrap();
+        let alias = env.resolve(&host, &mut budget, scope, Y).unwrap().unwrap();
+        assert_eq!(cell.index(), 1);
+        assert_eq!(alias.index(), 3);
+        assert_eq!(env.get(alias).unwrap(), None);
+        env.initialize(&host, &mut budget, cell, Value::Number(-0.0))
+            .unwrap();
+        assert!(
+            env.get(alias)
+                .unwrap()
+                .unwrap()
+                .same_value(Value::Number(-0.0))
+        );
+    }
+}
+
+/// Forged origins and lost identity are distinct from malformed flags and
+/// storage errors. A partially decoded section releases all reservations.
+#[test]
+fn historical_alias_rejects_bad_records_and_widths() {
+    let host = TestHost::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let rejected = |at, issue| {
+            SnapshotError::Migration(MigrationError::Record {
+                section: Section::Environment,
+                at,
+                issue,
+            })
+        };
+        for (width, position, byte, cause) in [
+            (48, 10, 6, rejected(315, MigrationIssue::WriterMismatch)),
+            (48, 10, 255, rejected(315, MigrationIssue::Malformed)),
+            (48, 9, 1, rejected(495, MigrationIssue::LostInformation)),
+            (48, 9, 2, SnapshotError::Record(SnapshotRecordError::Flag)),
+            (
+                0,
+                3,
+                1,
+                SnapshotError::Migration(MigrationError::Layout {
+                    at: 315,
+                    cause: LayoutError::MissingWidth(Store::Environment),
+                }),
+            ),
+            (
+                49,
+                3,
+                1,
+                SnapshotError::Migration(MigrationError::Layout {
+                    at: 315,
+                    cause: LayoutError::SourceExtent,
+                }),
+            ),
+        ] {
+            let (checkpoint, mut tape) = historical_alias(&host, &policy, width);
+            tape.0[position] = Atom::U8(byte);
+            let (mut input, mut budget) =
+                Decoder::realm(&host, &mut tape, &checkpoint, &policy).unwrap();
+            let result = done(Environments::read_snapshot(
+                &host,
+                &mut budget,
+                &mut input,
+                |_| true,
+                |_| false,
+            ));
+            assert_eq!(result.err(), Some(cause));
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert_eq!(budget.used(Resource::Fuel), 42);
+        }
+    }
+}
+
+/// A receiving buffer may change after two provisional records. Both a
+/// shorter and longer final view fail, and a clean retry starts from zero.
+#[test]
+fn historical_alias_rechecks_provisional_views() {
+    let host = TestHost::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (checkpoint, tape) = historical_alias(&host, &policy, 48);
+        for width in [2, 4, 3] {
+            let mut tape = tape.clone();
+            let (mut input, mut budget) =
+                Decoder::realm(&host, &mut tape, &checkpoint, &policy).unwrap();
+            let result = done(Environments::read_snapshot(
+                &host,
+                &mut budget,
+                &mut input,
+                |value| {
+                    if value == Value::String(Y) {
+                        *host.exposed.lock().unwrap() = View::Length(width);
+                    }
+                    true
+                },
+                |_| false,
+            ));
+            *host.exposed.lock().unwrap() = View::Original;
+            if width == 3 {
+                let env = result.unwrap();
+                input.reconcile(&budget).unwrap();
+                input.finish().unwrap();
+                assert_eq!(env.environment(2).unwrap().index(), 2);
+            } else {
+                assert_eq!(result.err(), Some(SnapshotError::Fault(Fault::Capacity)));
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+            }
+        }
+    }
+}
+
 /// Malformed binding owners and targets fail before publication. Refusal,
 /// cancellation and abandoned allocations release all live gauges.
 #[test]
@@ -273,53 +473,59 @@ fn restore_rejects_malformed_and_releases_partial_storage() {
             assert_eq!(result.err(), Some(expected), "field {pos}");
             assert_eq!(staged.used(Resource::MemoryBytes), 0);
         }
-        for (response, cancel) in [
-            (Response::Short, false),
-            (Response::Long, false),
-            (Response::Refused, false),
-            (Response::Pending, false),
-            (Response::Pending, true),
-        ] {
-            let mut data = tape.clone();
-            let (mut input, mut staged) =
-                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
-            *host.response.lock().unwrap() = response;
-            {
-                let mut task = pin!(Environments::read_snapshot(
-                    &host,
-                    &mut staged,
-                    &mut input,
-                    |_| true,
-                    |_| false
-                ));
-                let mut cx = Context::from_waker(Waker::noop());
-                let result = task.as_mut().poll(&mut cx);
-                match response {
-                    Response::Short | Response::Long => assert!(matches!(
-                        result,
-                        Poll::Ready(Err(SnapshotError::Fault(Fault::Capacity)))
-                    )),
-                    Response::Refused => assert!(matches!(
-                        result,
-                        Poll::Ready(Err(SnapshotError::Fault(Fault::Host(_))))
-                    )),
-                    Response::Pending => {
-                        assert!(result.is_pending());
-                        if cancel {
-                            host.cancelled.store(true, Relaxed);
-                            assert!(matches!(
-                                task.poll(&mut cx),
-                                Poll::Ready(Err(SnapshotError::Fault(Fault::Cancelled)))
-                            ));
-                            host.cancelled.store(false, Relaxed);
+        let (historical, original) = historical_alias(&host, &policy, 48);
+        for (checkpoint, source) in [(&checkpoint, &tape), (&historical, &original)] {
+            for (response, cancel) in [
+                (Response::Short, false),
+                (Response::Long, false),
+                (Response::Refused, false),
+                (Response::Pending, false),
+                (Response::Pending, true),
+            ] {
+                let mut data = source.clone();
+                let (mut input, mut staged) = if checkpoint.origin().writer().is_some() {
+                    Decoder::realm(&host, &mut data, checkpoint, &policy).unwrap()
+                } else {
+                    Decoder::new(&host, &mut data, checkpoint, &policy, 1).unwrap()
+                };
+                *host.response.lock().unwrap() = response;
+                {
+                    let mut task = pin!(Environments::read_snapshot(
+                        &host,
+                        &mut staged,
+                        &mut input,
+                        |_| true,
+                        |_| false
+                    ));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let result = task.as_mut().poll(&mut cx);
+                    match response {
+                        Response::Short | Response::Long => assert!(matches!(
+                            result,
+                            Poll::Ready(Err(SnapshotError::Fault(Fault::Capacity)))
+                        )),
+                        Response::Refused => assert!(matches!(
+                            result,
+                            Poll::Ready(Err(SnapshotError::Fault(Fault::Host(_))))
+                        )),
+                        Response::Pending => {
+                            assert!(result.is_pending());
+                            if cancel {
+                                host.cancelled.store(true, Relaxed);
+                                assert!(matches!(
+                                    task.poll(&mut cx),
+                                    Poll::Ready(Err(SnapshotError::Fault(Fault::Cancelled)))
+                                ));
+                                host.cancelled.store(false, Relaxed);
+                            }
                         }
+                        Response::Ready => unreachable!(),
                     }
-                    Response::Ready => unreachable!(),
                 }
+                *host.response.lock().unwrap() = Response::Ready;
+                assert_eq!(staged.used(Resource::MemoryBytes), 0);
+                assert_eq!(staged.used(Resource::HostOperations), 0);
             }
-            *host.response.lock().unwrap() = Response::Ready;
-            assert_eq!(staged.used(Resource::MemoryBytes), 0);
-            assert_eq!(staged.used(Resource::HostOperations), 0);
         }
     }
 }
