@@ -7,7 +7,7 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
-use harness::{Result, Suite};
+use harness::{Ordered, Result};
 
 // Counts come from executing the pinned registration functions. The probe
 // verifies its section's count before running the selected case.
@@ -33,7 +33,7 @@ const SECTIONS: [(&str, usize); 13] = [
 fn run() -> Result<()> {
     let license = env::var("LICENSE")?;
     let root = Path::new(&license).with_file_name("lib").join("tests");
-    let mut suite = Suite::start()?;
+    let mut suite = Ordered::start()?;
     let mut source = String::from(include_str!("promises.js"));
     for helper in ["testThreeCases", "reasons", "thenables"] {
         let module = fs::read_to_string(root.join("helpers").join(format!("{helper}.js")))?;
@@ -52,9 +52,8 @@ fn run() -> Result<()> {
         for number in 1..=count {
             source.truncate(start);
             writeln!(source, "startPromiseTest({number}, {count});")?;
-            let result = suite.request("promises", &[source.as_bytes()])?;
             let id = format!("{section}/{number:03}");
-            suite.record(&id, result == "ok promises", &result)?;
+            suite.submit("promises", &[source.as_bytes()], id, "ok promises")?;
         }
     }
     suite.finish()

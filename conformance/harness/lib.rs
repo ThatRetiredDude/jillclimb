@@ -134,7 +134,7 @@ impl Suite {
     }
 }
 
-/// Test262 cases each require a single request and an exact reply.
+/// Each Test262 or Promises/A+ case expects a single request and an exact reply.
 /// Keep one request outstanding per interpreter. Only the oldest may
 /// enter the report, irrespective of when the other workers finish.
 pub struct Ordered {
