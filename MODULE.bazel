@@ -21,6 +21,7 @@ register_toolchains("//build/toolchains:all", "@default_rust_toolchains//rustfmt
 register_toolchains("@llvm//toolchain:all")
 
 include("//conformance:upstreams.MODULE.bazel")
+include("//jillclimb/ucd:ucd.MODULE.bazel")
 include("//oracles:engines.MODULE.bazel")
 
 sandbox_root = use_repo_rule("//build:sandbox.bzl", "sandbox_root")

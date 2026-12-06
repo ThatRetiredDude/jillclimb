@@ -1,0 +1,113 @@
+# Normative property inputs for interpreter table generators. See LICENSE.
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+BASE = "https://raw.githubusercontent.com/unicode-org/unicodetools/dab2709cbea876ec702b6cb150921e8e611e4891/unicodetools/data/"
+
+UCD = BASE + "ucd/18.0.0/"
+
+EMOJI = BASE + "emoji/18.0/"
+
+http_file(
+    name = "ucd_case_folding",
+    downloaded_file_path = "CaseFolding.txt",
+    sha256 = "a004797658a457bec4dc11683e39f69249ea3b595b752dbea6721c4c9f587b0d",
+    url = UCD + "CaseFolding.txt",
+)
+
+http_file(
+    name = "ucd_derived_core_properties",
+    downloaded_file_path = "DerivedCoreProperties.txt",
+    sha256 = "09c928886a178fcafd93c29e4bd59073a058e5a100b716d425cb563ab50f68c9",
+    url = UCD + "DerivedCoreProperties.txt",
+)
+
+http_file(
+    name = "ucd_derived_normalization_props",
+    downloaded_file_path = "DerivedNormalizationProps.txt",
+    sha256 = "98ac7f67d985fe781e317f6182e885e94cabb0c314769e6dd73e48b226931ccd",
+    url = UCD + "DerivedNormalizationProps.txt",
+)
+
+http_file(
+    name = "ucd_emoji_data",
+    downloaded_file_path = "emoji-data.txt",
+    sha256 = "80d00f8e616a0ef27fd6b8de3b758c06383b5d917e2977709578e68baf733bf1",
+    url = UCD + "emoji/emoji-data.txt",
+)
+
+http_file(
+    name = "ucd_emoji_sequences",
+    downloaded_file_path = "emoji-sequences.txt",
+    sha256 = "1823dce71f3dd9cb0ad1976797baee4ffbdc1909756f43af8ce4c57f732843a4",
+    url = EMOJI + "emoji-sequences.txt",
+)
+
+http_file(
+    name = "ucd_emoji_zwj_sequences",
+    downloaded_file_path = "emoji-zwj-sequences.txt",
+    sha256 = "f61b5213bdf85a57741a9f903cb38d0f39a3d13be6ff4aca3b39857e859a9191",
+    url = EMOJI + "emoji-zwj-sequences.txt",
+)
+
+http_file(
+    name = "ucd_grapheme_break_property",
+    downloaded_file_path = "GraphemeBreakProperty.txt",
+    sha256 = "0839dcb79e4ac639ecd538b1abf7c9d22e3f9dd265b7e182d33627aa4d75b45a",
+    url = UCD + "auxiliary/GraphemeBreakProperty.txt",
+)
+
+http_file(
+    name = "ucd_prop_list",
+    downloaded_file_path = "PropList.txt",
+    sha256 = "f438f532e8737bb8a2702126cdf9c4af5e357c58c7acf9d9eb2fc7c1a1d955d6",
+    url = UCD + "PropList.txt",
+)
+
+http_file(
+    name = "ucd_property_value_aliases",
+    downloaded_file_path = "PropertyValueAliases.txt",
+    sha256 = "06c4c8eaf7b0bf34abe73b113da1215bd784ac254d4c223600b90267caa4bbbd",
+    url = UCD + "PropertyValueAliases.txt",
+)
+
+http_file(
+    name = "ucd_script_extensions",
+    downloaded_file_path = "ScriptExtensions.txt",
+    sha256 = "5c9d34a922f687726f2a8bcf57d49f905987e51f1b21b58c95a00fbe255cec23",
+    url = UCD + "ScriptExtensions.txt",
+)
+
+http_file(
+    name = "ucd_scripts",
+    downloaded_file_path = "Scripts.txt",
+    sha256 = "0071fd81b6aeae25f6e8bce8efec3066a6476a91b49bdb2f52dc76e817862a6a",
+    url = UCD + "Scripts.txt",
+)
+
+http_file(
+    name = "ucd_sentence_break_property",
+    downloaded_file_path = "SentenceBreakProperty.txt",
+    sha256 = "0ac10c9d6dca3b33ac695ff0968f26356465a51626950c463b3dce8fa07e61cc",
+    url = UCD + "auxiliary/SentenceBreakProperty.txt",
+)
+
+http_file(
+    name = "ucd_special_casing",
+    downloaded_file_path = "SpecialCasing.txt",
+    sha256 = "8538dea57c184f1ef3783885ea79677b10f6efa06423717157e63712f14d1ad2",
+    url = UCD + "SpecialCasing.txt",
+)
+
+http_file(
+    name = "ucd_unicode_data",
+    downloaded_file_path = "UnicodeData.txt",
+    sha256 = "0736451de439ae7baf1425136617da495e09ee5afbe6e394374db7009ea08950",
+    url = UCD + "UnicodeData.txt",
+)
+
+http_file(
+    name = "ucd_word_break_property",
+    downloaded_file_path = "WordBreakProperty.txt",
+    sha256 = "8dbfa17063e11084201f33c3e76d485d3b9166930c71db8e39ed1c9234171aec",
+    url = UCD + "auxiliary/WordBreakProperty.txt",
+)
