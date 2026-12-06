@@ -1,0 +1,210 @@
+//! `DisplayNames` through the same counting and writing passes as the VM.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use canonical_tag::Error;
+use display_names::{Name, of};
+use display_style::{Fallback, Kind, LanguageDisplay, Settings, Style};
+
+const DIALECT: Kind = Kind::Language(LanguageDisplay::Dialect);
+const STANDARD: Kind = Kind::Language(LanguageDisplay::Standard);
+
+fn check(kind: Kind, style: Style, code: &str, value: &str) {
+    let settings = Settings {
+        kind,
+        style,
+        fallback: Fallback::Code,
+    };
+    let units: Vec<_> = code.encode_utf16().collect();
+    let length = value.encode_utf16().count();
+    let expected = Name::Text(length);
+    assert_eq!(
+        of::<()>(settings, &units, None, || Ok(())).unwrap(),
+        expected,
+        "{code}"
+    );
+    let mut output = vec![0xd800; length + 1];
+    assert_eq!(
+        of::<()>(settings, &units, Some(&mut output), || Ok(())).unwrap(),
+        expected
+    );
+    assert_eq!(output.pop(), Some(0xd800));
+    assert_eq!(String::from_utf16(&output).unwrap(), value);
+    output.pop();
+    assert_eq!(
+        of::<()>(settings, &units, Some(&mut output), || Ok(())),
+        Err(Error::Capacity)
+    );
+}
+
+/// Dialect lookup consumes the matching script or region. Nested
+/// qualifiers use brackets and the language ID is canonicalized first.
+#[test]
+fn language_names() {
+    for (kind, style, code, text) in [
+        (DIALECT, Style::Long, "iw", "Hebrew"),
+        (DIALECT, Style::Long, "ckb", "Central Kurdish"),
+        (DIALECT, Style::Long, "en-UK", "British English"),
+        (DIALECT, Style::Narrow, "en-GB", "UK English"),
+        (STANDARD, Style::Short, "en-GB", "English (UK)"),
+        (
+            DIALECT,
+            Style::Long,
+            "de-Latn-CH",
+            "Swiss High German (Latin)",
+        ),
+        (
+            DIALECT,
+            Style::Long,
+            "zh-Hans-MM",
+            "Simplified Chinese (Myanmar [Burma])",
+        ),
+        (STANDARD, Style::Long, "zh-Hans", "Chinese (Simplified)"),
+        (
+            STANDARD,
+            Style::Long,
+            "de-1996-1901",
+            "German (Traditional German orthography, German orthography of 1996)",
+        ),
+        (Kind::Script, Style::Long, "hANS", "Simplified Han"),
+    ] {
+        check(kind, style, code, text);
+    }
+}
+
+/// Return English CLDR strings from the correct type and width.
+#[test]
+fn fields() {
+    for (kind, style, code, text) in [
+        (Kind::Region, Style::Long, "419", "Latin America"),
+        (Kind::Region, Style::Long, "sT", "São Tomé & Príncipe"),
+        (Kind::Region, Style::Narrow, "us", "US"),
+        (Kind::Script, Style::Long, "latn", "Latin"),
+        (Kind::Currency, Style::Short, "uSd", "US Dollar"),
+        (Kind::Calendar, Style::Long, "GREGORY", "Gregorian Calendar"),
+        (
+            Kind::Calendar,
+            Style::Short,
+            "ethioaa",
+            "Ethiopic Amete Alem Calendar",
+        ),
+        (Kind::DateTimeField, Style::Short, "weekOfYear", "wk."),
+        (Kind::DateTimeField, Style::Narrow, "weekOfYear", "wk"),
+        (
+            Kind::DateTimeField,
+            Style::Long,
+            "timeZoneName",
+            "time zone",
+        ),
+    ] {
+        check(kind, style, code, text);
+    }
+}
+
+/// Unknown valid codes obey fallback policy and retain canonical casing.
+/// A long language ID is not truncated by the localized name table.
+#[test]
+fn fallback() {
+    for (kind, raw, code) in [
+        (DIALECT, "qq-LATN-Qx-UNKNW", "qq-Latn-QX-unknw"),
+        (STANDARD, "IW-QX", "he-QX"),
+        (Kind::Script, "qqXY", "Qqxy"),
+        (Kind::Region, "Qx", "QX"),
+        (Kind::Calendar, "Unknown-CAL", "unknown-cal"),
+        (Kind::Currency, "qWx", "QWX"),
+    ] {
+        check(kind, Style::Long, raw, code);
+        let input: Vec<_> = raw.encode_utf16().collect();
+        let settings = Settings {
+            kind,
+            style: Style::Long,
+            fallback: Fallback::None,
+        };
+        assert_eq!(
+            of::<()>(settings, &input, Some(&mut []), || Ok(())).unwrap(),
+            Name::Undefined
+        );
+    }
+    let mut variants: Vec<_> = (0..96).rev().map(|n| format!("VAR{n:03}")).collect();
+    let input = format!("IW-{}", variants.join("-"));
+    variants.reverse();
+    let expected = format!("he-{}", variants.join("-").to_lowercase());
+    check(DIALECT, Style::Long, &input, &expected);
+    check(
+        Kind::Calendar,
+        Style::Long,
+        &input[3..],
+        &input[3..].to_lowercase(),
+    );
+}
+
+/// Even with no fallback, malformed identifiers must throw `RangeError`.
+#[test]
+fn invalid() {
+    for (kind, code) in [
+        (DIALECT, "en--US"),
+        (STANDARD, "de-1901-1901"),
+        (DIALECT, "en-u-kn"),
+        (STANDARD, "en-x-test"),
+        (DIALECT, "en-a-abc"),
+        (DIALECT, "root"),
+        (Kind::Calendar, "extra_long"),
+        (Kind::Calendar, "gregorian"),
+        (Kind::Calendar, "ca"),
+        (Kind::DateTimeField, "week"),
+        (Kind::DateTimeField, "Year"),
+        (Kind::DateTimeField, "dayperiod"),
+        (Kind::Region, "UK1"),
+        (Kind::Region, "Œé"),
+        (Kind::Script, "Lat１"),
+        (Kind::Currency, "ſek"),
+    ] {
+        let input: Vec<_> = code.encode_utf16().collect();
+        for fallback in [Fallback::Code, Fallback::None] {
+            let settings = Settings {
+                kind,
+                style: Style::Long,
+                fallback,
+            };
+            for bad in [input.as_slice(), &[], &[0xd800]] {
+                assert_eq!(
+                    of::<()>(settings, bad, None, || Ok(())).unwrap(),
+                    Name::InvalidCode,
+                    "{code}"
+                );
+            }
+        }
+    }
+}
+
+/// A failed meter stops either pass and preserves the exact error.
+#[test]
+fn interruption() {
+    let raw: Vec<_> = "de-CH-1901".encode_utf16().collect();
+    let settings = Settings {
+        kind: DIALECT,
+        style: Style::Short,
+        fallback: Fallback::Code,
+    };
+    let mut work = 0;
+    let Name::Text(n) = of::<usize>(settings, &raw, None, || {
+        work += 1;
+        Ok(())
+    })
+    .unwrap() else {
+        panic!("known German language");
+    };
+    let mut buf = vec![0; n];
+    for stop in 1..=work {
+        for output in [None, Some(buf.as_mut_slice())] {
+            let mut count = 0;
+            assert_eq!(
+                of(settings, &raw, output, || {
+                    count += 1;
+                    if count == stop { Err(stop) } else { Ok(()) }
+                }),
+                Err(Error::Step(stop))
+            );
+        }
+    }
+}

@@ -1,0 +1,7 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "display_style",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+)
