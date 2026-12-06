@@ -71,32 +71,12 @@ fn linked_restore() {
         .unwrap();
 }
 
-/// Greek sentence boundaries apply to lookahead, containing and the
-/// reconstruction of a saved iterator at a locale-specific break.
-#[test]
-fn localized_sentence_cursor() {
+fn localized_cursor(setup: &str, check: &str) {
     let policy = Policy::default();
     let script =
         |source: &str| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let setup = script(
-        r"
-        const s = new Intl.Segmenter('el-GR', {granularity:'sentence'});
-        const input = 'Α. 1; α\u037e Ω.';
-        const greek = s.segment(input), cursor = greek[Symbol.iterator]();
-        const english = new Intl.Segmenter('en', {granularity:'sentence'});
-        english.segment(input).containing(3).segment === input &&
-            cursor.next().value.segment === 'Α. ' &&
-            cursor.next().value.segment === '1; ';
-    ",
-    );
-    let check = script(
-        r"
-        s.resolvedOptions().locale === 'el' &&
-            greek.containing(7).index === 6 &&
-            cursor.next().value.segment === 'α\u037e ' &&
-            cursor.next().value.index === 9 && cursor.next().done;
-    ",
-    );
+    let setup = script(setup);
+    let check = script(check);
     for policy in [policy, Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let realm = Realm::new(&Local, &policy);
@@ -115,4 +95,54 @@ fn localized_sentence_cursor() {
             }
         }
     }
+}
+
+/// Greek sentence boundaries apply to lookahead, containing and the
+/// reconstruction of a saved iterator at a locale-specific break.
+#[test]
+fn localized_sentence_cursor() {
+    localized_cursor(
+        r"
+        const s = new Intl.Segmenter('el-GR', {granularity:'sentence'});
+        const input = 'Α. 1; α\u037e Ω.';
+        const greek = s.segment(input), cursor = greek[Symbol.iterator]();
+        const english = new Intl.Segmenter('en', {granularity:'sentence'});
+        english.segment(input).containing(3).segment === input &&
+            cursor.next().value.segment === 'Α. ' &&
+            cursor.next().value.segment === '1; ';
+    ",
+        r"
+        s.resolvedOptions().locale === 'el' &&
+            greek.containing(7).index === 6 &&
+            cursor.next().value.segment === 'α\u037e ' &&
+            cursor.next().value.index === 9 && cursor.next().done;
+    ",
+    );
+}
+
+/// Japanese word rules span ignored marks and supplementary characters.
+/// The final iteration mark also joins a Latin letter under the default rules.
+#[test]
+fn japanese_word_cursor() {
+    localized_cursor(
+        r"
+        const options = {granularity:'word'};
+        const s = new Intl.Segmenter('ja-JP', options);
+        const kana = 'ひ\u3099\u{1b132}', han = '東\u2060\u{20000}〇〻々a';
+        const input = kana + han + '\r\nカタ';
+        const words = s.segment(input), cursor = words[Symbol.iterator]();
+        const english = new Intl.Segmenter('en', options);
+        Intl.Segmenter.supportedLocalesOf('ja-JP')[0] === 'ja-JP' &&
+            english.segment(input).containing(3).index === 2 &&
+            cursor.next().value.segment === kana;
+    ",
+        r"
+        const item = cursor.next().value;
+        s.resolvedOptions().locale === 'ja' && item.segment === han &&
+            item.isWordLike && item.index === kana.length &&
+            words.containing(7).index === item.index &&
+            cursor.next().value.segment === '\r\n' &&
+            cursor.next().value.segment === 'カタ' && cursor.next().done;
+    ",
+    );
 }

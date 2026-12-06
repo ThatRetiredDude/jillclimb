@@ -11,6 +11,8 @@ genrule(
         "@ucd_derived_core_properties//file",
         "@ucd_emoji_data//file",
         "@ucd_grapheme_break_property//file",
+        "@ucd_prop_list//file",
+        "@ucd_scripts//file",
         "@ucd_sentence_break_property//file",
         "@ucd_word_break_property//file",
     ],
@@ -21,7 +23,9 @@ genrule(
             $(location @ucd_word_break_property//file) \\
             $(location @ucd_sentence_break_property//file) \\
             $(location @ucd_derived_core_properties//file) \\
-            $(location @ucd_emoji_data//file) > $@
+            $(location @ucd_emoji_data//file) \\
+            $(location @ucd_scripts//file) \\
+            $(location @ucd_prop_list//file) > $@
     """,
     tools = [":generate"],
 )

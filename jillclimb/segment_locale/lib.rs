@@ -11,6 +11,7 @@ pub struct Locale(&'static str);
 impl Locale {
     pub const ENGLISH: Self = Self("en");
     pub const GREEK: Self = Self("el");
+    pub const JAPANESE: Self = Self("ja");
 
     const PROFILES: &[Self] = &[
         Self("ar"),
@@ -21,6 +22,7 @@ impl Locale {
         Self("es"),
         Self("fr"),
         Self("it"),
+        Self::JAPANESE,
         Self("pl"),
         Self("pt"),
         Self("pt-PT"),

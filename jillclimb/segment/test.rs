@@ -193,3 +193,36 @@ fn restore() {
     }
     assert_eq!(Granularity::parse(&b"Word".map(u16::from)), None);
 }
+
+/// Japanese word boundaries retain WB4 lookbehind and emoji joining.
+/// A saved offset must be a boundary under the selected locale.
+#[test]
+fn japanese_boundaries() {
+    let words = [
+        "\u{16fe4}日\u{2060}々'b",
+        "\n",
+        "\u{16fe4}字",
+        "ひ\u{16fe4}ら",
+        "\n",
+        "\u{301}",
+        "ひ\u{200d}ら\u{200d}💡",
+    ];
+    let input: Vec<_> = words.concat().encode_utf16().collect();
+    let step = || Ok::<_, ()>(());
+    let ja = Segments::from_slots(&b"ja".map(u16::from), &b"word".map(u16::from)).unwrap();
+    let mut cursor = ja;
+    for word in words {
+        let start = cursor.position();
+        assert_eq!(ja.at_boundary(&input, start, step).unwrap(), Some(cursor));
+        let end = start + word.encode_utf16().count();
+        assert_eq!(
+            cursor.next_segment(&input, step).unwrap().unwrap().end(),
+            end
+        );
+        for index in start + 1..end {
+            assert!(ja.at_boundary(&input, index, step).unwrap().is_none());
+        }
+    }
+    assert_eq!(cursor.position(), input.len());
+    assert_eq!(cursor.next_segment(&input, step).unwrap(), None);
+}
