@@ -237,3 +237,63 @@ fn invalid_metadata() {
         }
     }
 }
+
+/// A module closure keeps its metadata when it escapes through direct eval.
+/// Dynamically compiled text has the Script grammar, even in a module.
+#[test]
+fn metadata_dynamic() {
+    let module = program(
+        r#"
+        export const value = 42;
+        function current() { return import.meta; }
+        access = eval('() => current()');
+        if (eval("this") !== undefined) throw 1;
+        try { eval('import.meta'); throw 2; }
+        catch(e) { if (!(e instanceof SyntaxError)) throw e }
+        try { Function('return import.meta'); throw 3; }
+        catch(e) { if (!(e instanceof SyntaxError)) throw e }
+        saved = current();
+        saved.value = value;
+        "#,
+        Goal::Module,
+    );
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Modules, Limit::Finite(2));
+        let realm = Realm::new(&Local, &policy);
+        script(&realm, "let access, saved;");
+        run(realm.execute(&module)).unwrap();
+        script(&realm, "let before = access; saved.value = -1;");
+        run(realm.execute(&module)).unwrap();
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut output = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut output).unwrap();
+            let restored = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut output.input(),
+            ))
+            .unwrap();
+            for instance in [&realm, &restored] {
+                assert_eq!(
+                    script(
+                        instance,
+                        "before() !== saved && before().value === -1 && access() === saved && saved.value"
+                    ),
+                    Value::Number(42.0)
+                );
+            }
+            let mut stricter = policy.clone();
+            stricter.set(Resource::Modules, Limit::Finite(1));
+            assert!(matches!(
+                run(Realm::restore(
+                    &Local,
+                    &stricter,
+                    &checkpoint,
+                    &mut output.input()
+                )),
+                Err(SnapshotError::Fault(Fault::Exhausted(Resource::Modules)))
+            ));
+        }
+    }
+}
