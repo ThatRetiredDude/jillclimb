@@ -9,7 +9,6 @@ use call::CallStep::Complete;
 use call::{Arguments, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind, ProxySlots};
 use intrinsic::ReflectMethod;
-use key_list::as_value;
 use policy::{Budget, Fault, Resource};
 use property::{Descriptor, Kind};
 use proxy_trap::{Method, reflect};
@@ -63,13 +62,13 @@ impl Request {
             Self::SetPrototypeOf(proto) => {
                 Arguments::Two([target, proto.map_or(Value::Null, Value::Object)])
             }
-            Self::Has(key) | Self::Delete(key) => Arguments::Two([target, as_value(key)]),
-            Self::Get { key, receiver } => Arguments::Three([target, as_value(key), receiver]),
+            Self::Has(key) | Self::Delete(key) => Arguments::Two([target, key.value()]),
+            Self::Get { key, receiver } => Arguments::Three([target, key.value(), receiver]),
             Self::Set {
                 key,
                 value,
                 receiver,
-            } => Arguments::Four([target, as_value(key), value, receiver]),
+            } => Arguments::Four([target, key.value(), value, receiver]),
         }
     }
 
@@ -176,7 +175,7 @@ impl Request {
             return reflect(
                 heap,
                 ReflectMethod::GetOwnPropertyDescriptor,
-                Arguments::Two([Value::Object(target), as_value(key)]),
+                Arguments::Two([Value::Object(target), key.value()]),
                 Resume(Phase::Own(target, check)),
             );
         }

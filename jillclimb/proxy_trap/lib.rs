@@ -82,13 +82,7 @@ impl Read {
         match self {
             Self::Ordinary(step) => Ok(step),
             Self::Indexed(operation, index) => operation.indexed(heap, index),
-            Self::Proxy(operation) => {
-                let name = match key {
-                    PropertyKey::String(id) => Value::String(id),
-                    PropertyKey::Symbol(id) => Value::Symbol(id),
-                };
-                operation.request(heap, name)
-            }
+            Self::Proxy(operation) => operation.request(heap, key.value()),
         }
     }
 

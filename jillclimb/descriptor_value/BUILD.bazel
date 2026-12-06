@@ -9,7 +9,6 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
-        "//jillclimb/key_list",
         "//jillclimb/length",
         "//jillclimb/policy",
         "//jillclimb/property",

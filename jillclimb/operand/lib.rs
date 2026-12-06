@@ -241,32 +241,25 @@ where
     H: HeapHost + BigIntHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
-    match value {
-        Value::String(id) => {
-            proxy_trap::has_key(host, budget, heap, object, PropertyKey::String(id))
-        }
-        Value::Symbol(id) => {
-            proxy_trap::has_key(host, budget, heap, object, PropertyKey::Symbol(id))
-        }
-        Value::BigInt(id) if id != BigIntId::new(0) => {
-            let n = integers.get(id)?;
-            let size = bigint_format::capacity(n, 10)?;
-            pin!(heap.reserve(host, budget, 1, size)).await?;
-            let mut scratch = heap.batch();
-            let id = bigint_format::format_in(host, budget, &mut scratch, n, 10)?;
-            proxy_trap::has_staged(host, budget, scratch, object, id)
-        }
-        Value::Object(_) => Err(Fault::InvalidState),
-        Value::Null
-        | Value::Undefined
-        | Value::Boolean(_)
-        | Value::Number(_)
-        | Value::BigInt(_) => {
-            let text = coerce::Text::new(value)?.ok_or(Fault::InvalidState)?;
-            let units = text.inline().ok_or(Fault::InvalidState)?;
-            pin!(proxy_trap::has_named(host, budget, heap, object, units)).await
-        }
+    if let Some(key) = PropertyKey::from_value(value) {
+        return proxy_trap::has_key(host, budget, heap, object, key);
     }
+    if let Value::BigInt(id) = value
+        && id != BigIntId::new(0)
+    {
+        let n = integers.get(id)?;
+        let size = bigint_format::capacity(n, 10)?;
+        pin!(heap.reserve(host, budget, 1, size)).await?;
+        let mut scratch = heap.batch();
+        let id = bigint_format::format_in(host, budget, &mut scratch, n, 10)?;
+        return proxy_trap::has_staged(host, budget, scratch, object, id);
+    }
+    if matches!(value, Value::Object(_)) {
+        return Err(Fault::InvalidState);
+    }
+    let text = coerce::Text::new(value)?.ok_or(Fault::InvalidState)?;
+    let units = text.inline().ok_or(Fault::InvalidState)?;
+    pin!(proxy_trap::has_named(host, budget, heap, object, units)).await
 }
 
 async fn apply<H>(

@@ -5,7 +5,7 @@
 use heap::{KeyBuilder, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::Intrinsic;
-use key_list::{Array, List, as_key};
+use key_list::{Array, List};
 use policy::{Budget, Fault, Policy};
 use property::{Descriptor, Kind};
 use value::{PropertyKey, Value};
@@ -38,7 +38,7 @@ fn identity_and_order() {
     );
     let mut cursor = Array::new(&heap, Value::Object(array)).unwrap();
     assert_eq!(cursor.length(), 4);
-    let excluded = [key_list::as_value(second), Value::String(name)];
+    let excluded = [second.value(), Value::String(name)];
     let mut captured = ready(cursor.capture(&Local, &mut budget, &mut heap, &excluded)).unwrap();
     for key in [first, zero] {
         assert_eq!(
@@ -73,7 +73,7 @@ fn identity_and_order() {
 fn invalid_internal_elements() {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
-    assert!(as_key(Value::Number(1.0)).is_none());
+    assert!(PropertyKey::from_value(Value::Number(1.0)).is_none());
     assert!(matches!(
         Array::new(&heap, Value::Undefined),
         Err(Fault::InvalidState)

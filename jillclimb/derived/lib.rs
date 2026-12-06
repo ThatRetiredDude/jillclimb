@@ -11,7 +11,7 @@ use functions::Invocation;
 use heap::{Heap, HeapHost, ObjectKind};
 use policy::{Budget, Fault};
 use programs::{CodeId, ProgramHost, Programs};
-use value::{ObjectId, PropertyKey, Value};
+use value::{ObjectId, Value};
 
 /// Verified bytecode can permit super in an arrow or direct eval. Only the
 /// nearest function binding can supply the actual constructor and new.target.
@@ -157,10 +157,7 @@ impl Fields {
         H: HeapHost,
     {
         let field = heap.class_field(host, budget, class, index)?;
-        let key = match field.key {
-            PropertyKey::String(id) => Value::String(id),
-            PropertyKey::Symbol(id) => Value::Symbol(id),
-        };
+        let key = field.key.value();
         let target = Invocation {
             callee: field.initializer,
             receiver: Value::Object(object),

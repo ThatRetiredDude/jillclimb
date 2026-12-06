@@ -6165,3 +6165,33 @@ fn restore_property_duplicates() {
     *descriptor = None;
     check_image(&rows, &[], true);
 }
+
+/// A snapshot property record accepts only strings and symbols. Even a
+/// well-formed value of another kind must be rejected without coercion.
+#[test]
+fn snapshot_key_types() {
+    let host = Provider::default();
+    let policy = Policy::default();
+    let budget = Budget::new(&policy);
+    for value in [
+        Value::Undefined,
+        Value::Null,
+        Value::Boolean(true),
+        Value::Number(1.0),
+        Value::Object(ObjectId::new(0)),
+        Value::BigInt(BigIntId::new(0)),
+    ] {
+        let mut data = Packet::default();
+        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+        out.u8(5).unwrap();
+        out.u32(0).unwrap();
+        out.value(value).unwrap();
+        out.flag(false).unwrap();
+        let cp = out.finish().unwrap();
+        let (mut input, _) = Decoder::new(&host, &mut data, &cp, &policy, 1).unwrap();
+        assert!(matches!(
+            Record::read(&mut input),
+            Err(SnapshotError::Invalid)
+        ));
+    }
+}

@@ -130,20 +130,11 @@ impl Reference {
         if self.invalid() {
             return Ok(CallStep::Complete(TYPE_ERROR));
         }
-        let key = match key {
-            Value::String(id) => PropertyKey::String(id),
-            Value::Symbol(id) => PropertyKey::Symbol(id),
-            Value::Null
-            | Value::Undefined
-            | Value::Boolean(_)
-            | Value::Number(_)
-            | Value::BigInt(_)
-            | Value::Object(_) => {
-                budget.charge(host, Resource::Fuel, 1)?;
-                let text = Text::new(key)?.ok_or(Fault::InvalidState)?;
-                let name = text.inline().ok_or(Fault::InvalidState)?;
-                return pin!(self.spelling(host, budget, heap, name)).await;
-            }
+        let Some(key) = PropertyKey::from_value(key) else {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let text = Text::new(key)?.ok_or(Fault::InvalidState)?;
+            let name = text.inline().ok_or(Fault::InvalidState)?;
+            return pin!(self.spelling(host, budget, heap, name)).await;
         };
         pin!(resolved(
             host,
@@ -276,10 +267,7 @@ impl Reference {
     where
         H: HeapHost,
     {
-        let name = match key {
-            PropertyKey::String(id) => Value::String(id),
-            PropertyKey::Symbol(id) => Value::Symbol(id),
-        };
+        let name = key.value();
         heap.check_value(name)?;
         if matches!(self.action, Action::ResolveKey) {
             return Ok(Decision::Publish(CallStep::Complete(BuiltinStep::Return(

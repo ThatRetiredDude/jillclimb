@@ -85,7 +85,7 @@ impl List {
             let key = keys
                 .next(host, budget, &batch)?
                 .ok_or(Fault::InvalidState)?;
-            create_index(host, budget, &mut batch, array, index, as_value(key))?;
+            create_index(host, budget, &mut batch, array, index, key.value())?;
         }
         if keys.next(host, budget, &batch)?.is_some() {
             return Err(Fault::InvalidState);
@@ -142,7 +142,7 @@ impl Array {
     {
         for &value in excluded {
             budget.charge(host, Resource::Fuel, 1)?;
-            if as_key(value).is_none() {
+            if PropertyKey::from_value(value).is_none() {
                 return Err(Fault::InvalidState);
             }
             heap.check_value(value)?;
@@ -153,7 +153,7 @@ impl Array {
         'keys: while let Some(key) = self.next(host, budget, heap)? {
             for &exclude in excluded {
                 budget.charge(host, Resource::Fuel, 1)?;
-                if as_key(exclude) == Some(key) {
+                if PropertyKey::from_value(exclude) == Some(key) {
                     continue 'keys;
                 }
             }
@@ -188,27 +188,9 @@ impl Array {
             return Err(Fault::InvalidState);
         };
         heap.check_value(value)?;
-        let key = as_key(value).ok_or(Fault::InvalidState)?;
+        let key = PropertyKey::from_value(value).ok_or(Fault::InvalidState)?;
         self.next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(Some(key))
-    }
-}
-
-/// Recognize a property key without coercing any other value.
-pub const fn as_key(value: Value) -> Option<PropertyKey> {
-    if let Value::String(id) = value {
-        Some(PropertyKey::String(id))
-    } else if let Value::Symbol(id) = value {
-        Some(PropertyKey::Symbol(id))
-    } else {
-        None
-    }
-}
-
-pub const fn as_value(key: PropertyKey) -> Value {
-    match key {
-        PropertyKey::String(id) => Value::String(id),
-        PropertyKey::Symbol(id) => Value::Symbol(id),
     }
 }
 

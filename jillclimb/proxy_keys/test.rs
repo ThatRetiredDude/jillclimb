@@ -6,7 +6,7 @@ use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, WellKnownSymbol};
-use key_list::{Array, as_key};
+use key_list::Array;
 use policy::{Budget, Policy, Resource};
 use property::Descriptor;
 use proxy_keys::{Resume, begin, resume};
@@ -156,7 +156,7 @@ impl Test {
         for &key in expected {
             assert_eq!(
                 array.next(&Local, &mut self.budget, &self.heap).unwrap(),
-                as_key(key)
+                PropertyKey::from_value(key)
             );
         }
         assert_eq!(

@@ -109,7 +109,7 @@ where
     R: Copy,
 {
     let target = Value::Object(object);
-    let name = key_list::as_value(key);
+    let name = key.value();
     heap.check_value(target)?;
     heap.check_value(name)?;
     pin!(heap.reserve(host, budget, SLOTS, UNITS)).await?;

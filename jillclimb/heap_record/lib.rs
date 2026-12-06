@@ -93,7 +93,7 @@ impl Record {
             Self::ClassField(field) => {
                 out.u8(12)?;
                 out.u32(field.class.index())?;
-                write_key(out, field.key)?;
+                out.value(field.key.value())?;
                 out.u32(field.initializer.index())
             }
             Self::Argument(item) => {
@@ -154,7 +154,7 @@ impl Record {
                 out.flag(item.done)?;
                 out.flag(item.key.is_some())?;
                 if let Some(key) = item.key {
-                    write_key(out, key)?;
+                    out.value(key.value())?;
                 }
                 out.value(item.padding)
             }
@@ -236,7 +236,7 @@ impl Record {
             } => {
                 out.u8(5)?;
                 out.u32(owner.index())?;
-                write_key(out, key)?;
+                out.value(key.value())?;
                 out.flag(descriptor.is_some())?;
                 if let Some(d) = descriptor {
                     out.flag(d.configurable)?;
@@ -1071,20 +1071,6 @@ where
     Ok(JointIterator { state, count, kind })
 }
 
-fn write_key<H, W>(
-    out: &mut Encoder<'_, H, W>,
-    key: PropertyKey,
-) -> Result<(), SnapshotError<H::Error, W::Error>>
-where
-    H: Host,
-    W: Writer,
-{
-    match key {
-        PropertyKey::String(id) => out.value(Value::String(id)),
-        PropertyKey::Symbol(id) => out.value(Value::Symbol(id)),
-    }
-}
-
 fn read_key<H, R>(
     input: &mut Decoder<'_, H, R>,
 ) -> Result<PropertyKey, SnapshotError<H::Error, R::Error>>
@@ -1092,14 +1078,5 @@ where
     H: Host,
     R: Reader,
 {
-    match input.value()? {
-        Value::String(id) => Ok(PropertyKey::String(id)),
-        Value::Symbol(id) => Ok(PropertyKey::Symbol(id)),
-        Value::Undefined
-        | Value::Null
-        | Value::Boolean(_)
-        | Value::Number(_)
-        | Value::Object(_)
-        | Value::BigInt(_) => Err(SnapshotError::Invalid),
-    }
+    PropertyKey::from_value(input.value()?).ok_or(SnapshotError::Invalid)
 }

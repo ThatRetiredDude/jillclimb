@@ -690,3 +690,28 @@ fn deep_delegation_unwinds_after_restore() {
         .join()
         .unwrap();
 }
+
+/// A suspended compound assignment retains its already converted key.
+/// Proxy traps and a restored class field distinguish same-description symbols.
+#[test]
+fn resolved_symbol_key_survives_restore() {
+    replay(
+        "let a=Symbol('x'), b=Symbol('x'), next=a, log='';
+         let key={ [Symbol.toPrimitive](hint){ log+=hint; return next } };
+         class Pair { [a]=2; [b]=3 }
+         let target=new Pair();
+         let p=new Proxy(target, {
+             get(t,k){ log+=k===a?'g':'?'; return t[k] },
+             set(t,k,v){ log+=k===a?'s':'?'; t[k]=v; return true },
+             ownKeys(){ return [b,a] }
+         });
+         function* edit(){ return p[key] += yield 1 }
+         let it=edit();
+         it.next().value===1 && log==='stringg'",
+        &[
+            "next=b; let keys=Reflect.ownKeys(p);
+             keys[0]===b && keys[1]===a && new Pair()[b]===3",
+            "it.next(7).value===9 && target[a]===9 && target[b]===3 && log==='stringgs'",
+        ],
+    );
+}

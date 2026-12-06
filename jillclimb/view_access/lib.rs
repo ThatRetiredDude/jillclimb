@@ -97,14 +97,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
             let key = keys
                 .next(host, self.budget, &mut batch)?
                 .ok_or(Fault::InvalidState)?;
-            array_like::create_index(
-                host,
-                self.budget,
-                &mut batch,
-                result,
-                index,
-                key_list::as_value(key),
-            )?;
+            array_like::create_index(host, self.budget, &mut batch, result, index, key.value())?;
         }
         self.budget.check(host)?;
         batch.commit();

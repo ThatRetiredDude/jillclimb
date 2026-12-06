@@ -10,7 +10,7 @@ use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use descriptor_value::from_descriptor;
 use heap::{Heap, HeapHost, Keys, ObjectKind, PropertyRead, snapshot_keys};
 use intrinsic::{Intrinsic, ReflectMethod};
-use key_list::{Array, as_value};
+use key_list::Array;
 use key_scope::KeyScope;
 use policy::{Budget, Fault, Resource};
 use property::{Descriptor, Kind};
@@ -140,7 +140,7 @@ impl Phase {
                         return reflect(
                             heap,
                             ReflectMethod::Get,
-                            Arguments::Two([Value::Object(scan.source), as_value(key)]),
+                            Arguments::Two([Value::Object(scan.source), key.value()]),
                             Resume(Self::Value(scan)),
                         );
                     }
@@ -225,7 +225,7 @@ impl Scan {
                 return reflect(
                     heap,
                     ReflectMethod::GetOwnPropertyDescriptor,
-                    Arguments::Two([Value::Object(self.source), as_value(key)]),
+                    Arguments::Two([Value::Object(self.source), key.value()]),
                     Resume(Phase::Descriptor(self, key)),
                 );
             }
@@ -471,7 +471,7 @@ fn materialize<H>(
 where
     H: HeapHost,
 {
-    let name = as_value(key);
+    let name = key.value();
     match selection {
         Properties::Keys | Properties::AllKeys | Properties::Names | Properties::Symbols => {
             Ok(name)

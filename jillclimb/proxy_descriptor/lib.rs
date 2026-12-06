@@ -11,7 +11,6 @@ use descriptor_read::Read;
 use descriptor_value::Exposure;
 use heap::{Heap, HeapHost, ObjectKind, ProxySlots};
 use intrinsic::ReflectMethod;
-use key_list::as_value;
 use policy::{Budget, Fault, Resource};
 use property::{Change, Descriptor, Kind, Partial};
 use proxy_trap::{Method, reflect};
@@ -67,7 +66,7 @@ impl Action {
                     reflect(
                         heap,
                         self.method(),
-                        Arguments::Two([target, as_value(key)]),
+                        Arguments::Two([target, key.value()]),
                         next,
                     )
                 };
@@ -83,9 +82,9 @@ impl Action {
                 Exposure::Guest
             ))
             .await?;
-            Arguments::Three([target, as_value(key), Value::Object(object)])
+            Arguments::Three([target, key.value(), Value::Object(object)])
         } else {
-            Arguments::Two([target, as_value(key)])
+            Arguments::Two([target, key.value()])
         };
         Ok(CallStep::Call {
             callee,
@@ -130,7 +129,7 @@ impl Action {
             return reflect(
                 heap,
                 ReflectMethod::GetOwnPropertyDescriptor,
-                Arguments::Two([Value::Object(target), as_value(key)]),
+                Arguments::Two([Value::Object(target), key.value()]),
                 Resume(Phase::Own(target, answer)),
             );
         }

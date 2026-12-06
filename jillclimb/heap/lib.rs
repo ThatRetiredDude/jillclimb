@@ -1352,10 +1352,7 @@ impl<H: HeapHost> Heap<H> {
             return Err(Fault::InvalidState.into());
         }
         if let Some(key) = item.key {
-            self.check_value(match key {
-                PropertyKey::String(s) => Value::String(s),
-                PropertyKey::Symbol(s) => Value::Symbol(s),
-            })?;
+            self.check_value(key.value())?;
             let start = offset(id.index())?.checked_add(1).ok_or(Fault::Overflow)?;
             for earlier in self.slots()?.get(start..).ok_or(Fault::InvalidState)? {
                 work()?;
@@ -4461,11 +4458,7 @@ impl KeyBuilder {
         if heap.floor.is_some() || self.0.next != heap.work.used {
             return Err(Fault::InvalidState);
         }
-        let value = match key {
-            PropertyKey::String(id) => Value::String(id),
-            PropertyKey::Symbol(id) => Value::Symbol(id),
-        };
-        heap.check_value(value)?;
+        heap.check_value(key.value())?;
         let used = self.0.next.checked_add(1).ok_or(Fault::Overflow)?;
         let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
         let mut replacement = pin!(heap.work.grow(host, &mut guard, used)).await?;
@@ -6167,10 +6160,7 @@ where
     let mut batch = heap.batch();
     let mut used = start;
     while let Some(key) = cursor.next(host, &mut guard, &mut batch)? {
-        let value = match key {
-            PropertyKey::String(id) => Value::String(id),
-            PropertyKey::Symbol(id) => Value::Symbol(id),
-        };
+        let value = key.value();
         let mut skip = false;
         for &other in excluded {
             guard.charge(host, Resource::Fuel, 1)?;
