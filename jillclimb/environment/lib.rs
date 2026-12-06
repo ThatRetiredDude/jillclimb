@@ -318,7 +318,7 @@ impl<H: EnvironmentHost> Environments<H> {
             next = b.previous;
             count = count.checked_add(1).ok_or(Fault::Overflow)?;
         }
-        self.reserve(host, budget, count).await?;
+        pin!(self.reserve(host, budget, count)).await?;
         let saved = self.len;
         let sibling = self.nest_checked(host, budget, outer)?;
         let mut batch = self.declarations(sibling)?;
@@ -981,9 +981,8 @@ impl<H: EnvironmentHost> Environments<H> {
         if capacity == 0 {
             return Ok(env);
         }
-        let (slots, mut guard) = budget
-            .storage(host, capacity, || host.environment_buffer(capacity))
-            .await?;
+        let (slots, mut guard) =
+            pin!(budget.storage(host, capacity, || host.environment_buffer(capacity))).await?;
         env.slots = Storage::accepted(slots, capacity);
         let mut largest_parameter = 0;
         for _ in 0..len {

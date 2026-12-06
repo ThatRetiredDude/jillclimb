@@ -2826,15 +2826,13 @@ impl<H: HeapHost> Heap<H> {
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
         let mut heap = Self::new();
         if slots != 0 {
-            let buffer = memory
-                .extend_storage(host, slots, || host.heap_slots(slots))
-                .await?;
+            let buffer =
+                pin!(memory.extend_storage(host, slots, || host.heap_slots(slots))).await?;
             heap.slots = Storage::accepted(buffer, slots);
         }
         if units != 0 {
-            let buffer = memory
-                .extend_storage(host, units, || host.string_units(units))
-                .await?;
+            let buffer =
+                pin!(memory.extend_storage(host, units, || host.string_units(units))).await?;
             heap.units = Storage::accepted(buffer, units);
             for unit in heap
                 .units

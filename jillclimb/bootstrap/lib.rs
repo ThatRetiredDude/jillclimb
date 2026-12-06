@@ -724,7 +724,7 @@ where
     H: HeapHost,
 {
     let prototype = heap.intrinsic(kind.prototype())?;
-    heap.reserve(host, budget, 1, 0).await?;
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
     let object = heap.create_object(host, budget, ObjectKind::Error, Some(prototype))?;
     Ok(Value::Object(object))
 }

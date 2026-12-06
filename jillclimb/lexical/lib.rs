@@ -99,11 +99,13 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                 Err(Fault::InvalidState)
             };
         }
-        self.env
-            .reserve_with(self.host, self.budget, bindings, async |budget| {
-                self.heap.reserve(self.host, budget, slots, units).await
-            })
-            .await?;
+        pin!(
+            self.env
+                .reserve_with(self.host, self.budget, bindings, async |budget| {
+                    pin!(self.heap.reserve(self.host, budget, slots, units)).await
+                })
+        )
+        .await?;
         let mut declarations = if let Some(scope) = eval {
             self.env
                 .eval_declarations(self.host, self.budget, self.scope, scope)?
@@ -671,7 +673,7 @@ where
     B: AsRef<[u8]>,
 {
     let units = program.text(text).ok_or(Fault::InvalidState)?;
-    heap.reserve(host, budget, 1, units.len()).await?;
+    pin!(heap.reserve(host, budget, 1, units.len())).await?;
     heap.intern_iter(host, budget, units)
 }
 
@@ -689,7 +691,7 @@ where
     let Some(Constant::String(text)) = program.constant(name) else {
         return Err(Fault::InvalidState);
     };
-    intern_text(host, budget, heap, program, text).await
+    pin!(intern_text(host, budget, heap, program, text)).await
 }
 
 const fn variable(kind: Declaration) -> bool {
