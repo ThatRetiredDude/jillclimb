@@ -77,6 +77,7 @@ pub enum Method {
     Sum,
     RegExp(RegExpMethod),
     From(ArrayMethod),
+    Flat,
     Sort(ArrayMethod),
     String(StringMethod),
     Replace(StringMethod),
@@ -90,6 +91,7 @@ pub enum Resume {
     RegExpReplace(regexp_replace_call::Resume),
     RegExpSplit(regexp_split_call::Resume),
     From(array_from::Resume),
+    Flat(array_flat::Resume),
     Sort(array_sort::Resume),
     String(string_arguments::Resume),
     Replace(string_call::Resume),
@@ -114,6 +116,9 @@ pub const fn resolve(builtin: Builtin) -> Option<Method> {
     }
     if let Builtin::Array(method @ (ArrayMethod::From | ArrayMethod::Of)) = builtin {
         return Some(Method::From(method));
+    }
+    if let Builtin::Array(ArrayMethod::Flat) = builtin {
+        return Some(Method::Flat);
     }
     if let Builtin::Array(method) = builtin
         && array_sort::handles(method)
@@ -196,6 +201,11 @@ where
             ))
             .await
         }
+        Method::Flat => invoke!(
+            output,
+            Resume::Flat,
+            array_flat::begin(host, budget, heap, call)
+        ),
         Method::Sort(method) => invoke!(
             output,
             Resume::Sort,
@@ -282,6 +292,11 @@ where
             ))
             .await
         }
+        Resume::Flat(next) => invoke!(
+            output,
+            Resume::Flat,
+            array_flat::resume(host, budget, heap, call, registers, next, result)
+        ),
         Resume::Sort(next) => invoke!(
             output,
             Resume::Sort,

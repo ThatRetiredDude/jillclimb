@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/array_flat",
         "//jillclimb/array_from",
         "//jillclimb/array_sort",
         "//jillclimb/bigint_store",
