@@ -598,11 +598,16 @@ where
                 args: view.arguments,
             };
             view.budget.charge(host, Resource::Fuel, 1)?;
+            let context = builtin_work::Context {
+                host,
+                integers: self.integers,
+                programs: self.programs,
+            };
             let step = match work {
                 Work::Begin(method) => {
                     builtin::check_call(host, view.budget, self.heap, call)?;
                     pin!(builtin_work::begin(
-                        host,
+                        context,
                         view.budget,
                         self.heap,
                         method,
@@ -614,7 +619,7 @@ where
                     let (Ok(value) | Err(value)) = result;
                     self.heap.check_value(value)?;
                     pin!(builtin_work::resume(
-                        host,
+                        context,
                         view.budget,
                         self.heap,
                         call,

@@ -6,13 +6,17 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/array_sort",
+        "//jillclimb/bigint_store",
+        "//jillclimb/builtin",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
+        "//jillclimb/programs",
         "//jillclimb/string_arguments",
         "//jillclimb/string_call",
         "//jillclimb/value",
+        "//jillclimb/vm_forward",
     ],
 )
 

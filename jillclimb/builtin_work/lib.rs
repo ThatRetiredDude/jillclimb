@@ -4,11 +4,39 @@
 
 use core::pin::pin;
 
+use bigint_store::{BigIntHost, BigInts};
+use builtin::BuiltinHost;
 use call::{Call, WorkStep};
-use heap::{Heap, HeapHost};
+use heap::Heap;
 use intrinsic::{ArrayMethod, Builtin, StringMethod};
 use policy::{Budget, Fault};
-use value::Value;
+use programs::{ProgramHost, Programs};
+use value::{ObjectId, Value};
+
+/// Borrow the running realm's stores for a single native step.
+/// Guest continuations retain only handles, never these references.
+pub struct Context<'a, H>
+where
+    H: BigIntHost + ProgramHost,
+{
+    pub host: &'a H,
+    pub integers: &'a BigInts<H>,
+    pub programs: &'a Programs<H>,
+}
+
+impl<H> Context<'_, H>
+where
+    H: BuiltinHost + BigIntHost + ProgramHost,
+{
+    pub fn is_constructor(
+        &self,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        object: ObjectId,
+    ) -> Result<bool, Fault<H::Error>> {
+        vm_forward::is_constructor(self.host, budget, heap, self.programs, object)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
@@ -49,15 +77,16 @@ pub const fn resolve(builtin: Builtin) -> Option<Method> {
 
 /// The VM checks all incoming handles before dispatching a built-in.
 pub async fn begin<H>(
-    host: &H,
+    context: Context<'_, H>,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     method: Method,
     call: Call<'_>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: BuiltinHost + BigIntHost + ProgramHost,
 {
+    let host = context.host;
     Ok(match method {
         Method::Sort(method) => pin!(array_sort::begin(host, budget, heap, method, call))
             .await?
@@ -72,7 +101,7 @@ where
 }
 
 pub async fn resume<H>(
-    host: &H,
+    context: Context<'_, H>,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     call: Call<'_>,
@@ -81,8 +110,9 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: BuiltinHost + BigIntHost + ProgramHost,
 {
+    let host = context.host;
     Ok(match next {
         Resume::Sort(next) => pin!(array_sort::resume(
             host, budget, heap, registers, next, result
