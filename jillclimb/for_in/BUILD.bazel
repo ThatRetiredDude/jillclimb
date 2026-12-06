@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "for_in",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/heap:__pkg__",
+        "//jillclimb/heap_record:__pkg__",
+    ],
+    deps = ["//jillclimb/value"],
+)

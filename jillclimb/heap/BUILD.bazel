@@ -9,6 +9,7 @@ interpreter_library(
         "//jillclimb/date_record",
         "//jillclimb/disposal",
         "//jillclimb/duration",
+        "//jillclimb/for_in",
         "//jillclimb/heap_record",
         "//jillclimb/heap_storage",
         "//jillclimb/intrinsic",

@@ -55,11 +55,7 @@ impl Resume {
                 if !matches!(value, Value::Null) {
                     return Err(Fault::InvalidState);
                 }
-                let empty = ForIn {
-                    object: None,
-                    pending: None,
-                    visited: None,
-                };
+                let empty = ForIn::new(None);
                 heap.batch()
                     .commit_for_in(host, budget, scan.initial.iterator, empty)?;
                 return Ok(DONE);

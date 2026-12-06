@@ -22,6 +22,7 @@ use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use typed_array::{DataView, TypedArray};
 use value::{BigIntId, ObjectId, PrivateId, PropertyKey, StringId, SymbolId, Value};
 
+pub use for_in::KeyRole;
 pub use private_element::Member as PrivateMember;
 
 // English retains the original kind and style tokens. Only other locales
@@ -393,15 +394,6 @@ pub struct JointItem {
     pub key: Option<PropertyKey>,
     pub padding: Value,
     pub done: bool,
-}
-
-/// Only the live suffix of a level's keys is pending. Consumed entries
-/// keep their slot positions without conveying any list links.
-#[derive(Clone, Copy)]
-pub enum KeyRole {
-    Consumed,
-    Pending,
-    Visited,
 }
 
 fn write_index<H, W>(

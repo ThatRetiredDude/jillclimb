@@ -9,6 +9,7 @@ use core::pin::pin;
 
 use disposal::{Action, List, Mode, ResourceId, Stack};
 use duration::Duration;
+use for_in::Replay;
 use heap_record::{KeyRole, Record};
 use heap_storage::Storage;
 use intrinsic::{Builtin, Intrinsic, IteratorField, WellKnownSymbol};
@@ -22,6 +23,7 @@ use string_index::{Index, Placement};
 use value::{ExportId, ObjectId, ParameterId, PrivateId, PropertyKey, StringId, SymbolId, Value};
 use weak_cell::{Cell, Target};
 
+pub use for_in::{ForIn, ForInId, ForInKey, ForInKeyId, ForInList};
 pub use heap_record::{ClassField, JointItem};
 pub use heap_storage::copy;
 pub use namespace::{PropertyRead, Target as NamespaceTarget};
@@ -1993,17 +1995,8 @@ impl<H: HeapHost> Heap<H> {
         let Entry::ForInKey(key) = self.slot(id.0)? else {
             return Err(Fault::InvalidState);
         };
-        if key.owner != owner || key.list != list || id.0 <= owner.0 {
+        if !key.belongs_to(owner, id, list) {
             return Err(Fault::InvalidState);
-        }
-        if let Some(next) = key.next {
-            let ordered = match list {
-                ForInList::Pending => id.0 < next.0,
-                ForInList::Visited => id.0 > next.0,
-            };
-            if !ordered {
-                return Err(Fault::InvalidState);
-            }
         }
         self.string(key.name)?;
         Ok(key)
@@ -2714,19 +2707,11 @@ impl<H: HeapHost> Heap<H> {
                     Record::Argument(item.map(|(previous, value)| (previous.0, value)))
                 }
                 Entry::ForInKey(key) => {
-                    let state = self.for_in(key.owner)?;
-                    let id = encode(index)?;
-                    let role = match key.list {
-                        ForInList::Visited if state.visited.is_some() => KeyRole::Visited,
-                        ForInList::Pending if state.pending.is_some_and(|head| id >= head.0) => {
-                            KeyRole::Pending
-                        }
-                        ForInList::Pending | ForInList::Visited => KeyRole::Consumed,
-                    };
+                    let state = self.for_in(key.owner())?;
                     Record::ForInKey {
-                        owner: key.owner.0,
+                        owner: key.owner().0,
                         name: key.name,
-                        role,
+                        role: state.role(ForInKeyId(encode(index)?), &key),
                     }
                 }
                 Entry::Private(link) => Record::Private {
@@ -2992,11 +2977,7 @@ impl<H: HeapHost> Heap<H> {
                     }
                     self.read_private(input, owner, name, member)?
                 }
-                Record::ForIn(object) => Entry::ForIn(ForIn {
-                    object,
-                    pending: None,
-                    visited: None,
-                }),
+                Record::ForIn(object) => Entry::ForIn(ForIn::new(object)),
                 Record::ForInKey { owner, name, role } => {
                     self.read_for_in_key(input, ForInId(owner), name, role)?
                 }
@@ -3162,14 +3143,12 @@ impl<H: HeapHost> Heap<H> {
                     if let Some(id) = state.object {
                         self.object(id)?;
                     }
-                    if let Some(head) = state.pending
-                        && state.visited.is_none_or(|key| key.0 <= head.0)
-                    {
+                    if state.pending.is_some() && !state.visited_after_pending() {
                         return Err(SnapshotError::Invalid);
                     }
                 }
                 Entry::ForInKey(key) => {
-                    let state = self.for_in(key.owner)?;
+                    let state = self.for_in(key.owner())?;
                     if state.object.is_some() && state.visited.is_none() {
                         return Err(SnapshotError::Invalid);
                     }
@@ -3369,63 +3348,33 @@ impl<H: HeapHost> Heap<H> {
         let mut state = self.for_in(owner)?;
         self.string(name)?;
         let id = ForInKeyId(encode(self.cursor.slots)?);
-        let (list, head) = match role {
-            KeyRole::Consumed => {
-                if state.pending.is_some() {
-                    return Err(SnapshotError::Invalid);
-                }
-                return Ok(Entry::ForInKey(ForInKey {
-                    owner,
-                    name,
-                    list: ForInList::Pending,
-                    next: None,
-                }));
-            }
-            KeyRole::Pending => {
-                if let (Some(first), Some(last)) = (state.pending, state.visited)
-                    && first.0 < last.0
-                {
-                    return Err(SnapshotError::Invalid);
-                }
-                (ForInList::Pending, state.pending)
-            }
-            KeyRole::Visited => (ForInList::Visited, state.visited),
+        let replay = state.replay(id, role).ok_or(SnapshotError::Invalid)?;
+        let Replay::Insert(list, head) = replay else {
+            let (key, _) = ForInKey::insert(owner, ForInList::Pending, name, None);
+            return Ok(Entry::ForInKey(key));
         };
-        if state.object.is_none() {
-            return Err(SnapshotError::Invalid);
-        }
         let mut next = head;
-        let mut tail = None;
+        let mut adjacent = head;
         while let Some(previous) = next {
             input.work(1)?;
             let key = self.for_in_key(owner, previous, list)?;
             if key.name == name {
                 return Err(SnapshotError::Invalid);
             }
-            tail = Some(previous);
+            if list == ForInList::Pending {
+                adjacent = Some(previous);
+            }
             next = key.next;
         }
-        let next = match list {
-            ForInList::Pending => {
-                if let Some(tail) = tail {
-                    let Entry::ForInKey(key) = self.slot_mut(offset(tail.0)?)? else {
-                        return Err(SnapshotError::Invalid);
-                    };
-                    key.next = Some(id);
-                } else {
-                    state.pending = Some(id);
-                }
-                None
-            }
-            ForInList::Visited => state.visited.replace(id),
-        };
+        let (key, tail) = ForInKey::insert(owner, list, name, adjacent);
+        if let Some(tail) = tail {
+            let Entry::ForInKey(previous) = self.slot_mut(offset(tail.0)?)? else {
+                return Err(SnapshotError::Invalid);
+            };
+            previous.next = Some(id);
+        }
         *self.slot_mut(offset(owner.0)?)? = Entry::ForIn(state);
-        Ok(Entry::ForInKey(ForInKey {
-            owner,
-            name,
-            list,
-            next,
-        }))
+        Ok(Entry::ForInKey(key))
     }
 
     /// Check the frozen object pairs of a staged heap before publication.
@@ -4521,34 +4470,6 @@ impl Keys {
     }
 }
 
-/// Private cursor and key records are distinct from all guest values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ForInId(pub u32);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ForInKeyId(pub u32);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ForIn {
-    pub object: Option<ObjectId>,
-    pub pending: Option<ForInKeyId>,
-    pub visited: Option<ForInKeyId>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ForInList {
-    Pending,
-    Visited,
-}
-
-#[derive(Clone, Copy)]
-pub struct ForInKey {
-    owner: ForInId,
-    list: ForInList,
-    pub name: StringId,
-    pub next: Option<ForInKeyId>,
-}
-
 /// Cursor over own keys in ECMAScript order. The cursor contains no
 /// borrowed data or hidden storage and only applies to its original heap.
 #[derive(Clone, Copy)]
@@ -4787,11 +4708,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         object: Option<ObjectId>,
     ) -> Result<ForInId, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
-        let state = ForIn {
-            object,
-            pending: None,
-            visited: None,
-        };
+        let state = ForIn::new(object);
         Ok(ForInId(self.heap.push(
             host,
             budget,
@@ -4818,20 +4735,9 @@ impl<'a, H: HeapHost> Batch<'a, H> {
                 return Err(Fault::InvalidState);
             }
         }
-        let key = ForInKey {
-            owner,
-            list,
-            name,
-            next: if list == ForInList::Visited {
-                previous
-            } else {
-                None
-            },
-        };
+        let (key, tail) = ForInKey::insert(owner, list, name, previous);
         let id = ForInKeyId(self.heap.push(host, budget, Entry::ForInKey(key))?);
-        if list == ForInList::Pending
-            && let Some(tail) = previous
-        {
+        if let Some(tail) = tail {
             let Entry::ForInKey(key) = self.heap.slot_mut(offset(tail.0)?)? else {
                 return Err(Fault::InvalidState);
             };

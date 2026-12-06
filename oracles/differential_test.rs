@@ -996,3 +996,38 @@ fn seeded_json_jobs() {
     check_suspensions(seed, &sources, "json.tsv");
     check_restores(seed, &sources, 2, "json-jobs.tsv");
 }
+
+/// A parked for-in must retain visited and pending keys. Resume after
+/// writes through a prototype alias, including early return and throw.
+#[test]
+fn seeded_for_in_restores() {
+    let seed = seed();
+    let mut seq = Sequence(seed);
+    let mut sources = Vec::new();
+    for close in ["next", "return", "throw"] {
+        for park in 1..=7 {
+            let key = seq.choose(&["2", "01", "4294967294", "4294967295", "\\uD800"]);
+            let inherit = seq.draw();
+            let own = seq.draw();
+            let enumerable = seq.draw().is_multiple_of(2);
+            sources.push(format!(
+                "const p={{3:31, '{key}':32, dup:33, z:34}}; \
+                 const o={{__proto__:p, 7:71, 1:11, dup:72, a:73, b:74, [Symbol()]:75}}; \
+                 Object.defineProperty(o,'{key}',{{enumerable:{enumerable}, value:76}}); \
+                 function* scan() {{ \
+                   try {{for(const k in o) {{probe(k); yield o[k]}}}} \
+                   catch(e) {{probe('catch'); probe(e)}} finally {{probe('end')}} \
+                 }} \
+                 const it=scan(); \
+                 for(let i=0;i<{park};i++) probe(it.next().value); \
+                 Promise.resolve().then(()=>{{ \
+                   p.z={inherit}; o.b={own}; \
+                   const r=it.{close}(99); probe(r.done); probe(r.value); \
+                   for(const v of it) probe(v); probe('done'); \
+                 }}); probe('park')"
+            ));
+        }
+    }
+    check_suspensions(seed, &sources, "for_in.tsv");
+    check_restores(seed, &sources, 1, "for_in_restores.tsv");
+}
