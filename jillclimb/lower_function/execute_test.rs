@@ -100,3 +100,21 @@ fn writes_reach_parameter_captures() {
         assert_eq!(value(&source), Value::Number(2.0));
     }
 }
+
+/// A grouped class default has its inferred name before static initialization
+/// and captures the mutable parameter. Only the explicit function name binds.
+#[test]
+fn inferred_names_and_inner_bindings() {
+    let source = "function inspect(
+        C = ((class { static seen = this.name; static read() { return C } })),
+        f = (function Inner() { return Inner })
+    ) {
+        const saved = C, original = f, key = Symbol('read');
+        const object = { [key]: (() => saved.read()), indirect: (0, function(){}) };
+        C = 42;
+        f = null;
+        return saved.seen === 'C' && original.name === 'Inner' && original() === original &&
+            object[key].name === '[read]' && object[key]() === 42 && object.indirect.name === '';
+    } inspect()";
+    assert_eq!(value(source), Value::Boolean(true));
+}

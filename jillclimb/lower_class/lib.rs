@@ -10,6 +10,7 @@ use bytecode::{
 use lower_class_method::{Home, backing_name};
 use lower_core::{Pass, Slot, Task};
 use lower_decorator::Window;
+use lower_function::{InferredName, Name};
 use policy::Fault;
 use syntax::{Id, Kind, Node, Span};
 
@@ -18,7 +19,7 @@ pub struct Step(Operation);
 
 #[derive(Clone, Copy)]
 enum Operation {
-    Decorators(Option<Id>, Id, Name, Window),
+    Decorators(Option<Id>, Id, Position, Window),
     Heritage(Id, Definition),
     Element(Elements),
     Define(Elements),
@@ -86,21 +87,9 @@ struct Definition {
 }
 
 #[derive(Clone, Copy)]
-enum Name {
-    Anonymous,
-    Binding(ConstantId),
-    Fixed(ConstantId),
-    Computed(Register),
-}
-
-impl Name {
-    const fn fixed(self) -> Option<ConstantId> {
-        if let Self::Binding(id) | Self::Fixed(id) = self {
-            Some(id)
-        } else {
-            None
-        }
-    }
+enum Position {
+    Declaration,
+    Value(InferredName),
 }
 
 /// Only opposite accessor halves can share a private name. Skip the
@@ -157,46 +146,6 @@ impl Accessors {
     }
 }
 
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    node: Node,
-) -> Result<(), Fault<H::Error>>
-where
-    H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
-{
-    create(pass, dst, node, Name::Anonymous)
-}
-
-pub fn named<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    node: Node,
-    name: ConstantId,
-) -> Result<(), Fault<H::Error>>
-where
-    H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
-{
-    create(pass, dst, node, Name::Fixed(name))
-}
-
-/// Infer a class constructor name from the evaluated key unless the
-/// expression has an explicit class binding.
-pub fn computed<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    node: Node,
-    key: Register,
-) -> Result<(), Fault<H::Error>>
-where
-    H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
-{
-    create(pass, dst, node, Name::Computed(key))
-}
-
 pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
@@ -211,19 +160,19 @@ where
         + Slot<lower_function::Step>,
 {
     let (kind, entry, span, name) = match step.0 {
-        Operation::Decorators(next, id, inferred, window) => {
+        Operation::Decorators(next, id, position, window) => {
             if let Some(expression) = next {
                 let next = pass.node(expression)?.next;
                 let receiver = pass.after(dst)?;
                 let following = pass.after(receiver)?;
                 pass.push(
                     following,
-                    Step(Operation::Decorators(next, id, inferred, window)),
+                    Step(Operation::Decorators(next, id, position, window)),
                 )?;
                 return pass.push(dst, Task::Callee(expression));
             }
             let node = pass.node(id)?;
-            return begin(pass, dst, node, inferred, Some(window));
+            return begin(pass, dst, node, position, Some(window));
         }
         Operation::Heritage(id, definition) => {
             let body = pass.take(id)?;
@@ -282,19 +231,24 @@ where
     })
 }
 
-fn create<H, F>(
+pub fn start<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-    inferred: Name,
+    inferred: InferredName,
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
-    let declaration = node.kind == Kind::ClassDeclaration && matches!(inferred, Name::Anonymous);
-    // A declaration's empty completion preserves the preceding statement value.
-    let class = if declaration { pass.after(dst)? } else { dst };
+    // A standalone declaration preserves the preceding completion. An
+    // anonymous default export instead produces a value named "default".
+    let (class, position) =
+        if node.kind == Kind::ClassDeclaration && !matches!(inferred, InferredName::Fixed(_)) {
+            (pass.after(dst)?, Position::Declaration)
+        } else {
+            (dst, Position::Value(inferred))
+        };
     if let Some(first) = pass.class_prefix(node)? {
         // Evaluate references in the enclosing environment before the inner
         // class binding, private names or heritage are established.
@@ -309,26 +263,25 @@ where
             Step(Operation::Decorators(
                 Some(expression),
                 id,
-                inferred,
+                position,
                 window,
             )),
         );
     }
-    begin(pass, class, node, inferred, None)
+    begin(pass, class, node, position, None)
 }
 
 fn begin<H, F>(
     pass: &mut Pass<'_, H, F>,
     class: Register,
     node: Node,
-    inferred: Name,
+    position: Position,
     decorators: Option<Window>,
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
-    let declaration = node.kind == Kind::ClassDeclaration && matches!(inferred, Name::Anonymous);
     let mut body = pass.take(pass.definition_head(node)?)?;
     let binding = if body.kind == Kind::BindingIdentifier {
         let name = pass.name(body)?;
@@ -339,10 +292,10 @@ where
     };
     let definition = Definition {
         source: node.span,
-        name: if let Some(id) = binding {
-            Name::Binding(id)
-        } else {
-            inferred
+        name: match (binding, position) {
+            (Some(id), _) => Name::Binding(id),
+            (None, Position::Value(name)) => Name::Inferred(name),
+            (None, Position::Declaration) => Name::Inferred(InferredName::Anonymous),
         },
         derived: body.kind == Kind::Extends,
         decorators,
@@ -351,7 +304,7 @@ where
         // The context name is the original key, even if a static element
         // or an earlier decorator replaces the constructor's name property.
         let dst = window.name(pass)?;
-        if let Name::Computed(src) = definition.name {
+        if let Some(src) = definition.name.key() {
             pass.emit(Instruction::Move { dst, src })?;
         } else {
             let constant = match definition.name.fixed() {
@@ -370,7 +323,7 @@ where
             kind: Declaration::Const,
         })?;
         let initialize = Instruction::Initialize { name, src: class };
-        if declaration {
+        if matches!(position, Position::Declaration) {
             pass.push(class, Task::Emit(initialize))?;
         }
         pass.push(class, Task::Emit(Instruction::LeaveScope))?;
@@ -415,7 +368,7 @@ where
     let (function, private_scope) = prepare(pass, body, definition)?;
     let closure = if definition.derived {
         let heritage = pass.after(class)?;
-        let named = if let Name::Computed(key) = name {
+        let named = if let Some(key) = name.key() {
             let prototype = pass.after(heritage)?;
             let dst = pass.after(prototype)?;
             pass.emit(Instruction::Move { dst, src: key })?;
@@ -429,7 +382,7 @@ where
             heritage,
             named,
         }
-    } else if let Name::Computed(key) = name {
+    } else if let Some(key) = name.key() {
         Instruction::NamedClosure {
             dst: class,
             function,
