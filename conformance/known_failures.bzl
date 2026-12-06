@@ -57,7 +57,7 @@ KNOWN_FAILURES = {
         "pass/e8ea384458526db0.js",
     ],
     "promises": ["*"],
-    "segmentation": ["*"],
+    "segmentation": [],
     "test262": [
         "*",
         "!annexB/language/expressions/template-literal/legacy-octal-escape-sequence-strict.js:strict",
