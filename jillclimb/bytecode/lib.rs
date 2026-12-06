@@ -36,6 +36,10 @@ macro_rules! operators {
 /// One opcode, up to three ordered words and an optional selector after `;`.
 /// Generate both directions from one inventory. Unused storage is always zero.
 macro_rules! instructions {
+    (@encode u32, $field:ident) => { $field };
+    (@encode $ty:ident, $field:ident) => { $field.0 };
+    (@decode u32, $word:expr) => { $word };
+    (@decode $ty:ident, $word:expr) => { $ty($word) };
     ($($tag:literal => $name:ident $({
         $($field:ident: $ty:ident),* $(; $extra:ident: $selector:ident)?
     })?,)+) => {
@@ -55,7 +59,7 @@ macro_rules! instructions {
                     $( Self::$name $( { $($field,)* $($extra,)? } )? => {
                         *opcode = $tag;
                         $(
-                            $( *words.next()? = $field.0.to_le_bytes(); )*
+                            $( *words.next()? = instructions!(@encode $ty, $field).to_le_bytes(); )*
                             $( *selector = $extra.encode(); )?
                         )?
                     }, )+
@@ -72,7 +76,7 @@ macro_rules! instructions {
                 let mut words = payload.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
                 let instruction = match opcode {
                     $( $tag => Self::$name $( {
-                        $( $field: $ty(words.next()?), )*
+                        $( $field: instructions!(@decode $ty, words.next()?), )*
                         $( $extra: $selector::decode(core::mem::take(&mut selector))?, )?
                     } )?, )+
                     _ => return None,
@@ -208,6 +212,16 @@ instructions! {
     13 => EnterScope,
     14 => LeaveScope,
     15 => CloneScope,
+    16 => NewObject { dst: Register },
+    17 => NewArray { dst: Register },
+    18 => DefineProperty { object: Register, key: Register, value: Register },
+    19 => GetProperty { dst: Register, object: Register, key: Register },
+    20 => SetProperty { object: Register, key: Register, value: Register; strict: bool },
+    // The call window holds the callee, receiver (Call only), then count arguments.
+    21 => Call { dst: Register, callee: Register, count: u32 },
+    22 => Construct { dst: Register, callee: Register, count: u32 },
+    // Region ends immediately before target. Only guest throws enter a handler.
+    23 => Handler { target: Target, dst: Register, scopes: u32 },
 }
 
 trait Selector: Sized {
@@ -410,7 +424,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         let slot = self.image.instruction(from)?;
         let bytes = self.buffer.as_mut().get_mut(slot)?;
         let mut instruction = Instruction::decode(bytes)?;
-        let (Instruction::Jump { target } | Instruction::Branch { target, .. }) = &mut instruction
+        let (Instruction::Jump { target }
+        | Instruction::Branch { target, .. }
+        | Instruction::Handler { target, .. }) = &mut instruction
         else {
             return None;
         };
@@ -456,11 +472,11 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
             code,
             prologue: true,
         };
-        let mut slots = code.iter();
-        while let Some(slot) = slots.next() {
+        let mut slots = code.iter().enumerate();
+        while let Some((index, slot)) = slots.next() {
             budget.check(host)?;
             let instruction = Instruction::decode(slot).ok_or(Fault::InvalidState)?;
-            if !verifier.valid(instruction, slots.len() == 0) {
+            if !verifier.valid(instruction, index, slots.len() == 0) {
                 return Err(Fault::InvalidState);
             }
         }
@@ -550,7 +566,7 @@ struct Verifier<'a> {
 }
 
 impl Verifier<'_> {
-    fn valid(&mut self, instruction: Instruction, last: bool) -> bool {
+    fn valid(&mut self, instruction: Instruction, index: usize, last: bool) -> bool {
         if last
             && !matches!(
                 instruction,
@@ -578,6 +594,35 @@ impl Verifier<'_> {
                 dst, left, right, ..
             } => register(dst) && register(left) && register(right),
             Instruction::Return { src } | Instruction::Throw { src } => register(src),
+            Instruction::NewObject { dst } | Instruction::NewArray { dst } => register(dst),
+            Instruction::GetProperty { dst, object, key } => {
+                register(dst) && register(object) && register(key)
+            }
+            Instruction::SetProperty {
+                object, key, value, ..
+            }
+            | Instruction::DefineProperty { object, key, value } => {
+                register(object) && register(key) && register(value)
+            }
+            Instruction::Call { dst, callee, count }
+            | Instruction::Construct { dst, callee, count } => {
+                let receiver = u32::from(matches!(instruction, Instruction::Call { .. }));
+                let last = callee
+                    .0
+                    .checked_add(receiver)
+                    .and_then(|offset| offset.checked_add(count));
+                register(dst) && last.is_some_and(|offset| register(Register(offset)))
+            }
+            Instruction::Handler {
+                target,
+                dst,
+                scopes,
+            } => {
+                register(dst)
+                    && self.branch(target)
+                    && usize::try_from(target.0).is_ok_and(|end| index < end)
+                    && usize::try_from(scopes).is_ok_and(|depth| depth <= index)
+            }
             Instruction::Jump { target } => self.branch(target),
             Instruction::Branch { test, target, .. } => register(test) && self.branch(target),
             Instruction::Declare { name, .. } => self.name(name),

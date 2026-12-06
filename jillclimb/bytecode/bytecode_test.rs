@@ -255,3 +255,68 @@ fn invalid_declarations() {
         ));
     }
 }
+
+/// The entire call window is verified without overflowing, including the
+/// receiver on an ordinary call and no receiver on construction.
+#[test]
+fn call_windows() {
+    let layout = Layout {
+        registers: 3,
+        constants: 0,
+        instructions: 2,
+    };
+    let dst = Register(0);
+    let callee = Register(1);
+    for (instruction, valid) in [
+        (
+            Instruction::Call {
+                dst,
+                callee,
+                count: 0,
+            },
+            true,
+        ),
+        (
+            Instruction::Call {
+                dst,
+                callee,
+                count: 1,
+            },
+            false,
+        ),
+        (
+            Instruction::Construct {
+                dst,
+                callee,
+                count: 1,
+            },
+            true,
+        ),
+        (
+            Instruction::Construct {
+                dst,
+                callee,
+                count: u32::MAX,
+            },
+            false,
+        ),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let (mut code, mut guard) = ready(Builder::new(
+            &Storage,
+            &mut budget,
+            "",
+            CompileOptions::default(),
+            layout,
+        ))
+        .unwrap();
+        code.emit(instruction).unwrap();
+        code.emit(Instruction::Return { src: dst }).unwrap();
+        let result = code.finish(&Storage, &mut guard);
+        if valid {
+            assert_eq!(result.unwrap().instruction(Target(0)), Some(instruction));
+        } else {
+            assert!(matches!(result, Err(Fault::InvalidState)));
+        }
+    }
+}
