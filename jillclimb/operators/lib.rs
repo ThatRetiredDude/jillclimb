@@ -52,6 +52,7 @@ pub fn binary<E>(op: BinaryOp, left: Value, right: Value) -> Result<Value, Fault
         BinaryOp::Multiply => left * right,
         BinaryOp::Divide => left / right,
         BinaryOp::Remainder => left % right,
+        BinaryOp::Exponentiate => math::pow(left, right),
         BinaryOp::Less => return Ok(Value::Boolean(left < right)),
         BinaryOp::LessEqual => return Ok(Value::Boolean(left <= right)),
         BinaryOp::Greater => return Ok(Value::Boolean(left > right)),
@@ -66,7 +67,7 @@ pub fn binary<E>(op: BinaryOp, left: Value, right: Value) -> Result<Value, Fault
         BinaryOp::StrictEqual | BinaryOp::StrictNotEqual | BinaryOp::Equal | BinaryOp::NotEqual => {
             return Err(Fault::InvalidState);
         }
-        BinaryOp::Exponentiate | BinaryOp::In | BinaryOp::InstanceOf => {
+        BinaryOp::In | BinaryOp::InstanceOf => {
             return Err(Fault::Unsupported);
         }
         _ => return Err(Fault::InvalidState),
