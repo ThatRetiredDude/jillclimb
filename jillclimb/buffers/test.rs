@@ -805,3 +805,40 @@ fn staged_writes() {
         }
     }
 }
+
+/// A one-unit shortfall in peak memory or in the last staged write
+/// aborts the whole update while preserving identity and live charges.
+#[test]
+fn bulk_update_quotas() {
+    let shape = Buffer::new(4, Some(8)).unwrap();
+    for base in [Policy::default(), Policy::permissive()] {
+        for (resource, required) in [(Resource::MemoryBytes, SLOT + 8), (Resource::Fuel, 13)] {
+            for limit in [required - 1, required] {
+                let host = TestHost::default();
+                let mut policy = base.clone();
+                policy.set(resource, Limit::Finite(limit));
+                let mut budget = Budget::new(&policy);
+                let mut store = Buffers::new();
+                let id = finish(store.prepare(&host, &mut budget, shape))
+                    .unwrap()
+                    .commit()
+                    .unwrap();
+                let result = finish(store.update(&host, &mut budget, id, |_, bytes, budget| {
+                    for byte in bytes {
+                        budget.charge(&host, Resource::Fuel, 1)?;
+                        *byte = 1;
+                    }
+                    Ok(())
+                }));
+                if limit < required {
+                    assert_eq!(result, Err(Fault::Exhausted(resource)));
+                    assert_eq!(store.get(id).unwrap(), (shape, &[0; 4][..]));
+                } else {
+                    result.unwrap();
+                    assert_eq!(store.get(id).unwrap(), (shape, &[1; 4][..]));
+                }
+                host.check(&budget, SLOT + 4);
+            }
+        }
+    }
+}
