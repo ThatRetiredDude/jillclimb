@@ -7,6 +7,15 @@ use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Partial;
 use value::{PropertyKey, Value};
 
+fn colliding_strings() -> (Vec<u16>, Vec<u16>) {
+    // Both hashes are 0x178bab1c.
+    let mut first = vec![0xd800; 300];
+    let mut second = first.clone();
+    first.extend([15457, 54522, 12614]);
+    second.extend([37575, 49770, 10080]);
+    (first, second)
+}
+
 /// Insertion-order identities survive all ten radix branches and collisions
 /// with non-string records interspersed. Repeated lookups cost finite fuel.
 #[test]
@@ -44,11 +53,7 @@ fn hash_collision() {
     let mut policy = Policy::permissive();
     let mut budget = Budget::new(&policy);
     let mut heap = Heap::new();
-    let mut first = vec![0xd800; 300];
-    let mut second = first.clone();
-    first.extend([15457, 54522, 12614]);
-    second.extend([37575, 49770, 10080]);
-    // Both hashes are 0x178bab1c.
+    let (first, second) = colliding_strings();
     ready(heap.reserve(&host, &mut budget, 2, 606)).unwrap();
     let a = heap.intern(&host, &mut budget, &first).unwrap();
     let b = heap.intern(&host, &mut budget, &second).unwrap();
@@ -60,6 +65,47 @@ fn hash_collision() {
     ));
     assert_eq!(heap.find(&host, &mut budget, &first).unwrap(), Some(a));
     assert_eq!(heap.find(&host, &mut budget, &second).unwrap(), Some(b));
+}
+
+/// Incremental hashing preserves canonical identity across growth and
+/// distinguishes colliding strings even when their prefixes differ.
+#[test]
+fn prefix_hash_collision() {
+    let host = Local;
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    let (first, second) = colliding_strings();
+    ready(heap.reserve(&host, &mut budget, 2, 603)).unwrap();
+    let a = heap.intern(&host, &mut budget, &first).unwrap();
+    let prefix = heap.intern(&host, &mut budget, &second[..300]).unwrap();
+    ready(heap.reserve(&host, &mut budget, 2, 3)).unwrap();
+    let duplicate = heap
+        .write_string(&host, &mut budget, Some(prefix), 3, |_, suffix, _| {
+            suffix.copy_from_slice(&first[300..]);
+            Ok(3)
+        })
+        .unwrap();
+    assert_eq!(duplicate, a);
+    let longer = heap
+        .write_string(&host, &mut budget, Some(prefix), 1, |_, suffix, _| {
+            suffix[0] = second[300];
+            Ok(1)
+        })
+        .unwrap();
+    let b = heap
+        .write_string(&host, &mut budget, Some(longer), 2, |_, suffix, _| {
+            suffix.copy_from_slice(&second[301..]);
+            Ok(2)
+        })
+        .unwrap();
+    assert_ne!(b, a);
+    assert_eq!(heap.find(&host, &mut budget, &first), Ok(Some(a)));
+    assert_eq!(heap.find(&host, &mut budget, &second), Ok(Some(b)));
+    assert_eq!(heap.string(prefix).unwrap(), &first[..300]);
+    assert!(matches!(
+        heap.write_string(&host, &mut budget, Some(prefix), 0, |_, _, _| Ok(0)),
+        Err(Fault::InvalidState)
+    ));
 }
 
 /// Discarding a field initializer also discards its new name. Reusing

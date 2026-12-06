@@ -3166,6 +3166,12 @@ fn restore_storage_boundaries() {
         let mut heap = Heap::new();
         finish(heap.reserve(&host, &mut budget, 2, 4)).unwrap();
         let name = heap.intern(&host, &mut budget, &[1, 2]).unwrap();
+        let longer = heap
+            .write_string(&host, &mut budget, Some(name), 2, |_, suffix, _| {
+                suffix.copy_from_slice(&[3, 4]);
+                Ok(2)
+            })
+            .unwrap();
         let (packet, checkpoint) = Packet::capture(&host, &budget, &heap);
         drop(heap);
         let mut bad = packet.clone();
@@ -3225,12 +3231,27 @@ fn restore_storage_boundaries() {
                 }
             }
         }
+        // Reading all fields and hashing the prefix is insufficient.
+        let mut stricter = policy.clone();
+        stricter.set(Resource::SnapshotWork, Limit::Finite(packet.0.len() + 2));
+        let mut data = packet.clone();
+        let (mut input, mut staging) =
+            Decoder::new(&host, &mut data, &checkpoint, &stricter, 1).unwrap();
+        assert!(matches!(
+            finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+            Err(SnapshotError::Fault(Fault::Exhausted(
+                Resource::SnapshotWork
+            )))
+        ));
+        assert_eq!(host.live.get(), 0);
+        assert_eq!(staging.used(Resource::MemoryBytes), 0);
         let mut data = packet;
         let (mut input, mut staging) =
             Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
         let restored = finish(Heap::read_snapshot(&host, &mut staging, &mut input)).unwrap();
         input.finish().unwrap();
         assert_eq!(restored.string(name).unwrap(), [1, 2]);
+        assert_eq!(restored.string(longer).unwrap(), [1, 2, 3, 4]);
     }
 }
 
@@ -5118,6 +5139,66 @@ fn restore_string_index() {
         &[0xdfff, 4, 0xdfff, 1028, 0xdfff, 4],
         false,
     );
+}
+
+/// A suffix must extend an earlier physical string with new units. Restore
+/// derives its start and rejects duplicates under either spelling.
+#[test]
+fn restore_string_prefixes() {
+    let string = |end| Record::String { end };
+    let append = |end| Record::StringAppend { end };
+    let units = [88, 0xd800, 0xdc00, 89];
+    check_image(
+        &[string(2), Record::Symbol(None), append(3), append(4)],
+        &units,
+        true,
+    );
+    check_image(&[append(4)], &units, false);
+    check_image(&[string(0), append(4)], &units, false);
+    for end in [1, 2, 5, u32::MAX] {
+        check_image(&[string(2), append(end)], &units, false);
+    }
+    check_image(&[string(4), append(4)], &units, false);
+    let duplicated = [1, 2, 3, 1, 2, 3];
+    check_image(&[string(2), append(3), string(6)], &duplicated, false);
+    check_image(&[string(3), string(5), append(6)], &duplicated, false);
+}
+
+/// Cancelling after the suffix is written leaves the earlier value
+/// and cursor unchanged. A subsequent writer can reuse the same space.
+#[test]
+fn cancel_string_append() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 2, 3)).unwrap();
+        let id = heap.intern(&host, &mut budget, &[65, 0xd800]).unwrap();
+        let mut attempt = Budget::new(&policy);
+        assert_eq!(
+            heap.write_string(&host, &mut attempt, Some(id), 1, |_, suffix, _| {
+                suffix[0] = 0xdc00;
+                host.cancel_on_write.set(true);
+                Ok(1)
+            }),
+            Err(Fault::Cancelled)
+        );
+        host.cancelled.set(false);
+        assert_eq!(attempt.check(&host), Err(Fault::Cancelled));
+        assert_eq!(heap.slot_count(), Ok(1));
+        assert_eq!(
+            heap.find(&host, &mut budget, &[65, 0xd800, 0xdc00]),
+            Ok(None)
+        );
+        let extended = heap
+            .write_string(&host, &mut budget, Some(id), 1, |_, suffix, _| {
+                suffix[0] = 0xdfff;
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(heap.string(id).unwrap(), &[65, 0xd800]);
+        assert_eq!(heap.string(extended).unwrap(), &[65, 0xd800, 0xdfff]);
+    }
 }
 
 /// Duration fields occupy adjacent private storage. Interruption cannot

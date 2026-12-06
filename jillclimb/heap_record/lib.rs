@@ -45,6 +45,10 @@ pub enum Record {
     String {
         end: u32,
     },
+    /// Share the start of the preceding physical string.
+    StringAppend {
+        end: u32,
+    },
     Symbol(Option<StringId>),
     RegisteredSymbol(StringId),
     Resource {
@@ -180,6 +184,10 @@ impl Record {
                 out.u8(1)?;
                 out.u32(end)
             }
+            Self::StringAppend { end } => {
+                out.u8(106)?;
+                out.u32(end)
+            }
             Self::Symbol(description) => {
                 out.u8(2)?;
                 write_index(out, description.map(StringId::index))
@@ -301,6 +309,7 @@ impl Record {
                 padding: input.value()?,
             })),
             1 => Ok(Self::String { end: input.u32()? }),
+            106 => Ok(Self::StringAppend { end: input.u32()? }),
             2 => Ok(Self::Symbol(read_index(input)?.map(StringId::new))),
             3 => Ok(Self::RegisteredSymbol(StringId::new(input.u32()?))),
             18 => Ok(Self::Resource {

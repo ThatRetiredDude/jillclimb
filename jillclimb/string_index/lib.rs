@@ -25,6 +25,7 @@ impl Index {
     /// leading away from the path are inherited from the previous root
     /// of each subtree. Only an exact comparison establishes identity.
     pub fn search<'a, E, F>(
+        prefix: Option<(&Self, &[u16])>,
         text: &[u16],
         mut next: Option<StringId>,
         read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
@@ -33,8 +34,13 @@ impl Index {
     where
         F: From<Fault<E>>,
     {
-        // Deterministic FNV-style mixing over UTF-16. Wrapping is intentional.
-        let mut hash = 2_166_136_261u32;
+        // A prefix is an existing immutable string. Its unfinalized FNV
+        // state is the starting state for the suffix. Wrapping is intentional.
+        let (mut hash, head) = if let Some((prefix, units)) = prefix {
+            (prefix.hash, units)
+        } else {
+            (2_166_136_261u32, &[][..])
+        };
         for chunk in text.chunks(256) {
             work(chunk.len())?;
             for &unit in chunk {
@@ -49,7 +55,12 @@ impl Index {
         while let Some(id) = next {
             work(1)?;
             let (older, candidate) = read(id).ok_or(Fault::InvalidState)?;
-            if hash == older.hash && equal(text, candidate, &mut work)? {
+            if hash == older.hash
+                && let Some((start, tail)) = candidate.split_at_checked(head.len())
+                && tail.len() == text.len()
+                && equal(head, start, &mut work)?
+                && equal(text, tail, &mut work)?
+            {
                 return Ok(Placement::Existing(id));
             }
             let bit = usize::try_from((hash ^ older.hash).trailing_zeros())

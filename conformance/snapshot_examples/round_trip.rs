@@ -73,6 +73,52 @@ fn snapshots_resume_in_isolation() {
     }
 }
 
+/// Growing one string preserves all earlier values. Restored prefixes can
+/// be extended or branched with identical text and resource consumption.
+#[test]
+fn shared_strings() {
+    let initial = r"
+        let s = '\uD800', old = '';
+        for (var i = 0; i < 2048; ++i) {
+            s += 'XY';
+            if (i === 127) old = s;
+        }
+        s += '\uD800';
+    ";
+    let more = r"
+        s += '\uDC00';
+        s.length === 4099 && old.length === 257 && old === s.slice(0, 257)
+            && old + 'Z' === '\uD800' + 'XY'.repeat(128) + 'Z'
+            && s.charCodeAt(0) === 0xd800 && s.codePointAt(4097) === 0x10000
+    ";
+    let policy = Policy::default();
+    let start = run(compile(&Local, initial, CompileOptions::default(), &policy)).unwrap();
+    let finish = run(compile(&Local, more, CompileOptions::default(), &policy)).unwrap();
+    for policy in [policy, Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            run(realm.execute(&start)).unwrap();
+            let mut data = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut data).unwrap();
+            let restored = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut data.input(),
+            ))
+            .unwrap();
+            for target in [&realm, &restored] {
+                assert_eq!(run(target.execute(&finish)).unwrap(), Value::Boolean(true));
+            }
+            let a = realm.snapshot(&mut Output::new(encoding)).unwrap();
+            let b = restored.snapshot(&mut Output::new(encoding)).unwrap();
+            for resource in [Resource::Fuel, Resource::MemoryBytes] {
+                assert_eq!(a.budget().used(resource), b.budget().used(resource));
+            }
+        }
+    }
+}
+
 /// The reader rejects unknown field widths, excess high bits and truncated,
 /// overlong or non-minimal variable-length values.
 #[test]

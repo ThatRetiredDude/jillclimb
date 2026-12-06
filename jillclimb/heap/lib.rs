@@ -657,6 +657,19 @@ impl<H: HeapHost> Heap<H> {
         capacity: usize,
         write: impl FnOnce(Strings<'_>, &mut [u16], &mut Budget) -> Result<usize, Fault<H::Error>>,
     ) -> Result<StringId, Fault<H::Error>> {
+        self.write_string(host, budget, None, capacity, write)
+    }
+
+    /// Optionally share the last stored string as an immutable prefix. The
+    /// reservation and writer cover only the unpublished suffix.
+    pub fn write_string(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        prefix: Option<StringId>,
+        capacity: usize,
+        write: impl FnOnce(Strings<'_>, &mut [u16], &mut Budget) -> Result<usize, Fault<H::Error>>,
+    ) -> Result<StringId, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         let slots: &[HeapSlot] = self.slots.read()?;
         let slots = slots.get(..self.cursor.slots).ok_or(Fault::Capacity)?;
@@ -674,10 +687,15 @@ impl<H: HeapHost> Heap<H> {
             units,
             last: self.cursor.last_string,
         };
+        let head = if let Some(id) = prefix {
+            Some(strings.prefix(id).ok_or(Fault::InvalidState)?)
+        } else {
+            None
+        };
         let len = write(strings, tail, budget)?;
         let text = tail.get(..len).ok_or(Fault::Capacity)?;
-        let placement =
-            strings.find_by::<H::Error, _>(text, |n| budget.charge(host, Resource::Fuel, n))?;
+        let placement = strings
+            .find_by::<H::Error, _>(head, text, |n| budget.charge(host, Resource::Fuel, n))?;
         budget.check(host)?;
         let index = match placement {
             Placement::Existing(id) => return Ok(id),
@@ -685,7 +703,7 @@ impl<H: HeapHost> Heap<H> {
         };
         let end = self.cursor.units.checked_add(len).ok_or(Fault::Overflow)?;
         let entry = Entry::String {
-            start: encode(self.cursor.units)?,
+            start: encode(head.map_or(self.cursor.units, |h| h.start))?,
             end: encode(end)?,
             index,
         };
@@ -2897,6 +2915,7 @@ impl<H: HeapHost> Heap<H> {
         for &unit in self.units()? {
             out.u16(unit)?;
         }
+        let mut last_end = 0;
         let slots = self.slots()?;
         for (index, slot) in slots.iter().enumerate() {
             let record = match slot.0 {
@@ -2949,7 +2968,15 @@ impl<H: HeapHost> Heap<H> {
                 Entry::RegExpTail(tail) => Record::RegExpTail(tail),
                 Entry::DurationTail(fields) => Record::DurationTail(fields),
                 Entry::JointItem(item) => Record::JointItem(item),
-                Entry::String { end, .. } => Record::String { end },
+                Entry::String { start, end, .. } => {
+                    let append = start < last_end;
+                    last_end = end;
+                    if append {
+                        Record::StringAppend { end }
+                    } else {
+                        Record::String { end }
+                    }
+                }
                 Entry::Symbol(id) => Record::Symbol(id),
                 Entry::RegisteredSymbol(name) => Record::RegisteredSymbol(name),
                 Entry::Resource { root, action, .. } => Record::Resource { root, action },
@@ -3158,7 +3185,10 @@ impl<H: HeapHost> Heap<H> {
                 Record::RegExpHead(head) => Entry::RegExpHead(head),
                 Record::RegExpTail(tail) => Entry::RegExpTail(tail),
                 Record::DurationTail(fields) => Entry::DurationTail(fields),
-                Record::String { end } => self.read_string(input, slot, end, unit_count)?,
+                Record::String { end } | Record::StringAppend { end } => {
+                    let append = matches!(record, Record::StringAppend { .. });
+                    self.read_string(input, slot, end, unit_count, append)?
+                }
                 Record::Template {
                     program,
                     target,
@@ -3290,23 +3320,34 @@ impl<H: HeapHost> Heap<H> {
         slot: u32,
         end: u32,
         unit_count: usize,
+        append: bool,
     ) -> Result<Entry, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
-        let start = self.cursor.units;
+        let boundary = self.cursor.units;
         let limit = offset(end)?;
         if limit > unit_count {
             return Err(SnapshotError::Invalid);
         }
         let storage: &[u16] = self.units.read()?;
-        let text = storage.get(start..limit).ok_or(SnapshotError::Invalid)?;
-        let Placement::Vacant(links) = self
-            .strings()?
-            .find_by::<H::Error, _>(text, |n| input.work(n))?
+        let text = storage.get(boundary..limit).ok_or(SnapshotError::Invalid)?;
+        let strings = self.strings()?;
+        let prefix = if append {
+            if text.is_empty() {
+                return Err(SnapshotError::Invalid);
+            }
+            let id = strings.last.ok_or(SnapshotError::Invalid)?;
+            Some(strings.prefix(id).ok_or(SnapshotError::Invalid)?)
+        } else {
+            None
+        };
+        let Placement::Vacant(links) =
+            strings.find_by::<H::Error, _>(prefix, text, |n| input.work(n))?
         else {
             return Err(SnapshotError::Invalid);
         };
+        let start = prefix.map_or(boundary, |p| p.start);
         self.cursor.last_string = Some(StringId::new(slot));
         self.cursor.units = limit;
         Ok(Entry::String {
@@ -3824,7 +3865,8 @@ impl<H: HeapHost> Heap<H> {
             .into_iter()
             .chain(IteratorField::RESULTS)
         {
-            let placement = strings.find_by::<H::Error, _>(field.units(), |n| input.work(n))?;
+            let placement =
+                strings.find_by::<H::Error, _>(None, field.units(), |n| input.work(n))?;
             if !matches!(placement, Placement::Existing(_)) {
                 return Err(SnapshotError::Invalid);
             }
@@ -5034,6 +5076,31 @@ impl<'a> Strings<'a> {
             .get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
     }
 
+    /// Only the latest nonempty physical string ends at the storage cursor.
+    pub fn can_extend(self, id: StringId) -> bool {
+        self.prefix(id).is_some()
+    }
+
+    fn prefix(self, id: StringId) -> Option<Prefix<'a>> {
+        if self.last != Some(id) {
+            return None;
+        }
+        let slot = self.slots.get(usize::try_from(id.index()).ok()?)?;
+        let Entry::String { start, end, index } = &slot.0 else {
+            return None;
+        };
+        let start = usize::try_from(*start).ok()?;
+        let end = usize::try_from(*end).ok()?;
+        if start >= end || end != self.units.len() {
+            return None;
+        }
+        Some(Prefix {
+            start,
+            index,
+            units: self.units.get(start..end)?,
+        })
+    }
+
     fn find<H>(
         self,
         host: &H,
@@ -5044,7 +5111,9 @@ impl<'a> Strings<'a> {
         H: Host,
     {
         budget.check(host)?;
-        match self.find_by::<H::Error, _>(units, |n| budget.charge(host, Resource::Fuel, n))? {
+        match self
+            .find_by::<H::Error, _>(None, units, |n| budget.charge(host, Resource::Fuel, n))?
+        {
             Placement::Existing(id) => Ok(Some(id)),
             Placement::Vacant(_) => Ok(None),
         }
@@ -5052,16 +5121,20 @@ impl<'a> Strings<'a> {
 
     fn find_by<E, F>(
         self,
+        prefix: Option<Prefix<'_>>,
         units: &[u16],
         work: impl FnMut(usize) -> Result<(), F>,
     ) -> Result<Placement, F>
     where
         F: From<Fault<E>>,
     {
-        if let [unit] = units {
+        if prefix.is_none()
+            && let [unit] = units
+        {
             return Ok(Placement::Existing(string_unit::id(*unit)));
         }
         Index::search(
+            prefix.map(|p| (p.index, p.units)),
             units,
             self.last,
             |id| {
@@ -5074,6 +5147,13 @@ impl<'a> Strings<'a> {
             work,
         )
     }
+}
+
+#[derive(Clone, Copy)]
+struct Prefix<'a> {
+    start: usize,
+    index: &'a Index,
+    units: &'a [u16],
 }
 
 #[must_use]
