@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
+use core::pin::pin;
 
 use bigint::{Arithmetic, BigInt, Error, Power};
 use bigint_bits::{Bitwise, Shift, Width};
@@ -147,12 +148,27 @@ where
 }
 
 /// An ill-formed string returns `None`. Host and quota errors are terminal.
-pub async fn from_string<H>(
+pub fn from_string<H>(
     host: &H,
     budget: &mut Budget,
     store: &mut BigInts<H>,
     units: &[u16],
-) -> Result<Option<BigIntId>, Fault<H::Error>>
+) -> impl Future<Output = Result<Option<BigIntId>, Fault<H::Error>>>
+where
+    H: BigIntHost,
+{
+    from_string_with(host, budget, store, units, |_, id| Ok(id))
+}
+
+/// Stage a dependent result under [`BigInts::intern_with`]. The callback
+/// runs only on valid input and must leave writes unpublished until success.
+pub async fn from_string_with<H, T>(
+    host: &H,
+    budget: &mut Budget,
+    store: &mut BigInts<H>,
+    units: &[u16],
+    stage: impl FnOnce(&mut Budget, BigIntId) -> Result<T, Fault<H::Error>>,
+) -> Result<Option<T>, Fault<H::Error>>
 where
     H: BigIntHost,
 {
@@ -160,10 +176,15 @@ where
     let (mut scratch, mut guard) = budget
         .storage(host, size, || host.bigint_buffer(size))
         .await?;
-    let Some(value) = parse(host, &mut guard, units, scratch.as_mut())? else {
+    let words = scratch.as_mut();
+    if words.len() != size {
+        return Err(Fault::Capacity);
+    }
+    let Some(value) = parse(host, &mut guard, units, words)? else {
         return Ok(None);
     };
-    Ok(Some(store.intern(host, &mut guard, value).await?))
+    let result = pin!(store.intern_with(host, &mut guard, value, stage)).await?;
+    Ok(Some(result))
 }
 
 /// Explicit conversion by the `BigInt` function. A non-integral Number

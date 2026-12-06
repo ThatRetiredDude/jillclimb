@@ -155,7 +155,10 @@ impl<H: BigIntHost> BigInts<H> {
         self.intern_with(host, budget, value, |_, id| Ok(id))
     }
 
-    async fn intern_with<T>(
+    /// Prepare a dependent result before publishing a canonical integer.
+    /// As with [`Self::intern64_with`], the callback must not commit writes
+    /// or expose the provisional identity until this operation succeeds.
+    pub async fn intern_with<T>(
         &mut self,
         host: &H,
         budget: &mut Budget,

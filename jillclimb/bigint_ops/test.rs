@@ -395,3 +395,54 @@ fn powers() {
     assert_eq!(budget.used(Resource::MemoryBytes), memory);
     assert_eq!(budget.used(Resource::HostOperations), 0);
 }
+
+/// Rejection during dependent publication releases both string-conversion
+/// scratch storage and the provisional integer. The same input can be retried.
+#[test]
+fn staged_string_conversion() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut store = BigInts::new();
+        let units = b"18446744073709551616".map(u16::from);
+        let reject = |_: &mut Budget, _: BigIntId| Err::<(), _>(Fault::Capacity);
+        assert_eq!(
+            finish(bigint_ops::from_string_with(
+                &Runtime,
+                &mut budget,
+                &mut store,
+                &units,
+                reject
+            )),
+            Err(Fault::Capacity)
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert!(!store.contains(BigIntId::new(1)));
+        let result = finish(from_string(&Runtime, &mut budget, &mut store, &units))
+            .unwrap()
+            .unwrap();
+        let before = budget.used(Resource::MemoryBytes);
+        assert_eq!(
+            finish(bigint_ops::from_string_with(
+                &Runtime,
+                &mut budget,
+                &mut store,
+                &units,
+                reject
+            )),
+            Err(Fault::Capacity)
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+        assert_eq!(store.get(result).unwrap().limbs(), [0, 0, 1]);
+        assert_eq!(
+            finish(bigint_ops::from_string_with(
+                &Runtime,
+                &mut budget,
+                &mut store,
+                &[0xd800],
+                reject
+            )),
+            Ok(None)
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+    }
+}
