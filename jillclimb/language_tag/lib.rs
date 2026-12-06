@@ -155,16 +155,27 @@ impl<'a> Subtags<'a> {
         &mut self,
         step: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Option<LanguageTag<'a>>, E> {
-        let Some(language) = self.take_if(|s| matches!(s.len(), 2 | 3 | 5..=8) && letters(s))
-        else {
+        let Some(language) = self.take_if(language) else {
             return Ok(None);
         };
-        let script = self.take_if(|s| s.len() == 4 && letters(s));
-        let region = self.take_if(|s| match s.len() {
-            2 => letters(s),
-            3 => s.iter().copied().all(digit),
-            _ => false,
-        });
+        let script = self.take_if(script);
+        let region = self.take_if(region);
+        let Some(variants) = self.variants(step)? else {
+            return Ok(None);
+        };
+        Ok(Some(LanguageTag {
+            language,
+            script,
+            region,
+            variants,
+            extensions: self.0,
+        }))
+    }
+
+    fn variants<E>(
+        &mut self,
+        step: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<&'a [u16]>, E> {
         let start = *self;
         let mut variants: &[u16] = &[];
         while let Some(current) = self.take_if(variant) {
@@ -185,13 +196,7 @@ impl<'a> Subtags<'a> {
             };
             variants = prefix.strip_suffix(&[HYPHEN]).unwrap_or(prefix);
         }
-        Ok(Some(LanguageTag {
-            language,
-            script,
-            region,
-            variants,
-            extensions: self.0,
-        }))
+        Ok(Some(variants))
     }
 
     fn transformed<E>(&mut self, step: &mut impl FnMut() -> Result<(), E>) -> Result<bool, E> {
@@ -213,6 +218,37 @@ impl<'a> Subtags<'a> {
     }
 }
 
+/// Components that can be supplied separately to `Intl.Locale`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LanguageField {
+    Language,
+    Script,
+    Region,
+    Variants,
+}
+
+impl LanguageField {
+    pub fn accepts<E>(
+        self,
+        text: &[u16],
+        mut step: impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        step()?;
+        Ok(match self {
+            Self::Language => language(text),
+            Self::Script => script(text),
+            Self::Region => region(text),
+            Self::Variants => {
+                let mut tags = Subtags(text);
+                !text.is_empty()
+                    && text.last() != Some(&HYPHEN)
+                    && tags.variants(&mut step)?.is_some()
+                    && tags.0.is_empty()
+            }
+        })
+    }
+}
+
 /// Unicode locale extension keys used by Intl services.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Keyword {
@@ -226,7 +262,7 @@ pub enum Keyword {
 }
 
 impl Keyword {
-    const fn name(self) -> [u8; 2] {
+    pub const fn name(self) -> [u8; 2] {
         match self {
             Self::Calendar => *b"ca",
             Self::HourCycle => *b"hc",
@@ -251,6 +287,22 @@ pub fn is_well_formed_type<E>(
     }
     let mut subtags = Subtags(input);
     Ok(subtags.consume(|s| s.len() >= 3, &mut step)? && subtags.0.is_empty())
+}
+
+fn language(units: &[u16]) -> bool {
+    matches!(units.len(), 2 | 3 | 5..=8) && letters(units)
+}
+
+fn script(units: &[u16]) -> bool {
+    units.len() == 4 && letters(units)
+}
+
+fn region(units: &[u16]) -> bool {
+    match units.len() {
+        2 => letters(units),
+        3 => units.iter().copied().all(digit),
+        _ => false,
+    }
 }
 
 const fn variant(units: &[u16]) -> bool {

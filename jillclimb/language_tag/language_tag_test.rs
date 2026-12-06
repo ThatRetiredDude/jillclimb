@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use language_tag::{Keyword, LanguageTag, is_well_formed_type};
+use language_tag::{Keyword, LanguageField, LanguageTag, is_well_formed_type};
 
 fn parse(units: &[u16]) -> Option<LanguageTag<'_>> {
     LanguageTag::parse(units, || Ok::<_, ()>(())).unwrap()
@@ -29,6 +29,36 @@ fn subtag_boundaries() {
     assert_eq!(tag.region(), None);
     assert_eq!(tag.variants(), units("1901"));
     assert!(tag.extensions().is_empty());
+}
+
+/// Validate each option independently, rejecting extra components and
+/// case-insensitive duplicates even when supplied outside the initial tag.
+#[test]
+fn language_options() {
+    let step = || Ok::<_, ()>(());
+    for (field, good, bad) in [
+        (LanguageField::Language, "EN", "US-CA"),
+        (LanguageField::Language, "abcdefgh", "Latn"),
+        (LanguageField::Script, "LaTn", "Kana"),
+        (LanguageField::Region, "001", "１２"),
+        (LanguageField::Region, "GB", "GB-"),
+        (LanguageField::Variants, "1990-fooBar", "foobar-FOOBAR"),
+        (LanguageField::Variants, "phonetic", "abcde-"),
+        (LanguageField::Variants, "1abC", "abcD"),
+    ] {
+        assert_eq!(field.accepts(&units(good), step), Ok(true));
+        for text in [bad, "", "-", "qaaaa--qbbbb"] {
+            assert_eq!(field.accepts(&units(text), step), Ok(false));
+        }
+    }
+    let mut remaining = 4;
+    assert_eq!(
+        LanguageField::Variants.accepts(&units("first-second-third"), || {
+            remaining -= 1;
+            if remaining == 0 { Err(42) } else { Ok(()) }
+        }),
+        Err(42)
+    );
 }
 
 /// Duplicate keys are allowed. Main, transformed and private variants
