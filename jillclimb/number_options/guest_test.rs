@@ -572,6 +572,37 @@ fn locale_receiver() {
     }
 }
 
+/// Range identity depends on the visible precision and sign. Equal
+/// displays share all parts, even across different numeric types.
+#[test]
+fn range_identity() {
+    expect_true(
+        r"
+        var fmt = Intl.NumberFormat('en', {signDisplay:'never', maximumSignificantDigits:21});
+        var a = '12.1234567890123456789', b = '12.1234567890123456788';
+        var zeros = fmt.formatRangeToParts(-0, 0n);
+        zeros.length === 2 && zeros[0].type === 'approximatelySign' &&
+            zeros[0].source === 'shared' && zeros[1].type === 'integer' &&
+            zeros[1].value === '0' && zeros[1].source === 'shared' &&
+            fmt.formatRange(-Infinity, Infinity) === '~∞' &&
+            Number(a) === Number(b) && fmt.formatRange(a, b) === a + '–' + b;
+        ",
+    );
+}
+
+/// Exponents with two supplementary digits retain both UTF-16 pairs.
+#[test]
+fn scientific_supplementary_digits() {
+    expect_true(
+        r"
+        var fmt = Intl.NumberFormat('en-u-nu-mathbold', {notation:'scientific'});
+        var parts = fmt.formatToParts(1e-10);
+        parts[3].type === 'exponentInteger' && parts[3].value === '𝟏𝟎' &&
+            fmt.formatRange(1e-10, '0.0000000001') === '~𝟏E-𝟏𝟎';
+        ",
+    );
+}
+
 /// A coercion result of undefined is a supplied value. Throws survive
 /// unchanged, and a foreign exception cannot mask a prior range error.
 #[test]
