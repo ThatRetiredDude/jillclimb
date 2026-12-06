@@ -1,11 +1,14 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use number_round::{Magnitude, Rounded, WIDTH};
+use std::convert::Infallible;
+
+use number_round::{Magnitude, Rounded, WIDTH, integer_capacity};
 use number_style::{
     CompactDisplay, DigitOptions, Notation, Options, Precision, Range, RoundingMode, Style,
     TrailingZero,
 };
+use policy::Fault;
 
 /// Signed halfway rounding respects the requested increment instead of
 /// treating the final decimal digit as the quotient's parity.
@@ -179,5 +182,94 @@ fn priority() {
             amount.round(false, options, &mut output).unwrap().fraction,
             expected
         );
+    }
+}
+
+/// Exact integers can carry through thousands of digits. Scientific
+/// rounding must also inspect a nonzero digit at the end of a long tie.
+#[test]
+fn large_integer() {
+    let tick = || Ok::<_, Fault<Infallible>>(());
+    let mut input = vec![u16::from(b'9'); 2001];
+    let mut output = vec![u16::MAX; integer_capacity::<Infallible>(input.len()).unwrap()];
+    let options = Options {
+        digits: DigitOptions::new(1, Precision::Fraction(Range { min: 0, max: 0 }), 50).unwrap(),
+        ..Options::default()
+    };
+    let amount = Magnitude::integer(&input, tick).unwrap();
+    let exact = amount
+        .round_into(false, Options::default(), &mut output, tick)
+        .unwrap();
+    assert_eq!(exact.digits, input);
+    assert_eq!(exact.exponent, 2000);
+    let carry = amount.round_into(true, options, &mut output, tick).unwrap();
+    assert_eq!(carry.digits, [u16::from(b'1')]);
+    assert_eq!(carry.exponent, 2001);
+
+    input.fill(u16::from(b'0'));
+    input[..3].copy_from_slice(&b"125".map(u16::from));
+    let options = Options {
+        notation: Notation::Scientific,
+        mode: RoundingMode::HalfEven,
+        digits: DigitOptions::new(1, Precision::Significant(Range { min: 2, max: 2 }), 1).unwrap(),
+        ..Options::default()
+    };
+    for (last, digits) in [(b'0', b"12"), (b'1', b"13")] {
+        *input.last_mut().unwrap() = u16::from(last);
+        let value = Magnitude::integer(&input, tick)
+            .unwrap()
+            .round_into(false, options, &mut output, tick)
+            .unwrap();
+        assert_eq!(value.power, 2000);
+        assert_eq!(value.exponent, 0);
+        assert_eq!(value.fraction, 1);
+        assert_eq!(value.digits, digits.map(u16::from));
+    }
+}
+
+/// All decimal passes honor the work callback, including the last step.
+/// Invalid spellings and insufficient workspace stay outside guest control.
+#[test]
+fn interrupted_integer() {
+    let tick = || Ok::<_, Fault<Infallible>>(());
+    for bad in ["", "+1", "01", "3.5", "１２３"] {
+        let input = bad.encode_utf16().collect::<Vec<_>>();
+        assert!(matches!(
+            Magnitude::integer(&input, tick),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(
+        integer_capacity::<Infallible>(usize::MAX),
+        Err(Fault::Overflow)
+    );
+    let input = b"999999".map(u16::from);
+    let value = Magnitude::integer(&input, tick).unwrap();
+    assert_eq!(
+        value.round_into(false, Options::default(), &mut [], tick),
+        Err(Fault::Capacity)
+    );
+    let options = Options {
+        notation: Notation::Scientific,
+        ..Options::default()
+    };
+    let mut output = [0; 16];
+    let mut work = 0;
+    value
+        .round_into(false, options, &mut output, || {
+            work += 1;
+            tick()
+        })
+        .unwrap();
+    for stop in 0..work {
+        let mut remaining = stop;
+        let result = value.round_into(false, options, &mut output, || {
+            if remaining == 0 {
+                return Err(Fault::Cancelled);
+            }
+            remaining -= 1;
+            tick()
+        });
+        assert_eq!(result, Err(Fault::Cancelled));
     }
 }
