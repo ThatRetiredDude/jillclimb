@@ -35,3 +35,13 @@ host_test(
         "//jillclimb/typed_array",
     ],
 )
+
+host_test(
+    name = "script",
+    size = "small",
+    src = "script.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
