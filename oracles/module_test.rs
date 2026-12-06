@@ -327,21 +327,21 @@ fn resume(realm: &Realm<'_, Local>, finish: &Program<Vec<u8>>, loaded: usize) ->
     expected
 }
 
-/// Dependencies execute once in source order. Both restored images retain
-/// live import aliases and pending jobs after the module registry is dropped.
-#[test]
-fn seeded_modules() {
-    let seed = match env::var("JILLCLIMB_DIFFERENTIAL_SEED") {
+fn seed() -> u32 {
+    match env::var("JILLCLIMB_DIFFERENTIAL_SEED") {
         Ok(value) => value.parse().unwrap(),
         Err(env::VarError::NotPresent) => 0x57a9_0b6d,
         Err(error) => panic!("{error}"),
-    };
+    }
+}
+
+fn compare(seed: u32, cases: Vec<Vec<String>>, name: &str) {
     let base = PathBuf::from(env::var_os("TEST_TMPDIR").unwrap());
     let mut report =
         String::from("seed\tcase\tsources\tphase\tjobs\tJILLCLIMB\tCACHED\tNODE\tBUN\tQJS\n");
     let mut mismatches = 0;
-    for (case, sources) in graphs(seed).into_iter().enumerate() {
-        let directory = base.join(format!("graph-{case}"));
+    for (case, sources) in cases.into_iter().enumerate() {
+        let directory = base.join(format!("{name}-{case}"));
         fs::create_dir(&directory).unwrap();
         fs::write(directory.join("driver.mjs"), format!("{SETUP}\n{DRIVER}")).unwrap();
         for (index, source) in sources.iter().enumerate() {
@@ -362,9 +362,82 @@ fn seeded_modules() {
         }
     }
     if let Some(path) = env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
-        fs::write(PathBuf::from(path).join("modules.tsv"), report).unwrap();
+        fs::write(PathBuf::from(path).join(format!("{name}.tsv")), report).unwrap();
     }
     assert_eq!(mismatches, 0, "seed={seed}");
+}
+
+/// Dependencies execute once in source order. Both restored images retain
+/// live import aliases and pending jobs after the module registry is dropped.
+#[test]
+fn seeded_modules() {
+    let seed = seed();
+    compare(seed, graphs(seed), "modules");
+}
+
+/// Dependencies keep their own import.meta and class identities after
+/// restore, including closures reached through shared exports and jobs.
+#[test]
+fn seeded_module_state() {
+    let seed = seed();
+    let a = seed % 997;
+    let b = (seed >> 16) % 991;
+    let class = "export class C { #n=0; add(n){return this.#n+=n} has(c){return #n in c} }";
+    let cases = vec![
+        vec![
+            format!(
+                "import {{data,get}} from './1.mjs';const self=import.meta;self.count={a};\
+                 log+=self!==data;log+=get()===data;\
+                 Promise.resolve().then(()=>{{data.count+=self.count;log+='J'+get().count}});\
+                 globalThis.finish=()=>{{log+=import.meta===self;log+='F'+self.count}}"
+            ),
+            format!(
+                "export const data=import.meta;data.count={b};\
+                 export function get(){{return import.meta}}"
+            ),
+        ],
+        vec![
+            format!(
+                "import {{cell,get}} from './1.mjs';const alias=get();alias.n={a};\
+                 Promise.resolve().then(()=>{{alias.n+={b};log+=alias===cell;log+=cell.n}});\
+                 globalThis.finish=()=>{{log+='F'+get().n}}"
+            ),
+            "export let cell=import.meta;export function get(){return import.meta}\
+             Promise.resolve().then(()=>{cell={n:cell.n};log+='D'})"
+                .to_owned(),
+        ],
+        vec![
+            "import {early} from './1.mjs';export function root(){return import.meta}\
+             log+=early===import.meta;globalThis.finish=()=>log+='F'+early.count"
+                .to_owned(),
+            format!(
+                "import {{root}} from './0.mjs';export const early=root();early.count={a};\
+                 Promise.resolve().then(()=>{{root().count+={b}}})"
+            ),
+        ],
+        vec![
+            format!(
+                "import {{C as L}} from './1.mjs';import {{C as R}} from './2.mjs';\
+                 const x=new L(),y=new R();x.add({a});y.add({b});\
+                 Promise.resolve().then(()=>{{log+=x.has(x);log+=x.has(y);log+=y.has(x)}});\
+                 globalThis.finish=()=>{{log+='F'+x.add(1)+'R'+y.add(2)}}"
+            ),
+            class.to_owned(),
+            class.to_owned(),
+        ],
+        vec![
+            format!(
+                "import {{api,invoke}} from './1.mjs';log+=api.get();\
+                 Promise.resolve().then(()=>{{Object.setPrototypeOf(api,{{x:{b}}});log+='J'+invoke()}});\
+                 globalThis.finish=()=>log+='F'+invoke()"
+            ),
+            format!(
+                "export const api={{__proto__:{{x:{a}}},get(){{return super.x}}}};\
+                 import.meta.read=api.get;export function invoke(){{return import.meta.read()}}"
+            ),
+        ],
+    ];
+    compare(seed, cases, "state");
 }
 
 /// Module environments bind `this` to undefined. Two paths to an export
