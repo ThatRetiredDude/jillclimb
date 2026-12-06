@@ -306,12 +306,12 @@ impl HeapAction<'_> {
         let host = bindings.host;
         let heap = &mut *bindings.heap;
         let budget = &mut *bindings.budget;
-        Ok(match self {
+        let direct: Step<Infallible> = match self {
             Self::Declare => match pin!(bindings.instantiate(program, context.pc)).await? {
                 Ok(next) => Step::Jump(next),
                 Err(kind) => Step::Error(kind),
             },
-            Self::Name(id, op) => pin!(op.run(&mut bindings, program, id)).await?,
+            Self::Name(id, op) => return pin!(op.run(&mut bindings, program, id)).await,
             Self::StoreBlockFunction(id, value) => {
                 // Only a nested lexical scope can project a function. Use
                 // the frame's variable environment without moving its cursor.
@@ -320,9 +320,9 @@ impl HeapAction<'_> {
                 }
                 bindings.scope = context.variable_scope;
                 let op = Name::StoreBlockFunction(context.base, value);
-                pin!(op.run(&mut bindings, program, id)).await?
+                return pin!(op.run(&mut bindings, program, id)).await;
             }
-            Self::Property(op) => pin!(op.run(host, budget, heap)).await?,
+            Self::Property(op) => return pin!(op.run(host, budget, heap)).await,
             Self::Expression(dst, op) => {
                 return pin!(op.run(host, budget, heap, integers, dst)).await;
             }
@@ -446,7 +446,8 @@ impl HeapAction<'_> {
                 };
                 Step::Write(dst, value)
             }
-        })
+        };
+        Ok(direct.into())
     }
 }
 
