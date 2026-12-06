@@ -4,11 +4,11 @@
 use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
+use intrinsic::{BigIntMethod, Builtin, Intrinsic, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Change, Descriptor, Partial};
 use string_call::Resume;
-use value::{ObjectId, PropertyKey, Value};
+use value::{BigIntId, ObjectId, PropertyKey, Value};
 
 const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -516,4 +516,67 @@ fn replacement_callbacks_follow_hook_and_argument_coercion() {
         step = realm.work(call, &mut registers, pending, value);
     }
     assert_eq!(done(run(step)), BuiltinStep::Return(realm.text("a$&9")));
+}
+
+/// A textual `BigInt`, including one produced by a guest, uses the saved
+/// integer formatter. Numeric index conversion rejects `BigInt` directly.
+#[test]
+fn integer_coercion_respects_operand_type() {
+    let mut realm = Realm::new();
+    let formatter = realm
+        .heap
+        .create_object(
+            &Local,
+            &mut realm.budget,
+            ObjectKind::Builtin(Builtin::BigInt(BigIntMethod::ToString)),
+            None,
+        )
+        .unwrap();
+    realm
+        .heap
+        .install_intrinsic(Intrinsic::BigIntToString, formatter)
+        .unwrap();
+    let bigint = Value::BigInt(BigIntId::new(1));
+    let object = realm.object();
+    let text = realm.text("123");
+    let start = realm.text("1");
+    for arg in [bigint, object] {
+        let args = [arg];
+        let call = invoke(Value::Null, &args);
+        let mut step = realm.begin(StringMethod::Constructor, call);
+        if arg == object {
+            let pending = realm.pending(step, object, "string");
+            step = realm.resume(pending, call, Ok(bigint));
+        }
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = step
+        else {
+            panic!()
+        };
+        assert_eq!(callee, formatter);
+        assert_eq!(receiver, bigint);
+        assert!(args.as_ref().is_empty());
+        assert_eq!(
+            done(realm.resume(resume, call, Ok(text))),
+            BuiltinStep::Return(text)
+        );
+    }
+    let args = [start];
+    let call = invoke(bigint, &args);
+    let CallStep::Call { callee, resume, .. } = realm.begin(StringMethod::StartsWith, call) else {
+        panic!()
+    };
+    assert_eq!(callee, formatter);
+    assert_eq!(
+        done(realm.resume(resume, call, Ok(text))),
+        BuiltinStep::Return(Value::Boolean(true))
+    );
+    assert_eq!(
+        done(realm.begin(StringMethod::At, invoke(text, &[bigint]))),
+        TYPE
+    );
 }

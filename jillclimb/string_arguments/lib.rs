@@ -26,12 +26,13 @@ pub struct Resume(Pending);
 
 #[derive(Clone, Copy, Debug)]
 enum Pending {
-    Subject(primitive::Resume),
+    Subject(text_primitive::Resume),
     Raw,
     Length(ObjectId, array_length::Resume),
     Prepare(Parts),
     Element(Parts),
-    Convert(Parts, primitive::Resume),
+    Number(Parts, primitive::Resume),
+    Text(Parts, text_primitive::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -90,8 +91,12 @@ impl Parts {
         Ok(Get::Value(value))
     }
 
-    fn converting(self, step: CallStep<primitive::Resume>) -> Step {
-        Step::Run(step.map_resume(|pending| Resume(Pending::Convert(self, pending))))
+    fn number(self, step: CallStep<primitive::Resume>) -> Step {
+        Step::Run(step.map_resume(|pending| Resume(Pending::Number(self, pending))))
+    }
+
+    fn text(self, step: CallStep<text_primitive::Resume>) -> Step {
+        Step::Run(step.map_resume(|pending| Resume(Pending::Text(self, pending))))
     }
 
     async fn collect<H>(
@@ -129,21 +134,17 @@ impl Parts {
                     }
                 }
             };
-            if matches!(value, Value::Object(_)) {
-                let hint = if matches!(self.output, Output::Codes(_)) {
-                    Hint::Number
-                } else {
-                    Hint::String
-                };
-                let step = pin!(primitive::begin(host, budget, heap, value, hint)).await?;
-                let CallStep::Complete(BuiltinStep::Return(primitive)) = step else {
-                    return Ok(self.converting(step));
-                };
-                value = primitive;
-            }
             // Detect every abrupt conversion before reading the next
             // operand. A primitive's spelling cannot change during a call.
             if let Output::Codes(codes) = self.output {
+                if matches!(value, Value::Object(_)) {
+                    let step =
+                        pin!(primitive::begin(host, budget, heap, value, Hint::Number)).await?;
+                    let CallStep::Complete(BuiltinStep::Return(number)) = step else {
+                        return Ok(self.number(step));
+                    };
+                    value = number;
+                }
                 let Some(number) = to_number(host, budget, heap, value)? else {
                     return Ok(TYPE);
                 };
@@ -151,8 +152,17 @@ impl Parts {
                     return Ok(RANGE);
                 }
                 value = Value::Number(number);
-            } else if Text::new(value)?.is_none() {
-                return Ok(TYPE);
+            } else {
+                if matches!(value, Value::Object(_) | Value::BigInt(_)) {
+                    let step = pin!(text_primitive::begin(host, budget, heap, value)).await?;
+                    let CallStep::Complete(BuiltinStep::Return(text)) = step else {
+                        return Ok(self.text(step));
+                    };
+                    value = text;
+                }
+                if Text::new(value)?.is_none() {
+                    return Ok(TYPE);
+                }
             }
             *registers.get_mut(self.next).ok_or(Fault::Capacity)? = value;
             self.next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
@@ -184,7 +194,9 @@ impl Output {
     {
         for &arg in call.args {
             budget.charge(host, Resource::Fuel, 1)?;
-            if matches!(arg, Value::Object(_)) {
+            if matches!(arg, Value::Object(_))
+                || (matches!(self, Self::Concat(_)) && matches!(arg, Value::BigInt(_)))
+            {
                 return Ok(Parts::prepare(self, call.args.len()));
             }
         }
@@ -245,14 +257,7 @@ where
         if matches!(call.receiver, Value::Undefined | Value::Null) {
             return Ok(TYPE);
         }
-        let step = pin!(primitive::begin(
-            host,
-            budget,
-            heap,
-            call.receiver,
-            Hint::String
-        ))
-        .await?;
+        let step = pin!(text_primitive::begin(host, budget, heap, call.receiver)).await?;
         return pin!(subject(host, budget, heap, call, step)).await;
     }
     if method == StringMethod::Raw {
@@ -324,15 +329,36 @@ where
             return pin!(length(host, budget, heap, call, object, got)).await;
         }
         Pending::Subject(pending) => {
-            let step = pin!(primitive::resume(host, budget, heap, pending, Ok(value))).await?;
+            let step = pin!(text_primitive::resume(
+                host,
+                budget,
+                heap,
+                pending,
+                Ok(value)
+            ))
+            .await?;
             return pin!(subject(host, budget, heap, call, step)).await;
         }
         Pending::Prepare(parts) => (parts, None),
         Pending::Element(parts) => (parts, Some(value)),
-        Pending::Convert(parts, pending) => {
+        Pending::Number(parts, pending) => {
             let step = pin!(primitive::resume(host, budget, heap, pending, Ok(value))).await?;
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(parts.converting(step));
+                return Ok(parts.number(step));
+            };
+            (parts, Some(value))
+        }
+        Pending::Text(parts, pending) => {
+            let step = pin!(text_primitive::resume(
+                host,
+                budget,
+                heap,
+                pending,
+                Ok(value)
+            ))
+            .await?;
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(parts.text(step));
             };
             (parts, Some(value))
         }
@@ -345,7 +371,7 @@ async fn subject<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     call: Call<'_>,
-    step: CallStep<primitive::Resume>,
+    step: CallStep<text_primitive::Resume>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,

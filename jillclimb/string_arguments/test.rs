@@ -4,10 +4,10 @@
 use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
+use intrinsic::{BigIntMethod, Builtin, Intrinsic, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Change, Descriptor, Partial};
-use value::{ObjectId, PropertyKey, Value};
+use value::{BigIntId, ObjectId, PropertyKey, Value};
 
 const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -144,7 +144,12 @@ impl Realm {
                     resume,
                 }) => {
                     let Effect(object, hint, outcome) = expected.next().unwrap();
-                    assert_eq!(callee, self.convert);
+                    let target = if matches!(object, Value::BigInt(_)) {
+                        self.heap.intrinsic(Intrinsic::BigIntToString).unwrap()
+                    } else {
+                        self.convert
+                    };
+                    assert_eq!(callee, target);
                     assert_eq!(*object, receiver);
                     if hint.is_empty() {
                         assert!(args.as_ref().is_empty());
@@ -398,4 +403,65 @@ fn prepared_registers() {
         )),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
+}
+
+/// Concat and raw use the saved `BigInt` formatter on direct operands and
+/// on getter results. Character constructors reject numeric `BigInt` operands.
+#[test]
+fn integer_operands_and_getter_results() {
+    let mut r = Realm::new();
+    let f = r
+        .heap
+        .create_object(
+            &Local,
+            &mut r.budget,
+            ObjectKind::Builtin(Builtin::BigInt(BigIntMethod::ToString)),
+            None,
+        )
+        .unwrap();
+    r.heap
+        .install_intrinsic(Intrinsic::BigIntToString, f)
+        .unwrap();
+    let integer = Value::BigInt(BigIntId::new(1));
+    let digits = r.text(&[49, 50, 51]);
+    let pair = r.text(&[49, 50, 51, 49, 50, 51]);
+    assert_eq!(
+        r.drive(
+            StringMethod::Concat,
+            integer,
+            &[integer],
+            &[
+                Effect(integer, "", Ok(digits)),
+                Effect(integer, "", Ok(digits))
+            ]
+        ),
+        BuiltinStep::Return(pair)
+    );
+    let template = r.object();
+    let raw = r.object();
+    r.property(template, "raw", Some(raw));
+    r.property(raw, "length", Some(Value::Number(1.0)));
+    r.property(raw, "0", None);
+    assert_eq!(
+        r.drive(
+            StringMethod::Raw,
+            Value::Null,
+            &[template],
+            &[
+                Effect(raw, "", Ok(integer)),
+                Effect(integer, "", Ok(digits))
+            ]
+        ),
+        BuiltinStep::Return(digits)
+    );
+    let object = r.object();
+    assert_eq!(
+        r.drive(
+            StringMethod::FromCodePoint,
+            Value::Null,
+            &[object, integer],
+            &[Effect(object, "number", Ok(integer))]
+        ),
+        TYPE
+    );
 }

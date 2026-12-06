@@ -26,6 +26,7 @@ pub struct Resume(Pending);
 #[derive(Clone, Copy, Debug)]
 enum Pending {
     Primitive(State, primitive::Resume),
+    Text(State, text_primitive::Resume),
     Pattern(State, string_regexp::Resume),
     Prototype(Option<StringId>),
     Replace(string_replace::Resume),
@@ -132,6 +133,10 @@ impl State {
 
     fn primitive(self, step: CallStep<primitive::Resume>) -> WorkStep<Resume> {
         WorkStep::Run(step.map_resume(|pending| Resume(Pending::Primitive(self, pending))))
+    }
+
+    fn text(self, step: CallStep<text_primitive::Resume>) -> WorkStep<Resume> {
+        WorkStep::Run(step.map_resume(|pending| Resume(Pending::Text(self, pending))))
     }
 
     fn pattern(self, step: CallStep<string_regexp::Resume>) -> WorkStep<Resume> {
@@ -288,7 +293,8 @@ where
     let args = [call.arg(0), call.arg(1)];
     let plan = Plan::of(method);
     let first_object = matches!(args[0], Value::Object(_));
-    let converting = first_object || (call.new_target.is_some() && !call.args.is_empty());
+    let first = matches!(args[0], Value::Object(_) | Value::BigInt(_));
+    let converting = first || (call.new_target.is_some() && !call.args.is_empty());
     let stage = if matches!(plan, Plan::Constructor) && converting {
         Stage::FirstString
     } else if matches!(plan, Plan::Native | Plan::Constructor) {
@@ -299,9 +305,9 @@ where
         || (matches!(plan, Plan::Replace | Plan::Split) && first_object)
     {
         Stage::Hook
-    } else if first_object
-        || matches!(receiver, Value::Object(_))
-        || matches!(args[1], Value::Object(_))
+    } else if first
+        || matches!(receiver, Value::Object(_) | Value::BigInt(_))
+        || matches!(args[1], Value::Object(_) | Value::BigInt(_))
     {
         Stage::Subject
     } else {
@@ -359,6 +365,14 @@ where
                 (state, Some(value))
             } else {
                 return Ok(state.primitive(step));
+            }
+        }
+        Pending::Text(state, pending) => {
+            let step = pin!(text_primitive::resume(host, budget, heap, pending, result)).await?;
+            if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+                (state, Some(value))
+            } else {
+                return Ok(state.text(step));
             }
         }
         Pending::Pattern(state, pending) => {
@@ -421,6 +435,13 @@ where
         };
         let value = if let Some(value) = converted.take() {
             value
+        } else if hint == Hint::String && matches!(value, Value::Object(_) | Value::BigInt(_)) {
+            let step = pin!(text_primitive::begin(host, budget, heap, value)).await?;
+            if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+                value
+            } else {
+                return Ok(state.text(step));
+            }
         } else if matches!(value, Value::Object(_)) {
             let step = pin!(primitive::begin(host, budget, heap, value, hint)).await?;
             if let CallStep::Complete(BuiltinStep::Return(value)) = step {
