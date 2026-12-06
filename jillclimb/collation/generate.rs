@@ -63,6 +63,7 @@ impl Table {
     fn tailor(&self, rules: &str) -> Self {
         let mut table = Self::default();
         let mut suppressed = BTreeSet::new();
+        let mut contexts = BTreeMap::new();
         let mut reorder = None;
         let mut weights = Vec::new();
         for line in rules.lines() {
@@ -84,7 +85,7 @@ impl Table {
                 continue;
             }
             while !text.is_empty() && !text.starts_with('#') {
-                let op = ["&", "<<<", "<<", "<", "="]
+                let op = ["&", "<<<<", "<<<", "<<", "<", "="]
                     .into_iter()
                     .find(|op| text.starts_with(op))
                     .unwrap();
@@ -92,13 +93,9 @@ impl Table {
                 let each = rest.starts_with('*');
                 let rest = rest.strip_prefix('*').unwrap_or(rest).trim_start();
                 let literal = rest.starts_with('\'');
-                let (value, rest) = if let Some(quoted) = rest.strip_prefix('\'') {
-                    quoted.split_once('\'').unwrap()
-                } else {
-                    rest.split_at(rest.find(['<', '=', '#']).unwrap_or(rest.len()))
-                };
+                let (operand, rest) = operand(rest);
                 text = rest.trim_start();
-                let value = value.trim_end();
+                let value = operand.as_str();
                 assert!(!value.is_empty());
                 if op == "&" {
                     weights = self.anchor(&table, value);
@@ -111,11 +108,28 @@ impl Table {
                     } else {
                         (value, Vec::new())
                     };
-                let mut insert = |key: Vec<u32>| {
+                let (prefix, value) = if !literal && let Some((prefix, key)) = value.split_once('|')
+                {
+                    assert!(!each && !prefix.is_empty() && !key.is_empty());
+                    (nfd(prefix), key)
+                } else {
+                    (Vec::new(), value)
+                };
+                let mut insert = |mut key: Vec<u32>| {
                     weights.last_mut().unwrap().advance(op, &mut table);
                     let mut tailored = weights.clone();
                     self.assign_case(&key, &mut tailored);
                     tailored.extend_from_slice(&extension);
+                    if !prefix.is_empty() {
+                        assert_eq!(combining_class(prefix[0]), 0);
+                        assert_eq!(combining_class(key[0]), 0);
+                        let mut path = prefix.clone();
+                        path.append(&mut key);
+                        key = path;
+                        if let Some(length) = contexts.insert(key.clone(), prefix.len()) {
+                            assert_eq!(length, prefix.len());
+                        }
+                    }
                     // A later rule can replace a previous mapping.
                     table.entries.insert(key, tailored);
                 };
@@ -129,6 +143,7 @@ impl Table {
             }
         }
 
+        self.bind_contexts(&mut table, &contexts);
         // Copy only affected first-point subtrees. This preserves untailored
         // contractions while admitting new ones on the same starting point.
         let entries = &mut table.entries;
@@ -151,14 +166,18 @@ impl Table {
             }
         }
         self.inherit_contexts(entries, &suppressed);
-        // Emoji contractions can have incomplete prefixes. These edges
-        // have no standalone mapping, and only arise at CCC-zero points.
+        // Incomplete edges occur in emoji sequences and inside the
+        // normalized prefix of a Japanese context mapping.
         let mut missing = BTreeSet::new();
         for key in entries.keys() {
             for end in 1..key.len() {
                 let prefix = &key[..end];
                 if !entries.contains_key(prefix) {
-                    assert!(end > 1 && combining_class(key[end - 1]) == 0);
+                    assert!(end > 1);
+                    assert!(
+                        combining_class(key[end - 1]) == 0
+                            || contexts.get(key).is_some_and(|&length| end <= length)
+                    );
                     missing.insert(prefix.to_vec());
                 }
             }
@@ -172,6 +191,76 @@ impl Table {
             table.reorder(range, latin);
         }
         table
+    }
+
+    /// Prefix mappings can be compiled as contractions when no other
+    /// contraction consumes their first character. The prefix itself keeps
+    /// its final mapping, including any changes later in the rule stream.
+    fn bind_contexts(&self, table: &mut Self, contexts: &BTreeMap<Vec<u32>, usize>) {
+        if contexts.is_empty() {
+            return;
+        }
+        let starts: BTreeSet<_> = contexts.keys().map(|key| key[0]).collect();
+        for key in self.entries.keys().chain(table.entries.keys()) {
+            assert!(key[1..].iter().all(|cp| !starts.contains(cp)));
+        }
+        for (key, &length) in contexts {
+            // Interior prefixes must remain incomplete. A discontiguous
+            // match can only extend a complete prefix plus suffix starter.
+            for end in 2..=length {
+                assert!(!table.entries.contains_key(&key[..end]));
+                assert!(!self.entries.contains_key(&key[..end]));
+            }
+            let mut combined = self.expand(table, &key[..length]);
+            let suffix = table.entries.get_mut(key).unwrap();
+            combined.append(suffix);
+            *suffix = combined;
+        }
+    }
+
+    fn japanese(&self, xml: &str) -> (Self, Vec<u8>) {
+        let mut standard = rules(xml, "\"standard\"")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+        let eras = standard.next().unwrap();
+        assert_eq!(standard.next(), Some("[import ja-u-co-private-kana]"));
+        let jis = standard
+            .next()
+            .unwrap()
+            .strip_prefix("&[last regular]<*")
+            .unwrap();
+        assert!(standard.next().is_none());
+        let kana = rules(xml, "\"private-kana\"")
+            .trim_start()
+            .strip_prefix("[strength 3]")
+            .unwrap()
+            .trim_start()
+            .strip_prefix("[reorder Latn Kana Hani]")
+            .unwrap();
+        let local = self.tailor(&format!("{eras}\n{kana}"));
+        // All JIS entries replace implicit Han primaries. Use a compact
+        // ordinal table instead of allocating trie spans for both weights.
+        let mut order = BTreeMap::new();
+        for (i, c) in jis.chars().enumerate() {
+            let point = u32::from(c);
+            assert!((0x4e00..=0x9fff).contains(&point));
+            assert!(!self.entries.contains_key(&[point][..]));
+            assert!(!local.entries.contains_key(&[point][..]));
+            let ordinal = 0x8000u16.checked_add(u16::try_from(i).unwrap()).unwrap();
+            assert!(
+                order
+                    .insert(u16::try_from(point).unwrap(), ordinal)
+                    .is_none()
+            );
+        }
+        assert_eq!(order.len(), 6355);
+        let mut bytes = Vec::new();
+        for (point, ordinal) in order {
+            bytes.extend(point.to_le_bytes());
+            bytes.extend(ordinal.to_le_bytes());
+        }
+        (local, bytes)
     }
 
     /// Insert the script after the digit group and before Latin. Preserve
@@ -221,6 +310,13 @@ impl Table {
             assert_eq!(weights.len(), 1);
             assert_eq!(weights[0].primary.1, 0);
             weights[0].primary.0 -= 1;
+            return weights;
+        }
+        if let Some(before) = value.strip_prefix("[before 3]") {
+            let mut weights = self.expand(tailored, &nfd(before.trim_start()));
+            let last = weights.last_mut().unwrap();
+            assert_eq!(last.tertiary.1, 0);
+            last.tertiary.0 -= 1;
             return weights;
         }
         self.expand(tailored, &nfd(value))
@@ -330,7 +426,8 @@ impl Table {
             elements.extend(weights);
             let end = u16::try_from(elements.len()).unwrap();
             if id == end {
-                assert!(root == Tailoring::EMOJI && !prefix.is_empty());
+                assert!(!prefix.is_empty());
+                assert!(root == Tailoring::EMOJI || root == Tailoring::JAPANESE);
                 // Keep the empty span's id unique for outgoing edges.
                 elements.push(Element::default());
             }
@@ -384,7 +481,8 @@ impl Element {
                 self.tertiary = COMMON_TERTIARY;
             }
             "<<<" => self.tertiary.1 += 1,
-            "=" => {}
+            // ECMA-402 compares at most through tertiary strength.
+            "=" | "<<<<" => {}
             _ => panic!("unknown relation {op}"),
         }
     }
@@ -431,6 +529,12 @@ fn main() {
     let swedish = table.tailor(rules(&xml["sv"], "\"standard\""));
     let traditional_sv = table.tailor(rules(&xml["sv"], "\"traditional\""));
     let turkish = table.tailor(rules(&xml["tr"], "\"standard\""));
+    let (japanese, jis) = table.japanese(&xml["ja"]);
+    fs::write(directory.join("jis.bin"), jis).unwrap();
+    // FractionalUCA's first Greek, Kana and Bopomofo primaries delimit
+    // the Latin and Kana script groups used in Japanese standard order.
+    let groups = [0x391, 0x3041, 0x3105].map(|cp| table.entries[&[cp][..]][0].primary);
+    assert_eq!(groups, [Rank(0x2865, 0), Rank(0x49b0, 0), Rank(0x4b04, 0)]);
     // These imports have disjoint first-point trees. Search can consult
     // them in precedence order without copying either one.
     for (language, delta, local) in [
@@ -484,6 +588,7 @@ fn main() {
         (Tailoring::SWEDISH, swedish),
         (Tailoring::TRADITIONAL_SWEDISH, traditional_sv),
         (Tailoring::TURKISH, turkish),
+        (Tailoring::JAPANESE, japanese),
     ];
     let mut roots = BTreeSet::new();
     for (root, table) in tables {
@@ -506,10 +611,17 @@ fn main() {
     let tertiaries = ranks(&elements, |e| e.tertiary);
     // Implicit weights and numeric runs are synthesized by the interpreter.
     assert_eq!(secondaries[&COMMON_SECONDARY], 0x20);
-    assert_eq!(tertiaries[&COMMON_TERTIARY], 2);
     let numeric = primaries[&Rank(0x2278, 0)].checked_sub(1).unwrap();
+    let mut anchors = Vec::from(numeric.to_le_bytes());
+    for group in groups {
+        anchors.extend(primaries[&group].to_le_bytes());
+    }
+    anchors.push(u8::try_from(tertiaries[&COMMON_TERTIARY]).unwrap());
+    fs::write(directory.join("anchors.bin"), anchors).unwrap();
     let mut data = Vec::new();
     for element in elements {
+        // The JIS prefix immediately preceding implicit Han is unused.
+        assert!(element.primary.0 != 0xfb3f || element.tertiary.0 == 0);
         data.extend(primaries[&element.primary].to_le_bytes());
         data.extend(secondaries[&element.secondary].to_le_bytes());
         data.push(u8::try_from(tertiaries[&element.tertiary]).unwrap());
@@ -520,7 +632,6 @@ fn main() {
         };
         data.push(u8::from(element.variable) | case);
     }
-    fs::write(directory.join("numeric.bin"), numeric.to_le_bytes()).unwrap();
     fs::write(directory.join("elements.bin"), data).unwrap();
 }
 
@@ -529,6 +640,28 @@ fn rules<'a>(xml: &'a str, kind: &str) -> &'a str {
     let (_, xml) = xml.split_once("<cr><![CDATA[").unwrap();
     let (rules, _) = xml.split_once("]]></cr>").unwrap();
     rules
+}
+
+fn operand(text: &str) -> (String, &str) {
+    let mut value = String::new();
+    let mut rest = text;
+    if let Some(quoted) = text.strip_prefix('\'') {
+        let (literal, tail) = quoted.split_once('\'').unwrap();
+        if let Some(code) = literal.strip_prefix("\\u") {
+            assert_eq!(code.len(), 4);
+            value.push(char::from_u32(hex(code)).unwrap());
+        } else if literal == "\\\\" {
+            value.push('\\');
+        } else if literal.is_empty() {
+            value.push('\'');
+        } else {
+            value.push_str(literal);
+        }
+        rest = tail;
+    }
+    let end = rest.find(['<', '=', '#']).unwrap_or(rest.len());
+    value.push_str(rest[..end].trim_end());
+    (value, &rest[end..])
 }
 
 fn ranks(elements: &[Element], pick: impl Fn(&Element) -> Rank) -> BTreeMap<Rank, u16> {

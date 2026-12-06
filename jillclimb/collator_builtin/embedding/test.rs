@@ -130,6 +130,34 @@ fn latin_collators() {
     }
 }
 
+/// Japanese sort observes JIS order and the preceding kana. Search
+/// inherits root rules and must not share the sort customization.
+#[test]
+fn japanese_collators() {
+    let source = r"
+        const c = Intl.Collator(['ja-JP', 'en']);
+        const s = Intl.Collator('ja', {usage:'search'});
+        Intl.Collator.supportedLocalesOf(['ja-JP']).join() === 'ja-JP' &&
+            c.resolvedOptions().locale === 'ja' && !c.resolvedOptions().ignorePunctuation &&
+            s.resolvedOptions().locale === 'ja' && s.resolvedOptions().usage === 'search' &&
+            c.compare('亜','一') < 0 && s.compare('亜','一') > 0 &&
+            c.compare('あ','ア') === 0 && s.compare('あ','ア') < 0 &&
+            c.compare('あゝ','ああ') < 0 && 'あー'.localeCompare('あぁ','ja') < 0 &&
+            c.compare('Ａ','A') === 0 && c.compare('㋿','令和') < 0;
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Static locale lists, specialization inventories and resolved options
 /// agree. Unsupported options cannot replace a supported keyword.
 #[test]
@@ -381,6 +409,8 @@ fn restored_comparator() {
             var th = Intl.Collator('th');
             var es = Intl.Collator('es-u-co-trad');
             var sv = Intl.Collator('sv', {collation:'trad', sensitivity:'base'});
+            var ja = Intl.Collator('ja');
+            var japanese = ja.compare;
         ",
         CompileOptions::default(),
         &policy,
@@ -397,6 +427,8 @@ fn restored_comparator() {
                 th.resolvedOptions().locale === 'th' && th.compare('ฯ', '') === 0 &&
                 es.resolvedOptions().locale === 'es-u-co-trad' && es.compare('ch','cz') > 0 &&
                 sv.resolvedOptions().collation === 'trad' && sv.compare('w','v') === 0 &&
+                ja.resolvedOptions().locale === 'ja' && japanese === ja.compare &&
+                japanese('がゝ', 'ガヽ') === 0 && japanese('亜','一') < 0 &&
                 cmp('🏳️‍🌈', '🏳‍🌈') === 0 &&
                 cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
         ",

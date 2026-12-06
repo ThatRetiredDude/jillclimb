@@ -14,7 +14,26 @@ use utf16::CodePoint;
 
 const NODES: &[[u8; 12]] = include_bytes!("nodes.bin").as_chunks::<12>().0;
 const ELEMENTS: &[[u8; 6]] = include_bytes!("elements.bin").as_chunks::<6>().0;
-const NUMERIC: u16 = u16::from_le_bytes(*include_bytes!("numeric.bin"));
+const JIS: &[[u8; 4]] = include_bytes!("jis.bin").as_chunks::<4>().0;
+const JIS_LEAD: u16 = 0xfb3f;
+const ANCHORS: Anchors = {
+    let [a, b, c, d, e, f, g, h, common] = *include_bytes!("anchors.bin");
+    Anchors {
+        numeric: u16::from_le_bytes([a, b]),
+        greek: u16::from_le_bytes([c, d]),
+        kana: u16::from_le_bytes([e, f]),
+        bopomofo: u16::from_le_bytes([g, h]),
+        common,
+    }
+};
+
+struct Anchors {
+    numeric: u16,
+    greek: u16,
+    kana: u16,
+    bopomofo: u16,
+    common: u8,
+}
 
 struct Weights<'a> {
     units: &'a [u16],
@@ -37,6 +56,7 @@ impl<'a> Weights<'a> {
         level: Level,
         step: &mut impl FnMut() -> Result<(), Fault<E>>,
     ) -> Result<Option<Weight>, Fault<E>> {
+        let reorder = level == Level::Primary && settings.order == Order::sort(Locale::Japanese);
         loop {
             step()?;
             match self.pending {
@@ -54,21 +74,22 @@ impl<'a> Weights<'a> {
                         let value =
                             level.weight(settings.case_first, primary, secondary, tertiary, flags);
                         if value != 0 {
-                            return Ok(Some(Weight(value, None)));
+                            // A continuation belongs to the preceding wide primary.
+                            return Ok(Some(Weight::new(value, reorder && tertiary != 0)));
                         }
                     }
                     continue;
                 }
                 Pending::Trail(primary) => {
                     self.pending = Pending::Elements(&[]);
-                    return Ok(Some(Weight(primary, None)));
+                    return Ok(Some(Weight::new(primary, false)));
                 }
                 Pending::Digits(units) => {
                     if let Some(point) = CodePoint::at(units, 0) {
                         let digit = Node::digit(point).ok_or(Fault::InvalidState)?;
                         self.pending =
                             Pending::Digits(units.get(point.width()..).ok_or(Fault::InvalidState)?);
-                        return Ok(Some(Weight(u16::from(digit), None)));
+                        return Ok(Some(Weight::new(u16::from(digit), false)));
                     }
                 }
                 Pending::Elements([]) => {}
@@ -83,13 +104,17 @@ impl<'a> Weights<'a> {
             }
             self.units = self.units.get(point.width()..).ok_or(Fault::InvalidState)?;
             let Some(mut node) = node else {
-                let (primary, trail) = implicit(point).ok_or(Fault::Overflow)?;
+                let (primary, trail) = if reorder && let Some(rank) = jis(point) {
+                    (JIS_LEAD, rank)
+                } else {
+                    implicit(point).ok_or(Fault::Overflow)?
+                };
                 if level == Level::Primary {
                     self.pending = Pending::Trail(trail);
                 }
                 self.shifted = false;
-                let value = level.weight(settings.case_first, primary, 0x20, 2, 0);
-                return Ok(Some(Weight(value, None)));
+                let value = level.weight(settings.case_first, primary, 0x20, ANCHORS.common, 0);
+                return Ok(Some(Weight::new(value, reorder)));
             };
             while let Some((next, end)) = node.extend(self.units, 0, step)? {
                 node = next;
@@ -130,14 +155,32 @@ impl<'a> Weights<'a> {
             // Numeric runs sort immediately before decimal digit primaries.
             // Unique prefix, then significant length and digits. No integer
             // conversion, run-length cap, or leading-zero tie breaker.
-            return Ok(Weight(NUMERIC, Some(length)));
+            return Ok(Weight(0, ANCHORS.numeric, Some(length)));
         }
-        Ok(Weight(level.weight(case, NUMERIC, 0x20, 2, 0), None))
+        let value = level.weight(case, ANCHORS.numeric, 0x20, ANCHORS.common, 0);
+        Ok(Weight::new(value, false))
     }
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
-struct Weight(u16, Option<usize>);
+struct Weight(u8, u16, Option<usize>);
+
+impl Weight {
+    fn new(value: u16, reorder: bool) -> Self {
+        // CLDR [reorder Latn Kana Hani] leaves special groups before
+        // Latin. Order within each group is inherited from the root.
+        let group = if !reorder || value < ANCHORS.greek {
+            0
+        } else if (ANCHORS.kana..ANCHORS.bopomofo).contains(&value) {
+            1
+        } else if (JIS_LEAD..0xfbc0).contains(&value) {
+            2
+        } else {
+            3
+        };
+        Self(group, value, None)
+    }
+}
 
 enum Pending<'a> {
     Elements(&'static [[u8; 6]]),
@@ -200,6 +243,7 @@ impl Node {
                 Locale::Spanish => Some(Tailoring::SPANISH),
                 Locale::Swedish => Some(Tailoring::SWEDISH),
                 Locale::Turkish => Some(Tailoring::TURKISH),
+                Locale::Japanese => (!search).then_some(Tailoring::JAPANESE),
                 Locale::English | Locale::French | Locale::Italian => None,
             },
             Usage::SortBy(ordering) | Usage::Locale(ordering) => Some(match ordering {
@@ -339,6 +383,8 @@ fn contract<E>(
             let class = combining_class(point.value());
             if (cursor == end || class > blocked)
                 && let Some((child, after)) = parent.extend(units, cursor, step)?
+                // Incomplete context prefixes must match contiguously.
+                && (cursor == end || after.checked_sub(cursor) == Some(point.width()))
             {
                 let width = after.checked_sub(cursor).ok_or(Fault::InvalidState)?;
                 if cursor > end {
@@ -360,6 +406,16 @@ fn contract<E>(
         units = units.get_mut(end..).ok_or(Fault::InvalidState)?;
     }
     Ok(())
+}
+
+/// Japanese standard inserts the JIS X 0208 list before untailored Han.
+fn jis(point: CodePoint) -> Option<u16> {
+    let point = u16::try_from(point.value()).ok()?;
+    let index = JIS
+        .binary_search_by_key(&point, |&[a, b, ..]| u16::from_le_bytes([a, b]))
+        .ok()?;
+    let &[.., a, b] = JIS.get(index)?;
+    Some(u16::from_le_bytes([a, b]))
 }
 
 /// UTS #10 table 16. Ranges contain only assigned Unicode 18 siniform

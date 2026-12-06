@@ -125,6 +125,7 @@ exports_files([
     "common/collation/es.xml",
     "common/collation/fr.xml",
     "common/collation/it.xml",
+    "common/collation/ja.xml",
     "common/collation/root.xml",
     "common/collation/sv.xml",
     "common/collation/th.xml",

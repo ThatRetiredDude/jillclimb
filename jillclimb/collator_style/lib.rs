@@ -147,14 +147,18 @@ pub enum Locale {
     Italian,
     Swedish,
     Turkish,
+    Japanese,
 }
 
 impl Locale {
     pub const fn collations(self) -> &'static [&'static str] {
         match self {
-            Self::English | Self::Thai | Self::French | Self::Italian | Self::Turkish => {
-                ROOT_COLLATIONS
-            }
+            Self::English
+            | Self::Thai
+            | Self::French
+            | Self::Italian
+            | Self::Turkish
+            | Self::Japanese => ROOT_COLLATIONS,
             Self::German => PHONEBOOK,
             Self::Spanish | Self::Swedish => TRADITIONAL,
         }
@@ -170,6 +174,7 @@ choices!(Locale {
     5 Italian "it";
     6 Swedish "sv";
     7 Turkish "tr";
+    8 Japanese "ja";
 });
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -283,6 +288,7 @@ impl Tailoring {
     pub const SWEDISH: Self = Self(u16::MAX - 8);
     pub const TRADITIONAL_SWEDISH: Self = Self(u16::MAX - 9);
     pub const TURKISH: Self = Self(u16::MAX - 10);
+    pub const JAPANESE: Self = Self(u16::MAX - 11);
 
     pub const fn root(self) -> u16 {
         self.0

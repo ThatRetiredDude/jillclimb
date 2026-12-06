@@ -195,6 +195,85 @@ fn traditional() {
     assert!(Order::new(Locale::German, trad).is_none());
 }
 
+/// Every adjacent JIS pair respects the order in the pinned tailoring.
+/// Untailored Han follows JIS and moves with it before other scripts.
+#[test]
+fn japanese_primaries() {
+    let settings = Settings {
+        order: Order::sort(Locale::Japanese),
+        ..Settings::default()
+    };
+    let xml = fs::read_to_string(env::var_os("JAPANESE").unwrap()).unwrap();
+    let (_, rows) = xml.split_once("&[last regular]<*").unwrap();
+    let points = units(rows.lines().next().unwrap());
+    assert_eq!(points.len(), 6355);
+    for pair in points.windows(2) {
+        assert_eq!(order(settings, &pair[..1], &pair[1..]), Ordering::Less);
+    }
+    for (a, b) in [
+        ("㍾", "㍽"),
+        ("㍼", "㍻"),
+        ("㍻", "㋿"),
+        ("㋿", "令和"),
+        ("z", "ぁ"),
+        ("ん", "亜"),
+        ("亜", "一"),
+        ("一", "丂"),
+        ("丂", "𠀀"),
+        ("𠀀", "α"),
+        ("⼀", "α"),
+        ("あ", "ㄅ"),
+    ] {
+        check(settings, a, b, Ordering::Less);
+    }
+    let search = Settings {
+        order: Order::search(Locale::Japanese),
+        ..settings
+    };
+    check(search, "亜", "一", Ordering::Greater);
+    check(search, "あ", "α", Ordering::Greater);
+}
+
+/// Kana length and iteration marks depend on the contiguous preceding
+/// letters. An incomplete prefix or intervening mark keeps its own mapping.
+#[test]
+fn japanese_contexts() {
+    let settings = Settings {
+        order: Order::sort(Locale::Japanese),
+        ..Settings::default()
+    };
+    for (a, b) in [
+        ("ＡＢ１２", "AB12"),
+        ("＇＃＼", "'#\\"),
+        ("　￣", "  "),
+        ("あア", "ｱｱ"),
+        ("がゝ", "カ\u{3099}ヽ"),
+        ("ギヾ", "き\u{3099}ゝ\u{3099}"),
+        ("が", "カ\u{3099}"),
+        ("ぱー", "パー"),
+    ] {
+        check(settings, a, b, Ordering::Equal);
+    }
+    for (a, b) in [
+        ("あー", "あぁ"),
+        ("あぁ", "あゝ"),
+        ("あゝ", "ああ"),
+        ("がか", "がゝ"),
+        ("がゝ", "がが"),
+        ("より", "ゟ"),
+        ("コト", "ヿ"),
+    ] {
+        check(settings, a, b, Ordering::Less);
+    }
+    let base = Settings {
+        sensitivity: Sensitivity::Base,
+        ..settings
+    };
+    check(base, "がー", "かあ", Ordering::Equal);
+    check(base, "か\u{334}\u{3099}ー", "がー", Ordering::Less);
+    check(base, "きゝ\u{334}\u{3099}", "きぎ", Ordering::Equal);
+}
+
 /// Every adjacent pair must have the same order, including ties, as the keys in
 /// both CLDR 49 inventories. ECMA-402 stops before the fourth level.
 #[test]
@@ -516,13 +595,22 @@ fn numbers() {
 /// aborts the comparison before returning any ordering.
 #[test]
 fn cancellation_and_capacity() {
+    let emoji = Order::new(Locale::English, Usage::SortBy(Collation::Emoji)).unwrap();
+    interrupted(emoji, "и\u{327}\u{306}0٢𝟛-ß각🏳️‍🌈🏳\u{fe0f}\u{200d}");
+    interrupted(
+        Order::sort(Locale::Japanese),
+        "がゝぱー亜㋿きゝ\u{334}\u{3099}α",
+    );
+}
+
+fn interrupted(order: Order, data: &str) {
     let settings = Settings {
         numeric: true,
         ignore_punctuation: true,
-        order: Order::new(Locale::English, Usage::SortBy(Collation::Emoji)).unwrap(),
+        order,
         ..Settings::default()
     };
-    let text = units("и\u{327}\u{306}0٢𝟛-ß각🏳️‍🌈🏳\u{fe0f}\u{200d}");
+    let text = units(data);
     let size = capacity::<()>(&text, &text, || Ok(())).unwrap();
     let mut scratch = vec![0; size];
     assert_eq!(
