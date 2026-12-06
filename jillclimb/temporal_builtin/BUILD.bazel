@@ -35,3 +35,13 @@ host_test(
         "//jillclimb/temporal_test",
     ],
 )
+
+host_test(
+    name = "clock_test",
+    size = "small",
+    src = "clock.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
