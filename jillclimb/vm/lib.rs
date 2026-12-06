@@ -16,7 +16,7 @@ use call::{BuiltinStep, Call, ErrorKind};
 use collection::{CollectionHost, Collections};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments, SnapshotLink};
-use extension::{ExtensionHost, ExtensionId, HostBinding};
+use extension::{ExtensionHost, ExtensionId, HostBinding, OrdinaryProperty};
 use frames::{Arguments, Stack, View};
 use functions::Invocation;
 use handler::Handler;
@@ -239,6 +239,27 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let state = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
         let integer = state.integers.get(id)?;
         Ok(read(integer.negative(), integer.limbs()))
+    }
+
+    /// Inspect a realm-local ordinary object or guest function under the
+    /// current fuel allowance. Other object kinds return `None`. The
+    /// lookup never calls guest code or follows prototypes.
+    pub fn inspect_ordinary(
+        &self,
+        object: ObjectId,
+        key: &[u16],
+    ) -> Result<Option<OrdinaryProperty>, ExecutionError<H::Error>> {
+        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        Ok(extension::inspect_ordinary(
+            self.host,
+            &mut state.budget,
+            heap,
+            &state.integers,
+            object,
+            key,
+        )?)
     }
 
     /// Classify an intrinsic error object by its internal slot and direct

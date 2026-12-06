@@ -96,6 +96,37 @@ pub enum HostResult {
     },
 }
 
+/// A single observation under the realm lock. Handles stay local to
+/// that realm. Properties and prototypes carry no brand or authority.
+#[derive(Clone, Copy, Debug)]
+pub struct OrdinaryProperty {
+    prototype: Option<ObjectId>,
+    function: bool,
+    value: OwnValue,
+}
+
+impl OrdinaryProperty {
+    pub const fn prototype(self) -> Option<ObjectId> {
+        self.prototype
+    }
+
+    pub const fn is_function(self) -> bool {
+        self.function
+    }
+
+    pub const fn value(self) -> OwnValue {
+        self.value
+    }
+}
+
+/// An accessor is reported without revealing its functions or calling them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OwnValue {
+    Absent,
+    Accessor,
+    Data(Value),
+}
+
 /// Stage a binding and its metadata before publishing the final property.
 /// Refuse to replace existing own properties or mutate exotic objects.
 pub async fn install<H>(
@@ -205,6 +236,49 @@ where
     heap.batch().commit_kind(host, budget, id, kind)
 }
 
+/// Offer direct data only. Do not read a proxy target, follow a
+/// prototype, invoke an accessor or intern an absent key.
+pub fn inspect_ordinary<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    integers: &BigInts<H>,
+    object: ObjectId,
+    key: &[u16],
+) -> Result<Option<OrdinaryProperty>, Fault<H::Error>>
+where
+    H: ExtensionHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let kind = heap.kind(object)?;
+    let function = matches!(kind, ObjectKind::Function { .. });
+    if !function && !matches!(kind, ObjectKind::Ordinary) {
+        budget.check(host)?;
+        return Ok(None);
+    }
+    let prototype = heap.prototype(object)?;
+    if let Some(id) = prototype {
+        heap.kind(id)?;
+    }
+    let value = match heap.own_units(host, budget, object, key)? {
+        Some(Descriptor {
+            kind: Kind::Data { value, .. },
+            ..
+        }) => {
+            check_value(heap, integers, value)?;
+            OwnValue::Data(value)
+        }
+        Some(_) => OwnValue::Accessor,
+        None => OwnValue::Absent,
+    };
+    budget.check(host)?;
+    Ok(Some(OrdinaryProperty {
+        prototype,
+        function,
+        value,
+    }))
+}
+
 /// Invoke the service read from the callee's live internal slot.
 pub async fn invoke<H>(
     host: &H,
@@ -222,14 +296,7 @@ where
         return Ok(HostResult::Error(ErrorKind::Type));
     }
     let service = service.ok_or(Fault::MissingCapability(Capability::Extension))?;
-    let check_value = |value| {
-        if let Value::BigInt(id) = value {
-            integers.get(id)?;
-            Ok(())
-        } else {
-            heap.check_value(value)
-        }
-    };
+    let check_value = |value| check_value(heap, integers, value);
     for value in core::iter::once(call.receiver).chain(call.args.iter().copied()) {
         budget.charge(host, Resource::Fuel, 1)?;
         check_value(value)?;
@@ -257,4 +324,20 @@ where
     }
     budget.check(host)?;
     Ok(result)
+}
+
+fn check_value<H>(
+    heap: &Heap<H>,
+    integers: &BigInts<H>,
+    value: Value,
+) -> Result<(), Fault<H::Error>>
+where
+    H: ExtensionHost,
+{
+    if let Value::BigInt(id) = value {
+        integers.get(id)?;
+        Ok(())
+    } else {
+        heap.check_value(value)
+    }
 }

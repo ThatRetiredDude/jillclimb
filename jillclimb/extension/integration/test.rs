@@ -10,8 +10,8 @@ use std::task::{Context, Poll, Waker};
 use host::{Local, run};
 use jillclimb::{
     BigIntId, Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
-    Fault, Host, HostBinding, HostCall, HostResult, Limit, Policy, Realm, Resource, StringId,
-    Value, compile, export_cache, import_cache,
+    Fault, Host, HostBinding, HostCall, HostResult, Limit, ObjectId, OwnValue, Policy, Realm,
+    Resource, StringId, Value, compile, export_cache, import_cache,
 };
 
 const METHOD: HostBinding = HostBinding::Function {
@@ -297,6 +297,10 @@ fn suspended_call_excludes_reentry() {
                     Err(ExecutionError::Busy)
                 ));
                 assert!(matches!(
+                    realm.inspect_ordinary(id, &[]),
+                    Err(ExecutionError::Busy)
+                ));
+                assert!(matches!(
                     run(realm.run_next_job()),
                     Err(ExecutionError::Busy)
                 ));
@@ -573,6 +577,75 @@ fn requested_script_requires_current_authority() {
         assert!(matches!(
             run(bounded.execute(&code)),
             Err(ExecutionError::Fault(Fault::Exhausted(Resource::ParseWork)))
+        ));
+    }
+}
+
+/// Direct observation distinguishes absent, undefined and accessor
+/// properties without calling guest code or exposing a proxy target.
+#[test]
+fn inspect_properties() {
+    let source = "
+        function C() {}
+        let o = new C();
+        o.empty = undefined;
+        o.large = 42n;
+        o.proxy = new Proxy(o, { get() { throw 1 } });
+        Object.defineProperty(o, 'effect', { get() { throw 2 } });
+        o;
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let realm = Realm::new(&host, &policy);
+        let Value::Object(id) = run(realm.execute(&code)).unwrap() else {
+            panic!()
+        };
+        let inspect = |id, name: &str| {
+            let key: Vec<_> = name.encode_utf16().collect();
+            realm.inspect_ordinary(id, &key).unwrap().unwrap()
+        };
+        let child = inspect(id, "constructor");
+        assert_eq!(child.value(), OwnValue::Absent);
+        assert!(!child.is_function());
+        let parent = child.prototype().unwrap();
+        let OwnValue::Data(Value::Object(ctor)) = inspect(parent, "constructor").value() else {
+            panic!()
+        };
+        let fun = inspect(ctor, "prototype");
+        assert!(fun.is_function());
+        assert_eq!(fun.value(), OwnValue::Data(Value::Object(parent)));
+        assert_eq!(
+            inspect(id, "empty").value(),
+            OwnValue::Data(Value::Undefined)
+        );
+        assert_eq!(inspect(id, "effect").value(), OwnValue::Accessor);
+        let OwnValue::Data(Value::BigInt(large)) = inspect(id, "large").value() else {
+            panic!()
+        };
+        assert!(
+            realm
+                .with_bigint(large, |sign, words| !sign && words == [42])
+                .unwrap()
+        );
+        let OwnValue::Data(Value::Object(proxy)) = inspect(id, "proxy").value() else {
+            panic!()
+        };
+        assert!(realm.inspect_ordinary(proxy, &[]).unwrap().is_none());
+        assert!(matches!(
+            realm.inspect_ordinary(ObjectId::new(u32::MAX), &[]),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        host.cancelled.set(true);
+        assert!(matches!(
+            realm.inspect_ordinary(id, &[]),
+            Err(ExecutionError::Fault(Fault::Cancelled))
         ));
     }
 }

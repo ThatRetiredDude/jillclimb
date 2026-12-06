@@ -12,7 +12,8 @@ use bigint_store::{BigIntHost, BigInts};
 use bootstrap::initialize;
 use call::{Call, ErrorKind};
 use extension::{
-    ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, bind, install, invoke,
+    ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, OwnValue, bind,
+    inspect_ordinary, install, invoke,
 };
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use heap_test_host::{Local, ready};
@@ -103,6 +104,54 @@ impl Reader for Stream {
 
     fn read(&mut self) -> Result<Option<Atom>, Self::Error> {
         Ok(self.0.pop_front())
+    }
+}
+
+/// Read-only inspection spends fuel on the original budget. Looking up
+/// an absent property cannot allocate or replenish the allowance.
+#[test]
+fn inspection_quota() {
+    let host = Services::default();
+    let mut original = Budget::new(&Policy::default());
+    let heap = ready(initialize(&host, &mut original)).unwrap();
+    let global = heap.intrinsic(Intrinsic::Global).unwrap();
+    let integers = BigInts::new();
+    let read = |budget: &mut Budget| {
+        inspect_ordinary(
+            &host,
+            budget,
+            &heap,
+            &integers,
+            global,
+            &b"absent".map(u16::from),
+        )
+    };
+    let mut reference = Budget::new(&Policy::permissive());
+    assert_eq!(
+        read(&mut reference).unwrap().unwrap().value(),
+        OwnValue::Absent
+    );
+    let used = reference.used(Resource::Fuel);
+    assert!(used > 0);
+    for limit in [0, used - 1, used] {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(limit));
+        policy.set(Resource::MemoryBytes, Limit::Finite(0));
+        let mut budget = Budget::new(&policy);
+        if limit == used {
+            assert_eq!(
+                read(&mut budget).unwrap().unwrap().value(),
+                OwnValue::Absent
+            );
+        }
+        assert!(matches!(
+            read(&mut budget),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
+        assert!(matches!(
+            budget.check(&host),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
     }
 }
 

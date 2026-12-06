@@ -20,7 +20,10 @@ pub use collection::{CollectionHost, CollectionSlot};
 pub use cursor::Cursor;
 pub use dynamic::DynamicHost;
 pub use environment::{EnvironmentHost, EnvironmentSlot};
-pub use extension::{BigInt, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult};
+pub use extension::{
+    BigInt, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, OrdinaryProperty,
+    OwnValue,
+};
 pub use frames::{Frame, FrameHost};
 pub use heap::{HeapHost, HeapSlot};
 pub use jobs::{JobHost, JobSlot};

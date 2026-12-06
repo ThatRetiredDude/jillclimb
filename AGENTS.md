@@ -118,6 +118,9 @@
   Annex B `[[IsHTMLDDA]]` callable. Ordinary realms have no such object.
   Preserve the internal slot on restore and require a fresh service grant
   before invoking it.
+- Bound read-only object inspection by the originating realm's fuel and
+  lock. Report accessors without calling them and decline exotic objects.
+  Observed properties and prototypes convey no authority.
 - Install host functions only with explicit embedder grants. Service IDs
   belong to the executing runtime and must never appear in bytecode or
   snapshot payloads. Restore host functions unbound. Bind or revoke them
