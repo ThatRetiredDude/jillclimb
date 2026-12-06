@@ -427,6 +427,29 @@ fn restricted_expressions() {
     }
 }
 
+/// When doubling would exceed a live-byte quota, one more syntax slot
+/// is enough. The old buffer remains charged until its contents are copied.
+#[test]
+fn exact_growth() {
+    let source = "1;2;3;4;";
+    let peak = (8 + 9) * size_of::<Node>() + 8 * size_of::<ParseFrame>();
+    let host = Storage::default();
+    let mut policy = Policy::default();
+    policy.set(Resource::MemoryBytes, Limit::Finite(peak));
+    let mut budget = Budget::new(&policy);
+    let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
+    assert_eq!(tree.nodes().unwrap().len(), 9);
+    assert_eq!(budget.used(Resource::MemoryBytes), 9 * size_of::<Node>());
+    policy.set(Resource::MemoryBytes, Limit::Finite(peak - 1));
+    let mut budget = Budget::new(&policy);
+    let result = run(parse(&host, &mut budget, source, false, false));
+    assert!(matches!(
+        result,
+        Err(ParseError::Fault(Fault::Exhausted(Resource::MemoryBytes)))
+    ));
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+}
+
 /// Every initial request and growth can fail, suspend, be cancelled or
 /// dropped without leaking reservations or exposing a partial tree.
 #[test]

@@ -220,11 +220,12 @@ where
     F: Future<Output = Result<B, H::Error>>,
 {
     let used = buffer.as_ref().len();
-    let capacity = used.checked_mul(2).ok_or(Fault::Overflow)?;
+    let required = used.checked_add(1).ok_or(Fault::Overflow)?;
+    let capacity = memory.growth::<T, _>(used, required, usize::MAX)?;
+    memory.charge(host, Resource::ParseWork, used)?;
     let mut next = memory
         .extend_storage(host, capacity, || request(capacity))
         .await?;
-    memory.charge(host, Resource::ParseWork, used)?;
     let src = buffer.as_ref().get(..used).ok_or(Fault::Capacity)?;
     let size = size_of_val(src);
     next.as_mut()
