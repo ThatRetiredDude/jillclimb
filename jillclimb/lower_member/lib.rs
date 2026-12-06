@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use bytecode::{
-    BinaryOp, CallKind, CodeHost, Condition, Constant, Cursor, Instruction, Register, Target,
+    BinaryOp, CallKind, CodeHost, Condition, Constant, Cursor, Forward, Instruction, Register,
+    Target,
 };
 use lower_core::{Pass, Slot, Task};
 use policy::Fault;
@@ -385,10 +386,7 @@ where
     if node.kind == Kind::Chain {
         // One exit for the entire chain. A nullish guard skips all remaining
         // property keys and arguments without allocating a branch fixup list.
-        let jump = Instruction::Jump {
-            target: Target(u32::MAX),
-        };
-        let enter = pass.emit(jump)?;
+        let enter = pass.forward(Forward::Jump)?;
         let exit = pass.current();
         let skipped = match role {
             Role::Value | Role::Receiver => Constant::Undefined,
@@ -402,7 +400,7 @@ where
                 src: dst,
             })?;
         }
-        let end = pass.emit(jump)?;
+        let end = pass.forward(Forward::Jump)?;
         pass.patch(enter, pass.current())?;
         pass.push(dst, Task::Patch(end))?;
         return pass.push(dst, Step(Operation::Suffix(first, role, Some(exit))));

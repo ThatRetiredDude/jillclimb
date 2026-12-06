@@ -14,22 +14,23 @@ use lower_function::{InferredName, Name};
 use policy::{Budget, Fault, Resource};
 use syntax::{Id, Kind, Legacy, Node};
 
-/// Keep the host stack opaque while each lowering crate owns its steps.
+/// Each lowering crate owns its steps. Store the destination in the same
+/// variant so wide aligned steps do not add padding to every frame.
 macro_rules! steps {
     ($( $kind:ident($step:ty) ),+ $(,)?) => {
         #[derive(Clone,Copy)]
         enum Step {
-            $( $kind($step), )+
+            $( $kind(Register, $step), )+
         }
 
         $(
             impl Slot<$step> for LowerFrame {
                 fn make(dst:Register, step:$step) -> Self {
-                    Self {dst,step:Step::$kind(step)}
+                    Self(Step::$kind(dst, step))
                 }
                 fn extract(self)->Option<(Register,$step)> {
-                    if let Step::$kind(step) = self.step {
-                        Some((self.dst,step))
+                    if let Step::$kind(dst, step) = self.0 {
+                        Some((dst, step))
                     } else {
                         None
                     }
@@ -53,10 +54,7 @@ pub trait LowerHost: CodeHost {
 
 /// One suspended operation on the lowering stack.
 #[derive(Clone, Copy)]
-pub struct LowerFrame {
-    dst: Register,
-    step: Step,
-}
+pub struct LowerFrame(Step);
 
 impl Default for LowerFrame {
     fn default() -> Self {
@@ -158,20 +156,20 @@ where
         Scope::Script
     };
     scope.start(&mut pass, COMPLETION, *root)?;
-    while let Some(LowerFrame { dst, step }) = pass.pop()? {
+    while let Some(LowerFrame(step)) = pass.pop()? {
         match step {
-            Step::Accessor(step) => step.resume(&mut pass, dst)?,
-            Step::Decorator(step) => step.resume(&mut pass, dst)?,
-            Step::Class(step) => lower_class::resume(&mut pass, dst, step)?,
-            Step::Member(step) => lower_member::resume(&mut pass, dst, step)?,
-            Step::Statement(step) => lower_stmt::resume(&mut pass, dst, step)?,
-            Step::Try(step) => lower_try::resume(&mut pass, dst, step)?,
-            Step::Expression(step) => lower_expr::resume(&mut pass, dst, step)?,
-            Step::Function(step) => lower_function::resume(&mut pass, dst, step)?,
-            Step::Literal(step) => lower_literal::resume(&mut pass, dst, step)?,
-            Step::Pattern(step) => lower_pattern::resume(&mut pass, dst, step)?,
-            Step::Reference(step) => step.resume(&mut pass, dst)?,
-            Step::Core(task) => match task {
+            Step::Accessor(dst, step) => step.resume(&mut pass, dst)?,
+            Step::Decorator(dst, step) => step.resume(&mut pass, dst)?,
+            Step::Class(dst, step) => lower_class::resume(&mut pass, dst, step)?,
+            Step::Member(dst, step) => lower_member::resume(&mut pass, dst, step)?,
+            Step::Statement(dst, step) => lower_stmt::resume(&mut pass, dst, step)?,
+            Step::Try(dst, step) => lower_try::resume(&mut pass, dst, step)?,
+            Step::Expression(dst, step) => lower_expr::resume(&mut pass, dst, step)?,
+            Step::Function(dst, step) => lower_function::resume(&mut pass, dst, step)?,
+            Step::Literal(dst, step) => lower_literal::resume(&mut pass, dst, step)?,
+            Step::Pattern(dst, step) => lower_pattern::resume(&mut pass, dst, step)?,
+            Step::Reference(dst, step) => step.resume(&mut pass, dst)?,
+            Step::Core(dst, task) => match task {
                 Task::Finish => {
                     if root.kind == Kind::Module {
                         pass.load(dst, Constant::Undefined)?;

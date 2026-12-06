@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::error::Error;
 use std::future::pending;
 use std::io;
 use std::pin::pin;
@@ -11,8 +12,8 @@ use std::task::{Context, Poll, Waker};
 
 use bytecode::{
     BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition, Constant, ConstantId,
-    Cursor, Declaration, Function, FunctionKind, Instruction, Layout, Program, Register, Sections,
-    Target, Text, UnaryOp,
+    Cursor, Declaration, Forward, Function, FunctionKind, Instruction, Layout, PatchOwner, Program,
+    Register, Sections, Target, Text, UnaryOp,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Reservation, Resource};
 
@@ -96,6 +97,7 @@ impl CodeHost for Storage {
         let buffer = Buffer {
             // Reserve one extra byte so a later view can grow in place.
             bytes: vec![0xff; end + 1],
+            mode: self.mode,
             visible: Arc::clone(&self.visible),
             read_start: usize::from(self.mode == Mode::ShortRead || self.mode == Mode::Offset),
             write_trim: usize::from(self.mode == Mode::ShortWrite || self.mode == Mode::Offset),
@@ -118,10 +120,12 @@ enum Mode {
     Offset,
     Refuse,
     Suspend,
+    Flip(usize),
 }
 
 struct Buffer {
     bytes: Vec<u8>,
+    mode: Mode,
     read_start: usize,
     write_trim: usize,
     _token: Arc<()>,
@@ -143,6 +147,9 @@ impl AsRef<[u8]> for Buffer {
 impl AsMut<[u8]> for Buffer {
     fn as_mut(&mut self) -> &mut [u8] {
         let len = self.end() - self.write_trim;
+        if let Mode::Flip(index) = self.mode {
+            self.bytes[index] ^= 1;
+        }
         &mut self.bytes[..len]
     }
 }
@@ -269,11 +276,103 @@ fn jump_bounds() {
             target: Target(index),
         })
         .unwrap();
+        let result = ready(code.finish(&host, &mut guard));
+        if index == 0 {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(Fault::Bytecode(BytecodeError::ControlFlow))
+            ));
+        }
+    }
+}
+
+/// Any change to a reserved instruction, including padding, invalidates the
+/// patch. Neither policy can publish the partly written image.
+#[test]
+fn changed_pending_instruction() {
+    let width = TINY.byte_len(0, Sections::default()).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for index in 0..width {
+            let host = Storage {
+                mode: Mode::Flip(index),
+                ..Storage::default()
+            };
+            let mut budget = Budget::new(&policy);
+            let (mut code, mut guard) = ready(host.builder(&mut budget, TINY)).unwrap();
+            let mut owner = PatchOwner::default();
+            let mut writer = code.writer(&mut owner);
+            let patch = writer.forward(Forward::Jump).unwrap();
+            let error = writer.patch(patch, Target(0)).unwrap_err();
+            assert!(matches!(error, Fault::Bytecode(BytecodeError::StalePatch)));
+            assert_eq!(
+                error.source().unwrap().downcast_ref::<BytecodeError>(),
+                Some(&BytecodeError::StalePatch)
+            );
+            assert!(matches!(
+                ready(code.finish(&host, &mut guard)),
+                Err(Fault::Bytecode(BytecodeError::Incomplete))
+            ));
+            drop(guard);
+            host.assert_released(&budget);
+        }
+    }
+}
+
+/// A failed reservation is retryable. A short or oversized view during
+/// resolution leaves the instruction pending even after capacity recovers.
+#[test]
+fn changed_pending_extent() {
+    let layout = layout(1, 0, 2);
+    let size = layout.byte_len(0, Sections::default()).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        for end in [size - 1, size + 1] {
+            let mut budget = Budget::new(&policy);
+            let (mut code, mut guard) = ready(host.builder(&mut budget, layout)).unwrap();
+            let mut owner = PatchOwner::default();
+            let mut writer = code.writer(&mut owner);
+            *host.visible.lock().unwrap() = Some(end);
+            assert!(matches!(
+                writer.forward(Forward::Jump),
+                Err(Fault::Capacity)
+            ));
+            assert_eq!(writer.current(), Target(0));
+            *host.visible.lock().unwrap() = None;
+            let patch = writer.forward(Forward::Jump).unwrap();
+            let to = writer.emit(RETURN).unwrap();
+            *host.visible.lock().unwrap() = Some(end);
+            assert!(matches!(writer.patch(patch, to), Err(Fault::Capacity)));
+            *host.visible.lock().unwrap() = None;
+            assert!(matches!(
+                ready(code.finish(&host, &mut guard)),
+                Err(Fault::Bytecode(BytecodeError::Incomplete))
+            ));
+            drop(guard);
+            host.assert_released(&budget);
+        }
+    }
+}
+
+/// Even a complete last patch grants no right to publish after cancellation.
+#[test]
+fn cancelled_after_patch() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let (mut code, mut guard) = ready(host.builder(&mut budget, TINY)).unwrap();
+        let mut owner = PatchOwner::default();
+        let mut writer = code.writer(&mut owner);
+        let patch = writer.forward(Forward::Jump).unwrap();
+        writer.patch(patch, Target(0)).unwrap();
+        host.cancelled.store(true, Relaxed);
         assert!(matches!(
-            code.patch(Target(1), Target(0)),
-            Err(Fault::InvalidState)
+            ready(code.finish(&host, &mut guard)),
+            Err(Fault::Cancelled)
         ));
-        assert_eq!(ready(code.finish(&host, &mut guard)).is_ok(), index == 0);
+        drop(guard);
+        host.assert_released(&budget);
     }
 }
 

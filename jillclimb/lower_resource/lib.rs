@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use bytecode::{BinaryOp, CodeHost, Condition, Constant, Instruction, Register, Target};
-use lower_core::{Pass, Slot, Task};
+use bytecode::{BinaryOp, CodeHost, Condition, Constant, Forward, Instruction, Register};
+use lower_core::{Pass, Pending, Slot, Task};
 use policy::Fault;
 use syntax::{Id, Kind};
 
@@ -100,24 +100,20 @@ impl Records {
             return Err(Fault::InvalidState);
         }
         let skip = if asynchronous {
-            let object = pass.emit(Instruction::Branch {
+            let object = pass.forward(Forward::Branch {
                 test: src,
                 when: Condition::NotNullish,
-                target: pass.current(),
             })?;
             // Null distinguishes a registered async placeholder from an
             // unreached declaration, whose method remains undefined.
             pass.load(record.method, Constant::Null)?;
-            let done = pass.emit(Instruction::Jump {
-                target: pass.current(),
-            })?;
+            let done = pass.forward(Forward::Jump)?;
             pass.patch(object, pass.current())?;
             done
         } else {
-            pass.emit(Instruction::Branch {
+            pass.forward(Forward::Branch {
                 test: src,
                 when: Condition::Nullish,
-                target: pass.current(),
             })?
         };
         pass.emit(Instruction::RequireObject { src })?;
@@ -125,10 +121,9 @@ impl Records {
         get_method(pass, temp, src, asynchronous)?;
         if let Some(fallback) = record.fallback {
             pass.load(fallback, Constant::Boolean(false))?;
-            let found = pass.emit(Instruction::Branch {
+            let found = pass.forward(Forward::Branch {
                 test: temp,
                 when: Condition::NotNullish,
-                target: pass.current(),
             })?;
             get_method(pass, temp, src, false)?;
             pass.load(fallback, Constant::Boolean(true))?;
@@ -280,9 +275,7 @@ where
         let absent = self.branch(method, Condition::Nullish)?;
         self.deferred()?;
         let handler = self.call(method)?;
-        let success = self.pass.emit(Instruction::Jump {
-            target: self.pass.current(),
-        })?;
+        let success = self.pass.forward(Forward::Jump)?;
         self.pass.patch(handler, self.pass.current())?;
         self.error()?;
         self.pass.patch(success, self.pass.current())?;
@@ -299,9 +292,7 @@ where
         self.compare(method, Constant::Null)?;
         let absent = self.branch(self.test, Condition::Falsy)?;
         self.pass.load(awaiting.needs, Constant::Boolean(true))?;
-        let deferred = self.pass.emit(Instruction::Jump {
-            target: self.pass.current(),
-        })?;
+        let deferred = self.pass.forward(Forward::Jump)?;
 
         self.pass.patch(invoke, self.pass.current())?;
         let handler = self.call(method)?;
@@ -310,9 +301,7 @@ where
             dst: self.result,
             rejected: false,
         })?;
-        let wrapped = self.pass.emit(Instruction::Jump {
-            target: self.pass.current(),
-        })?;
+        let wrapped = self.pass.forward(Forward::Jump)?;
         self.pass.patch(handler, self.pass.current())?;
         // A synchronous throw by @@asyncDispose goes straight to error
         // accumulation. A throw by its sync fallback rejects a promise.
@@ -330,9 +319,7 @@ where
             dst: self.result,
             src: self.result,
         })?;
-        let success = self.pass.emit(Instruction::Jump {
-            target: self.pass.current(),
-        })?;
+        let success = self.pass.forward(Forward::Jump)?;
         self.pass.patch(handler, self.pass.current())?;
         self.pass.patch(threw, self.pass.current())?;
         self.error()?;
@@ -387,7 +374,7 @@ where
         Ok(())
     }
 
-    fn call(&mut self, callee: Register) -> Result<Target, Fault<H::Error>> {
+    fn call(&mut self, callee: Register) -> Result<Pending, Fault<H::Error>> {
         let handler = self.handler()?;
         self.pass.emit(Instruction::Call {
             dst: self.result,
@@ -397,20 +384,15 @@ where
         Ok(handler)
     }
 
-    fn handler(&mut self) -> Result<Target, Fault<H::Error>> {
-        self.pass.emit(Instruction::Handler {
+    fn handler(&mut self) -> Result<Pending, Fault<H::Error>> {
+        self.pass.forward(Forward::Handler {
             dst: self.result,
             scopes: self.scopes,
-            target: self.pass.current(),
         })
     }
 
-    fn branch(&mut self, test: Register, when: Condition) -> Result<Target, Fault<H::Error>> {
-        self.pass.emit(Instruction::Branch {
-            test,
-            when,
-            target: self.pass.current(),
-        })
+    fn branch(&mut self, test: Register, when: Condition) -> Result<Pending, Fault<H::Error>> {
+        self.pass.forward(Forward::Branch { test, when })
     }
 }
 

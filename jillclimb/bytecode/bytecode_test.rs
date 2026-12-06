@@ -11,7 +11,7 @@ use bytecode::{
     Cursor, Declaration, Function, FunctionId, FunctionKind, Instruction, Layout, Limbs,
     MethodKind, Register, Sections, Target, Text, UnaryOp,
 };
-use bytecode::{Goal, ModuleEntry, ModuleEntryId, Program};
+use bytecode::{Forward, Goal, ModuleEntry, ModuleEntryId, PatchOwner, Program};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 
 struct Storage;
@@ -117,7 +117,7 @@ fn module(
     }
     assert!(matches!(
         builder.module_entry(ModuleEntry::ExportStar),
-        Err(Fault::InvalidState)
+        Err(Fault::Bytecode(BytecodeError::Layout))
     ));
     for _ in 0..2 {
         builder
@@ -291,7 +291,7 @@ fn reject_module_rows() {
     let mut budget = Budget::new(&Policy::permissive());
     assert!(matches!(
         module(&[request], Goal::Script, &mut budget),
-        Err(Fault::InvalidState)
+        Err(Fault::Bytecode(BytecodeError::Layout))
     ));
 }
 
@@ -377,11 +377,11 @@ fn round_trip() {
     }
     assert!(matches!(
         builder.constant(Constant::Undefined),
-        Err(Fault::InvalidState)
+        Err(Fault::Bytecode(BytecodeError::Layout))
     ));
     assert!(matches!(
         builder.emit(Instruction::Return { src: first }),
-        Err(Fault::InvalidState)
+        Err(Fault::Bytecode(BytecodeError::Layout))
     ));
     let program = ready(builder.finish(&Storage, &mut memory)).unwrap();
     memory.keep();
@@ -420,22 +420,15 @@ fn branch_targets() {
             layout,
         ))
         .unwrap();
-        let from = builder
-            .emit(Instruction::Branch {
-                test,
-                when,
-                target: Target(u32::MAX),
-            })
-            .unwrap();
-        let end = builder.emit(Instruction::Throw { src: test }).unwrap();
-        assert!(matches!(
-            builder.patch(end, target),
-            Err(Fault::InvalidState)
-        ));
-        builder.patch(from, target).unwrap();
-        let result = ready(builder.finish(&Storage, &mut memory));
+        let mut owner = PatchOwner::default();
+        let mut writer = builder.writer(&mut owner);
+        let pending = writer.forward(Forward::Branch { test, when }).unwrap();
+        let from = pending.target();
+        let end = writer.emit(Instruction::Throw { src: test }).unwrap();
+        let result = writer.patch(pending, target);
         if target == end {
-            let code = result.unwrap();
+            result.unwrap();
+            let code = ready(builder.finish(&Storage, &mut memory)).unwrap();
             assert_eq!(
                 code.instruction(from),
                 Some(Instruction::Branch { test, when, target })
@@ -445,7 +438,54 @@ fn branch_targets() {
                 result,
                 Err(Fault::Bytecode(BytecodeError::ControlFlow))
             ));
+            assert!(matches!(
+                ready(builder.finish(&Storage, &mut memory)),
+                Err(Fault::Bytecode(BytecodeError::Incomplete))
+            ));
         }
+    }
+}
+
+/// Equal layouts and identical pending instructions confer no cross-program
+/// write authority. Only the unchanged destination's own patch can resolve it.
+#[test]
+fn foreign_patch() {
+    let layout = Layout {
+        registers: 1,
+        constants: 0,
+        instructions: 1,
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut first = Budget::new(&policy);
+        let mut second = Budget::new(&policy);
+        let options = CompileOptions::default();
+        let (mut a, mut left) =
+            ready(Builder::new(&Storage, &mut first, "", options, layout)).unwrap();
+        let (mut b, mut right) =
+            ready(Builder::new(&Storage, &mut second, "", options, layout)).unwrap();
+        let mut owner_a = PatchOwner::default();
+        let mut owner_b = PatchOwner::default();
+        let mut wa = a.writer(&mut owner_a);
+        let mut wb = b.writer(&mut owner_b);
+        let foreign = wa.forward(Forward::Jump).unwrap();
+        let own = wb.forward(Forward::Jump).unwrap();
+        assert_eq!(own.target(), foreign.target());
+        assert!(matches!(
+            wb.patch(foreign, Target(0)),
+            Err(Fault::Bytecode(BytecodeError::ForeignPatch))
+        ));
+        wb.patch(own, Target(0)).unwrap();
+        assert!(matches!(
+            ready(a.finish(&Storage, &mut left)),
+            Err(Fault::Bytecode(BytecodeError::Incomplete))
+        ));
+        let code = ready(b.finish(&Storage, &mut right)).unwrap();
+        assert_eq!(
+            code.instruction(Target(0)),
+            Some(Instruction::Jump { target: Target(0) })
+        );
+        drop(left);
+        assert_eq!(first.used(Resource::MemoryBytes), 0);
     }
 }
 
@@ -471,7 +511,10 @@ fn text_pool() {
     .unwrap();
     code.unit(97).unwrap();
     code.unit(0xd812).unwrap();
-    assert!(matches!(code.unit(0), Err(Fault::InvalidState)));
+    assert!(matches!(
+        code.unit(0),
+        Err(Fault::Bytecode(BytecodeError::Layout))
+    ));
     let name = code
         .constant(Constant::String(Text { start: 0, len: 1 }))
         .unwrap();
@@ -874,7 +917,7 @@ fn bigint_pool() {
                 out.fill(0xff);
                 Ok(4)
             }),
-            Err(Fault::InvalidState)
+            Err(Fault::Bytecode(BytecodeError::Constant))
         ));
         let limbs = code
             .limbs(&Storage, &mut guard, 3, |out, _| {
@@ -1136,9 +1179,13 @@ fn generator_phases() {
         .unwrap();
         code.emit(ret).unwrap();
         for op in body {
-            let at = code.emit(op).unwrap();
-            if matches!(op, Instruction::YieldResult { .. }) {
-                code.patch(at, Target(4)).unwrap();
+            if let Instruction::YieldResult { dst, src, .. } = op {
+                let mut owner = PatchOwner::default();
+                let mut writer = code.writer(&mut owner);
+                let pending = writer.forward(Forward::YieldResult { dst, src }).unwrap();
+                writer.patch(pending, Target(4)).unwrap();
+            } else {
+                code.emit(op).unwrap();
             }
         }
         code.emit(ret).unwrap();

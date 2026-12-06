@@ -3,16 +3,14 @@
 #![no_std]
 
 use bytecode::{
-    BinaryOp, CodeHost, Condition, Constant, Declaration, Instruction, Register, Target,
+    BinaryOp, CodeHost, Condition, Constant, Declaration, Forward, Instruction, Register, Target,
 };
-use lower_core::{Exit, Pass, PatternMode, Slot, Task};
+use lower_core::{Exit, Handler, Jump, Pass, PatternMode, Slot, Task};
 use lower_resource::Records;
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
 pub use lower_resource::Resources;
-
-const UNRESOLVED: Target = Target(u32::MAX);
 
 #[derive(Clone, Copy)]
 pub struct Step(Stage);
@@ -23,11 +21,11 @@ enum Stage {
         asynchronous: bool,
     },
     Catch {
-        handler: Target,
+        handler: Handler,
         clause: Id,
     },
     Finally {
-        handler: Target,
+        handler: Handler,
         body: Finalizer,
         exits: Option<Exits>,
     },
@@ -46,7 +44,7 @@ enum Finalizer {
 /// further exit links its continuation to the preceding one for dispatch.
 #[derive(Clone, Copy)]
 struct Exits {
-    enter: Target,
+    enter: Jump,
     dispatch: Target,
 }
 
@@ -70,14 +68,9 @@ where
     let scopes = pass.scopes()?;
     // UpdateEmpty uses undefined, even if a preceding statement had a value.
     pass.load(dst, Constant::Undefined)?;
-    let protect = Instruction::Handler {
-        target: UNRESOLVED,
-        dst,
-        scopes,
-    };
     // The outer region includes catch parameter initialization and its body.
     if let Some(body) = finally {
-        let handler = pass.emit(protect)?;
+        let handler = pass.handler(dst, scopes)?;
         pass.push(
             dst,
             Step(Stage::Finally {
@@ -88,7 +81,7 @@ where
         )?;
     }
     if let Some(clause) = catch {
-        let handler = pass.emit(protect)?;
+        let handler = pass.handler(dst, scopes)?;
         pass.push(dst, Step(Stage::Catch { handler, clause }))?;
     }
     pass.push(dst, Task::Node(body))
@@ -107,11 +100,7 @@ where
 {
     let records = Records::open(pass, dst, declarations)?;
     let scopes = pass.scopes()?;
-    let handler = pass.emit(Instruction::Handler {
-        target: UNRESOLVED,
-        dst,
-        scopes,
-    })?;
+    let handler = pass.handler(dst, scopes)?;
     pass.push(
         dst,
         Step(Stage::Finally {
@@ -173,7 +162,7 @@ where
     match step.0 {
         Stage::Register { asynchronous } => acquire(pass, dst, asynchronous),
         Stage::Catch { handler, clause } => {
-            let skip = pass.emit(Instruction::Jump { target: UNRESOLVED })?;
+            let skip = pass.forward(Forward::Jump)?;
             pass.patch(handler, pass.current())?;
             pass.push(dst, Task::Patch(skip))?;
             let first = pass.take(clause)?.first_child.ok_or(Fault::InvalidState)?;
@@ -206,7 +195,7 @@ where
                 })?;
             }
             pass.load(tag, Constant::Null)?;
-            let normal = pass.emit(Instruction::Jump { target: UNRESOLVED })?;
+            let normal = pass.forward(Forward::Jump)?;
             pass.patch(handler, pass.current())?;
             pass.load(tag, Constant::Boolean(true))?;
             pass.patch(normal, pass.current())?;
@@ -227,10 +216,9 @@ where
         Stage::Resume { dispatch } => {
             // A normal finalizer discards its own statement completion.
             let tag = pass.after(dst)?;
-            let done = pass.emit(Instruction::Branch {
+            let done = pass.forward(Forward::Branch {
                 test: tag,
                 when: Condition::Nullish,
-                target: UNRESOLVED,
             })?;
             if let Some(target) = dispatch {
                 jump_unless(pass, tag, Constant::Boolean(true), target)?;
@@ -340,7 +328,7 @@ where
 fn route<H, F>(
     pass: &mut Pass<'_, H, F>,
     tag: Register,
-    entry: Option<Target>,
+    entry: Option<Jump>,
     previous: Option<Target>,
 ) -> Result<Exits, Fault<H::Error>>
 where
@@ -350,17 +338,19 @@ where
     // Each instruction ordinal is distinct and exactly representable.
     let path = Constant::Number(f64::from(pass.current().0));
     pass.load(tag, path)?;
-    let jump = pass.emit(Instruction::Jump {
-        target: entry.unwrap_or(UNRESOLVED),
-    })?;
+    let enter = if let Some(entry) = entry {
+        pass.emit(Instruction::Jump {
+            target: entry.target(),
+        })?;
+        entry
+    } else {
+        pass.jump()?
+    };
     let dispatch = pass.current();
     if let Some(target) = previous {
         jump_unless(pass, tag, path, target)?;
     }
-    Ok(Exits {
-        enter: entry.unwrap_or(jump),
-        dispatch,
-    })
+    Ok(Exits { enter, dispatch })
 }
 
 fn jump_unless<H, F>(

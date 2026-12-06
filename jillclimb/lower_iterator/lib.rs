@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use bytecode::{CodeHost, Condition, Constant, Instruction, Register, Target};
-use lower_core::{Exit, Pass, Slot, Task};
+use bytecode::{CodeHost, Condition, Constant, Forward, Instruction, Register};
+use lower_core::{Exit, Pass, Pending, Slot, Task};
 use policy::Fault;
 
 /// The iterator and its cached next method occupy two consecutive registers.
@@ -51,17 +51,14 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
             return self.open_sync();
         }
         self.method(Instruction::AsyncIteratorKey { dst: self.callee })?;
-        let sync = self.pass.emit(Instruction::Branch {
+        let sync = self.pass.forward(Forward::Branch {
             test: self.callee,
             when: Condition::Nullish,
-            target: self.pass.current(),
         })?;
         // GetIteratorFromMethod checks the immediate result of calling
         // @@asyncIterator. Only subsequent steps and closes are awaited.
         self.create_iterator()?;
-        let ready = self.pass.emit(Instruction::Jump {
-            target: self.pass.current(),
-        })?;
+        let ready = self.pass.forward(Forward::Jump)?;
         self.pass.patch(sync, self.pass.current())?;
         self.open_sync()?;
         self.pass.emit(Instruction::AsyncFromSync {
@@ -75,7 +72,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
 
     /// Leave an iterator result in `result`. Patch the returned branch to
     /// the exhaustion path, which must skip reading the value and closing.
-    pub fn advance(&mut self, result: Register) -> Result<Target, Fault<H::Error>> {
+    pub fn advance(&mut self, result: Register) -> Result<Pending, Fault<H::Error>> {
         if result.0 <= self.next.0 || result.0 >= self.callee.0 {
             return Err(Fault::InvalidState);
         }
@@ -86,10 +83,9 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         self.call_result(result, None)?;
         self.pass.emit(Instruction::RequireObject { src: result })?;
         self.get(self.callee, result, "done")?;
-        self.pass.emit(Instruction::Branch {
+        self.pass.forward(Forward::Branch {
             test: self.callee,
             when: Condition::Truthy,
-            target: self.pass.current(),
         })
     }
 
@@ -107,9 +103,8 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
     /// return. Host faults and quota exhaustion bypass these guest handlers.
     pub fn close_on_throw(&mut self, thrown: Register) -> Result<(), Fault<H::Error>> {
         let scopes = self.pass.scopes()?;
-        let handler = self.pass.emit(Instruction::Handler {
+        let handler = self.pass.forward(Forward::Handler {
             dst: self.callee,
-            target: self.pass.current(),
             scopes,
         })?;
         self.return_call(false)?;
@@ -133,10 +128,9 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         })?;
         let step = self.pass.current();
         self.send(sent, result)?;
-        let done = self.pass.emit(Instruction::Branch {
+        let done = self.pass.forward(Forward::Branch {
             test: self.callee,
             when: Condition::Truthy,
-            target: self.pass.current(),
         })?;
 
         // Only the suspended yield receives an injected throw. Exceptions
@@ -146,22 +140,15 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
             self.value(result)?;
         }
         let scopes = self.pass.scopes()?;
-        let handler = self.pass.emit(Instruction::Handler {
-            dst: sent,
-            scopes,
-            target: self.pass.current(),
-        })?;
-        let returned = self.pass.current();
-        let suspend = self.pass.emit(match self.kind {
-            IteratorKind::Sync => Instruction::YieldResult {
+        let handler = self.pass.forward(Forward::Handler { dst: sent, scopes })?;
+        let suspend = self.pass.forward(match self.kind {
+            IteratorKind::Sync => Forward::YieldResult {
                 dst: sent,
                 src: result,
-                returned,
             },
-            IteratorKind::Async => Instruction::Yield {
+            IteratorKind::Async => Forward::Yield {
                 dst: sent,
                 src: result,
-                returned,
             },
         })?;
         self.pass.emit(Instruction::Jump { target: next })?;
@@ -184,16 +171,13 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
 
         self.pass.patch(done, self.pass.current())?;
         self.get(sent, result, "value")?;
-        let normal = self.pass.emit(Instruction::Jump {
-            target: self.pass.current(),
-        })?;
+        let normal = self.pass.forward(Forward::Jump)?;
 
         self.pass.patch(suspend, self.pass.current())?;
         self.get(self.callee, self.iterator, "return")?;
-        let absent = self.pass.emit(Instruction::Branch {
+        let absent = self.pass.forward(Forward::Branch {
             test: self.callee,
             when: Condition::Nullish,
-            target: self.pass.current(),
         })?;
         self.send(sent, result)?;
         self.pass.emit(Instruction::Branch {
@@ -203,9 +187,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         })?;
         self.get(sent, result, "value")?;
         if self.kind == IteratorKind::Async {
-            let received = self.pass.emit(Instruction::Jump {
-                target: self.pass.current(),
-            })?;
+            let received = self.pass.forward(Forward::Jump)?;
             self.pass.patch(absent, self.pass.current())?;
             self.pass.emit(Instruction::Await {
                 dst: sent,
@@ -251,10 +233,9 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
 
     fn return_call(&mut self, check_result: bool) -> Result<(), Fault<H::Error>> {
         self.get(self.callee, self.iterator, "return")?;
-        let absent = self.pass.emit(Instruction::Branch {
+        let absent = self.pass.forward(Forward::Branch {
             test: self.callee,
             when: Condition::Nullish,
-            target: self.pass.current(),
         })?;
         self.call_result(self.callee, None)?;
         if check_result {

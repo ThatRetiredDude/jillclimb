@@ -8,6 +8,10 @@ use core::fmt;
 /// A rejected image cannot become executable, even under a permissive policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BytecodeError {
+    Layout,
+    Incomplete,
+    ForeignPatch,
+    StalePatch,
     Encoding,
     Constant,
     Function,
@@ -21,6 +25,10 @@ pub enum BytecodeError {
 impl fmt::Display for BytecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Layout => "invalid bytecode layout",
+            Self::Incomplete => "incomplete bytecode image",
+            Self::ForeignPatch => "foreign bytecode patch",
+            Self::StalePatch => "stale bytecode patch",
             Self::Encoding => "malformed bytecode encoding",
             Self::Constant => "invalid bytecode constant",
             Self::Function => "invalid bytecode function",

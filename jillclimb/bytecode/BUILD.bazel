@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/bytecode/errors",
         "//jillclimb/bytecode/flow",
         "//jillclimb/bytecode/image_snapshot",
+        "//jillclimb/bytecode/patches",
         "//jillclimb/bytecode/pattern_verify",
         "//jillclimb/bytecode/records",
         "//jillclimb/bytecode/sections",

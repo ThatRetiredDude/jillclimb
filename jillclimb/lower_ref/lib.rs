@@ -3,7 +3,7 @@
 #![no_std]
 
 use bytecode::{
-    BinaryOp, CodeHost, Condition, ConstantId, Cursor, Instruction, Register, Target, UnaryOp,
+    BinaryOp, CodeHost, Condition, ConstantId, Cursor, Forward, Instruction, Register, UnaryOp,
 };
 use lower_core::{Pass, PatternMode, Slot, Task};
 use policy::Fault;
@@ -43,10 +43,9 @@ impl Step {
             {
                 // GetValue throws on a nullish base before ToPropertyKey.
                 // Convert once into a stable key reused by the later store.
-                let skip = pass.emit(Instruction::Branch {
+                let skip = pass.forward(Forward::Branch {
                     test: object,
                     when: Condition::Nullish,
-                    target: Target(u32::MAX),
                 })?;
                 pass.emit(Instruction::ToPropertyKey { dst: key, src: key })?;
                 pass.patch(skip, pass.current())?;
@@ -56,11 +55,7 @@ impl Step {
         match self.action {
             Action::Set(rhs) | Action::Logical(_, rhs) => {
                 if let Action::Logical(when, _) = self.action {
-                    let branch = pass.emit(Instruction::Branch {
-                        test: value,
-                        when,
-                        target: Target(u32::MAX),
-                    })?;
+                    let branch = pass.forward(Forward::Branch { test: value, when })?;
                     pass.push(dst, Task::Patch(branch))?;
                 }
                 pass.push(dst, Task::Emit(reference.put(value, self.strict)))?;

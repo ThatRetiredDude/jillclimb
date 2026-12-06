@@ -3,13 +3,11 @@
 #![forbid(unsafe_code)]
 
 use bytecode::{
-    BinaryOp, CodeHost, Condition, Constant, ConstantId, Declaration, Function, FunctionId,
-    FunctionKind, Instruction, MethodKind, Register, Target,
+    BinaryOp, CodeHost, Condition, Constant, ConstantId, Declaration, Forward, Function,
+    FunctionId, FunctionKind, Instruction, MethodKind, Register,
 };
 use lower_core::{Pass, Slot, Task};
 use policy::Fault;
-
-const FORWARD: Target = Target(u32::MAX);
 
 /// The expression result, original name and saved (decorator, receiver)
 /// pairs precede the class and its element registers. Until the last
@@ -143,10 +141,9 @@ impl Window {
             object: node,
             key: next,
         })?;
-        let end = pass.emit(Instruction::Branch {
+        let end = pass.forward(Forward::Branch {
             test: node,
             when: Condition::Nullish,
-            target: FORWARD,
         })?;
         pass.emit(Instruction::GetProperty {
             dst: scratch,
@@ -278,17 +275,16 @@ where
         src: value,
         strict: true,
     };
-    let handler = pass.emit(Instruction::Handler {
+    let handler = pass.forward(Forward::Handler {
         dst: key,
         scopes: 0,
-        target: FORWARD,
     })?;
     pass.emit(Instruction::Call {
         dst,
         callee: dst,
         count: 2,
     })?;
-    let normal = pass.emit(Instruction::Jump { target: FORWARD })?;
+    let normal = pass.forward(Forward::Jump)?;
     pass.patch(handler, pass.current())?;
     pass.emit(finish)?;
     pass.emit(Instruction::Throw { src: key })?;
@@ -300,10 +296,9 @@ where
         right: value,
         op: BinaryOp::StrictEqual,
     })?;
-    let replacement = pass.emit(Instruction::Branch {
+    let replacement = pass.forward(Forward::Branch {
         test: key,
         when: Condition::Falsy,
-        target: FORWARD,
     })?;
     pass.emit(Instruction::Return { src: class })?;
     pass.patch(replacement, pass.current())?;

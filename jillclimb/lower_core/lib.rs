@@ -3,9 +3,10 @@
 #![no_std]
 
 use bytecode::{
-    Builder, CodeHost, Constant, ConstantId, Cursor, Function, FunctionId, Instruction, Layout,
-    Limbs, Register, Sections, Target, Text,
+    Builder, BytecodeError, CodeHost, Constant, ConstantId, Cursor, Forward, Function, FunctionId,
+    Instruction, Layout, Limbs, Register, Sections, Target, Text,
 };
+use patches::{PendingWrites, Site};
 use policy::{Budget, Fault, Resource};
 use syntax::{Id, Kind, Node};
 
@@ -377,12 +378,44 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(target)
     }
 
-    /// Patch a branch to an already known instruction boundary.
-    pub fn patch(&mut self, from: Target, to: Target) -> Result<(), Fault<H::Error>> {
-        if let Some(builder) = &mut self.builder {
-            builder.patch(from, to)?;
+    /// Sizing reserves the same ordinal but has no image to write.
+    fn reserve(&mut self, edge: Forward) -> Result<Option<Site>, Fault<H::Error>> {
+        let next = self
+            .layout
+            .instructions
+            .checked_add(1)
+            .ok_or(Fault::Overflow)?;
+        let site = match &mut self.builder {
+            Some(builder) => Some(Site::open(*builder, edge)?),
+            None => None,
+        };
+        self.layout.instructions = next;
+        Ok(site)
+    }
+
+    pub fn forward(&mut self, edge: Forward) -> Result<Pending, Fault<H::Error>> {
+        let site = self.reserve(edge)?;
+        Ok(Pending { site, edge })
+    }
+
+    pub fn jump(&mut self) -> Result<Jump, Fault<H::Error>> {
+        let target = self.current();
+        let site = self.reserve(Forward::Jump)?;
+        Ok(Jump { target, site })
+    }
+
+    pub fn handler(&mut self, dst: Register, scopes: u32) -> Result<Handler, Fault<H::Error>> {
+        let site = self.reserve(Forward::Handler { dst, scopes })?;
+        Ok(Handler { site, dst, scopes })
+    }
+
+    pub fn patch(&mut self, from: impl Into<Pending>, to: Target) -> Result<(), Fault<H::Error>> {
+        let Pending { site, edge } = from.into();
+        match (&mut self.builder, site) {
+            (Some(builder), Some(site)) => builder.resolve(site, edge, to),
+            (None, None) => Ok(()),
+            (Some(_), None) | (None, Some(_)) => Err(Fault::Bytecode(BytecodeError::ForeignPatch)),
         }
-        Ok(())
     }
 
     pub fn constant(&mut self, value: Constant) -> Result<ConstantId, Fault<H::Error>> {
@@ -471,6 +504,62 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     }
 }
 
+/// A site on the private lowering stack. Each pass starts at depth zero
+/// and owns a single exclusive view of the stack until all steps complete.
+#[derive(Clone, Copy, Debug)]
+pub struct Pending {
+    site: Option<Site>,
+    edge: Forward,
+}
+
+/// A loop or finalizer uses its jump as a known destination in both passes.
+#[derive(Clone, Copy, Debug)]
+pub struct Jump {
+    target: Target,
+    site: Option<Site>,
+}
+
+impl Jump {
+    pub const fn target(self) -> Target {
+        self.target
+    }
+}
+
+impl From<Jump> for Pending {
+    fn from(jump: Jump) -> Self {
+        Self {
+            site: jump.site,
+            edge: Forward::Jump,
+        }
+    }
+}
+
+/// Destructuring also uses the handler's destination as a scratch register.
+#[derive(Clone, Copy, Debug)]
+pub struct Handler {
+    site: Option<Site>,
+    dst: Register,
+    scopes: u32,
+}
+
+impl Handler {
+    pub const fn dst(self) -> Register {
+        self.dst
+    }
+}
+
+impl From<Handler> for Pending {
+    fn from(handler: Handler) -> Self {
+        Self {
+            site: handler.site,
+            edge: Forward::Handler {
+                dst: handler.dst,
+                scopes: handler.scopes,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Task {
     Finish,
@@ -487,7 +576,7 @@ pub enum Task {
     /// Current item and the first resource declaration still to be reached.
     Statements(Id, Option<Id>),
     Emit(Instruction),
-    Patch(Target),
+    Patch(Pending),
 }
 
 /// Destructuring either initializes a lexical binding or writes a reference.
@@ -507,7 +596,7 @@ pub enum Exit {
 /// stores its path, enters cleanup, then resumes through a static branch.
 #[derive(Clone, Copy)]
 pub struct Cleanup {
-    pub entry: Target,
+    pub entry: Jump,
     pub dispatch: Option<Target>,
     pub path: Register,
 }

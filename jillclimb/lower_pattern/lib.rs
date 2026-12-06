@@ -3,7 +3,7 @@
 #![no_std]
 
 use bytecode::{
-    BinaryOp, CodeHost, Condition, Constant, Declaration, Instruction, Register, Target,
+    BinaryOp, CodeHost, Condition, Constant, Declaration, Forward, Instruction, Register,
 };
 use lexer::identifier_chars;
 use lower_core::{Pass, PatternMode, Slot, Task};
@@ -173,10 +173,9 @@ where
     if matches!(kind, Kind::ObjectBinding | Kind::ObjectPattern) {
         let node = pass.take(id)?;
         // RequireObjectCoercible precedes all key evaluations, even in {}.
-        let valid = pass.emit(Instruction::Branch {
+        let valid = pass.forward(Forward::Branch {
             test: src,
             when: Condition::NotNullish,
-            target: Target(u32::MAX),
         })?;
         pass.emit(Instruction::RequireObject { src })?;
         pass.patch(valid, pass.current())?;
@@ -469,10 +468,9 @@ where
             left: dst,
             right: test,
         })?;
-        let skip = pass.emit(Instruction::Branch {
+        let skip = pass.forward(Forward::Branch {
             test,
             when: Condition::Falsy,
-            target: Target(u32::MAX),
         })?;
         pass.push(dst, Task::Patch(skip))?;
         pass.push(dst, init)?;

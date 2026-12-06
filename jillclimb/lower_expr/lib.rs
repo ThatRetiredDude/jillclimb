@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use bytecode::{BinaryOp, CodeHost, Condition, Constant, Instruction, Register, Target, UnaryOp};
-use lower_core::{Exit, Pass, Slot, Task};
+use bytecode::{BinaryOp, CodeHost, Condition, Constant, Forward, Instruction, Register, UnaryOp};
+use lower_core::{Exit, Pass, Pending, Slot, Task};
 use lower_iterator::{IteratorKind, Protocol};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
@@ -12,7 +12,7 @@ use syntax::{Id, Kind, Node};
 pub enum Step {
     ShortCircuit(Condition, Id),
     Consequent(Id, Id),
-    Alternate(Target, Id),
+    Alternate(Pending, Id),
     Yield,
     Delegate(IteratorKind),
 }
@@ -269,7 +269,6 @@ where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
 {
-    let target = Target(u32::MAX);
     match step {
         Step::Delegate(kind) => {
             let iterator = pass.after(dst)?;
@@ -283,36 +282,27 @@ where
         Step::Yield => {
             // A normal resume skips the return path. An injected return
             // unwinds all surrounding finally blocks and open iterators.
-            let suspend = pass.emit(Instruction::Yield {
-                dst,
-                src: dst,
-                returned: target,
-            })?;
-            let next = pass.emit(Instruction::Jump { target })?;
+            let suspend = pass.forward(Forward::Yield { dst, src: dst })?;
+            let next = pass.forward(Forward::Jump)?;
             pass.patch(suspend, pass.current())?;
             pass.push(dst, Task::Patch(next))?;
             pass.push(dst, Task::Abrupt(Exit::Return))
         }
         Step::ShortCircuit(when, id) => {
-            let branch = pass.emit(Instruction::Branch {
-                test: dst,
-                when,
-                target,
-            })?;
+            let branch = pass.forward(Forward::Branch { test: dst, when })?;
             pass.push(dst, Task::Patch(branch))?;
             pass.push(dst, Task::Node(id))
         }
         Step::Consequent(yes, no) => {
-            let branch = pass.emit(Instruction::Branch {
+            let branch = pass.forward(Forward::Branch {
                 test: dst,
                 when: Condition::Falsy,
-                target,
             })?;
             pass.push(dst, Step::Alternate(branch, no))?;
             pass.push(dst, Task::Node(yes))
         }
         Step::Alternate(branch, no) => {
-            let jump = pass.emit(Instruction::Jump { target })?;
+            let jump = pass.forward(Forward::Jump)?;
             pass.patch(branch, pass.current())?;
             pass.push(dst, Task::Patch(jump))?;
             pass.push(dst, Task::Node(no))
