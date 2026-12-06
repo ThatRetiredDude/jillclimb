@@ -6,16 +6,17 @@ use core::pin::pin;
 
 use access_vm::Action;
 use bigint_store::{BigIntHost, BigInts};
-use bytecode::{ConstantId, Program, Register, UnaryOp};
+use bytecode::{ConstantId, Cursor, FunctionId, Goal, Program, Register, UnaryOp};
 use call::{Arguments, CallStep};
 use environment::{EnvironmentHost, EnvironmentId};
 use heap::{Heap, HeapHost};
-use lexical::{Access, Bindings};
+use lexical::{Access, Bindings, Candidate};
 use policy::{Budget, Fault};
 use value::Value;
-use vm_flow::{Resume, Step};
+use vm_flow::{Resume, Step, read};
 
 pub enum Name {
+    Resolve(Cursor),
     Read(Register),
     Typeof(Register),
     Initialize(Value),
@@ -43,31 +44,112 @@ impl Name {
             id
         ))
         .await?;
-        let (access, dst) = match self {
-            Self::Read(dst) => (bindings.load(name, false)?, Some(dst)),
-            Self::Typeof(dst) => (bindings.load(name, true)?, Some(dst)),
+        let (access, action) = match self {
+            Self::Resolve(dst) => {
+                let Candidate::Done(reference) = bindings.resolve_from(bindings.scope, name)?
+                else {
+                    // TODO(anp) Resume a with candidate after testing @@unscopables.
+                    return Err(Fault::Unsupported);
+                };
+                let target = reference.target().map(EnvironmentId::index);
+                return Ok(Step::SaveReference(dst, name, target));
+            }
+            Self::Read(dst) => (bindings.load(name, false)?, Completion::Read(dst)),
+            Self::Typeof(dst) => (bindings.load(name, true)?, Completion::Typeof(dst)),
             Self::Initialize(value) => {
                 bindings.initialize(name, value)?;
                 return Ok(Step::Next);
             }
-            Self::Store(value, strict) => (pin!(bindings.store(name, value, strict)).await?, None),
+            Self::Store(value, strict) => (
+                pin!(bindings.store(name, value, strict)).await?,
+                Completion::Store(value),
+            ),
             Self::StoreBlockFunction(base, value) => (
                 pin!(bindings.store_block_function(base, name, value)).await?,
-                None,
+                Completion::Store(value),
             ),
             Self::Delete(dst) => {
                 return Ok(Step::Write(dst, Value::Boolean(bindings.delete(name)?)));
             }
+        };
+        pin!(action.finish(bindings, access)).await
+    }
+}
+
+/// Use the binding captured before evaluating the RHS. Recheck its
+/// name, scope ancestry and any changes to the binding in that scope.
+pub enum Resolved {
+    Read(Register),
+    Receiver(Register),
+    Store(Register, bool),
+}
+
+impl Resolved {
+    pub async fn run<H, B>(
+        self,
+        bindings: &mut Bindings<'_, H>,
+        program: &Program<B>,
+        function: Option<FunctionId>,
+        slots: &[Value],
+        cursor: Cursor,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentHost,
+        B: AsRef<[u8]>,
+    {
+        let (name, target) = reference_slot::read(slots, cursor)?;
+        let reference = bindings.reference(name, target)?;
+        let (access, action) = match self {
+            Self::Read(dst) => {
+                let strict = if let Some(id) = function {
+                    program.function(id).ok_or(Fault::InvalidState)?.strict
+                } else {
+                    program.options().strict || program.options().goal == Goal::Module
+                };
+                (
+                    bindings.get_resolved(reference, strict, false)?,
+                    Completion::Read(dst),
+                )
+            }
+            Self::Receiver(dst) => return Ok(Step::Write(dst, bindings.with_base(reference)?)),
+            Self::Store(src, strict) => {
+                let value = read(slots, src)?;
+                (
+                    pin!(bindings.put_resolved(reference, value, strict)).await?,
+                    Completion::Store(value),
+                )
+            }
+        };
+        pin!(action.finish(bindings, access)).await
+    }
+}
+
+/// Immediate and saved references have the same accessor call protocol.
+enum Completion {
+    Read(Register),
+    Typeof(Register),
+    Store(Value),
+}
+
+impl Completion {
+    async fn finish<H>(
+        self,
+        bindings: &mut Bindings<'_, H>,
+        access: Access,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentHost,
+    {
+        let dst = match self {
+            Self::Read(dst) | Self::Typeof(dst) => Some(dst),
+            Self::Store(_) => None,
         };
         Ok(match access {
             Access::Error(kind) => Step::Error(kind),
             Access::Call { function, receiver } => {
                 let args = match self {
                     Self::Read(_) | Self::Typeof(_) => Arguments::None,
-                    Self::Store(value, _) | Self::StoreBlockFunction(_, value) => {
-                        Arguments::One(value)
-                    }
-                    Self::Initialize(_) | Self::Delete(_) => return Err(Fault::InvalidState),
+                    Self::Store(value) => Arguments::One(value),
                 };
                 Step::operation(
                     dst,

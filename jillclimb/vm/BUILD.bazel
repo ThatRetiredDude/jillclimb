@@ -27,6 +27,7 @@ interpreter_library(
         "//jillclimb/modules",
         "//jillclimb/policy",
         "//jillclimb/programs",
+        "//jillclimb/reference_slot",
         "//jillclimb/regexp/regexp_host",
         "//jillclimb/regexp/regexp_snapshot",
         "//jillclimb/snapshot",

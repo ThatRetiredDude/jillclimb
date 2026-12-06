@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/lexical",
         "//jillclimb/policy",
+        "//jillclimb/reference_slot",
         "//jillclimb/value",
         "//jillclimb/vm_flow",
     ],
@@ -23,6 +24,16 @@ host_test(
     name = "property_test",
     size = "small",
     src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
+
+host_test(
+    name = "reference_test",
+    size = "small",
+    src = "reference_test.rs",
     deps = [
         "//conformance/host",
         "//jillclimb",

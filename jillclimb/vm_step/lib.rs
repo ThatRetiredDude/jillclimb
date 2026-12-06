@@ -24,7 +24,7 @@ use policy::{Budget, Fault};
 use value::{PropertyKey, Value};
 use vm_flow::{Input, Resume, Step, read};
 use vm_function::FunctionAction;
-use vm_reference::{Name, Property};
+use vm_reference::{Name, Property, Resolved};
 
 pub enum Action<'a> {
     Direct(Step<Infallible>),
@@ -59,11 +59,7 @@ impl<'a> Action<'a> {
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::AsyncFromSync { .. }
             | Instruction::YieldResult { .. }
-            | Instruction::ResolveName { .. }
-            | Instruction::GetResolved { .. }
-            | Instruction::PutResolved { .. }
             | Instruction::EnterWith { .. }
-            | Instruction::WithBase { .. }
             | Instruction::StartList { .. }
             | Instruction::AppendList { .. }
             | Instruction::CallList { .. }
@@ -159,6 +155,20 @@ impl<'a> Action<'a> {
             Instruction::DeleteName { name, dst } => {
                 Self::Heap(HeapAction::Name(name, Name::Delete(dst)))
             }
+            Instruction::ResolveName { dst, name } => {
+                Self::Heap(HeapAction::Name(name, Name::Resolve(dst)))
+            }
+            Instruction::GetResolved { dst, reference } => {
+                Self::reference(slots, reference, Resolved::Read(dst))
+            }
+            Instruction::WithBase { dst, reference } => {
+                Self::reference(slots, reference, Resolved::Receiver(dst))
+            }
+            Instruction::PutResolved {
+                reference,
+                value,
+                strict,
+            } => Self::reference(slots, reference, Resolved::Store(value, strict)),
             Instruction::ForInStart {
                 dst: cursor,
                 object: value,
@@ -309,6 +319,10 @@ impl<'a> Action<'a> {
         ))))
     }
 
+    const fn reference(slots: &'a [Value], key: bytecode::Cursor, op: Resolved) -> Self {
+        Self::Heap(HeapAction::Resolved(key, op, slots))
+    }
+
     fn member<E>(
         slots: &[Value],
         object: Register,
@@ -371,6 +385,7 @@ pub enum HeapAction<'a> {
     Declare,
     Name(ConstantId, Name),
     StoreBlockFunction(ConstantId, Value),
+    Resolved(bytecode::Cursor, Resolved, &'a [Value]),
     Property(Property),
     Expression(Register, Expression),
     Literal(Register, Literal),
@@ -408,6 +423,9 @@ impl HeapAction<'_> {
                 Err(kind) => Step::Error(kind),
             },
             Self::Name(id, op) => return pin!(op.run(&mut bindings, program, id)).await,
+            Self::Resolved(key, op, slots) => {
+                return pin!(op.run(&mut bindings, program, context.function, slots, key)).await;
+            }
             Self::StoreBlockFunction(id, value) => {
                 // Only a nested lexical scope can project a function. Use
                 // the frame's variable environment without moving its cursor.

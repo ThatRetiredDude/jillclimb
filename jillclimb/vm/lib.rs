@@ -661,6 +661,11 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     context.advance()?;
                     continue;
                 }
+                Step::SaveReference(dst, name, target) => {
+                    reference_slot::write(slots, dst, name, target)?;
+                    context.advance()?;
+                    continue;
+                }
                 Step::Error(kind) => Flow::Error(kind),
                 Step::Throw(reason) => Flow::Complete(None, Err(reason)),
                 Step::Return(value) if context.generator.is_some() => {

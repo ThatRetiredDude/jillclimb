@@ -4,11 +4,11 @@
 
 use core::convert::Infallible;
 
-use bytecode::{Register, Target};
+use bytecode::{Cursor, Register, Target};
 use call::{BuiltinStep, CallStep, ErrorKind};
 use functions::Invocation;
 use policy::Fault;
-use value::Value;
+use value::{StringId, Value};
 
 pub use vm_call::{Input, Resume};
 
@@ -18,6 +18,7 @@ pub use vm_call::{Input, Resume};
 pub enum Step<S = CallStep<Resume>> {
     Next,
     Write(Register, Value),
+    SaveReference(Cursor, StringId, Option<u32>),
     Jump(Target),
     Call(Invocation, Input),
     Suspend(Option<Register>, S),
@@ -53,6 +54,7 @@ impl From<Step<Infallible>> for Step {
         match step {
             Step::Next => Self::Next,
             Step::Write(dst, value) => Self::Write(dst, value),
+            Step::SaveReference(dst, name, target) => Self::SaveReference(dst, name, target),
             Step::Jump(target) => Self::Jump(target),
             Step::Call(target, args) => Self::Call(target, args),
             Step::Suspend(_, never) => match never {},
