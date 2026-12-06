@@ -4,7 +4,12 @@ interpreter_library(
     name = "bytecode",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
-    deps = ["//jillclimb/policy"],
+    deps = [
+        "//jillclimb/bytecode/records",
+        "//jillclimb/bytecode/sections",
+        "//jillclimb/bytecode/validation",
+        "//jillclimb/policy",
+    ],
 )
 
 host_test(

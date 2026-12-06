@@ -1,0 +1,346 @@
+//! Typed bytecode records and their private packed encoding.
+#![forbid(unsafe_code)]
+#![no_std]
+
+/// Declare both directions of the private subopcode encoding together.
+macro_rules! operators {
+    ($name:ident { $($variant:ident = $tag:literal),* $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[non_exhaustive]
+        pub enum $name {
+            $($variant),*
+        }
+
+        impl Selector for $name {
+            fn encode(self) -> u8 {
+                match self {
+                    $(Self::$variant => $tag),*
+                }
+            }
+
+            fn decode(tag: u8) -> Option<Self> {
+                match tag {
+                    $($tag => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+/// A record tag, ordered words and an optional selector after `;`.
+/// Generate both directions from one inventory. Unused storage is always zero.
+macro_rules! records {
+    (@encode u32, $field:ident) => { $field };
+    (@encode $ty:ident, $field:ident) => { $field.0 };
+    (@decode u32, $word:expr) => { $word };
+    (@decode $ty:ident, $word:expr) => { $ty($word) };
+    ($(#[$doc:meta])* $kind:ident, $width:ident, $($tag:literal => $name:ident $({
+        $($field:ident: $ty:ident),* $(; $extra:ident: $selector:ident)?
+    })?,)+) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[non_exhaustive]
+        $(#[$doc])*
+        pub enum $kind {
+            $( $name $( { $( $field: $ty, )* $( $extra: $selector, )? } )?, )+
+        }
+
+        impl Encoding for $kind {
+            fn encode(self, slot: &mut [u8]) -> Option<()> {
+                let slot = slot.first_chunk_mut::<$width>()?;
+                let ([opcode, selector], payload) = slot.split_first_chunk_mut::<2>()?;
+                let mut words = payload.as_chunks_mut::<4>().0.iter_mut();
+                *selector = 0;
+                match self {
+                    $( Self::$name $( { $($field,)* $($extra,)? } )? => {
+                        *opcode = $tag;
+                        $(
+                            $( *words.next()? = records!(@encode $ty, $field).to_le_bytes(); )*
+                            $( *selector = $extra.encode(); )?
+                        )?
+                    }, )+
+                }
+                for unused in words {
+                    *unused = [0; 4];
+                }
+                Some(())
+            }
+
+            fn decode(slot: &[u8]) -> Option<Self> {
+                let slot = slot.first_chunk::<$width>()?;
+                let (&[opcode, mut selector], payload) = slot.split_first_chunk::<2>()?;
+                let mut words = payload.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+                let instruction = match opcode {
+                    $( $tag => Self::$name $( {
+                        $( $field: records!(@decode $ty, words.next()?), )*
+                        $( $extra: $selector::decode(core::mem::take(&mut selector))?, )?
+                    } )?, )+
+                    _ => return None,
+                };
+                if selector != 0 || words.any(|unused| unused != 0) {
+                    return None;
+                }
+                Some(instruction)
+            }
+        }
+    };
+}
+
+pub const INSTRUCTION_BYTES: usize = 14;
+pub const FUNCTION_BYTES: usize = 26;
+pub const MODULE_ENTRY_BYTES: usize = 10;
+pub const CONSTANT_BYTES: usize = 9;
+
+/// Internal encoding shared with the verifier. Never part of the cache API.
+pub trait Encoding: Sized {
+    fn encode(self, slot: &mut [u8]) -> Option<()>;
+    fn decode(slot: &[u8]) -> Option<Self>;
+}
+
+records! {
+    /// The order of requests is observable. Each request is followed by its
+    /// attributes, then the imports or indirect exports from that request.
+    /// Local bindings and exports stand alone. No row contains host identity.
+    ModuleEntry, MODULE_ENTRY_BYTES,
+    0 => Request { specifier: ConstantId },
+    1 => Attribute { key: ConstantId, value: ConstantId },
+    2 => Import { local: ConstantId, imported: ConstantId },
+    3 => ImportNamespace { local: ConstantId },
+    4 => ExportFrom { imported: ConstantId, exported: ConstantId },
+    5 => ExportNamespace { exported: ConstantId },
+    6 => ExportStar,
+    7 => Export { local: ConstantId, exported: ConstantId },
+    8 => Binding { name: ConstantId; kind: Declaration },
+    9 => Function { name: ConstantId, function: FunctionId },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModuleEntryId(pub u32);
+
+records! {
+    Instruction, INSTRUCTION_BYTES,
+    0 => LoadConstant { dst: Register, constant: ConstantId },
+    1 => Unary { dst: Register, src: Register; op: UnaryOp },
+    2 => Binary { dst: Register, left: Register, right: Register; op: BinaryOp },
+    3 => Return { src: Register },
+    4 => Move { dst: Register, src: Register },
+    5 => Jump { target: Target },
+    6 => Branch { test: Register, target: Target; when: Condition },
+    7 => Throw { src: Register },
+    8 => Declare { name: ConstantId; kind: Declaration },
+    9 => Initialize { name: ConstantId, src: Register },
+    10 => LoadName { dst: Register, name: ConstantId },
+    11 => StoreName { name: ConstantId, src: Register; strict: bool },
+    12 => TypeofName { dst: Register, name: ConstantId },
+    13 => EnterScope,
+    14 => LeaveScope,
+    15 => CloneScope,
+    16 => NewObject { dst: Register },
+    17 => NewArray { dst: Register },
+    18 => DefineProperty { object: Register, key: Register, value: Register },
+    19 => GetProperty { dst: Register, object: Register, key: Register },
+    20 => SetProperty { object: Register, key: Register, value: Register; strict: bool },
+    // The call window holds the callee, receiver (Call only), then count arguments.
+    21 => Call { dst: Register, callee: Register, count: u32 },
+    22 => Construct { dst: Register, callee: Register, count: u32 },
+    // Region ends immediately before target. Only guest throws enter a handler.
+    23 => Handler { target: Target, dst: Register, scopes: u32 },
+    24 => Closure { dst: Register, function: FunctionId },
+    25 => Argument { dst: Register, index: u32 },
+    26 => Rest { dst: Register, start: u32 },
+    27 => This { dst: Register },
+    28 => NewTarget { dst: Register },
+    29 => ToPropertyKey { dst: Register, src: Register },
+    30 => SetPrototype { object: Register, value: Register },
+    31 => RegExp { dst: Register, pattern: ConstantId, flags: ConstantId },
+    32 => IteratorKey { dst: Register },
+    33 => RequireObject { src: Register },
+    34 => DeleteProperty { dst: Register, object: Register, key: Register; strict: bool },
+    35 => DeleteName { dst: Register, name: ConstantId },
+    36 => ToString { dst: Register, src: Register },
+    37 => ForInStart { dst: Register, object: Register },
+    38 => ForInNext { dst: Register, enumerator: Register },
+    39 => DefineMethod { object: Register, key: Register, function: FunctionId; kind: MethodKind },
+    40 => Arguments { dst: Register; mapped: bool },
+    // Source followed by count excluded property keys. The result is a preallocated object.
+    41 => CopyDataProperties { dst: Register, src: Register, count: u32 },
+}
+
+trait Selector: Sized {
+    fn encode(self) -> u8;
+    fn decode(tag: u8) -> Option<Self>;
+}
+
+impl Selector for bool {
+    fn encode(self) -> u8 {
+        u8::from(self)
+    }
+
+    fn decode(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+operators!(Declaration {
+    Var = 0, Let = 1, Const = 2, FunctionName = 3, BodyVarCopy = 4, BodyVarShared = 5,
+});
+operators!(UnaryOp {
+    Plus = 0, Minus = 1, Not = 2, BitNot = 3, Void = 4, Typeof = 5,
+    ToNumeric = 6, Increment = 7, Decrement = 8,
+});
+operators!(BinaryOp {
+    Add = 0, Subtract = 1, Multiply = 2, Divide = 3, Remainder = 4,
+    StrictEqual = 5, StrictNotEqual = 6, Equal = 7, NotEqual = 8,
+    Less = 9, LessEqual = 10, Greater = 11, GreaterEqual = 12,
+    BitAnd = 13, BitOr = 14, BitXor = 15, LeftShift = 16, RightShift = 17,
+    UnsignedRightShift = 18, Exponentiate = 19, In = 20, InstanceOf = 21,
+});
+operators!(Condition { Truthy = 0, Falsy = 1, Nullish = 2, NotNullish = 3 });
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Register(pub u32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConstantId(pub u32);
+
+/// An instruction ordinal, so a jump cannot enter an operand or data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Target(pub u32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FunctionId(pub u32);
+
+/// Static metadata. Captured environments and function objects belong to the realm.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Function {
+    pub kind: FunctionKind,
+    pub strict: bool,
+    pub entry: Target,
+    pub registers: u32,
+    pub length: u32,
+    pub name: Option<ConstantId>,
+    pub source_start: u32,
+    pub source_end: u32,
+}
+
+impl Encoding for Function {
+    fn encode(self, slot: &mut [u8]) -> Option<()> {
+        let slot = slot.first_chunk_mut::<FUNCTION_BYTES>()?;
+        let (header, payload) = slot.split_first_chunk_mut::<2>()?;
+        let flags = u8::from(self.strict) | (u8::from(self.name.is_some()) << 1);
+        *header = [self.kind.encode(), flags];
+        let words = [
+            self.entry.0,
+            self.registers,
+            self.length,
+            self.name.map_or(0, |id| id.0),
+            self.source_start,
+            self.source_end,
+        ];
+        for (out, word) in payload.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *out = word.to_le_bytes();
+        }
+        Some(())
+    }
+
+    fn decode(slot: &[u8]) -> Option<Self> {
+        let (&[kind, flags], payload) = slot.split_first_chunk::<2>()?;
+        let ([entry, registers, length, name, start, end], []) = payload.as_chunks::<4>() else {
+            return None;
+        };
+        let name = match (flags, u32::from_le_bytes(*name)) {
+            (0 | 1, 0) => None,
+            (2 | 3, index) => Some(ConstantId(index)),
+            _ => return None,
+        };
+        Some(Self {
+            kind: FunctionKind::decode(kind)?,
+            strict: flags & 1 != 0,
+            entry: Target(u32::from_le_bytes(*entry)),
+            registers: u32::from_le_bytes(*registers),
+            length: u32::from_le_bytes(*length),
+            name,
+            source_start: u32::from_le_bytes(*start),
+            source_end: u32::from_le_bytes(*end),
+        })
+    }
+}
+
+operators!(FunctionKind {
+    Normal = 0, Method = 1, Arrow = 2, Async = 3, AsyncMethod = 4,
+    AsyncArrow = 5, Generator = 6, GeneratorMethod = 7, AsyncGenerator = 8,
+    AsyncGeneratorMethod = 9, Class = 10,
+});
+
+operators!(MethodKind {
+    ObjectMethod = 0, ObjectGetter = 1, ObjectSetter = 2,
+    ClassMethod = 3, ClassGetter = 4, ClassSetter = 5,
+});
+
+/// Range in the pool of decoded UTF-16 code units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Text {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// `BigInt` magnitude in the literal pool. The offset counts 16-bit units.
+/// The length counts 32-bit limbs. Zero has no limbs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limbs {
+    pub start: u32,
+    pub len: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Constant {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(f64),
+    String(Text),
+    BigInt(Limbs),
+}
+
+impl Encoding for Constant {
+    fn encode(self, slot: &mut [u8]) -> Option<()> {
+        let (tag, rest) = slot.split_first_mut()?;
+        let value = rest.first_chunk_mut::<8>()?;
+        let (kind, bits) = match self {
+            Self::Undefined => (0, 0),
+            Self::Null => (1, 0),
+            Self::Boolean(b) => (2, u64::from(b)),
+            Self::Number(n) => (3, n.to_bits()),
+            Self::BigInt(limbs) => (5, u64::from(limbs.start) | (u64::from(limbs.len) << 32)),
+            Self::String(text) => (4, u64::from(text.start) | (u64::from(text.len) << 32)),
+        };
+        *tag = kind;
+        *value = bits.to_le_bytes();
+        Some(())
+    }
+
+    fn decode(slot: &[u8]) -> Option<Self> {
+        let (&tag, rest) = slot.split_first()?;
+        let bits = u64::from_le_bytes(*rest.first_chunk()?);
+        match (tag, bits) {
+            (0, 0) => Some(Self::Undefined),
+            (1, 0) => Some(Self::Null),
+            (2, 0 | 1) => Some(Self::Boolean(bits != 0)),
+            (3, _) => Some(Self::Number(f64::from_bits(bits))),
+            (5, _) => Some(Self::BigInt(Limbs {
+                start: u32::from_le_bytes(*rest.first_chunk()?),
+                len: u32::from_le_bytes(*rest.last_chunk()?),
+            })),
+            (4, _) => Some(Self::String(Text {
+                start: u32::from_le_bytes(*rest.first_chunk()?),
+                len: u32::from_le_bytes(*rest.last_chunk()?),
+            })),
+            _ => None,
+        }
+    }
+}

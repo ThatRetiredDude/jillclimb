@@ -1,0 +1,161 @@
+//! Checked storage boundaries of the source, literal pool and typed tables.
+#![forbid(unsafe_code)]
+#![no_std]
+
+use core::ops::Range;
+
+use records::{
+    CONSTANT_BYTES, ConstantId, FUNCTION_BYTES, FunctionId, INSTRUCTION_BYTES, Limbs,
+    MODULE_ENTRY_BYTES, ModuleEntryId, Target, Text,
+};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CompileOptions {
+    pub goal: Goal,
+    pub strict: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Goal {
+    #[default]
+    Script,
+    Module,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Layout {
+    pub registers: u32,
+    pub constants: u32,
+    pub instructions: u32,
+}
+
+impl Layout {
+    pub fn byte_len(self, source_bytes: usize, sections: Sections) -> Option<usize> {
+        Some(Image::new(source_bytes, self, sections)?.bytes)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Sections {
+    pub text_units: u32,
+    pub functions: u32,
+    pub module_entries: u32,
+}
+
+/// Checked section boundaries. The VM never reads pointers from the image.
+#[derive(Clone, Copy)]
+pub struct Image {
+    pub layout: Layout,
+    pub sections: Sections,
+    pub source: usize,
+    constants: usize,
+    functions: usize,
+    module_entries: usize,
+    code: usize,
+    pub bytes: usize,
+    pub work: usize,
+}
+
+impl Image {
+    pub fn new(source: usize, layout: Layout, sections: Sections) -> Option<Self> {
+        let constants = usize::try_from(layout.constants).ok()?;
+        let instructions = usize::try_from(layout.instructions).ok()?;
+        let registers = usize::try_from(layout.registers).ok()?;
+        let functions = usize::try_from(sections.functions).ok()?;
+        let text_len = usize::try_from(sections.text_units).ok()?;
+        let pool_end = source.checked_add(text_len.checked_mul(2)?)?;
+        let constants_end = pool_end.checked_add(constants.checked_mul(CONSTANT_BYTES)?)?;
+        let entries = usize::try_from(sections.module_entries).ok()?;
+        let module_entries = constants_end.checked_add(functions.checked_mul(FUNCTION_BYTES)?)?;
+        let code = module_entries.checked_add(entries.checked_mul(MODULE_ENTRY_BYTES)?)?;
+        let bytes = code.checked_add(instructions.checked_mul(INSTRUCTION_BYTES)?)?;
+        let work = registers
+            .checked_add(functions)?
+            .checked_add(entries)?
+            .checked_add(text_len)?
+            .checked_add(constants)?
+            .checked_add(instructions)?;
+        Some(Self {
+            layout,
+            source,
+            sections,
+            constants: pool_end,
+            functions: constants_end,
+            module_entries,
+            code,
+            bytes,
+            work,
+        })
+    }
+
+    pub fn text(&self, text: Text) -> Option<Range<usize>> {
+        let end = text.start.checked_add(text.len)?;
+        if end > self.sections.text_units {
+            return None;
+        }
+        let offset = |pos| {
+            self.source
+                .checked_add(usize::try_from(pos).ok()?.checked_mul(2)?)
+        };
+        Some(offset(text.start)?..offset(end)?)
+    }
+
+    pub fn limbs(&self, limbs: Limbs) -> Option<Range<usize>> {
+        self.text(Text {
+            start: limbs.start,
+            len: limbs.len.checked_mul(2)?,
+        })
+    }
+
+    pub const fn constants(&self) -> Range<usize> {
+        self.constants..self.functions
+    }
+
+    pub const fn functions(&self) -> Range<usize> {
+        self.functions..self.module_entries
+    }
+
+    pub const fn instructions(&self) -> Range<usize> {
+        self.code..self.bytes
+    }
+
+    pub fn constant(&self, id: ConstantId) -> Option<Range<usize>> {
+        slot(self.constants, CONSTANT_BYTES, id.0, self.layout.constants)
+    }
+
+    pub fn function(&self, id: FunctionId) -> Option<Range<usize>> {
+        slot(
+            self.functions,
+            FUNCTION_BYTES,
+            id.0,
+            self.sections.functions,
+        )
+    }
+
+    pub fn module_entry(&self, id: ModuleEntryId) -> Option<Range<usize>> {
+        slot(
+            self.module_entries,
+            MODULE_ENTRY_BYTES,
+            id.0,
+            self.sections.module_entries,
+        )
+    }
+
+    pub fn instruction(&self, target: Target) -> Option<Range<usize>> {
+        slot(
+            self.code,
+            INSTRUCTION_BYTES,
+            target.0,
+            self.layout.instructions,
+        )
+    }
+}
+
+fn slot(base: usize, width: usize, index: u32, count: u32) -> Option<Range<usize>> {
+    if index >= count {
+        return None;
+    }
+    let offset = usize::try_from(index).ok()?.checked_mul(width)?;
+    let start = base.checked_add(offset)?;
+    Some(start..start.checked_add(width)?)
+}

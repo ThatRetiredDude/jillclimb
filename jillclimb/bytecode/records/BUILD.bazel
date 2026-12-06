@@ -1,0 +1,7 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "records",
+    src = "lib.rs",
+    visibility = ["//jillclimb/bytecode:__subpackages__"],
+)
