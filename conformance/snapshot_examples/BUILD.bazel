@@ -13,6 +13,16 @@ host_library(
 )
 
 host_test(
+    name = "rebind",
+    src = "rebind.rs",
+    deps = [
+        ":snapshot_examples",
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
+
+host_test(
     name = "round_trip",
     src = "round_trip.rs",
     deps = [
