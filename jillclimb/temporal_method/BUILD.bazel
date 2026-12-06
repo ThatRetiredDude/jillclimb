@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/temporal",
+        "//jillclimb/temporal_display",
         "//jillclimb/temporal_object",
         "//jillclimb/temporal_read",
         "//jillclimb/value",

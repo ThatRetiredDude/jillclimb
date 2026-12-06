@@ -25,6 +25,7 @@ pub struct Resume {
 #[derive(Clone, Copy, Debug)]
 enum State {
     Start(Class, &'static str),
+    Display(temporal_display::State),
     Transition,
     ToZoned(Zone),
 }
@@ -41,10 +42,23 @@ impl State {
     {
         match *self {
             Self::Start(class, key) => self.start(cx, call, class, key),
+            Self::Display(mut plan) => {
+                plan.accept(cx, input.ok_or(Fault::InvalidState)?)?;
+                Ok(self.display(plan))
+            }
             Self::Transition => transition(cx, call.receiver, input.ok_or(Fault::InvalidState)?),
             Self::ToZoned(zone) => {
                 to_zoned(cx, call.receiver, zone, input.ok_or(Fault::InvalidState)?)
             }
+        }
+    }
+
+    fn display(&mut self, plan: temporal_display::State) -> Step {
+        if let Some(request) = plan.next() {
+            *self = Self::Display(plan);
+            Step::Read(request)
+        } else {
+            Step::Display(plan)
         }
     }
 
@@ -59,6 +73,14 @@ impl State {
         H: HeapHost + BigIntHost,
     {
         let arg = call.arg(0);
+        if matches!(key, "toString" | "toJSON") {
+            let opts = if key == "toJSON" {
+                Value::Undefined
+            } else {
+                arg
+            };
+            return Ok(self.display(temporal_display::State::new(class, opts)?));
+        }
         if key == "getTimeZoneTransition" {
             return match arg {
                 Value::Object(id) => {
@@ -111,6 +133,7 @@ impl State {
 enum Step {
     Read(Request),
     Create(Instance),
+    Display(temporal_display::State),
     Return(Value),
 }
 
@@ -178,6 +201,10 @@ where
                 input = Some(value);
             }
             Step::Create(instance) => break pin!(cx.create(instance, None)).await?,
+            Step::Display(plan) => {
+                let receiver = cx.instance(call.receiver)?.ok_or(Fault::InvalidState)?;
+                break pin!(plan.finish(cx, receiver)).await?;
+            }
             Step::Return(value) => break value,
         }
     };
