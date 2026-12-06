@@ -182,7 +182,10 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                     }
                     Declaration::FunctionName if !global => BindingKind::FunctionName,
                     Declaration::PrivateName if !global => return Err(Fault::Unsupported),
-                    Declaration::GlobalFunction | Declaration::LegacyVar | Declaration::FunctionName | Declaration::PrivateName => {
+                    Declaration::GlobalFunction
+                    | Declaration::LegacyVar
+                    | Declaration::FunctionName
+                    | Declaration::PrivateName => {
                         return Err(Fault::InvalidState);
                     }
                     _ => return Err(Fault::Unsupported),
