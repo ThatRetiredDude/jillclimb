@@ -13,7 +13,7 @@ use environment::{EnvironmentHost, Environments};
 use frames::{Arguments, FrameHost, Stack};
 use functions::{Closure, Invocation};
 use heap::{Heap, ObjectKind};
-use intrinsic::Builtin;
+use intrinsic::{Builtin, FunctionMethod};
 use jobs::{JobHost, Jobs};
 use policy::{Fault, Resource};
 use programs::{CodeId, ProgramHost, Programs};
@@ -150,6 +150,21 @@ where
             ))
             .await?
             .map_resume(Resume::Promise)
+        } else if let ObjectKind::Builtin(Builtin::Function(FunctionMethod::ToString)) = kind {
+            if call.new_target.is_some() {
+                CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+            } else {
+                CallStep::Complete(
+                    pin!(function_source::to_string(
+                        host,
+                        view.budget,
+                        self.heap,
+                        self.programs,
+                        call.receiver,
+                    ))
+                    .await?,
+                )
+            }
         } else if let ObjectKind::Builtin(builtin) = kind {
             pin!(builtin::begin(host, view.budget, self.heap, builtin, call))
                 .await?
