@@ -9,7 +9,10 @@ use bigint_store::{BigIntHost, BigInts};
 use call::{BuiltinStep, CallStep, ErrorKind};
 use duration::Duration;
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{Builtin, Intrinsic};
+use intrinsic::{
+    Builtin, InstantMethod, Intrinsic, PlainDateMethod, PlainDateTimeMethod, PlainMonthDayMethod,
+    PlainTimeMethod, PlainYearMonthMethod, ZonedDateTimeMethod,
+};
 use policy::{Budget, Fault, Resource};
 use temporal::{Calendar, Disambiguation, Overflow, Slots, Temporal, Zone};
 use value::{ObjectId, Value};
@@ -255,6 +258,24 @@ pub enum Class {
 }
 
 impl Class {
+    /// These locale methods use the same option reader as `Intl.DateTimeFormat`.
+    pub const fn date_locale(builtin: Builtin) -> Option<Self> {
+        if matches!(
+            builtin,
+            Builtin::Instant(InstantMethod::ToLocaleString)
+                | Builtin::PlainDate(PlainDateMethod::ToLocaleString)
+                | Builtin::PlainTime(PlainTimeMethod::ToLocaleString)
+                | Builtin::PlainDateTime(PlainDateTimeMethod::ToLocaleString)
+                | Builtin::ZonedDateTime(ZonedDateTimeMethod::ToLocaleString)
+                | Builtin::PlainYearMonth(PlainYearMonthMethod::ToLocaleString)
+                | Builtin::PlainMonthDay(PlainMonthDayMethod::ToLocaleString)
+        ) {
+            Self::of(builtin)
+        } else {
+            None
+        }
+    }
+
     pub const fn of(builtin: Builtin) -> Option<Self> {
         if let Builtin::Instant(_) = builtin {
             return Some(Self::Instant);

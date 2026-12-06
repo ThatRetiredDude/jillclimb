@@ -7,10 +7,10 @@ interpreter_library(
     deps = [
         "//jillclimb/call",
         "//jillclimb/coerce",
-        "//jillclimb/date",
         "//jillclimb/date_builtin",
         "//jillclimb/date_format_builtin",
         "//jillclimb/date_locale",
+        "//jillclimb/date_operand",
         "//jillclimb/date_parts",
         "//jillclimb/date_style",
         "//jillclimb/format_object",
@@ -19,6 +19,7 @@ interpreter_library(
         "//jillclimb/locale_list",
         "//jillclimb/policy",
         "//jillclimb/primitive",
+        "//jillclimb/temporal_object",
         "//jillclimb/to_object",
         "//jillclimb/value",
     ],
@@ -31,5 +32,17 @@ host_test(
         "//conformance/host",
         "//conformance/snapshot_examples",
         "//jillclimb",
+    ],
+)
+
+host_test(
+    name = "temporal_locale_test",
+    size = "small",
+    src = "temporal.rs",
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
+        "//jillclimb",
+        "//jillclimb/temporal_test",
     ],
 )

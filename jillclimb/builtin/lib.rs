@@ -295,6 +295,12 @@ where
             date_format_call::begin(host, budget, heap, method, call)
         );
     }
+    if let Some(class) = date_format_call::TemporalClass::date_locale(builtin) {
+        return invoke!(
+            DateTimeFormat,
+            date_format_call::locale(host, budget, heap, class, call)
+        );
+    }
     if let Builtin::Error(method) = builtin {
         return invoke!(
             Error,

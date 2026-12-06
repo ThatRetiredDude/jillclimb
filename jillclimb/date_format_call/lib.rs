@@ -7,19 +7,21 @@ use core::pin::pin;
 
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::to_number;
-use date::Time;
 use date_locale::Mode;
+use date_operand::{Operand, Selection};
 use date_parts::Request;
 use date_style::Options;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{DateTimeFormatMethod, Intrinsic};
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
+use temporal_object::Instance;
 use to_object::Prototype;
 use value::{ObjectId, Value};
 
+pub use temporal_object::Class as TemporalClass;
+
 const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
-const RANGE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Range));
 
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Next);
@@ -27,8 +29,14 @@ pub struct Resume(Next);
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Prototype,
-    Options(ObjectId, date_locale::Resume),
-    Instant(Display, primitive::Resume),
+    Options(Target, date_locale::Resume),
+    Number(Display, primitive::Resume),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Construct(ObjectId),
+    Locale(ObjectId),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -60,7 +68,7 @@ impl Display {
             // through ToNumber and never authorizes a clock read.
             value = Value::Number(pin!(date_builtin::now(host, budget)).await?.number());
         }
-        let step = pin!(primitive::begin(host, budget, heap, value, Hint::Number)).await?;
+        let step = pin!(Input::begin(host, budget, heap, value)).await?;
         pin!(self.advance(host, budget, heap, call, step)).await
     }
 
@@ -70,55 +78,85 @@ impl Display {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         call: Call<'_>,
-        mut step: CallStep<primitive::Resume>,
+        mut step: Input,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let request = loop {
-            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|next| Resume(Next::Instant(self, next))));
-            };
-            let Some(number) = to_number(host, budget, heap, value)? else {
-                return Ok(TYPE);
+        let (first, second) = loop {
+            let operand = match step {
+                Input::Ready(operand) => operand,
+                Input::Number(CallStep::Complete(BuiltinStep::Return(value))) => {
+                    let Some(number) = to_number(host, budget, heap, value)? else {
+                        return Ok(TYPE);
+                    };
+                    Operand::Number(number)
+                }
+                Input::Number(step) => {
+                    return Ok(step.map_resume(|next| Resume(Next::Number(self, next))));
+                }
             };
             match self.endpoint {
-                Endpoint::Single => {
-                    let Some(time) = Time::clip(number) else {
-                        return Ok(RANGE);
-                    };
-                    if matches!(self.output, Output::Text) {
-                        let id = pin!(date_locale::format(host, budget, heap, time, self.options))
-                            .await?;
-                        return Ok(returned(Value::String(id)));
-                    }
-                    break Request::Parts(time);
-                }
+                Endpoint::Single => break (operand, None),
                 Endpoint::Start => {
-                    // Even NaN requires the second conversion before TimeClip.
-                    self.endpoint = Endpoint::End(number);
-                    step = pin!(primitive::begin(
-                        host,
-                        budget,
-                        heap,
-                        call.arg(1),
-                        Hint::Number
-                    ))
-                    .await?;
+                    // Both conversions precede brand, calendar and TimeClip checks.
+                    self.endpoint = Endpoint::End(operand);
+                    step = pin!(Input::begin(host, budget, heap, call.arg(1))).await?;
                 }
                 Endpoint::End(first) => {
-                    let (Some(a), Some(b)) = (Time::clip(first), Time::clip(number)) else {
-                        return Ok(RANGE);
-                    };
-                    break match self.output {
-                        Output::Text => Request::Range(a, b),
-                        Output::Parts => Request::RangeParts(a, b),
-                    };
+                    if !first.same_type(operand) {
+                        return Ok(TYPE);
+                    }
+                    break (first, Some(operand));
                 }
             }
         };
-        let value = pin!(request.render(host, budget, heap, self.options)).await?;
+        let first = match first.select(self.options) {
+            Ok(selected) => selected,
+            Err(kind) => return Ok(CallStep::Complete(BuiltinStep::Error(kind))),
+        };
+        let request = if let Some(second) = second {
+            let second = match second.select(self.options) {
+                Ok(selected) => selected,
+                Err(kind) => return Ok(CallStep::Complete(BuiltinStep::Error(kind))),
+            };
+            match self.output {
+                Output::Text => Request::Range(first.moment, second.moment),
+                Output::Parts => Request::RangeParts(first.moment, second.moment),
+            }
+        } else if matches!(self.output, Output::Text) {
+            return pin!(text(host, budget, heap, first)).await;
+        } else {
+            Request::Parts(first.moment)
+        };
+        let value = pin!(request.render(host, budget, heap, first.options)).await?;
         Ok(returned(value))
+    }
+}
+
+enum Input {
+    Ready(Operand),
+    Number(CallStep<primitive::Resume>),
+}
+
+impl Input {
+    async fn begin<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        value: Value,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let Value::Object(id) = value
+            && let ObjectKind::Temporal(data) = heap.kind(id)?
+        {
+            return Ok(Self::Ready(Operand::Temporal(data)));
+        }
+        // Duration has its own brand and takes the ordinary numeric path.
+        let step = pin!(primitive::begin(host, budget, heap, value, Hint::Number)).await?;
+        Ok(Self::Number(step))
     }
 }
 
@@ -126,7 +164,7 @@ impl Display {
 enum Endpoint {
     Single,
     Start,
-    End(f64),
+    End(Operand),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -248,6 +286,48 @@ where
     pin!(display.begin(host, budget, heap, call)).await
 }
 
+/// Check the receiver's internal slot before any locale or option access.
+pub async fn locale<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    class: TemporalClass,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let Value::Object(id) = call.receiver else {
+        return Ok(TYPE);
+    };
+    let ObjectKind::Temporal(data) = heap.kind(id)? else {
+        return Ok(TYPE);
+    };
+    if call.new_target.is_some() || Instance::Value(data).class() != class {
+        return Ok(TYPE);
+    }
+    let mode = match class {
+        TemporalClass::PlainDate | TemporalClass::PlainMonthDay | TemporalClass::PlainYearMonth => {
+            Mode::Date
+        }
+        TemporalClass::PlainTime => Mode::Time,
+        TemporalClass::PlainDateTime | TemporalClass::Instant => Mode::Both,
+        TemporalClass::ZonedDateTime => Mode::Zoned,
+        TemporalClass::Duration => return Err(Fault::InvalidState),
+    };
+    let step = pin!(date_locale::begin(
+        host,
+        budget,
+        heap,
+        call.arg(0),
+        call.arg(1),
+        mode
+    ))
+    .await?;
+    pin!(resolved(host, budget, heap, Target::Locale(id), step)).await
+}
+
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
@@ -269,13 +349,13 @@ where
             let id = to_object::prototype_value(heap, value, Intrinsic::DateTimeFormatPrototype)?;
             pin!(options(host, budget, heap, id, call)).await
         }
-        Next::Options(id, next) => {
+        Next::Options(target, next) => {
             let step = pin!(date_locale::resume(host, budget, heap, next, Ok(value))).await?;
-            pin!(construct(host, budget, heap, id, step)).await
+            pin!(resolved(host, budget, heap, target, step)).await
         }
-        Next::Instant(display, next) => {
+        Next::Number(display, next) => {
             let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
-            pin!(display.advance(host, budget, heap, call, step)).await
+            pin!(display.advance(host, budget, heap, call, Input::Number(step))).await
         }
     }
 }
@@ -299,31 +379,71 @@ where
         Mode::Constructor
     ))
     .await?;
-    pin!(construct(host, budget, heap, prototype, step)).await
+    pin!(resolved(
+        host,
+        budget,
+        heap,
+        Target::Construct(prototype),
+        step
+    ))
+    .await
 }
 
-async fn construct<H>(
+async fn resolved<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    prototype: ObjectId,
+    target: Target,
     step: date_locale::Step,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    match step {
-        date_locale::Step::Ready(resolved) => {
+    let resolved = match step {
+        date_locale::Step::Invoke(step) => {
+            return Ok(step.map_resume(|next| Resume(Next::Options(target, next))));
+        }
+        date_locale::Step::Ready(resolved) => resolved,
+    };
+    match target {
+        Target::Construct(prototype) => {
             let id = pin!(date_format_builtin::construct(
                 host, budget, heap, prototype, resolved
             ))
             .await?;
             Ok(returned(Value::Object(id)))
         }
-        date_locale::Step::Invoke(step) => {
-            Ok(step.map_resume(|next| Resume(Next::Options(prototype, next))))
+        Target::Locale(id) => {
+            let ObjectKind::Temporal(data) = heap.kind(id)? else {
+                return Err(Fault::InvalidState);
+            };
+            let selected = match Selection::locale(data, resolved.options) {
+                Ok(selected) => selected,
+                Err(kind) => return Ok(CallStep::Complete(BuiltinStep::Error(kind))),
+            };
+            pin!(text(host, budget, heap, selected)).await
         }
     }
+}
+
+async fn text<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    selected: Selection,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let id = pin!(date_locale::format(
+        host,
+        budget,
+        heap,
+        selected.moment,
+        selected.options
+    ))
+    .await?;
+    Ok(returned(Value::String(id)))
 }
 
 const fn returned(value: Value) -> CallStep<Resume> {

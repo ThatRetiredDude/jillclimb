@@ -24,6 +24,9 @@ pub enum Resume {
 }
 
 pub const fn handles(builtin: Builtin) -> bool {
+    if Class::date_locale(builtin).is_some() {
+        return false;
+    }
     matches!(builtin, Builtin::TemporalNow(_)) || Class::of(builtin).is_some()
 }
 
