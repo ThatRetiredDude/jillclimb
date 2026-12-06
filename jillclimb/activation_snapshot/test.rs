@@ -192,6 +192,94 @@ fn delegated_collection_cursors() {
     );
 }
 
+/// The source property key is fixed before the default yields. The target
+/// retains its original base and key object, converting the key at the write.
+#[test]
+fn destructuring_keys_across_yield() {
+    replay(
+        "
+        let first=Symbol('key'), second=Symbol('key'), name=first, log='';
+        let key={ [Symbol.toPrimitive](hint){ log+=hint; return name; } };
+        let src={ get [first](){ log+='v'; }, [second]:2 };
+        let dest={}, old=dest, rest;
+        function* write(){ ({[key]:dest[key]=yield 5, ...rest}=src); }
+        let g=write();
+        g.next().value===5 && log==='stringv'",
+        &[
+            "name=second; dest={}; key=null; src[second]=42; true",
+            "g.next(9).done && old[second]===9 && !(first in old) &&
+             !(second in dest) && rest[second]===42 && !(first in rest) &&
+             log==='stringvstring'",
+        ],
+    );
+}
+
+/// A null destination still allows the iterator and default to run. The
+/// failed write skips key conversion and its `TypeError` survives a failed close.
+#[test]
+fn null_destructuring_destination() {
+    replay(
+        "
+        let log='', dest=null, key={toString(){log+='k'; return 'x'}};
+        let it={
+            [Symbol.iterator](){return this},
+            next(){log+='n'; return {}},
+            get return(){log+='r'; throw 'close'}
+        };
+        function* write(){[dest[key]=yield 1]=it}
+        let g=write();
+        g.next().value===1 && log==='n'",
+        &["dest={};
+           let failed=false;
+           try { g.next(2); } catch(e) { failed=e instanceof TypeError; }
+           failed && log==='nr' && !('x' in dest) && g.next().done"],
+    );
+}
+
+/// Nested patterns may share an iterator but save separate next methods and
+/// done flags. Each close looks up return again and preserves a pending throw.
+#[test]
+fn nested_destructuring_of_one_iterator() {
+    let init = "
+        let log='', count=0, fail=false, dest={}, caught;
+        let it={
+            [Symbol.iterator](){return this},
+            get next(){
+                let id=++count;
+                log+=id;
+                return function(){
+                    if(id===1) return {value:this};
+                    log+='n';
+                    return {get value(){ if(fail) throw 'read'; return 7 }};
+                };
+            }
+        };
+        function* assign(){ [[dest[yield 2]]]=it }
+        let g=assign();
+        g.next().value===2 && log==='12'";
+    let replace = "
+        Object.defineProperty(it,'next',{get(){throw 'stale'}});
+        it.return=function(){
+            log+='r';
+            this.return=()=>{log+='R'; throw 'outer'};
+            throw 'first';
+        };
+        true";
+    for (resume, thrown, trace, wrote) in [
+        ("g.next('x')", "first", "12nrR", true),
+        ("fail=true; g.next('x')", "read", "12nr", false),
+        ("g.throw('original')", "original", "12rR", false),
+        ("g.return(9)", "first", "12rR", false),
+    ] {
+        let check = format!(
+            "try {{ {resume}; }} catch(e) {{ caught=e; }}
+             caught==='{thrown}' && log==='{trace}' && g.next().done &&
+             ({wrote} ? dest.x===7 : !('x' in dest))"
+        );
+        replay(init, &[replace, &check]);
+    }
+}
+
 /// An imported suspended frame retains its live charge and original fuel.
 #[test]
 fn stricter_limits() {
