@@ -485,3 +485,60 @@ fn disposal_and_yield_ignore_guest_then() {
     }
     assert!(!run(realm.run_next_job()).unwrap());
 }
+
+/// Missing throw closes synchronously. Neither the completion nor the
+/// then property of the returned object participates in the rejection.
+#[test]
+fn missing_throw_does_not_unwrap_close_result() {
+    let realm = Realm::new(&Local, &Policy::default());
+    wrap(
+        &realm,
+        r"
+        let w, log=0;
+        let i={
+            get throw(){log=1;return null;},
+            get return(){log=log*10+2;return function(){
+                if(this===i && arguments.length===0) log=log*10+3;
+                return {get then(){log=log*10+4;throw 9;}};
+            };}
+        };
+    ",
+    );
+    eval(
+        &realm,
+        "w.throw(17).catch(e=>{if(e.name==='TypeError')log=log*10+5;});",
+    );
+    assert_eq!(eval(&realm, "log"), Value::Number(123.0));
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(eval(&realm, "log"), Value::Number(1235.0));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// A throwing thenable getter rejects the wrapper asynchronously. A
+/// replacement close method is observed, and its error cannot take priority.
+#[test]
+fn throwing_thenable_getter_defers_close_until_rejection_job() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        wrap(
+            &realm,
+            r"
+            let w, log=0, reason={}, v={get then(){log=1;throw reason;}};
+            let i={ next(){return {value:v};},return(){log=7;} };
+        ",
+        );
+        eval(
+            &realm,
+            r"
+            w.next().catch(e=>{if(e===reason)log=log*10+3;});
+            i.return=function(){if(this===i)log=log*10+2;throw 4;};
+        ",
+        );
+        assert_eq!(eval(&realm, "log"), Value::Number(1.0));
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(&realm, "log"), Value::Number(12.0));
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(&realm, "log"), Value::Number(123.0));
+        assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
