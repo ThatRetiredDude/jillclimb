@@ -19,6 +19,7 @@ interpreter_library(
         "//jillclimb/iterator_joint",
         "//jillclimb/iterator_joint_step",
         "//jillclimb/iterator_list",
+        "//jillclimb/list_format_call",
         "//jillclimb/math_sum",
         "//jillclimb/policy",
         "//jillclimb/programs",

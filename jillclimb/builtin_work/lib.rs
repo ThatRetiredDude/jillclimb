@@ -83,6 +83,7 @@ pub enum Method {
     JointStep(IteratorMethod),
     Join(ArrayMethod),
     TypedJoin(TypedArrayMethod),
+    ListFormat(intrinsic::ListFormatMethod),
     Sum,
     RegExp(RegExpMethod),
     CompareDurations,
@@ -101,6 +102,7 @@ pub enum Resume {
     Joint(iterator_joint::Resume),
     JointStep(iterator_joint_step::Resume),
     Join(array_join::Resume),
+    ListFormat(list_format_call::Resume),
     Sum(math_sum::Resume),
     RegExp(RegExpResume),
     CompareDurations(temporal_compare::Resume),
@@ -281,6 +283,11 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
     {
         return Some(Method::Join(method));
     }
+    if let Builtin::ListFormat(method) = builtin
+        && !matches!(method, intrinsic::ListFormatMethod::SupportedLocalesOf)
+    {
+        return Some(Method::ListFormat(method));
+    }
     if let Builtin::Math(MathMethod::SumPrecise) = builtin {
         return Some(Method::Sum);
     }
@@ -378,6 +385,11 @@ where
             output,
             Resume::Join,
             array_join::begin_typed(&mut context.views(budget, heap), method, call)
+        ),
+        Method::ListFormat(method) => invoke!(
+            output,
+            Resume::ListFormat,
+            list_format_call::begin(host, budget, heap, method, call)
         ),
         Method::Sum => invoke!(
             output,
@@ -494,6 +506,11 @@ where
                 next,
                 result
             )
+        ),
+        Resume::ListFormat(next) => invoke!(
+            output,
+            Resume::ListFormat,
+            list_format_call::resume(host, budget, heap, call, registers, next, result)
         ),
         Resume::Sum(next) => {
             let step = math_sum::resume(host, budget, heap, registers, next, result)?;
