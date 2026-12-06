@@ -427,3 +427,29 @@ fn sparse_locales() {
             .is_none()
     );
 }
+
+/// Calling the async built-ins on a small native stack must not require
+/// stack space proportional to the input, locale list or segment count.
+#[test]
+fn bounded_stack() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let mut js = Fixture::new(&Policy::permissive());
+            let en = js.text("en");
+            let locales = js.object(&[("length", Value::Number(8.0)), ("7", en)]);
+            let word = js.text("word");
+            let opts = js.object(&[("granularity", word)]);
+            let instance = result(js.construct(&[locales, opts]));
+            let input = js.text(&"A\u{30a}".repeat(4096));
+            let normalized = result(js.normalize(input, Value::Undefined).unwrap());
+            let segments = js.invoke(IntlMethod::Segment, instance, &[normalized]);
+            let iterator = js.invoke(IntlMethod::Iterator, segments, &[]);
+            let record = js.invoke(IntlMethod::Next, iterator, &[]);
+            let value = js.get(record, "value");
+            assert_eq!(js.get(value, "segment"), normalized);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
