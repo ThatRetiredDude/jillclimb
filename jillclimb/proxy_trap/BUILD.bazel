@@ -9,6 +9,7 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/length",
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/typed_index",

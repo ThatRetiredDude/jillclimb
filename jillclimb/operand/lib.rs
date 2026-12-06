@@ -254,14 +254,7 @@ where
             pin!(heap.reserve(host, budget, 1, size)).await?;
             let mut scratch = heap.batch();
             let id = bigint_format::format_in(host, budget, &mut scratch, n, 10)?;
-            let step =
-                proxy_trap::has_key(host, budget, &scratch, object, PropertyKey::String(id))?;
-            budget.check(host)?;
-            // Only an intercepted request can retain the formatted key.
-            if !matches!(step, CallStep::Complete(_)) {
-                scratch.commit();
-            }
-            Ok(step)
+            proxy_trap::has_staged(host, budget, scratch, object, id)
         }
         Value::Object(_) => Err(Fault::InvalidState),
         Value::Null

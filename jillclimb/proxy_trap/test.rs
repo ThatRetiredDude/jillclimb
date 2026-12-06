@@ -489,15 +489,43 @@ fn inherited_presence() {
         .unwrap();
     let has = heap.intrinsic(Intrinsic::ReflectHas).unwrap();
     let count = heap.slot_count().unwrap();
+    for i in (100_000..100_032).chain([0]) {
+        let units: Vec<_> = i.to_string().encode_utf16().collect();
+        let index = Value::Number(f64::from(i));
+        let named = ready(has_named(&Local, &mut budget, &mut heap, child, &units)).unwrap();
+        let mut batch = heap.batch();
+        let key = batch.intern(&Local, &mut budget, &units).unwrap();
+        let staged = proxy_trap::has_staged(&Local, &mut budget, batch, child, key).unwrap();
+        for step in [named, staged] {
+            let CallStep::Call { callee, args, .. } = step else {
+                panic!("expected indexed Has")
+            };
+            assert_eq!(callee, has);
+            assert_eq!(args.as_ref(), [Value::Object(array), index]);
+        }
+        let step = ready(read_named(&Local, &mut budget, &mut heap, child, &units)).unwrap();
+        let CallStep::Call { args, .. } = step else {
+            panic!("expected indexed Get")
+        };
+        assert_eq!(
+            args.as_ref(),
+            [Value::Object(array), index, Value::Object(child)]
+        );
+        assert_eq!(heap.slot_count().unwrap(), count);
+    }
     for name in ["-0", "-1", "NaN", "Infinity", "0.25"] {
         let units: Vec<_> = name.encode_utf16().collect();
         assert!(matches!(
             ready(has_named(&Local, &mut budget, &mut heap, child, &units)).unwrap(),
             CallStep::Complete(BuiltinStep::Return(Value::Boolean(false)))
         ));
+        assert!(matches!(
+            ready(read_named(&Local, &mut budget, &mut heap, child, &units)).unwrap(),
+            CallStep::Complete(BuiltinStep::Return(Value::Undefined))
+        ));
     }
     assert_eq!(heap.slot_count().unwrap(), count);
-    for (name, expected) in [("0", array), ("01", proxy)] {
+    for name in ["01", "1.0", "9007199254740993"] {
         let units: Vec<_> = name.encode_utf16().collect();
         let step = ready(has_named(&Local, &mut budget, &mut heap, child, &units)).unwrap();
         let CallStep::Call {
@@ -509,7 +537,7 @@ fn inherited_presence() {
             panic!("expected protected presence check")
         };
         assert_eq!(callee, has);
-        assert_eq!(owner, Value::Object(expected));
+        assert_eq!(owner, Value::Object(proxy));
         assert_eq!(heap.string(key).unwrap(), units);
     }
     let symbol = heap.well_known(WellKnownSymbol::ToPrimitive).unwrap();

@@ -6,12 +6,13 @@ use core::pin::pin;
 
 use access::{Get, Selection};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use heap::{Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
+use heap::{Batch, Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
 use intrinsic::{Builtin, ReflectMethod};
+use length::Length;
 use policy::{Budget, Fault};
 use property::{Descriptor, Kind};
 use typed_index::Index;
-use value::{ObjectId, PropertyKey, Value};
+use value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE_ERROR: CallStep<()> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
 
@@ -25,16 +26,16 @@ pub enum Method {
 
 enum Read {
     Ordinary(CallStep<()>),
-    Get(ObjectId, Value),
-    Has(ObjectId),
+    Proxy(Operation),
+    Indexed(Operation, usize),
 }
 
 impl Read {
     const fn selected(selection: Selection, receiver: Value) -> Self {
         let get = match selection {
-            Selection::Absent | Selection::Namespace(PropertyRead::Absent) => {
-                Get::Value(Value::Undefined)
-            }
+            Selection::Absent
+            | Selection::Namespace(PropertyRead::Absent)
+            | Selection::Indexed(_, Index::Invalid) => Get::Value(Value::Undefined),
             Selection::Namespace(PropertyRead::Uninitialized) => {
                 return Self::Ordinary(CallStep::Complete(BuiltinStep::Error(
                     ErrorKind::Reference,
@@ -43,8 +44,9 @@ impl Read {
             Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => {
                 Get::from_descriptor(desc)
             }
-            Selection::Proxy(owner) | Selection::Indexed(owner, _) => {
-                return Self::Get(owner, receiver);
+            Selection::Proxy(owner) => return Self::Proxy(Operation::Get(owner, receiver)),
+            Selection::Indexed(owner, Index::At(index)) => {
+                return Self::Indexed(Operation::Get(owner, receiver), index);
             }
         };
         Self::Ordinary(match get {
@@ -63,8 +65,9 @@ impl Read {
             Selection::Absent | Selection::Indexed(_, Index::Invalid) => false,
             Selection::Own(_) => true,
             Selection::Namespace(property) => property.is_present(),
-            Selection::Proxy(owner) | Selection::Indexed(owner, Index::At(_)) => {
-                return Self::Has(owner);
+            Selection::Proxy(owner) => return Self::Proxy(Operation::Has(owner)),
+            Selection::Indexed(owner, Index::At(index)) => {
+                return Self::Indexed(Operation::Has(owner), index);
             }
         };
         Self::Ordinary(CallStep::Complete(BuiltinStep::Return(Value::Boolean(
@@ -76,24 +79,16 @@ impl Read {
     where
         H: HeapHost,
     {
-        let name = match key {
-            PropertyKey::String(id) => Value::String(id),
-            PropertyKey::Symbol(id) => Value::Symbol(id),
-        };
         match self {
             Self::Ordinary(step) => Ok(step),
-            Self::Get(owner, receiver) => reflect(
-                heap,
-                ReflectMethod::Get,
-                Arguments::Three([Value::Object(owner), name, receiver]),
-                (),
-            ),
-            Self::Has(owner) => reflect(
-                heap,
-                ReflectMethod::Has,
-                Arguments::Two([Value::Object(owner), name]),
-                (),
-            ),
+            Self::Indexed(operation, index) => operation.indexed(heap, index),
+            Self::Proxy(operation) => {
+                let name = match key {
+                    PropertyKey::String(id) => Value::String(id),
+                    PropertyKey::Symbol(id) => Value::Symbol(id),
+                };
+                operation.request(heap, name)
+            }
         }
     }
 
@@ -107,19 +102,58 @@ impl Read {
     where
         H: HeapHost,
     {
-        if let Self::Ordinary(step) = self {
-            return Ok(step);
-        }
+        let operation = match self {
+            Self::Ordinary(step) => return Ok(step),
+            Self::Indexed(operation, index) => return operation.indexed(heap, index),
+            Self::Proxy(operation) => operation,
+        };
         if let Some(id) = heap.find(host, budget, units)? {
-            return self.key(heap, PropertyKey::String(id));
+            return operation.request(heap, Value::String(id));
         }
         pin!(heap.reserve(host, budget, 1, units.len())).await?;
         let mut batch = heap.batch();
         let id = batch.intern(host, budget, units)?;
-        let step = self.key(&batch, PropertyKey::String(id))?;
+        let step = operation.request(&batch, Value::String(id))?;
         budget.check(host)?;
         batch.commit();
         Ok(step)
+    }
+}
+
+enum Operation {
+    Get(ObjectId, Value),
+    Has(ObjectId),
+}
+
+impl Operation {
+    /// The original Reflect method receives a typed array directly.
+    /// Canonical integer indices convert exactly and cannot reach a proxy.
+    fn indexed<H>(self, heap: &Heap<H>, index: usize) -> Result<CallStep<()>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let index = Length::new(index).ok_or(Fault::InvalidState)?;
+        self.request(heap, Value::Number(index.number()))
+    }
+
+    fn request<H>(self, heap: &Heap<H>, name: Value) -> Result<CallStep<()>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self {
+            Self::Get(owner, receiver) => reflect(
+                heap,
+                ReflectMethod::Get,
+                Arguments::Three([Value::Object(owner), name, receiver]),
+                (),
+            ),
+            Self::Has(owner) => reflect(
+                heap,
+                ReflectMethod::Has,
+                Arguments::Two([Value::Object(owner), name]),
+                (),
+            ),
+        }
     }
 }
 
@@ -248,6 +282,29 @@ where
 {
     let selection = access::select(host, budget, heap, target, key)?;
     Read::presence(selection).key(heap, key)
+}
+
+/// Test a key formatted in scratch storage. The batch contains only the
+/// new spelling. Only a scheduled proxy call can expose it to guest code.
+pub fn has_staged<H>(
+    host: &H,
+    budget: &mut Budget,
+    batch: Batch<'_, H>,
+    target: ObjectId,
+    name: StringId,
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let key = PropertyKey::String(name);
+    let read = Read::presence(access::select(host, budget, &batch, target, key)?);
+    let retain = matches!(read, Read::Proxy(_));
+    let step = read.key(&batch, key)?;
+    budget.check(host)?;
+    if retain {
+        batch.commit();
+    }
+    Ok(step)
 }
 
 /// Test presence by UTF-16 spelling. Ordinary hits, misses and invalid
