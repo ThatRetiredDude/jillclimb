@@ -228,3 +228,132 @@ fn reused_finalization_token_and_distinct_registries() {
     assert_eq!(eval(&realm, source), Value::Boolean(true));
     assert!(!run(realm.run_next_job()).unwrap());
 }
+
+fn check_intercepted(source: &str) {
+    for strict in [false, true] {
+        let options = CompileOptions {
+            strict,
+            ..CompileOptions::default()
+        };
+        let program = run(compile(&Local, source, options, &Policy::default())).unwrap();
+        for policy in [Policy::default(), Policy::permissive()] {
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+        }
+    }
+}
+
+/// Entry reads preserve the receiver across a proxy prototype. Both reads
+/// precede key conversion, even if the public Reflect method was replaced.
+#[test]
+fn inherited_entry() {
+    check_intercepted(
+        "
+        let trace='', entry;
+        let key={toString(){trace+='k';return '__proto__'}};
+        let parent=new Proxy({}, {get(t,p,r){
+            if(r!==entry) throw 'receiver';
+            trace+=p;
+            if(p==='0') {t.changed=7;return key}
+            return t.changed;
+        }});
+        entry=Object.create(parent);
+        Reflect.get=null;
+        let o=Object.fromEntries([entry]);
+        let m=new Map([entry]), w=new WeakMap([entry]);
+        trace==='01k0101' && Object.getPrototypeOf(o)===Object.prototype
+            && o.__proto__===7 && m.get(key)===7 && w.get(key)===7
+    ",
+    );
+}
+
+/// A throw from either indexed entry read closes the iterator once.
+/// A second throw during close cannot replace the original reason.
+#[test]
+fn abrupt_entry() {
+    check_intercepted(
+        "
+        function check(stop) {
+            let trace='', reason={}, caught;
+            let entry=new Proxy({}, {get(t,p){
+                trace+=p; if(p===stop)throw reason;
+            }});
+            let seq={
+                next(){return {value:entry}},
+                return(){trace+='r';throw null}
+            };
+            seq[Symbol.iterator]=()=>seq;
+            try {new Map(seq)} catch(e) {caught=e}
+            return caught===reason && trace===(stop==='0'?'0r':'01r');
+        }
+        check('0') && check('1')
+    ",
+    );
+}
+
+/// The prototype trap sees the new collection when retrieving its adder.
+/// Replacing the adder during iterator acquisition cannot affect insertion.
+#[test]
+fn inherited_adder() {
+    check_intercepted(
+        "
+        let trace='', proto, receiver, add=Map.prototype.set;
+        proto=new Proxy({}, {get(t,p,r){trace+=p;receiver=r;return add}});
+        let ctor=new Proxy(function(){}, {get(t,p){trace+=p;return proto}});
+        let seq={};
+        seq[Symbol.iterator]=function(){
+            trace+='i'; add=null;
+            return [[1,2],[3,4]].values();
+        };
+        Reflect.get=null;
+        let m=Reflect.construct(Map,[seq],ctor);
+        trace==='prototypeseti' && receiver===m && Object.getPrototypeOf(m)===proto
+            && Map.prototype.get.call(m,1)===2 && Map.prototype.get.call(m,3)===4
+    ",
+    );
+}
+
+/// An object prototype survives revocation during the trap. Primitive
+/// results require a live constructor realm, including for weak targets.
+#[test]
+fn prototype_revocation() {
+    check_intercepted(
+        "
+        function check(C,args,proto) {
+            let count=0;
+            let pair=Proxy.revocable(function(){}, {get(t,k){
+                if(k!=='prototype') throw 'unexpected';
+                count++; pair.revoke(); return proto;
+            }});
+            try {
+                let x=Reflect.construct(C,args,pair.proxy);
+                return count===1 && proto!==null && Object.getPrototypeOf(x)===proto;
+            } catch(e) {return count===1 && proto===null && e instanceof TypeError}
+        }
+        function both(C,args){return check(C,args,{}) && check(C,args,null)}
+        both(Map,[]) && both(Set,[]) && both(WeakMap,[]) && both(WeakSet,[])
+            && both(WeakRef,[{}]) && both(FinalizationRegistry,[()=>{}])
+    ",
+    );
+}
+
+/// A set-like operand can intercept all three lookups. Size conversion
+/// precedes method reads, including when the size shortcut applies.
+#[test]
+fn set_record_order() {
+    check_intercepted(
+        "
+        let trace='', size=0;
+        let other=Object.create(new Proxy({}, {get(t,p,r){
+            if(r!==other) throw 'receiver';
+            trace+=p;
+            if(p==='size') return {valueOf(){trace+='v';return size}};
+            return function(k){trace+='c';return this===other && k===1};
+        }}));
+        let a=new Set([1]);
+        let short=!a.isSubsetOf(other);
+        size=1;
+        short && a.isSubsetOf(other) && trace==='sizevhaskeyssizevhaskeysc'
+    ",
+    );
+}
