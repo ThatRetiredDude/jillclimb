@@ -6,8 +6,9 @@ use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
-use policy::{Budget, Policy};
-use property::Descriptor;
+use own_properties::{Properties, own_properties};
+use policy::{Budget, Fault, Policy};
+use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -67,6 +68,66 @@ impl Realm {
                 )
                 .unwrap()
         );
+    }
+
+    fn text(&mut self, name: &str) -> Value {
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, name.len())).unwrap();
+        Value::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, name)
+                .unwrap(),
+        )
+    }
+
+    fn read(&mut self, object: ObjectId, key: PropertyKey) -> Value {
+        let property = self
+            .heap
+            .own(&Local, &mut self.budget, object, key)
+            .unwrap()
+            .unwrap();
+        let Kind::Data {
+            value,
+            writable: true,
+        } = property.kind
+        else {
+            panic!()
+        };
+        assert!(property.enumerable && property.configurable);
+        value
+    }
+
+    fn items(&mut self, value: Value) -> Vec<Value> {
+        let Value::Object(array) = value else {
+            panic!()
+        };
+        assert_eq!(
+            self.heap.prototype(array).unwrap(),
+            Some(self.heap.intrinsic(Intrinsic::ArrayPrototype).unwrap())
+        );
+        let ObjectKind::Array {
+            length,
+            writable: true,
+        } = self.heap.kind(array).unwrap()
+        else {
+            panic!()
+        };
+        let mut items = Vec::new();
+        for index in 0..length {
+            let key = self
+                .heap
+                .find_index(&Local, &mut self.budget, index)
+                .unwrap()
+                .unwrap();
+            items.push(self.read(array, PropertyKey::String(key)));
+        }
+        items
+    }
+
+    fn list(&mut self, method: ObjectMethod, object: Value) -> Vec<Value> {
+        let Return(array) = self.call(method, Value::Undefined, &[object]) else {
+            panic!()
+        };
+        self.items(array)
     }
 }
 
@@ -270,4 +331,165 @@ fn alternate_new_target() {
         panic!()
     };
     assert_eq!(realm.heap.kind(boxed).unwrap(), ObjectKind::Number(1.0));
+}
+
+/// Name, symbol and enumerable filters preserve own-key order and exclude
+/// inherited properties. Entries are fresh, ordinary pairs.
+#[test]
+fn ordered_own_properties() {
+    let mut realm = Realm::new();
+    let parent = realm.object(Value::Null);
+    realm.put(parent, "inherited", Value::Null);
+    let object = realm.object(Value::Object(parent));
+    let target = Value::Object(object);
+    let first = realm.text("4294967295");
+    let two = realm.text("2");
+    let seven = realm.text("7");
+    realm.put(object, "4294967295", Value::Null);
+    realm.put(object, "7", Value::Number(77.0));
+    realm.put(object, "2", Value::Boolean(false));
+    let symbol = realm.heap.well_known(WellKnownSymbol::Iterator).unwrap();
+    let hidden = realm.text("hidden");
+    let Value::String(name) = hidden else {
+        panic!()
+    };
+    for key in [PropertyKey::Symbol(symbol), PropertyKey::String(name)] {
+        assert!(
+            realm
+                .heap
+                .define(
+                    &Local,
+                    &mut realm.budget,
+                    object,
+                    key,
+                    property::Partial::value(Value::Null)
+                )
+                .unwrap()
+        );
+    }
+    let keys = [two, seven, first];
+    let values = [Value::Boolean(false), Value::Number(77.0), Value::Null];
+    assert_eq!(realm.list(ObjectMethod::Keys, target), keys);
+    assert_eq!(realm.list(ObjectMethod::Values, target), values);
+    assert_eq!(
+        realm.list(ObjectMethod::GetOwnPropertyNames, target),
+        [two, seven, first, hidden]
+    );
+    assert_eq!(
+        realm.list(ObjectMethod::GetOwnPropertySymbols, target),
+        [Value::Symbol(symbol)]
+    );
+    let entries = realm.list(ObjectMethod::Entries, target);
+    assert_eq!(entries.len(), keys.len());
+    for (pair, (key, value)) in entries.into_iter().zip(keys.into_iter().zip(values)) {
+        assert_eq!(realm.items(pair), [key, value]);
+    }
+    let Return(array) = ready(own_properties(
+        &Local,
+        &mut realm.budget,
+        &mut realm.heap,
+        target,
+        Properties::AllKeys,
+    ))
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        realm.items(array),
+        [two, seven, first, hidden, Value::Symbol(symbol)]
+    );
+}
+
+/// String wrappers enumerate individual UTF-16 units, including lone
+/// surrogates. Their non-enumerable length only appears among all names.
+#[test]
+fn primitive_enumeration() {
+    let mut realm = Realm::new();
+    let units = [0xd800, 0xd83d, 0xde00];
+    ready(
+        realm
+            .heap
+            .reserve(&Local, &mut realm.budget, 1, units.len()),
+    )
+    .unwrap();
+    let text = Value::String(
+        realm
+            .heap
+            .intern(&Local, &mut realm.budget, &units)
+            .unwrap(),
+    );
+    assert_eq!(
+        realm.list(ObjectMethod::GetOwnPropertyNames, text),
+        ["0", "1", "2", "length"].map(|name| realm.text(name))
+    );
+    let values = realm.list(ObjectMethod::Values, text);
+    assert_eq!(values.len(), units.len());
+    for (value, unit) in values.into_iter().zip(units) {
+        let Value::String(id) = value else { panic!() };
+        assert_eq!(realm.heap.string(id).unwrap(), [unit]);
+    }
+    assert!(
+        realm
+            .list(ObjectMethod::Keys, Value::Number(1.0))
+            .is_empty()
+    );
+    assert_eq!(
+        realm.call(ObjectMethod::Keys, Value::Undefined, &[Value::Null]),
+        TYPE_ERROR
+    );
+}
+
+/// Descriptor listing uses own data properties for __proto__ and preserves
+/// callable getters without invoking them. An unsupported call rolls back.
+#[test]
+fn enumerate_accessor() {
+    let mut realm = Realm::new();
+    let object = realm.object(Value::Null);
+    realm.put(object, "first", Value::Null);
+    let target = Value::Object(object);
+    let getter = Value::Object(realm.heap.intrinsic(Intrinsic::Object).unwrap());
+    let name = realm.text("__proto__");
+    assert_eq!(
+        realm.call(ObjectMethod::DefineGetter, target, &[name, getter]),
+        Return(Value::Undefined)
+    );
+    assert_eq!(
+        realm.list(ObjectMethod::Keys, target),
+        [realm.text("first"), name]
+    );
+    let Return(Value::Object(descriptors)) = realm.call(
+        ObjectMethod::GetOwnPropertyDescriptors,
+        Value::Null,
+        &[target],
+    ) else {
+        panic!()
+    };
+    assert_eq!(
+        realm.heap.prototype(descriptors).unwrap(),
+        Some(realm.heap.intrinsic(Intrinsic::ObjectPrototype).unwrap())
+    );
+    let Value::String(key) = name else { panic!() };
+    let Value::Object(descriptor) = realm.read(descriptors, PropertyKey::String(key)) else {
+        panic!()
+    };
+    let Value::String(get) = realm.text("get") else {
+        panic!()
+    };
+    assert_eq!(realm.read(descriptor, PropertyKey::String(get)), getter);
+
+    let marker = realm.object(Value::Null);
+    assert!(matches!(
+        ready(own_properties(
+            &Local,
+            &mut realm.budget,
+            &mut realm.heap,
+            target,
+            Properties::Entries
+        )),
+        Err(Fault::Unsupported)
+    ));
+    assert_eq!(
+        realm.object(Value::Null).index(),
+        marker.index().checked_add(1).unwrap()
+    );
 }

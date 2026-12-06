@@ -10,6 +10,7 @@ use coerce::to_property_key;
 use descriptor_value::Definition;
 use heap::{Heap, HeapHost, Integrity, ObjectKind};
 use intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
+use own_properties::{Properties, own_properties};
 use policy::{Budget, Fault, Resource};
 use property::{Change, Kind, Partial};
 use to_object::{get_prototype_from_constructor, to_object};
@@ -139,18 +140,35 @@ where
             pin!(legacy_accessor(host, budget, heap, method, call)).await
         }
         ObjectMethod::ToString => pin!(object_string(host, budget, heap, call.receiver)).await,
-        // TODO(anp) support own-key snapshots and resumable guest operations.
+        ObjectMethod::GetOwnPropertyNames => {
+            pin!(own_properties(host, budget, heap, arg, Properties::Names)).await
+        }
+        ObjectMethod::GetOwnPropertySymbols => {
+            pin!(own_properties(host, budget, heap, arg, Properties::Symbols)).await
+        }
+        ObjectMethod::GetOwnPropertyDescriptors => {
+            pin!(own_properties(
+                host,
+                budget,
+                heap,
+                arg,
+                Properties::Descriptors
+            ))
+            .await
+        }
+        ObjectMethod::Keys => pin!(own_properties(host, budget, heap, arg, Properties::Keys)).await,
+        ObjectMethod::Entries => {
+            pin!(own_properties(host, budget, heap, arg, Properties::Entries)).await
+        }
+        ObjectMethod::Values => {
+            pin!(own_properties(host, budget, heap, arg, Properties::Values)).await
+        }
+        // TODO(anp) support multi-property mutations and resumable guest operations.
         ObjectMethod::Assign
         | ObjectMethod::DefineProperties
-        | ObjectMethod::Entries
         | ObjectMethod::FromEntries
-        | ObjectMethod::GetOwnPropertyDescriptors
-        | ObjectMethod::GetOwnPropertyNames
-        | ObjectMethod::GetOwnPropertySymbols
         | ObjectMethod::GroupBy
-        | ObjectMethod::Keys
-        | ObjectMethod::ToLocaleString
-        | ObjectMethod::Values => Err(Fault::Unsupported),
+        | ObjectMethod::ToLocaleString => Err(Fault::Unsupported),
     }
 }
 
@@ -227,22 +245,22 @@ where
         method,
         ObjectMethod::HasOwn | ObjectMethod::GetOwnPropertyDescriptor
     ) {
-        let Some(object) = to_object(host, budget, heap, call.arg(0)).await? else {
+        let Some(object) = pin!(to_object(host, budget, heap, call.arg(0))).await? else {
             return Ok(TYPE_ERROR);
         };
         (
             object,
-            to_property_key(host, budget, heap, call.arg(1)).await?,
+            pin!(to_property_key(host, budget, heap, call.arg(1))).await?,
         )
     } else {
-        let key = to_property_key(host, budget, heap, call.arg(0)).await?;
-        let Some(object) = to_object(host, budget, heap, call.receiver).await? else {
+        let key = pin!(to_property_key(host, budget, heap, call.arg(0))).await?;
+        let Some(object) = pin!(to_object(host, budget, heap, call.receiver)).await? else {
             return Ok(TYPE_ERROR);
         };
         (object, key)
     };
     if method == ObjectMethod::GetOwnPropertyDescriptor {
-        let result = descriptor_value::get_own(host, budget, heap, object, key).await?;
+        let result = pin!(descriptor_value::get_own(host, budget, heap, object, key)).await?;
         return Ok(Return(result));
     }
     let own = heap.own(host, budget, object, key)?;
@@ -264,9 +282,18 @@ where
     let Value::Object(object) = call.arg(0) else {
         return Ok(TYPE_ERROR);
     };
-    let key = to_property_key(host, budget, heap, call.arg(1)).await?;
+    let key = pin!(to_property_key(host, budget, heap, call.arg(1))).await?;
     Ok(
-        match descriptor_value::define(host, budget, heap, object, key, call.arg(2)).await? {
+        match pin!(descriptor_value::define(
+            host,
+            budget,
+            heap,
+            object,
+            key,
+            call.arg(2)
+        ))
+        .await?
+        {
             Definition::Applied => Return(Value::Object(object)),
             Definition::Rejected => TYPE_ERROR,
             Definition::Error(error) => BuiltinStep::Error(error),
