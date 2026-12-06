@@ -2,8 +2,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::thread;
+
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
 
 fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
     let program = run(compile(
@@ -23,10 +27,13 @@ fn check_modes(source: &str) {
             strict,
             ..CompileOptions::default()
         };
-        let program = run(compile(&Local, source, options, &Policy::default())).unwrap();
+        let program = run(compile(&Local, source, options, &Policy::default()))
+            .unwrap_or_else(|error| panic!("{source} failed to compile ({error})"));
         for policy in [Policy::default(), Policy::permissive()] {
             let realm = Realm::new(&Local, &policy);
-            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+            let result = run(realm.execute(&program))
+                .unwrap_or_else(|error| panic!("{source} failed to execute ({error})"));
+            assert_eq!(result, Value::Boolean(true), "{source}");
         }
     }
 }
@@ -149,4 +156,122 @@ fn inherited_typed_references() {
         valid && shadow && invalid && child[1] === undefined && !(1 in child)
     ";
     check_modes(source);
+}
+
+/// Conversion traps receive the same receiver and exact hint as ordinary
+/// methods. A proxy sees the converted symbol or integer spelling once.
+#[test]
+fn intercepted_conversion_and_membership() {
+    check_modes(
+        "
+        const sym = Symbol();
+        let log = '';
+        const source = new Proxy({}, { get(t,k,r) {
+            if (r !== child || k !== Symbol.toPrimitive) throw 10;
+            return function(hint) {
+                if (this !== child) throw 11;
+                log += hint;
+                return hint === 'string' ? sym : 7;
+            }
+        }});
+        const child = Object.create(source);
+        const handler = { has(t,k) {
+            if (this !== handler) throw 12;
+            if (k === sym) { log += 's'; return {}; }
+            if (k === '9007199254740993') { log += 'b'; return 0; }
+            throw 13;
+        }};
+        const target = Object.create(new Proxy({}, handler));
+        Reflect.get = Reflect.has = function() { throw 14; };
+        BigInt.prototype.toString = function() { throw 15; };
+        -child === -7 && child+1 === 8 && (child in target)
+            && !(9007199254740993n in target) && log === 'numberdefaultstringsb'
+    ",
+    );
+}
+
+/// The next conversion method is read after the prior method returns.
+/// An own property installed in between shadows the proxy ancestor.
+#[test]
+fn intercepted_fallback_is_live() {
+    check_modes(
+        "
+        let log = '';
+        const input = Object.create(new Proxy({}, { get(t,k,r) {
+            if (r !== input) throw 1;
+            if (k === Symbol.toPrimitive) { log += 'h'; return null; }
+            if (k !== 'valueOf') throw 2;
+            log += 'v';
+            return function() {
+                if (this !== input) throw 3;
+                log += '1';
+                Object.defineProperty(this, 'toString', {value:function() {
+                    if (this !== input) throw 4;
+                    log += '2';
+                    return '9';
+                }});
+                return this;
+            }
+        }}));
+        +input === 9 && log === 'hv12'
+    ",
+    );
+}
+
+/// The right operand check precedes key conversion. Once conversion
+/// starts, a guest throw takes precedence over a revoked proxy error.
+#[test]
+fn membership_abrupt_order() {
+    check_modes(
+        "
+        let effects = 0, checks = 0;
+        const reason = {};
+        const pair = Proxy.revocable({}, { has(){ throw 1; } });
+        const key = { toString(){ ++effects; pair.revoke(); return 'x'; } };
+        try { key in null; } catch(e) {
+            if (e instanceof TypeError && effects === 0) ++checks;
+        }
+        try { key in pair.proxy; } catch(e) {
+            if (e instanceof TypeError && effects === 1) ++checks;
+        }
+        const bad = { toString(){ ++effects; throw reason; } };
+        try { bad in pair.proxy; } catch(e) {
+            if (e === reason && effects === 2) ++checks;
+        }
+        const target = Object.defineProperty({}, 'x', {value:undefined});
+        const hidden = new Proxy(target, {has(){ return false; }});
+        try { 'x' in hidden; } catch(e) { if (e instanceof TypeError) ++checks; }
+        checks === 4
+    ",
+    );
+}
+
+/// Recursive membership traps use guest frames. A restricted realm cannot
+/// catch exhaustion when it executes the same verified program.
+#[test]
+fn recursive_membership_trap() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = "
+            let remaining = 240;
+            const p = new Proxy({}, {has(t, k) {
+                return --remaining === 0 || (k in p);
+            }});
+            try { ('key' in p) && remaining === 0; } catch (e) { false; }
+        ";
+            let mut policy = Policy::permissive();
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+            policy.set(Resource::Frames, Limit::Finite(64));
+            let realm = Realm::new(&Local, &policy);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
