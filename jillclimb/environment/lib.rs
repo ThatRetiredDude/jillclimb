@@ -8,7 +8,7 @@ use core::num::NonZeroU32;
 use core::pin::pin;
 
 use heap_storage::Storage;
-use policy::{Budget, Fault, Host, Resource};
+use policy::{Budget, Capability, Fault, Host, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ExportId, ObjectId, ParameterId, PrivateId, RealmId, StringId, Value};
 
@@ -94,6 +94,16 @@ impl<H: EnvironmentHost> Environments<H> {
         self.slots = slots;
         memory.keep();
         Ok(())
+    }
+
+    /// Check the executing host's grant before allocating a child realm
+    /// and again when the newly staged state is ready to publish.
+    pub fn authorize_secondary(host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>> {
+        budget.check(host)?;
+        if !host.allow_secondary_realms() {
+            return Err(Fault::MissingCapability(Capability::SecondaryRealms));
+        }
+        budget.check(host)
     }
 
     /// Link a fresh global scope with an unpublished table of intrinsics.
@@ -324,7 +334,13 @@ impl<H: EnvironmentHost> Environments<H> {
             kind,
             head: None,
         }))?;
-        budget.check(host)?;
+        if outer.is_none() {
+            // The last host storage view can revoke permission. Both
+            // the scope and the intrinsic table are still unpublished.
+            Self::authorize_secondary(host, budget)?;
+        } else {
+            budget.check(host)?;
+        }
         self.len = len;
         Ok(EnvironmentId(index.get()))
     }

@@ -34,6 +34,10 @@ impl Host for Local {
     fn cancelled(&self) -> bool {
         false
     }
+
+    fn allow_secondary_realms(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
 }
 
 impl bytecode::PatternHost for Local {

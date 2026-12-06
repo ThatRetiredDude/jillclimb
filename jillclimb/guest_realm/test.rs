@@ -4,12 +4,36 @@
 
 use std::cell::Cell;
 use std::collections::TryReserveError;
+use std::rc::Rc;
 
 use host::{Local, run};
 use jillclimb::{
     Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, Policy, Realm, RealmSetup, Value, compile,
 };
+
+macro_rules! storage {
+    (EnvironmentBuffer, environment_buffer, $element:ty) => {
+        type EnvironmentBuffer = ScopeSlots;
+
+        async fn environment_buffer(&self, count: usize) -> Result<ScopeSlots, Self::Error> {
+            // Capacity checks run before the next authorization. Revoke
+            // on a write to the admitted buffer, never on these first views.
+            if let Some(grant) = &self.revoke
+                && matches!(grant.get(), Grant::Observed)
+            {
+                grant.set(Grant::Reserved);
+            }
+            Ok(ScopeSlots {
+                rows: host::storage(count)?,
+                revoke: self.revoke.clone(),
+            })
+        }
+    };
+    ($buffer:ident, $request:ident, $element:ty) => {
+        host::implement_storage!($buffer, $request, $element);
+    };
+}
 
 const CREATE: HostBinding = HostBinding::Function {
     arity: 0,
@@ -34,6 +58,7 @@ const GROUP: RealmSetup = RealmSetup::new(
 struct Services {
     children: Cell<bool>,
     scripts: Cell<bool>,
+    revoke: Option<Rc<Cell<Grant>>>,
 }
 
 impl Services {
@@ -41,6 +66,7 @@ impl Services {
         Self {
             children: Cell::new(true),
             scripts: Cell::new(true),
+            revoke: None,
         }
     }
 }
@@ -53,6 +79,13 @@ impl Host for Services {
     }
 
     fn allow_secondary_realms(&self) -> bool {
+        if let Some(grant) = &self.revoke {
+            match grant.get() {
+                Grant::Reserved => grant.set(Grant::Observed),
+                Grant::Denied => return false,
+                Grant::Observed => {}
+            }
+        }
         self.children.get()
     }
 
@@ -61,7 +94,36 @@ impl Host for Services {
     }
 }
 
-host::implement_storage!(Services);
+#[derive(Clone, Copy)]
+enum Grant {
+    Reserved,
+    Observed,
+    Denied,
+}
+
+struct ScopeSlots {
+    rows: Vec<jillclimb::EnvironmentSlot>,
+    revoke: Option<Rc<Cell<Grant>>>,
+}
+
+impl AsRef<[jillclimb::EnvironmentSlot]> for ScopeSlots {
+    fn as_ref(&self) -> &[jillclimb::EnvironmentSlot] {
+        &self.rows
+    }
+}
+
+impl AsMut<[jillclimb::EnvironmentSlot]> for ScopeSlots {
+    fn as_mut(&mut self) -> &mut [jillclimb::EnvironmentSlot] {
+        if let Some(grant) = &self.revoke
+            && matches!(grant.get(), Grant::Observed)
+        {
+            grant.set(Grant::Denied);
+        }
+        &mut self.rows
+    }
+}
+
+host::implement_storage!(Services => storage);
 
 impl ExtensionHost for Services {
     async fn extension(
@@ -228,6 +290,27 @@ fn explicit_authority() {
                 Capability::SecondaryRealms
             )))
         ));
+    }
+}
+
+/// A fresh grant is required after staging the scope in host storage.
+/// Guest exception handlers cannot override revocation at publication.
+#[test]
+fn revocation_on_the_final_environment_view() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let grant = Rc::new(Cell::new(Grant::Reserved));
+        let host = Services {
+            revoke: Some(Rc::clone(&grant)),
+            ..Services::enabled()
+        };
+        let realm = fresh(&host, &policy);
+        assert!(matches!(
+            execute(&realm, "try { child() } catch(e) { 42 }"),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::SecondaryRealms
+            )))
+        ));
+        assert!(matches!(grant.get(), Grant::Denied));
     }
 }
 

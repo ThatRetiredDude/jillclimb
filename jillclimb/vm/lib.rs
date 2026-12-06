@@ -920,7 +920,7 @@ impl<H: Runtime> State<H> {
         // Reconcile it with the decoded tables before publishing anything.
         let secondary = input.flag()?;
         if secondary {
-            guest_realm::authorize(host, &mut self.budget)?;
+            Environments::authorize_secondary(host, &mut self.budget)?;
         }
         pin!(self.restore_heap(host, &mut input)).await?;
         if secondary != self.heap.as_ref().is_some_and(Heap::has_secondary) {
@@ -935,7 +935,7 @@ impl<H: Runtime> State<H> {
         input.finish()?;
         if secondary {
             // Host storage and the reader's EOF check may revoke a grant.
-            guest_realm::authorize(host, &mut self.budget)?;
+            Environments::authorize_secondary(host, &mut self.budget)?;
         }
         Ok(())
     }
