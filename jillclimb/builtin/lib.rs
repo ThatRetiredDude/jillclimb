@@ -54,6 +54,7 @@ enum Next {
     Disposable(disposable_builtin::Resume),
     Error(error_builtin::Resume),
     HasInstance(instanceof::Resume),
+    Intl(intl_builtin::Resume),
     Iterator(iterator_builtin::Resume),
     Locale(locale_builtin::Resume),
     Math(math_builtin::Resume),
@@ -188,6 +189,9 @@ where
     if let Builtin::String(method) = builtin {
         return invoke!(String, string_call::begin(host, budget, heap, method, call));
     }
+    if let Builtin::Intl(method) = builtin {
+        return invoke!(Intl, intl_builtin::begin(host, budget, heap, method, call));
+    }
     if let Builtin::Locale(method) = builtin {
         return invoke!(
             Locale,
@@ -297,6 +301,10 @@ where
             Boolean,
             boolean_builtin::resume(host, budget, heap, next, result)
         ),
+        Next::Intl(next) => invoke!(
+            Intl,
+            intl_builtin::resume(host, budget, heap, next, call, result)
+        ),
         Next::Locale(next) => invoke!(
             Locale,
             locale_builtin::resume(host, budget, heap, next, result)
@@ -374,9 +382,6 @@ where
 {
     // Pin mutually exclusive handler futures in place. In unoptimized builds
     // IntoFuture temporaries would otherwise reserve stack space for every arm.
-    if let Builtin::Intl(method) = builtin {
-        return pin!(intl_builtin::call(host, budget, heap, method, call)).await;
-    }
     if let Builtin::Json(method) = builtin {
         return pin!(json_builtin::call(host, budget, heap, method, call)).await;
     }

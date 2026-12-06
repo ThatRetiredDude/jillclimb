@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
 
 /// Nested native conversions retain the original arguments. Both realms
 /// look up the same registry key and evaluate the search offset last.
@@ -88,12 +90,85 @@ fn constructor_getters() {
         const wrapper = Reflect.construct(Boolean, [1], C);
         log === "lb" && Reflect.get(locale, "language") === "de"
           && Reflect.get(locale, "hourCycle") === "h12"
+          && locale.language === "de" && locale.hourCycle === "h12"
           && Object.getPrototypeOf(wrapper) === prototype
           && Boolean.prototype.valueOf.call(wrapper)
     "#;
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// A derived Segmenter reads its prototype before locales, options,
+/// input and index. An index inside a surrogate pair names the whole segment.
+#[test]
+fn segmenter_callbacks() {
+    let policy = Policy::default();
+    let source = r#"
+        let effects = "";
+        const target = Object.bind(null);
+        const proto = Object.create(Intl.Segmenter.prototype);
+        Object.defineProperty(target, "prototype", {
+            get() { effects += "P"; return proto; }
+        });
+        const locales = {
+            get length() { effects += "L"; return 1; },
+            get 0() { effects += "T"; return { toString() { effects += "t"; return "en"; } }; }
+        };
+        const opts = {
+            get localeMatcher() { effects += "M"; return "lookup"; },
+            get granularity() { return { toString() { effects += "G"; return "grapheme"; } }; }
+        };
+        const instance = Reflect.construct(Intl.Segmenter, [locales, opts], target);
+        const segments = instance.segment({ toString() { effects += "S"; return "a🌷"; } });
+        const hit = segments.containing({ valueOf() { effects += "I"; return 2; } });
+        const reason = {};
+        let caught;
+        try { segments.containing({ valueOf() { throw reason; } }); }
+        catch (e) { caught = e; }
+        effects === "PLTtMGSI" && caught === reason && Object.getPrototypeOf(instance) === proto &&
+            hit.segment === "🌷" && hit.input === "a🌷" && hit.index === 1 &&
+            segments.containing(0).segment === "a"
+    "#;
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for policy in [policy, Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Nested index conversions consume metered guest frames. A guest catch
+/// cannot turn exhaustion into a normal result.
+#[test]
+fn nested_indices() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = r#"
+                const ranges = new Intl.Segmenter().segment("ab");
+                function index(n) {
+                    if (!n) return 1;
+                    return ranges.containing({ valueOf() { return index(n - 1); } }).index;
+                }
+                try { index(64) === 1; } catch (e) { false; }
+            "#;
+            let policy = Policy::default();
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            for policy in [policy, Policy::permissive()] {
+                let realm = Realm::new(&Local, &policy);
+                assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+            }
+            let mut limited = Policy::permissive();
+            limited.set(Resource::Frames, Limit::Finite(24));
+            let realm = Realm::new(&Local, &limited);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 /// setUTCMonth captures the previous time before converting the month.
