@@ -28,6 +28,8 @@ pub enum Op {
     Text(Value),
     Number(Value),
     Flags(ObjectId),
+    /// Read observable flags without interning primitive spellings.
+    FlagsText(ObjectId),
     LastIndex(ObjectId),
     LastLength(ObjectId),
     SetIndex(ObjectId, Value),
@@ -51,7 +53,7 @@ pub struct Resume(After);
 #[derive(Clone, Copy, Debug)]
 enum After {
     Get(Conversion),
-    Flags(regexp_get::Resume),
+    Flags(Conversion, regexp_get::Resume),
     Number(Conversion, primitive::Resume),
     Text(Conversion, text_primitive::Resume),
     Set,
@@ -159,9 +161,14 @@ where
         Op::Number(value) => {
             return pin!(Conversion::Number.begin(host, budget, heap, value)).await;
         }
-        Op::Flags(id) => {
+        Op::Flags(id) | Op::FlagsText(id) => {
+            let how = if matches!(op, Op::FlagsText(_)) {
+                Conversion::Text
+            } else {
+                Conversion::String
+            };
             let step = pin!(regexp_get::begin_flags(host, budget, heap, id)).await?;
-            return pin!(flags(host, budget, heap, step)).await;
+            return pin!(flags(host, budget, heap, how, step)).await;
         }
         Op::SetIndex(id, value) => return pin!(assign(host, budget, heap, id, value)).await,
         Op::LastIndex(id) => (id, last.as_slice(), Conversion::Raw),
@@ -215,9 +222,9 @@ where
     heap.check_value(value)?;
     match resume.0 {
         After::Get(how) => pin!(how.begin(host, budget, heap, value)).await,
-        After::Flags(after) => {
+        After::Flags(how, after) => {
             let step = pin!(regexp_get::resume(host, budget, heap, after, Ok(value))).await?;
-            pin!(flags(host, budget, heap, step)).await
+            pin!(flags(host, budget, heap, how, step)).await
         }
         After::Text(how, after) => {
             let step = pin!(text_primitive::resume(host, budget, heap, after, Ok(value)))
@@ -239,15 +246,16 @@ async fn flags<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    how: Conversion,
     step: CallStep<regexp_get::Resume>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let CallStep::Complete(BuiltinStep::Return(raw)) = step else {
-        return Ok(step.map_resume(|state| Resume(After::Flags(state))));
+        return Ok(step.map_resume(|state| Resume(After::Flags(how, state))));
     };
-    pin!(Conversion::String.begin(host, budget, heap, raw)).await
+    pin!(how.begin(host, budget, heap, raw)).await
 }
 
 async fn assign<H>(

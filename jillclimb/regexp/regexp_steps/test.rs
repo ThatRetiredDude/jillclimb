@@ -418,3 +418,47 @@ fn advance_after_empty_match() {
         CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
     ));
 }
+/// Effectful flags can remain inline through both a getter and an
+/// object conversion. The ordinary flags operation still yields a string.
+#[test]
+fn temporary_flags() {
+    let mut r = Realm::new();
+    let fun = r.heap.intrinsic(Intrinsic::String).unwrap();
+    let id = r.object(None);
+    let obj = r.object(None);
+    let key = r.key("flags");
+    r.define(
+        id,
+        key,
+        Kind::Accessor {
+            get: Some(fun),
+            set: None,
+        },
+    );
+    let key = PropertyKey::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    r.define(
+        obj,
+        key,
+        Kind::Data {
+            value: Value::Object(fun),
+            writable: true,
+        },
+    );
+    let hint = Value::String(r.heap.intern_str(&Local, &mut r.budget, "string").unwrap());
+    let before = r.heap.slot_count().unwrap();
+    let number = Value::Number(73_511.25);
+    let get = called(r.start(Op::FlagsText(id)), fun, id, &[]);
+    let convert = called(r.send(get, Value::Object(obj)), fun, obj, &[hint]);
+    assert_eq!(returned(r.send(convert, number)), number);
+    assert_eq!(r.heap.slot_count().unwrap(), before);
+    let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::Match).unwrap());
+    assert!(matches!(
+        r.send(convert, symbol),
+        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+    ));
+    let get = called(r.start(Op::Flags(id)), fun, id, &[]);
+    let Value::String(value) = returned(r.send(get, number)) else {
+        panic!()
+    };
+    assert_eq!(r.heap.string(value).unwrap(), b"73511.25".map(u16::from));
+}
