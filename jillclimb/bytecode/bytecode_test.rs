@@ -1323,6 +1323,14 @@ fn body_entry() {
         [jump(3), enter, ret],
         [enter, jump(1), ret],
         [handler, enter, ret],
+        [
+            enter,
+            Instruction::Arguments {
+                dst: src,
+                mapped: false,
+            },
+            ret,
+        ],
     ] {
         assert!(verify_regions(options, &[ret], &body).is_err());
     }
@@ -1416,4 +1424,193 @@ fn resource_cleanup() {
         object: src,
     };
     assert!(verify_regions(module, &[cursor, error, ret], &[]).is_err());
+}
+
+/// Neither a forged lexical name nor the saved reference itself can pass
+/// to ordinary value operands. Only the creating instruction names a binding.
+#[test]
+fn saved_names() {
+    let dst = Register(0);
+    let reference = Cursor(0);
+    let resolve = |name| Instruction::ResolveName {
+        dst: reference,
+        name,
+    };
+    let get = Instruction::GetResolved { dst, reference };
+    let put = |strict| Instruction::PutResolved {
+        reference,
+        value: dst,
+        strict,
+    };
+    let ret = Instruction::Return { src: dst };
+    let strict = CompileOptions {
+        strict: true,
+        ..CompileOptions::default()
+    };
+    let code = [resolve(ConstantId(0)), get, put(true), ret];
+    let program = verify_regions(strict, &code, &[]).unwrap();
+    for (index, op) in (0..).zip(code) {
+        assert_eq!(program.instruction(Target(index)), Some(op));
+    }
+    for invalid in [
+        resolve(ConstantId(1)),
+        put(false),
+        Instruction::GetResolved {
+            dst: Register(3),
+            reference,
+        },
+        Instruction::PutResolved {
+            value: Register(3),
+            reference,
+            strict: true,
+        },
+        Instruction::Return { src: Register(3) },
+        Instruction::ResolveName {
+            dst: Cursor(4),
+            name: ConstantId(0),
+        },
+    ] {
+        assert!(verify_regions(strict, &[code[0], invalid, ret], &[]).is_err());
+    }
+}
+
+fn field_class(
+    body: &[Instruction],
+    initializer: Function,
+) -> Result<Program<Vec<u8>>, Fault<TryReserveError>> {
+    let src = Register(0);
+    let ret = Instruction::Return { src };
+    let count = u32::try_from(body.len()).unwrap();
+    let layout = Layout {
+        registers: 1,
+        constants: 1,
+        instructions: 3 + count,
+    };
+    let sections = Sections {
+        functions: 2,
+        ..Sections::default()
+    };
+    let mut budget = Budget::new(&Policy::default());
+    let (mut code, mut guard) = ready(Builder::with_sections(
+        &Storage,
+        &mut budget,
+        "",
+        CompileOptions::default(),
+        layout,
+        sections,
+    ))?;
+    code.constant(Constant::String(Text { start: 0, len: 0 }))
+        .unwrap();
+    code.function(Function {
+        entry: Target(2),
+        kind: FunctionKind::Class,
+        strict: true,
+        ..initializer
+    })
+    .unwrap();
+    let function = code
+        .function(Function {
+            entry: Target(2 + count),
+            ..initializer
+        })
+        .unwrap();
+    code.emit(Instruction::AddField {
+        class: src,
+        key: src,
+        function,
+    })
+    .unwrap();
+    code.emit(ret).unwrap();
+    for &op in body {
+        code.emit(op).unwrap();
+    }
+    code.emit(ret).unwrap();
+    code.finish(&Storage, &mut guard)
+}
+
+/// Captured public field initializers have strict, anonymous zero-arity
+/// metadata. A constructor must invoke the prefix once and in order.
+#[test]
+fn field_initializers() {
+    let init = Function {
+        entry: Target(0),
+        kind: FunctionKind::Initializer,
+        strict: true,
+        length: 0,
+        registers: 1,
+        name: None,
+        source_start: 0,
+        source_end: 0,
+    };
+    assert!(FunctionKind::Normal.is_constructor());
+    assert!(FunctionKind::Class.is_constructor());
+    assert!(!init.kind.is_constructor());
+    assert!(!FunctionKind::Generator.is_constructor());
+    let ret = Instruction::Return { src: Register(0) };
+    let run = |index| Instruction::RunField { index };
+    let declaration = Instruction::Declare {
+        kind: Declaration::Var,
+        name: ConstantId(0),
+    };
+    let body = [run(0), run(1), declaration, ret];
+    let valid = field_class(&body, init).unwrap();
+    assert_eq!(valid.instruction(Target(3)), Some(run(1)));
+    for bad in [
+        Function {
+            kind: FunctionKind::Normal,
+            ..init
+        },
+        Function {
+            strict: false,
+            ..init
+        },
+        Function { length: 1, ..init },
+        Function {
+            name: Some(ConstantId(0)),
+            ..init
+        },
+    ] {
+        assert!(field_class(&body, bad).is_err());
+    }
+    for bad in [
+        [run(1), run(2), ret],
+        [run(0), run(0), ret],
+        [declaration, run(1), ret],
+        [run(0), Instruction::Jump { target: Target(2) }, ret],
+    ] {
+        assert!(field_class(&bad, init).is_err());
+    }
+    assert!(verify_regions(CompileOptions::default(), &[run(0), ret], &[]).is_err());
+    assert!(verify_regions(CompileOptions::default(), &[ret], &[run(0), ret]).is_err());
+}
+
+/// An object environment is sloppy-only, and declaration prologues must
+/// address a separate lexical scope instead of the binding object.
+#[test]
+fn with_environments() {
+    let src = Register(0);
+    let enter = Instruction::EnterWith { object: src };
+    let leave = Instruction::LeaveScope;
+    let ret = Instruction::Return { src };
+    let options = CompileOptions::default();
+    let declare = Instruction::Declare {
+        kind: Declaration::Let,
+        name: ConstantId(0),
+    };
+    let code = [enter, Instruction::EnterScope, declare, leave, leave, ret];
+    verify_regions(options, &code, &code).unwrap();
+    assert!(verify_regions(options, &[enter, declare, ret], &[]).is_err());
+    for options in [
+        CompileOptions {
+            strict: true,
+            ..options
+        },
+        CompileOptions {
+            goal: Goal::Module,
+            ..options
+        },
+    ] {
+        assert!(verify_regions(options, &code, &[]).is_err());
+        assert!(verify_regions(options, &[ret], &code).is_err());
+    }
 }

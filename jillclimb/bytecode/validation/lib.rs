@@ -133,6 +133,19 @@ impl Verifier<'_> {
     }
 
     fn advance_prologue(&mut self, instruction: Instruction, index: u32) -> bool {
+        // A base constructor initializes its fields before its parameters.
+        // Keep the declaration prologue open only across this ordered prefix.
+        if let Instruction::RunField { index: field } = instruction {
+            return self.kind == Some(FunctionKind::Class)
+                && index.checked_sub(self.region.start) == Some(field)
+                && (field == 0
+                    || index.checked_sub(1).is_some_and(|previous| {
+                        matches!(
+                            self.instruction(previous),
+                            Some(Instruction::RunField { .. })
+                        )
+                    }));
+        }
         if let Instruction::Declare { kind, .. } = instruction {
             if self.module
                 && self.kind.is_none()
@@ -199,6 +212,25 @@ impl Verifier<'_> {
             }
             Instruction::ForInStart { dst, object } => register(object) && frame.cursor(dst),
             Instruction::ForInNext { dst, enumerator } => register(dst) && frame.cursor(enumerator),
+            Instruction::ResolveName { dst, name } => self.name(name) && frame.cursor(dst),
+            Instruction::GetResolved { dst, reference } => register(dst) && frame.cursor(reference),
+            Instruction::PutResolved {
+                reference,
+                value,
+                strict,
+            } => (!self.strict || strict) && register(value) && frame.cursor(reference),
+            Instruction::EnterWith { object } => !self.strict && register(object),
+            Instruction::AddField {
+                class,
+                key,
+                function,
+            } => {
+                register(class)
+                    && register(key)
+                    && self
+                        .function(function)
+                        .is_some_and(|body| body.kind == FunctionKind::Initializer)
+            }
             Instruction::Unary { dst, src, .. }
             | Instruction::ToString { dst, src }
             | Instruction::Move { dst, src }
@@ -236,9 +268,11 @@ impl Verifier<'_> {
             Instruction::NamedClosure { dst, key, function } => {
                 register(dst)
                     && register(key)
-                    && self
-                        .function(function)
-                        .is_some_and(|body| body.name.is_none() && !body.kind.is_method())
+                    && self.function(function).is_some_and(|body| {
+                        body.name.is_none()
+                            && !body.kind.is_method()
+                            && body.kind != FunctionKind::Initializer
+                    })
             }
             Instruction::EnterBody { .. } => {
                 self.kind.is_some() && self.phases.marker.is_none() && self.phases.enter(index)
@@ -276,7 +310,9 @@ impl Verifier<'_> {
                 let Some(length) = self.arguments.take() else {
                     return false;
                 };
-                register(dst) && (!mapped || (!self.strict && self.var_prefix >= length))
+                register(dst)
+                    && self.phases.marker.is_none()
+                    && (!mapped || (!self.strict && self.var_prefix >= length))
             }
             Instruction::CopyDataProperties { dst, src, count } => {
                 register(dst)
@@ -342,7 +378,10 @@ impl Verifier<'_> {
                 self.name(name) && register(dst)
             }
             // The VM must also enforce the current frame's dynamic scope boundary.
-            Instruction::EnterScope | Instruction::LeaveScope | Instruction::CloneScope => true,
+            Instruction::RunField { .. }
+            | Instruction::EnterScope
+            | Instruction::LeaveScope
+            | Instruction::CloneScope => true,
             _ => false,
         }
     }
@@ -367,7 +406,7 @@ impl Verifier<'_> {
         // Declarations run together on entry and must not be replayed individually.
         !matches!(
             self.instruction(target.0),
-            None | Some(Instruction::Declare { .. })
+            None | Some(Instruction::Declare { .. } | Instruction::RunField { .. })
         )
     }
 }
@@ -487,6 +526,8 @@ where
         let function = Function::decode(slot).ok_or(Fault::InvalidState)?;
         if !valid_span(function, source)
             || (function.kind == FunctionKind::Class && !function.strict)
+            || (function.kind == FunctionKind::Initializer
+                && (!function.strict || function.length != 0 || function.name.is_some()))
             || function.registers == 0
             || function.name.is_some_and(|id| !verifier.name(id))
             || ((options.strict || options.goal == Goal::Module) && !function.strict)
@@ -496,7 +537,9 @@ where
         let work = usize::try_from(function.registers).map_err(|_| Fault::Overflow)?;
         budget.charge(host, Resource::VerifyWork, work)?;
         verifier.region(host, budget, function.entry.0, registers)?;
-        verifier.arguments = (!function.kind.is_arrow()).then_some(function.length);
+        verifier.arguments = (!function.kind.is_arrow()
+            && function.kind != FunctionKind::Initializer)
+            .then_some(function.length);
         verifier.kind = Some(function.kind);
         verifier.strict = function.strict;
         registers = function.registers;

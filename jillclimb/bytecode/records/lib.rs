@@ -223,6 +223,13 @@ records! {
     54 => SuppressedError { dst: Register, error: Register, suppressed: Register },
     // Forward the original iterator result object during synchronous delegation.
     55 => YieldResult { dst: Register, src: Register, returned: Target },
+    // A reference retains the original name and base while the RHS runs.
+    56 => ResolveName { dst: Cursor, name: ConstantId },
+    57 => GetResolved { dst: Register, reference: Cursor },
+    58 => PutResolved { reference: Cursor, value: Register; strict: bool },
+    59 => AddField { class: Register, key: Register, function: FunctionId },
+    60 => RunField { index: u32 },
+    61 => EnterWith { object: Register },
 }
 
 trait Selector: Sized {
@@ -264,7 +271,8 @@ operators!(Condition { Truthy = 0, Falsy = 1, Nullish = 2, NotNullish = 3 });
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Register(pub u32);
 
-/// Private enumeration state, numbered backwards from the end of this frame.
+/// Private state, numbered backwards from the end of this frame. The VM
+/// checks the handle kind when consuming an enumerator or binding reference.
 /// No ordinary register operand or argument window can address its slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Cursor(pub u32);
@@ -351,10 +359,14 @@ impl Encoding for Function {
 operators!(FunctionKind {
     Normal = 0, Method = 1, Arrow = 2, Async = 3, AsyncMethod = 4,
     AsyncArrow = 5, Generator = 6, GeneratorMethod = 7, AsyncGenerator = 8,
-    AsyncGeneratorMethod = 9, Class = 10,
+    AsyncGeneratorMethod = 9, Class = 10, Initializer = 11,
 });
 
 impl FunctionKind {
+    pub const fn is_constructor(self) -> bool {
+        matches!(self, Self::Normal | Self::Class)
+    }
+
     pub const fn is_generator(self) -> bool {
         matches!(
             self,
