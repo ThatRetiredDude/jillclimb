@@ -534,3 +534,77 @@ fn invalid_closure_references() {
         Value::Number(3.0)
     );
 }
+
+/// Both formats retain one private module environment for live closures.
+/// The destination can restrict module creation without resetting usage.
+#[test]
+fn module_captures() {
+    let policy = Policy::default();
+    let globals = run(compile(
+        &Local,
+        "let next, read;",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let options = CompileOptions {
+        goal: jillclimb::Goal::Module,
+        strict: false,
+    };
+    let module = run(compile(
+        &Local,
+        "export let value=41; next=step; read=()=>value; export function step(){return ++value;}",
+        options,
+        &policy,
+    ))
+    .unwrap();
+    let next = run(compile(
+        &Local,
+        "next()",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let read = run(compile(
+        &Local,
+        "read()",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let original = Realm::new(&Local, &policy);
+        run(original.execute(&globals)).unwrap();
+        run(original.execute(&module)).unwrap();
+        let mut output = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut output).unwrap();
+        assert_eq!(checkpoint.budget().used(Resource::Modules), 1);
+        let mut stricter = Policy::permissive();
+        stricter.set(Resource::Modules, Limit::Finite(0));
+        assert!(matches!(
+            run(Realm::restore(
+                &Local,
+                &stricter,
+                &checkpoint,
+                &mut output.input()
+            )),
+            Err(SnapshotError::Fault(Fault::Exhausted(Resource::Modules)))
+        ));
+        stricter.set(Resource::Modules, Limit::Finite(1));
+        let restored = run(Realm::restore(
+            &Local,
+            &stricter,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        assert_eq!(run(restored.execute(&next)).unwrap(), Value::Number(42.0));
+        assert_eq!(run(original.execute(&read)).unwrap(), Value::Number(41.0));
+        assert_eq!(run(original.execute(&next)).unwrap(), Value::Number(42.0));
+        assert_eq!(run(restored.execute(&read)).unwrap(), Value::Number(42.0));
+        assert!(matches!(
+            run(restored.execute(&module)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Modules)))
+        ));
+    }
+}

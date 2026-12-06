@@ -371,6 +371,7 @@ fn restore(
     let result = ready(Programs::read_snapshot(host, &mut budget, &mut decoder));
     assert_eq!(budget.used(Resource::HostOperations), 0);
     if result.is_err() {
+        assert_eq!(budget.used(Resource::Modules), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
     let programs = result?;
@@ -661,4 +662,64 @@ fn cancelled_snapshot() {
         ));
     }
     panic!("never reached the commit point");
+}
+
+/// A module consumes one live entry whether it was copied, adopted or
+/// restored. The guest stream cannot reduce the trusted retained count.
+#[test]
+fn module_count() {
+    let host = Storage::default();
+    let mut policy = Policy::permissive();
+    let mut programs = Programs::new();
+    let mut budget = Budget::new(&policy);
+    let code = module();
+    host.slots.set(Mode::Refuse);
+    let guard = budget
+        .reserve(&host, Resource::MemoryBytes, code.byte_len())
+        .unwrap();
+    assert!(matches!(
+        ready(programs.adopt(&host, code, guard)),
+        Err(Fault::Host(_))
+    ));
+    assert_eq!(budget.used(Resource::Modules), 0);
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    host.slots.set(Mode::Success);
+    ready(programs.retain(&host, &mut budget, &module())).unwrap();
+    let code = module();
+    let guard = budget
+        .reserve(&host, Resource::MemoryBytes, code.byte_len())
+        .unwrap();
+    ready(programs.adopt(&host, code, guard)).unwrap();
+    assert_eq!(budget.used(Resource::Modules), 2);
+    let (atoms, saved) = save(&programs, &budget);
+    host.slots.set(Mode::Refuse);
+    for limit in [0, 1] {
+        policy.set(Resource::Modules, Limit::Finite(limit));
+        assert!(matches!(
+            restore(&host, &atoms, &saved, &policy),
+            Err(SnapshotError::Fault(Fault::Exhausted(Resource::Modules)))
+        ));
+    }
+    host.slots.set(Mode::Success);
+    policy.set(Resource::Modules, Limit::Finite(2));
+    let (mut restored, mut budget) = restore(&host, &atoms, &saved, &policy).unwrap();
+    assert_eq!(budget.used(Resource::Modules), 2);
+    assert!(matches!(
+        ready(restored.retain(&host, &mut budget, &module())),
+        Err(Fault::Exhausted(Resource::Modules))
+    ));
+    let mut wrong = Budget::new(&Policy::permissive());
+    wrong
+        .charge(
+            &host,
+            Resource::MemoryBytes,
+            saved.budget().used(Resource::MemoryBytes),
+        )
+        .unwrap();
+    wrong.charge(&host, Resource::Modules, 1).unwrap();
+    let checkpoint = Checkpoint::from_trusted_parts(&host, &wrong, saved.bytes()).unwrap();
+    assert!(matches!(
+        restore(&host, &atoms, &checkpoint, &policy),
+        Err(SnapshotError::Invalid)
+    ));
 }

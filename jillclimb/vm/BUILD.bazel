@@ -21,6 +21,7 @@ interpreter_library(
         "//jillclimb/job_snapshot",
         "//jillclimb/jobs",
         "//jillclimb/lexical",
+        "//jillclimb/modules",
         "//jillclimb/policy",
         "//jillclimb/programs",
         "//jillclimb/snapshot",

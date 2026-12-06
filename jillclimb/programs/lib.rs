@@ -5,8 +5,9 @@
 
 use core::future::Future;
 use core::mem;
+use core::pin::pin;
 
-use bytecode::{CodeHost, FunctionId, Program};
+use bytecode::{CodeHost, FunctionId, Goal, Program};
 use policy::{Budget, Fault, Host, Reservation, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 
@@ -67,8 +68,13 @@ impl<H: ProgramHost> Programs<H> {
     where
         B: AsRef<[u8]>,
     {
-        let (code, memory) = program.duplicate(host, budget).await?;
-        self.adopt(host, code, memory).await
+        let count = usize::from(program.options().goal == Goal::Module);
+        let mut modules = budget.reserve(host, Resource::Modules, count)?;
+        let (code, mut memory) = pin!(program.duplicate(host, &mut modules)).await?;
+        let id = pin!(self.insert(host, &mut memory, code)).await?;
+        memory.keep();
+        modules.keep();
+        Ok(id)
     }
 
     /// Accept owned code and its exact live charge from compilation in this
@@ -83,6 +89,20 @@ impl<H: ProgramHost> Programs<H> {
         if memory.storage_bytes() != Some(code.byte_len()) {
             return Err(Fault::InvalidState);
         }
+        let count = usize::from(code.options().goal == Goal::Module);
+        let mut modules = memory.reserve(host, Resource::Modules, count)?;
+        let id = pin!(self.insert(host, &mut modules, code)).await?;
+        modules.keep();
+        memory.keep();
+        Ok(id)
+    }
+
+    async fn insert(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        code: Program<H::BytecodeBuffer>,
+    ) -> Result<CodeId, Fault<H::Error>> {
         let id = CodeId(self.count);
         let count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
         let size = usize::try_from(count).map_err(|_| Fault::Overflow)?;
@@ -90,19 +110,17 @@ impl<H: ProgramHost> Programs<H> {
         if size <= self.capacity {
             let storage = self.slots.as_mut().ok_or(Fault::InvalidState)?;
             let target = storage.as_mut().get_mut(index).ok_or(Fault::Capacity)?;
-            memory.charge(host, Resource::Fuel, 1)?;
+            budget.charge(host, Resource::Fuel, 1)?;
             target.0 = Some(code);
             self.count = count;
-            memory.keep();
             return Ok(id);
         }
         let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
         let capacity =
-            memory.growth::<ProgramSlot<H::BytecodeBuffer>, _>(self.capacity, size, bound)?;
-        memory.charge(host, Resource::Fuel, capacity)?;
-        let mut slots = memory
-            .extend_storage(host, capacity, || host.program_buffer(capacity))
-            .await?;
+            budget.growth::<ProgramSlot<H::BytecodeBuffer>, _>(self.capacity, size, bound)?;
+        budget.charge(host, Resource::Fuel, capacity)?;
+        let (mut slots, mut memory) =
+            pin!(budget.storage(host, capacity, || host.program_buffer(capacity))).await?;
         let buffer = slots.as_mut();
         if buffer.len() != capacity {
             return Err(Fault::Capacity);
@@ -163,7 +181,9 @@ impl<H: ProgramHost> Programs<H> {
         let size = usize::try_from(count).map_err(|_| SnapshotError::Invalid)?;
         let capacity = usize::try_from(decoder.u32()?).map_err(|_| SnapshotError::Invalid)?;
         // Growth either fits exactly or doubles an earlier full table.
-        if capacity < size
+        let mut expected = decoder.expected(Resource::Modules);
+        if expected > size
+            || capacity < size
             || (capacity > size && (!capacity.is_multiple_of(2) || capacity >> 1 >= size))
         {
             return Err(SnapshotError::Invalid);
@@ -181,9 +201,9 @@ impl<H: ProgramHost> Programs<H> {
                 .ok_or(SnapshotError::Invalid)?,
         )?;
         decoder.work(capacity)?;
-        let (mut slots, mut memory) = budget
-            .storage(host, capacity, || host.program_buffer(capacity))
-            .await?;
+        let mut modules = budget.reserve(host, Resource::Modules, expected)?;
+        let (mut slots, mut memory) =
+            pin!(modules.storage(host, capacity, || host.program_buffer(capacity))).await?;
         let buffer = slots.as_mut();
         if buffer.len() != capacity {
             return Err(Fault::Capacity.into());
@@ -194,13 +214,20 @@ impl<H: ProgramHost> Programs<H> {
             slot.0 = None;
         }
         for slot in occupied {
-            let (code, guard) = Program::read_snapshot(host, &mut memory, decoder).await?;
+            let (code, guard) = pin!(Program::read_snapshot(host, &mut memory, decoder)).await?;
+            if code.options().goal == Goal::Module {
+                expected = expected.checked_sub(1).ok_or(SnapshotError::Invalid)?;
+            }
             guard.keep();
             memory.reclaim_storage(code.byte_len())?;
             slot.0 = Some(code);
         }
+        if expected != 0 {
+            return Err(SnapshotError::Invalid);
+        }
         memory.check(host)?;
         memory.keep();
+        modules.keep();
         Ok(Self {
             slots: Some(slots),
             count,

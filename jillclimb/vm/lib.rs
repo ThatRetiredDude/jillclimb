@@ -22,6 +22,7 @@ use heap::{Heap, ObjectKind};
 use intrinsic::{Builtin, JsonMethod};
 use jobs::{JobHost, Jobs};
 use lexical::Bindings;
+use modules::Instance;
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use programs::{CodeId, ProgramHost, Programs};
 use snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -313,16 +314,40 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
         program.admit(self.host, &mut state.budget)?;
-        if program.options().goal == Goal::Eval {
-            return Err(Fault::InvalidState.into());
-        }
-        // TODO(anp) Link modules before executing their bodies.
-        if program.options().goal == Goal::Module {
-            return Err(Fault::Unsupported.into());
-        }
         let root = program.borrowed().ok_or(Fault::Capacity)?;
-        let result = pin!(self.drive(state, Entry::Script(&root), &mut lease.dirty)).await;
-        state.finish(self.host, &mut lease.dirty, result)
+        let entry = match root.options().goal {
+            Goal::Eval => return Err(Fault::InvalidState.into()),
+            Goal::Script => Entry::Script(&root),
+            Goal::Module => {
+                modules::standalone(self.host, &mut state.budget, &root)?;
+                let code = pin!(modules::retain(
+                    self.host,
+                    &mut state.budget,
+                    &mut state.programs,
+                    &root
+                ))
+                .await?;
+                lease.dirty = true;
+                let heap = pin!(self.heap(&mut state.budget, &mut state.heap)).await?;
+                let instance = pin!(Instance::instantiate(
+                    self.host,
+                    &mut state.budget,
+                    heap,
+                    &mut state.environments,
+                    &state.programs,
+                    code,
+                ))
+                .await?;
+                Entry::Module(instance)
+            }
+        };
+        let result = pin!(self.drive(state, entry, &mut lease.dirty)).await;
+        let value = state.finish(self.host, &mut lease.dirty, result)?;
+        Ok(if matches!(entry, Entry::Module(_)) {
+            Value::Undefined
+        } else {
+            value
+        })
     }
 
     /// Invoke a function in this realm. All supplied handles must belong to
@@ -392,30 +417,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let memory = root.map_or(0, Program::byte_len);
         let mut code = state.budget.reserve(host, Resource::MemoryBytes, memory)?;
         let mut stack = Stack::new(&mut code);
-        let mut flow = match entry {
-            Entry::Script(program) => {
-                let count =
-                    usize::try_from(program.layout().registers).map_err(|_| Fault::Overflow)?;
-                pin!(stack.push(
-                    host,
-                    Activation::Guest(Cursor::script()),
-                    count,
-                    Arguments::Values(&[])
-                ))
-                .await?;
-                Flow::Run
-            }
-            Entry::Call(target, args) => {
-                let mut calls = stores.calls(host)?;
-                *dirty = true;
-                pin!(calls.start(&mut stack, target, Arguments::Values(args))).await?
-            }
-            Entry::Job => {
-                let mut calls = stores.calls(host)?;
-                *dirty = true;
-                pin!(calls.job(&mut stack)).await?
-            }
-        };
+        let mut flow = pin!(entry.start(host, &mut stack, &mut stores, dirty)).await?;
         loop {
             stack.budget().check(host)?;
             flow = match flow {
@@ -569,8 +571,51 @@ impl<'h, H: Runtime> Realm<'h, H> {
 #[derive(Clone, Copy)]
 enum Entry<'a> {
     Script(&'a Program<&'a [u8]>),
+    Module(Instance),
     Call(Invocation, &'a [Value]),
     Job,
+}
+
+impl Entry<'_> {
+    /// Keep initial frame setup separate from the dispatch loop.
+    async fn start<H>(
+        self,
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        stores: &mut Stores<'_, H>,
+        dirty: &mut bool,
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: Runtime,
+    {
+        let (cursor, registers) = match self {
+            Self::Script(program) => (Cursor::script(), program.layout().registers),
+            Self::Module(instance) => {
+                let cursor = instance.cursor();
+                let registers = current(None, stores.programs, &cursor)?.layout().registers;
+                (cursor, registers)
+            }
+            Self::Call(target, args) => {
+                let mut calls = stores.calls(host)?;
+                *dirty = true;
+                return pin!(calls.start(stack, target, Arguments::Values(args))).await;
+            }
+            Self::Job => {
+                let mut calls = stores.calls(host)?;
+                *dirty = true;
+                return pin!(calls.job(stack)).await;
+            }
+        };
+        let count = usize::try_from(registers).map_err(|_| Fault::Overflow)?;
+        pin!(stack.push(
+            host,
+            Activation::Guest(cursor),
+            count,
+            Arguments::Values(&[])
+        ))
+        .await?;
+        Ok(Flow::Run)
+    }
 }
 
 struct State<H: Runtime> {

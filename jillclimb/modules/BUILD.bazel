@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "modules",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bytecode",
+        "//jillclimb/cursor",
+        "//jillclimb/environment",
+        "//jillclimb/functions",
+        "//jillclimb/heap",
+        "//jillclimb/lexical",
+        "//jillclimb/policy",
+        "//jillclimb/programs",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "modules_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

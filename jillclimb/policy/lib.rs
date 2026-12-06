@@ -594,6 +594,7 @@ impl<E: Error + 'static> Error for Fault<E> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Capability {
     Clock,
+    ModuleLoader,
     Random,
     Extension,
     StringCompilation,
