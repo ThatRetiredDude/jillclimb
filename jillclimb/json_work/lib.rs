@@ -11,11 +11,11 @@ use core::pin::pin;
 
 use heap::{Heap, HeapHost, ObjectKind};
 use json::{Record, Slot};
-use json_output::Part;
+use json_output::{Part, Walk};
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
-pub use json_output::Key;
+pub use json_output::{Children, Key};
 
 /// Storage for JSON parse and serialization records, live only for the duration of the call.
 pub trait JsonHost: HeapHost {
@@ -234,6 +234,26 @@ impl<H: JsonHost> Work<H> {
         Ok(base..self.used)
     }
 
+    /// Recover a suspended serializer without releasing its allocation
+    /// while the enclosing call is still active.
+    pub fn pop_walk(&mut self) -> Result<Walk, Fault<H::Error>> {
+        let end = self.used.checked_sub(1).ok_or(Fault::InvalidState)?;
+        let Entry::Walk(walk) = self.read(end)? else {
+            return Err(Fault::InvalidState);
+        };
+        let parts = walk.options.list.unwrap_or(walk.options.base);
+        if parts < walk.options.base
+            || parts > end
+            || walk
+                .parent
+                .is_some_and(|parent| parent < parts || parent >= end)
+        {
+            return Err(Fault::InvalidState);
+        }
+        self.used = end;
+        Ok(walk)
+    }
+
     pub fn truncate<E>(&mut self, budget: &mut Budget, end: usize) -> Result<(), Fault<E>> {
         if end > self.used {
             return Err(Fault::InvalidState);
@@ -318,6 +338,7 @@ pub enum Entry {
     Key(Key),
     Part(Part),
     Visit(Visit),
+    Walk(Walk),
 }
 
 /// Children link back through their siblings in reverse source order.
@@ -338,13 +359,6 @@ pub struct Visit {
     pub original: Option<usize>,
     pub parent: Option<usize>,
     pub children: Children,
-}
-
-#[derive(Clone, Copy)]
-pub enum Children {
-    None,
-    Array { next: u32, end: u32 },
-    Names { next: usize, end: usize },
 }
 
 /// Both JSON algorithms use the original Object prototype and a fresh

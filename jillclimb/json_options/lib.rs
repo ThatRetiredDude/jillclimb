@@ -78,13 +78,15 @@ where
     H: JsonHost,
 {
     let mut list = None;
+    let mut replacer = None;
     if let Value::Object(array) = call.arg(1) {
         let kind = heap.kind(array)?;
         if kind.is_callable() {
-            // TODO(anp) Run callable replacers during value serialization.
-            return Err(Fault::Unsupported);
-        }
-        if let ObjectKind::Array { length, .. } = kind {
+            if !work.callbacks() {
+                return Err(Fault::Unsupported);
+            }
+            replacer = Some(array);
+        } else if let ObjectKind::Array { length, .. } = kind {
             list = Some(List {
                 array,
                 next: 0,
@@ -222,7 +224,12 @@ where
         };
     };
     let list = list.map(|_| work.end());
-    Ok(Step::Ready(Options { base, list, gap }))
+    Ok(Step::Ready(Options {
+        base,
+        list,
+        replacer,
+        gap,
+    }))
 }
 
 async fn append<H>(

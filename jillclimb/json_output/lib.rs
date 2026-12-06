@@ -4,7 +4,7 @@
 
 use access::Get;
 use coerce::Text;
-use heap::{Heap, HeapHost, OwnKeys, Strings};
+use heap::{Heap, HeapHost, Strings};
 use policy::{Budget, Fault};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -13,7 +13,23 @@ use value::{ObjectId, PropertyKey, StringId, Value};
 pub struct Options {
     pub base: usize,
     pub list: Option<usize>,
+    pub replacer: Option<ObjectId>,
     pub gap: Gap,
+}
+
+/// The current property and format survive intervening guest evaluations.
+#[derive(Clone, Copy)]
+pub struct Walk {
+    pub options: Options,
+    pub parent: Option<usize>,
+    pub member: Member,
+}
+
+#[derive(Clone, Copy)]
+pub enum Member {
+    Root(Value),
+    Element(ObjectId, u32),
+    Property(ObjectId, Key),
 }
 
 /// ECMA-262 specifies an indentation width of at most ten UTF-16 units.
@@ -228,19 +244,19 @@ pub enum Content {
 pub struct Frame {
     pub parent: Option<usize>,
     pub object: ObjectId,
-    pub cursor: Cursor,
+    pub cursor: Children,
     pub populated: bool,
 }
 
 impl Frame {
     pub const fn array(&self) -> bool {
-        matches!(self.cursor, Cursor::Array { .. })
+        matches!(self.cursor, Children::Array { .. })
     }
 }
 
 #[derive(Clone, Copy)]
-pub enum Cursor {
+pub enum Children {
+    None,
     Array { next: u32, end: u32 },
-    Keys(OwnKeys),
-    List(usize),
+    Names { next: usize, end: usize },
 }

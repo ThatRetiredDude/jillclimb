@@ -152,6 +152,29 @@ impl<'a> Driver<'a> {
         assert_eq!(self.text(id), hint);
     }
 
+    fn replaced(&self, active: Active, name: &str, expected: Value) -> ObjectId {
+        let CallStep::Call {
+            callee,
+            receiver: Value::Object(holder),
+            args: Arguments::Two([Value::String(key), value]),
+            ..
+        } = active.step
+        else {
+            panic!("{active:?}")
+        };
+        assert_eq!(callee, self.callback);
+        assert_eq!(self.text(key), name);
+        assert!(value.same_value(expected));
+        holder
+    }
+
+    fn output(&self, active: Active) -> String {
+        let Value::String(id) = active.returned() else {
+            panic!("{active:?}")
+        };
+        self.text(id)
+    }
+
     fn visit(
         &mut self,
         active: Active,
@@ -467,4 +490,181 @@ fn option_conversion_exceptions() {
         BuiltinStep::Error(call::ErrorKind::Type)
     );
     assert_eq!(d.scope.split().1.end(), 0);
+}
+
+/// A root `toJSON` getter and method precede the replacer. Its receiver
+/// retains the original input. Wrapper conversion is last and occurs once.
+#[test]
+fn root_hook_replacer_and_coercion() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut d = Driver::new(&mut budget);
+    let Value::Object(object) = d.parse("{}", false).returned() else {
+        panic!()
+    };
+    let original = Value::Object(object);
+    let function = Value::Object(d.callback);
+    d.getter(object, "toJSON");
+    let wrapper = d.boxed(ObjectKind::Number(8.0));
+    let Value::Object(boxed) = wrapper else {
+        panic!()
+    };
+    d.getter(boxed, "toJSON");
+    let step = d.start(
+        JsonMethod::Stringify,
+        [original, function, Value::Undefined],
+    );
+    let CallStep::Call {
+        callee,
+        receiver,
+        args: Arguments::None,
+        ..
+    } = step.step
+    else {
+        panic!("{step:?}")
+    };
+    assert_eq!(receiver, original);
+    assert_eq!(callee, d.callback);
+    let step = d.reply(step, function);
+    d.conversion(step, original, "");
+    let step = d.reply(step, Value::Number(17.0));
+    let holder = d.replaced(step, "", Value::Number(17.0));
+    assert_ne!(holder, object);
+    let descriptor = d.own(holder, "").unwrap();
+    assert!(descriptor.configurable && descriptor.enumerable);
+    assert!(matches!(descriptor.kind,Kind::Data{value,writable:true} if value==original));
+    let step = d.reply(step, wrapper);
+    d.conversion(step, wrapper, "number");
+    let decimal = Value::String(d.key("12.5"));
+    let step = d.reply(step, decimal);
+    assert_eq!(d.output(step), "12.5");
+    assert_eq!(d.scope.split().1.end(), 0);
+}
+
+/// Names and array lengths are captured once. A later member can become
+/// hidden or missing and still reach the replacer through a live read.
+#[test]
+fn replacer_mutation_keeps_original_keys() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut d = Driver::new(&mut budget);
+    let Value::Object(object) = d.parse(r#"{"a":1,"z":2,"k":3}"#, false).returned() else {
+        panic!()
+    };
+    let input = Value::Object(object);
+    d.getter(object, "a");
+    let step = d.start(
+        JsonMethod::Stringify,
+        [input, Value::Object(d.callback), Value::Undefined],
+    );
+    d.replaced(step, "", input);
+    let step = d.reply(step, input);
+    let CallStep::Call {
+        receiver,
+        args: Arguments::None,
+        ..
+    } = step.step
+    else {
+        panic!("{step:?}")
+    };
+    assert_eq!(receiver, input);
+    let mut hidden = Descriptor::data(Value::Boolean(false));
+    hidden.enumerable = false;
+    d.set(object, "z", hidden);
+    let key = PropertyKey::String(d.key("k"));
+    assert!(
+        d.heap
+            .delete(&Local, d.scope.split().0, object, key)
+            .unwrap()
+    );
+    d.set(object, "added", Descriptor::data(Value::Number(4.0)));
+    let step = d.reply(step, Value::Number(9.0));
+    assert_eq!(d.replaced(step, "a", Value::Number(9.0)), object);
+    let step = d.reply(step, Value::Undefined);
+    assert_eq!(d.replaced(step, "z", Value::Boolean(false)), object);
+    let step = d.reply(step, Value::Boolean(true));
+    assert_eq!(d.replaced(step, "k", Value::Undefined), object);
+    let Value::Object(array) = d.parse("[1,2]", false).returned() else {
+        panic!()
+    };
+    let step = d.reply(step, Value::Object(array));
+    assert_eq!(d.replaced(step, "0", Value::Number(1.0)), array);
+    let key = PropertyKey::String(d.key("1"));
+    assert!(
+        d.heap
+            .delete(&Local, d.scope.split().0, array, key)
+            .unwrap()
+    );
+    d.set(array, "2", Descriptor::data(Value::Number(3.0)));
+    let step = d.reply(step, Value::Undefined);
+    assert_eq!(d.replaced(step, "1", Value::Undefined), array);
+    let step = d.reply(step, Value::Null);
+    assert_eq!(d.output(step), r#"{"z":true,"k":[null,null]}"#);
+}
+
+/// Replacers can remove cycles before the ancestor check. Nested
+/// stringification has independent ancestry and propagates its own throw.
+#[test]
+fn cycles_after_hooks_and_nested_stringify() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut d = Driver::new(&mut budget);
+    let Value::Object(object) = d.parse("{}", false).returned() else {
+        panic!()
+    };
+    let input = Value::Object(object);
+    d.set(object, "cycle", Descriptor::data(input));
+    let args = [input, Value::Object(d.callback), Value::Undefined];
+    let outer = d.start(JsonMethod::Stringify, args);
+    let outer = d.reply(outer, input);
+    d.replaced(outer, "cycle", input);
+    let inner = d.start(JsonMethod::Stringify, args);
+    let inner = d.reply(inner, input);
+    d.replaced(inner, "cycle", input);
+    assert_eq!(
+        d.reply(inner, input).complete(),
+        BuiltinStep::Error(call::ErrorKind::Type)
+    );
+    let inner = d.start(JsonMethod::Stringify, args);
+    assert_eq!(
+        d.try_reply(inner, Err(Value::Null)).unwrap().complete(),
+        BuiltinStep::Throw(Value::Null)
+    );
+    let outer = d.reply(outer, Value::Undefined);
+    assert_eq!(d.output(outer), "{}");
+    assert_eq!(d.scope.split().1.end(), 0);
+}
+
+/// A primitive bigint's getter and method receive the primitive itself.
+/// The returned raw JSON spelling is emitted exactly, without quoting.
+#[test]
+fn bigint_hook_returns_raw_json() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut d = Driver::new(&mut budget);
+    let value = Value::BigInt(value::BigIntId::new(0));
+    let input = [value, Value::Undefined, Value::Undefined];
+    assert_eq!(
+        d.start(JsonMethod::Stringify, input).complete(),
+        BuiltinStep::Error(call::ErrorKind::Type)
+    );
+    let proto = d.heap.intrinsic(Intrinsic::BigIntPrototype).unwrap();
+    d.getter(proto, "toJSON");
+    let step = d.start(JsonMethod::Stringify, input);
+    let CallStep::Call {
+        receiver,
+        args: Arguments::None,
+        ..
+    } = step.step
+    else {
+        panic!("{step:?}")
+    };
+    assert_eq!(receiver, value);
+    let step = d.reply(step, Value::Object(d.callback));
+    d.conversion(step, value, "");
+    let lexeme = Value::String(d.key("9007199254740993123"));
+    let raw = d
+        .start(
+            JsonMethod::RawJson,
+            [lexeme, Value::Undefined, Value::Undefined],
+        )
+        .returned();
+    let step = d.reply(step, raw);
+    assert_eq!(d.output(step), "9007199254740993123");
 }

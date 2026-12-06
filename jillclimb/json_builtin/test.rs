@@ -1164,3 +1164,90 @@ fn cleanup_precedes_publication() {
         }
     }
 }
+
+/// The root holder is staged only after continuation storage succeeds.
+/// Cancellation at completion cannot publish the final serialized text.
+#[test]
+fn callable_replacer_storage_and_cleanup() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut t = Fixture::new(&policy);
+        let args = [Value::Number(3.0), Value::Object(t.callable())];
+        ready(t.heap.reserve(&t.host, &mut t.budget, 16, 32)).unwrap();
+        let expected = t
+            .heap
+            .batch()
+            .create_object(&t.host, &mut t.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let mut scope = json_builtin::WorkScope::new(&mut t.budget);
+        let (budget, work) = scope.split();
+        let before = budget.used(Resource::MemoryBytes);
+        for request in [
+            Request::Refuse,
+            Request::Short,
+            Request::Long,
+            Request::Suspend,
+        ] {
+            t.host.request.set(request);
+            {
+                let future = json_builtin::begin(
+                    &t.host,
+                    budget,
+                    &mut t.heap,
+                    work,
+                    JsonMethod::Stringify,
+                    arguments(&args),
+                );
+                let result = pin!(future).poll(&mut Context::from_waker(Waker::noop()));
+                match request {
+                    Request::Refuse => {
+                        assert!(matches!(result, Poll::Ready(Err(Fault::Host(Refusal)))))
+                    }
+                    Request::Suspend => assert!(result.is_pending()),
+                    _ => assert!(matches!(result, Poll::Ready(Err(Fault::Capacity)))),
+                }
+            }
+            assert!(matches!(t.heap.kind(expected), Err(Fault::InvalidState)));
+            assert_eq!(work.end(), 0);
+            assert_eq!(budget.used(Resource::MemoryBytes), before);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        t.host.request.set(Request::Exact);
+        let step = ready(json_builtin::begin(
+            &t.host,
+            budget,
+            &mut t.heap,
+            work,
+            JsonMethod::Stringify,
+            arguments(&args),
+        ))
+        .unwrap();
+        let CallStep::Call {
+            receiver, resume, ..
+        } = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(receiver, Value::Object(expected));
+        t.host.cancel_drop.set(true);
+        let step = ready(json_builtin::resume(
+            &t.host,
+            budget,
+            &mut t.heap,
+            work,
+            resume,
+            arguments(&args),
+            Ok(Value::Number(234_567.0)),
+        ));
+        assert!(matches!(step, Err(Fault::Cancelled)));
+        assert_eq!(work.end(), 0);
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+        assert!(t.host.cancelled.replace(false));
+        let mut inspection = Budget::new(&policy);
+        assert!(
+            t.heap
+                .find_index(&t.host, &mut inspection, 234_567)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
