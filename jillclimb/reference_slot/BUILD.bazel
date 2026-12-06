@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "reference_slot",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/binary",
+        "//jillclimb/bytecode",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "reference_slot_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":reference_slot",
+        "//jillclimb/bytecode",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
