@@ -7,7 +7,7 @@ use core::pin::pin;
 use call::BuiltinStep::{Error, Return, Throw};
 use call::CallStep::Complete;
 use call::{Arguments, Call, CallStep, ErrorKind};
-use coerce::to_property_key;
+use coerce::PropertyName;
 use descriptor_value::{Definition, Exposure, requires_dispatch};
 use heap::{Heap, HeapHost};
 use intrinsic::{ObjectMethod, ReflectMethod};
@@ -59,29 +59,30 @@ impl Operation {
         let Complete(Return(primitive)) = step else {
             return Ok(step.map_resume(|next| Resume(Phase::Key(self, next))));
         };
-        let key = pin!(to_property_key(host, budget, heap, primitive)).await?;
+        let mut text = None;
+        let name = PropertyName::new(host, budget, heap, primitive, &mut text)?;
         match self {
             Self::Query(receiver, query) => {
-                pin!(query.begin(host, budget, heap, receiver, key)).await
+                pin!(query.begin(host, budget, heap, receiver, name)).await
             }
             Self::Define(id) => {
+                let attributes = call.arg(2);
+                if !matches!(attributes, Value::Object(_)) {
+                    return Ok(TYPE_ERROR);
+                }
+                let key = pin!(name.retain(host, budget, heap)).await?;
                 if requires_dispatch(heap.kind(id)?) {
                     let target = Value::Object(id);
                     // Pass the original object. Its fields have not yet been read.
                     return reflect(
                         heap,
                         ReflectMethod::DefineProperty,
-                        Arguments::Three([target, as_value(key), call.arg(2)]),
+                        Arguments::Three([target, as_value(key), attributes]),
                         Resume(Phase::Applied(target)),
                     );
                 }
                 let step = pin!(property_definition::define(
-                    host,
-                    budget,
-                    heap,
-                    id,
-                    key,
-                    call.arg(2)
+                    host, budget, heap, id, key, attributes
                 ))
                 .await?;
                 Ok(defined(id, step))
@@ -107,7 +108,7 @@ impl Operation {
                     enumerable: Some(true),
                     configurable: Some(true),
                 };
-                pin!(install(host, budget, heap, receiver, key, update)).await
+                pin!(install(host, budget, heap, receiver, name, update)).await
             }
         }
     }
@@ -127,13 +128,13 @@ impl Query {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         receiver: Value,
-        key: PropertyKey,
+        name: PropertyName<'_>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let observation = if let Value::Object(id) = receiver {
-            self.inspect(host, budget, heap, id, key)?
+            self.inspect(host, budget, heap, id, name)?
         } else if matches!(receiver, Value::Null | Value::Undefined) {
             return Ok(TYPE_ERROR);
         } else {
@@ -143,10 +144,11 @@ impl Query {
             let mut batch = heap.batch();
             let object =
                 to_object_in(host, budget, &mut batch, receiver)?.ok_or(Fault::InvalidState)?;
-            self.inspect(host, budget, &batch, object, key)?
+            self.inspect(host, budget, &batch, object, name)?
         };
         let descriptor = match observation {
             Observation::Intercept(id) => {
+                let key = pin!(name.retain(host, budget, heap)).await?;
                 return reflect(
                     heap,
                     ReflectMethod::GetOwnPropertyDescriptor,
@@ -178,7 +180,7 @@ impl Query {
         budget: &mut Budget,
         heap: &Heap<H>,
         mut object: ObjectId,
-        key: PropertyKey,
+        name: PropertyName<'_>,
     ) -> Result<Observation, Fault<H::Error>>
     where
         H: HeapHost,
@@ -190,7 +192,10 @@ impl Query {
             if requires_dispatch(heap.kind(object)?) {
                 return Ok(Observation::Intercept(object));
             }
-            let descriptor = heap.own(host, budget, object, key)?;
+            let descriptor = match name {
+                PropertyName::Existing(key) => heap.own(host, budget, object, key)?,
+                PropertyName::Unstored(units) => heap.own_units(host, budget, object, units)?,
+            };
             if descriptor.is_some() || !matches!(self, Self::Lookup { .. }) {
                 return Ok(Observation::Local(descriptor));
             }
@@ -370,7 +375,7 @@ where
             if matches!(value, Value::Null) {
                 Ok(UNDEFINED)
             } else if matches!(value, Value::Object(_)) {
-                pin!(query.begin(host, budget, heap, value, key)).await
+                pin!(query.begin(host, budget, heap, value, PropertyName::Existing(key))).await
             } else {
                 Err(Fault::InvalidState)
             }
@@ -384,22 +389,33 @@ async fn install<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     receiver: Value,
-    key: PropertyKey,
+    name: PropertyName<'_>,
     update: Partial,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let Value::Object(object) = receiver else {
-        // String indices and length cannot accept an accessor.
-        pin!(heap.reserve(host, budget, 2, 0)).await?;
+        // Discard the accessor and any new name with the temporary wrapper.
+        let (slots, units) = match name {
+            PropertyName::Existing(_) => (2, 0),
+            PropertyName::Unstored(units) => (3, units.len()),
+        };
+        pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
         let id = to_object_in(host, budget, &mut batch, receiver)?.ok_or(Fault::InvalidState)?;
+        let key = match name {
+            PropertyName::Existing(key) => key,
+            PropertyName::Unstored(units) => {
+                PropertyKey::String(batch.intern(host, budget, units)?)
+            }
+        };
         let success = batch.define(host, budget, id, key, update)?;
         budget.check(host)?;
         return Ok(if success { UNDEFINED } else { TYPE_ERROR });
     };
     if requires_dispatch(heap.kind(object)?) {
+        let key = pin!(name.retain(host, budget, heap)).await?;
         return pin!(descriptor_value::request(
             host,
             budget,
@@ -411,6 +427,21 @@ where
         ))
         .await;
     }
+    let key = match name {
+        PropertyName::Existing(key) => key,
+        PropertyName::Unstored(units) => {
+            // The spelling cannot be array "length". A virtual string
+            // index, if present, will reject the accessor inside the batch.
+            if !heap.extensible(object)? {
+                return Ok(TYPE_ERROR);
+            }
+            pin!(heap.reserve(host, budget, 2, units.len())).await?;
+            let mut batch = heap.batch();
+            let key = PropertyKey::String(batch.intern(host, budget, units)?);
+            let success = batch.commit_define(host, budget, object, key, update)?;
+            return Ok(if success { UNDEFINED } else { TYPE_ERROR });
+        }
+    };
     Ok(
         match pin!(descriptor_value::apply(
             host, budget, heap, object, key, update

@@ -110,6 +110,26 @@ fn conversions() {
     ]);
 }
 
+/// Numeric names remain visible to inherited traps, virtual string
+/// properties and indexed accessor writes.
+#[test]
+fn numeric_names() {
+    check(&[
+        "let seen, fn=()=>1, p=new Proxy({}, {
+             getOwnPropertyDescriptor(t,k){ seen=k; return { configurable:true, get:fn } }
+         });
+         let child=Object.create(p);
+         !Object.hasOwn(child,523901) && child.__lookupGetter__(523901)===fn
+            && typeof seen==='string' && Number(seen)===523901",
+        "let letters='a'.repeat(500), key={ [Symbol.toPrimitive](){return 468} };
+         Object.hasOwn(letters,key) && Object.getOwnPropertyDescriptor(letters,key).value==='a'
+            && letters.propertyIsEnumerable(key)",
+        "let arr=[], fn=()=>42;
+         arr.__defineGetter__(234567, fn);
+         arr.length===234568 && arr.__lookupGetter__(234567)===fn && arr[234567]===42",
+    ]);
+}
+
 /// Iterable consumers create own data properties, group by converted keys
 /// and keep the first exception when iterator closing also throws.
 #[test]

@@ -1870,6 +1870,165 @@ fn proxy_single_property() {
     ));
 }
 
+/// Ordinary misses, invalid attributes and temporary accessor installs
+/// must not retain a new name on each call.
+#[test]
+fn unobserved_names() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::with_policy(&policy);
+        let receiver = Value::Object(r.object(Value::Null));
+        let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());
+        let before = r.heap.slot_count().unwrap();
+        for number in 701_000..701_064 {
+            let key = Value::Number(f64::from(number));
+            let args = [receiver, key, Value::Null];
+            assert_eq!(
+                r.call(ObjectMethod::HasOwn, Value::Undefined, &args),
+                Return(Value::Boolean(false))
+            );
+            assert_eq!(
+                r.call(
+                    ObjectMethod::GetOwnPropertyDescriptor,
+                    Value::Undefined,
+                    &args
+                ),
+                Return(Value::Undefined)
+            );
+            assert_eq!(
+                r.call(ObjectMethod::DefineProperty, Value::Undefined, &args),
+                TYPE_ERROR
+            );
+            assert_eq!(
+                r.call(ObjectMethod::LookupGetter, receiver, &[key]),
+                Return(Value::Undefined)
+            );
+            assert_eq!(
+                r.call(ObjectMethod::HasOwnProperty, Value::Null, &[key]),
+                TYPE_ERROR
+            );
+            assert_eq!(
+                r.call(
+                    ObjectMethod::DefineGetter,
+                    Value::Boolean(false),
+                    &[key, getter]
+                ),
+                Return(Value::Undefined)
+            );
+        }
+        assert_eq!(r.heap.slot_count().unwrap(), before);
+    }
+}
+
+/// A numeric virtual string index is observable without a stored name.
+/// Failed accessor installs on primitives and boxed strings discard it.
+#[test]
+fn virtual_numeric_names() {
+    let mut r = Realm::new();
+    let text = r.text(&"a".repeat(1024));
+    let Return(wrapper @ Value::Object(_)) =
+        r.call(ObjectMethod::Constructor, Value::Undefined, &[text])
+    else {
+        panic!("missing wrapper");
+    };
+    let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());
+    let index = Value::Number(787.0);
+    assert!(
+        r.heap
+            .find_index(&Local, &mut r.budget, 787)
+            .unwrap()
+            .is_none()
+    );
+    let before = r.heap.slot_count().unwrap();
+    for receiver in [text, wrapper] {
+        assert_eq!(
+            r.call(ObjectMethod::PropertyIsEnumerable, receiver, &[index]),
+            Return(Value::Boolean(true))
+        );
+        assert_eq!(
+            r.call(ObjectMethod::DefineGetter, receiver, &[index, getter]),
+            TYPE_ERROR
+        );
+        assert_eq!(r.heap.slot_count().unwrap(), before);
+    }
+    let Return(Value::Object(copy)) = r.call(
+        ObjectMethod::GetOwnPropertyDescriptor,
+        Value::Undefined,
+        &[text, index],
+    ) else {
+        panic!("missing virtual property");
+    };
+    let value = r.key("value");
+    assert_eq!(r.read(copy, value), r.text("a"));
+    assert!(
+        r.heap
+            .find_index(&Local, &mut r.budget, 787)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A numeric accessor and its new name commit together. Every exhausted
+/// fuel prefix leaves both absent, including the final heap write.
+#[test]
+fn accessor_publication() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let setup = || {
+            let mut r = Realm::with_policy(&policy);
+            let target = Value::Object(r.object(Value::Null));
+            let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());
+            ready(r.heap.reserve(&Local, &mut r.budget, 2, 6)).unwrap();
+            (r, target, getter)
+        };
+        let arg = Value::Number(984_307.0);
+        let (mut sample, target, getter) = setup();
+        let start = sample.budget.used(Resource::Fuel);
+        assert_eq!(
+            sample.call(ObjectMethod::DefineGetter, target, &[arg, getter]),
+            Return(Value::Undefined)
+        );
+        let cost = sample.budget.used(Resource::Fuel) - start;
+        let (mut r, target, getter) = setup();
+        let args = [arg, getter];
+        let before = r.heap.slot_count().unwrap();
+        let call = Call {
+            receiver: target,
+            new_target: None,
+            args: &args,
+        };
+        for limit in 0..=cost {
+            let mut bounded = policy.clone();
+            bounded.set(Resource::Fuel, Limit::Finite(limit));
+            let mut budget = Budget::new(&bounded);
+            match ready(object_builtin::call(
+                &Local,
+                &mut budget,
+                &mut r.heap,
+                ObjectMethod::DefineGetter,
+                call,
+            )) {
+                Ok(Return(Value::Undefined)) => {
+                    assert_eq!(limit, cost);
+                    break;
+                }
+                Err(Fault::Exhausted(Resource::Fuel)) => {
+                    assert_eq!(r.heap.slot_count().unwrap(), before);
+                    assert!(
+                        r.heap
+                            .find_index(&Local, &mut r.budget, 984_307)
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                other => panic!("unexpected publication {other:?}"),
+            }
+        }
+        assert_eq!(
+            r.call(ObjectMethod::LookupGetter, target, &[arg]),
+            Return(getter)
+        );
+    }
+}
+
 /// Primitive queries and discarded accessor installs leave no wrapper.
 /// String virtual indices remain enumerable and cannot be redefined.
 #[test]

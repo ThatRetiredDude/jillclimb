@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
+use core::pin::pin;
 
 use heap::{Heap, HeapHost, Strings};
 use policy::{Budget, Fault, Host, Resource};
@@ -95,6 +96,64 @@ impl Text {
 enum Spelling {
     Stored(StringId),
     Inline { units: [u16; INLINE], len: usize },
+}
+
+/// Ordinary reads can inspect a primitive spelling without interning a
+/// new string. Guest calls and persistent properties need a retained key.
+#[derive(Clone, Copy, Debug)]
+pub enum PropertyName<'a> {
+    Existing(PropertyKey),
+    Unstored(&'a [u16]),
+}
+
+impl<'a> PropertyName<'a> {
+    /// Resolve the result of observable primitive conversion. Only the
+    /// caller's inline storage can be borrowed across heap growth.
+    pub fn new<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        primitive: Value,
+        text: &'a mut Option<Text>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let Value::Symbol(id) = primitive {
+            budget.check(host)?;
+            heap.symbol(id)?;
+            return Ok(Self::Existing(PropertyKey::Symbol(id)));
+        }
+        budget.charge(host, Resource::Fuel, 1)?;
+        if let Value::String(id) = primitive {
+            heap.string(id)?;
+            return Ok(Self::Existing(PropertyKey::String(id)));
+        }
+        let spelling = text.insert(Text::new(primitive)?.ok_or(Fault::InvalidState)?);
+        let units = spelling.inline().ok_or(Fault::InvalidState)?;
+        Ok(match heap.find(host, budget, units)? {
+            Some(id) => Self::Existing(PropertyKey::String(id)),
+            None => Self::Unstored(units),
+        })
+    }
+
+    pub async fn retain<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<PropertyKey, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self {
+            Self::Existing(key) => Ok(key),
+            Self::Unstored(units) => {
+                pin!(heap.reserve(host, budget, 1, units.len())).await?;
+                Ok(PropertyKey::String(heap.intern(host, budget, units)?))
+            }
+        }
+    }
 }
 
 /// Convert a primitive to an interned guest string.
