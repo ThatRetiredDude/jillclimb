@@ -2,9 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use host::{Local, run};
 use jillclimb::{
@@ -24,7 +23,7 @@ macro_rules! storage {
         async fn $request(&self, count: usize) -> Result<Self::$buffer, Self::Error> {
             Ok(Buffer {
                 data: host::storage(count + 1)?,
-                reads: Rc::clone(&self.reads),
+                reads: Arc::clone(&self.reads),
                 kind: Kind::$kind,
             })
         }
@@ -36,7 +35,7 @@ macro_rules! storage {
 
 #[derive(Default)]
 struct Probe {
-    reads: Rc<Cell<Reads>>,
+    reads: Arc<Mutex<Reads>>,
 }
 
 host::implement_storage!(Probe => storage);
@@ -66,13 +65,13 @@ enum Kind {
 
 struct Buffer<T> {
     data: Vec<T>,
-    reads: Rc<Cell<Reads>>,
+    reads: Arc<Mutex<Reads>>,
     kind: Kind,
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
     fn as_ref(&self) -> &[T] {
-        let mut state = self.reads.get();
+        let mut state = self.reads.lock().unwrap();
         state.count += 1;
         let mut len = self.data.len() - 1;
         if state.count == state.change {
@@ -83,7 +82,6 @@ impl<T> AsRef<[T]> for Buffer<T> {
                 len - 1
             };
         }
-        self.reads.set(state);
         &self.data[..len]
     }
 }
@@ -107,7 +105,7 @@ fn every_retained_read_checks_the_complete_extent() {
         });
         let host = Probe::default();
         let pristine = run(Pristine::new(&host, &policy)).unwrap();
-        let baseline = Rc::strong_count(&host.reads);
+        let baseline = Arc::strong_count(&host.reads);
         let trial = |change, extend| {
             let realm = Realm::from_template(&host, &policy, &pristine);
             let Value::Object(caller) = run(realm.execute(&code[0])).unwrap() else {
@@ -115,13 +113,13 @@ fn every_retained_read_checks_the_complete_extent() {
             };
             let callee = run(realm.execute(&code[1])).unwrap();
             run(realm.execute(&code[2])).unwrap();
-            host.reads.set(Reads {
+            *host.reads.lock().unwrap() = Reads {
                 change,
                 extend,
                 ..Reads::default()
-            });
+            };
             let result = run(realm.call(caller, Value::Undefined, &[callee]));
-            let reads = host.reads.take();
+            let reads = core::mem::take(&mut *host.reads.lock().unwrap());
             if change == 0 {
                 assert_eq!(result.unwrap(), Value::Number(7.0));
             } else {
@@ -129,7 +127,7 @@ fn every_retained_read_checks_the_complete_extent() {
                     matches!(result, Err(ExecutionError::Fault(Fault::Capacity))),
                     "{reads:?} gave {result:?}"
                 );
-                assert_eq!(Rc::strong_count(&host.reads), baseline);
+                assert_eq!(Arc::strong_count(&host.reads), baseline);
                 assert!(matches!(
                     run(realm.run_next_job()),
                     Err(ExecutionError::Fault(Fault::InvalidState))

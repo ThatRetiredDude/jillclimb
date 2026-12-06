@@ -2,10 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::future::pending;
 use std::io;
 use std::pin::pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use bigint_store::{BigIntHost, BigInts};
@@ -26,15 +27,15 @@ const SYNTAX: BuiltinStep = BuiltinStep::Error(ErrorKind::Syntax);
 
 #[derive(Default)]
 struct TestHost {
-    bytes: Cell<Option<Response>>,
-    cancelled: Cell<bool>,
+    bytes: Mutex<Option<Response>>,
+    cancelled: AtomicBool,
 }
 
 impl Host for TestHost {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -68,14 +69,15 @@ impl BufferHost for TestHost {
     }
 
     async fn buffer_bytes(&self, count: usize) -> Result<Self::BufferBytes, Self::Error> {
-        let size = match self.bytes.get() {
+        let response = *self.bytes.lock().unwrap();
+        let size = match response {
             None => count,
             Some(Response::Refuse) => return Err(io::Error::other("refused bytes")),
             Some(Response::Short) => count - 1,
             Some(Response::Long) => count + 1,
             Some(Response::Wait) => return pending().await,
             Some(Response::Cancel) => {
-                self.cancelled.set(true);
+                self.cancelled.store(true, Relaxed);
                 count
             }
         };
@@ -298,7 +300,7 @@ fn storage_interruptions() {
                     let slots = v.heap.slot_count().unwrap();
                     let memory = v.budget.used(Resource::MemoryBytes);
                     let count = v.buffers.count();
-                    v.host.bytes.set(Some(response));
+                    *v.host.bytes.lock().unwrap() = Some(response);
                     {
                         let mut future = pin!(invoke(v, method, Value::Object(id), &args));
                         let poll = future
@@ -322,7 +324,7 @@ fn storage_interruptions() {
                     assert_eq!(v.budget.used(Resource::HostOperations), 0);
                     assert_eq!(v.buffers.count(), count);
                     assert_eq!(v.buffers.get(backing).unwrap().1, [0x12, 0x34]);
-                    v.host.bytes.set(None);
+                    *v.host.bytes.lock().unwrap() = None;
                     if !matches!(response, Response::Cancel) {
                         object(call(v, method, Value::Object(id), &args));
                         if method == Method::SetFromHex {
@@ -495,7 +497,7 @@ fn cancelled_getter() {
             );
             let resume = called(step, callee, opts);
             let slots = v.heap.slot_count().unwrap();
-            v.host.cancelled.set(true);
+            v.host.cancelled.store(true, Relaxed);
             assert!(matches!(
                 ready(uint8_builtin::resume(v, resume, Ok(Value::Undefined))),
                 Err(Fault::Cancelled)

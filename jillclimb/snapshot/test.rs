@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -15,13 +15,13 @@ use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 const VERSION: u32 = 1;
 
 #[derive(Default)]
-struct TestHost(Cell<bool>);
+struct TestHost(AtomicBool);
 
 impl Host for TestHost {
     type Error = Infallible;
 
     fn cancelled(&self) -> bool {
-        self.0.get()
+        self.0.load(Relaxed)
     }
 }
 
@@ -270,12 +270,12 @@ fn busy_refusal_and_cancellation() {
             Err(SnapshotError::Busy)
         ));
     }
-    host.0.set(true);
+    host.0.store(true, Relaxed);
     assert!(matches!(
         Encoder::new(&host, &mut tape, &budget, VERSION),
         Err(SnapshotError::Fault(Fault::Cancelled))
     ));
-    host.0.set(false);
+    host.0.store(false, Relaxed);
     budget.check(&host).unwrap();
     assert!(tape.0.is_empty());
     let Err(error) = Encoder::new(&host, &mut Refuse, &budget, VERSION) else {
@@ -284,12 +284,12 @@ fn busy_refusal_and_cancellation() {
     assert!(error.source().unwrap().is::<fmt::Error>());
 
     let out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
-    host.0.set(true);
+    host.0.store(true, Relaxed);
     assert!(matches!(
         out.finish(),
         Err(SnapshotError::Fault(Fault::Cancelled))
     ));
-    host.0.set(false);
+    host.0.store(false, Relaxed);
     tape.0.clear();
     let checkpoint = Encoder::new(&host, &mut tape, &budget, VERSION)
         .unwrap()
@@ -300,7 +300,7 @@ fn busy_refusal_and_cancellation() {
     };
     assert!(error.source().unwrap().is::<fmt::Error>());
     let (input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
-    host.0.set(true);
+    host.0.store(true, Relaxed);
     assert!(matches!(
         input.finish(),
         Err(SnapshotError::Fault(Fault::Cancelled))

@@ -1,11 +1,10 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::future::pending;
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 
 use call::{BuiltinStep, Call, ErrorKind};
@@ -179,15 +178,15 @@ impl State {
 
 #[derive(Default)]
 struct Provider {
-    request: Cell<Request>,
-    extent: Rc<Cell<(isize, isize)>>,
+    request: Mutex<Request>,
+    extent: Arc<Mutex<(isize, isize)>>,
 }
 
 impl Host for Provider {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        matches!(self.request.get(), Request::Cancel)
+        matches!(*self.request.lock().unwrap(), Request::Cancel)
     }
 }
 
@@ -200,13 +199,14 @@ impl HeapHost for Provider {
     }
 
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
-        let count = match self.request.get() {
+        let request = *self.request.lock().unwrap();
+        let count = match request {
             Request::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
             Request::Pending => return pending().await,
             Request::Short => count.saturating_sub(1),
             Request::Long => count.saturating_add(1),
             Request::CancelOnPoll => {
-                self.request.set(Request::Cancel);
+                *self.request.lock().unwrap() = Request::Cancel;
                 return pending().await;
             }
             Request::Ready | Request::Cancel => count,
@@ -218,7 +218,7 @@ impl HeapHost for Provider {
         Ok(Units {
             data,
             count,
-            extent: Rc::clone(&self.extent),
+            extent: Arc::clone(&self.extent),
         })
     }
 }
@@ -227,19 +227,25 @@ impl HeapHost for Provider {
 struct Units {
     data: Vec<u16>,
     count: usize,
-    extent: Rc<Cell<(isize, isize)>>,
+    extent: Arc<Mutex<(isize, isize)>>,
 }
 
 impl AsRef<[u16]> for Units {
     fn as_ref(&self) -> &[u16] {
-        let len = self.count.checked_add_signed(self.extent.get().0).unwrap();
+        let len = self
+            .count
+            .checked_add_signed(self.extent.lock().unwrap().0)
+            .unwrap();
         &self.data[..len]
     }
 }
 
 impl AsMut<[u16]> for Units {
     fn as_mut(&mut self) -> &mut [u16] {
-        let len = self.count.checked_add_signed(self.extent.get().1).unwrap();
+        let len = self
+            .count
+            .checked_add_signed(self.extent.lock().unwrap().1)
+            .unwrap();
         &mut self.data[..len]
     }
 }
@@ -501,7 +507,7 @@ fn join_storage() {
             let part = state.input(&[120; 80]);
             let slots = state.heap.slot_count().unwrap();
             let memory = state.budget.used(Resource::MemoryBytes);
-            state.host.request.set(request);
+            *state.host.request.lock().unwrap() = request;
             let future = state.join(part);
             match request {
                 Request::Refuse => assert!(
@@ -523,7 +529,7 @@ fn join_storage() {
             assert_eq!(state.heap.slot_count().unwrap(), slots);
             assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
             assert_eq!(state.budget.used(Resource::HostOperations), 0);
-            state.host.request.set(Request::Ready);
+            *state.host.request.lock().unwrap() = Request::Ready;
             let result = ready(state.join(part));
             if matches!(request, Request::CancelOnPoll) {
                 assert!(matches!(result, Err(Fault::Cancelled)));
@@ -548,9 +554,9 @@ fn join_extents() {
             let part = state.input(&[120; 8]);
             let slots = state.heap.slot_count().unwrap();
             let memory = state.budget.used(Resource::MemoryBytes);
-            state.host.extent.set(extent);
+            *state.host.extent.lock().unwrap() = extent;
             assert!(matches!(ready(state.join(part)), Err(Fault::Capacity)));
-            state.host.extent.set((0, 0));
+            *state.host.extent.lock().unwrap() = (0, 0);
             assert_eq!(state.heap.slot_count().unwrap(), slots);
             assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
             assert_eq!(state.budget.used(Resource::HostOperations), 0);
@@ -687,18 +693,18 @@ fn host_storage_failures() {
         let method = StringMethod::Repeat;
         let args = [Value::Number(10.0)];
         let memory = state.budget.used(Resource::MemoryBytes);
-        state.host.request.set(Request::Refuse);
+        *state.host.request.lock().unwrap() = Request::Refuse;
         assert!(
             matches!(ready(state.start(method,text,&args)), Err(Fault::Host(error)) if error.kind()==io::ErrorKind::OutOfMemory)
         );
         assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
-        state.host.request.set(Request::Short);
+        *state.host.request.lock().unwrap() = Request::Short;
         assert!(matches!(
             ready(state.start(method, text, &args)),
             Err(Fault::Capacity)
         ));
         assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
-        state.host.request.set(Request::Pending);
+        *state.host.request.lock().unwrap() = Request::Pending;
         {
             let future = pin!(state.start(method, text, &args));
             assert!(
@@ -709,9 +715,9 @@ fn host_storage_failures() {
         }
         assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
         assert_eq!(state.budget.used(Resource::HostOperations), 0);
-        state.host.request.set(Request::Ready);
+        *state.host.request.lock().unwrap() = Request::Ready;
         assert_eq!(state.units(method, text, &args), &[65; 10]);
-        state.host.request.set(Request::Cancel);
+        *state.host.request.lock().unwrap() = Request::Cancel;
         assert!(matches!(
             ready(state.start(method, text, &args)),
             Err(Fault::Cancelled)
@@ -805,12 +811,12 @@ fn iteration() {
     };
     let next = StringMethod::Next;
     assert_eq!(state.call(next, source, &[]), TYPE);
-    state.host.request.set(Request::Refuse);
+    *state.host.request.lock().unwrap() = Request::Refuse;
     assert!(matches!(
         ready(state.start(next, iterator, &[])),
         Err(Fault::Host(_))
     ));
-    state.host.request.set(Request::Ready);
+    *state.host.request.lock().unwrap() = Request::Ready;
     for expected in [&[0xd800][..], &[0xd801, 0xdc02][..], &[], &[]] {
         let BuiltinStep::Return(Value::Object(result)) = state.call(next, iterator, &[]) else {
             panic!()

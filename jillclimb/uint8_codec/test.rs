@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::convert::Infallible;
+use std::sync::Mutex;
 
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use uint8_codec::{Alphabet, Decode, Encode, LastChunk};
@@ -12,14 +12,15 @@ const STRICT: Decode = Decode::Base64(Alphabet::Standard, LastChunk::Strict);
 const STOP: Decode = Decode::Base64(Alphabet::Standard, LastChunk::StopBeforePartial);
 
 #[derive(Default)]
-struct Local(Cell<Option<usize>>);
+struct Local(Mutex<Option<usize>>);
 
 impl Host for Local {
     type Error = Infallible;
 
     fn cancelled(&self) -> bool {
-        if let Some(left) = self.0.get() {
-            self.0.set(Some(left.saturating_sub(1)));
+        let mut countdown = self.0.lock().unwrap();
+        if let Some(left) = *countdown {
+            *countdown = Some(left.saturating_sub(1));
             left == 0
         } else {
             false
@@ -226,7 +227,7 @@ fn fuel_and_cancellation() {
             }
         }
     }
-    host.0.set(Some(3));
+    *host.0.lock().unwrap() = Some(3);
     assert_eq!(
         LOOSE
             .measure(&host, &mut Budget::new(&Policy::permissive()), &input, 1)
