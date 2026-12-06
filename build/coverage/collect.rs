@@ -1,0 +1,416 @@
+//! Audit sealed Linux test actions against Bazel's configured objects before
+//! merging profiles. Run only against a trusted, quiescent Bazel output tree.
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use coverage::{Action, Raw, Result, hex, sha256};
+
+const TOOLS: &str = "bazel-bin/build/toolchains";
+
+struct Target<'a> {
+    label: &'a str,
+    kind: &'a str,
+    path: &'a str,
+    short: &'a str,
+    shards: usize,
+    child: &'a str,
+    id: String,
+}
+
+impl<'a> Target<'a> {
+    fn parse(row: &'a str) -> Result<Self> {
+        let [label, kind, _name, path, short, shards, child]: [&str; 7] = row
+            .split('\t')
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| "invalid inventory row")?;
+        let shards = shards.parse()?;
+        if !matches!(kind, "test" | "library" | "host" | "interpreter")
+            || (kind == "test") != (shards != 0)
+            || (kind == "library") != path.ends_with(".rlib")
+            || !path.starts_with("bazel-out/")
+            || !relative(path)
+            || !relative(short)
+            || !path.ends_with(&format!("/bin/{short}"))
+        {
+            return Err(format!("invalid inventory for {label}").into());
+        }
+        let id = if kind == "library" {
+            String::new()
+        } else {
+            let note = checked(llvm("llvm-objcopy").args([
+                "-O",
+                "binary",
+                "--only-section=.note.gnu.build-id",
+                path,
+                "-",
+            ]))?;
+            if note.len() != 36 || note[..16] != *b"\x04\0\0\0\x14\0\0\0\x03\0\0\0GNU\0" {
+                return Err(format!("invalid ELF build ID for {label}").into());
+            }
+            hex(&note[16..])
+        };
+        Ok(Self {
+            label,
+            kind,
+            path,
+            short,
+            shards,
+            child,
+            id,
+        })
+    }
+
+    fn extract(&self, dir: &Path, objects: &mut Vec<PathBuf>) -> Result<()> {
+        // LLVM does not consistently read rlib coverage maps directly.
+        let entries = String::from_utf8(checked(llvm("llvm-ar").args(["t", self.path]))?)?;
+        let before = objects.len();
+        for member in entries.lines() {
+            if matches!(member, "lib.rmeta" | "lib.rmeta-link") {
+                continue;
+            }
+            if !relative(member) || member.contains('/') || !member.ends_with(".o") {
+                return Err(format!("unexpected archive member {member}").into());
+            }
+            let output = dir.join(member);
+            checked(
+                llvm("llvm-ar")
+                    .args(["p", self.path, member])
+                    .stdout(File::create_new(&output)?),
+            )?;
+            objects.push(output);
+        }
+        if objects.len() == before {
+            return Err(format!("no objects in {}", self.path).into());
+        }
+        Ok(())
+    }
+
+    fn directory(&self, index: usize) -> PathBuf {
+        let mut output = Path::new("bazel-testlogs").join(self.short);
+        if self.shards > 1 {
+            output.push(format!("shard_{}_of_{}", index + 1, self.shards));
+        }
+        output.join("test.outputs/llvm")
+    }
+}
+
+struct Collection {
+    run: String,
+    dir: PathBuf,
+    receipts: File,
+    raw: Vec<PathBuf>,
+    ids: BTreeSet<String>,
+    missing: usize,
+    total: u128,
+}
+
+impl Collection {
+    fn new(dir: PathBuf) -> Result<Self> {
+        let run = fs::read_to_string(dir.join("run.txt"))?
+            .trim_end()
+            .to_owned();
+        if run.is_empty() || run.contains(char::is_whitespace) {
+            return Err("expected an invocation ID".into());
+        }
+        let mut receipts = File::create_new(dir.join("receipts.tsv"))?;
+        writeln!(
+            receipts,
+            "test\tshard\tpid\tbinary\tbuild_id\tbytes\thits\tsha256\tprofile"
+        )?;
+        Ok(Self {
+            run,
+            dir,
+            receipts,
+            raw: Vec::new(),
+            ids: BTreeSet::new(),
+            missing: 0,
+            total: 0,
+        })
+    }
+
+    fn collect(
+        &mut self,
+        target: &Target<'_>,
+        index: usize,
+        child: Option<&Target<'_>>,
+    ) -> Result<()> {
+        let action = Action {
+            run: &self.run,
+            target: target.label,
+            index,
+            shards: target.shards,
+        };
+        let dir = target.directory(index);
+        let profiles = action.open(&dir)?;
+        let names = std::iter::once(target.short).chain(child.map(|c| c.short));
+        if fs::read(dir.join("programs.sha256"))? != sha256(Path::new("bazel-bin"), names)? {
+            return Err("action executable digest changed".into());
+        }
+        self.profile(
+            target,
+            index,
+            profiles.parent,
+            target,
+            &profiles.raw[&profiles.parent],
+        )?;
+        if child.is_some() == profiles.children.is_empty() {
+            return Err("missing or unexpected subprocess launches".into());
+        }
+        for (pid, name) in profiles.children {
+            let program = child.ok_or("undeclared child")?;
+            if name != format!("{}\n", program.short) {
+                return Err("subprocess does not match the declared binary".into());
+            }
+            match profiles.raw.get(&pid) {
+                Some(raw) => self.profile(target, index, pid, program, raw)?,
+                None if program.kind == "host" => {
+                    // The transport controls kill synthetic peers. Every such
+                    // absence needs independent review against the test log.
+                    self.missing += 1;
+                    writeln!(
+                        self.receipts,
+                        "{}\t{index}\t{pid}\t{}\t{}\t-\t-\t-\tMISSING_HOST_ONLY",
+                        target.label, program.label, program.id
+                    )?;
+                }
+                None => return Err(format!("missing interpreter profile for PID {pid}").into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn profile(
+        &mut self,
+        test: &Target<'_>,
+        index: usize,
+        pid: u32,
+        program: &Target<'_>,
+        raw: &Raw,
+    ) -> Result<()> {
+        let measured = raw.verify(&program.id)?;
+        self.total = self
+            .total
+            .checked_add(measured.hits)
+            .ok_or("counter sum overflow")?;
+        self.ids.insert(program.id.clone());
+        writeln!(
+            self.receipts,
+            "{}\t{index}\t{pid}\t{}\t{}\t{}\t{}\t{}\t{}",
+            test.label,
+            program.label,
+            program.id,
+            measured.size,
+            measured.hits,
+            raw.sha256,
+            raw.path.display()
+        )?;
+        self.raw.push(raw.path.clone());
+        Ok(())
+    }
+
+    fn merge(&self) -> Result<PathBuf> {
+        let output = self.dir.join("coverage.profdata");
+        let list = self.dir.join("profiles.txt");
+        let mut paths = File::create_new(&list)?;
+        for path in &self.raw {
+            writeln!(paths, "{}", path.display())?;
+        }
+        if self.raw.is_empty() || output.try_exists()? {
+            return Err("empty collection or pre-existing merged profile".into());
+        }
+        checked(
+            llvm("llvm-profdata")
+                .args(["merge", "-failure-mode", "any", "-input-files"])
+                .arg(&list)
+                .arg("-o")
+                .arg(&output),
+        )?;
+        let summary = String::from_utf8(checked(
+            llvm("llvm-profdata")
+                .args(["show", "--binary-ids"])
+                .arg(&output),
+        )?)?;
+        let (_, ids) = summary.split_once("Binary IDs:").ok_or("no merged IDs")?;
+        let found = ids
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let total = summary
+            .lines()
+            .find_map(|s| s.strip_prefix("Total count: "))
+            .ok_or("missing LLVM counter sum")?
+            .parse::<u128>()?;
+        if total != self.total {
+            return Err("merged counter sum differs from raw profiles".into());
+        }
+        if found != self.ids {
+            return Err("merged binary IDs differ from action inventory".into());
+        }
+        File::create_new(self.dir.join("merged.txt"))?.write_all(summary.as_bytes())?;
+        Ok(output)
+    }
+
+    fn export(
+        &self,
+        objects: &[PathBuf],
+        profile: Option<&Path>,
+        args: &[&str],
+        name: &str,
+    ) -> Result<()> {
+        let mut command = llvm("llvm-cov");
+        command.args(args);
+        if let Some(path) = profile {
+            command
+                .args(["--check-binary-ids", "--instr-profile"])
+                .arg(path);
+        } else {
+            command.arg("--empty-profile");
+        }
+        let (first, rest) = objects.split_first().ok_or("no coverage objects")?;
+        command.arg(first);
+        for object in rest {
+            command.arg("-object").arg(object);
+        }
+        checked(command.stdout(File::create_new(self.dir.join(name))?))?;
+        Ok(())
+    }
+}
+
+fn main() -> Result<()> {
+    let dir = PathBuf::from(
+        env::args_os()
+            .nth(1)
+            .ok_or("expected an evidence directory")?,
+    );
+    let mut collection = Collection::new(dir.clone())?;
+    let labels = fs::read_to_string(dir.join("targets.txt"))?;
+    let configured = fs::read_to_string(dir.join("objects.tsv"))?;
+    let mut expected = labels.lines().collect::<BTreeSet<_>>();
+    let mut targets = BTreeMap::new();
+    // cquery can visit an identical configured artifact through several routes.
+    for row in configured
+        .lines()
+        .filter(|s| !s.is_empty())
+        .collect::<BTreeSet<_>>()
+    {
+        let target = Target::parse(row)?;
+        if !expected.remove(target.label) || targets.insert(target.short, target).is_some() {
+            return Err(format!("unexpected or conflicting configured object: {row}").into());
+        }
+    }
+    if !expected.is_empty() {
+        return Err(format!("missing configured targets: {expected:?}").into());
+    }
+
+    let archive_dir = dir.join("archive");
+    fs::create_dir(&archive_dir)?;
+    let mut executables = Vec::new();
+    let mut objects = Vec::new();
+    let mut inventory = File::create_new(dir.join("members.tsv"))?;
+    writeln!(inventory, "label\tbuild_id\tobject")?;
+    for target in targets.values() {
+        if target.kind == "library" {
+            let start = objects.len();
+            target.extract(&archive_dir, &mut objects)?;
+            for object in &objects[start..] {
+                writeln!(inventory, "{}\t-\t{}", target.label, object.display())?;
+            }
+        } else {
+            executables.push(PathBuf::from(target.path));
+            writeln!(
+                inventory,
+                "{}\t{}\t{}",
+                target.label, target.id, target.path
+            )?;
+        }
+        let child = if target.child == "-" {
+            None
+        } else {
+            let program = targets
+                .get(target.child)
+                .ok_or("missing declared child in inventory")?;
+            if !matches!(program.kind, "host" | "interpreter") {
+                return Err("invalid program kind".into());
+            }
+            Some(program)
+        };
+        for index in 0..target.shards {
+            collection
+                .collect(target, index, child)
+                .map_err(|e| format!("{} shard {index}: {e}", target.label))?;
+        }
+    }
+    checked(
+        Command::new("sha256sum")
+            .arg("--")
+            .args(targets.values().map(|t| t.path))
+            .args(&objects)
+            .stdout(File::create_new(dir.join("objects.sha256"))?),
+    )?;
+    let prof = collection.merge()?;
+    let lcov = ["export", "--format=lcov"];
+    collection.export(&objects, None, &lcov, "archive.lcov")?;
+    executables.extend(objects);
+    collection.export(&executables, None, &lcov, "empty.lcov")?;
+    collection.export(&executables, Some(&prof), &lcov, "coverage.lcov")?;
+    collection.export(
+        &executables,
+        Some(&prof),
+        &["export", "--format=text"],
+        "coverage.json",
+    )?;
+    collection.export(
+        &executables,
+        Some(&prof),
+        &[
+            "report",
+            "--show-instantiation-summary",
+            "--show-region-summary",
+            "--show-branch-summary",
+            "--use-color=false",
+        ],
+        "llvm-report.txt",
+    )?;
+    println!(
+        "Collected {} profiles. {} missing host-only profiles require review.",
+        collection.raw.len(),
+        collection.missing
+    );
+    Ok(())
+}
+
+fn relative(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains([',', '\r', '\n', '\t'])
+        && Path::new(path)
+            .components()
+            .all(|p| matches!(p, Component::Normal(_)))
+}
+
+fn llvm(name: &str) -> Command {
+    let mut command = Command::new(Path::new(TOOLS).join(name));
+    command.env_remove("DEBUGINFOD_URLS");
+    command
+}
+
+// Some LLVM diagnostics signal dropped data even when the tool exits zero.
+fn checked(command: &mut Command) -> Result<Vec<u8>> {
+    let output = command.output()?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(format!(
+            "{} exited {}: {}",
+            command.get_program().display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(output.stdout)
+}

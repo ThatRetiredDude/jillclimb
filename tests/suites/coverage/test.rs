@@ -50,6 +50,7 @@ fn image() -> Vec<u8> {
     }
     bytes.extend_from_slice(&[0xab; 20]);
     bytes.resize(240, 0);
+    bytes[224] = 3;
     bytes
 }
 
@@ -64,7 +65,9 @@ fn sealed_action() -> Result<()> {
     let profiles = action().open(&dir)?;
     assert_eq!(profiles.parent, 7);
     assert_eq!(profiles.children[&8], "fixture/child\n");
-    assert_eq!(profiles.raw[&7].verify(ID)?, 240);
+    let measured = profiles.raw[&7].verify(ID)?;
+    assert_eq!(measured.size, 240);
+    assert_eq!(measured.hits, 3);
     for wrong in [
         Action {
             run: "second",

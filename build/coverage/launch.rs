@@ -9,7 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{self, Command, ExitCode};
 
-use coverage::Action;
+use coverage::{Action, sha256};
 
 const CHILD: &str = "JILLCLIMB_COVERAGE_CHILD";
 const DIRECTORY: &str = "JILLCLIMB_COVERAGE_DIRECTORY";
@@ -55,7 +55,11 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     fs::create_dir(&dir)?;
     command.env("LLVM_PROFILE_FILE", dir.join("%p-%b.profraw"));
     let key = env::var("JILLCLIMB_TEST_PROGRAM").unwrap_or_else(|_| "EMBEDDER".into());
-    if let Some(child) = env::var_os(&key) {
+    let child = env::var_os(&key);
+    let names = std::iter::once(&binary).chain(child.as_ref());
+    File::create_new(dir.join("programs.sha256"))?
+        .write_all(&sha256(&env::current_dir()?, names)?)?;
+    if let Some(child) = child {
         command
             .env(key, env::current_exe()?)
             .env(CHILD, child)

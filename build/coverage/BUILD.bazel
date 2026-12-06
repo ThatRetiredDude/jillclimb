@@ -12,3 +12,9 @@ host_binary(
     visibility = ["//visibility:public"],
     deps = [":coverage"],
 )
+
+host_binary(
+    name = "collect",
+    src = "collect.rs",
+    deps = [":coverage"],
+)

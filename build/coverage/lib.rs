@@ -3,8 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -61,7 +62,7 @@ impl Action<'_> {
                 if raw.insert(pid(p)?, profile).is_some() {
                     return Err("duplicate profile PID".into());
                 }
-            } else if name != "action.tsv" {
+            } else if !matches!(name, "action.tsv" | "programs.sha256") {
                 return Err(format!("unexpected output {name}").into());
             }
         }
@@ -103,7 +104,7 @@ impl Raw {
     /// LLVM accepts concatenated profiles and trailing padding. Require exactly
     /// one frontend image from the pinned LLVM 22 Linux 64-bit writer.
     /// See llvm/include/llvm/ProfileData/InstrProfData.inc (raw version 10).
-    pub fn verify(&self, binary_id: &str) -> Result<u64> {
+    pub fn verify(&self, binary_id: &str) -> Result<Measurement> {
         let mut file = File::open(&self.path)?;
         let mut header = [0; 160];
         file.read_exact(&mut header)?;
@@ -144,8 +145,29 @@ impl Raw {
         if functions == 0 || counters == 0 || names == 0 || u128::from(size) != extent {
             return Err("invalid raw profile extent".into());
         }
-        Ok(size)
+        // The extent check bounds the offset and total number of counters.
+        // Match their sum against llvm-profdata after merging.
+        file.seek(SeekFrom::Start(160 + functions * 64))?;
+        let mut buffer = [0; 4096];
+        let mut remaining = counters;
+        let mut hits = 0;
+        while remaining != 0 {
+            let count = remaining.min(512);
+            let batch = &mut buffer[..usize::try_from(count * 8)?];
+            file.read_exact(batch)?;
+            for &counter in batch.as_chunks::<8>().0 {
+                hits += u128::from(u64::from_le_bytes(counter));
+            }
+            remaining -= count;
+        }
+        Ok(Measurement { size, hits })
     }
+}
+
+#[derive(Debug)]
+pub struct Measurement {
+    pub size: u64,
+    pub hits: u128,
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -179,6 +201,10 @@ fn checksums(dir: &Path) -> Result<Vec<u8>> {
         }
     }
     names.sort();
+    sha256(dir, names)
+}
+
+pub fn sha256(dir: &Path, names: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
     let sums = Command::new("sha256sum")
         .current_dir(dir)
         .arg("--")
