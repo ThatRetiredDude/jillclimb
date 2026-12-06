@@ -2,7 +2,7 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use call::{Arguments, BuiltinStep, Call, CallStep};
+use call::{Arguments, BuiltinStep, Call, CallStep, Source};
 use value::{ObjectId, Value};
 
 /// A missing argument reads as undefined but does not extend the argument list.
@@ -58,4 +58,33 @@ fn no_callback_on_completion() {
         mapped,
         CallStep::Complete(BuiltinStep::Throw(Value::Null))
     ));
+}
+
+/// Forwarding a constructor retains both identities and the unevaluated argument source.
+#[test]
+fn forward_construction() {
+    let target = ObjectId::new(1);
+    let alternate = ObjectId::new(2);
+    let args = ObjectId::new(3);
+    let step = CallStep::Forward {
+        callee: target,
+        receiver: Value::Undefined,
+        new_target: Some(alternate),
+        args: Source::ArrayLike(args),
+        resume: 9u8,
+    };
+    let CallStep::Forward {
+        callee,
+        new_target,
+        args: Source::ArrayLike(object),
+        resume,
+        ..
+    } = step.map_resume(Some)
+    else {
+        panic!("lost forwarded call")
+    };
+    assert_eq!(callee, target);
+    assert_eq!(new_target, Some(alternate));
+    assert_eq!(object, args);
+    assert_eq!(resume, Some(9));
 }

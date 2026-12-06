@@ -33,6 +33,14 @@ pub enum CallStep<R: Copy> {
         args: Arguments,
         resume: R,
     },
+    /// Stage arguments on the frame stack. A new target requests construction.
+    Forward {
+        callee: ObjectId,
+        receiver: Value,
+        new_target: Option<ObjectId>,
+        args: Source,
+        resume: R,
+    },
 }
 
 impl<R: Copy> CallStep<R> {
@@ -54,8 +62,31 @@ impl<R: Copy> CallStep<R> {
                 args,
                 resume: convert(resume),
             },
+            Self::Forward {
+                callee,
+                receiver,
+                new_target,
+                args,
+                resume,
+            } => CallStep::Forward {
+                callee,
+                receiver,
+                new_target,
+                args,
+                resume: convert(resume),
+            },
         }
     }
+}
+
+/// Where to read arguments for a forwarded call or construction.
+#[derive(Clone, Copy, Debug)]
+pub enum Source {
+    /// Drop this many arguments from the invoking frame, up to its length.
+    Skip(usize),
+    /// Perform `CreateListFromArrayLike` after validating the target.
+    ArrayLike(ObjectId),
+    Values(Arguments),
 }
 
 /// Fixed argument lists for abstract operations such as invoking a getter,
