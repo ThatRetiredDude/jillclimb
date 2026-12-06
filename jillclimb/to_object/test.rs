@@ -138,3 +138,25 @@ fn prototype_resolution() {
         );
     }
 }
+
+/// A pre-reserved wrapper remains unpublished if a larger transaction
+/// fails, and the same value can be boxed again after rollback.
+#[test]
+fn reserved_wrapper() {
+    let (mut budget, mut heap) = realm();
+    let value = Value::Number(3.5);
+    let id = {
+        let mut batch = heap.batch();
+        let id = to_object::to_object_in(&Local, &mut budget, &mut batch, value)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.kind(id).unwrap(), ObjectKind::Number(3.5));
+        id
+    };
+    assert!(matches!(heap.kind(id), Err(Fault::InvalidState)));
+    assert_eq!(
+        ready(to_object(&Local, &mut budget, &mut heap, value)).unwrap(),
+        Some(id)
+    );
+    assert_eq!(heap.kind(id).unwrap(), ObjectKind::Number(3.5));
+}
