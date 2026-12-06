@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/date_builtin",
         "//jillclimb/date_format_builtin",
+        "//jillclimb/disposable_builtin",
         "//jillclimb/error_builtin",
         "//jillclimb/forward",
         "//jillclimb/function_builtin",

@@ -50,6 +50,7 @@ enum Next {
     Bind(function_builtin::Bind),
     Boolean(boolean_builtin::Resume),
     Date(date_builtin::Resume),
+    Disposable(disposable_builtin::Resume),
     Error(error_builtin::Resume),
     HasInstance(instanceof::Resume),
     Locale(locale_builtin::Resume),
@@ -146,6 +147,12 @@ where
             symbol_builtin::begin(host, budget, heap, method, call)
         );
     }
+    if let Builtin::Disposable(method) = builtin {
+        return invoke!(
+            Disposable,
+            disposable_builtin::begin(host, budget, heap, method, call)
+        );
+    }
     if let Builtin::Uri(method) = builtin {
         return invoke!(Uri, uri_builtin::begin(host, budget, heap, method, call));
     }
@@ -222,6 +229,10 @@ where
         Next::Symbol(next) => invoke!(
             Symbol,
             symbol_builtin::resume(host, budget, heap, next, result)
+        ),
+        Next::Disposable(next) => invoke!(
+            Disposable,
+            disposable_builtin::resume(host, budget, heap, next, result)
         ),
         Next::Uri(next) => invoke!(Uri, uri_builtin::resume(host, budget, heap, next, result)),
         Next::Array(next) => invoke!(
