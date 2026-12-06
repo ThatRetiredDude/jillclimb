@@ -162,6 +162,16 @@ impl<H: JobHost> Jobs<H> {
         Ok(())
     }
 
+    /// Inspect a job while preparing any required host storage.
+    pub fn peek(&self) -> Result<Option<Job>, Fault<H::Error>> {
+        if self.ready.count == 0 {
+            return Ok(None);
+        }
+        let slots = self.slots.as_ref().ok_or(Fault::InvalidState)?.as_ref();
+        let slot = slots.get(index(self.ready.first)?).ok_or(Fault::Capacity)?;
+        Ok(Some(slot.job.ok_or(Fault::InvalidState)?))
+    }
+
     /// Remove one job before invoking guest code. A callback may enqueue more
     /// jobs, which run after the remainder of the FIFO.
     pub fn pop(&mut self, host: &H, budget: &mut Budget) -> Result<Option<Job>, Fault<H::Error>> {
