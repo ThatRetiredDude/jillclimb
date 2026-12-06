@@ -590,6 +590,32 @@ impl<H: HeapHost> Heap<H> {
             .map(|p| p.descriptor))
     }
 
+    /// Count all own keys without interning virtual names. This lets callers
+    /// reserve their key snapshots before opening an unpublished batch.
+    pub fn own_key_count(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+    ) -> Result<usize, Fault<H::Error>> {
+        let keys = self.own_keys(host, budget, id)?;
+        let mut count = offset(keys.units)?
+            .checked_add(usize::from(keys.virtual_length))
+            .ok_or(Fault::Overflow)?;
+        let mut next = keys.head;
+        while let Some(index) = next {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let Entry::Property(property) = self.slot(index)? else {
+                return Err(Fault::InvalidState);
+            };
+            next = property.previous_for(id, index)?;
+            if property.descriptor.is_some() {
+                count = count.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+        }
+        Ok(count)
+    }
+
     /// Create an ordered cursor. Collect its keys before mutating the
     /// object or running guest code that could change its properties.
     pub fn own_keys(

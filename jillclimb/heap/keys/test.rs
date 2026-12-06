@@ -8,11 +8,13 @@ use property::{Descriptor, Partial};
 use value::{ObjectId, PropertyKey, Value};
 
 fn take(heap: &mut Heap<Local>, budget: &mut Budget, id: ObjectId) -> Vec<PropertyKey> {
+    let count = heap.own_key_count(&Local, budget, id).unwrap();
     let mut keys = heap.own_keys(&Local, budget, id).unwrap();
     let mut result = Vec::new();
     while let Some(key) = keys.next(&Local, budget, heap).unwrap() {
         result.push(key);
     }
+    assert_eq!(count, result.len());
     result
 }
 
@@ -70,6 +72,7 @@ fn virtual_names() {
     let obj = heap
         .create_object(&Local, &mut budget, ObjectKind::String(text), None)
         .unwrap();
+    assert_eq!(heap.own_key_count(&Local, &mut budget, obj), Ok(12));
     let mut cursor = heap.own_keys(&Local, &mut budget, obj).unwrap();
     for i in 0..10 {
         let expected = PropertyKey::String(heap.intern_index(&Local, &mut budget, i).unwrap());
