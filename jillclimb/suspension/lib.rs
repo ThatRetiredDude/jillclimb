@@ -421,13 +421,13 @@ where
         if table.len() != capacity {
             return Err(Fault::Capacity.into());
         }
-        for slot in &mut *table {
+        for slot in table {
             memory.check(host)?;
             slot.0 = None;
         }
         for index in 0..len {
             let owner = ObjectId::new(input.u32()?);
-            let (earlier, tail) = table.split_at_mut_checked(index).ok_or(Fault::Capacity)?;
+            let earlier = slots.as_ref().get(..index).ok_or(Fault::Capacity)?;
             for slot in earlier {
                 input.work(1)?;
                 if slot.0.as_ref().ok_or(Fault::InvalidState)?.owner == owner {
@@ -468,8 +468,13 @@ where
                     registers: regs,
                 },
             )?;
+            let table = slots.as_mut();
+            if table.len() != capacity {
+                return Err(Fault::Capacity.into());
+            }
+            let slot = table.get_mut(index).ok_or(Fault::Capacity)?;
             memory.check(host)?;
-            tail.first_mut().ok_or(Fault::Capacity)?.0 = Some(Entry {
+            slot.0 = Some(Entry {
                 owner,
                 context,
                 arguments,
