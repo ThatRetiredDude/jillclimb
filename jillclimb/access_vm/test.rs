@@ -1,0 +1,197 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use access_vm::{define, get, new_array, new_object, resolve_key, set};
+use call::{BuiltinStep, ErrorKind};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Intrinsic, WellKnownSymbol};
+use policy::{Budget, Policy};
+use property::{Descriptor, Kind};
+use value::{PropertyKey, Value};
+
+fn realm() -> (Budget, Heap<Local>) {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    ready(heap.reserve(
+        &Local,
+        &mut budget,
+        Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 12,
+        24,
+    ))
+    .unwrap();
+    heap.initialize_roots(&Local, &mut budget).unwrap();
+    for name in [
+        Intrinsic::ObjectPrototype,
+        Intrinsic::ArrayPrototype,
+        Intrinsic::StringPrototype,
+        Intrinsic::NumberPrototype,
+    ] {
+        let proto = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(name, proto).unwrap();
+    }
+    (budget, heap)
+}
+
+fn result(step: BuiltinStep) -> Value {
+    let BuiltinStep::Return(value) = step else {
+        panic!("unexpected {step:?}")
+    };
+    value
+}
+
+/// Numeric property names convert to canonical strings. Defining an array
+/// index raises its length, and invalid lengths throw even in sloppy mode.
+#[test]
+fn arrays() {
+    let (mut budget, mut heap) = realm();
+    let obj = result(ready(new_array(&Local, &mut budget, &mut heap)).unwrap());
+    let key = result(
+        ready(resolve_key(
+            &Local,
+            &mut budget,
+            &mut heap,
+            obj,
+            Value::Number(-0.0),
+        ))
+        .unwrap(),
+    );
+    let Value::String(id) = key else { panic!() };
+    assert_eq!(heap.string(id).unwrap(), [0x30]);
+    let value = Value::Boolean(true);
+    assert_eq!(
+        result(ready(define(&Local, &mut budget, &mut heap, obj, key, value)).unwrap()),
+        value
+    );
+    let length = Value::String(heap.intern_str(&Local, &mut budget, "length").unwrap());
+    assert_eq!(
+        ready(set(
+            &Local,
+            &mut budget,
+            &mut heap,
+            obj,
+            length,
+            Value::Number(-1.0),
+            false
+        ))
+        .unwrap(),
+        BuiltinStep::Error(ErrorKind::Range)
+    );
+    assert_eq!(
+        result(ready(get(&Local, &mut budget, &mut heap, obj, length)).unwrap()),
+        Value::Number(1.0)
+    );
+    assert_eq!(
+        result(ready(get(&Local, &mut budget, &mut heap, obj, key)).unwrap()),
+        value
+    );
+}
+
+/// A read-only inherited property rejects strict assignment. Literal
+/// definition creates an own data property and bypasses the prototype.
+#[test]
+fn strict_and_literal() {
+    let (mut budget, mut heap) = realm();
+    let sym = heap.create_symbol(&Local, &mut budget, None).unwrap();
+    let key = Value::Symbol(sym);
+    let prototype = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    let readonly = Descriptor {
+        kind: Kind::Data {
+            value: Value::Null,
+            writable: false,
+        },
+        ..Descriptor::data(Value::Null)
+    };
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            prototype,
+            PropertyKey::Symbol(sym),
+            readonly.into()
+        )
+        .unwrap()
+    );
+    let obj = result(ready(new_object(&Local, &mut budget, &mut heap)).unwrap());
+    let val = Value::Number(7.0);
+    for (strict, expected) in [
+        (true, BuiltinStep::Error(ErrorKind::Type)),
+        (false, BuiltinStep::Return(val)),
+    ] {
+        assert_eq!(
+            ready(set(&Local, &mut budget, &mut heap, obj, key, val, strict)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            result(ready(get(&Local, &mut budget, &mut heap, obj, key)).unwrap()),
+            Value::Null
+        );
+    }
+    assert_eq!(
+        result(ready(define(&Local, &mut budget, &mut heap, obj, key, val)).unwrap()),
+        val
+    );
+    assert_eq!(
+        result(ready(get(&Local, &mut budget, &mut heap, obj, key)).unwrap()),
+        val
+    );
+}
+
+/// Nullish checks precede key conversion. Primitive property access retains
+/// lone surrogates, uses original intrinsic prototypes and rejects data writes.
+#[test]
+fn primitive_references() {
+    let (mut budget, mut heap) = realm();
+    let obj = result(ready(new_object(&Local, &mut budget, &mut heap)).unwrap());
+    for base in [Value::Null, Value::Undefined] {
+        assert_eq!(
+            ready(resolve_key(&Local, &mut budget, &mut heap, base, obj)).unwrap(),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert_eq!(
+            ready(get(&Local, &mut budget, &mut heap, base, obj)).unwrap(),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert_eq!(
+            ready(set(
+                &Local,
+                &mut budget,
+                &mut heap,
+                base,
+                obj,
+                Value::Null,
+                false
+            ))
+            .unwrap(),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+    }
+    let text = Value::String(heap.intern(&Local, &mut budget, &[0xd800]).unwrap());
+    let key = Value::Number(0.0);
+    assert_eq!(
+        result(ready(get(&Local, &mut budget, &mut heap, text, key)).unwrap()),
+        text
+    );
+    let proto = Value::Object(heap.intrinsic(Intrinsic::NumberPrototype).unwrap());
+    result(ready(define(&Local, &mut budget, &mut heap, proto, key, text)).unwrap());
+    let receiver = Value::Number(2.0);
+    assert_eq!(
+        result(ready(get(&Local, &mut budget, &mut heap, receiver, key)).unwrap()),
+        text
+    );
+    assert_eq!(
+        ready(set(
+            &Local,
+            &mut budget,
+            &mut heap,
+            receiver,
+            key,
+            Value::Null,
+            true
+        ))
+        .unwrap(),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+}
