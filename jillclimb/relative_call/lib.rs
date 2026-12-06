@@ -77,7 +77,7 @@ enum State {
     Reply(Next, Result<Value, Value>),
     Prototype(ObjectId),
     Locales(ObjectId, Option<(locale_request::Resume, Value)>),
-    Selected(ObjectId, Option<StringId>),
+    Options(ObjectId, Option<StringId>),
     Read(Input, Option<(intl_option::Resume, Value)>),
     Create(Settings),
     Resolved(Options),
@@ -95,70 +95,23 @@ where
     budget: &'a mut Budget,
     heap: &'a mut Heap<H>,
     call: Call<'a>,
+    state: State,
 }
 
 impl<H> Context<'_, H>
 where
     H: HeapHost,
 {
-    async fn run(mut self, mut state: State) -> Result<CallStep<Resume>, Fault<H::Error>> {
+    async fn run(mut self) -> Result<CallStep<Resume>, Fault<H::Error>> {
         self.budget.charge(self.host, Resource::Fuel, 1)?;
         let answer = loop {
-            match state {
-                State::Start(method) => state = self.start(method)?,
-                State::Reply(next, result) => {
-                    let (Ok(value) | Err(value)) = result;
-                    self.heap.check_value(value)?;
-                    if result.is_err() {
-                        break BuiltinStep::Throw(value);
-                    }
-                    state = self.reply(next, value)?;
-                }
-                State::Prototype(target) => {
-                    match pin!(constructor_prototype::begin(
-                        self.host,
-                        self.budget,
-                        self.heap,
-                        target,
-                        PROTOTYPE
-                    ))
-                    .await?
-                    {
-                        constructor_prototype::Step::Ready(prototype) => {
-                            state = State::Locales(prototype, None)
-                        }
-                        constructor_prototype::Step::Invoke(step) => {
-                            return Ok(step.map_resume(|()| Resume(Next::Prototype(target))));
-                        }
-                    }
-                }
-                State::Locales(prototype, reply) => {
-                    pin!(self.locales(prototype, reply, &mut state)).await?
-                }
-                State::Selected(prototype, selection) => {
-                    let Some(input) = intl_option::Options::coerce(self.call.arg(1)) else {
-                        break BuiltinStep::Error(ErrorKind::Type);
-                    };
-                    let nu = pin!(locale_list::numbering_system(
-                        self.host,
-                        self.budget,
-                        self.heap,
-                        selection
-                    ))
-                    .await?;
-                    let options = Options {
-                        system: nu.unwrap_or_default(),
-                        extension: nu.is_some(),
-                        ..Options::default()
-                    };
-                    let settings = Settings {
-                        prototype,
-                        input,
-                        options,
-                    };
-                    state = State::Read(Input::Option(settings, Field::Matcher), None);
-                }
-                State::Read(input, reply) => pin!(self.collect(input, reply, &mut state)).await?,
+            match self.state {
+                State::Start(method) => self.start(method)?,
+                State::Reply(next, result) => self.reply(next, result)?,
+                State::Prototype(target) => pin!(self.prototype(target)).await?,
+                State::Locales(prototype, reply) => pin!(self.locales(prototype, reply)).await?,
+                State::Options(prototype, tag) => pin!(self.options(prototype, tag)).await?,
+                State::Read(input, reply) => pin!(self.collect(input, reply)).await?,
                 State::Supported => {
                     // TODO(anp) Route observable locale filtering through
                     // the VM's shared list collector when it is available.
@@ -189,33 +142,38 @@ where
         Ok(CallStep::Complete(answer))
     }
 
-    fn start(&self, method: Method) -> Result<State, Fault<H::Error>> {
+    fn start(&mut self, method: Method) -> Result<(), Fault<H::Error>> {
         if method == Method::Constructor {
-            return Ok(self.call.new_target.map_or(TYPE, State::Prototype));
+            self.state = self.call.new_target.map_or(TYPE, State::Prototype);
+        } else if self.call.new_target.is_some() {
+            self.state = TYPE;
+        } else if method == Method::SupportedLocalesOf {
+            self.state = State::Supported;
+        } else if let Value::Object(id) = self.call.receiver
+            && let ObjectKind::RelativeTimeFormat(options) = self.heap.kind(id)?
+        {
+            self.state = match method {
+                Method::ResolvedOptions => State::Resolved(options),
+                Method::Format => State::Read(Input::Amount(options, Output::Text), None),
+                Method::FormatToParts => State::Read(Input::Amount(options, Output::Parts), None),
+                Method::Constructor | Method::SupportedLocalesOf => {
+                    return Err(Fault::InvalidState);
+                }
+            };
+        } else {
+            self.state = TYPE;
         }
-        if self.call.new_target.is_some() {
-            return Ok(TYPE);
-        }
-        if method == Method::SupportedLocalesOf {
-            return Ok(State::Supported);
-        }
-        let Value::Object(id) = self.call.receiver else {
-            return Ok(TYPE);
-        };
-        let ObjectKind::RelativeTimeFormat(options) = self.heap.kind(id)? else {
-            return Ok(TYPE);
-        };
-        let output = match method {
-            Method::ResolvedOptions => return Ok(State::Resolved(options)),
-            Method::Format => Output::Text,
-            Method::FormatToParts => Output::Parts,
-            Method::Constructor | Method::SupportedLocalesOf => return Err(Fault::InvalidState),
-        };
-        Ok(State::Read(Input::Amount(options, output), None))
+        Ok(())
     }
 
-    fn reply(&mut self, next: Next, value: Value) -> Result<State, Fault<H::Error>> {
-        Ok(match next {
+    fn reply(&mut self, next: Next, result: Result<Value, Value>) -> Result<(), Fault<H::Error>> {
+        let (Ok(value) | Err(value)) = result;
+        self.heap.check_value(value)?;
+        if result.is_err() {
+            self.state = State::Invoke(CallStep::Complete(BuiltinStep::Throw(value)));
+            return Ok(());
+        }
+        self.state = match next {
             Next::Prototype(target) => {
                 let prototype = constructor_prototype::finish(
                     self.host,
@@ -225,21 +183,39 @@ where
                     value,
                     PROTOTYPE,
                 )?;
-                let Some(prototype) = prototype else {
-                    return Ok(TYPE);
-                };
-                State::Locales(prototype, None)
+                match prototype {
+                    Some(prototype) => State::Locales(prototype, None),
+                    None => TYPE,
+                }
             }
             Next::Locales(prototype, next) => State::Locales(prototype, Some((next, value))),
             Next::Input(input, next) => State::Read(input, Some((next, value))),
-        })
+        };
+        Ok(())
+    }
+
+    async fn prototype(&mut self, target: ObjectId) -> Result<(), Fault<H::Error>> {
+        let step = pin!(constructor_prototype::begin(
+            self.host,
+            self.budget,
+            self.heap,
+            target,
+            PROTOTYPE,
+        ))
+        .await?;
+        self.state = match step {
+            constructor_prototype::Step::Ready(prototype) => State::Locales(prototype, None),
+            constructor_prototype::Step::Invoke(step) => {
+                State::Invoke(step.map_resume(|()| Resume(Next::Prototype(target))))
+            }
+        };
+        Ok(())
     }
 
     async fn locales(
         &mut self,
         prototype: ObjectId,
         reply: Option<(locale_request::Resume, Value)>,
-        state: &mut State,
     ) -> Result<(), Fault<H::Error>> {
         let step = match reply {
             None => {
@@ -250,7 +226,7 @@ where
                     self.call.arg(0),
                     Goal::English
                 ))
-                .await?
+                .await
             }
             Some((next, value)) => {
                 pin!(locale_request::resume(
@@ -260,15 +236,48 @@ where
                     next,
                     Ok(value)
                 ))
-                .await?
+                .await
             }
         };
-        *state = match step {
-            locale_request::Step::Ready(tag) => State::Selected(prototype, tag),
+        self.select_locale(prototype, step?);
+        Ok(())
+    }
+
+    fn select_locale(&mut self, prototype: ObjectId, step: locale_request::Step) {
+        self.state = match step {
+            locale_request::Step::Ready(tag) => State::Options(prototype, tag),
             locale_request::Step::Invoke(step) => {
                 State::Invoke(step.map_resume(|next| Resume(Next::Locales(prototype, next))))
             }
         };
+    }
+
+    async fn options(
+        &mut self,
+        prototype: ObjectId,
+        tag: Option<StringId>,
+    ) -> Result<(), Fault<H::Error>> {
+        let Some(input) = intl_option::Options::coerce(self.call.arg(1)) else {
+            self.state = TYPE;
+            return Ok(());
+        };
+        let nu = pin!(locale_list::numbering_system(
+            self.host,
+            self.budget,
+            self.heap,
+            tag
+        ))
+        .await?;
+        let settings = Settings {
+            prototype,
+            input,
+            options: Options {
+                system: nu.unwrap_or_default(),
+                extension: nu.is_some(),
+                ..Options::default()
+            },
+        };
+        self.state = State::Read(Input::Option(settings, Field::Matcher), None);
         Ok(())
     }
 
@@ -276,7 +285,6 @@ where
         &mut self,
         mut input: Input,
         reply: Option<(intl_option::Resume, Value)>,
-        state: &mut State,
     ) -> Result<(), Fault<H::Error>> {
         let step = if let Some((next, value)) = reply {
             pin!(intl_option::resume(
@@ -286,54 +294,58 @@ where
                 next,
                 Ok(value)
             ))
-            .await?
+            .await
         } else {
-            pin!(self.read(&mut input)).await?
+            pin!(self.read(&mut input)).await
         };
-        *state = match step {
-            intl_option::Step::Invoke(step) => {
-                State::Invoke(step.map_resume(|next| Resume(Next::Input(input, next))))
-            }
-            intl_option::Step::Ready(value) => self.process(input, value)?,
-        };
-        Ok(())
+        self.process(input, step?)
     }
 
-    fn process(&mut self, input: Input, value: Option<Value>) -> Result<State, Fault<H::Error>> {
-        match input {
+    fn process(&mut self, input: Input, step: intl_option::Step) -> Result<(), Fault<H::Error>> {
+        let value = match step {
+            intl_option::Step::Invoke(step) => {
+                self.state =
+                    State::Invoke(step.map_resume(|next| Resume(Next::Input(input, next))));
+                return Ok(());
+            }
+            intl_option::Step::Ready(value) => value,
+        };
+        self.state = match input {
             Input::Option(mut settings, field) => {
                 if let Some(value) = value
                     && let Err(error) = self.accept(&mut settings.options, field, value)?
                 {
-                    return Ok(State::Error(error));
+                    State::Error(error)
+                } else if let Some(next) = field.next() {
+                    State::Read(Input::Option(settings, next), None)
+                } else {
+                    State::Create(settings)
                 }
-                let Some(next) = field.next() else {
-                    return Ok(State::Create(settings));
-                };
-                Ok(State::Read(Input::Option(settings, next), None))
             }
             Input::Amount(options, output) => {
                 let value = value.ok_or(Fault::InvalidState)?;
-                let Some(amount) = to_number(self.host, self.budget, self.heap, value)? else {
-                    return Ok(TYPE);
-                };
                 // Even a non-finite number requires the unit conversion.
-                Ok(State::Read(Input::Unit(options, output, amount), None))
+                match to_number(self.host, self.budget, self.heap, value)? {
+                    Some(amount) => State::Read(Input::Unit(options, output, amount), None),
+                    None => TYPE,
+                }
             }
             Input::Unit(options, output, amount) => {
                 let value = value.ok_or(Fault::InvalidState)?;
-                let Some(text) = Text::new(value)? else {
-                    return Ok(TYPE);
-                };
-                if !amount.is_finite() {
-                    return Ok(RANGE);
+                if let Some(text) = Text::new(value)? {
+                    if amount.is_finite()
+                        && let Some(unit) = Unit::parse(text.units(self.heap.strings()?)?)
+                    {
+                        State::Render(options, output, amount, unit)
+                    } else {
+                        RANGE
+                    }
+                } else {
+                    TYPE
                 }
-                let Some(unit) = Unit::parse(text.units(self.heap.strings()?)?) else {
-                    return Ok(RANGE);
-                };
-                Ok(State::Render(options, output, amount, unit))
             }
-        }
+        };
+        Ok(())
     }
 
     async fn read(&mut self, input: &mut Input) -> Result<intl_option::Step, Fault<H::Error>> {
@@ -498,8 +510,9 @@ where
         budget,
         heap,
         call,
+        state: State::Start(method),
     }
-    .run(State::Start(method))
+    .run()
 }
 
 pub fn resume<'a, H>(
@@ -518,6 +531,7 @@ where
         budget,
         heap,
         call,
+        state: State::Reply(resume.0, result),
     }
-    .run(State::Reply(resume.0, result))
+    .run()
 }
