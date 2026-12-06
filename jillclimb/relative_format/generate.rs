@@ -31,10 +31,7 @@ impl<'a> Field<'a> {
             assert!(matches!(tense, "past" | "future"));
             for item in select(time.body(), "relativeTimePattern") {
                 let count = item.attr("count").unwrap();
-                assert!(matches!(
-                    count,
-                    "zero" | "one" | "two" | "few" | "many" | "other"
-                ));
+                assert!(locale_source::is_category(count));
                 self.patterns.insert((tense, count), item.text());
             }
         }
@@ -48,30 +45,15 @@ impl<'a> Field<'a> {
         println!("],");
         for tense in ["past", "future"] {
             let fallback = &self.patterns[&(tense, "other")];
-            println!("{tense}: Forms {{ other: {}, more: &[", pattern(fallback));
-            for (count, category) in [
-                ("zero", "Zero"),
-                ("one", "One"),
-                ("two", "Two"),
-                ("few", "Few"),
-                ("many", "Many"),
-            ] {
-                if let Some(text) = self.patterns.get(&(tense, count))
-                    && text != fallback
-                {
-                    println!("(PluralCategory::{category}, {}),", pattern(text));
-                }
-            }
-            println!("] }},");
+            let forms = locale_source::forms(
+                fallback,
+                |count| self.patterns.get(&(tense, count)),
+                locale_source::label,
+            );
+            println!("{tense}: {forms},");
         }
         println!("}},");
     }
-}
-
-fn pattern(text: &str) -> String {
-    let (before, after) = text.split_once("{0}").unwrap();
-    assert!(!before.contains(['{', '}']) && !after.contains(['{', '}']));
-    format!("Label {{ before: {before:?}, after: {after:?} }}")
 }
 
 fn main() {

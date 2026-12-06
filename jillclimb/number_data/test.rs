@@ -7,6 +7,15 @@ use number_locale::Locale;
 use number_unit::available_units;
 use plural_rules::Category;
 
+const CATEGORIES: [Category; 6] = [
+    Category::Zero,
+    Category::One,
+    Category::Two,
+    Category::Few,
+    Category::Many,
+    Category::Other,
+];
+
 /// Currency defaults include fractional, whole, and three-place amounts.
 /// English names, root symbols and open-ended tenders remain distinct.
 #[test]
@@ -18,13 +27,15 @@ fn currencies() {
         for code in active.clone() {
             let data = Table::get(locale).currency(code).unwrap();
             assert_eq!(data.digits, Currency::get(code).unwrap().digits);
-            assert!(!data.one.is_empty() && !data.other.is_empty());
+            for category in CATEGORIES {
+                assert!(!data.name(category).is_empty());
+            }
             assert!(!data.symbol.is_empty() && !data.narrow.is_empty());
         }
     }
     let usd = Currency::get("USD").unwrap();
     assert_eq!(usd.symbol, "$");
-    assert_eq!(usd.other, "US dollars");
+    assert_eq!(usd.name(Category::Other), "US dollars");
     assert_eq!(usd.digits, 2);
     assert_eq!(Currency::get("CAD").unwrap().narrow, "$");
     assert_eq!(Currency::get("JPY").unwrap().digits, 0);
@@ -36,7 +47,8 @@ fn currencies() {
     let xad = Currency::get("XAD").unwrap();
     assert_eq!(xad.digits, 2);
     assert_eq!(xad.display, None);
-    assert_eq!((xad.one, xad.other), ("XAD", "XAD"));
+    assert!(!xad.varies());
+    assert_eq!(xad.name(Category::Other), "XAD");
     assert!(Currency::get("DEM").is_some());
     assert!(!available_currencies().any(|c| c == "DEM"));
     assert!(Currency::get("ZZZ").is_none());
@@ -51,7 +63,11 @@ fn labels() {
         for name in available_units() {
             let unit = table.unit(name).unwrap();
             for width in [&unit.short, &unit.narrow, &unit.long] {
-                for label in [width.one, width.other, width.per] {
+                for label in CATEGORIES
+                    .map(|c| width.label(c))
+                    .into_iter()
+                    .chain([width.per])
+                {
                     let len = label.before.len() + label.after.len();
                     assert!(len > 0 && 2 * len <= LABEL_WIDTH);
                 }
@@ -60,14 +76,39 @@ fn labels() {
     }
     let english = Table::get(Locale::English);
     assert_eq!(
-        english.unit("mile-per-hour").unwrap().short.one.after,
+        english
+            .unit("mile-per-hour")
+            .unwrap()
+            .short
+            .label(Category::One)
+            .after,
         " mph"
     );
     assert_eq!(english.unit("hour").unwrap().short.per.after, "/h");
-    assert_eq!(english.unit("foot").unwrap().long.other.after, " feet");
-    assert_eq!(english.unit("celsius").unwrap().short.one.after, "°C");
+    assert_eq!(
+        english
+            .unit("foot")
+            .unwrap()
+            .long
+            .label(Category::Other)
+            .after,
+        " feet"
+    );
+    assert_eq!(
+        english
+            .unit("celsius")
+            .unwrap()
+            .short
+            .label(Category::One)
+            .after,
+        "°C"
+    );
     let japanese = Table::get(Locale::Japanese);
-    let label = japanese.unit("mile-per-hour").unwrap().long.other;
+    let label = japanese
+        .unit("mile-per-hour")
+        .unwrap()
+        .long
+        .label(Category::Other);
     assert_eq!((label.before, label.after), ("時速 ", " マイル"));
 }
 

@@ -87,17 +87,16 @@ pub struct Compact {
     // The first decimal magnitude selecting this row may exceed its exponent.
     pub first: i32,
     pub power: i32,
-    pub one: &'static str,
-    pub other: &'static str,
+    forms: Forms<&'static str>,
 }
 
 impl Compact {
     pub fn label(&self, category: Category) -> &'static str {
-        singular(category, self.one, self.other)
+        self.forms.get(category)
     }
 
-    pub fn varies(&self) -> bool {
-        self.one != self.other
+    pub const fn varies(&self) -> bool {
+        !self.forms.more.is_empty()
     }
 }
 
@@ -125,8 +124,7 @@ pub struct Currency {
     pub digits: u8,
     pub symbol: &'static str,
     pub narrow: &'static str,
-    pub one: &'static str,
-    pub other: &'static str,
+    forms: Forms<&'static str>,
     /// A translated name can be absent even when fraction digits are known.
     pub display: Option<&'static str>,
 }
@@ -137,11 +135,11 @@ impl Currency {
     }
 
     pub fn name(&self, category: Category) -> &'static str {
-        singular(category, self.one, self.other)
+        self.forms.get(category)
     }
 
-    pub fn varies(&self) -> bool {
-        self.one != self.other
+    pub const fn varies(&self) -> bool {
+        !self.forms.more.is_empty()
     }
 }
 
@@ -153,14 +151,13 @@ pub struct Unit {
 }
 
 pub struct Patterns {
-    pub one: Label,
-    pub other: Label,
+    forms: Forms<Label>,
     pub per: Label,
 }
 
 impl Patterns {
     pub fn label(&self, category: Category) -> Label {
-        singular(category, self.one, self.other)
+        self.forms.get(category)
     }
 }
 
@@ -194,15 +191,6 @@ struct Tables {
     active: &'static [&'static str],
     width: usize,
     families: Families<Table>,
-}
-
-// TODO(anp) Use Forms when the label generator emits additional categories.
-fn singular<T>(category: Category, one: T, other: T) -> T {
-    if category == Category::One {
-        one
-    } else {
-        other
-    }
 }
 
 /// Currencies with an open-ended tender record in the pinned data.

@@ -9,7 +9,9 @@ use number_data::{Forms, Label, Table};
 use number_locale::Families;
 use number_localize::{Localized, Part};
 use number_round::WIDTH;
-use number_style::{Options as Number, PluralCategory, PluralLocale, PluralSelector, Sign};
+use number_style::{
+    Options as Number, PluralCategory as Category, PluralLocale, PluralSelector, Sign,
+};
 use policy::Fault;
 use relative_style::{Locale, Numeric, Options, Style};
 
