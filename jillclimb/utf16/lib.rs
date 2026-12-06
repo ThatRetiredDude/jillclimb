@@ -76,6 +76,41 @@ impl CodePoint {
     }
 }
 
+/// ASCII hexadecimal digits in ECMAScript strings.
+#[derive(Clone, Copy)]
+pub enum Hex {
+    Upper,
+    Lower,
+}
+
+impl Hex {
+    /// Accept either case. Check the complete code unit before narrowing.
+    pub fn parse_byte(high: u16, low: u16) -> Option<u8> {
+        let digit = |unit| char::from_u32(u32::from(unit))?.to_digit(16);
+        u8::try_from((digit(high)? << 4) | digit(low)?).ok()
+    }
+
+    pub fn byte(self, byte: u8) -> [u16; 2] {
+        let digit = |nibble: u8| {
+            let base = match self {
+                _ if nibble < 10 => b'0',
+                Self::Upper => b'A' - 10,
+                Self::Lower => b'a' - 10,
+            };
+            // Both nibbles are four bits wide, so saturation is impossible.
+            u16::from(base.saturating_add(nibble))
+        };
+        [digit(byte >> 4), digit(byte & 15)]
+    }
+
+    pub fn unit(self, unit: u16) -> [u16; 4] {
+        let [low, high] = unit.to_le_bytes();
+        let [a, b] = self.byte(high);
+        let [c, d] = self.byte(low);
+        [a, b, c, d]
+    }
+}
+
 /// Write well-formed text to fixed scratch space. An individual `write_str`
 /// succeeds in full or leaves the cursor and buffer unchanged. Callers must
 /// meter unbounded input and publish formatted output only after success.

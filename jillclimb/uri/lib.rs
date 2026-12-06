@@ -5,6 +5,8 @@
 use core::error::Error;
 use core::{fmt, mem, slice, str};
 
+use utf16::Hex;
+
 const RESERVED: &[u8] = b";/?:@&=+$,#";
 const PERCENT: u16 = 0x25;
 const SMALL_U: u16 = 0x75;
@@ -128,18 +130,16 @@ impl<'a> Transform<'a> {
     }
 
     fn escape(&mut self, unit: &'a u16) -> &[u16] {
-        let [low, high] = unit.to_le_bytes();
-        if high == 0 {
-            if low.is_ascii_alphanumeric() || b"_@*+-./".contains(&low) {
+        if let Ok(byte) = u8::try_from(*unit) {
+            if byte.is_ascii_alphanumeric() || b"_@*+-./".contains(&byte) {
                 return slice::from_ref(unit);
             }
             let [first, ..] = &mut self.scratch;
-            *first = percent(low);
+            *first = percent(byte);
             return first;
         }
         let [pair @ .., _, _] = &mut self.scratch;
-        let [_, a, b] = percent(high);
-        let [_, c, d] = percent(low);
+        let [a, b, c, d] = Hex::Upper.unit(*unit);
         *pair = [[PERCENT, SMALL_U, a], [b, c, d]];
         pair.as_flattened()
     }
@@ -159,19 +159,15 @@ impl fmt::Display for Malformed {
 impl Error for Malformed {}
 
 fn percent(byte: u8) -> [u16; 3] {
-    let hex = |nibble: u8| {
-        let base = if nibble < 10 { b'0' } else { b'A' - 10 };
-        // The nibble is four bits wide, so saturation is impossible.
-        u16::from(base.saturating_add(nibble))
-    };
-    [PERCENT, hex(byte >> 4), hex(byte & 15)]
+    let [high, low] = Hex::Upper.byte(byte);
+    [PERCENT, high, low]
 }
 
 fn read_byte(input: &mut &[u16]) -> Result<u8, Malformed> {
     let [PERCENT, high, low, tail @ ..] = *input else {
         return Err(Malformed);
     };
-    let byte = hex_byte(*high, *low).ok_or(Malformed)?;
+    let byte = Hex::parse_byte(*high, *low).ok_or(Malformed)?;
     *input = tail;
     Ok(byte)
 }
@@ -179,16 +175,11 @@ fn read_byte(input: &mut &[u16]) -> Result<u8, Malformed> {
 fn unescape(input: &[u16]) -> Option<(u16, &[u16])> {
     match input {
         [SMALL_U, a, b, c, d, tail @ ..] => {
-            let high = hex_byte(*a, *b)?;
-            let low = hex_byte(*c, *d)?;
+            let high = Hex::parse_byte(*a, *b)?;
+            let low = Hex::parse_byte(*c, *d)?;
             Some((u16::from_le_bytes([low, high]), tail))
         }
-        [high, low, tail @ ..] => Some((u16::from(hex_byte(*high, *low)?), tail)),
+        [high, low, tail @ ..] => Some((u16::from(Hex::parse_byte(*high, *low)?), tail)),
         _ => None,
     }
-}
-
-fn hex_byte(high: u16, low: u16) -> Option<u8> {
-    let digit = |unit| char::from_u32(u32::from(unit))?.to_digit(16);
-    u8::try_from((digit(high)? << 4) | digit(low)?).ok()
 }

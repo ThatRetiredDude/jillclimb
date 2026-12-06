@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use policy::{Budget, Fault, Host, Resource};
+use utf16::Hex;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Decode {
@@ -61,7 +62,7 @@ impl Decode {
                         return Err(Fault::InvalidState);
                     };
                     rest = tail;
-                    if let Some(value) = hex(*high, *low) {
+                    if let Some(value) = Hex::parse_byte(*high, *low) {
                         Chunk::One([value])
                     } else {
                         Chunk::Invalid
@@ -309,9 +310,7 @@ impl Encode {
             Self::Hex => {
                 for (&byte, pair) in input.iter().zip(output.as_chunks_mut::<2>().0) {
                     budget.charge(host, Resource::Fuel, 1)?;
-                    for (unit, digit) in pair.iter_mut().zip([byte >> 4, byte & 15]) {
-                        *unit = code(b"0123456789abcdef", digit)?;
-                    }
+                    *pair = Hex::Lower.byte(byte);
                 }
             }
             Self::Base64 { alphabet, .. } => {
@@ -347,11 +346,6 @@ fn code<E>(table: &[u8], digit: u8) -> Result<u16, Fault<E>> {
     Ok(u16::from(
         *table.get(usize::from(digit)).ok_or(Fault::InvalidState)?,
     ))
-}
-
-fn hex(high: u16, low: u16) -> Option<u8> {
-    let digit = |unit| char::from_u32(u32::from(unit))?.to_digit(16);
-    u8::try_from((digit(high)? << 4) | digit(low)?).ok()
 }
 
 fn next<H>(host: &H, budget: &mut Budget, rest: &mut &[u16]) -> Result<Option<u16>, Fault<H::Error>>

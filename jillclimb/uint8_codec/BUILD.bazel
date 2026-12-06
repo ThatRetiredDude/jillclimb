@@ -4,7 +4,10 @@ interpreter_library(
     name = "uint8_codec",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
-    deps = ["//jillclimb/policy"],
+    deps = [
+        "//jillclimb/policy",
+        "//jillclimb/utf16",
+    ],
 )
 
 host_test(
