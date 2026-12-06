@@ -13,28 +13,37 @@ use regexp_properties::Property;
 pub struct Character {
     flags: Flags,
     test: Test,
+    inverted: bool,
 }
 
 impl Character {
     /// Accept only atoms with one possible end position and no capture effects.
-    /// Set expressions and classes containing strings have their own matcher.
+    /// Compound set expressions and string classes have their own matcher.
     pub fn atom(pattern: Pattern<'_>, node: Node) -> Option<Self> {
         if let Node::Literal(literal, flags) = node {
             return Some(Self {
                 flags,
                 test: Test::Literal(literal),
+                inverted: false,
             });
         }
         if let Node::Dot(flags) = node {
             return Some(Self {
                 flags,
                 test: Test::Dot,
+                inverted: false,
             });
         }
         if let Node::Class(root, flags) = node
             && !pattern.may_contain_strings(root)
         {
-            return Self::member(pattern.set(root)?, flags);
+            let set = pattern.set(root)?;
+            if let Set::Not(child) = set {
+                let mut member = Self::member(pattern.set(child)?, flags)?;
+                member.inverted = true;
+                return Some(member);
+            }
+            return Self::member(set, flags);
         }
         None
     }
@@ -55,7 +64,11 @@ impl Character {
             | Set::Difference(..)
             | Set::String(_) => return None,
         };
-        Some(Self { flags, test })
+        Some(Self {
+            flags,
+            test,
+            inverted: false,
+        })
     }
 
     pub const fn flags(self) -> Flags {
@@ -64,7 +77,7 @@ impl Character {
 
     pub fn matches(self, cp: u32) -> bool {
         let flags = self.flags;
-        match self.test {
+        let member = match self.test {
             Test::Literal(literal) => canonicalize(flags, cp) == canonicalize(flags, literal),
             Test::Dot => flags.dot_all() || !line(cp),
             Test::Empty => false,
@@ -83,7 +96,10 @@ impl Character {
                     any_equivalent(flags, cp, |other| property.contains(other)) != negative
                 }
             }
-        }
+        };
+        // A bracketed complement negates membership after case folding,
+        // even when its operand is itself a negative property escape.
+        member != self.inverted
     }
 }
 

@@ -443,3 +443,25 @@ fn shorter_character_runs() {
     assert_eq!(whole(r"^\P{Lowercase_Letter}+a$", "iv", "aa"), None);
     assert_eq!(whole(r"^[\q{ab|a}]+b$", "v", "abab"), Some(0..4));
 }
+
+/// Negated character runs reuse scratch when searching or shortening.
+/// Bracket negation applies to the result of folding each property escape.
+#[test]
+fn negated_character_runs() {
+    let mut slots = Vec::new();
+    let re = pattern(r"[^:]*:", "u", &mut slots);
+    let text = [0xd83d, 0xdc1b].repeat(128);
+    let mut frames = [Frame::default(); 4];
+    assert!(matches!(
+        Matcher::new(re, &text, 0).run(&mut frames, UNMETERED),
+        Ok(Outcome::NoMatch)
+    ));
+    assert_eq!(whole(r"^(?i:[^k]+)K$", "u", "🐛K"), Some(0..3));
+    assert_eq!(whole(r"^(?i:[^k]+)K$", "u", "🐛kK"), None);
+    assert_eq!(whole(r"^[^\P{ASCII}]+$", "iu", "ſK"), None);
+    assert_eq!(whole(r"^[^\P{ASCII}]+$", "iv", "ſK"), Some(0..2));
+    assert_eq!(
+        exec(r"(?<=^(.)([^:]{1,3}))$", "v", "🐛a🪺", 0),
+        Some(vec![Some(5..5), Some(0..2), Some(2..5)])
+    );
+}
