@@ -21,6 +21,7 @@ pub enum Record {
     Root(Option<u32>),
     BoundArgument(Value),
     DurationTail([f64; 7]),
+    FinalizationCell(ObjectId, weak_cell::Cell),
     String {
         end: u32,
     },
@@ -98,6 +99,11 @@ impl Record {
             Self::Root(id) => {
                 out.u8(0)?;
                 write_index(out, id)
+            }
+            Self::FinalizationCell(owner, cell) => {
+                out.u8(25)?;
+                out.u32(owner.index())?;
+                cell.write(out)
             }
             Self::BoundArgument(value) => {
                 out.u8(7)?;
@@ -226,6 +232,10 @@ impl Record {
             0 => Ok(Self::Root(read_index(input)?)),
             7 => Ok(Self::BoundArgument(input.value()?)),
             20 => Ok(Self::DurationTail(duration_fields(input)?)),
+            25 => Ok(Self::FinalizationCell(
+                ObjectId::new(input.u32()?),
+                weak_cell::Cell::read(input)?,
+            )),
             1 => Ok(Self::String { end: input.u32()? }),
             2 => Ok(Self::Symbol(read_index(input)?.map(StringId::new))),
             3 => Ok(Self::RegisteredSymbol(StringId::new(input.u32()?))),
@@ -514,6 +524,14 @@ where
             out.u32(buffer.index())?;
             view.write_snapshot(out)
         }
+        ObjectKind::WeakRef(target) => {
+            out.u8(53)?;
+            out.value(target.value())
+        }
+        ObjectKind::FinalizationRegistry { cleanup, .. } => {
+            out.u8(54)?;
+            out.u32(cleanup.index())
+        }
         ObjectKind::Collection(id) => {
             out.u8(36)?;
             id.write_snapshot(out)
@@ -638,6 +656,11 @@ where
         33 => ObjectKind::DataView {
             buffer: ObjectId::new(input.u32()?),
             view: DataView::read_snapshot(input)?,
+        },
+        53 => ObjectKind::WeakRef(weak_cell::Target::read(input)?),
+        54 => ObjectKind::FinalizationRegistry {
+            cleanup: ObjectId::new(input.u32()?),
+            last: None,
         },
         36 => ObjectKind::Collection(CollectionId::read_snapshot(input)?),
         37 => ObjectKind::CollectionIterator(CollectionIterator::read_snapshot(input)?),

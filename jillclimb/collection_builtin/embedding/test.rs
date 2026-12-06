@@ -177,3 +177,54 @@ fn set_predicate_effects() {
     ";
     assert_eq!(eval(&realm, source), Value::Boolean(true));
 }
+
+/// Targets are objects or non-registered symbols. Invalid constructors,
+/// borrowed methods, tokens and held aliases fail with `TypeError`.
+#[test]
+fn weak_identities_and_invalid_arguments() {
+    let source = r"
+        let o={}, s=Symbol(), registered=Symbol.for('weak');
+        let w=new WeakRef(o), r=new FinalizationRegistry(()=>{});
+        function invalid(f){try{f();return false;}catch(e){return e.name==='TypeError';}}
+        w.deref()===o && new WeakRef(s).deref()===s
+            && new WeakRef(Symbol.iterator).deref()===Symbol.iterator
+            && WeakRef.prototype[Symbol.toStringTag]==='WeakRef'
+            && FinalizationRegistry.prototype[Symbol.toStringTag]==='FinalizationRegistry'
+            && WeakRef.length===1 && FinalizationRegistry.length===1
+            && w.deref.length===0 && r.register.length===2 && r.unregister.length===1
+            && invalid(()=>WeakRef(o)) && invalid(()=>new WeakRef(null))
+            && invalid(()=>new WeakRef(registered)) && invalid(()=>w.deref.call(r))
+            && invalid(()=>FinalizationRegistry(()=>{}))
+            && invalid(()=>new FinalizationRegistry(o))
+            && invalid(()=>r.register.call(w,o)) && invalid(()=>r.unregister.call(w,s))
+            && invalid(()=>r.register(o,o)) && invalid(()=>r.register(s,s))
+            && invalid(()=>r.register(registered,5)) && invalid(()=>r.register(o,5,null))
+            && invalid(()=>r.register(o,5,registered)) && invalid(()=>r.unregister(registered))
+            && invalid(()=>r.unregister()) && !r.unregister(o);
+    ";
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(eval(&realm, source), Value::Boolean(true));
+    }
+}
+
+/// Unregistration removes all matches in this registry. A subsequent
+/// registration with the same token belongs to a new group.
+#[test]
+fn reused_finalization_token_and_distinct_registries() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let source = r"
+        let o={}, s=Symbol(), calls=0, f=()=>{calls++};
+        let a=new FinalizationRegistry(f), b=new FinalizationRegistry(f);
+        a.register(o,0,s); a.register(s,1,s); b.register(o,2,s);
+        a.register(o,3,o); a.register(o,4,Symbol.iterator);
+        a.register(s,5); a.register(o,6,undefined);
+        a.unregister(s) && !a.unregister(s) && b.unregister(s)
+            && !b.unregister(o) && a.unregister(o) && !a.unregister(o)
+            && a.register(o,7,s)===undefined && a.unregister(s)
+            && !a.unregister(s) && a.unregister(Symbol.iterator)
+            && !a.unregister(Symbol.iterator) && calls===0;
+    ";
+    assert_eq!(eval(&realm, source), Value::Boolean(true));
+    assert!(!run(realm.run_next_job()).unwrap());
+}

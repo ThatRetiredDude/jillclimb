@@ -26,6 +26,7 @@ interpreter_library(
         "//jillclimb/string_unit",
         "//jillclimb/typed_index",
         "//jillclimb/value",
+        "//jillclimb/weak_cell",
     ],
 )
 

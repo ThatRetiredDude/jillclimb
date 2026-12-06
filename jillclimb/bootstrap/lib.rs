@@ -44,6 +44,11 @@ const TAGS: &[(Intrinsic, &str)] = &[
     (Intrinsic::SetPrototype, "Set"),
     (Intrinsic::WeakMapPrototype, "WeakMap"),
     (Intrinsic::WeakSetPrototype, "WeakSet"),
+    (Intrinsic::WeakRefPrototype, "WeakRef"),
+    (
+        Intrinsic::FinalizationRegistryPrototype,
+        "FinalizationRegistry",
+    ),
     (Intrinsic::MapIteratorPrototype, "Map Iterator"),
     (Intrinsic::SetIteratorPrototype, "Set Iterator"),
     (Intrinsic::SymbolPrototype, "Symbol"),

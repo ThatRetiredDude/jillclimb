@@ -70,6 +70,11 @@ pub enum ObjectKind {
     },
     Collection(CollectionId),
     CollectionIterator(CollectionIterator),
+    WeakRef(weak_cell::Target),
+    FinalizationRegistry {
+        cleanup: ObjectId,
+        last: Option<u32>,
+    },
     ArrayBuffer(BufferId),
     TypedArray {
         buffer: ObjectId,

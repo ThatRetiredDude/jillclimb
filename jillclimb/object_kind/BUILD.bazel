@@ -15,5 +15,6 @@ interpreter_library(
         "//jillclimb/temporal",
         "//jillclimb/typed_array",
         "//jillclimb/value",
+        "//jillclimb/weak_cell",
     ],
 )

@@ -19,6 +19,7 @@ use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use string_index::{Index, Placement};
 use value::{ExportId, ObjectId, ParameterId, PrivateId, PropertyKey, StringId, SymbolId, Value};
+use weak_cell::{Cell, Target};
 
 pub use heap_record::ClassField;
 pub use heap_storage::copy;
@@ -381,6 +382,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::Empty
             | Entry::Argument { .. }
             | Entry::DurationTail(_)
+            | Entry::FinalizationCell { .. }
             | Entry::BoundArgument(_)
             | Entry::Pending(..)
             | Entry::Root(_)
@@ -433,6 +435,107 @@ impl<H: HeapHost> Heap<H> {
         Ok(None)
     }
 
+    /// `CanBeHeldWeakly` includes well-known symbols but excludes the
+    /// registered symbols produced by `Symbol.for`.
+    pub fn weak_target(&self, value: Value) -> Result<Option<Target>, Fault<H::Error>> {
+        match value {
+            Value::Object(id) => {
+                self.object(id)?;
+                Ok(Some(Target::Object(id)))
+            }
+            Value::Symbol(id) if self.symbol_key(id)?.is_none() => Ok(Some(Target::Symbol(id))),
+            Value::Symbol(_)
+            | Value::Undefined
+            | Value::Null
+            | Value::Boolean(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::BigInt(_) => Ok(None),
+        }
+    }
+
+    /// Publish a reserved registration and its owner link together.
+    pub fn register_cell(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: ObjectId,
+        target: Target,
+        held: Value,
+        token: Option<Target>,
+    ) -> Result<(), Fault<H::Error>> {
+        let ObjectKind::FinalizationRegistry { cleanup, last } = self.kind(owner)? else {
+            return Err(Fault::InvalidState);
+        };
+        let mut batch = self.batch();
+        let index = batch.push(
+            host,
+            budget,
+            Entry::FinalizationCell {
+                owner,
+                previous: last,
+                cell: Cell::Registered {
+                    target,
+                    held,
+                    token,
+                },
+            },
+        )?;
+        batch.commit_kind(
+            host,
+            budget,
+            owner,
+            ObjectKind::FinalizationRegistry {
+                cleanup,
+                last: Some(index),
+            },
+        )
+    }
+
+    /// The latest entry for a token determines membership. A cutoff
+    /// removes all earlier registrations with one cancellable update.
+    pub fn unregister_cells(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        registry: ObjectId,
+        token: Target,
+    ) -> Result<bool, Fault<H::Error>> {
+        let ObjectKind::FinalizationRegistry { last, .. } = self.kind(registry)? else {
+            return Err(Fault::InvalidState);
+        };
+        let mut next = last;
+        while let Some(index) = next {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let Entry::FinalizationCell {
+                owner,
+                previous,
+                cell,
+            } = self.slot(index)?
+            else {
+                return Err(Fault::InvalidState);
+            };
+            if owner != registry || previous.is_some_and(|id| id >= index) {
+                return Err(Fault::InvalidState);
+            }
+            if cell.token() == Some(token) {
+                if matches!(cell, Cell::Removed(_)) {
+                    return Ok(false);
+                }
+                let entry = self.slot_mut(offset(index)?)?;
+                budget.check(host)?;
+                *entry = Entry::FinalizationCell {
+                    owner,
+                    previous,
+                    cell: Cell::Removed(token),
+                };
+                return Ok(true);
+            }
+            next = previous;
+        }
+        Ok(false)
+    }
+
     pub fn symbol_key(&self, id: SymbolId) -> Result<Option<StringId>, Fault<H::Error>> {
         match self.slot(id.index())? {
             Entry::Symbol(_) => Ok(None),
@@ -440,6 +543,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::Empty
             | Entry::Argument { .. }
             | Entry::DurationTail(_)
+            | Entry::FinalizationCell { .. }
             | Entry::BoundArgument(_)
             | Entry::Pending(..)
             | Entry::Root(_)
@@ -2180,6 +2284,9 @@ impl<H: HeapHost> Heap<H> {
                     return Err(Fault::InvalidState.into());
                 }
                 Entry::ClassField(link) => Record::ClassField(link.field),
+                Entry::FinalizationCell { owner, cell, .. } => {
+                    Record::FinalizationCell(owner, cell)
+                }
                 Entry::ForIn(state) => Record::ForIn(state.object),
                 Entry::Argument { item, .. } => {
                     Record::Argument(item.map(|(previous, value)| (previous.0, value)))
@@ -2400,6 +2507,7 @@ impl<H: HeapHost> Heap<H> {
                     // predate this entry. Derive the count from that prefix.
                     self.argument_entry(item.map(|(id, value)| (ArgumentList(id), value)))?
                 }
+                Record::FinalizationCell(owner, cell) => self.read_cell(owner, cell, &external)?,
                 Record::BoundArgument(value) => {
                     if matches!(value, Value::Object(id) if offset(id.index())? >= binding.start)
                         || matches!(value, Value::BigInt(id) if !external(ObjectKind::BigInt(id)))
@@ -2598,6 +2706,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::ClassField(_)
                 | Entry::Argument { .. }
                 | Entry::DurationTail(_)
+                | Entry::FinalizationCell { .. }
                 | Entry::BoundArgument(_)
                 | Entry::String { .. }
                 | Entry::Symbol(_)
@@ -2607,6 +2716,39 @@ impl<H: HeapHost> Heap<H> {
             }
         }
         Ok(())
+    }
+
+    /// Registrations capture only already-created guest values. Rebuild
+    /// their per-registry order while those are the only visible slots.
+    fn read_cell<E>(
+        &mut self,
+        owner: ObjectId,
+        cell: Cell,
+        external: &impl Fn(ObjectKind) -> bool,
+    ) -> Result<Entry, SnapshotError<H::Error, E>> {
+        if let Some(token) = cell.token()
+            && self.weak_target(token.value())?.is_none()
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        if let Cell::Registered { target, held, .. } = cell {
+            if self.weak_target(target.value())?.is_none()
+                || matches!(held, Value::BigInt(id) if !external(ObjectKind::BigInt(id)))
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            self.check_value(held)?;
+        }
+        let index = encode(self.cursor.slots)?;
+        let ObjectKind::FinalizationRegistry { last, .. } = &mut self.object_mut(owner)?.kind
+        else {
+            return Err(SnapshotError::Invalid);
+        };
+        Ok(Entry::FinalizationCell {
+            owner,
+            previous: last.replace(index),
+            cell,
+        })
     }
 
     /// Reconstruct a forward queue and a reverse visit history in slot
@@ -2811,6 +2953,16 @@ impl<H: HeapHost> Heap<H> {
                 array: Some(id), ..
             } => {
                 self.object(id)?;
+            }
+            ObjectKind::WeakRef(target) => {
+                if target.index() >= index || self.weak_target(target.value())?.is_none() {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
+            ObjectKind::FinalizationRegistry { cleanup, .. } => {
+                if cleanup.index() >= index || !self.kind(cleanup)?.is_callable() {
+                    return Err(SnapshotError::Invalid);
+                }
             }
             ObjectKind::BoundFunction { target, .. } => {
                 if target.index() >= index || !self.kind(target)?.is_callable() {
@@ -4165,6 +4317,11 @@ enum Entry {
         item: Option<(ArgumentList, Value)>,
     },
     DurationTail([f64; 7]),
+    FinalizationCell {
+        owner: ObjectId,
+        previous: Option<u32>,
+        cell: Cell,
+    },
     String {
         start: u32,
         end: u32,

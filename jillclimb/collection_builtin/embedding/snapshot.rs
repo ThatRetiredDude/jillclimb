@@ -161,3 +161,141 @@ fn reject_invalid_links() {
         Value::Boolean(true)
     );
 }
+
+/// Registrations survive snapshots, including per-token cutoffs, symbols,
+/// reference aliases, integers and registrations belonging to other owners.
+#[test]
+fn restore_weak_identities_and_registrations() {
+    let policy = Policy::default();
+    let script = |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(
+        "
+        let k={}, s=Symbol(), old=Symbol(), w=new WeakRef(k), v=new WeakRef(s);
+        let a=new FinalizationRegistry(()=>{}), b=new FinalizationRegistry(()=>{});
+        a.register(k,10,old); a.register(s,k,old); b.register(k,30,old);
+        a.unregister(old); a.register(s,500n,k); a.register(k,v,s);
+        a.register(s,k,s); a.unregister(s); a.register(s,50,s);
+        a.register(k,s);
+    ",
+    );
+    let check = script(
+        "
+        w.deref()===k && v.deref()===s && !a.unregister(old) && b.unregister(old)
+          && !b.unregister(k) && a.unregister(k) && !a.unregister(k)
+          && a.unregister(s) && !a.unregister(s) && !b.unregister(old)
+    ",
+    );
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let live = Realm::new(&Local, &policy);
+        run(live.execute(&setup)).unwrap();
+        let mut initial = Output::new(encoding);
+        let checkpoint = live.snapshot(&mut initial).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut initial.input(),
+        ))
+        .unwrap();
+        for realm in [&live, &restored] {
+            assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+            assert!(!run(realm.run_next_job()).unwrap());
+        }
+        let mut first = Output::new(encoding);
+        let mut second = Output::new(encoding);
+        let a = live.snapshot(&mut first).unwrap();
+        let b = restored.snapshot(&mut second).unwrap();
+        assert_eq!(first.bytes(), second.bytes());
+        for &limit in Resource::ALL {
+            assert_eq!(a.budget().used(limit), b.budget().used(limit));
+        }
+    }
+}
+
+/// Reference and cell records reject wrong brands, forward captures,
+/// registered symbols, missing integers and held targets before publication.
+#[test]
+fn reject_corrupt_weak_captures() {
+    use Atom::{U8, U32};
+    let policy = Policy::permissive();
+    let realm = Realm::new(&Local, &policy);
+    let script = |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(
+        "
+        let k={}, s=Symbol(), bad=Symbol.for('registered');
+        let w=new WeakRef(k), v=new WeakRef(s), f=()=>{};
+        let r=new FinalizationRegistry(f);
+        r.register(k,w,s); r.register(s,100n); r.register(k,5,s); r.unregister(s);
+        let later=()=>{};
+    ",
+    );
+    run(realm.execute(&setup)).unwrap();
+    let id = |source| match run(realm.execute(&script(source))).unwrap() {
+        Value::Object(value) => value.index(),
+        Value::Symbol(value) => value.index(),
+        Value::Undefined
+        | Value::Null
+        | Value::Boolean(_)
+        | Value::Number(_)
+        | Value::String(_)
+        | Value::BigInt(_) => panic!(),
+    };
+    let object = id("k");
+    let symbol = id("s");
+    let bad = id("bad");
+    let wrapper = id("w");
+    let registry = id("r");
+    let cleanup = id("f");
+    let later = id("later");
+    let mut stream = Stream::default();
+    let cp = realm.snapshot(&mut stream).unwrap();
+    let mut mutate = |prefix: &[Atom], replace_at: usize, value: u32| {
+        let index = stream
+            .atoms
+            .windows(prefix.len())
+            .position(|wrapper| wrapper == prefix)
+            .unwrap()
+            + replace_at;
+        let saved = stream.atoms[index];
+        assert!(matches!(saved, U32(_)));
+        stream.atoms[index] = U32(value);
+        stream.cursor = 0;
+        assert!(matches!(
+            run(Realm::restore(&Local, &policy, &cp, &mut stream)),
+            Err(SnapshotError::Invalid)
+        ));
+        stream.atoms[index] = saved;
+    };
+    mutate(&[U8(53), U8(6), U32(object)], 2, wrapper);
+    mutate(&[U8(53), U8(7), U32(symbol)], 2, bad);
+    mutate(&[U8(54), U32(cleanup)], 1, object);
+    mutate(&[U8(54), U32(cleanup)], 1, later);
+    let first = [
+        U8(25),
+        U32(registry),
+        U8(1),
+        U8(6),
+        U32(object),
+        U8(6),
+        U32(wrapper),
+        U8(1),
+        U8(7),
+        U32(symbol),
+    ];
+    mutate(&first, 1, wrapper);
+    mutate(&first, 4, later);
+    mutate(&first, 6, object);
+    mutate(&first, 9, bad);
+    mutate(
+        &[U8(25), U32(registry), U8(1), U8(7), U32(symbol), U8(8)],
+        6,
+        u32::MAX,
+    );
+    mutate(&[U8(25), U32(registry), U8(0), U8(7), U32(symbol)], 4, bad);
+    stream.cursor = 0;
+    let replay = run(Realm::restore(&Local, &policy, &cp, &mut stream)).unwrap();
+    assert_eq!(
+        run(replay.execute(&script("w.deref()===k && !r.unregister(s)"))).unwrap(),
+        Value::Boolean(true)
+    );
+}

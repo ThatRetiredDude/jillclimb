@@ -16,6 +16,7 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/set_operation",
         "//jillclimb/value",
+        "//jillclimb/weak_builtin",
     ],
 )
 

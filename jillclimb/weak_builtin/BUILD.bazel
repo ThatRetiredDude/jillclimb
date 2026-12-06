@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "weak_builtin",
+    src = "lib.rs",
+    visibility = ["//jillclimb/collection_builtin:__pkg__"],
+    deps = [
+        "//jillclimb/access",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+        "//jillclimb/weak_cell",
+    ],
+)

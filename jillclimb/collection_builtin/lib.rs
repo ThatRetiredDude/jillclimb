@@ -21,6 +21,7 @@ pub struct Resume(Stage);
 #[derive(Clone, Copy, Debug)]
 enum Stage {
     Construct(collection_constructor::Resume),
+    Weak(weak_builtin::Constructor),
     Group(map_group::Resume),
     SetLike(set_operation::Resume),
     ForEach(CollectionIterator, ObjectId),
@@ -29,6 +30,7 @@ enum Stage {
 
 enum Work {
     Construct(Kind),
+    Weak(weak_builtin::Method),
     Group,
     SetLike(set_operation::Method, CollectionId),
     Allocate(Allocation),
@@ -75,6 +77,9 @@ where
     let work = prepare(host, budget, heap, tables, method, call)?;
     budget.check(host)?;
     match work {
+        Work::Weak(method) => pin!(method.begin(host, budget, heap, call))
+            .await
+            .map(|s| s.map_resume(|r| Resume(Stage::Weak(r)))),
         Work::Construct(kind) => pin!(collection_constructor::begin(
             host, budget, heap, tables, kind, call
         ))
@@ -134,6 +139,17 @@ where
         return Ok(Work::TypeError);
     }
     let op = match method {
+        CollectionMethod::WeakRef => return Ok(Work::Weak(weak_builtin::Method::Reference)),
+        CollectionMethod::FinalizationRegistry => {
+            return Ok(Work::Weak(weak_builtin::Method::Registry));
+        }
+        CollectionMethod::WeakRefDeref => return Ok(Work::Weak(weak_builtin::Method::Deref)),
+        CollectionMethod::RegistryRegister => {
+            return Ok(Work::Weak(weak_builtin::Method::Register));
+        }
+        CollectionMethod::RegistryUnregister => {
+            return Ok(Work::Weak(weak_builtin::Method::Unregister));
+        }
         CollectionMethod::Map => return Ok(Work::Construct(Kind::Map)),
         CollectionMethod::Set => return Ok(Work::Construct(Kind::Set)),
         CollectionMethod::WeakMap => return Ok(Work::Construct(Kind::WeakMap)),
@@ -204,7 +220,7 @@ where
     }
     let key = call.arg(0);
     let value = call.arg(1);
-    if kind.is_weak() && !can_be_held_weakly(heap, key)? {
+    if kind.is_weak() && heap.weak_target(key)?.is_none() {
         if matches!(op, Operation::Get) {
             return Ok(Work::Return(Value::Undefined));
         }
@@ -281,6 +297,9 @@ where
 {
     budget.charge(host, Resource::Fuel, 1)?;
     match resume.0 {
+        Stage::Weak(r) => pin!(r.resume(host, budget, heap, result))
+            .await
+            .map(|s| s.map_resume(|r| Resume(Stage::Weak(r)))),
         Stage::Construct(r) => pin!(r.resume(host, budget, heap, tables, call, result))
             .await
             .map(|s| s.map_resume(|r| Resume(Stage::Construct(r)))),
@@ -422,16 +441,6 @@ where
     } else {
         Ok(None)
     }
-}
-
-fn can_be_held_weakly<H>(heap: &Heap<H>, key: Value) -> Result<bool, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    if let Value::Symbol(id) = key {
-        return Ok(heap.symbol_key(id)?.is_none());
-    }
-    Ok(matches!(key, Value::Object(_)))
 }
 
 const fn returned(value: Value) -> CallStep<Resume> {

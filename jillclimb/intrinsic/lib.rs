@@ -362,6 +362,10 @@ intrinsics! {
     153 CollatorPrototype => ObjectPrototype;
     154 WrapForValidIteratorPrototype => IteratorPrototype;
     155 IteratorHelperPrototype => IteratorPrototype;
+    156 WeakRef => FunctionPrototype;
+    157 WeakRefPrototype => ObjectPrototype;
+    158 FinalizationRegistry => FunctionPrototype;
+    159 FinalizationRegistryPrototype => ObjectPrototype;
 }
 
 symbols! {
@@ -1080,6 +1084,8 @@ builtins! {
             2201 Set(0, "Set", Set, SetPrototype);
             2202 WeakMap(0, "WeakMap", WeakMap, WeakMapPrototype);
             2203 WeakSet(0, "WeakSet", WeakSet, WeakSetPrototype);
+            2245 WeakRef(1, "WeakRef", WeakRef, WeakRefPrototype);
+            2246 FinalizationRegistry(1, "FinalizationRegistry", FinalizationRegistry, FinalizationRegistryPrototype);
         }
         Map {
             2204 MapGroupBy(2, "groupBy");
@@ -1137,6 +1143,13 @@ builtins! {
             2242 WeakSetAdd(1, "add");
             2243 WeakSetDelete(1, "delete");
             2244 WeakSetHas(1, "has");
+        }
+        WeakRefPrototype {
+            2247 WeakRefDeref(0, "deref");
+        }
+        FinalizationRegistryPrototype {
+            2248 RegistryRegister(2, "register");
+            2249 RegistryUnregister(1, "unregister");
         }
     }
     NumberFormat(NumberFormatMethod) {
