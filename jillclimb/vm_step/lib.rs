@@ -70,13 +70,15 @@ impl<'a> Action<'a> {
             | Instruction::DisposeResult { .. }
             | Instruction::CallEval { .. }
             | Instruction::Template { .. }
-            | Instruction::NamedClosure { .. }
             | Instruction::GeneratorStart
             | Instruction::Yield { .. }
             | Instruction::Await { .. }
             | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
-                Self::Heap(HeapAction::Closure(dst, function))
+                return Self::closure(slots, dst, function, None);
+            }
+            Instruction::NamedClosure { dst, function, key } => {
+                return Self::closure(slots, dst, function, Some(key));
             }
             Instruction::Rest { dst, start } => Self::Heap(HeapAction::Rest(dst, start)),
             Instruction::DefineMethod {
@@ -265,6 +267,20 @@ impl<'a> Action<'a> {
         Ok(Self::Heap(action))
     }
 
+    fn closure<E>(
+        slots: &[Value],
+        dst: Register,
+        function: FunctionId,
+        key: Option<Register>,
+    ) -> Result<Self, Fault<E>> {
+        let name = if let Some(key) = key {
+            Some(property_key(read(slots, key)?)?)
+        } else {
+            None
+        };
+        Ok(Self::Heap(HeapAction::Closure(dst, function, name)))
+    }
+
     fn method<E>(
         slots: &[Value],
         object: Register,
@@ -322,7 +338,7 @@ pub enum HeapAction<'a> {
     Integer(Register, Limbs),
     This(Register),
     NewTarget(Register),
-    Closure(Register, FunctionId),
+    Closure(Register, FunctionId, Option<PropertyKey>),
     Method(FunctionId, Definition),
     Rest(Register, u32),
     Copy(Value, Value, &'a [Value]),
@@ -401,15 +417,19 @@ impl HeapAction<'_> {
                 };
                 Step::Write(dst, value)
             }
-            Self::Closure(dst, function) => {
+            Self::Closure(dst, function, key) => {
                 let meta = program.function(function).ok_or(Fault::InvalidState)?;
-                let name = if let Some(id) = meta.name {
-                    Some(pin!(lexical::intern_name(host, budget, heap, program, id)).await?)
-                } else {
-                    None
-                };
                 let closure = capture(context, function)?;
-                let id = pin!(closure.create(host, budget, heap, meta, name)).await?;
+                let id = if let Some(key) = key {
+                    pin!(method::create_named(host, budget, heap, closure, meta, key)).await?
+                } else {
+                    let name = if let Some(id) = meta.name {
+                        Some(pin!(lexical::intern_name(host, budget, heap, program, id)).await?)
+                    } else {
+                        None
+                    };
+                    pin!(closure.create(host, budget, heap, meta, name)).await?
+                };
                 Step::Write(dst, Value::Object(id))
             }
             Self::Method(function, definition) => {

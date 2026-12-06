@@ -176,6 +176,17 @@ where
                         visit(&mut pass, dst, node)?;
                     }
                 }
+                Task::Computed(id, key) => {
+                    let id = pass.ungroup(id)?;
+                    let node = pass.take(id)?;
+                    if node.kind == Kind::ClassExpression {
+                        lower_class::computed(&mut pass, dst, node, key)?;
+                    } else if function_expression(node.kind) {
+                        lower_function::computed(&mut pass, dst, node, key)?;
+                    } else {
+                        visit(&mut pass, dst, node)?;
+                    }
+                }
                 Task::Node(id) => {
                     let node = pass.take(id)?;
                     if node.legacy == Legacy::Overridden {

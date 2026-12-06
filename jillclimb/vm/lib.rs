@@ -517,7 +517,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     if context.code.is_none()
                         && matches!(
                             instruction,
-                            Instruction::Closure { .. } | Instruction::DefineMethod { .. }
+                            Instruction::Closure { .. }
+                                | Instruction::NamedClosure { .. }
+                                | Instruction::DefineMethod { .. }
                         )
                     {
                         let original = root.ok_or(Fault::InvalidState)?;

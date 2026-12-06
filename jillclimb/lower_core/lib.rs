@@ -427,6 +427,7 @@ pub enum Task {
     Node(Id),
     FunctionBody(Id, bool),
     Named(Id, ConstantId),
+    Computed(Id, Register),
     Pattern(Id, PatternMode),
     Abrupt(Exit),
     /// Cleanup marker consumed by the for-of compiler after its body.

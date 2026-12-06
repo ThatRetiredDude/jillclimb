@@ -31,6 +31,12 @@ struct Elements {
     statics: Option<Id>,
 }
 
+enum Name {
+    Anonymous,
+    Fixed(ConstantId),
+    Computed(Register),
+}
+
 pub fn start<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
@@ -40,7 +46,7 @@ where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
-    create(pass, dst, node, None)
+    create(pass, dst, node, Name::Anonymous)
 }
 
 pub fn named<H, F>(
@@ -53,7 +59,22 @@ where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
-    create(pass, dst, node, Some(name))
+    create(pass, dst, node, Name::Fixed(name))
+}
+
+/// Infer a class constructor name from the evaluated key unless the
+/// expression has an explicit class binding.
+pub fn computed<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    node: Node,
+    key: Register,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
+{
+    create(pass, dst, node, Name::Computed(key))
 }
 
 pub fn resume<H, F>(
@@ -94,13 +115,13 @@ fn create<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-    inferred: Option<ConstantId>,
+    inferred: Name,
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
-    let declaration = node.kind == Kind::ClassDeclaration && inferred.is_none();
+    let declaration = node.kind == Kind::ClassDeclaration && matches!(inferred, Name::Anonymous);
     // A declaration's empty completion preserves the preceding statement value.
     let class = if declaration { pass.after(dst)? } else { dst };
     let mut body = pass.take(node.first_child.ok_or(Fault::InvalidState)?)?;
@@ -132,11 +153,30 @@ where
         }
         pass.push(class, Task::Emit(Instruction::LeaveScope))?;
     }
-    let function = constructor(pass, body, node.span, binding.or(inferred))?;
-    pass.emit(Instruction::Closure {
-        dst: class,
-        function,
-    })?;
+    let name = if let Some(id) = binding {
+        Name::Fixed(id)
+    } else {
+        inferred
+    };
+    let fixed = if let Name::Fixed(id) = name {
+        Some(id)
+    } else {
+        None
+    };
+    let function = constructor(pass, body, node.span, fixed)?;
+    let closure = if let Name::Computed(key) = name {
+        Instruction::NamedClosure {
+            dst: class,
+            function,
+            key,
+        }
+    } else {
+        Instruction::Closure {
+            dst: class,
+            function,
+        }
+    };
+    pass.emit(closure)?;
     if let Some(first) = body.first_child {
         let prototype = pass.after(class)?;
         let key = pass.after(prototype)?;
@@ -372,17 +412,6 @@ where
             value,
         }),
     )?;
-    let name = pass.node(child)?;
-    let expr = pass.ungroup(name.next.ok_or(Fault::InvalidState)?)?;
-    let kind = pass.node(expr)?.kind;
-    if kind.is_function() || kind == Kind::ClassExpression {
-        if !matches!(name.kind, Kind::PropertyName | Kind::String) {
-            // TODO(anp) use the evaluated key for computed anonymous initializers.
-            return Err(Fault::Unsupported);
-        }
-        let name = pass.name(name)?;
-        pass.push(value, Task::Named(expr, name))
-    } else {
-        pass.push(value, Task::Node(expr))
-    }
+    let expr = pass.node(child)?.next.ok_or(Fault::InvalidState)?;
+    pass.push(value, Task::Computed(expr, key))
 }
