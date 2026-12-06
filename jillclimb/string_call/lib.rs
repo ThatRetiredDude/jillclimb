@@ -25,11 +25,17 @@ pub struct Resume(Pending);
 
 #[derive(Clone, Copy, Debug)]
 enum Pending {
-    Primitive(State, primitive::Resume),
-    Text(State, text_primitive::Resume),
-    Pattern(State, string_regexp::Resume),
+    Convert(State, Conversion),
     Prototype(Option<StringId>),
     Replace(string_replace::Resume),
+    Case(string_case::Resume),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Conversion {
+    Number(primitive::Resume),
+    Text(text_primitive::Resume),
+    Pattern(string_regexp::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -132,15 +138,21 @@ impl State {
     }
 
     fn primitive(self, step: CallStep<primitive::Resume>) -> WorkStep<Resume> {
-        WorkStep::Run(step.map_resume(|pending| Resume(Pending::Primitive(self, pending))))
+        WorkStep::Run(
+            step.map_resume(|pending| Resume(Pending::Convert(self, Conversion::Number(pending)))),
+        )
     }
 
     fn text(self, step: CallStep<text_primitive::Resume>) -> WorkStep<Resume> {
-        WorkStep::Run(step.map_resume(|pending| Resume(Pending::Text(self, pending))))
+        WorkStep::Run(
+            step.map_resume(|pending| Resume(Pending::Convert(self, Conversion::Text(pending)))),
+        )
     }
 
     fn pattern(self, step: CallStep<string_regexp::Resume>) -> WorkStep<Resume> {
-        WorkStep::Run(step.map_resume(|pending| Resume(Pending::Pattern(self, pending))))
+        WorkStep::Run(
+            step.map_resume(|pending| Resume(Pending::Convert(self, Conversion::Pattern(pending)))),
+        )
     }
 }
 
@@ -289,6 +301,12 @@ where
     if method != StringMethod::Constructor && call.new_target.is_some() {
         return Ok(TYPE);
     }
+    if string_case::handles(method) {
+        let step = pin!(string_case::begin(host, budget, heap, method, call)).await?;
+        return Ok(WorkStep::Run(
+            step.map_resume(|pending| Resume(Pending::Case(pending))),
+        ));
+    }
     let receiver = call.receiver;
     let args = [call.arg(0), call.arg(1)];
     let plan = Plan::of(method);
@@ -338,13 +356,19 @@ where
     budget.charge(host, Resource::Fuel, 1)?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
-    let (state, converted) = match resume.0 {
+    match resume.0 {
+        Pending::Case(pending) => {
+            let step = pin!(string_case::resume(host, budget, heap, pending, result)).await?;
+            Ok(WorkStep::Run(
+                step.map_resume(|pending| Resume(Pending::Case(pending))),
+            ))
+        }
         Pending::Replace(pending) => {
             let step = pin!(string_replace::resume(
                 host, budget, heap, call, registers, pending, result
             ))
             .await?;
-            return Ok(step.map_resume(|pending| Resume(Pending::Replace(pending))));
+            Ok(step.map_resume(|pending| Resume(Pending::Replace(pending))))
         }
         Pending::Prototype(source) => {
             let value = match result {
@@ -357,25 +381,44 @@ where
             };
             let prototype = to_object::prototype_value(heap, value, Intrinsic::StringPrototype)?;
             let wrapper = pin!(string_builtin::wrap(host, budget, heap, source, prototype)).await?;
-            return Ok(WorkStep::Run(CallStep::Complete(wrapper)));
+            Ok(WorkStep::Run(CallStep::Complete(wrapper)))
         }
-        Pending::Primitive(state, pending) => {
+        Pending::Convert(state, pending) => {
+            pin!(convert(host, budget, heap, state, call, pending, result)).await
+        }
+    }
+}
+
+async fn convert<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    state: State,
+    call: Call<'_>,
+    conversion: Conversion,
+    result: Result<Value, Value>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let converted = match conversion {
+        Conversion::Number(pending) => {
             let step = pin!(primitive::resume(host, budget, heap, pending, result)).await?;
             if let CallStep::Complete(BuiltinStep::Return(value)) = step {
-                (state, Some(value))
+                Some(value)
             } else {
                 return Ok(state.primitive(step));
             }
         }
-        Pending::Text(state, pending) => {
+        Conversion::Text(pending) => {
             let step = pin!(text_primitive::resume(host, budget, heap, pending, result)).await?;
             if let CallStep::Complete(BuiltinStep::Return(value)) = step {
-                (state, Some(value))
+                Some(value)
             } else {
                 return Ok(state.text(step));
             }
         }
-        Pending::Pattern(state, pending) => {
+        Conversion::Pattern(pending) => {
             let call = Call {
                 receiver: state.receiver,
                 ..call
@@ -387,7 +430,7 @@ where
             {
                 return Ok(state.pattern(step));
             }
-            (state, None)
+            None
         }
     };
     pin!(advance(host, budget, heap, state, call, converted)).await
@@ -465,6 +508,19 @@ where
         };
         state.apply(heap, value)?;
     }
+    pin!(dispatch(host, budget, heap, state, call)).await
+}
+
+async fn dispatch<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    state: State,
+    call: Call<'_>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     if let Some(target) = call.new_target {
         if !matches!(state.plan, Plan::Constructor) {
             return Err(Fault::InvalidState);

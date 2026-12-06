@@ -8,8 +8,7 @@ use core::pin::pin;
 use core::slice::IterMut;
 
 use binary::{to_integer_saturating, to_uint16};
-use call::{BuiltinStep, Call, ErrorKind};
-use case_mapping::{Case, CaseMapping, Language};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::{to_number, to_number_in, to_string};
 use heap::{Heap, HeapHost, ObjectKind, Strings};
 use intrinsic::{Intrinsic, StringMethod};
@@ -348,20 +347,6 @@ impl<H: HeapHost> Context<'_, H> {
         ))
     }
 
-    fn case(
-        &mut self,
-        source: StringId,
-        case: Case,
-        language: Language,
-    ) -> Result<Action, Fault<H::Error>> {
-        let mut length = 0_usize;
-        for chunk in CaseMapping::new(self.heap.string(source)?, case, language) {
-            self.budget.charge(self.host, Resource::Fuel, 1)?;
-            length = length.checked_add(chunk.len()).ok_or(Fault::Overflow)?;
-        }
-        Ok(Action::make(length, Contents::Case(source, case, language)))
-    }
-
     fn html(
         &mut self,
         source: StringId,
@@ -396,7 +381,6 @@ impl<H: HeapHost> Context<'_, H> {
         method: StringMethod,
         source: StringId,
         call: Call<'_>,
-        language: Language,
     ) -> Result<Action, Fault<H::Error>> {
         let arg = call.arg(0);
         match method {
@@ -428,12 +412,6 @@ impl<H: HeapHost> Context<'_, H> {
                 let size = self.heap.string(source)?.len();
                 Ok(Action::make(size, Contents::WellFormed(source)))
             }
-            StringMethod::ToLowerCase | StringMethod::ToLocaleLowerCase => {
-                self.case(source, Case::Lower, language)
-            }
-            StringMethod::ToUpperCase | StringMethod::ToLocaleUpperCase => {
-                self.case(source, Case::Upper, language)
-            }
             StringMethod::Iterator => Ok(Action::Build(Product::Iterator(source))),
             StringMethod::Constructor => self.construct(Some(source), call.new_target),
             StringMethod::Anchor => self.html(source, "a", Some(("name", arg))),
@@ -452,6 +430,10 @@ impl<H: HeapHost> Context<'_, H> {
             StringMethod::ToString
             | StringMethod::ValueOf
             | StringMethod::Concat
+            | StringMethod::ToLowerCase
+            | StringMethod::ToUpperCase
+            | StringMethod::ToLocaleLowerCase
+            | StringMethod::ToLocaleUpperCase
             | StringMethod::FromCharCode
             | StringMethod::FromCodePoint
             | StringMethod::Raw
@@ -628,7 +610,6 @@ enum Contents {
         start: bool,
     },
     WellFormed(StringId),
-    Case(StringId, Case, Language),
     Html(Html),
 }
 
@@ -749,14 +730,6 @@ impl<H: HeapHost> Writer<'_, H> {
                 }
                 Ok(())
             }
-            Contents::Case(source, case, language) => {
-                for chunk in CaseMapping::new(get(source)?, case, language) {
-                    // A context lookahead consumes work even if it emits no code units.
-                    self.budget.charge(self.host, Resource::Fuel, 1)?;
-                    self.extend(chunk.iter().copied())?;
-                }
-                Ok(())
-            }
         }
     }
 
@@ -780,6 +753,12 @@ where
     H: HeapHost,
 {
     budget.check(host)?;
+    if string_case::handles(method) {
+        return match pin!(string_case::begin(host, budget, heap, method, call)).await? {
+            CallStep::Complete(outcome) => Ok(outcome),
+            CallStep::Call { .. } | CallStep::Forward { .. } => Err(Fault::Unsupported),
+        };
+    }
     if method == StringMethod::Raw {
         return pin!(string_raw::call(host, budget, heap, call)).await;
     }
@@ -804,21 +783,7 @@ where
             let Some(source) = pin!(to_string(host, ctx.budget, ctx.heap, value)).await? else {
                 return Ok(BuiltinStep::Error(ErrorKind::Type));
             };
-            let language = if matches!(
-                method,
-                StringMethod::ToLocaleLowerCase | StringMethod::ToLocaleUpperCase
-            ) {
-                let first =
-                    pin!(locale_list::first(host, ctx.budget, ctx.heap, call.arg(0))).await?;
-                match first {
-                    Err(error) => return Ok(BuiltinStep::Error(error)),
-                    Ok(None) => Language::Default,
-                    Ok(Some(id)) => case_language(ctx.heap.string(id)?),
-                }
-            } else {
-                Language::Default
-            };
-            ctx.operation(method, source, call, language)?
+            ctx.operation(method, source, call)?
         }
     };
     pin!(finish(ctx, action, call.args)).await
@@ -895,29 +860,4 @@ where
     budget.check(host)?;
     batch.commit();
     Ok(BuiltinStep::Return(Value::Object(object)))
-}
-
-/// Prefix lookup for the UCD's three locale-sensitive case mappings.
-/// The locale list has already checked every tag for well-formedness.
-fn case_language(tag: &[u16]) -> Language {
-    let mut name = [0; 3];
-    let mut bytes = name.iter_mut();
-    for &unit in tag {
-        if unit == u16::from(b'-') {
-            break;
-        }
-        let Some(byte) = bytes.next() else {
-            return Language::Default;
-        };
-        let Ok(letter) = u8::try_from(unit) else {
-            return Language::Default;
-        };
-        *byte = letter.to_ascii_lowercase();
-    }
-    // TODO(anp) remove CLDR 49 aliases once locale_list returns canonical tags.
-    match &name {
-        b"tr\0" | b"az\0" | b"tur" | b"aze" | b"azj" => Language::Turkic,
-        b"lt\0" | b"lit" => Language::Lithuanian,
-        _ => Language::Default,
-    }
 }

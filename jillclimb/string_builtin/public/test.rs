@@ -314,3 +314,54 @@ fn raw_register_limit() {
         "{result:?}"
     );
 }
+
+/// Casing reads the subject, length and present entries in order. The
+/// first request alone selects the case rules, including CLDR aliases.
+#[test]
+fn locale_case_order() {
+    check(
+        r#"
+        var log = "";
+        var subject = {toString: function(){ log += "s"; return "i"; }};
+        var list = {};
+        Object.defineProperty(list, "length", {get: function() {
+            log += "l";
+            return {valueOf: function(){ log += "n"; return 3; }};
+        }});
+        Object.defineProperty(list, 1, {get: function() {
+            log += "1";
+            return {toString: function() {
+                log += "v";
+                list[2] = {toString: function() { log += "2"; return "fr"; }};
+                return "AZJ-Cyrl";
+            }};
+        }});
+        var answer = String.prototype.toLocaleUpperCase.call(subject, list);
+        log === "sln1v2" && answer === "\u0130" &&
+            "I\u0301".toLocaleLowerCase("lit") === "i\u0307\u0301" &&
+            "i".toLocaleUpperCase(["es", "tur"]) === "I"
+    "#,
+    );
+}
+
+/// Every trailing locale must be valid. Abrupt completion propagates
+/// immediately, and ordinary casing ignores locale arguments altogether.
+#[test]
+fn locale_case_failures() {
+    check(
+        r#"
+        var caught = 0;
+        var marker = {};
+        var bad = {toString: function() { throw marker; }};
+        try { "i".toLocaleUpperCase(["tr", bad]); }
+        catch(e) { if (e === marker) caught++; }
+        try { "i".toLocaleUpperCase(["tr", "tr--TR", bad]); }
+        catch(e) { if (e instanceof RangeError) caught++; }
+        try { "i".toLocaleLowerCase([undefined, bad]); }
+        catch(e) { if (e instanceof TypeError) caught++; }
+        try { String.prototype.toLocaleLowerCase.call(Symbol("s"), [bad]); }
+        catch(e) { if (e instanceof TypeError) caught++; }
+        caught === 4 && "i".toUpperCase([bad]) === "I"
+    "#,
+    );
+}
