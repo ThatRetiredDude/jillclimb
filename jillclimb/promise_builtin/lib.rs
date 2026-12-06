@@ -273,10 +273,12 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         outcome: Settlement,
         returns: Value,
     ) -> Result<Action, Fault<H::Error>> {
-        self.jobs
-            .settle(self.host, self.budget, &mut promise, pair, outcome)?;
         self.heap
-            .set_kind(pair.promise(), ObjectKind::Promise(promise))?;
+            .transition(self.host, self.budget, pair.promise(), |budget| {
+                self.jobs
+                    .settle(self.host, budget, &mut promise, pair, outcome)?;
+                Ok(ObjectKind::Promise(promise))
+            })?;
         Ok(Action::returned(returns))
     }
 
@@ -302,7 +304,9 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                 if let Next::Then { pair, .. } = next {
                     let claimed = self.resolving(pair)?;
                     self.heap
-                        .set_kind(pair.promise(), ObjectKind::Promise(claimed))?;
+                        .transition(self.host, self.budget, pair.promise(), |_| {
+                            Ok(ObjectKind::Promise(claimed))
+                        })?;
                 }
                 let receiver = if let Next::InvokeThen { receiver, .. } = next {
                     receiver
@@ -453,10 +457,12 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                 Action::Adopt(pair, target, then, returns) => {
                     self.jobs.reserve(self.host, self.budget).await?;
                     let mut promise = self.resolving(pair)?;
-                    self.jobs
-                        .adopt(self.host, self.budget, &mut promise, pair, target, then)?;
                     self.heap
-                        .set_kind(pair.promise(), ObjectKind::Promise(promise))?;
+                        .transition(self.host, self.budget, pair.promise(), |budget| {
+                            self.jobs
+                                .adopt(self.host, budget, &mut promise, pair, target, then)?;
+                            Ok(ObjectKind::Promise(promise))
+                        })?;
                     Ok(Action::returned(returns))
                 }
                 Action::RejectTypeError(next) => {
@@ -498,11 +504,13 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         let returns = Value::Object(object);
         match purpose {
             Purpose::Settle(result) => {
+                self.budget.check(self.host)?;
                 batch.commit();
                 self.resolve(pair, result, returns)
             }
             Purpose::Construct(executor) => {
                 let callbacks = callbacks(self.host, self.budget, &mut batch, pair)?;
+                self.budget.check(self.host)?;
                 batch.commit();
                 Ok(Action::call(
                     executor,
@@ -521,11 +529,10 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                     rejected: then.rejected,
                     capability: Some(callbacks),
                 };
-                self.jobs
-                    .then(self.host, self.budget, &mut source, reactions)?;
-                batch.commit();
-                self.heap
-                    .set_kind(then.source, ObjectKind::Promise(source))?;
+                batch.commit_transition(self.host, self.budget, then.source, |budget| {
+                    self.jobs.then(self.host, budget, &mut source, reactions)?;
+                    Ok(ObjectKind::Promise(source))
+                })?;
                 Ok(Action::returned(returns))
             }
             Purpose::WithResolvers => {
@@ -553,6 +560,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                         return Err(Fault::InvalidState);
                     }
                 }
+                self.budget.check(self.host)?;
                 batch.commit();
                 Ok(Action::returned(Value::Object(record)))
             }
@@ -666,9 +674,10 @@ where
             heap.reserve(host, budget, 9, 10).await?;
             let mut batch = heap.batch();
             let pair = callbacks(host, budget, &mut batch, resolver)?;
-            jobs.pop(host, budget)?;
-            batch.commit();
-            heap.set_kind(resolver.promise(), ObjectKind::Promise(promise))?;
+            batch.commit_transition(host, budget, resolver.promise(), |budget| {
+                jobs.pop(host, budget)?;
+                Ok(ObjectKind::Promise(promise))
+            })?;
             Action::call(
                 then,
                 Value::Object(thenable),

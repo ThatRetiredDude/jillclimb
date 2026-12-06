@@ -1,13 +1,17 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::cell::Cell;
+use std::collections::TryReserveError;
+use std::rc::Rc;
+
 use bootstrap::initialize;
 use call::{BuiltinStep, Call, ErrorKind};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, PromiseMethod};
-use jobs::{Jobs, Settlement};
-use policy::{Budget, Policy, Resource};
+use jobs::{Function, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
+use policy::{Budget, Fault, Host, Policy, Resource};
 use promise_builtin::{Arguments, Resume, Step, call, invoke, next_job, resume};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, Value};
@@ -184,6 +188,163 @@ impl Instance {
         );
         object
     }
+}
+
+struct CancelAt(Rc<Cell<usize>>);
+
+impl Host for CancelAt {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        self.0.get() == 0
+    }
+}
+
+struct View<T>(Vec<T>, Rc<Cell<usize>>);
+
+impl<T> AsRef<[T]> for View<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T> AsMut<[T]> for View<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        self.1.set(self.1.get().saturating_sub(1));
+        &mut self.0
+    }
+}
+
+impl HeapHost for CancelAt {
+    type HeapSlots = View<HeapSlot>;
+    type StringUnits = View<u16>;
+
+    async fn heap_slots(&self, n: usize) -> Result<Self::HeapSlots, Self::Error> {
+        Ok(View(Local.heap_slots(n).await?, Rc::clone(&self.0)))
+    }
+
+    async fn string_units(&self, n: usize) -> Result<Self::StringUnits, Self::Error> {
+        Ok(View(Local.string_units(n).await?, Rc::clone(&self.0)))
+    }
+}
+
+impl JobHost for CancelAt {
+    type JobBuffer = View<JobSlot>;
+
+    async fn job_buffer(&self, n: usize) -> Result<Self::JobBuffer, Self::Error> {
+        Ok(View(Local.job_buffer(n).await?, Rc::clone(&self.0)))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Transition {
+    Settle,
+    Register,
+    Claim,
+    Adopt,
+    Dequeue,
+}
+
+fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
+    let host = CancelAt(Rc::new(Cell::new(usize::MAX)));
+    let mut budget = Budget::new(policy);
+    let mut heap = ready(initialize(&host, &mut budget)).unwrap();
+    let mut queue = Jobs::new();
+    ready(queue.reserve(&host, &mut budget)).unwrap();
+    ready(heap.reserve(&host, &mut budget, 20, 20)).unwrap();
+    let id = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let (mut source, pair) = Promise::new(id);
+    let handler = heap.intrinsic(Intrinsic::Promise).unwrap();
+    let target = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let then = heap.intern_str(&host, &mut budget, "then").unwrap();
+    let mut descriptor = Descriptor::data(Value::Object(handler));
+    if op == Transition::Claim {
+        descriptor.kind = Kind::Accessor {
+            get: Some(handler),
+            set: None,
+        };
+    }
+    assert!(
+        heap.define(
+            &host,
+            &mut budget,
+            target,
+            PropertyKey::String(then),
+            descriptor.into()
+        )
+        .unwrap()
+    );
+    if op == Transition::Settle {
+        queue
+            .then(
+                &host,
+                &mut budget,
+                &mut source,
+                Reactions {
+                    fulfilled: Some(handler),
+                    rejected: Some(handler),
+                    capability: None,
+                },
+            )
+            .unwrap();
+    } else if op == Transition::Dequeue {
+        assert!(source.claim(pair));
+        queue
+            .adopt(&host, &mut budget, &mut source, pair, target, handler)
+            .unwrap();
+    }
+    heap.set_kind(id, ObjectKind::Promise(source)).unwrap();
+    let count = heap.slot_count().unwrap();
+    let head = queue.peek().unwrap();
+    let jobs = budget.used(Resource::Jobs);
+    let arg = if op == Transition::Settle {
+        Value::Null
+    } else {
+        Value::Object(target)
+    };
+    let input = Call {
+        receiver: Value::Object(id),
+        new_target: None,
+        args: &[arg],
+    };
+    host.0.set(view);
+    let result = match op {
+        Transition::Dequeue => {
+            ready(next_job(&host, &mut budget, &mut heap, &mut queue)).map(Option::unwrap)
+        }
+        Transition::Register => ready(call(
+            &host,
+            &mut budget,
+            &mut heap,
+            &mut queue,
+            PromiseMethod::Then,
+            input,
+        )),
+        Transition::Settle | Transition::Claim | Transition::Adopt => ready(invoke(
+            &host,
+            &mut budget,
+            &mut heap,
+            &mut queue,
+            Function::Resolve(pair),
+            input,
+        )),
+    };
+    if view == usize::MAX {
+        result.unwrap();
+        assert_ne!(heap.kind(id).unwrap(), ObjectKind::Promise(source));
+    } else {
+        assert!(matches!(result, Err(Fault::Cancelled)));
+        assert_eq!(heap.kind(id).unwrap(), ObjectKind::Promise(source));
+        assert_eq!(heap.slot_count().unwrap(), count);
+        assert_eq!(queue.peek().unwrap(), head);
+        assert_eq!(budget.used(Resource::Jobs), jobs);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+    view - host.0.get()
 }
 
 fn returned_object(step: Step) -> ObjectId {
@@ -491,4 +652,25 @@ fn try_calls_before_checking_constructability() {
         i.resume(resume, Ok(Value::Boolean(true))),
         Step::Complete(BuiltinStep::Error(ErrorKind::Type))
     ));
+}
+
+/// Cancellation during a mutable storage view rolls back staged callbacks
+/// and cannot split a Promise transition from its matching queue edit.
+#[test]
+fn cancel_during_publication_preserves_heap_and_queue() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for op in [
+            Transition::Settle,
+            Transition::Register,
+            Transition::Claim,
+            Transition::Adopt,
+            Transition::Dequeue,
+        ] {
+            let views = interrupted(&policy, op, usize::MAX);
+            assert_ne!(views, 0);
+            for n in 1..=views {
+                assert_eq!(interrupted(&policy, op, n), n);
+            }
+        }
+    }
 }
