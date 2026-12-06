@@ -49,20 +49,42 @@ impl Operation {
     }
 }
 
-/// Decode a validated source token, including the trailing n.
-pub async fn literal<H>(
+/// Copy a verified unsigned bytecode constant into this realm. Signs
+/// are unary operations in source. No source parsing occurs at execution.
+pub async fn constant<H>(
     host: &H,
     budget: &mut Budget,
     store: &mut BigInts<H>,
-    raw: &[u8],
+    mut limbs: impl ExactSizeIterator<Item = u32>,
 ) -> Result<BigIntId, Fault<H::Error>>
 where
     H: BigIntHost,
 {
-    let size = bigint_convert::parse_capacity(raw.len());
+    budget.check(host)?;
+    let size = limbs.len();
+    if size > bigint_store::MAX_LIMBS {
+        return Err(Fault::Overflow);
+    }
+    if size == 0 {
+        if limbs.next().is_some() {
+            return Err(Fault::InvalidState);
+        }
+        return Ok(BigIntId::new(0));
+    }
     store
         .create(host, budget, size, |_, dest, meter| {
-            bigint_convert::literal(raw, dest, &mut || meter.charge(host, Resource::Fuel, 1))
+            for word in &mut *dest {
+                meter
+                    .charge(host, Resource::Fuel, 1)
+                    .map_err(Error::Interrupted)?;
+                *word = limbs
+                    .next()
+                    .ok_or(Error::Interrupted(Fault::InvalidState))?;
+            }
+            if limbs.next().is_some() {
+                return Err(Error::Interrupted(Fault::InvalidState));
+            }
+            BigInt::new(false, dest).ok_or(Error::Interrupted(Fault::InvalidState))
         })
         .await
         .map_err(fault)

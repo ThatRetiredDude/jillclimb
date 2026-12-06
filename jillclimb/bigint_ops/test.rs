@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bigint_ops::{
-    Operand, binary, compare, from_number, from_string, literal, to_number, truncate, unary,
+    Operand, binary, compare, constant, from_number, from_string, to_number, truncate, unary,
 };
 use bigint_store::{BigIntHost, BigInts};
 use bytecode::{BinaryOp, UnaryOp};
@@ -51,13 +51,19 @@ fn returned(step: BuiltinStep) -> BigIntId {
     id
 }
 
-/// A source token can be loaded, updated, operated on and narrowed in one
+/// A bytecode constant can be loaded, updated, operated on and narrowed in one
 /// realm. Repeated results have canonical IDs, including zero.
 #[test]
 fn dispatch() {
     let mut meter = Budget::new(&Policy::default());
     let mut store = BigInts::new();
-    let value = finish(literal(&Runtime, &mut meter, &mut store, b"0xF_Fn")).unwrap();
+    let value = finish(constant(
+        &Runtime,
+        &mut meter,
+        &mut store,
+        [255].into_iter(),
+    ))
+    .unwrap();
     let minus_one = finish(truncate(&Runtime, &mut meter, &mut store, value, 8, true)).unwrap();
     let zero = BigIntId::new(0);
     for (op, input, expected) in [
@@ -130,11 +136,11 @@ fn failures() {
 fn conversions() {
     let mut meter = Budget::new(&Policy::default());
     let mut store = BigInts::new();
-    let a = finish(literal(
+    let a = finish(constant(
         &Runtime,
         &mut meter,
         &mut store,
-        b"9007199254740993n",
+        [1, 1 << 21].into_iter(),
     ))
     .unwrap();
     let rounded = 9_007_199_254_740_992.0;
@@ -223,4 +229,27 @@ fn maximum_width() {
         )),
         Ok(plus)
     );
+}
+
+/// Even internal bytecode loads cannot install a padded magnitude as
+/// a second identity for zero or another canonical value.
+#[test]
+fn constant_canonicality() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut table = BigInts::new();
+    assert_eq!(
+        finish(constant(&Runtime, &mut budget, &mut table, [].into_iter())),
+        Ok(BigIntId::new(0))
+    );
+    assert_eq!(
+        finish(constant(
+            &Runtime,
+            &mut budget,
+            &mut table,
+            [1, 0].into_iter()
+        )),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    assert!(!table.contains(BigIntId::new(1)));
 }
