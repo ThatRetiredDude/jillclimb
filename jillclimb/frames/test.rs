@@ -20,7 +20,8 @@ const NONE: Arguments<'static> = Arguments::Values(&[]);
 #[derive(Default)]
 struct TestHost {
     inject: Cell<Option<(Request, Failure)>>,
-    cancelled: Cell<bool>,
+    cancelled: Rc<Cell<bool>>,
+    cancel_on_drop: Rc<Cell<bool>>,
     requests: Cell<usize>,
     live: Rc<Cell<usize>>,
 }
@@ -46,6 +47,8 @@ impl TestHost {
         let buffer = Buffer {
             data: vec![initial; len],
             live: Rc::clone(&self.live),
+            cancelled: Rc::clone(&self.cancelled),
+            cancel_on_drop: Rc::clone(&self.cancel_on_drop),
         };
         if matches!(failure, Some(Failure::Pending)) {
             std::future::pending::<()>().await;
@@ -92,6 +95,8 @@ enum Failure {
 struct Buffer<T> {
     data: Vec<T>,
     live: Rc<Cell<usize>>,
+    cancelled: Rc<Cell<bool>>,
+    cancel_on_drop: Rc<Cell<bool>>,
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
@@ -109,6 +114,9 @@ impl<T> AsMut<[T]> for Buffer<T> {
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
         self.live.set(self.live.get() - 1);
+        if self.cancel_on_drop.replace(false) {
+            self.cancelled.set(true);
+        }
     }
 }
 
@@ -769,4 +777,40 @@ fn replace_growth_failure() {
         drop(stack);
         clean(&host, &budget);
     }
+}
+
+/// Retirement can itself cancel the run. The new window remains charged
+/// until cleanup, and resetting the host cannot clear the terminal fault.
+#[test]
+fn cancellation_on_stack_replacement() {
+    let mut missed = Vec::new();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for action in 0..4 {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut stack = Stack::new(&mut budget);
+            ready(stack.push(&host, 1, 1, NONE)).unwrap();
+            if action == 3 {
+                ready(stack.push(&host, 2, 0, NONE)).unwrap();
+            }
+            host.cancel_on_drop.set(true);
+            let result = match action {
+                0 => ready(stack.push(&host, 2, 16, NONE)),
+                1 => ready(stack.replace(&host, 3, 16, NONE)),
+                2 => ready(stack.grow(&host, 16)),
+                _ => ready(stack.prepare(&host, 16)),
+            };
+            assert!(host.cancelled.replace(false));
+            let stopped = stack.budget().check(&host);
+            if !matches!(
+                (result, stopped),
+                (Err(Fault::Cancelled), Err(Fault::Cancelled))
+            ) {
+                missed.push(action);
+            }
+            drop(stack);
+            clean(&host, &budget);
+        }
+    }
+    assert!(missed.is_empty(), "missed {missed:?}");
 }

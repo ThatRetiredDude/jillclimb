@@ -147,7 +147,7 @@ where
         }
         charge.keep();
         self.active = next;
-        Ok(())
+        self.budget.check(host)
     }
 
     /// Transfer one already charged frame from the realm's suspension table.
@@ -263,7 +263,7 @@ where
         frame.keep();
         self.active = next;
         self.depth = depth;
-        Ok(())
+        self.budget.check(host)
     }
 
     /// Prepare a native operation's work window once its size is known.
@@ -322,7 +322,7 @@ where
         }
         charge.keep();
         self.active.end = end;
-        Ok(())
+        self.budget.check(host)
     }
 
     fn initialize(
