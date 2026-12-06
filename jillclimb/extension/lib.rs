@@ -280,6 +280,26 @@ where
     }))
 }
 
+/// Check inputs on entry to the realm and again before calling a host
+/// service. Charge only through the first invalid receiver or argument.
+pub fn check_inputs<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    integers: &BigInts<H>,
+    receiver: Value,
+    args: &[Value],
+) -> Result<(), Fault<H::Error>>
+where
+    H: ExtensionHost,
+{
+    for &value in core::iter::once(&receiver).chain(args) {
+        budget.charge(host, Resource::Fuel, 1)?;
+        check_value(heap, integers, value)?;
+    }
+    Ok(())
+}
+
 /// Invoke the service read from the callee's live internal slot.
 pub async fn invoke<H>(
     host: &H,
@@ -297,11 +317,8 @@ where
         return Ok(HostResult::Error(ErrorKind::Type));
     }
     let service = service.ok_or(Fault::MissingCapability(Capability::Extension))?;
+    check_inputs(host, budget, heap, integers, call.receiver, call.args)?;
     let check_value = |value| check_value(heap, integers, value);
-    for value in core::iter::once(call.receiver).chain(call.args.iter().copied()) {
-        budget.charge(host, Resource::Fuel, 1)?;
-        check_value(value)?;
-    }
     let view = HostCall {
         heap,
         integers,

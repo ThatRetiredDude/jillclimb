@@ -493,13 +493,14 @@ impl<'h, H: Runtime> Realm<'h, H> {
         state.budget.check(host)?;
         let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
         heap.kind(callee)?;
-        for value in core::iter::once(&receiver).chain(args) {
-            state.budget.charge(host, Resource::Fuel, 1)?;
-            heap.check_value(*value)?;
-            if let Value::BigInt(id) = value {
-                state.integers.get(*id)?;
-            }
-        }
+        extension::check_inputs(
+            host,
+            &mut state.budget,
+            heap,
+            &state.integers,
+            receiver,
+            args,
+        )?;
         let call = Invocation {
             callee,
             receiver,
