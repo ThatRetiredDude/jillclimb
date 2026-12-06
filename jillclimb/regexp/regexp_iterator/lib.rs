@@ -6,7 +6,7 @@
 use core::pin::pin;
 
 use call::{BuiltinStep, ErrorKind};
-use coerce::to_number;
+use coerce::{Text, to_number};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use length::Length;
@@ -32,16 +32,32 @@ pub async fn create<H>(
 where
     H: HeapHost + MatchHost,
 {
-    let (regexp, modes) = match pin!(construct(host, budget, heap, receiver, false)).await? {
+    // The native construction path never calls the guest. Reserve for the
+    // matcher, lastIndex key and property, iterator, and any newly spelled
+    // primitive flags or source. Stored strings are shared. Roll back even
+    // the intermediate clone if converting the original index fails.
+    let spellings = if matches!(heap.kind(receiver)?, ObjectKind::RegExp { .. }) {
+        1
+    } else {
+        2
+    };
+    let slots = 4usize.checked_add(spellings).ok_or(Fault::Overflow)?;
+    let units = Text::INLINE_UNITS
+        .checked_mul(spellings)
+        .and_then(|units| units.checked_add("lastIndex".len()))
+        .ok_or(Fault::Overflow)?;
+    pin!(heap.reserve(host, budget, slots, units)).await?;
+    let mut batch = heap.batch();
+    let (regexp, modes) = match pin!(construct(host, budget, &mut batch, receiver, false)).await? {
         Constructed::Matcher(id, modes) => (id, modes),
         Constructed::Abrupt(step) => return Ok(step),
     };
-    let value = read(host, budget, heap, receiver, &b"lastIndex".map(u16::from))?;
-    let Some(start) = to_number(host, budget, heap, value)? else {
+    let value = read(host, budget, &batch, receiver, &b"lastIndex".map(u16::from))?;
+    let Some(start) = to_number(host, budget, &batch, value)? else {
         return Ok(TYPE_ERROR);
     };
     let value = Value::Number(Length::from_number(start).number());
-    let last = LastIndex::get(host, budget, heap, regexp)?;
+    let last = LastIndex::get(host, budget, &batch, regexp)?;
     if !last.writable {
         return Ok(TYPE_ERROR);
     }
@@ -52,9 +68,7 @@ where
         unicode: modes.unicode,
         done: false,
     };
-    let prototype = heap.intrinsic(Intrinsic::RegExpStringIteratorPrototype)?;
-    pin!(heap.reserve(host, budget, 1, 0)).await?;
-    let mut batch = heap.batch();
+    let prototype = batch.intrinsic(Intrinsic::RegExpStringIteratorPrototype)?;
     let result = batch.create_object(host, budget, kind, Some(prototype))?;
     batch.commit_set(host, budget, regexp, last.key, value)?;
     Ok(BuiltinStep::Return(Value::Object(result)))

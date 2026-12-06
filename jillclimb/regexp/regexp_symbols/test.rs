@@ -474,3 +474,28 @@ fn constrained_native_stack() {
         .join()
         .unwrap();
 }
+
+/// Failed index conversion discards the fresh matcher and even a newly
+/// interned canonical flags spelling, so retry has no hidden object state.
+#[test]
+fn iterator_creation_rollback() {
+    let mut f = Fixture::new();
+    let id = f.pattern("aa", "ymsidvg");
+    let input = Value::String(f.string("aa"));
+    let bad = Value::Symbol(f.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+    f.last(id, bad, true);
+    let count = f.heap.slot_count().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            f.call(id, RegExpMethod::MatchAll, input).unwrap(),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert_eq!(f.heap.slot_count().unwrap(), count);
+        assert_eq!(f.get(id, "lastIndex"), bad);
+        assert_eq!(f.budget.used(Resource::HostOperations), 0);
+    }
+    f.last(id, Value::Number(0.0), true);
+    let iter = object(f.call(id, RegExpMethod::MatchAll, input).unwrap());
+    let step = object(f.call(iter, RegExpMethod::Next, input).unwrap());
+    assert_eq!(f.get(step, "done"), Value::Boolean(false));
+}

@@ -19,6 +19,10 @@ const INLINE: usize = 25;
 pub struct Text(Spelling);
 
 impl Text {
+    /// Maximum number of UTF-16 units in an inline primitive spelling.
+    /// Stored strings and nonzero `BigInt` values have no such bound.
+    pub const INLINE_UNITS: usize = INLINE;
+
     pub fn new<E>(value: Value) -> Result<Option<Self>, Fault<E>> {
         let number;
         let ascii: &[u8] = match value {
