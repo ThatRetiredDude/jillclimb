@@ -78,7 +78,7 @@ def _check_library_name(name):
     if name != native.package_name().split("/")[-1]:
         fail("put library %s in its own %s/BUILD.bazel" % (name, name))
 
-def interpreter_library(name, src, deps = [], visibility = None):
+def interpreter_library(name, src, deps = [], visibility = None, compile_data = []):
     _check_library_name(name)
     inner = name + "_core_only"
     _crate(
@@ -86,6 +86,7 @@ def interpreter_library(name, src, deps = [], visibility = None):
         inner,
         src,
         "interpreter",
+        compile_data = compile_data,
         deps = deps,
         crate_name = name,
         target_compatible_with = ["//build:core_only"],
