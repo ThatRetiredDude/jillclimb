@@ -8,7 +8,8 @@ use core::pin::pin;
 use call::{Call, CallStep};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{
-    Builtin, DateTimeFormatMethod, DisplayNamesMethod, IntlMethod, LocaleMethod, StringMethod,
+    Builtin, DateTimeFormatMethod, DisplayNamesMethod, IntlMethod, LocaleMethod,
+    RelativeTimeFormatMethod, StringMethod,
 };
 use policy::{Budget, Fault};
 use value::{ObjectId, Value};
@@ -45,6 +46,9 @@ impl Method {
         }
         if let Builtin::Locale(method) = builtin {
             return Some(Self(Entry::Locale(method)));
+        }
+        if let Builtin::RelativeTimeFormat(method) = builtin {
+            return Some(Self(Entry::RelativeTimeFormat(method)));
         }
         None
     }
@@ -115,6 +119,11 @@ impl Method {
                 Locale,
                 locale_builtin::begin(host, budget, heap, method, call)
             ),
+            Entry::RelativeTimeFormat(method) => invoke!(
+                output,
+                RelativeTimeFormat,
+                relative_call::begin(host, budget, heap, method, call)
+            ),
         }
         output
     }
@@ -129,6 +138,7 @@ enum Entry {
     DisplayNames(DisplayNamesMethod),
     Intl(IntlMethod),
     Locale(LocaleMethod),
+    RelativeTimeFormat(RelativeTimeFormatMethod),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -138,6 +148,7 @@ pub enum Resume {
     DisplayNames(display_builtin::Resume),
     Intl(intl_builtin::Resume),
     Locale(locale_builtin::Resume),
+    RelativeTimeFormat(relative_call::Resume),
 }
 
 impl Resume {
@@ -178,6 +189,11 @@ impl Resume {
                 output,
                 Locale,
                 locale_builtin::resume(host, budget, heap, next, result)
+            ),
+            Self::RelativeTimeFormat(next) => invoke!(
+                output,
+                RelativeTimeFormat,
+                relative_call::resume(host, budget, heap, next, call, result)
             ),
         }
         output

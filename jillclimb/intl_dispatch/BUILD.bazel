@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/locale_builtin",
         "//jillclimb/policy",
+        "//jillclimb/relative_call",
         "//jillclimb/value",
     ],
 )
