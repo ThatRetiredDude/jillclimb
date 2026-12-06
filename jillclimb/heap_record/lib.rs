@@ -402,6 +402,66 @@ where
     }
 }
 
+// Sharing the tagged word prefix avoids accumulating fallible write
+// temporaries for each object brand in the dispatch frame.
+fn write_words<H, W, const N: usize>(
+    out: &mut Encoder<'_, H, W>,
+    tag: u8,
+    words: [u32; N],
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    out.u8(tag)?;
+    for word in words {
+        out.u32(word)?;
+    }
+    Ok(())
+}
+
+fn write_proxy<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    kind: ProxyKind,
+    slots: Option<ProxySlots>,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    out.u8(match kind {
+        ProxyKind::Object => 0,
+        ProxyKind::Function => 1,
+        ProxyKind::Constructor => 2,
+    })?;
+    out.flag(slots.is_some())?;
+    if let Some(slots) = slots {
+        out.u32(slots.target.index())?;
+        out.u32(slots.handler.index())?;
+    }
+    Ok(())
+}
+
+fn write_collator<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    options: collator_style::Options,
+    bound: Option<ObjectId>,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    write_index(out, bound.map(ObjectId::index))?;
+    let settings = options.settings;
+    out.u8(settings.usage.tag())?;
+    out.u8(settings.sensitivity.tag())?;
+    out.flag(settings.ignore_punctuation)?;
+    out.flag(settings.numeric)?;
+    out.u8(settings.case_first.tag())?;
+    out.flag(options.retain_case_first)?;
+    out.flag(options.retain_numeric)
+}
+
 fn write_kind<H, W>(
     out: &mut Encoder<'_, H, W>,
     kind: ObjectKind,
@@ -416,33 +476,17 @@ where
         // Function identity is guest state. The selector is host authority.
         ObjectKind::HostFunction(_) => out.u8(11),
         ObjectKind::HtmlDda(_) => out.u8(48),
-        ObjectKind::Builtin(builtin) => {
-            out.u8(2)?;
-            out.u32(builtin.id())
-        }
+        ObjectKind::Builtin(builtin) => write_words(out, 2, [builtin.id()]),
         ObjectKind::Array { length, writable } => {
-            out.u8(3)?;
-            out.u32(length)?;
+            write_words(out, 3, [length])?;
             out.flag(writable)
         }
         ObjectKind::BoundFunction { target, count } => {
-            out.u8(13)?;
-            out.u32(target.index())?;
-            out.u32(count)
+            write_words(out, 13, [target.index(), count])
         }
         ObjectKind::Proxy { kind, slots } => {
             out.u8(82)?;
-            out.u8(match kind {
-                ProxyKind::Object => 0,
-                ProxyKind::Function => 1,
-                ProxyKind::Constructor => 2,
-            })?;
-            out.flag(slots.is_some())?;
-            if let Some(slots) = slots {
-                out.u32(slots.target.index())?;
-                out.u32(slots.handler.index())?;
-            }
-            Ok(())
+            write_proxy(out, kind, slots)
         }
         ObjectKind::ProxyRevoker(proxy) => {
             out.u8(83)?;
@@ -479,39 +523,24 @@ where
             out.u8(46)?;
             stack.write(out)
         }
-        ObjectKind::String(id) => {
-            out.u8(7)?;
-            out.u32(id.index())
-        }
+        ObjectKind::String(id) => write_words(out, 7, [id.index()]),
+        ObjectKind::Locale(id) => write_words(out, 23, [id.index()]),
         ObjectKind::DisplayNames(settings) => {
             out.u8(73)?;
             out.u8(settings.token())
-        }
-        ObjectKind::Locale(id) => {
-            out.u8(23)?;
-            out.u32(id.index())
         }
         ObjectKind::DateTimeFormat {
             locale,
             options,
             bound,
         } => {
-            out.u8(24)?;
-            out.u32(locale.index())?;
+            write_words(out, 24, [locale.index()])?;
             write_index(out, bound.map(ObjectId::index))?;
             date_record::write(out, options)
         }
         ObjectKind::Collator { options, bound } => {
             out.u8(52)?;
-            write_index(out, bound.map(ObjectId::index))?;
-            let settings = options.settings;
-            out.u8(settings.usage.tag())?;
-            out.u8(settings.sensitivity.tag())?;
-            out.flag(settings.ignore_punctuation)?;
-            out.flag(settings.numeric)?;
-            out.u8(settings.case_first.tag())?;
-            out.flag(options.retain_case_first)?;
-            out.flag(options.retain_numeric)
+            write_collator(out, options, bound)
         }
         ObjectKind::ListFormat(format) => {
             out.u8(78)?;
@@ -525,17 +554,13 @@ where
             out.flag(options.extension)?;
             number_record::write_system(out, options.system)
         }
-        ObjectKind::FormatFunction(formatter) => {
-            out.u8(25)?;
-            out.u32(formatter.index())
-        }
+        ObjectKind::FormatFunction(formatter) => write_words(out, 25, [formatter.index()]),
         ObjectKind::NumberFormat {
             locale,
             options,
             bound,
         } => {
-            out.u8(26)?;
-            out.u32(locale.index())?;
+            write_words(out, 26, [locale.index()])?;
             write_index(out, bound.map(ObjectId::index))?;
             number_record::write(out, options)
         }
@@ -543,23 +568,19 @@ where
             out.u8(74)?;
             number_record::write_plural(out, options)
         }
-        ObjectKind::Symbol(id) => {
-            out.u8(8)?;
-            out.u32(id.index())
-        }
+        ObjectKind::Symbol(id) => write_words(out, 8, [id.index()]),
         ObjectKind::StringIterator { string, index } => {
-            out.u8(9)?;
-            out.u32(string.index())?;
+            write_words(out, 9, [string.index()])?;
             out.size(index)
         }
         ObjectKind::AsyncFromSync { iterator, next }
         | ObjectKind::WrappedIterator { iterator, next } => {
-            out.u8(if matches!(kind, ObjectKind::AsyncFromSync { .. }) {
+            let tag = if matches!(kind, ObjectKind::AsyncFromSync { .. }) {
                 61
             } else {
                 70
-            })?;
-            out.u32(iterator.index())?;
+            };
+            write_words(out, tag, [iterator.index()])?;
             write_index(out, next.map(ObjectId::index))
         }
         ObjectKind::IteratorHelper(state) => {
@@ -570,10 +591,7 @@ where
             out.u8(62)?;
             out.flag(done)
         }
-        ObjectKind::IteratorReject(iterator) => {
-            out.u8(63)?;
-            out.u32(iterator.index())
-        }
+        ObjectKind::IteratorReject(iterator) => write_words(out, 63, [iterator.index()]),
         ObjectKind::JointIterator(joint) => {
             out.u8(72)?;
             write_joint(out, joint)
@@ -594,14 +612,11 @@ where
             environment,
             home,
         } => {
-            out.u8(if home.is_some() { 45 } else { 12 })?;
-            out.u32(program)?;
-            out.u32(function)?;
-            out.u32(environment)?;
             if let Some(home) = home {
-                out.u32(home.index())?;
+                write_words(out, 45, [program, function, environment, home.index()])
+            } else {
+                write_words(out, 12, [program, function, environment])
             }
-            Ok(())
         }
         ObjectKind::Promise(promise) => {
             out.u8(14)?;
@@ -611,14 +626,9 @@ where
             out.u8(15)?;
             function.write_snapshot(out)
         }
-        ObjectKind::BigInt(id) => {
-            out.u8(16)?;
-            out.u32(id.index())
-        }
+        ObjectKind::BigInt(id) => write_words(out, 16, [id.index()]),
         ObjectKind::RegExp { source, flags } => {
-            out.u8(17)?;
-            out.u32(source.index())?;
-            out.u32(flags.index())
+            write_words(out, 17, [source.index(), flags.index()])
         }
         ObjectKind::RegExpStringIterator {
             regexp,
@@ -627,9 +637,7 @@ where
             unicode,
             done,
         } => {
-            out.u8(35)?;
-            out.u32(regexp.index())?;
-            out.u32(input.index())?;
+            write_words(out, 35, [regexp.index(), input.index()])?;
             out.flag(global)?;
             out.flag(unicode)?;
             out.flag(done)
@@ -637,44 +645,29 @@ where
         ObjectKind::Segmenter {
             granularity,
             locale,
-        } => {
-            out.u8(18)?;
-            out.u32(granularity.index())?;
-            out.u32(locale.index())
-        }
+        } => write_words(out, 18, [granularity.index(), locale.index()]),
         ObjectKind::Segments { segmenter, input } => {
-            out.u8(19)?;
-            out.u32(segmenter.index())?;
-            out.u32(input.index())
+            write_words(out, 19, [segmenter.index(), input.index()])
         }
         ObjectKind::SegmentIterator { segments, index } => {
-            out.u8(20)?;
-            out.u32(segments.index())?;
+            write_words(out, 20, [segments.index()])?;
             out.size(index)
         }
         ObjectKind::RawJson => out.u8(21),
-        ObjectKind::ArrayBuffer(id) => {
-            out.u8(31)?;
-            out.u32(id.index())
-        }
+        ObjectKind::ArrayBuffer(id) => write_words(out, 31, [id.index()]),
         ObjectKind::TypedArray { buffer, view } => {
-            out.u8(32)?;
-            out.u32(buffer.index())?;
+            write_words(out, 32, [buffer.index()])?;
             view.write_snapshot(out)
         }
         ObjectKind::DataView { buffer, view } => {
-            out.u8(33)?;
-            out.u32(buffer.index())?;
+            write_words(out, 33, [buffer.index()])?;
             view.write_snapshot(out)
         }
         ObjectKind::WeakRef(target) => {
             out.u8(53)?;
             out.value(target.value())
         }
-        ObjectKind::FinalizationRegistry { cleanup, .. } => {
-            out.u8(54)?;
-            out.u32(cleanup.index())
-        }
+        ObjectKind::FinalizationRegistry { cleanup, .. } => write_words(out, 54, [cleanup.index()]),
         ObjectKind::Collection(id) => {
             out.u8(36)?;
             id.write_snapshot(out)
