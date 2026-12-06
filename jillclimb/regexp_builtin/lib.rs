@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use call::{BuiltinStep, Call, CallStep};
 use heap::{Heap, HeapHost};
-use intrinsic::RegExpMethod;
+use intrinsic::{RegExpLegacyMethod, RegExpMethod};
 use policy::{Budget, Fault, Resource};
 use value::Value;
 
@@ -22,6 +22,7 @@ enum Next {
     Instance(regexp_instance::Resume),
     Exec(regexp_exec::Resume),
     Get(regexp_get::Resume),
+    SetInput(regexp_legacy::Resume),
 }
 
 /// Single-step entry point for direct callers without a guest call stack.
@@ -103,6 +104,22 @@ where
     Ok(CallStep::Complete(done))
 }
 
+/// Static accessors have their own dispatch tokens. Only conversion of
+/// a new input can ask the VM to call guest code.
+pub async fn legacy<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: RegExpLegacyMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let step = pin!(regexp_legacy::begin(host, budget, heap, method, call)).await?;
+    Ok(step.map_resume(|state| Resume(Next::SetInput(state))))
+}
+
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
@@ -131,6 +148,15 @@ where
             ))
             .await
         }
+        Next::SetInput(state) => {
+            pin!(call::wrap(
+                pin!(regexp_legacy::resume(host, budget, heap, state, result)),
+                |state| Resume(Next::SetInput(state)),
+                &mut output
+            ))
+            .await
+        }
+
         Next::Get(state) => {
             pin!(call::wrap(
                 pin!(regexp_get::resume(host, budget, heap, state, result)),

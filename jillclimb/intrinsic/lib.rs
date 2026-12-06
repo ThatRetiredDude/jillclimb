@@ -741,6 +741,31 @@ builtins! {
             922 Next(0, "next");
         }
     }
+    RegExpLegacy(RegExpLegacyMethod) {
+        RegExp {
+            923 Input(0, get "input");
+            924 SetInput(1, set "input");
+            925 InputAlias(0, get "$_");
+            926 SetInputAlias(1, set "$_");
+            927 LastMatch(0, get "lastMatch");
+            928 LastMatchAlias(0, get "$&");
+            929 LastParen(0, get "lastParen");
+            930 LastParenAlias(0, get "$+");
+            931 LeftContext(0, get "leftContext");
+            932 LeftContextAlias(0, get "$`");
+            933 RightContext(0, get "rightContext");
+            934 RightContextAlias(0, get "$'");
+            935 Capture1(0, get "$1");
+            936 Capture2(0, get "$2");
+            937 Capture3(0, get "$3");
+            938 Capture4(0, get "$4");
+            939 Capture5(0, get "$5");
+            940 Capture6(0, get "$6");
+            941 Capture7(0, get "$7");
+            942 Capture8(0, get "$8");
+            943 Capture9(0, get "$9");
+        }
+    }
     Date(DateMethod) {
         Global {
             1000 Constructor(7, "Date", Date, DatePrototype);

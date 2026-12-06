@@ -269,6 +269,12 @@ where
             error_builtin::begin(host, budget, heap, method, call)
         );
     }
+    if let Builtin::RegExpLegacy(method) = builtin {
+        return invoke!(
+            RegExp,
+            regexp_builtin::legacy(host, budget, heap, method, call)
+        );
+    }
     if let Builtin::RegExp(method) = builtin {
         return invoke!(
             RegExp,

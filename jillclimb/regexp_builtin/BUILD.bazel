@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/regexp/regexp_exec",
         "//jillclimb/regexp/regexp_get",
         "//jillclimb/regexp/regexp_instance",
+        "//jillclimb/regexp/regexp_legacy",
         "//jillclimb/regexp/regexp_replace",
         "//jillclimb/regexp/regexp_split",
         "//jillclimb/regexp/regexp_symbols",
