@@ -197,9 +197,11 @@ fn errors() {
         assert_eq!(js.options(&fields), Err(ErrorKind::Type));
     }
     let tag = js.text("EN-us-u-NU-LATN");
-    assert_eq!(
-        js.parse(tag, Value::Undefined).unwrap().locale,
-        "en-u-nu-latn"
+    assert!(
+        js.parse(tag, Value::Undefined)
+            .unwrap()
+            .locale_units()
+            .eq("en-u-nu-latn".encode_utf16())
     );
 }
 
@@ -303,11 +305,16 @@ fn numbering_overrides() {
     ] {
         let options = js.object(&[("numberingSystem", option)]);
         let resolved = js.parse(tag, Value::Object(options)).unwrap();
-        assert_eq!(resolved.locale, locale);
+        assert!(resolved.locale_units().eq(locale.encode_utf16()));
         assert_eq!(resolved.options.system.name(), system);
     }
-    let unmatched = js.text("de-u-nu-arab");
-    assert_eq!(js.parse(unmatched, Value::Undefined).unwrap().locale, "en");
+    let unmatched = js.text("qaa-u-nu-arab");
+    assert!(
+        js.parse(unmatched, Value::Undefined)
+            .unwrap()
+            .locale_units()
+            .eq("en".encode_utf16())
+    );
     assert_eq!(
         js.format(&[("numberingSystem", "hanidec")], 120.9),
         "一二〇.九"
@@ -325,9 +332,12 @@ fn scratch_is_released() {
         let locales = realm.text("EN-latn-US-u-nu-arab");
         let primitive = Value::Number(42.0);
         let used = realm.heap.slot_count().unwrap();
-        assert_eq!(
-            realm.parse(locales, primitive).unwrap().locale,
-            "en-u-nu-arab"
+        assert!(
+            realm
+                .parse(locales, primitive)
+                .unwrap()
+                .locale_units()
+                .eq("en-u-nu-arab".encode_utf16())
         );
         assert_eq!(realm.parse(locales, Value::Null), Err(ErrorKind::Type));
         assert_eq!(realm.heap.slot_count().unwrap(), used);

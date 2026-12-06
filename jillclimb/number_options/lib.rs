@@ -11,14 +11,14 @@ use intl_available::Available;
 use intl_option::Kind;
 use language_tag::is_well_formed_type;
 use number_style::{
-    CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, OptionError,
-    Options, PluralKind, PluralLocale, PluralOptions, Precision, Range, RoundingMode, Sign, Style,
-    TrailingZero, UnitDisplay,
+    CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Locale, Notation,
+    OptionError, Options, PluralKind, PluralLocale, PluralOptions, Precision, Range, RoundingMode,
+    Sign, Style, TrailingZero, UnitDisplay,
 };
 use number_unit::{Currency, Unit};
 use numbering_system::System;
 use policy::{Budget, Fault, Resource};
-use value::Value;
+use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 macro_rules! choices {
     ($ty:ident, $($variant:ident = $name:literal),+ $(,)?) => {
@@ -58,8 +58,14 @@ trait Choice: Name + Copy + Default + 'static {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Resolved {
-    pub locale: &'static str,
     pub options: Options,
+    extended: bool,
+}
+
+impl Resolved {
+    pub fn locale_units(self) -> impl Iterator<Item = u16> {
+        self.options.locale_units(self.extended)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -114,14 +120,9 @@ impl Builder {
                 digits: self.options.digits,
             });
         }
-        let locale = if Some(self.options.system) == self.extension {
-            self.options.system.locale()
-        } else {
-            "en"
-        };
         Step::Ready(Resolved {
-            locale,
             options: self.options,
+            extended: Some(self.options.system) == self.extension,
         })
     }
 
@@ -311,19 +312,19 @@ impl Builder {
             // Save the original values. Later getters can replace the
             // properties, and inactive bounds must never be coerced.
             Key::MinimumFraction => {
-                self.digits.fmin = r.raw();
+                self.digits.fmin = r.raw().into();
                 Key::MaximumFraction
             }
             Key::MaximumFraction => {
-                self.digits.fmax = r.raw();
+                self.digits.fmax = r.raw().into();
                 Key::MinimumSignificant
             }
             Key::MinimumSignificant => {
-                self.digits.smin = r.raw();
+                self.digits.smin = r.raw().into();
                 Key::MaximumSignificant
             }
             Key::MaximumSignificant => {
-                self.digits.smax = r.raw();
+                self.digits.smax = r.raw().into();
                 Key::Increment
             }
             Key::Increment => {
@@ -455,10 +456,10 @@ struct Digits {
     integer: u8,
     increment: u16,
     priority: Priority,
-    fmin: Value,
-    fmax: Value,
-    smin: Value,
-    smax: Value,
+    fmin: DigitInput,
+    fmax: DigitInput,
+    smin: DigitInput,
+    smax: DigitInput,
     significant: Range,
     min: Option<u8>,
 }
@@ -469,21 +470,27 @@ impl Digits {
             integer: 1,
             increment: 1,
             priority: Priority::Auto,
-            fmin: Value::Undefined,
-            fmax: Value::Undefined,
-            smin: Value::Undefined,
-            smax: Value::Undefined,
+            fmin: DigitInput::Undefined,
+            fmax: DigitInput::Undefined,
+            smin: DigitInput::Undefined,
+            smax: DigitInput::Undefined,
             significant: Range { min: 1, max: 21 },
             min: None,
         }
     }
 
     fn start<E>(&self, options: &mut Options) -> Result<Request, Error<E>> {
-        let has_sig = !matches!((self.smin, self.smax), (Value::Undefined, Value::Undefined));
+        let has_sig = !matches!(
+            (self.smin, self.smax),
+            (DigitInput::Undefined, DigitInput::Undefined)
+        );
         if has_sig {
-            return Ok(Request::Bound(Bound::MinSignificant, self.smin));
+            return Ok(Request::Bound(Bound::MinSignificant, self.smin.value()));
         }
-        let has_frac = !matches!((self.fmin, self.fmax), (Value::Undefined, Value::Undefined));
+        let has_frac = !matches!(
+            (self.fmin, self.fmax),
+            (DigitInput::Undefined, DigitInput::Undefined)
+        );
         if self.priority == Priority::Auto
             && !has_frac
             && matches!(options.notation, Notation::Compact(_))
@@ -494,7 +501,7 @@ impl Digits {
             };
             return self.finish(options, precision);
         }
-        Ok(Request::Bound(Bound::MinFraction, self.fmin))
+        Ok(Request::Bound(Bound::MinFraction, self.fmin.value()))
     }
 
     fn bound<H>(
@@ -509,18 +516,18 @@ impl Digits {
         let precision = match bound {
             Bound::MinSignificant => {
                 self.significant.min = r.digit(1, 21)?.unwrap_or(1);
-                return Ok(Request::Bound(Bound::MaxSignificant, self.smax));
+                return Ok(Request::Bound(Bound::MaxSignificant, self.smax.value()));
             }
             Bound::MaxSignificant => {
                 self.significant.max = r.digit(self.significant.min, 21)?.unwrap_or(21);
                 if self.priority != Priority::Auto {
-                    return Ok(Request::Bound(Bound::MinFraction, self.fmin));
+                    return Ok(Request::Bound(Bound::MinFraction, self.fmin.value()));
                 }
                 Precision::Significant(self.significant)
             }
             Bound::MinFraction => {
                 self.min = r.digit(0, 100)?;
-                return Ok(Request::Bound(Bound::MaxFraction, self.fmax));
+                return Ok(Request::Bound(Bound::MaxFraction, self.fmax.value()));
             }
             Bound::MaxFraction => {
                 let max = r.digit(0, 100)?;
@@ -549,6 +556,51 @@ impl Digits {
     fn finish<E>(&self, options: &mut Options, precision: Precision) -> Result<Request, Error<E>> {
         options.digits = DigitOptions::new(self.integer, precision, self.increment)?;
         Ok(Request::DigitsDone)
+    }
+}
+
+/// Four unconverted inputs can coexist in a guest continuation. Keeping
+/// binary64 as bytes avoids alignment padding without changing its bits
+/// or coercing a value that may turn out to be inactive.
+#[derive(Clone, Copy, Debug)]
+enum DigitInput {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number([u8; 8]),
+    String(StringId),
+    Object(ObjectId),
+    Symbol(SymbolId),
+    BigInt(BigIntId),
+}
+
+impl DigitInput {
+    const fn value(self) -> Value {
+        match self {
+            Self::Undefined => Value::Undefined,
+            Self::Null => Value::Null,
+            Self::Boolean(value) => Value::Boolean(value),
+            Self::Number(bits) => Value::Number(f64::from_ne_bytes(bits)),
+            Self::String(id) => Value::String(id),
+            Self::Object(id) => Value::Object(id),
+            Self::Symbol(id) => Value::Symbol(id),
+            Self::BigInt(id) => Value::BigInt(id),
+        }
+    }
+}
+
+impl From<Value> for DigitInput {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Undefined => Self::Undefined,
+            Value::Null => Self::Null,
+            Value::Boolean(b) => Self::Boolean(b),
+            Value::Number(n) => Self::Number(n.to_ne_bytes()),
+            Value::String(id) => Self::String(id),
+            Value::Object(id) => Self::Object(id),
+            Value::Symbol(id) => Self::Symbol(id),
+            Value::BigInt(id) => Self::BigInt(id),
+        }
     }
 }
 
@@ -848,11 +900,23 @@ where
             ));
         }
     };
-    let (extension, plural) = match service {
+    let (locale, extension, plural) = match service {
         Service::NumberFormat => {
-            let extension =
-                pin!(locale_list::numbering_system(host, budget, heap, selected)).await?;
-            (extension, None)
+            let (locale, extension) = pin!(locale_list::with_selected(
+                host,
+                budget,
+                heap,
+                selected,
+                |budget, tag| {
+                    let locale =
+                        intl_available::lookup(tag, Locale::lookup).ok_or(Fault::InvalidState)?;
+                    let system = locale_list::system_keyword(host, budget, tag)?;
+                    Ok((locale, system))
+                }
+            ))
+            .await?
+            .unwrap_or_default();
+            (locale, extension, None)
         }
         Service::PluralRules => {
             let locale = pin!(locale_list::with_selected(
@@ -866,7 +930,7 @@ where
             ))
             .await?
             .unwrap_or_default();
-            (None, Some((locale, PluralKind::Cardinal)))
+            (Locale::English, None, Some((locale, PluralKind::Cardinal)))
         }
     };
     let Some(input) = intl_option::Options::coerce(options) else {
@@ -876,6 +940,7 @@ where
         input,
         extension,
         options: Options {
+            locale,
             system: extension.unwrap_or_default(),
             ..Options::default()
         },

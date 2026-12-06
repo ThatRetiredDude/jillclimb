@@ -27,6 +27,23 @@ pub struct Options {
     pub digits: DigitOptions,
 }
 
+impl Options {
+    /// The only extension retained by number formatters is a supported
+    /// numbering system. Construction and import use the same spelling.
+    pub fn locale_units(self, extended: bool) -> impl Iterator<Item = u16> {
+        let (key, value) = if extended {
+            ("-u-nu-", self.system.name())
+        } else {
+            ("", "")
+        };
+        self.locale
+            .name()
+            .encode_utf16()
+            .chain(key.encode_utf16())
+            .chain(value.encode_utf16())
+    }
+}
+
 /// Immutable slots used by an Intl plural rules instance.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PluralOptions {

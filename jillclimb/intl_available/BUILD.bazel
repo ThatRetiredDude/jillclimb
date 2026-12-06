@@ -4,7 +4,10 @@ interpreter_library(
     name = "intl_available",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
-    deps = ["//jillclimb/plural_rules"],
+    deps = [
+        "//jillclimb/number_locale",
+        "//jillclimb/plural_rules",
+    ],
 )
 
 host_test(
@@ -12,6 +15,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":intl_available",
+        "//jillclimb/number_locale",
         "//jillclimb/plural_rules",
     ],
 )

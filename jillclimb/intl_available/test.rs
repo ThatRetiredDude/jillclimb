@@ -51,3 +51,19 @@ fn plural_names() {
         }
     }
 }
+
+/// A renderer and its parent language must both be available. Extension
+/// fallback never selects a more general locale over an exact prefix.
+#[test]
+fn number_names() {
+    for &locale in number_locale::Locale::ALL {
+        assert!(locale.name().len() <= intl_available::NAME_WIDTH);
+        let name = format!("{}-u-nu-mathbold", locale.name());
+        let request: Vec<_> = name.encode_utf16().collect();
+        assert!(Available::Number.matches(&request));
+        assert_eq!(
+            intl_available::lookup(&request, number_locale::Locale::lookup),
+            Some(locale)
+        );
+    }
+}

@@ -4,8 +4,8 @@
 
 use intl_available::NAME_WIDTH;
 use number_style::{
-    CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, Options,
-    PluralKind, PluralLocale, PluralOptions, Precision, Range, RoundingMode, Sign, Style,
+    CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Locale, Notation,
+    Options, PluralKind, PluralLocale, PluralOptions, Precision, Range, RoundingMode, Sign, Style,
     TrailingZero, UnitDisplay,
 };
 use number_unit::{Currency, UNIT_WIDTH, Unit};
@@ -72,15 +72,8 @@ tags!(PluralKind, 0 => Cardinal, 1 => Ordinal);
 /// A locale can retain the numbering system extension only when the
 /// formatter uses that same system.
 pub fn valid_locale(units: &[u16], options: Options) -> bool {
-    if options.locale != number_style::Locale::English {
-        return false;
-    }
-    units == b"en".map(u16::from)
-        || options
-            .system
-            .locale()
-            .encode_utf16()
-            .eq(units.iter().copied())
+    options.locale_units(false).eq(units.iter().copied())
+        || options.locale_units(true).eq(units.iter().copied())
 }
 
 /// Number and duration formatters preserve the same canonical digit names.
@@ -120,11 +113,7 @@ where
     H: Host,
     W: Writer,
 {
-    // TODO(anp) Encode additional locales once they are selectable.
-    if options.locale != number_style::Locale::English {
-        return Err(SnapshotError::Invalid);
-    }
-    out.u8(VERSION)?;
+    write_locale(out, options.locale.name())?;
     write_system(out, options.system)?;
     match options.style {
         Style::Decimal => out.u8(0)?,
@@ -216,9 +205,7 @@ where
     H: Host,
     R: Reader,
 {
-    if input.u8()? != VERSION {
-        return Err(SnapshotError::Version);
-    }
+    let locale = read_locale(input, Locale::English, Locale::lookup)?;
     let system = read_system(input)?;
     let style = match input.u8()? {
         0 => Style::Decimal,
@@ -253,7 +240,7 @@ where
         _ => return Err(SnapshotError::Invalid),
     };
     Ok(Options {
-        locale: number_style::Locale::English,
+        locale,
         system,
         style,
         notation: read_tag(input)?,

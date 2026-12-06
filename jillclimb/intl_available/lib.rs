@@ -31,7 +31,8 @@ impl Available {
 
     fn primary(self, language: &[u16]) -> bool {
         match self {
-            Self::English | Self::Number => language == [0x65, 0x6e],
+            Self::English => language == [0x65, 0x6e],
+            Self::Number => number_locale::Locale::lookup(language).is_some(),
             Self::Plural => plural_rules::Locale::lookup(language).is_some(),
         }
     }

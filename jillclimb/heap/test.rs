@@ -1626,7 +1626,7 @@ fn restored_date_formatter() {
 /// Cached functions can point only to their own formatter.
 #[test]
 fn number_formatter_links() {
-    use number_style::Options;
+    use number_style::{Locale, Options};
     use numbering_system::System;
 
     let object = |kind| Record::Object {
@@ -1634,7 +1634,7 @@ fn number_formatter_links() {
         prototype: None,
         extensible: true,
     };
-    let image = |text: &str, system, bound, target, valid| {
+    let image = |locale, text: &str, system, bound, target, valid| {
         let units: Vec<u16> = text.encode_utf16().collect();
         check_image(
             &[
@@ -1644,6 +1644,7 @@ fn number_formatter_links() {
                 object(ObjectKind::NumberFormat {
                     locale: StringId::new(0),
                     options: Options {
+                        locale,
                         system,
                         ..Options::default()
                     },
@@ -1656,11 +1657,18 @@ fn number_formatter_links() {
         );
     };
     let bound = Some(ObjectId::new(2));
-    for name in numbering_system::available() {
-        let name: Vec<_> = name.encode_utf16().collect();
-        let system = System::parse(&name).unwrap();
-        image(system.locale(), system, bound, 1, true);
-        image("en", system, bound, 1, true);
+    for &locale in Locale::ALL {
+        for name in numbering_system::available() {
+            let units: Vec<_> = name.encode_utf16().collect();
+            let system = System::parse(&units).unwrap();
+            let extended = format!("{}-u-nu-{name}", locale.name());
+            image(locale, &extended, system, bound, 1, true);
+            image(locale, locale.name(), system, bound, 1, true);
+            if locale != Locale::English {
+                image(locale, system.locale(), system, bound, 1, false);
+                image(Locale::English, &extended, system, bound, 1, false);
+            }
+        }
     }
     for bad in [
         "en-u-nu-arab",
@@ -1669,11 +1677,18 @@ fn number_formatter_links() {
         "en-US",
         "en-u-nu-latn-x-a",
     ] {
-        image(bad, System::Latn, bound, 1, false);
+        image(Locale::English, bad, System::Latn, bound, 1, false);
     }
-    image("en", System::Latn, None, 1, false);
-    image("en", System::Latn, Some(ObjectId::new(1)), 1, false);
-    image("en", System::Latn, bound, 2, false);
+    image(Locale::English, "en", System::Latn, None, 1, false);
+    image(
+        Locale::English,
+        "en",
+        System::Latn,
+        Some(ObjectId::new(1)),
+        1,
+        false,
+    );
+    image(Locale::English, "en", System::Latn, bound, 2, false);
 }
 
 /// List options carry no guest links. Every defined token pair round-trips,
@@ -1728,6 +1743,12 @@ fn restored_list_options() {
 /// payloads even when no quotas are active and release all staged storage.
 #[test]
 fn restored_number_options() {
+    for &locale in number_style::Locale::ALL {
+        number_options(locale);
+    }
+}
+
+fn number_options(resolved: number_style::Locale) {
     use number_style::{
         CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, Options,
         Precision, Range, RoundingMode, Sign, Style, TrailingZero, UnitDisplay,
@@ -1769,9 +1790,11 @@ fn restored_number_options() {
         ] {
             let mut budget = Budget::new(&policy);
             let mut heap = Heap::new();
-            finish(heap.reserve(&host, &mut budget, 2, 2)).unwrap();
-            let locale = heap.intern_str(&host, &mut budget, "en").unwrap();
+            let name = resolved.name();
+            finish(heap.reserve(&host, &mut budget, 2, name.len())).unwrap();
+            let locale = heap.intern_str(&host, &mut budget, name).unwrap();
             let options = Options {
+                locale: resolved,
                 style,
                 notation: Notation::Compact(CompactDisplay::Long),
                 digits: DigitOptions::new(21, precision, increment).unwrap(),
@@ -1800,6 +1823,10 @@ fn restored_number_options() {
             drop(heap);
 
             let start = saved.0.iter().position(|a| *a == Atom::U8(26)).unwrap();
+            assert_eq!(
+                saved.0[start + 3],
+                Atom::U8(if name == "en" { 1 } else { 2 })
+            );
             let reject = |mut data: Packet| {
                 let (mut input, mut staging) =
                     Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();

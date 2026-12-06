@@ -163,9 +163,20 @@ pub async fn construct<H>(
 where
     H: HeapHost,
 {
-    heap.reserve(host, budget, 2, resolved.locale.len()).await?;
+    let len = resolved.locale_units().count();
+    heap.reserve(host, budget, 2, len).await?;
     let mut batch = heap.batch();
-    let locale = batch.intern_str(host, budget, resolved.locale)?;
+    let locale = batch.create_string(host, budget, len, |_, dest, budget| {
+        let mut spelling = resolved.locale_units();
+        for unit in dest {
+            budget.charge(host, Resource::Fuel, 1)?;
+            *unit = spelling.next().ok_or(Fault::InvalidState)?;
+        }
+        if spelling.next().is_some() {
+            return Err(Fault::Capacity);
+        }
+        Ok(len)
+    })?;
     let kind = ObjectKind::NumberFormat {
         locale,
         options: resolved.options,
