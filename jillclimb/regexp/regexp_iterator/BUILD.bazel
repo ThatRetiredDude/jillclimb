@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/iterator_result",
         "//jillclimb/length",
         "//jillclimb/policy",
+        "//jillclimb/regexp",
         "//jillclimb/regexp/regexp_exec",
         "//jillclimb/regexp/regexp_history",
         "//jillclimb/regexp/regexp_index",

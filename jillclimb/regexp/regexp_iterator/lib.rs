@@ -7,12 +7,13 @@ use core::pin::pin;
 
 use call::{BuiltinStep, ErrorKind};
 use coerce::{Text, to_number};
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use length::Length;
 use policy::{Budget, Fault, Resource};
-use regexp_exec::{MatchHost, MatchStack, native_exec};
-use regexp_history::Tracking;
+use regexp::Pattern;
+use regexp_exec::{Match, MatchHost, MatchStack, native_exec};
+use regexp_history::{History, Tracking};
 use regexp_index::{Modes, advance};
 use regexp_instance::{LastIndex, PatternSource, read};
 use regexp_result::Captures;
@@ -20,6 +21,86 @@ use regexp_species::{Constructed, construct};
 use value::{ObjectId, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+
+/// Effects of one native match. Keep the synchronous validation and
+/// measurements off the async stack while the host supplies storage.
+struct NativeResult {
+    regexp: ObjectId,
+    input: StringId,
+    global: bool,
+    unicode: bool,
+    last: LastIndex,
+    index: usize,
+    slots: usize,
+    units: usize,
+    update: Option<usize>,
+    history: Option<History>,
+}
+
+impl NativeResult {
+    fn measure<'p, 'w, H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        pattern: Pattern<'p>,
+        matched: Option<Match<'w>>,
+    ) -> Result<Option<Captures<'p, 'w>>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let track = pattern.flags().global() || pattern.flags().sticky();
+        let Some(matched) = matched else {
+            self.update = track.then_some(0);
+            return Ok(None);
+        };
+        if self.last.writable || !track {
+            self.history = Tracking::receiver(heap, self.regexp, Value::String(self.input))?
+                .matched(host, budget, pattern.captures(), &matched)?;
+        }
+        let captures = Captures::measure(host, budget, heap, self.input, pattern, matched)?;
+        self.slots = self
+            .slots
+            .checked_add(captures.slots())
+            .ok_or(Fault::Overflow)?;
+        self.units = self
+            .units
+            .checked_add(captures.units())
+            .ok_or(Fault::Overflow)?;
+        self.update = track.then_some(captures.range().end);
+        if self.global && captures.range().is_empty() {
+            let current = self.update.unwrap_or(self.index);
+            self.update = Some(
+                advance(heap.string(self.input)?, current, self.unicode).ok_or(Fault::Overflow)?,
+            );
+        }
+        Ok(Some(captures))
+    }
+
+    fn commit<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        batch: Batch<'_, H>,
+        item: ObjectId,
+        finished: Option<ObjectId>,
+    ) -> Result<BuiltinStep, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.check(host)?;
+        let write = if let Some(end) = self.update {
+            let value = Value::Number(binary::from_int64(
+                i64::try_from(end).map_err(|_| Fault::Overflow)?,
+            ));
+            Some((self.regexp, self.last.key, value))
+        } else {
+            None
+        };
+        batch.commit_regexp(host, budget, self.history.as_ref(), write, finished)?;
+        Ok(BuiltinStep::Return(Value::Object(item)))
+    }
+}
 
 /// Copy the original index only after species construction. The iterator
 /// retains the matcher object and the original string across calls to next.
@@ -168,73 +249,38 @@ where
     let (mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
     let pattern = original.parse_original(host, &mut guard, slots.as_mut())?;
     let mut stack = MatchStack::empty();
-    let matched = pin!(stack.run(host, &mut guard, heap.string(input)?, pattern, index,)).await?;
-    let track = pattern.flags().global() || pattern.flags().sticky();
-    let mut update = track.then_some(0);
-    let mut need_slots = iterator_result::SLOTS;
-    let mut need_units = iterator_result::UNITS;
-    let mut history = None;
-    let captures = if let Some(matched) = matched {
-        if last.writable || !track {
-            history = Tracking::receiver(heap, regexp, Value::String(input))?.matched(
-                host,
-                &mut guard,
-                pattern.captures(),
-                &matched,
-            )?;
-        }
-        let captures = Captures::measure(host, &mut guard, heap, input, pattern, matched)?;
-        need_slots = need_slots
-            .checked_add(captures.slots())
-            .ok_or(Fault::Overflow)?;
-        need_units = need_units
-            .checked_add(captures.units())
-            .ok_or(Fault::Overflow)?;
-        if track {
-            update = Some(captures.range().end);
-        }
-        if global && captures.range().is_empty() {
-            let current = update.unwrap_or(index);
-            update = Some(advance(heap.string(input)?, current, unicode).ok_or(Fault::Overflow)?);
-        }
-        Some(captures)
-    } else {
-        None
+    let matched = pin!(stack.run(host, &mut guard, heap.string(input)?, pattern, index)).await?;
+    let mut result = NativeResult {
+        regexp,
+        input,
+        global,
+        unicode,
+        last,
+        index,
+        slots: iterator_result::SLOTS,
+        units: iterator_result::UNITS,
+        update: None,
+        history: None,
     };
-    if update.is_some() && !last.writable {
+
+    let captures = result.measure(host, &mut guard, heap, pattern, matched)?;
+    if result.update.is_some() && !result.last.writable {
         drop((stack, slots, guard));
         // With a non-global matcher, exec may have succeeded before
         // the iterator's own empty-match advancement throws.
         heap.batch()
-            .commit_regexp(host, budget, history.as_ref(), None, None)?;
+            .commit_regexp(host, budget, result.history.as_ref(), None, None)?;
         return Ok(TYPE_ERROR);
     }
     let missed = captures.is_none();
-    let finished = missed || !global;
-    pin!(heap.reserve(host, &mut guard, need_slots, need_units)).await?;
+    pin!(heap.reserve(host, &mut guard, result.slots, result.units)).await?;
     let mut batch = heap.batch();
     let value = if let Some(captures) = captures {
         Value::Object(captures.write(host, &mut guard, &mut batch)?)
     } else {
         Value::Undefined
     };
-    let result = iterator_result::create(host, &mut guard, &mut batch, value, missed)?;
+    let item = iterator_result::create(host, &mut guard, &mut batch, value, missed)?;
     drop((stack, slots, guard));
-    budget.check(host)?;
-    let write = if let Some(end) = update {
-        let value = Value::Number(binary::from_int64(
-            i64::try_from(end).map_err(|_| Fault::Overflow)?,
-        ));
-        Some((regexp, last.key, value))
-    } else {
-        None
-    };
-    batch.commit_regexp(
-        host,
-        budget,
-        history.as_ref(),
-        write,
-        finished.then_some(id),
-    )?;
-    Ok(BuiltinStep::Return(Value::Object(result)))
+    result.commit(host, budget, batch, item, (missed || !global).then_some(id))
 }
