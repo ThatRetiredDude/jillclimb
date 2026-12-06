@@ -57,8 +57,7 @@ impl<'a> Action<'a> {
             Instruction::LeaveScope => Self::Leave,
             Instruction::Handler { .. } => Self::Direct(Step::Next),
             // TODO(anp) Supply the remaining object and iteration operations.
-            Instruction::RegExp { .. }
-            | Instruction::AsyncFromSync { .. }
+            Instruction::AsyncFromSync { .. }
             | Instruction::YieldResult { .. }
             | Instruction::AddField { .. }
             | Instruction::RunField { .. }
@@ -101,6 +100,7 @@ impl<'a> Action<'a> {
             Instruction::CopyDataProperties { dst, src, count } => {
                 return Self::copy(slots, dst, src, count);
             }
+            Instruction::RegExp {dst,pattern,flags} => Self::Heap(HeapAction::Literal(dst,Literal::RegExp(pattern,flags))),
             Instruction::Template { dst, .. } => {
                 Self::Heap(HeapAction::Literal(dst, Literal::Template))
             }
@@ -484,6 +484,7 @@ impl HeapAction<'_> {
 pub enum Literal {
     String(Text),
     Integer(Limbs),
+    RegExp(ConstantId, ConstantId),
     Template,
 }
 
@@ -498,10 +499,14 @@ impl Literal {
         context: &Cursor,
     ) -> Result<Value, Fault<H::Error>>
     where
-        H: HeapHost + BigIntHost,
+        H: BuiltinHost + BigIntHost,
         B: AsRef<[u8]>,
     {
         match self {
+            Self::RegExp(pattern, flags) => {
+                let id = pin!(regexp_literal::create(host, budget, heap, program, pattern, flags)).await?;
+                Ok(Value::Object(id))
+            }
             Self::Template => {
                 let code = context.code.ok_or(Fault::InvalidState)?;
                 let object =
