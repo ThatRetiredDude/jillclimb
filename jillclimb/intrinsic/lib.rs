@@ -450,6 +450,15 @@ builtins! {
             203 SetConstructor(1, set "constructor");
             204 GetToStringTag(0, get [ToStringTag]);
             205 SetToStringTag(1, set [ToStringTag]);
+            206 Every(1, "every");
+            207 Some(1, "some");
+            208 Find(1, "find");
+            209 ForEach(1, "forEach");
+            210 Reduce(1, "reduce");
+            211 ToArray(0, "toArray");
+            212 Dispose(0, [Dispose]);
+            223 Includes(1, "includes");
+            224 Join(1, "join");
         }
     }
     Array(ArrayMethod) {
