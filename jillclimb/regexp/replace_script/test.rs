@@ -1,0 +1,136 @@
+//! Regular expression replacement through the public interpreter.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use host::{Local, run};
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
+
+fn check(source: &str) {
+    let source = String::from(source);
+    let program = run(compile(
+        &Local,
+        &source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    drop(source);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// The original matches survive recompilation during a callback.
+/// Group identity, UTF-16 offsets and guest writes remain observable.
+#[test]
+fn frozen_pattern() {
+    check(
+        r#"
+        const re = new RegExp("(?<a>a)|(?<b>b)", "dgv");
+        let seen = "", prev, good = true;
+        const out = "🐛ba".replaceAll(re, function(word, a, b, i, input, groups) {
+            good = good && groups !== prev && input === "🐛ba" &&
+                a === groups.a && b === groups.b;
+            prev = groups;
+            seen += i + word;
+            if (i === 2) {
+                good = good && re.lastIndex === 0;
+                re.compile("z","i");
+                re.lastIndex = 18;
+            }
+            return "$&" + word;
+        });
+        good && out === "🐛$&b$&a" && seen === "2b3a" && re.lastIndex === 18
+    "#,
+    );
+}
+
+/// A guest exec may reuse an object, whose getters observe all calls
+/// and later mutations. Backwards results still convert the replacer result.
+#[test]
+fn reused_object() {
+    check(
+        r#"
+        let calls = 0, trace = "", index = 1;
+        const result = {
+            get 0() { trace += "W"; return "x"; },
+            get length() { trace += "L"; return 2; },
+            get 1() { trace += "C"; return calls; },
+            get groups() { trace += "G"; return null; },
+            get index() { trace += "I"; return index; }
+        };
+        const re = new RegExp("x","g");
+        re.exec = function(s) {
+            trace += "E";
+            calls++;
+            return calls === 3 ? null : result;
+        };
+        let good = true;
+        const out = "abc".replace(re,function(word,cap,i,s,groups) {
+            trace += "F";
+            good = good && cap === "3" && word === "x" &&
+                i === index && s === "abc" && groups === null;
+            index = 0;
+            return { toString() { trace += "T"; return i; } };
+        });
+        good && out === "a1c" && trace === "EWEWELWICGFTLWICGFT"
+    "#,
+    );
+}
+
+/// Numbered and repeated named references convert each observed value
+/// exactly once, even when a name's property changes between reads.
+#[test]
+fn effectful_template() {
+    check(
+        r#"
+        let hits = 0;
+        const groups = { get name() { hits++; return hits; } };
+        const re = new RegExp("x");
+        re.exec = function(s) {
+            return {length: 3, 0: "too long", 1: {toString() {return undefined;}}, index: -9, groups: groups};
+        };
+        const out = "x".replace(re,"$1:$2:$<name>:$<name>:$'");
+        hits === 2 && out === "undefined::1:2:"
+    "#,
+    );
+}
+
+/// Many suspended guest replacements fit on a bounded native stack. A
+/// stricter frame quota terminates the same verified code outside a catch.
+#[test]
+fn nested_calls() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let mut policy = Policy::permissive();
+            let source = r#"
+            const re = new RegExp("x","g");
+            function visit(n) {
+                return "xx".replace(re,function(w,i,s) {
+                    if (i === 1) return "b";
+                    if (n === 0) return "a";
+                    return visit(n - 1) === "ab" ? "a" : "!";
+                });
+            }
+            let good = false;
+            try { good = visit(64) === "ab"; } catch (e) { good = false; }
+            good
+        "#;
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+            policy.set(Resource::Frames, Limit::Finite(24));
+            let realm = Realm::new(&Local, &policy);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
