@@ -156,6 +156,38 @@ fn guarded_assertions() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A skipped optional check may follow inert setup. Honor locale
+/// resolution and stop probing an absent global before any suffix.
+#[test]
+fn guarded_setup() -> Result<(), Box<dyn Error>> {
+    let setup = "function helper() { throw 1; }";
+    let guarded = |name| {
+        format!("{setup} if (typeof {name} != 'undefined' && helper()) {{ assert(false); }}")
+    };
+    assert!(skipped_guard(&guarded("absent"))?.is_some());
+    assert_eq!(skipped_guard(&guarded("Object"))?, None);
+    assert_eq!(skipped_guard(&guarded("helper"))?, None);
+
+    let membership = |locale| {
+        format!(
+            "var wanted = ['{locale}'];
+         var sorter = new Intl.Collator(wanted, {{ localeMatcher: 'lookup' }});
+         if (wanted.indexOf(sorter.resolvedOptions().locale) !== -1) {{ assert(true); }}"
+        )
+    };
+    assert!(skipped_guard(&membership("qaa"))?.is_some());
+    assert_eq!(skipped_guard(&membership("en"))?, None);
+    assert_eq!(
+        skipped_guard(&format!("{} assert(true);", membership("qaa")))?,
+        None
+    );
+    assert_eq!(
+        skipped_guard(&format!("var x = fail(); {}", membership("qaa")))?,
+        None
+    );
+    Ok(())
+}
+
 /// Direct requests for each language must reproduce both columns. Only
 /// a successful lookup and resolution together can satisfy a declaration.
 #[test]

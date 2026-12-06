@@ -327,20 +327,25 @@ pub fn frontmatter_lines(text: &str) -> impl Iterator<Item = &str> {
 
 /// Some positive tests put every assertion in one optional branch. In
 /// this pin the compared globals are the same with and without the
-/// prelude. Probe only the condition, apart from the unchanged subject.
+/// prelude. Probe the prerequisite apart from the unchanged subject.
 pub fn skipped_guard(body: &str) -> Result<Option<String>, Box<dyn Error>> {
-    if !body.trim_start().starts_with("if") || !body.contains("typeof") || !body.contains("assert")
-    {
+    let start = body.trim_start();
+    let global = (start.starts_with("if")
+        || (start.starts_with("function") && body.contains("&&")))
+        && body.contains("typeof");
+    let locale =
+        body.contains("resolvedOptions") && body.contains("indexOf") && body.contains("Intl.");
+    if !(global || locale) || !body.contains("assert") {
         return Ok(None);
     }
     let policy = Policy::default();
     let options = CompileOptions::default();
     let tree = run(parse(&Probe, body, options, &policy))?;
     let nodes = tree.nodes().ok_or("missing prerequisite syntax tree")?;
-    let Some(condition) = guarded_condition(body, nodes) else {
+    let Some((prefix, condition)) = guarded_condition(body, nodes) else {
         return Ok(None);
     };
-    let probe = format!("if ({condition}) true; else false;");
+    let probe = format!("{prefix}\nif ({condition}) true; else false;");
     let code = run(compile(&Probe, &probe, options, &policy))?;
     let realm = Realm::new(&Probe, &policy);
     match run(realm.execute(&code))? {
@@ -350,35 +355,135 @@ pub fn skipped_guard(body: &str) -> Result<Option<String>, Box<dyn Error>> {
     }
 }
 
-fn guarded_condition<'a>(body: &'a str, nodes: &[Node]) -> Option<&'a str> {
-    let branch = nodes.get(nodes.last()?.first_child?.index())?;
+fn guarded_condition<'a>(body: &'a str, nodes: &[Node]) -> Option<(&'a str, &'a str)> {
+    let mut branch = nodes.get(nodes.last()?.first_child?.index())?;
+    while matches!(
+        branch.kind,
+        Kind::FunctionDeclaration | Kind::Var | Kind::Let | Kind::Const
+    ) {
+        branch = nodes.get(branch.next?.index())?;
+    }
     if branch.kind != Kind::If || branch.next.is_some() {
         return None;
     }
-    let condition = nodes.get(branch.first_child?.index())?;
+    let mut condition = nodes.get(branch.first_child?.index())?;
     let block = nodes.get(condition.next?.index())?;
     if block.kind != Kind::Block || block.next.is_some() || condition.kind != Kind::Binary {
         return None;
     }
+    let mut asserted = false;
+    for node in nodes {
+        if node.kind == Kind::Identifier && node.token.text(body)? == "assert" {
+            if node.span.start < block.span.start {
+                return None;
+            }
+            asserted = true;
+        }
+    }
+    if !asserted {
+        return None;
+    }
+
+    let declarations = nodes.get(..usize::try_from(branch.subtree_start).ok()?)?;
+    let predicate = nodes.get(declarations.len()..=branch.first_child?.index())?;
+    if locale_membership(body, predicate, declarations) {
+        let prefix = body.get(..usize::try_from(branch.span.start).ok()?)?;
+        return Some((prefix, condition.span.text(body)?));
+    }
+
+    // A false left operand suffices. Never run the suffix or invoke
+    // helper declarations during a global presence probe.
+    if condition.token.text(body)? == "&&" {
+        condition = nodes.get(condition.first_child?.index())?;
+    }
     let left = nodes.get(condition.first_child?.index())?;
     let right = nodes.get(left.next?.index())?;
-    if !matches!(condition.token.text(body)?, "===" | "!==" | "==" | "!=")
+    let global = nodes.get(left.first_child?.index())?;
+    if condition.kind != Kind::Binary
+        || !matches!(condition.token.text(body)?, "===" | "!==" | "==" | "!=")
         || left.kind != Kind::Unary
         || left.token.text(body)? != "typeof"
-        || nodes.get(left.first_child?.index())?.kind != Kind::Identifier
+        || global.kind != Kind::Identifier
         || right.kind != Kind::String
     {
         return None;
     }
-    for node in nodes {
-        if node.kind == Kind::Identifier
-            && node.span.start >= block.span.start
-            && node.token.text(body)? == "assert"
+    for node in declarations {
+        if matches!(node.kind, Kind::Var | Kind::Let | Kind::Const)
+            || node.token.text(body)? == global.token.text(body)?
         {
-            return condition.span.text(body);
+            return None;
         }
     }
-    None
+    Some(("", condition.span.text(body)?))
+}
+
+// An optional Intl check can require the resolved locale to be in the
+// requested list. Replay only simple data and constructor declarations.
+fn locale_membership(body: &str, predicate: &[Node], declarations: &[Node]) -> bool {
+    // list.indexOf(service.resolvedOptions().locale) != -1 in postorder.
+    use Kind::{Binary, Call, Identifier, Member, Number, PropertyName, Unary};
+    let shape = predicate.iter().map(|node| node.kind);
+    if !shape.eq([
+        Identifier,
+        PropertyName,
+        Member,
+        Identifier,
+        PropertyName,
+        Member,
+        Call,
+        PropertyName,
+        Member,
+        Call,
+        Number,
+        Unary,
+        Binary,
+    ]) {
+        return false;
+    }
+    let token = |i: usize| predicate.get(i)?.token.text(body);
+    if token(1) != Some("indexOf")
+        || token(4) != Some("resolvedOptions")
+        || token(7) != Some("locale")
+        || token(10) != Some("1")
+        || token(11) != Some("-")
+        || !matches!(token(12), Some("!==" | "!="))
+    {
+        return false;
+    }
+    let mut service = false;
+    for node in declarations {
+        match node.kind {
+            Kind::New => {
+                let Some(callee) = node.first_child.and_then(|id| declarations.get(id.index()))
+                else {
+                    return false;
+                };
+                if !callee
+                    .span
+                    .text(body)
+                    .is_some_and(|name| SERVICES.contains(&name))
+                {
+                    return false;
+                }
+                service = true;
+            }
+            Kind::Var
+            | Kind::Let
+            | Kind::Const
+            | Kind::Binding
+            | Kind::BindingIdentifier
+            | Kind::Identifier
+            | Kind::String
+            | Kind::Array
+            | Kind::Member
+            | Kind::PropertyName
+            | Kind::Object
+            | Kind::Property => {}
+            _ => return false,
+        }
+    }
+    service
 }
 
 fn language_probe(
