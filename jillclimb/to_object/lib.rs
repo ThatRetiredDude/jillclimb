@@ -99,6 +99,23 @@ where
     Conversion::prepare(host, budget, heap, value)?.complete(host, budget, heap)
 }
 
+/// Return the intrinsic prototype of a primitive wrapper without
+/// publishing an object. Nullish values and existing objects have no wrapper.
+pub fn wrapper_prototype<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    value: Value,
+) -> Result<Option<ObjectId>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    match Conversion::prepare(host, budget, heap, value)? {
+        Conversion::Existing(_) => Ok(None),
+        Conversion::Wrapper(_, prototype) => Ok(Some(prototype)),
+    }
+}
+
 /// Begin `GetPrototypeFromConstructor` in a single realm. The caller
 /// establishes constructability and propagates any throw from the getter.
 pub fn prototype<H>(

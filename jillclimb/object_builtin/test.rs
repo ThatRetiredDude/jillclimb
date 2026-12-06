@@ -7,7 +7,7 @@ use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
 use own_properties::{Properties, own_properties};
-use policy::{Budget, Fault, Policy};
+use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, Value};
 
@@ -1429,4 +1429,113 @@ fn proxy_descriptors() {
         }
         assert!(!r.heap.has_work());
     }
+}
+
+/// Repeated prototype visits must consult the proxy again. Even a
+/// cyclic report can become a match or a throw on the second visit.
+#[test]
+fn proxy_prototype_chain() {
+    let mut r = Realm::new();
+    let proxy = r.proxy();
+    let child = Value::Object(r.object(proxy));
+    let wanted = Value::Object(r.object(Value::Null));
+    let call = Call {
+        receiver: wanted,
+        new_target: None,
+        args: &[child],
+    };
+    for result in [Ok(wanted), Err(child)] {
+        let step = r.begin(ObjectMethod::IsPrototypeOf, call);
+        let next = r.request(step, Intrinsic::ReflectGetPrototypeOf, &[proxy]);
+        let step = r.resume(next, call, Ok(child));
+        let next = r.request(step, Intrinsic::ReflectGetPrototypeOf, &[proxy]);
+        let CallStep::Complete(outcome) = r.resume(next, call, result) else {
+            panic!()
+        };
+        assert_eq!(
+            outcome,
+            if result.is_ok() {
+                Return(Value::Boolean(true))
+            } else {
+                BuiltinStep::Throw(child)
+            }
+        );
+    }
+    assert_eq!(r.call(ObjectMethod::ValueOf, proxy, &[]), Return(proxy));
+}
+
+/// Static and legacy prototype setters reject the same failed trap
+/// but only the static one returns the object after success.
+#[test]
+fn proxy_prototype_setters() {
+    let mut r = Realm::new();
+    let proxy = r.proxy();
+    let args = [proxy, Value::Null];
+    for (method, arguments, success) in [
+        (ObjectMethod::SetPrototypeOf, &args[..], proxy),
+        (ObjectMethod::ProtoSet, &args[1..], Value::Undefined),
+    ] {
+        let call = Call {
+            receiver: proxy,
+            new_target: None,
+            args: arguments,
+        };
+        for applied in [true, false] {
+            let step = r.begin(method, call);
+            let next = r.request(step, Intrinsic::ReflectSetPrototypeOf, &args);
+            let CallStep::Complete(outcome) = r.resume(next, call, Ok(Value::Boolean(applied)))
+            else {
+                panic!()
+            };
+            assert_eq!(outcome, if applied { Return(success) } else { TYPE_ERROR });
+        }
+    }
+}
+
+/// Prototype queries retain no unobservable primitive wrapper, even
+/// on exhaustion. A primitive receiver still visits intercepted parents.
+#[test]
+fn primitive_prototype_queries() {
+    let mut r = Realm::new();
+    let proxy = r.proxy();
+    let receiver = Value::Number(5.0);
+    let number = Value::Object(r.heap.intrinsic(Intrinsic::NumberPrototype).unwrap());
+    let slots = r.heap.slot_count().unwrap();
+    for method in [ObjectMethod::ProtoGet, ObjectMethod::GetPrototypeOf] {
+        assert_eq!(r.call(method, receiver, &[receiver]), Return(number));
+    }
+    let call = Call {
+        receiver,
+        new_target: None,
+        args: &[proxy],
+    };
+    let step = r.begin(ObjectMethod::IsPrototypeOf, call);
+    let next = r.request(step, Intrinsic::ReflectGetPrototypeOf, &[proxy]);
+    assert!(matches!(
+        r.resume(next, call, Ok(number)),
+        CallStep::Complete(Return(Value::Boolean(false)))
+    ));
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let result = ready(object_builtin::begin(
+        &Local,
+        &mut Budget::new(&policy),
+        &mut r.heap,
+        ObjectMethod::IsPrototypeOf,
+        call,
+    ));
+    assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+    policy.set(Resource::Fuel, Limit::Finite(1));
+    let result = ready(object_builtin::begin(
+        &Local,
+        &mut Budget::new(&policy),
+        &mut r.heap,
+        ObjectMethod::IsPrototypeOf,
+        Call {
+            args: &[number],
+            ..call
+        },
+    ));
+    assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+    assert_eq!(r.heap.slot_count().unwrap(), slots);
 }

@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/object_definitions",
         "//jillclimb/object_iterable",
         "//jillclimb/object_property",
+        "//jillclimb/object_prototype",
         "//jillclimb/object_tag",
         "//jillclimb/own_properties",
         "//jillclimb/policy",

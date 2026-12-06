@@ -8,13 +8,13 @@ use access::Get;
 use call::BuiltinStep::Return;
 use call::CallStep::Complete;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{Heap, HeapHost, Integrity, ObjectKind};
-use intrinsic::{Intrinsic, ObjectMethod};
+use heap::{Heap, HeapHost, Integrity};
+use intrinsic::ObjectMethod;
 use object_definitions::Target;
 use own_properties::Properties;
 use policy::{Budget, Fault, Resource};
-use to_object::{Prototype, prototype, prototype_value, to_object};
-use value::{ObjectId, Value};
+use to_object::to_object;
+use value::Value;
 
 macro_rules! invoke {
     ($action:ident, $handler:expr) => {{
@@ -41,7 +41,11 @@ impl Resume {
         H: HeapHost,
     {
         match self.0 {
-            Action::Value(_) | Action::Tag(_) | Action::Property(_) | Action::Iterable(_) => Ok(()),
+            Action::Prototype(_)
+            | Action::Value(_)
+            | Action::Tag(_)
+            | Action::Property(_)
+            | Action::Iterable(_) => Ok(()),
             Action::Definitions(next) => next.abandon(budget, heap),
             Action::Own(next) => next.abandon(budget, heap),
             Action::Assign(next) => next.copy.abandon(budget, heap),
@@ -51,6 +55,7 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Action {
+    Prototype(object_prototype::Resume),
     Value(Returned),
     Tag(object_tag::Resume),
     Property(object_property::Resume),
@@ -68,27 +73,20 @@ struct Assignment {
 
 #[derive(Clone, Copy, Debug)]
 enum Returned {
-    Prototype,
     Return,
     InvokeToString,
 }
 
 enum Operation {
-    Construct,
+    Prototype,
     Assign,
     Property,
     Done(BuiltinStep),
-    Immediate(Immediate),
     Definitions(Target),
     Own(Properties),
     Iterable,
     Tag,
     LocaleString,
-}
-
-enum Immediate {
-    Prototype(Value),
-    IsPrototypeOf(ObjectId),
 }
 
 /// Synchronous guest operations can be used without a guest call stack.
@@ -125,7 +123,10 @@ where
     H: HeapHost,
 {
     match prepare(host, budget, heap, method, call)? {
-        Operation::Construct => pin!(construct(host, budget, heap, call)).await,
+        Operation::Prototype => invoke!(
+            Prototype,
+            object_prototype::begin(host, budget, heap, method, call)
+        ),
         Operation::Assign => invoke!(Assign, assign(host, budget, heap, call, None)),
         Operation::Property => invoke!(
             Property,
@@ -136,10 +137,6 @@ where
             object_iterable::begin(host, budget, heap, method, call)
         ),
         Operation::Done(outcome) => Ok(Complete(outcome)),
-        Operation::Immediate(op) => {
-            let outcome = pin!(immediate(host, budget, heap, op, method, call)).await?;
-            Ok(Complete(outcome))
-        }
         Operation::Tag => invoke!(Tag, object_tag::begin(host, budget, heap, call.receiver)),
         Operation::LocaleString => pin!(locale_string(host, budget, heap, call.receiver)).await,
         Operation::Own(selection) => invoke!(
@@ -169,7 +166,6 @@ where
     }
     let arg = call.arg(0);
     let step = match method {
-        ObjectMethod::Constructor => return Ok(Operation::Construct),
         ObjectMethod::Create => {
             let prototype = if let Value::Object(id) = arg {
                 Some(id)
@@ -225,23 +221,13 @@ where
             };
             Return(Value::Boolean(holds))
         }
-        ObjectMethod::GetPrototypeOf | ObjectMethod::ProtoGet | ObjectMethod::ValueOf => {
-            let target = if method == ObjectMethod::GetPrototypeOf {
-                arg
-            } else {
-                call.receiver
-            };
-            return Ok(Operation::Immediate(Immediate::Prototype(target)));
-        }
-        ObjectMethod::SetPrototypeOf | ObjectMethod::ProtoSet => {
-            set_prototype(host, budget, heap, method, call)?
-        }
-        ObjectMethod::IsPrototypeOf => {
-            if let Value::Object(id) = arg {
-                return Ok(Operation::Immediate(Immediate::IsPrototypeOf(id)));
-            }
-            Return(Value::Boolean(false))
-        }
+        ObjectMethod::Constructor
+        | ObjectMethod::GetPrototypeOf
+        | ObjectMethod::SetPrototypeOf
+        | ObjectMethod::ProtoGet
+        | ObjectMethod::ProtoSet
+        | ObjectMethod::IsPrototypeOf
+        | ObjectMethod::ValueOf => return Ok(Operation::Prototype),
         ObjectMethod::HasOwn
         | ObjectMethod::HasOwnProperty
         | ObjectMethod::PropertyIsEnumerable
@@ -269,45 +255,6 @@ where
     Ok(Operation::Done(step))
 }
 
-async fn immediate<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    op: Immediate,
-    method: ObjectMethod,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    match op {
-        Immediate::Prototype(target) => {
-            let Some(id) = pin!(to_object(host, budget, heap, target)).await? else {
-                return Ok(TYPE_ERROR);
-            };
-            if method == ObjectMethod::ValueOf {
-                return Ok(Return(Value::Object(id)));
-            }
-            Ok(Return(
-                heap.prototype(id)?.map_or(Value::Null, Value::Object),
-            ))
-        }
-        Immediate::IsPrototypeOf(mut current) => {
-            let Some(prototype) = pin!(to_object(host, budget, heap, call.receiver)).await? else {
-                return Ok(TYPE_ERROR);
-            };
-            while let Some(parent) = heap.prototype(current)? {
-                budget.charge(host, Resource::Fuel, 1)?;
-                if parent == prototype {
-                    return Ok(Return(Value::Boolean(true)));
-                }
-                current = parent;
-            }
-            Ok(Return(Value::Boolean(false)))
-        }
-    }
-}
-
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
@@ -320,6 +267,12 @@ where
     H: HeapHost,
 {
     let use_value = match state.0 {
+        Action::Prototype(next) => {
+            return invoke!(
+                Prototype,
+                object_prototype::resume(host, budget, heap, next, result)
+            );
+        }
         Action::Assign(next) => {
             return invoke!(
                 Assign,
@@ -365,10 +318,6 @@ where
     };
     heap.check_value(value)?;
     match use_value {
-        Returned::Prototype => {
-            let proto = prototype_value(heap, value, Intrinsic::ObjectPrototype)?;
-            pin!(instance(host, budget, heap, proto)).await
-        }
         Returned::Return => Ok(Complete(Return(value))),
         Returned::InvokeToString => invoke(heap, value, call.receiver),
     }
@@ -409,85 +358,6 @@ where
         next = next.checked_add(1).ok_or(Fault::Overflow)?;
         step = pin!(copy_properties::assign(host, budget, heap, target, *source)).await?;
     }
-}
-
-async fn construct<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    call: Call<'_>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let prototype = if let Some(target) = call.new_target
-        && target != heap.intrinsic(Intrinsic::Object)?
-    {
-        match prototype(host, budget, heap, target, Intrinsic::ObjectPrototype)? {
-            Prototype::Ready(id) => id,
-            Prototype::Getter(callee) => {
-                return Ok(CallStep::Call {
-                    receiver: Value::Object(target),
-                    callee,
-                    args: Arguments::None,
-                    resume: Resume(Action::Value(Returned::Prototype)),
-                });
-            }
-        }
-    } else if let Some(object) = pin!(to_object(host, budget, heap, call.arg(0))).await? {
-        return Ok(Complete(Return(Value::Object(object))));
-    } else {
-        heap.intrinsic(Intrinsic::ObjectPrototype)?
-    };
-    pin!(instance(host, budget, heap, prototype)).await
-}
-
-async fn instance<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    prototype: ObjectId,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    pin!(heap.reserve(host, budget, 1, 0)).await?;
-    let id = heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
-    Ok(Complete(Return(Value::Object(id))))
-}
-
-fn set_prototype<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    method: ObjectMethod,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let legacy = method == ObjectMethod::ProtoSet;
-    let (target, proto, result) = if legacy {
-        (call.receiver, call.arg(0), Value::Undefined)
-    } else {
-        (call.arg(0), call.arg(1), call.arg(0))
-    };
-    if matches!(target, Value::Undefined | Value::Null) {
-        return Ok(TYPE_ERROR);
-    }
-    let prototype = if let Value::Object(id) = proto {
-        Some(id)
-    } else if matches!(proto, Value::Null) {
-        None
-    } else {
-        return Ok(if legacy { Return(result) } else { TYPE_ERROR });
-    };
-    if let Value::Object(id) = target
-        && !heap.set_prototype(host, budget, id, prototype)?
-    {
-        return Ok(TYPE_ERROR);
-    }
-    Ok(Return(result))
 }
 
 async fn locale_string<H>(
