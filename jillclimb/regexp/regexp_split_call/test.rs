@@ -7,6 +7,7 @@ use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
+use regexp_species::check_inert;
 use regexp_split_call::{Resume, begin, resume};
 use value::{ObjectId, PropertyKey, Value};
 
@@ -115,7 +116,14 @@ impl Realm {
             new_target: None,
             args: &[subject, limit],
         };
-        ready(begin(&Local, &mut self.budget, &mut self.heap, call)).unwrap()
+        ready(begin(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            call,
+            check_inert,
+        ))
+        .unwrap()
     }
 
     fn pass(&mut self, after: Resume, value: Value) -> WorkStep<Resume> {
@@ -126,6 +134,7 @@ impl Realm {
             &mut self.registers,
             after,
             Ok(value),
+            check_inert,
         ))
         .unwrap()
     }
@@ -339,6 +348,7 @@ fn limits_and_storage() {
             &mut [Value::Null],
             grow,
             Ok(Value::Undefined),
+            check_inert,
         ));
         assert!(matches!(result, Err(Fault::Capacity)));
         let mut policy = Policy::permissive();
@@ -350,6 +360,7 @@ fn limits_and_storage() {
             &mut [Value::Null; 2],
             grow,
             Ok(Value::Undefined),
+            check_inert,
         ));
         assert!(matches!(denied, Err(Fault::Exhausted(Resource::Fuel))));
         assert_eq!(f.heap.slot_count().unwrap(), count);
@@ -374,6 +385,7 @@ fn limits_and_storage() {
             &mut f.registers,
             second,
             Err(thrown),
+            check_inert,
         ))
         .unwrap();
         assert_eq!(complete(result), BuiltinStep::Throw(thrown));
@@ -458,4 +470,64 @@ fn native_exec_after_construction() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Classify a bound species before the flags getter. A rejected target
+/// or a zero limit must keep an unobserved primitive spelling private.
+#[test]
+fn constructor_check_before_flags() {
+    let mut f = Realm::new("y");
+    let bound = f
+        .heap
+        .create_object(
+            &Local,
+            &mut f.budget,
+            ObjectKind::BoundFunction {
+                target: f.constructor,
+                count: 0,
+            },
+            None,
+        )
+        .unwrap();
+    let species = PropertyKey::Symbol(f.heap.well_known(WellKnownSymbol::Species).unwrap());
+    f.define(f.rx, species, Descriptor::data(Value::Object(bound)));
+    f.getter(f.rx, "constructor");
+    f.getter(f.rx, "flags");
+    f.constructor = bound;
+    let count = f.heap.slot_count().unwrap();
+    let subject = Value::Number(9837.75);
+    for allowed in [false, true] {
+        let first = f.start(subject, Value::Number(0.0));
+        let ctor = f.call(first, f.rx, &[]);
+        let step = ready(resume(
+            &Local,
+            &mut f.budget,
+            &mut f.heap,
+            &mut f.registers,
+            ctor,
+            Ok(Value::Object(f.rx)),
+            |_, _, id| {
+                assert_eq!(id, bound);
+                Ok(allowed)
+            },
+        ))
+        .unwrap();
+        assert_eq!(count, f.heap.slot_count().unwrap());
+        if !allowed {
+            assert_eq!(complete(step), TYPE_ERROR);
+            continue;
+        }
+        let flags = f.call(step, f.rx, &[]);
+        let y = f.text("y");
+        let step = f.pass(flags, y);
+        let step = f.construct(step, "y");
+        f.result(step, &[]);
+        assert_eq!(f.heap.slot_count().unwrap(), count + 1);
+    }
+    assert!(
+        f.heap
+            .find(&Local, &mut f.budget, &b"9837.75".map(u16::from))
+            .unwrap()
+            .is_none()
+    );
 }

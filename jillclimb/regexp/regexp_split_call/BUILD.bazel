@@ -33,6 +33,7 @@ host_test(
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/regexp/regexp_instance",
+        "//jillclimb/regexp/regexp_species",
         "//jillclimb/value",
     ],
 )

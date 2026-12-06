@@ -13,7 +13,7 @@ use regexp_exec::MatchHost;
 use regexp_index::advance;
 use regexp_result::{Element, List};
 use regexp_steps::Op;
-use value::{ObjectId, StringId, Value};
+use value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -32,7 +32,7 @@ enum Waiting {
 
 #[derive(Clone, Copy, Debug)]
 struct Arguments {
-    input: StringId,
+    input: Value,
     limit: Value,
 }
 
@@ -71,7 +71,7 @@ impl Arguments {
 
 #[derive(Clone, Copy, Debug)]
 struct Matcher {
-    input: StringId,
+    input: Value,
     id: ObjectId,
     unicode: bool,
 }
@@ -250,7 +250,7 @@ impl Scan {
         let property = match op {
             Operation::Set => Op::SetIndex(id, number(self.cursor)?),
             Operation::Exec => {
-                let step = pin!(regexp_exec::begin(
+                let step = pin!(regexp_exec::begin_primitive(
                     host,
                     budget,
                     heap,
@@ -285,15 +285,16 @@ impl Scan {
         if registers.len() < self.slots()? {
             return Err(Fault::Capacity);
         }
+        let size = List::primitive(self.matcher.input)?.ok_or(Fault::InvalidState)?;
         loop {
             budget.charge(host, Resource::Fuel, 1)?;
             let (op, step) = match task {
                 Task::Next(Operation::Search) => {
-                    task = self.search(heap.string(self.matcher.input)?.len());
+                    task = self.search(size.subject(heap)?.len());
                     continue;
                 }
                 Task::Next(Operation::Finish) => {
-                    let array = pin!(self.publish(host, budget, heap, registers)).await?;
+                    let array = pin!(self.publish(host, budget, heap, registers, size)).await?;
                     return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Return(
                         Value::Object(array),
                     ))));
@@ -334,7 +335,7 @@ impl Scan {
                     step.map_resume(|p| Resume(Waiting::Scan(self, op, p))),
                 ));
             };
-            task = self.receive(heap.string(self.matcher.input)?, op, value)?;
+            task = self.receive(size.subject(heap)?, op, value)?;
         }
     }
 
@@ -346,13 +347,13 @@ impl Scan {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         registers: &[Value],
+        mut size: List,
     ) -> Result<ObjectId, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let prefix = registers.get(..self.slots()?).ok_or(Fault::Capacity)?;
         let (entries, _) = prefix.as_chunks::<2>();
-        let mut size = List::measure(self.matcher.input);
         fill(host, budget, heap, &mut size, entries)?;
         pin!(size.reserve(host, budget, heap)).await?;
         let mut batch = heap.batch();
@@ -466,30 +467,35 @@ pub async fn begin<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     call: Call<'_>,
+    check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + MatchHost,
 {
-    budget.check(host)?;
+    budget.charge(host, Resource::Fuel, 1)?;
     if call.new_target.is_some() {
         return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR)));
     }
-    match pin!(regexp_split::call(host, budget, heap, call)).await {
-        Ok(result) => return Ok(WorkStep::Run(CallStep::Complete(result))),
-        Err(Fault::Unsupported) => {}
-        Err(fault) => return Err(fault),
-    }
     let Value::Object(receiver) = call.receiver else {
-        return Err(Fault::InvalidState);
+        return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR)));
     };
     let step = pin!(regexp_steps::begin(
         host,
         budget,
         heap,
-        Op::String(call.arg(0))
+        Op::Text(call.arg(0))
     ))
     .await?;
-    pin!(input(host, budget, heap, receiver, call.arg(1), step)).await
+    pin!(input(
+        host,
+        budget,
+        heap,
+        receiver,
+        call.arg(1),
+        step,
+        check
+    ))
+    .await
 }
 
 async fn input<H>(
@@ -499,20 +505,35 @@ async fn input<H>(
     receiver: ObjectId,
     limit: Value,
     step: CallStep<regexp_steps::Resume>,
+    check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + MatchHost,
 {
     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
         return Ok(WorkStep::Run(
             step.map_resume(|p| Resume(Waiting::Input(receiver, limit, p))),
         ));
     };
-    let Value::String(input) = value else {
-        return Err(Fault::InvalidState);
+    // The call now contains the converted input. Never replay its hooks.
+    let call = Call {
+        receiver: Value::Object(receiver),
+        new_target: None,
+        args: &[value, limit],
     };
-    let args = Arguments { input, limit };
-    let step = pin!(regexp_species::begin(host, budget, heap, receiver)).await?;
+    match pin!(regexp_split::call(host, budget, heap, call)).await {
+        Ok(result) => return Ok(WorkStep::Run(CallStep::Complete(result))),
+        Err(Fault::Unsupported) => {}
+        Err(fault) => return Err(fault),
+    }
+    let args = Arguments {
+        input: value,
+        limit,
+    };
+    let step = pin!(regexp_species::begin_with(
+        host, budget, heap, receiver, check
+    ))
+    .await?;
     pin!(args.construct(host, budget, heap, step)).await
 }
 
@@ -525,6 +546,7 @@ pub async fn resume<H>(
     registers: &mut [Value],
     state: Resume,
     result: Result<Value, Value>,
+    check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + MatchHost,
@@ -543,15 +565,16 @@ where
     let (scan, task) = match state.0 {
         Waiting::Input(receiver, limit, pending) => {
             let step = pin!(regexp_steps::resume(host, budget, heap, pending, Ok(value))).await?;
-            return pin!(input(host, budget, heap, receiver, limit, step)).await;
+            return pin!(input(host, budget, heap, receiver, limit, step, check)).await;
         }
         Waiting::Species(args, pending) => {
-            let step = pin!(regexp_species::resume(
+            let step = pin!(regexp_species::resume_with(
                 host,
                 budget,
                 heap,
                 pending,
-                Ok(value)
+                Ok(value),
+                check
             ))
             .await?;
             return pin!(args.construct(host, budget, heap, step)).await;
