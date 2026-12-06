@@ -109,12 +109,14 @@ where
         // Two anonymous functions and their length and name properties.
         pin!(self.heap.reserve(host, budget, 9, 10)).await?;
         let view = stack.top()?;
-        let Activation::Guest(cursor) = view.context else {
-            return Err(Fault::InvalidState);
+        let (dst, result) = match view.context {
+            Activation::Native(native) => native.park_output()?,
+            Activation::Guest(cursor) => {
+                let body = cursor.async_body.as_mut().ok_or(Fault::InvalidState)?;
+                let value = body.promise.take().map_or(Value::Undefined, Value::Object);
+                (cursor.destination.take(), value)
+            }
         };
-        let body = cursor.async_body.as_mut().ok_or(Fault::InvalidState)?;
-        let result = body.promise.take().map_or(Value::Undefined, Value::Object);
-        let dst = cursor.destination.take();
         let mut batch = self.heap.batch();
         let mut functions = promise_objects::Functions::new(host, view.budget, &mut batch)?;
         // Link the two slots inside the batch before either can run.
@@ -163,18 +165,19 @@ where
         let owner = if rejected { peer } else { handler };
         pin!(self.suspensions.resume(self.host, stack, owner)).await?;
         let view = stack.top()?;
+        for id in [handler, peer] {
+            self.heap
+                .transition(self.host, view.budget, id, |_| Ok(ObjectKind::Ordinary))?;
+        }
         let Activation::Guest(cursor) = view.context else {
-            return Err(Fault::InvalidState);
+            let result = if rejected { Err(sent) } else { Ok(sent) };
+            return Ok(Flow::Complete(None, result));
         };
         let body = cursor.async_body.ok_or(Fault::InvalidState)?;
         if body.promise.is_some() || cursor.destination.is_some() {
             return Err(Fault::InvalidState);
         }
         let dst = self.destination(cursor)?;
-        for id in [handler, peer] {
-            self.heap
-                .transition(self.host, view.budget, id, |_| Ok(ObjectKind::Ordinary))?;
-        }
         if rejected {
             // An injected rejection unwinds at the pending await.
             return Ok(Flow::Complete(None, Err(sent)));

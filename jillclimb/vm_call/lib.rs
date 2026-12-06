@@ -64,6 +64,16 @@ impl Native {
             args,
         })
     }
+
+    /// An internal await frame has no consumer register of its own.
+    /// A native builtin that returns a promise may take its destination
+    /// and expose the promise only at its first successful suspension.
+    pub const fn park_output<E>(&mut self) -> Result<(Option<Register>, Value), Fault<E>> {
+        if self.resume.is_none() || self.target.is_some() || self.destination.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        Ok((None, Value::Undefined))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
