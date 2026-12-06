@@ -54,6 +54,45 @@ fn nested_throw() {
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
 
+/// The original `Symbol.hasInstance` method skips the bound receiver's
+/// override and delegates to its target after evaluating forwarded arguments.
+#[test]
+fn forwarded_instance() {
+    let policy = Policy::default();
+    let source = r#"
+        let trace = "";
+        const reason = {};
+        const method = Function.prototype[Symbol.hasInstance];
+        function target(){}
+        const bound = target.bind(null);
+        Object.defineProperty(bound, Symbol.hasInstance, { get() { throw 99; } });
+        Object.defineProperty(target, Symbol.hasInstance, {
+            get() {
+                trace += "g";
+                return function(value) {
+                    if (this !== target) throw 98;
+                    trace += value;
+                    if (value === 2) throw reason;
+                    return value;
+                };
+            }
+        });
+        const one = method.call(bound, 1);
+        const zero = method.apply(bound, {
+            get length() { trace += "l"; return 1; },
+            get 0() { trace += "i"; return 0; }
+        });
+        let caught;
+        try { method.call(bound, 2); } catch(e) { caught = e; }
+        one && !zero && caught === reason && trace === "g1lig0g2"
+    "#;
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for policy in [policy, Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Bound comparators and format functions retain their brands across
 /// nested calls with unrelated receivers.
 #[test]

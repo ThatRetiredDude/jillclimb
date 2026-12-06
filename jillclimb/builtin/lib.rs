@@ -215,41 +215,17 @@ where
     H: BuiltinHost,
 {
     check_call(host, budget, heap, call)?;
-    if call.new_target.is_some() && !builtin.is_constructor() {
-        return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
-    }
-    if builtin == Builtin::Function(FunctionMethod::Prototype) {
-        return Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined)));
-    }
-    if builtin == Builtin::Function(FunctionMethod::ThrowTypeError) {
-        return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
-    }
-    if let Builtin::ModuleSource(method) = builtin {
-        let result = match method {
-            ModuleSourceMethod::Constructor => BuiltinStep::Error(ErrorKind::Type),
-            // TODO(anp) Consult the host record's source kind once hosts can
-            // provide module sources. No current object has this brand.
-            ModuleSourceMethod::ToStringTag => BuiltinStep::Return(Value::Undefined),
-        };
+    if let Some(result) = immediate(builtin, call) {
         return Ok(CallStep::Complete(result));
     }
-    let def = builtin.definition();
-    if builtin == Builtin::Iterator(IteratorMethod::Iterator)
-        || builtin == Builtin::AsyncIterator(AsyncIteratorMethod::AsyncIterator)
-        || (def.role == Role::Getter && def.key == Key::Symbol(WellKnownSymbol::Species))
+    if let Builtin::Function(
+        method @ (FunctionMethod::Call | FunctionMethod::Apply | FunctionMethod::HasInstance),
+    ) = builtin
     {
-        return Ok(CallStep::Complete(BuiltinStep::Return(call.receiver)));
-    }
-    if let Builtin::Function(method @ (FunctionMethod::Call | FunctionMethod::Apply)) = builtin {
-        let step = forward::begin(host, budget, heap, method, call)?;
-        return Ok(step.map_resume(|()| Resume(Next::Forward)));
+        return function_step(host, budget, heap, method, call);
     }
     if builtin == Builtin::Function(FunctionMethod::Bind) {
         return invoke!(Bind, function_builtin::bind(host, budget, heap, call));
-    }
-    if builtin == Builtin::Function(FunctionMethod::HasInstance) {
-        let step = instanceof::ordinary(host, budget, heap, call.receiver, call.arg(0))?;
-        return Ok(step.map_resume(|next| Resume(Next::HasInstance(next))));
     }
     if let Builtin::Array(method) = builtin {
         return invoke!(Array, ArrayResume::begin(host, budget, heap, method, call));
@@ -394,8 +370,7 @@ where
             iterator_builtin::resume(host, budget, heap, next, result)
         ),
         Next::HasInstance(next) => {
-            let step = instanceof::resume(host, budget, heap, next, result)?;
-            return Ok(step.map_resume(|next| Resume(Next::HasInstance(next))));
+            return has_instance(instanceof::resume(host, budget, heap, next, result));
         }
         Next::Date(next) => invoke!(
             output,
@@ -483,6 +458,69 @@ where
         heap.check_value(arg)?;
     }
     Ok(())
+}
+
+// These operations need only the original identity and receiver. Finish
+// with a small result before polling handlers that retain a continuation.
+fn immediate(builtin: Builtin, call: Call<'_>) -> Option<BuiltinStep> {
+    if call.new_target.is_some() && !builtin.is_constructor() {
+        return Some(BuiltinStep::Error(ErrorKind::Type));
+    }
+    if builtin == Builtin::Function(FunctionMethod::Prototype) {
+        return Some(BuiltinStep::Return(Value::Undefined));
+    }
+    if builtin == Builtin::Function(FunctionMethod::ThrowTypeError) {
+        return Some(BuiltinStep::Error(ErrorKind::Type));
+    }
+    if let Builtin::ModuleSource(method) = builtin {
+        let result = match method {
+            ModuleSourceMethod::Constructor => BuiltinStep::Error(ErrorKind::Type),
+            // TODO(anp) Consult the host record's source kind once hosts can
+            // provide module sources. No current object has this brand.
+            ModuleSourceMethod::ToStringTag => BuiltinStep::Return(Value::Undefined),
+        };
+        return Some(result);
+    }
+    let def = builtin.definition();
+    if builtin == Builtin::Iterator(IteratorMethod::Iterator)
+        || builtin == Builtin::AsyncIterator(AsyncIteratorMethod::AsyncIterator)
+        || (def.role == Role::Getter && def.key == Key::Symbol(WellKnownSymbol::Species))
+    {
+        return Some(BuiltinStep::Return(call.receiver));
+    }
+    None
+}
+
+// These methods can forward to a guest function without awaiting storage.
+// Widen their continuations outside the poll frame used by async handlers.
+fn function_step<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    method: FunctionMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: BuiltinHost,
+{
+    if method == FunctionMethod::HasInstance {
+        return has_instance(instanceof::ordinary(
+            host,
+            budget,
+            heap,
+            call.receiver,
+            call.arg(0),
+        ));
+    }
+    let step = forward::begin(host, budget, heap, method, call)?;
+    Ok(step.map_resume(|()| Resume(Next::Forward)))
+}
+
+fn has_instance<E>(
+    step: Result<CallStep<instanceof::Resume>, Fault<E>>,
+) -> Result<CallStep<Resume>, Fault<E>> {
+    let step = step?;
+    Ok(step.map_resume(|next| Resume(Next::HasInstance(next))))
 }
 
 async fn direct<H>(
