@@ -1,0 +1,371 @@
+//! Resolve the collected results of an observable `RegExp` exec in order.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind, Source, WorkStep};
+use heap::{Heap, HeapHost};
+use length::Length;
+use policy::{Budget, Fault, Resource};
+use regexp_replace_names::{Names, Next as Read};
+use regexp_steps::Op;
+use regexp_substitute::{Capture, Replacement, Subject};
+use value::{ObjectId, Value};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Resume {
+    rows: Rows,
+    after: After,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Prepared(usize, Option<Names>),
+    Read(Field, regexp_steps::Resume),
+    Named(Names),
+    Called,
+}
+
+/// Object identities occupy the first `total` registers. Starting at
+/// `total`, completed rows contain only immutable replacement material.
+/// Drive the current row at `at` until all its guest effects finish.
+#[derive(Clone, Copy, Debug)]
+struct Rows {
+    subject: Subject,
+    total: usize,
+    index: usize,
+    at: usize,
+    captures: usize,
+}
+
+impl Rows {
+    fn object<E>(&self, registers: &[Value]) -> Result<ObjectId, Fault<E>> {
+        let Some(&Value::Object(id)) = registers.get(self.index) else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(id)
+    }
+
+    fn next<E>(&mut self, at: usize) -> Result<Action, Fault<E>> {
+        self.at = at;
+        self.index = self.index.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(Action::Row)
+    }
+
+    fn ready<E>(&self, registers: &mut [Value]) -> Result<Action, Fault<E>> {
+        let id = self.object(registers)?;
+        let count = Length::new(self.captures).ok_or(Fault::Overflow)?;
+        let Some([_, _, slot, ..]) = registers.get_mut(self.at..) else {
+            return Err(Fault::Capacity);
+        };
+        *slot = Value::Number(count.number());
+        Ok(Action::Read(Field::Whole, Op::WholeText(id)))
+    }
+
+    fn capture<E>(&self, registers: &[Value], index: usize) -> Result<Action, Fault<E>> {
+        let id = self.object(registers)?;
+        if index < self.captures {
+            let slot = index.checked_add(1).ok_or(Fault::Overflow)?;
+            Ok(Action::Read(
+                Field::Raw(Target::Numbered(index)),
+                Op::GetIndex(id, slot),
+            ))
+        } else {
+            Ok(Action::Read(Field::Groups, Op::Groups(id)))
+        }
+    }
+
+    fn save<E>(
+        &self,
+        registers: &mut [Value],
+        target: Target,
+        capture: Capture,
+    ) -> Result<Action, Fault<E>> {
+        match target {
+            Target::Numbered(index) => {
+                let start = self.at.checked_add(3).ok_or(Fault::Overflow)?;
+                capture.write(registers.get_mut(start..).ok_or(Fault::Capacity)?, index)?;
+                self.capture(registers, index.checked_add(1).ok_or(Fault::Overflow)?)
+            }
+            Target::Named(mut names) => {
+                names.save(registers, capture)?;
+                Ok(Action::Names(names))
+            }
+        }
+    }
+
+    fn receive<H>(
+        &mut self,
+        heap: &Heap<H>,
+        registers: &mut [Value],
+        field: Field,
+        value: Value,
+    ) -> Result<Action, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match field {
+            Field::Length => {
+                let Value::Number(length) = value else {
+                    return Err(Fault::InvalidState);
+                };
+                self.captures = Length::from_number(length).get().saturating_sub(1);
+                let pairs = Capture::width(self.captures)?;
+                let tail = match self.subject.replacement {
+                    Replacement::Function(_) => {
+                        pairs.max(self.captures.checked_add(3).ok_or(Fault::Overflow)?)
+                    }
+                    Replacement::Template(_) => pairs.checked_add(1).ok_or(Fault::Overflow)?,
+                };
+                let end = self
+                    .at
+                    .checked_add(3)
+                    .and_then(|i| i.checked_add(tail))
+                    .ok_or(Fault::Overflow)?;
+                if registers.len() < end {
+                    return Ok(Action::Prepare(end, None));
+                }
+                self.ready(registers)
+            }
+            Field::Whole => {
+                *registers.get_mut(self.at).ok_or(Fault::Capacity)? = value;
+                Ok(Action::Read(
+                    Field::Index,
+                    Op::Index(self.object(registers)?),
+                ))
+            }
+            Field::Index => Ok(Action::Read(Field::Position, Op::Number(value))),
+            Field::Position => {
+                let Value::Number(position) = value else {
+                    return Err(Fault::InvalidState);
+                };
+                let len = heap.string(self.subject.input)?.len();
+                let position = Length::from_number(position).get().min(len);
+                let position = Length::new(position).ok_or(Fault::Overflow)?.number();
+                let slot = self.at.checked_add(1).ok_or(Fault::Overflow)?;
+                *registers.get_mut(slot).ok_or(Fault::Capacity)? = Value::Number(position);
+                self.capture(registers, 0)
+            }
+            Field::Raw(target) => {
+                if matches!(value, Value::Undefined) {
+                    self.save(registers, target, Capture::Absent)
+                } else {
+                    Ok(Action::Read(Field::Converted(target), Op::Text(value)))
+                }
+            }
+            Field::Converted(target) => self.save(registers, target, Capture::Present(value)),
+            Field::Groups => {
+                let template = match self.subject.replacement {
+                    Replacement::Function(callee) => return Ok(Action::Call(callee, value)),
+                    Replacement::Template(template) => template,
+                };
+                if matches!(value, Value::Null) {
+                    return Ok(Action::TypeError);
+                }
+                let named = !matches!(value, Value::Undefined);
+                let head = self.at.checked_add(3).ok_or(Fault::Overflow)?;
+                let tail = head
+                    .checked_add(Capture::width(self.captures)?)
+                    .ok_or(Fault::Overflow)?;
+                *registers.get_mut(tail).ok_or(Fault::Capacity)? = Value::Boolean(named);
+                let end = tail.checked_add(1).ok_or(Fault::Overflow)?;
+                if named && let Value::String(id) = template {
+                    return Ok(Action::Names(Names::new(id, value, self.captures, end)));
+                }
+                self.next(end)
+            }
+            Field::Replacement => {
+                let slot = self.at.checked_add(2).ok_or(Fault::Overflow)?;
+                *registers.get_mut(slot).ok_or(Fault::Capacity)? = value;
+                self.next(self.at.checked_add(3).ok_or(Fault::Overflow)?)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Field {
+    Length,
+    Whole,
+    Index,
+    Position,
+    Raw(Target),
+    Converted(Target),
+    Groups,
+    Replacement,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Numbered(usize),
+    Named(Names),
+}
+
+enum Action {
+    Row,
+    Prepare(usize, Option<Names>),
+    Read(Field, Op),
+    Names(Names),
+    Call(ObjectId, Value),
+    TypeError,
+}
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    registers: &mut [Value],
+    subject: Subject,
+    total: usize,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if total > registers.len() {
+        return Err(Fault::Capacity);
+    }
+    let rows = Rows {
+        subject,
+        total,
+        index: 0,
+        at: total,
+        captures: 0,
+    };
+    pin!(drive(host, budget, heap, registers, rows, Action::Row)).await
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    registers: &mut [Value],
+    resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let (Ok(value) | Err(value)) = result;
+    heap.check_value(value)?;
+    if result.is_err() {
+        return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(value))));
+    }
+    let mut rows = resume.rows;
+    let action = match resume.after {
+        After::Prepared(slots, names) => {
+            if slots != registers.len() {
+                return Err(Fault::Capacity);
+            }
+            if !matches!(value, Value::Undefined) {
+                return Err(Fault::InvalidState);
+            }
+            if let Some(names) = names {
+                Action::Names(names)
+            } else {
+                rows.ready(registers)?
+            }
+        }
+        After::Read(field, pending) => {
+            let step = pin!(regexp_steps::resume(host, budget, heap, pending, result)).await?;
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(pause(rows, field, step));
+            };
+            rows.receive(heap, registers, field, value)?
+        }
+        After::Named(names) => {
+            rows.receive(heap, registers, Field::Raw(Target::Named(names)), value)?
+        }
+        After::Called => Action::Read(Field::Replacement, Op::Text(value)),
+    };
+    pin!(drive(host, budget, heap, registers, rows, action)).await
+}
+
+fn pause(rows: Rows, field: Field, step: CallStep<regexp_steps::Resume>) -> WorkStep<Resume> {
+    WorkStep::Run(step.map_resume(|pending| Resume {
+        rows,
+        after: After::Read(field, pending),
+    }))
+}
+
+async fn drive<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    registers: &mut [Value],
+    mut rows: Rows,
+    mut action: Action,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let result = loop {
+        budget.charge(host, Resource::Fuel, 1)?;
+        action = match action {
+            Action::Row => {
+                if rows.index == rows.total {
+                    let records = registers
+                        .get(rows.total..rows.at)
+                        .ok_or(Fault::InvalidState)?;
+                    let output = pin!(rows.subject.finish(host, budget, heap, records)).await?;
+                    break BuiltinStep::Return(Value::String(output));
+                }
+                Action::Read(Field::Length, Op::GetLength(rows.object(registers)?))
+            }
+            Action::Prepare(slots, names) => {
+                return Ok(WorkStep::Prepare {
+                    slots,
+                    resume: Resume {
+                        rows,
+                        after: After::Prepared(slots, names),
+                    },
+                });
+            }
+            Action::Read(field, op) => {
+                let step = pin!(regexp_steps::begin(host, budget, heap, op)).await?;
+                let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                    return Ok(pause(rows, field, step));
+                };
+                rows.receive(heap, registers, field, value)?
+            }
+            Action::Names(mut names) => {
+                let next = pin!(names.next(host, budget, heap, registers.len())).await?;
+                match next {
+                    Read::End(at) => rows.next(at)?,
+                    Read::Prepare(slots) => Action::Prepare(slots, Some(names)),
+                    Read::Value(value) => {
+                        rows.receive(heap, registers, Field::Raw(Target::Named(names)), value)?
+                    }
+                    Read::Getter { callee, receiver } => {
+                        return Ok(WorkStep::Run(CallStep::Call {
+                            callee,
+                            receiver: Value::Object(receiver),
+                            args: Arguments::None,
+                            resume: Resume {
+                                rows,
+                                after: After::Named(names),
+                            },
+                        }));
+                    }
+                }
+            }
+            Action::Call(callee, groups) => {
+                let first = rows.at.checked_add(2).ok_or(Fault::Overflow)?;
+                let row = registers.get_mut(rows.at..).ok_or(Fault::Capacity)?;
+                let count = pin!(rows.subject.arguments(host, budget, heap, row, groups)).await?;
+                return Ok(WorkStep::Run(CallStep::Forward {
+                    callee,
+                    receiver: Value::Undefined,
+                    new_target: None,
+                    args: Source::Registers { first, count },
+                    resume: Resume {
+                        rows,
+                        after: After::Called,
+                    },
+                }));
+            }
+            Action::TypeError => break BuiltinStep::Error(ErrorKind::Type),
+        };
+    };
+    Ok(WorkStep::Run(CallStep::Complete(result)))
+}

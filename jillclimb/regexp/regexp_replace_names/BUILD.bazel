@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_replace_names",
+    src = "lib.rs",
+    visibility = ["//jillclimb/regexp:__subpackages__"],
+    deps = [
+        "//jillclimb/access",
+        "//jillclimb/heap",
+        "//jillclimb/policy",
+        "//jillclimb/regexp/regexp_substitute",
+        "//jillclimb/substitution",
+        "//jillclimb/to_object",
+        "//jillclimb/value",
+    ],
+)
