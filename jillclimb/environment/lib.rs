@@ -90,6 +90,7 @@ impl<H: EnvironmentHost> Environments<H> {
             .capacity
             .checked_mul(size_of::<EnvironmentSlot>())
             .ok_or(Fault::Overflow)?;
+        memory.check(host)?;
         prepare(&mut memory).await?;
         memory.release(Resource::MemoryBytes, old_bytes)?;
         self.slots = Some(slots);
@@ -189,7 +190,7 @@ impl<H: EnvironmentHost> Environments<H> {
             batch.append(b.name, b.kind, b.value)?;
             next = b.previous;
         }
-        batch.commit()?;
+        batch.commit(host, budget)?;
         Ok(sibling)
     }
 
@@ -261,7 +262,7 @@ impl<H: EnvironmentHost> Environments<H> {
         let binding = declarations
             .create(host, budget, name, kind, None)?
             .ok_or(Fault::InvalidState)?;
-        declarations.commit()?;
+        declarations.commit(host, budget)?;
         Ok(binding)
     }
 
@@ -351,8 +352,15 @@ impl<H: EnvironmentHost> Environments<H> {
         Ok(self.binding(id)?.parameter)
     }
 
-    pub fn initialize(&mut self, id: BindingId, value: Value) -> Result<(), Fault<H::Error>> {
+    pub fn initialize(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: BindingId,
+        value: Value,
+    ) -> Result<(), Fault<H::Error>> {
         let binding = self.binding_mut(id)?;
+        budget.check(host)?;
         if binding.value.is_some()
             || binding.parameter.is_some()
             || matches!(binding.kind, BindingKind::Import(_))
@@ -378,11 +386,14 @@ impl<H: EnvironmentHost> Environments<H> {
 
     pub fn set(
         &mut self,
+        host: &H,
+        budget: &mut Budget,
         id: BindingId,
         value: Value,
         strict: bool,
     ) -> Result<Assignment, Fault<H::Error>> {
         let binding = self.binding_mut(id)?;
+        budget.check(host)?;
         if binding.parameter.is_some() {
             return Err(Fault::InvalidState);
         }
@@ -601,7 +612,7 @@ impl<H: EnvironmentHost> Environments<H> {
                     return Err(SnapshotError::Invalid);
                 }
                 Err(e) => return Err(e),
-                Ok(Some(_)) => batch.commit()?,
+                Ok(Some(_)) => batch.commit(host, &mut guard)?,
             }
         }
         guard.check(host)?;
@@ -721,17 +732,27 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         Ok(())
     }
 
-    /// Publishing the global head cannot fail, so the VM can publish its
-    /// global object properties immediately before these lexical bindings.
-    pub fn commit(mut self) -> Result<(), Fault<H::Error>> {
-        if self.scope == EnvironmentId::GLOBAL {
-            self.env.global.head = self.head;
+    pub fn commit(self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>> {
+        self.commit_with(|| budget.check(host))
+    }
+
+    /// Obtain the final mutable host view before committing related data.
+    /// The publisher must check cancellation after acquiring its own
+    /// views. Installing the chain head then needs no further host call.
+    pub fn commit_with(
+        mut self,
+        publish: impl FnOnce() -> Result<(), Fault<H::Error>>,
+    ) -> Result<(), Fault<H::Error>> {
+        let scope = if self.scope == EnvironmentId::GLOBAL {
+            &mut self.env.global
         } else {
             let Record::Scope(scope) = self.env.record_mut(self.scope.index())? else {
                 return Err(Fault::InvalidState);
             };
-            scope.head = self.head;
-        }
+            scope
+        };
+        publish()?;
+        scope.head = self.head;
         self.saved = self.env.len;
         Ok(())
     }

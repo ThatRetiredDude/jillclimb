@@ -136,8 +136,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         if prohibited {
             return Ok(Err(ErrorKind::Type));
         }
-        properties.commit(self.host, self.budget)?;
-        declarations.commit()?;
+        declarations.commit_with(|| properties.commit(self.host, self.budget))?;
         Ok(Ok(end))
     }
 
@@ -146,7 +145,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
             .env
             .own(self.host, self.budget, self.scope, name)?
             .ok_or(Fault::InvalidState)?;
-        self.env.initialize(id, value)
+        self.env.initialize(self.host, self.budget, id, value)
     }
 
     /// Only typeof may tolerate an unresolvable name. A binding still
@@ -185,11 +184,16 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                     .set_parameter(self.host, self.budget, parameter, value)?;
                 return Ok(Access::Value(value));
             }
-            return Ok(match self.env.set(binding, value, strict)? {
-                Assignment::Done => Access::Value(value),
-                Assignment::Uninitialized => Access::Error(ErrorKind::Reference),
-                Assignment::Immutable => Access::Error(ErrorKind::Type),
-            });
+            return Ok(
+                match self
+                    .env
+                    .set(self.host, self.budget, binding, value, strict)?
+                {
+                    Assignment::Done => Access::Value(value),
+                    Assignment::Uninitialized => Access::Error(ErrorKind::Reference),
+                    Assignment::Immutable => Access::Error(ErrorKind::Type),
+                },
+            );
         }
         let receiver = self.heap.intrinsic(Intrinsic::Global)?;
         let key = PropertyKey::String(name);

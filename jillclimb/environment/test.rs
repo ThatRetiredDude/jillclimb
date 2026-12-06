@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, pending};
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use environment::{
@@ -24,18 +25,19 @@ const Y: StringId = StringId::new(1);
 struct TestHost {
     cancelled: Cell<bool>,
     response: Cell<Response>,
+    views: Rc<Cell<Option<usize>>>,
 }
 
 impl Host for TestHost {
     type Error = fmt::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.get() || self.views.get() == Some(0)
     }
 }
 
 impl EnvironmentHost for TestHost {
-    type EnvironmentBuffer = Vec<EnvironmentSlot>;
+    type EnvironmentBuffer = Buffer;
 
     async fn environment_buffer(
         &self,
@@ -51,7 +53,30 @@ impl EnvironmentHost for TestHost {
         let mut buffer = Vec::new();
         buffer.try_reserve_exact(count).map_err(|_| fmt::Error)?;
         buffer.resize(count, EnvironmentSlot::default());
-        Ok(buffer)
+        Ok(Buffer {
+            buffer,
+            views: Rc::clone(&self.views),
+        })
+    }
+}
+
+struct Buffer {
+    buffer: Vec<EnvironmentSlot>,
+    views: Rc<Cell<Option<usize>>>,
+}
+
+impl AsRef<[EnvironmentSlot]> for Buffer {
+    fn as_ref(&self) -> &[EnvironmentSlot] {
+        &self.buffer
+    }
+}
+
+impl AsMut<[EnvironmentSlot]> for Buffer {
+    fn as_mut(&mut self) -> &mut [EnvironmentSlot] {
+        if let Some(n) = self.views.get() {
+            self.views.set(Some(n.saturating_sub(1)));
+        }
+        &mut self.buffer
     }
 }
 
@@ -143,7 +168,8 @@ fn restore_capture_and_alias() {
         Some(alias)
     );
     assert_eq!(copy.get(alias).unwrap(), None);
-    copy.initialize(cell, Value::Number(8.0)).unwrap();
+    copy.initialize(&host, &mut restored, cell, Value::Number(8.0))
+        .unwrap();
     assert_eq!(copy.get(alias).unwrap(), Some(Value::Number(8.0)));
     assert_eq!(env.get(cell).unwrap(), None);
     let bound = copy.this(&host, &mut restored, child).unwrap().unwrap();
@@ -254,7 +280,8 @@ fn shadowing_and_capture() {
     let outer = env
         .create(&host, &mut budget, GLOBAL, X, BindingKind::Mutable)
         .unwrap();
-    env.initialize(outer, Value::Number(1.0)).unwrap();
+    env.initialize(&host, &mut budget, outer, Value::Number(1.0))
+        .unwrap();
     let capture = env.nest(GLOBAL).unwrap();
     assert_eq!(env.own(&host, &mut budget, capture, X), Ok(None));
     assert_eq!(env.resolve(&host, &mut budget, capture, X), Ok(Some(outer)));
@@ -267,17 +294,24 @@ fn shadowing_and_capture() {
     assert_eq!(env.resolve(&host, &mut budget, block, X), Ok(Some(local)));
     assert_eq!(env.get(local), Ok(None));
     assert_eq!(
-        env.set(local, Value::Null, false),
+        env.set(&host, &mut budget, local, Value::Null, false),
         Ok(Assignment::Uninitialized)
     );
-    env.initialize(local, Value::Undefined).unwrap();
+    env.initialize(&host, &mut budget, local, Value::Undefined)
+        .unwrap();
     assert_eq!(env.get(local), Ok(Some(Value::Undefined)));
-    assert_eq!(env.initialize(local, Value::Null), Err(Fault::InvalidState));
     assert_eq!(
-        env.set(local, Value::Null, false),
+        env.initialize(&host, &mut budget, local, Value::Null),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        env.set(&host, &mut budget, local, Value::Null, false),
         Ok(Assignment::Immutable)
     );
-    assert_eq!(env.set(outer, Value::Null, true), Ok(Assignment::Done));
+    assert_eq!(
+        env.set(&host, &mut budget, outer, Value::Null, true),
+        Ok(Assignment::Done)
+    );
     assert_eq!(env.resolve(&host, &mut budget, capture, X), Ok(Some(outer)));
     assert_eq!(env.get(outer), Ok(Some(Value::Null)));
     assert_eq!(env.get(local), Ok(Some(Value::Undefined)));
@@ -296,10 +330,14 @@ fn expression_name() {
     let name = env
         .create(&host, &mut budget, GLOBAL, X, BindingKind::FunctionName)
         .unwrap();
-    env.initialize(name, Value::Null).unwrap();
-    assert_eq!(env.set(name, Value::Undefined, false), Ok(Assignment::Done));
+    env.initialize(&host, &mut budget, name, Value::Null)
+        .unwrap();
     assert_eq!(
-        env.set(name, Value::Undefined, true),
+        env.set(&host, &mut budget, name, Value::Undefined, false),
+        Ok(Assignment::Done)
+    );
+    assert_eq!(
+        env.set(&host, &mut budget, name, Value::Undefined, true),
         Ok(Assignment::Immutable)
     );
     assert_eq!(env.get(name), Ok(Some(Value::Null)));
@@ -323,17 +361,18 @@ fn live_imports() {
         .unwrap();
     assert_eq!(env.get(import), Ok(None));
     assert_eq!(
-        env.set(import, Value::Null, true),
+        env.set(&host, &mut budget, import, Value::Null, true),
         Ok(Assignment::Immutable)
     );
     assert_eq!(
-        env.initialize(import, Value::Null),
+        env.initialize(&host, &mut budget, import, Value::Null),
         Err(Fault::InvalidState)
     );
-    env.initialize(target, Value::Null).unwrap();
+    env.initialize(&host, &mut budget, target, Value::Null)
+        .unwrap();
     assert_eq!(env.get(import), Ok(Some(Value::Null)));
     assert_eq!(
-        env.set(target, Value::Undefined, true),
+        env.set(&host, &mut budget, target, Value::Undefined, true),
         Ok(Assignment::Done)
     );
     assert_eq!(env.get(import), Ok(Some(Value::Undefined)));
@@ -359,7 +398,8 @@ fn growth_is_atomic() {
         let binding = env
             .create(&host, &mut budget, GLOBAL, X, BindingKind::Mutable)
             .unwrap();
-        env.initialize(binding, Value::Null).unwrap();
+        env.initialize(&host, &mut budget, binding, Value::Null)
+            .unwrap();
         for (response, failure) in [
             (Response::Short, Fault::Capacity),
             (Response::Long, Fault::Capacity),
@@ -499,13 +539,17 @@ fn loop_scope() {
         done(env.clone_scope(&host, &mut budget, first)),
         Err(Fault::InvalidState)
     );
-    env.initialize(old, Value::Null).unwrap();
+    env.initialize(&host, &mut budget, old, Value::Null)
+        .unwrap();
     let next = done(env.clone_scope(&host, &mut budget, first)).unwrap();
     assert_eq!(env.outer(next), Ok(Some(GLOBAL)));
     let new = env.own(&host, &mut budget, next, X).unwrap().unwrap();
     assert_ne!(old, new);
     assert_eq!(env.get(new), Ok(Some(Value::Null)));
-    assert_eq!(env.set(new, Value::Undefined, true), Ok(Assignment::Done));
+    assert_eq!(
+        env.set(&host, &mut budget, new, Value::Undefined, true),
+        Ok(Assignment::Done)
+    );
     assert_eq!(env.get(old), Ok(Some(Value::Null)));
     assert_eq!(env.environment(old.index()), Err(Fault::InvalidState));
     assert_eq!(env.environment(next.index()), Ok(next));
@@ -592,19 +636,23 @@ fn body_parameter_overlap() {
         let param = env
             .create(&host, &mut budget, params, X, BindingKind::Mutable)
             .unwrap();
-        env.initialize(param, Value::Number(1.0)).unwrap();
+        env.initialize(&host, &mut budget, param, Value::Number(1.0))
+            .unwrap();
         let body = env.nest(params).unwrap();
         let mut batch = env.declarations(body).unwrap();
         for name in [X, Y, X, Y] {
             batch.body_var(&host, &mut budget, name, copy).unwrap();
         }
-        batch.commit().unwrap();
+        batch.commit(&host, &mut budget).unwrap();
         let x = env.resolve(&host, &mut budget, body, X).unwrap().unwrap();
         let y = env.resolve(&host, &mut budget, body, Y).unwrap().unwrap();
         assert_eq!(env.get(y).unwrap(), Some(Value::Undefined));
         assert_eq!(env.get(x).unwrap(), Some(Value::Number(1.0)));
         assert_eq!(x == param, !copy);
-        assert_eq!(env.set(x, Value::Null, true), Ok(Assignment::Done));
+        assert_eq!(
+            env.set(&host, &mut budget, x, Value::Null, true),
+            Ok(Assignment::Done)
+        );
         assert_eq!(
             env.get(param).unwrap(),
             Some(if copy {
@@ -639,7 +687,7 @@ fn parameter_mapping_is_atomic() {
             .create(&host, &mut budget, base, Y, BindingKind::Mutable)
             .unwrap();
         for id in [x, y, nested] {
-            env.initialize(id, Value::Null).unwrap();
+            env.initialize(&host, &mut budget, id, Value::Null).unwrap();
         }
         let param = ParameterId::new(8).unwrap();
         assert_eq!(
@@ -664,8 +712,14 @@ fn parameter_mapping_is_atomic() {
         assert_eq!(env.parameter(y).unwrap(), None);
         assert_eq!(env.parameter(nested).unwrap(), None);
         assert_eq!(env.get(x), Err(Fault::InvalidState));
-        assert_eq!(env.initialize(x, Value::Null), Err(Fault::InvalidState));
-        assert_eq!(env.set(x, Value::Null, false), Err(Fault::InvalidState));
+        assert_eq!(
+            env.initialize(&host, &mut budget, x, Value::Null),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            env.set(&host, &mut budget, x, Value::Null, false),
+            Err(Fault::InvalidState)
+        );
         assert_eq!(
             env.map_arguments(&host, &mut budget, base, |_, _| Ok(None)),
             Err(Fault::InvalidState)
@@ -704,7 +758,7 @@ fn interrupted_parameter_mapping() {
             )
             .unwrap()
             .unwrap();
-        batch.commit().unwrap();
+        batch.commit(&host, &mut budget).unwrap();
         let result = env.map_arguments(&host, &mut budget, base, |meter, name| {
             if name == Y {
                 if cancel {
@@ -727,5 +781,56 @@ fn interrupted_parameter_mapping() {
         assert_eq!(env.get(y).unwrap(), Some(Value::Undefined));
         assert_eq!(env.parameter(x).unwrap(), None);
         assert_eq!(env.parameter(y).unwrap(), None);
+    }
+}
+
+/// A host may cancel when exposing the final mutable view. Neither a
+/// single-cell change nor a declaration group is published after that.
+#[test]
+fn cancellation_at_publication() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for step in 0..4 {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut budget, 5)).unwrap();
+            let block = env.nest(GLOBAL).unwrap();
+            let id = env
+                .create(&host, &mut budget, block, X, BindingKind::Mutable)
+                .unwrap();
+            if step == 0 {
+                host.views.set(Some(1));
+                assert_eq!(
+                    env.initialize(&host, &mut budget, id, Value::Null),
+                    Err(Fault::Cancelled)
+                );
+                assert_eq!(env.get(id), Ok(None));
+                continue;
+            }
+            env.initialize(&host, &mut budget, id, Value::Null).unwrap();
+            host.views.set(Some(step));
+            match step {
+                1 => assert_eq!(
+                    env.set(&host, &mut budget, id, Value::Undefined, false),
+                    Err(Fault::Cancelled)
+                ),
+                2 => assert_eq!(
+                    env.create(&host, &mut budget, block, Y, BindingKind::Immutable),
+                    Err(Fault::Cancelled)
+                ),
+                3 => assert_eq!(
+                    done(env.clone_scope(&host, &mut budget, block)),
+                    Err(Fault::Cancelled)
+                ),
+                _ => unreachable!(),
+            }
+            assert_eq!(env.get(id), Ok(Some(Value::Null)));
+            assert_eq!(env.environment(3), Err(Fault::InvalidState));
+            let mut probe = Budget::new(&policy);
+            assert_eq!(
+                env.own(&TestHost::default(), &mut probe, block, Y),
+                Ok(None)
+            );
+        }
     }
 }

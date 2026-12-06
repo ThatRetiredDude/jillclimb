@@ -395,7 +395,8 @@ fn mapped_parameters_and_capture() {
     let binding = env
         .create(&READY, &mut budget, params, name, BindingKind::Mutable)
         .unwrap();
-    env.initialize(binding, Value::Null).unwrap();
+    env.initialize(&READY, &mut budget, binding, Value::Null)
+        .unwrap();
     let capture = env.nest(params).unwrap();
     let mut batch = heap.batch();
     let args = batch
