@@ -6,7 +6,7 @@ use environment::EnvironmentId;
 use functions::Closure;
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use method::Definition;
+use method::{Definition, create_named};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use programs::CodeId;
 use property::{Descriptor, Kind};
@@ -287,4 +287,60 @@ fn fuel_boundary() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Inferred names use the same UTF-16 rules as methods, with enough
+/// capacity for the properties of constructors and generators.
+#[test]
+fn computed_closure_name() {
+    let mut s = Sample::new(&Policy::default());
+    let text = s.heap.intern(&Local, &mut s.budget, &[0xdc00]).unwrap();
+    let key = PropertyKey::Symbol(
+        s.heap
+            .create_symbol(&Local, &mut s.budget, Some(text))
+            .unwrap(),
+    );
+    for kind in [
+        FunctionKind::Normal,
+        FunctionKind::Class,
+        FunctionKind::Arrow,
+        FunctionKind::Generator,
+    ] {
+        let meta = Function { kind, ..METHOD };
+        let f = ready(create_named(
+            &Local,
+            &mut s.budget,
+            &mut s.heap,
+            CLOSURE,
+            meta,
+            key,
+        ))
+        .unwrap();
+        assert_eq!(s.name(f), &[91, 0xdc00, 93]);
+    }
+    let definition = Definition {
+        object: s.target,
+        key,
+        kind: MethodKind::ClassMethod,
+    };
+    let generator = Function {
+        kind: FunctionKind::GeneratorMethod,
+        ..METHOD
+    };
+    assert!(
+        ready(definition.install(&Local, &mut s.budget, &mut s.heap, CLOSURE, generator)).unwrap()
+    );
+    let property = s
+        .heap
+        .own(&Local, &mut s.budget, s.target, key)
+        .unwrap()
+        .unwrap();
+    let Kind::Data {
+        value: Value::Object(f),
+        ..
+    } = property.kind
+    else {
+        panic!()
+    };
+    assert_eq!(s.name(f), &[91, 0xdc00, 93]);
 }

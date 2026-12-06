@@ -5,7 +5,7 @@
 use core::pin::pin;
 
 use bytecode::{Function, MethodKind};
-use functions::{Closure, METHOD_SLOTS, METHOD_UNITS};
+use functions::Closure;
 use heap::{Batch, Heap, HeapHost};
 use policy::{Budget, Fault, Resource};
 use property::{Change, Partial};
@@ -42,12 +42,10 @@ impl Definition {
             _ => return Err(Fault::Unsupported),
         };
         let name = Name::new(heap, self.key, form)?;
-        let units = METHOD_UNITS
-            .checked_add(name.units)
-            .ok_or(Fault::Overflow)?;
-        // METHOD_SLOTS includes one slot for the name. Reserve another for
-        // the own property if the home object has no such key yet.
-        pin!(heap.reserve(host, budget, METHOD_SLOTS + 1, units)).await?;
+        let (slots, units) = name.capacity(meta)?;
+        // Reserve the own property as well, in case this key is new.
+        let slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+        pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
         let name = name.intern(host, budget, &mut batch)?;
         // TODO(anp) retain the home object when super property access lands.
@@ -125,6 +123,12 @@ impl Name {
         })
     }
 
+    fn capacity<E>(&self, meta: Function) -> Result<(usize, usize), Fault<E>> {
+        // Closure capacity already includes the slot for the name.
+        let (slots, units) = Closure::capacity(meta)?;
+        Ok((slots, units.checked_add(self.units).ok_or(Fault::Overflow)?))
+    }
+
     fn intern<H>(
         self,
         host: &H,
@@ -162,4 +166,31 @@ impl Name {
             Ok(self.units)
         })
     }
+}
+
+/// Create an anonymous function or class with a name inferred from an
+/// evaluated property key. Stage the formatted name and closure together.
+pub async fn create_named<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    closure: Closure,
+    meta: Function,
+    key: PropertyKey,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if meta.name.is_some() {
+        return Err(Fault::InvalidState);
+    }
+    let name = Name::new(heap, key, Form::Method)?;
+    let (slots, units) = name.capacity(meta)?;
+    pin!(heap.reserve(host, budget, slots, units)).await?;
+    let mut batch = heap.batch();
+    let name = name.intern(host, budget, &mut batch)?;
+    let function = closure.create_reserved(host, budget, &mut batch, meta, Some(name))?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(function)
 }
