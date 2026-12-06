@@ -15,12 +15,12 @@ use bytecode::{FunctionId, FunctionKind, Goal, Instruction, Program, Register};
 use call::{BuiltinStep, Call, ErrorKind};
 use collection::{CollectionHost, Collections};
 use cursor::Cursor;
-use environment::{EnvironmentHost, Environments};
+use environment::{EnvironmentHost, Environments, SnapshotLink};
 use extension::{ExtensionHost, ExtensionId, HostBinding};
 use frames::{Arguments, Stack, View};
 use functions::Invocation;
 use handler::Handler;
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, PrivateElement};
 use intrinsic::{Builtin, JsonMethod};
 use jobs::{JobHost, Jobs};
 use lexical::Bindings;
@@ -882,7 +882,7 @@ impl<H: Runtime> State<H> {
             }
             Value::BigInt(id) => valid_bigint(id),
         };
-        self.environments = pin!(Environments::read_mapped_snapshot(
+        self.environments = pin!(Environments::read_linked_snapshot(
             host,
             &mut self.budget,
             input,
@@ -891,8 +891,14 @@ impl<H: Runtime> State<H> {
                 let heap = heap.ok_or(SnapshotError::Invalid)?;
                 vm_forward::is_constructor_with(heap, programs, id, || input.work(1))
             },
-            // TODO(anp) Accept mapped cells after linking to restored arguments.
-            |_| false,
+            |link| match link {
+                // TODO(anp) Accept mapped cells after linking to restored arguments.
+                SnapshotLink::Parameter { .. } => false,
+                SnapshotLink::PrivateName(id) => heap.is_some_and(|h| {
+                    h.string(id)
+                        .is_ok_and(|text| text.len() > 1 && text.first() == Some(&u16::from(b'#')))
+                }),
+            },
             |parent, id, binding| {
                 let Some(ObjectKind::Function {
                     program,
@@ -926,9 +932,15 @@ impl<H: Runtime> State<H> {
         if let Some(heap) = heap {
             for index in 0..heap.slot_count()? {
                 input.work(1)?;
-                // TODO(anp) Check private identities and roles against the linked environments.
-                if heap.private_at(index)?.is_some() {
-                    return Err(SnapshotError::Invalid);
+                if let Some((name, element)) = heap.private_at(index)? {
+                    // TODO(anp) Validate method and accessor roles together
+                    // with the corresponding class definitions.
+                    if !matches!(element, PrivateElement::Field(_)) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    self.environments
+                        .check_private(name)
+                        .map_err(|_| SnapshotError::Invalid)?;
                 }
                 let kind = heap.object_at(index)?;
                 if let Some(ObjectKind::RegExp { source, flags }) = kind {
