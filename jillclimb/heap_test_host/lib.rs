@@ -10,6 +10,8 @@ use heap::{HeapHost, HeapSlot};
 use jobs::{JobHost, JobSlot};
 use json_builtin::{JsonHost, JsonRecord};
 use policy::Host;
+use regexp_exec::{MatchFrame, MatchHost};
+use regexp_host::{PatternHost, PatternSlot};
 
 pub struct Local;
 
@@ -57,6 +59,22 @@ impl JsonHost for Local {
     type JsonBuffer = Vec<JsonRecord>;
 
     async fn json_buffer(&self, count: usize) -> Result<Self::JsonBuffer, Self::Error> {
+        slots(count)
+    }
+}
+
+impl PatternHost for Local {
+    type PatternBuffer = Vec<PatternSlot>;
+
+    async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
+        slots(count)
+    }
+}
+
+impl MatchHost for Local {
+    type MatchBuffer = Vec<MatchFrame>;
+
+    async fn regexp_match(&self, count: usize) -> Result<Self::MatchBuffer, Self::Error> {
         slots(count)
     }
 }

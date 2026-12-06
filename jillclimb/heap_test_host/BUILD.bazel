@@ -11,5 +11,7 @@ host_library(
         "//jillclimb/jobs",
         "//jillclimb/json_builtin",
         "//jillclimb/policy",
+        "//jillclimb/regexp/regexp_exec",
+        "//jillclimb/regexp/regexp_host",
     ],
 )
