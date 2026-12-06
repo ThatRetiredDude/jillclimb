@@ -117,3 +117,38 @@ fn aliased_receivers() {
         "var a=new Uint8Array(1), log=''; var key={toString:function(){log+='K';a.buffer.transfer();return '0';}};var d={get value(){log+='D';return {valueOf:function(){log+='V';return 1;}};}}; !Reflect.defineProperty(a,key,d) && log==='KD'",
     ]);
 }
+
+/// Protected Object enumeration reads live values without invoking a
+/// getter when only descriptors or names are requested.
+#[test]
+fn object_enumeration() {
+    cases(&[
+        "var a=new BigInt64Array([1n,-7n]), k=Symbol(); a[k]=3; var calls=0; \
+         Object.defineProperty(a,'x',{get:function(){calls++;return 9;}, enumerable:true}); \
+         Reflect.ownKeys=Reflect.getOwnPropertyDescriptor=function(){throw 8;}; \
+         var d=Object.getOwnPropertyDescriptors(a), names=Object.keys(a), values=Object.values(a); \
+         d[1].value===-7n && d[k].value===3 && names.length===3 && names[0]==='0' && \
+         names[2]==='x' && values[1]===-7n && values[2]===9 && calls===1",
+        "var a=new Uint8Array(2); var k=Symbol(); \
+         Object.defineProperty(a,'hidden',{value:'value'});a[k]=8; \
+         var s=Object.getOwnPropertySymbols(a), names=Object.getOwnPropertyNames(a); \
+         names.length===3 && names[2]==='hidden' && s.length===1 && s[0]===k",
+    ]);
+}
+
+/// An active element rejects integrity changes after extension prevention.
+/// A detached fixed view can then seal and freeze its ordinary properties.
+#[test]
+fn integrity_levels() {
+    cases(&[
+        "var a=new Int8Array(1);a.x=3;var n=0; \
+         try{ Object.freeze(a); }catch(e){ if(e instanceof TypeError)n++; } \
+         if (!Object.isExtensible(a) && !Object.isFrozen(a) && !Object.isSealed(a)) n++; \
+         a.buffer.transfer(); \
+         n===2 && Object.seal(a)===a && Object.isSealed(a) && !Object.isFrozen(a) && \
+         Object.freeze(a)===a && Object.isFrozen(a) && !Reflect.set(a,'x',2) && a.x===3",
+        "var a=new Uint8Array(new ArrayBuffer(0,{ maxByteLength: 1 })); var err; \
+         try{Object.seal(a);}catch(e){err=e;} \
+         err instanceof TypeError && Object.isExtensible(a) && !Object.isSealed(a)",
+    ]);
+}
