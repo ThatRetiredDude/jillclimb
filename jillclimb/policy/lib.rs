@@ -4,7 +4,9 @@
 
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};
+use core::future::{Future, poll_fn};
 use core::ops::{Deref, DerefMut};
+use core::pin::pin;
 
 // Keep the inventory, finite defaults and exhaustive field access in sync.
 // New resources automatically participate in both presets and boundary tests.
@@ -55,7 +57,8 @@ macro_rules! resources {
 pub trait Host {
     type Error: Error + 'static;
 
-    /// Polled even when every quota is unlimited.
+    /// Polled even when every quota is unlimited. Wake suspended tasks when
+    /// requesting cancellation so the interpreter can observe it.
     fn cancelled(&self) -> bool;
 }
 
@@ -237,6 +240,66 @@ impl Budget {
         }
         self.used.set(resource, next);
         Ok(())
+    }
+
+    /// Admit an operation before invoking its host service. Poll cancellation
+    /// on both sides of each host poll, including polls which return pending.
+    pub async fn host_call<H, F, T>(
+        &mut self,
+        host: &H,
+        start: impl FnOnce() -> F,
+    ) -> Result<T, Fault<H::Error>>
+    where
+        H: Host,
+        F: Future<Output = Result<T, H::Error>>,
+    {
+        let mut guard = self.reserve(host, Resource::HostOperations, 1)?;
+        let mut request = pin!(start());
+        poll_fn(|cx| {
+            guard.check(host)?;
+            let result = request.as_mut().poll(cx);
+            guard.check(host)?;
+            result.map_err(Fault::Host)
+        })
+        .await
+    }
+
+    /// Meter a purpose-specific service supplied by the caller. The host must
+    /// expose the same stable, initialized slice through both views. Contents
+    /// are unspecified. The caller must initialize guest data before use.
+    ///
+    /// Keep the reservation alive as long as the buffer, or transfer and
+    /// later release its charge. On growth, count both buffers until the old
+    /// buffer has been freed.
+    pub async fn storage<H, F, T, B>(
+        &mut self,
+        host: &H,
+        slots: usize,
+        start: impl FnOnce() -> F,
+    ) -> Result<(B, Reservation<'_>), Fault<H::Error>>
+    where
+        H: Host,
+        F: Future<Output = Result<B, H::Error>>,
+        B: AsRef<[T]> + AsMut<[T]>,
+    {
+        let Some(bytes) = slots.checked_mul(size_of::<T>()) else {
+            return Err(self.stop(Stop::Overflow));
+        };
+        if isize::try_from(bytes).is_err() {
+            return Err(self.stop(Stop::Overflow));
+        }
+        let mut guard = self.reserve(host, Resource::MemoryBytes, bytes)?;
+        let mut buffer = guard.host_call(host, start).await?;
+        let read = buffer.as_ref();
+        if read.len() != slots {
+            return Err(Fault::Capacity);
+        }
+        let ptr = read.as_ptr();
+        let write = buffer.as_mut();
+        if write.len() != slots || (slots != 0 && write.as_ptr() != ptr) {
+            return Err(Fault::Capacity);
+        }
+        Ok((buffer, guard))
     }
 
     fn stop<E>(&mut self, stop: Stop) -> Fault<E> {

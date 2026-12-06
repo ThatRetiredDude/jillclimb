@@ -1,6 +1,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
+use std::cell::Cell;
 use std::convert::Infallible;
+use std::error::Error;
+use std::future::{Future, pending, poll_fn, ready};
+use std::pin::pin;
+use std::str::ParseBoolError;
+use std::task::{Context, Poll, Waker};
 
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 
@@ -12,6 +18,44 @@ impl Host for TestHost {
     fn cancelled(&self) -> bool {
         self.0
     }
+}
+
+struct Cancellable(Cell<bool>);
+
+impl Host for Cancellable {
+    type Error = ParseBoolError;
+
+    fn cancelled(&self) -> bool {
+        self.0.get()
+    }
+}
+
+#[derive(Debug)]
+struct Disjoint {
+    read: [u8; 1],
+    write: [u8; 1],
+}
+
+impl AsRef<[u8]> for Disjoint {
+    fn as_ref(&self) -> &[u8] {
+        &self.read
+    }
+}
+
+impl AsMut<[u8]> for Disjoint {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.write
+    }
+}
+
+fn finish<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    let Poll::Ready(result) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("expected immediate result");
+    };
+    result
 }
 
 /// Every quota has a finite default, an independent override, and inclusive bounds.
@@ -121,4 +165,122 @@ fn nested_reservations() {
     budget.release::<Infallible>(bytes, 5).unwrap();
     assert_eq!(budget.used(bytes), 0);
     assert_eq!(budget.check(&host), Err(Fault::InvalidState));
+}
+
+/// Refused requests and malformed buffers release both reservations.
+/// A retry only charges for the accepted storage.
+#[test]
+fn refused_or_invalid_storage() {
+    let host = Cancellable(Cell::new(false));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let error = finish(budget.storage(&host, 1, || {
+            ready(Err::<[u32; 1], _>("".parse::<bool>().unwrap_err()))
+        }))
+        .unwrap_err();
+        assert!(error.source().unwrap().is::<ParseBoolError>());
+        for slots in [0, 2] {
+            assert_eq!(
+                finish(budget.storage(&host, slots, || ready(Ok([42_u32])))).unwrap_err(),
+                Fault::Capacity
+            );
+        }
+        assert_eq!(
+            finish(budget.storage(&host, 1, || ready(Ok(Disjoint {
+                read: [1],
+                write: [2]
+            }))))
+            .unwrap_err(),
+            Fault::Capacity
+        );
+        let (buffer, guard) = finish(budget.storage(&host, 1, || ready(Ok([42_u32])))).unwrap();
+        assert_eq!(buffer, [42]);
+        assert_eq!(guard.used(Resource::MemoryBytes), 4);
+        assert_eq!(guard.used(Resource::HostOperations), 0);
+        drop(guard);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Zero limits and unrepresentable requests stop before invoking the host.
+#[test]
+fn denial_precedes_host_effects() {
+    let host = TestHost(false);
+    let calls = Cell::new(0);
+    let start = || {
+        calls.set(calls.get() + 1);
+        ready(Ok([0_u32]))
+    };
+    for resource in [Resource::MemoryBytes, Resource::HostOperations] {
+        let mut policy = Policy::permissive();
+        policy.set(resource, Limit::Finite(0));
+        let mut budget = Budget::new(&policy);
+        let error = finish(budget.storage(&host, 1, start)).unwrap_err();
+        assert_eq!(error, Fault::Exhausted(resource));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+    let mut budget = Budget::new(&Policy::permissive());
+    assert_eq!(
+        finish(budget.storage(&host, usize::MAX, start)).unwrap_err(),
+        Fault::Overflow
+    );
+    assert_eq!(calls.get(), 0);
+}
+
+/// Dropping a suspended request refunds all live reservations, never spent work.
+#[test]
+fn drop_during_storage() {
+    let host = TestHost(false);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        budget.charge(&host, Resource::Fuel, 7).unwrap();
+        {
+            let request = budget.storage(&host, 2, pending::<Result<[u32; 2], Infallible>>);
+            assert!(
+                pin!(request)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::Fuel), 7);
+        budget.check(&host).unwrap();
+    }
+}
+
+/// Cancellation wins over a ready value and prevents polling a suspended
+/// request again. Cleanup must work while the failure is latched.
+#[test]
+fn cancel_during_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for suspend in [true, false] {
+            let host = Cancellable(Cell::new(false));
+            let mut budget = Budget::new(&policy);
+            {
+                let mut request = pin!(budget.storage(&host, 1, || poll_fn(|_| {
+                    assert!(!host.cancelled());
+                    if suspend {
+                        Poll::Pending
+                    } else {
+                        host.0.set(true);
+                        Poll::Ready(Ok([1_u8]))
+                    }
+                })));
+                let mut cx = Context::from_waker(Waker::noop());
+                if suspend {
+                    assert!(request.as_mut().poll(&mut cx).is_pending());
+                    host.0.set(true);
+                }
+                assert!(matches!(
+                    request.as_mut().poll(&mut cx),
+                    Poll::Ready(Err(Fault::Cancelled))
+                ));
+            }
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            host.0.set(false);
+            assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+        }
+    }
 }
