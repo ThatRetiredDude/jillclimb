@@ -1,0 +1,260 @@
+//! Short-lived storage and bound comparator regressions.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::cell::Cell;
+use std::future::pending;
+use std::pin::pin;
+use std::str::ParseBoolError;
+use std::task::{Context, Waker};
+
+use call::{BuiltinStep, Call, CallStep};
+use collator_builtin::{begin, invoke};
+use collator_style::{CaseFirst, Options};
+use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Builtin, CollatorMethod};
+use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use value::{ObjectId, Value};
+
+const PAIR: Call<'static> = Call {
+    receiver: Value::Undefined,
+    new_target: None,
+    args: &[Value::Number(19.0), Value::Number(20.0)],
+};
+
+#[derive(Default)]
+struct Probe {
+    mode: Cell<Mode>,
+    requests: Cell<usize>,
+    stopped: Cell<bool>,
+}
+
+impl Host for Probe {
+    type Error = ParseBoolError;
+
+    fn cancelled(&self) -> bool {
+        self.stopped.get()
+    }
+}
+
+impl HeapHost for Probe {
+    type HeapSlots = Vec<HeapSlot>;
+    type StringUnits = Scratch;
+
+    async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+        Ok(vec![HeapSlot::default(); count])
+    }
+
+    async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
+        self.requests.set(self.requests.get() + 1);
+        assert_eq!(count, 4);
+        let len = match self.mode.get() {
+            Mode::Short => count - 1,
+            Mode::Long => count + 1,
+            Mode::Refuse => return Err("refused".parse::<bool>().unwrap_err()),
+            Mode::Suspend => pending().await,
+            Mode::Ready | Mode::Grow | Mode::Shrink => count,
+        };
+        Ok(Scratch {
+            data: vec![0xffff; len],
+            mode: self.mode.get(),
+            admitted: false,
+        })
+    }
+}
+
+struct Scratch {
+    data: Vec<u16>,
+    mode: Mode,
+    admitted: bool,
+}
+
+impl AsRef<[u16]> for Scratch {
+    fn as_ref(&self) -> &[u16] {
+        &self.data
+    }
+}
+
+impl AsMut<[u16]> for Scratch {
+    fn as_mut(&mut self) -> &mut [u16] {
+        if self.admitted {
+            match self.mode {
+                Mode::Grow => self.data.push(0xffff),
+                Mode::Shrink => {
+                    self.data.pop();
+                }
+                _ => {}
+            }
+        }
+        self.admitted = true;
+        &mut self.data
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Mode {
+    #[default]
+    Ready,
+    Short,
+    Long,
+    Grow,
+    Shrink,
+    Refuse,
+    Suspend,
+}
+
+fn setup(host: &Probe, policy: &Policy) -> (Budget, Heap<Probe>, ObjectId) {
+    let mut budget = Budget::new(policy);
+    let mut heap = Heap::new();
+    ready(heap.reserve(host, &mut budget, 1, 0)).unwrap();
+    let id = heap
+        .create_object(
+            host,
+            &mut budget,
+            ObjectKind::Collator {
+                options: Options::default(),
+                bound: None,
+            },
+            None,
+        )
+        .unwrap();
+    (budget, heap, id)
+}
+
+/// Refused, malformed and suspended storage leaves a valid unchanged collator.
+/// Dropping a pending future refunds live charges but preserves spent fuel.
+#[test]
+fn scratch_failures() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Probe::default();
+        let (mut budget, mut heap, id) = setup(&host, &policy);
+        let before = budget.used(Resource::MemoryBytes);
+        for mode in [
+            Mode::Refuse,
+            Mode::Short,
+            Mode::Long,
+            Mode::Grow,
+            Mode::Shrink,
+        ] {
+            host.mode.set(mode);
+            let fault = ready(invoke(&host, &mut budget, &mut heap, id, PAIR)).unwrap_err();
+            assert!(matches!(
+                (mode, fault),
+                (Mode::Refuse, Fault::Host(_))
+                    | (
+                        Mode::Short | Mode::Long | Mode::Grow | Mode::Shrink,
+                        Fault::Capacity
+                    )
+            ));
+            assert_eq!(budget.used(Resource::MemoryBytes), before);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        let fuel = budget.used(Resource::Fuel);
+        let mut cx = Context::from_waker(Waker::noop());
+        host.mode.set(Mode::Suspend);
+        {
+            let mut task = pin!(invoke(&host, &mut budget, &mut heap, id, PAIR));
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(budget.used(Resource::Fuel) > fuel);
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        host.mode.set(Mode::Ready);
+        assert!(matches!(
+            ready(invoke(&host, &mut budget, &mut heap, id, PAIR)).unwrap(),
+            CallStep::Complete(BuiltinStep::Return(Value::Number(-1.0)))
+        ));
+        host.mode.set(Mode::Suspend);
+        {
+            let mut task = pin!(invoke(&host, &mut budget, &mut heap, id, PAIR));
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            host.stopped.set(true);
+            assert!(matches!(
+                task.as_mut().poll(&mut cx),
+                std::task::Poll::Ready(Err(Fault::Cancelled))
+            ));
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        assert_eq!(heap.slot_count().unwrap(), 1);
+    }
+}
+
+/// Scratch admission includes live heap memory. Even in permissive mode a
+/// single fuel or memory override stops the call outside guest completion.
+#[test]
+fn precise_limits() {
+    for preset in [Policy::default(), Policy::permissive()] {
+        let host = Probe::default();
+        let (mut budget, mut heap, id) = setup(&host, &preset);
+        let resident = budget.used(Resource::MemoryBytes);
+        ready(invoke(&host, &mut budget, &mut heap, id, PAIR)).unwrap();
+        let fuel = budget.used(Resource::Fuel);
+        for (resource, required) in [
+            (Resource::Fuel, fuel),
+            (Resource::MemoryBytes, resident + 8),
+        ] {
+            for limit in [required - 1, required, required + 1] {
+                let mut policy = preset.clone();
+                policy.set(resource, Limit::Finite(limit));
+                let host = Probe::default();
+                let (mut budget, mut heap, id) = setup(&host, &policy);
+                let result = ready(invoke(&host, &mut budget, &mut heap, id, PAIR));
+                if limit < required {
+                    assert!(matches!(result,Err(Fault::Exhausted(r)) if r==resource));
+                    assert!(matches!(budget.check(&host),Err(Fault::Exhausted(r)) if r==resource));
+                    if resource == Resource::MemoryBytes {
+                        assert_eq!(host.requests.get(), 0)
+                    }
+                } else {
+                    assert!(matches!(
+                        result,
+                        Ok(CallStep::Complete(BuiltinStep::Return(Value::Number(-1.0))))
+                    ));
+                }
+                assert_eq!(budget.used(Resource::MemoryBytes), resident);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+            }
+        }
+    }
+}
+
+/// Keep only supported Unicode keys from the canonical English request.
+/// Canonicalization does not retain a second guest string.
+#[test]
+fn keywords() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let tag = "EN-us-u-CA-gregory-KN-true-KF-upper";
+    ready(heap.reserve(&Local, &mut budget, 1, tag.len())).unwrap();
+    let tag = Value::String(heap.intern_str(&Local, &mut budget, tag).unwrap());
+    let slots = heap.slot_count().unwrap();
+    let step = ready(begin(
+        &Local,
+        &mut budget,
+        &mut heap,
+        Builtin::Collator(CollatorMethod::Constructor),
+        Call {
+            args: &[tag],
+            ..PAIR
+        },
+    ))
+    .unwrap();
+    let CallStep::Complete(BuiltinStep::Return(Value::Object(id))) = step else {
+        panic!("unexpected step: {step:?}")
+    };
+    let ObjectKind::Collator {
+        options,
+        bound: None,
+    } = heap.kind(id).unwrap()
+    else {
+        panic!("wrong brand")
+    };
+    assert_eq!(heap.slot_count().unwrap(), slots + 1);
+    assert_eq!(options.settings.case_first, CaseFirst::Upper);
+    assert!(options.settings.numeric);
+    let mut locale = String::new();
+    options.write_locale(&mut locale).unwrap();
+    assert_eq!(locale, "en-u-kf-upper-kn");
+}
