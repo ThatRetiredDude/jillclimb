@@ -144,9 +144,14 @@
   global script also needs the running host's string-compilation grant.
   Dispatch it on the existing guest stack under the same realm budget.
 - Use separate running instances for security isolation. Child ECMAScript
-  realms share the same heap, budget and jobs. Install only explicit
+  realms share the same heap, budget, jobs and instance-wide services such
+  as clocks and string compilation. Require `Host::allow_secondary_realms`
+  for each new realm and for restore. Revoking creation permission leaves
+  existing globals and aliases intact. Install only explicit
   `RealmSetup` bindings in the same unpublished batch as the new intrinsics.
-  Never inherit grants from another realm or retain setup data in snapshots.
+  Never inherit host functions or retain their grants in snapshots. Use
+  the active function's realm for global declarations, intrinsics and
+  errors. On return restore the caller's context before resuming it.
 - Make every resource quota configurable. Use finite defaults and offer a
   permissive preset that disables all optional quotas. Each limit has explicit
   units and scope. Zero is a real limit and unlimited is a separate choice.

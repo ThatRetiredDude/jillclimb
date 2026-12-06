@@ -210,7 +210,8 @@ where
             AsyncGenerator::Draining(queue) => {
                 if let Some(request) = self.jobs.first_request(owner, queue)? {
                     if let Resumption::Return(value) = request.completion {
-                        let native = Activation::Native(Native::awaiting_return(owner));
+                        let native =
+                            Activation::Native(Native::awaiting_return(self.heap.realm(), owner));
                         pin!(stack.push(host, native, 0, Arguments::Values(&[]))).await?;
                         return Ok(Flow::Async(Async::Value(value)));
                     }
@@ -293,7 +294,14 @@ where
             Err(reason) => Err(reason),
         };
         let step = next.settle(callbacks, result);
-        pin!(vm_call::suspend(self.host, stack, None, step)).await
+        pin!(vm_call::suspend(
+            self.host,
+            stack,
+            self.heap.realm(),
+            None,
+            step
+        ))
+        .await
     }
 }
 

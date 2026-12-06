@@ -58,7 +58,14 @@ where
                     args: Arguments::One(value),
                     resume: Resume::Async(AfterAsync::Await),
                 };
-                pin!(vm_call::suspend(self.host, stack, None, step)).await
+                pin!(vm_call::suspend(
+                    self.host,
+                    stack,
+                    self.heap.realm(),
+                    None,
+                    step
+                ))
+                .await
             }
             Async::Park(source) => pin!(self.park(stack, source)).await,
             Async::Resume(handler, sent) => pin!(self.resume(stack, handler, sent)).await,
@@ -68,7 +75,14 @@ where
                 };
                 let body = cursor.async_body.ok_or(Fault::InvalidState)?;
                 let step = AfterAsync::Return(body.promise).settle(body.callbacks, result);
-                pin!(vm_call::suspend(self.host, stack, cursor.destination, step)).await
+                pin!(vm_call::suspend(
+                    self.host,
+                    stack,
+                    self.heap.realm(),
+                    cursor.destination,
+                    step
+                ))
+                .await
             }
         }
     }

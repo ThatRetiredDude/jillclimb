@@ -115,8 +115,9 @@ where
 
     // Only a custom constructor can return an arbitrary existing object.
     // Bound chains cost one snapshot work unit per hop, just as in the VM.
+    let realm = heap.realm_of(callee)?;
     let custom = if let Value::Object(id) = receiver {
-        id != heap.intrinsic(Intrinsic::Array)?
+        id != heap.intrinsic_in(realm, Intrinsic::Array)?
             && vm_forward::is_constructor_with(heap, programs, id, || input.work(1))?
     } else {
         false
@@ -142,7 +143,7 @@ where
             }
         }
     }
-    Ok(Native::awaiting_array(callee, receiver, next))
+    Ok(Native::awaiting_array(realm, callee, receiver, next))
 }
 
 fn read_point<H, R>(

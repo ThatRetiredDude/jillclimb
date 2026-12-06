@@ -31,7 +31,7 @@ use programs::{CodeId, Pending, ProgramHost, Programs};
 use regexp_host::PatternHost;
 use snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use suspension::{SuspensionHost, Suspensions};
-use value::{BigIntId, ObjectId, StringId, Value};
+use value::{BigIntId, ObjectId, RealmId, StringId, Value};
 use vm_call::{Activation, Async, CallArgs, Calls, Flow, Generator};
 use vm_dynamic::DynamicHost;
 use vm_flow::{Step, write};
@@ -274,7 +274,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
         if !matches!(heap.kind(id)?, ObjectKind::Error) {
             return Ok(None);
         }
-        let proto = heap.prototype(id)?;
+        let Some(proto) = heap.prototype(id)? else {
+            return Ok(None);
+        };
+        let realm = heap.realm_of(proto)?;
         for kind in [
             ErrorKind::Error,
             ErrorKind::Type,
@@ -284,7 +287,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             ErrorKind::Eval,
             ErrorKind::Uri,
         ] {
-            if proto == Some(heap.intrinsic(kind.prototype())?) {
+            if proto == heap.intrinsic_in(realm, kind.prototype())? {
                 return Ok(Some(kind));
             }
         }
@@ -618,9 +621,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         if !staged.is_empty() {
                             return Err(Fault::InvalidState.into());
                         }
+                        if let Some(heap) = stores.heap.as_mut() {
+                            heap.enter_realm(RealmId::PRIMARY)?;
+                        }
                         return result.map_err(ExecutionError::Exception);
                     }
                     let mut view = stack.top()?;
+                    if let Some(heap) = stores.heap.as_mut() {
+                        view.context.activate(heap, stores.environments)?;
+                    }
                     if matches!(view.context, Activation::Native(_)) {
                         let mut calls = stores.calls(host)?;
                         pin!(calls.resume(&mut stack, result)).await
@@ -652,6 +661,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
             buffers,
             ..
         } = stores;
+        if let Some(heap) = heap.as_mut() {
+            stack.top()?.context.activate(heap, environments)?;
+        }
         loop {
             let View {
                 budget,
@@ -765,7 +777,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     return Flow::call(host, stack, heap.as_ref(), instruction, target, args);
                 }
                 Step::Suspend(dst, step) => {
-                    return pin!(vm_call::suspend(host, stack, dst, step)).await;
+                    let realm = environments.realm(context.base)?;
+                    return pin!(vm_call::suspend(host, stack, realm, dst, step)).await;
                 }
             });
         }

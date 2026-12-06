@@ -303,8 +303,8 @@ impl<H: ExtensionHost> HostCall<'_, H> {
     }
 }
 
-/// Explicit completion or a request for an operation in the running
-/// realm. All handles must belong to this realm.
+/// Explicit completion or a request for an operation in the active
+/// realm. All handles must belong to this running instance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HostResult {
     Return(Value),
@@ -314,6 +314,10 @@ pub enum HostResult {
     /// Evaluate a script in the existing global environment. Requires the
     /// host's string-compilation grant and uses the active realm budget.
     EvaluateScript(StringId),
+    /// Install and return a fresh global or its named group. Requires
+    /// `Host::allow_secondary_realms`. Instance-wide services, resources
+    /// and guest identities remain shared. Only explicit bindings are added.
+    CreateRealm(&'static RealmSetup),
     /// Detach an ordinary `ArrayBuffer` after the host call finishes.
     /// An absent key is distinct from a present `undefined`.
     DetachArrayBuffer {
@@ -499,7 +503,7 @@ where
         .ok_or(Fault::MissingCapability(Capability::Extension))?;
     match result {
         HostResult::Return(value) | HostResult::Throw(value) => check_value(value)?,
-        HostResult::Error(_) => {}
+        HostResult::Error(_) | HostResult::CreateRealm(_) => {}
         HostResult::EvaluateScript(source) => check_value(Value::String(source))?,
         HostResult::DetachArrayBuffer { buffer, key } => {
             check_value(buffer)?;

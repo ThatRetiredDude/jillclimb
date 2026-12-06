@@ -67,6 +67,14 @@ pub trait Host {
         false
     }
 
+    /// Permit creation or restore of additional ECMAScript realms
+    /// sharing this instance's services, budget, heap and job queue.
+    /// Use separate running instances for security isolation. Revocation
+    /// affects future creation and restore, never existing object aliases.
+    fn allow_secondary_realms(&self) -> bool {
+        false
+    }
+
     /// Opt into a clock by returning UTC milliseconds since the Unix epoch.
     /// `None` denies the request. Only the executing realm may ask.
     fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> {
@@ -598,6 +606,7 @@ pub enum Capability {
     Random,
     Extension,
     StringCompilation,
+    SecondaryRealms,
 }
 
 fn storage_bytes<T>(slots: usize) -> Result<usize, Stop> {

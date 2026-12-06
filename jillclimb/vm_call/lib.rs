@@ -14,7 +14,7 @@ use collection::{CollectionHost, Collections};
 use cursor::Cursor;
 use derived::{Derived, Fields};
 use environment::{EnvironmentHost, EnvironmentId, Environments};
-use extension::{ExtensionHost, HostResult};
+use extension::{ExtensionHost, HostResult, RealmSetup};
 use frames::{Arguments, FrameHost, Stack};
 use functions::{Closure, Construction, Invocation};
 use heap::{ArgumentList, Heap, HeapHost, ObjectKind};
@@ -24,7 +24,7 @@ use intrinsic::{
 use jobs::{Callbacks, JobHost, Jobs, Resumption};
 use policy::{Budget, Fault, Resource};
 use programs::{CodeId, Pending, ProgramHost, Programs};
-use value::{ObjectId, Value};
+use value::{ObjectId, RealmId, Value};
 use vm_dynamic::{Constructor, DynamicHost, Eval, FunctionCall, Outcome};
 
 // Each handler writes to the same slot. Borrow the successful step when
@@ -61,10 +61,28 @@ impl Activation {
         }
         None
     }
+
+    /// Restore the caller before resuming a suspended or re-entered
+    /// operation. A native continuation can have no callee of its own.
+    pub fn activate<H>(
+        &self,
+        heap: &mut Heap<H>,
+        env: &Environments<H>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentHost,
+    {
+        let realm = match self {
+            Self::Guest(cursor) => env.realm(cursor.base)?,
+            Self::Native(native) => native.realm,
+        };
+        heap.enter_realm(realm)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Native {
+    realm: RealmId,
     target: Option<Invocation>,
     destination: Option<Register>,
     resume: Option<Resume>,
@@ -72,8 +90,9 @@ pub struct Native {
 }
 
 impl Native {
-    const fn new(target: Option<Invocation>) -> Self {
+    const fn new(realm: RealmId, target: Option<Invocation>) -> Self {
         Self {
+            realm,
             target,
             destination: None,
             resume: None,
@@ -123,6 +142,7 @@ impl Native {
     }
 
     pub const fn awaiting_array(
+        realm: RealmId,
         callee: ObjectId,
         receiver: Value,
         next: array_from_async::Resume,
@@ -135,7 +155,7 @@ impl Native {
         };
         Self {
             resume: Some(Resume::Method(Method::ArrayAsync(next))),
-            ..Self::new(Some(target))
+            ..Self::new(realm, Some(target))
         }
     }
 
@@ -152,10 +172,10 @@ impl Native {
 
     /// A completed generator still awaits the argument of a return
     /// request. No guest instruction or lexical environment remains.
-    pub const fn awaiting_return(owner: ObjectId) -> Self {
+    pub const fn awaiting_return(realm: RealmId, owner: ObjectId) -> Self {
         Self {
             resume: Some(Resume::Async(AfterAsync::Returned(owner))),
-            ..Self::new(None)
+            ..Self::new(realm, None)
         }
     }
 
@@ -421,6 +441,7 @@ impl Flow {
 pub enum Dynamic {
     Eval(Eval),
     Function(FunctionCall),
+    Realm(&'static RealmSetup),
 }
 
 impl Dynamic {
@@ -455,11 +476,22 @@ impl Dynamic {
     where
         H: FrameHost<Activation> + DynamicHost + HeapHost + ProgramHost + EnvironmentHost,
     {
-        Ok(match self {
+        match self {
+            Self::Realm(setup) => {
+                let value = pin!(guest_realm::create(
+                    host,
+                    stack.budget(),
+                    heap,
+                    environments,
+                    setup
+                ))
+                .await?;
+                complete(host, stack, BuiltinStep::Return(Value::Object(value)))
+            }
             Self::Eval(request) => {
                 let outcome =
                     pin!(request.begin(host, stack.budget(), heap, environments, programs)).await?;
-                match outcome {
+                Ok(match outcome {
                     Outcome::Error(error) => Flow::Error(error),
                     Outcome::Value(dst, value) => Flow::Complete(dst, Ok(value)),
                     Outcome::Enter(cursor, registers) => {
@@ -473,7 +505,7 @@ impl Dynamic {
                         vm_dynamic::check(host, stack.budget())?;
                         Flow::Run
                     }
-                }
+                })
             }
             Self::Function(function) => {
                 if matches!(function, FunctionCall::Start(..)) {
@@ -481,10 +513,12 @@ impl Dynamic {
                     pin!(stack.prepare(host, count)).await?;
                 }
                 let view = stack.top()?;
-                let step = pin!(function.advance(host, view, heap, programs, staged)).await?;
-                advance(host, stack, &step, Resume::Dynamic)?
+                let scope = environments.environment(heap.global_scope(heap.realm())?)?;
+                let step =
+                    pin!(function.advance(host, view, heap, programs, staged, scope)).await?;
+                advance(host, stack, &step, Resume::Dynamic)
             }
-        })
+        }
     }
 }
 
@@ -531,6 +565,7 @@ where
             HostResult::Return(value) => BuiltinStep::Return(value),
             HostResult::Throw(value) => BuiltinStep::Throw(value),
             HostResult::Error(kind) => BuiltinStep::Error(kind),
+            HostResult::CreateRealm(setup) => return Ok(Flow::Dynamic(Dynamic::Realm(setup))),
             HostResult::EvaluateScript(source) => {
                 let Activation::Native(native) = stack.pop()? else {
                     return Err(Fault::InvalidState);
@@ -620,7 +655,8 @@ where
                         prototype,
                     }),
                     constructor_prototype::Step::Invoke(step) => {
-                        let frame = Activation::Native(Native::new(Some(target)));
+                        let frame =
+                            Activation::Native(Native::new(self.heap.realm(), Some(target)));
                         pin!(stack.push(host, frame, 0, args)).await?;
                         return advance(host, stack, &step, |()| Resume::Prototype);
                     }
@@ -673,7 +709,14 @@ where
                 match step {
                     CallStep::Complete(done) => Ok(Flow::completion(None, done)),
                     CallStep::Call { .. } | CallStep::Forward { .. } => {
-                        pin!(suspend(host, stack, None, step.map_resume(Resume::Fields))).await
+                        pin!(suspend(
+                            host,
+                            stack,
+                            self.heap.realm(),
+                            None,
+                            step.map_resume(Resume::Fields)
+                        ))
+                        .await
                     }
                 }
             }
@@ -740,7 +783,7 @@ where
         let entry = self.entry(stack, target)?;
         let frame = Activation::Native(Native {
             tail: matches!(entry, Entry::Replace(_)),
-            ..Native::new(Some(*target))
+            ..Native::new(self.heap.realm(), Some(*target))
         });
         pin!(entry.enter(self.host, stack, frame, registers, args)).await
     }
@@ -801,6 +844,11 @@ where
         let function = FunctionId(function);
         let meta = self.programs.function(code, function)?;
         let environment = self.environments.environment(environment)?;
+        let realm = self.heap.realm_of(target.callee)?;
+        if self.environments.realm(environment)? != realm {
+            return Err(Fault::InvalidState);
+        }
+        self.heap.enter_realm(realm)?;
         let closure = Closure {
             code,
             function,
@@ -867,6 +915,14 @@ where
         args: Arguments<'_>,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
+        // Proxies and bound functions forward calls without entering a
+        // new execution context. Their eventual target chooses its realm.
+        if !matches!(
+            kind,
+            ObjectKind::BoundFunction { .. } | ObjectKind::Proxy { .. }
+        ) {
+            self.heap.enter_realm(self.heap.realm_of(target.callee)?)?;
+        }
         pin!(self.enter_native(stack, &mut target, 0, args)).await?;
         if matches!(kind, ObjectKind::BoundFunction { .. }) {
             let step = pin!(vm_forward::bound(host, self.heap, stack, target)).await?;
@@ -1124,7 +1180,7 @@ where
     ) -> Result<Flow, Fault<H::Error>> {
         pin!(stack.push(
             self.host,
-            Activation::Native(Native::new(None)),
+            Activation::Native(Native::new(self.heap.realm(), None)),
             0,
             Arguments::Values(&[])
         ))
@@ -1559,6 +1615,7 @@ pub enum PendingArgs {
 pub async fn suspend<H>(
     host: &H,
     stack: &mut Stack<'_, H, Activation>,
+    realm: RealmId,
     destination: Option<Register>,
     step: CallStep<Resume>,
 ) -> Result<Flow, Fault<H::Error>>
@@ -1567,7 +1624,7 @@ where
 {
     let native = Native {
         destination,
-        ..Native::new(None)
+        ..Native::new(realm, None)
     };
     pin!(stack.push(host, Activation::Native(native), 0, Arguments::Values(&[]))).await?;
     advance(host, stack, &step, Into::into)

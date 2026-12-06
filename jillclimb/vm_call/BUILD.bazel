@@ -25,6 +25,7 @@ interpreter_library(
         "//jillclimb/frames",
         "//jillclimb/function_source",
         "//jillclimb/functions",
+        "//jillclimb/guest_realm",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
