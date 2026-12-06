@@ -5,12 +5,10 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
-        "//jillclimb/access",
-        "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/json",
-        "//jillclimb/number",
+        "//jillclimb/json_output",
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/value",

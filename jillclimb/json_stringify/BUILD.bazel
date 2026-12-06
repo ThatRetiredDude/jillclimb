@@ -7,10 +7,11 @@ interpreter_library(
     deps = [
         "//jillclimb/access",
         "//jillclimb/array_like",
-        "//jillclimb/binary",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/json_options",
+        "//jillclimb/json_output",
         "//jillclimb/json_work",
         "//jillclimb/policy",
         "//jillclimb/value",

@@ -31,6 +31,7 @@ pub struct Resume {
 enum Next {
     Input(JsonMethod, primitive::Resume),
     Revive(json_revive::Resume),
+    Stringify(json_stringify::Resume),
 }
 
 /// Reserve the upper bound before beginning the batch. Interned strings and
@@ -130,10 +131,11 @@ where
             };
             CallStep::Complete(BuiltinStep::Return(Value::Boolean(raw)))
         }
-        JsonMethod::Stringify => {
-            let result = pin!(json_stringify::stringify(host, budget, heap, work, call)).await?;
-            CallStep::Complete(result)
-        }
+        JsonMethod::Stringify => pin!(json_stringify::stringify(
+            host, budget, heap, work, call, None
+        ))
+        .await?
+        .map_resume(Next::Stringify),
         JsonMethod::Parse | JsonMethod::RawJson => {
             if !work.callbacks() && matches!(value, Value::Object(_)) {
                 return Err(Fault::Unsupported);
@@ -185,6 +187,16 @@ where
             ))
             .await?
         }
+        Next::Stringify(next) => pin!(json_stringify::stringify(
+            host,
+            budget,
+            heap,
+            work,
+            call,
+            Some((next, result))
+        ))
+        .await?
+        .map_resume(Next::Stringify),
         Next::Revive(next) => pin!(json_revive::resume(host, budget, heap, work, next, result))
             .await?
             .map_resume(Next::Revive),

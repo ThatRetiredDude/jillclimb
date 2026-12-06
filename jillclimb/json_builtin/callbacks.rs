@@ -5,9 +5,9 @@
 use std::collections::TryReserveError;
 
 use call::{Arguments, BuiltinStep, Call, CallStep};
-use heap::Heap;
+use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{Intrinsic, JsonMethod};
+use intrinsic::{Intrinsic, JsonMethod, WellKnownSymbol};
 use json_builtin::{Resume, WorkScope, begin, resume};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
@@ -104,6 +104,52 @@ impl<'a> Driver<'a> {
                 .define(&Local, budget, object, key, d.into())
                 .unwrap()
         );
+    }
+
+    fn boxed(&mut self, kind: ObjectKind) -> Value {
+        let (budget, _) = self.scope.split();
+        ready(self.heap.reserve(&Local, budget, 2, 0)).unwrap();
+        let wrapper = self.heap.create_object(&Local, budget, kind, None).unwrap();
+        let symbol = self.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap();
+        assert!(
+            self.heap
+                .define(
+                    &Local,
+                    budget,
+                    wrapper,
+                    PropertyKey::Symbol(symbol),
+                    Descriptor::data(Value::Object(self.callback)).into()
+                )
+                .unwrap()
+        );
+        Value::Object(wrapper)
+    }
+
+    fn getter(&mut self, object: ObjectId, name: &str) {
+        let d = Descriptor {
+            configurable: true,
+            enumerable: true,
+            kind: Kind::Accessor {
+                get: Some(self.callback),
+                set: None,
+            },
+        };
+        self.set(object, name, d);
+    }
+
+    fn conversion(&self, active: Active, wrapper: Value, hint: &str) {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args: Arguments::One(Value::String(id)),
+            ..
+        } = active.step
+        else {
+            panic!("{active:?}")
+        };
+        assert_eq!(callee, self.callback);
+        assert_eq!(receiver, wrapper);
+        assert_eq!(self.text(id), hint);
     }
 
     fn visit(
@@ -338,5 +384,87 @@ fn cyclic_reviver_input_spends_fuel() {
         d.try_reply(a, Ok(Value::Null)),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
+    assert_eq!(d.scope.split().1.end(), 0);
+}
+
+/// Replacer getters run before boxed indentation. New names introduced
+/// by a getter still deduplicate against an earlier numeric spelling.
+#[test]
+fn replacer_items_and_space_are_observable() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut d = Driver::new(&mut budget);
+    let Value::Object(object) = d.parse(r#"{"false":9,"extra":7}"#, false).returned() else {
+        panic!()
+    };
+    let Value::Object(list) = d.parse("[9876,null,null]", false).returned() else {
+        panic!()
+    };
+    let item = d.boxed(ObjectKind::Number(123.0));
+    let space = d.boxed(ObjectKind::Number(5.0));
+    d.getter(list, "1");
+    d.set(list, "2", Descriptor::data(item));
+    let a = d.start(
+        JsonMethod::Stringify,
+        [Value::Object(object), Value::Object(list), space],
+    );
+    let CallStep::Call {
+        callee,
+        receiver,
+        args: Arguments::None,
+        ..
+    } = a.step
+    else {
+        panic!("{a:?}")
+    };
+    assert_eq!(callee, d.callback);
+    assert_eq!(receiver, Value::Object(list));
+    d.set(object, "9876", Descriptor::data(Value::Number(11.0)));
+    let extra = Value::String(d.key("extra"));
+    d.set(list, "3", Descriptor::data(extra));
+    let duplicate = Value::String(d.key("9876"));
+    let a = d.reply(a, duplicate);
+    d.conversion(a, item, "string");
+    let a = d.reply(a, Value::Boolean(false));
+    d.conversion(a, space, "number");
+    let amount = Value::String(d.key("2.8"));
+    let Value::String(id) = d.reply(a, amount).returned() else {
+        panic!()
+    };
+    assert_eq!(d.text(id), "{\n  \"9876\": 11,\n  \"false\": 9\n}");
+    assert_eq!(d.scope.split().1.end(), 0);
+}
+
+/// A throwing getter and a Symbol returned by a conversion are distinct
+/// abrupt completions. Neither runs later hooks or retains scratch.
+#[test]
+fn option_conversion_exceptions() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut d = Driver::new(&mut budget);
+    let empty = d.key("");
+    let space = d.boxed(ObjectKind::String(empty));
+    let Value::Object(list) = d.parse("[1,2]", false).returned() else {
+        panic!()
+    };
+    d.getter(list, "1");
+    let a = d.start(
+        JsonMethod::Stringify,
+        [Value::Null, Value::Object(list), space],
+    );
+    let thrown = Value::Object(list);
+    assert_eq!(
+        d.try_reply(a, Err(thrown)).unwrap().complete(),
+        BuiltinStep::Throw(thrown)
+    );
+    assert_eq!(d.scope.split().1.end(), 0);
+    let a = d.start(
+        JsonMethod::Stringify,
+        [Value::Null, Value::Undefined, space],
+    );
+    d.conversion(a, space, "string");
+    let symbol = Value::Symbol(d.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+    assert_eq!(
+        d.reply(a, symbol).complete(),
+        BuiltinStep::Error(call::ErrorKind::Type)
+    );
     assert_eq!(d.scope.split().1.end(), 0);
 }

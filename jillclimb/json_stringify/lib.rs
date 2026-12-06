@@ -7,12 +7,15 @@
 use core::pin::pin;
 
 use array_like::element;
-use call::{BuiltinStep, Call, ErrorKind};
-use heap::{Heap, HeapHost, ObjectKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use heap::{Heap, HeapHost, ObjectKind, Strings};
 use intrinsic::Intrinsic;
-use json_work::{Content, Cursor, Entry, Frame, JsonHost, JsonRecord, Key, Part, Scalar, Work};
+use json_output::{Content, Cursor, Frame, Key, Part, Scalar};
+use json_work::{Entry, JsonHost, JsonRecord, Work};
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, PropertyKey, StringId, Value};
+
+pub use json_options::Resume;
 
 enum Item {
     Scalar(Scalar),
@@ -29,15 +32,7 @@ struct Plan<'a, H: JsonHost> {
     list: Option<usize>,
 }
 
-impl<'a, H: JsonHost> Plan<'a, H> {
-    const fn new(work: &'a mut Work<H>) -> Self {
-        Self {
-            base: work.end(),
-            work,
-            list: None,
-        }
-    }
-
+impl<H: JsonHost> Plan<'_, H> {
     fn parts(&self) -> Result<&[JsonRecord], Fault<H::Error>> {
         self.work
             .records(self.list.unwrap_or(self.base)..self.work.end())
@@ -70,64 +65,6 @@ impl<'a, H: JsonHost> Plan<'a, H> {
         };
         part.content = Content::Open(frame);
         self.work.set(host, budget, position, Entry::Part(part))
-    }
-
-    async fn replacer(
-        &mut self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        replacer: Value,
-    ) -> Result<(), Fault<H::Error>> {
-        let Value::Object(array) = replacer else {
-            return Ok(());
-        };
-        let kind = heap.kind(array)?;
-        if kind.is_callable() {
-            // TODO(anp) A callable replacer needs resumable guest calls.
-            return Err(Fault::Unsupported);
-        }
-        let ObjectKind::Array { length, .. } = kind else {
-            return Ok(());
-        };
-        for index in 0..length {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let index = usize::try_from(index).map_err(|_| Fault::Overflow)?;
-            let value = element(host, budget, heap, array, index)
-                .await?
-                .unwrap_or(Value::Undefined);
-            let key = match value {
-                Value::String(key) => Key::Name(key),
-                Value::Number(n) => Key::number(host, budget, heap, n)?,
-                Value::Object(id)
-                    if matches!(
-                        heap.kind(id)?,
-                        ObjectKind::Number(_) | ObjectKind::String(_)
-                    ) =>
-                {
-                    return Err(Fault::Unsupported);
-                }
-                Value::Undefined
-                | Value::Null
-                | Value::Boolean(_)
-                | Value::Object(_)
-                | Value::Symbol(_)
-                | Value::BigInt(_) => continue,
-            };
-            let mut found = false;
-            for slot in self.work.records(self.base..self.work.end())? {
-                budget.charge(host, Resource::Fuel, 1)?;
-                if matches!(slot.entry(), Entry::Key(existing) if existing.same(key,heap)?) {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                self.work.push(host, budget, Entry::Key(key)).await?;
-            }
-        }
-        self.list = Some(self.work.end());
-        Ok(())
     }
 
     fn open(
@@ -301,82 +238,48 @@ pub async fn stringify<H>(
     heap: &mut Heap<H>,
     work: &mut Work<H>,
     call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
+    pending: Option<(Resume, Result<Value, Value>)>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: JsonHost,
 {
-    let mut plan = Plan::new(work);
-    pin!(plan.replacer(host, budget, heap, call.arg(1))).await?;
-    let mut padding = [0; 10];
-    let gap = indent(heap, call.arg(2), &mut padding)?;
+    let options = match pin!(json_options::prepare(
+        host, budget, heap, work, call, pending
+    ))
+    .await?
+    {
+        json_options::Step::Ready(options) => options,
+        json_options::Step::Invoke(step) => return Ok(step),
+    };
+    let mut plan = Plan {
+        work,
+        base: options.base,
+        list: options.list,
+    };
+    let gap = options.gap.units()?;
     if let Some(outcome) = pin!(plan.visit(host, budget, heap, call.arg(0))).await? {
-        return Ok(outcome);
+        return Ok(CallStep::Complete(outcome));
     }
-    let len = render(host, budget, plan.parts()?, gap, |id| heap.string(id), None)?;
+    let len = render(host, budget, plan.parts()?, gap, heap.strings()?, None)?;
     heap.reserve(host, budget, 1, len).await?;
     let mut batch = heap.batch();
     let result = batch.create_string(host, budget, len, |strings, output, budget| {
-        render(
-            host,
-            budget,
-            plan.parts()?,
-            gap,
-            |id| strings.get(id).ok_or(Fault::InvalidState),
-            Some(output),
-        )
+        render(host, budget, plan.parts()?, gap, strings, Some(output))
     })?;
     plan.work.truncate(budget, plan.base)?;
     budget.check(host)?;
     batch.commit();
-    Ok(BuiltinStep::Return(Value::String(result)))
+    Ok(CallStep::Complete(BuiltinStep::Return(Value::String(
+        result,
+    ))))
 }
 
-/// The maximum indentation width of ten code units is specified by ECMA-262.
-fn indent<'a, H>(
-    heap: &Heap<H>,
-    value: Value,
-    padding: &'a mut [u16; 10],
-) -> Result<&'a [u16], Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let length = match value {
-        Value::String(id) => {
-            let units = heap.string(id)?;
-            for (dest, source) in padding.iter_mut().zip(units) {
-                *dest = *source;
-            }
-            units.len().min(padding.len())
-        }
-        Value::Number(n) => {
-            padding.fill(u16::from(b' '));
-            usize::try_from(binary::to_integer_saturating(n).clamp(0, 10))
-                .map_err(|_| Fault::Overflow)?
-        }
-        Value::Object(id)
-            if matches!(
-                heap.kind(id)?,
-                ObjectKind::Number(_) | ObjectKind::String(_)
-            ) =>
-        {
-            return Err(Fault::Unsupported);
-        }
-        Value::Object(_)
-        | Value::Symbol(_)
-        | Value::BigInt(_)
-        | Value::Null
-        | Value::Boolean(_)
-        | Value::Undefined => 0,
-    };
-    padding.get(..length).ok_or(Fault::InvalidState)
-}
-
-fn render<'a, H>(
+fn render<H>(
     host: &H,
     budget: &mut Budget,
     parts: &[JsonRecord],
     gap: &[u16],
-    string: impl Fn(StringId) -> Result<&'a [u16], Fault<H::Error>>,
+    strings: Strings<'_>,
     mut output: Option<&mut [u16]>,
 ) -> Result<usize, Fault<H::Error>>
 where
@@ -395,7 +298,7 @@ where
         let Entry::Part(part) = record.entry() else {
             return Err(Fault::InvalidState);
         };
-        part.write(gap, &string, &mut put)?;
+        part.write(gap, strings, &mut put)?;
     }
     Ok(written)
 }
@@ -415,7 +318,7 @@ where
         Value::Boolean(boolean) => Scalar::Boolean(boolean),
         Value::Number(number) if number.is_finite() => Scalar::Number(number),
         Value::Null | Value::Number(_) => Scalar::Null,
-        Value::String(id) => Scalar::String(id),
+        Value::String(id) => Scalar::String(Key::Name(id)),
         Value::BigInt(_) => {
             check_hook(
                 host,
