@@ -2,7 +2,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use call::ErrorKind;
+use core::pin::pin;
+
+use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
+use heap::{Heap, HeapHost};
+use iterator_record::{Progress, Record};
+use policy::{Budget, Fault, Resource};
 use value::Value;
 
 const HIDDEN_BIT: u64 = 1 << 52;
@@ -11,6 +16,7 @@ const HIDDEN_BIT: u64 = 1 << 52;
 // bits. ECMA-262 limits the input to 2^53 - 1 terms, so 34 words
 // suffice for the exact sum and a sign bit even at maximum count.
 const WORDS: usize = 34;
+const REGISTERS: usize = 2 * WORDS;
 const MAX_TERMS: u64 = (1 << 53) - 1;
 
 /// A signed integer in two's complement, plus the ECMAScript special
@@ -126,6 +132,210 @@ impl Default for Sum {
             words: [0; WORDS],
             count: 0,
             special: -0.0,
+        }
+    }
+}
+
+/// Only the small iterator record and scalar state are copied into the
+/// continuation. The active invocation owns its own register window.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume {
+    record: Option<Record>,
+    partial: Option<Partial>,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    Prepare(f64),
+    Iterator(iterator_record::Resume),
+}
+
+/// Store each integer word in two exact, finite Numbers. These scratch
+/// registers are private to the native frame and contain no guest handles.
+#[derive(Clone, Copy, Debug)]
+struct Partial {
+    count: u64,
+    special: f64,
+}
+
+impl Partial {
+    fn store<E>(sum: &Sum, registers: &mut [Value]) -> Result<Self, Fault<E>> {
+        if registers.len() != REGISTERS {
+            return Err(Fault::Capacity);
+        }
+        let (pairs, _) = registers.as_chunks_mut::<2>();
+        for (pair, word) in pairs.iter_mut().zip(&sum.words) {
+            let low = u32::try_from(word & u64::from(u32::MAX)).map_err(|_| Fault::InvalidState)?;
+            let high = u32::try_from(word >> 32).map_err(|_| Fault::InvalidState)?;
+            *pair = [
+                Value::Number(f64::from(low)),
+                Value::Number(f64::from(high)),
+            ];
+        }
+        Ok(Self {
+            count: sum.count,
+            special: sum.special,
+        })
+    }
+
+    fn restore<E>(self, registers: &[Value], sum: &mut Sum) -> Result<(), Fault<E>> {
+        if registers.len() != REGISTERS {
+            return Err(Fault::Capacity);
+        }
+        sum.count = self.count;
+        sum.special = self.special;
+        let (pairs, _) = registers.as_chunks::<2>();
+        for (pair, word) in pairs.iter().zip(&mut sum.words) {
+            let [low, high] = pair;
+            *word = Self::digit(*low)? | (Self::digit(*high)? << 32);
+        }
+        Ok(())
+    }
+
+    fn digit<E>(value: Value) -> Result<u64, Fault<E>> {
+        let Value::Number(number) = value else {
+            return Err(Fault::InvalidState);
+        };
+        let digit = binary::to_uint32(number);
+        if f64::from(digit).to_bits() != number.to_bits() {
+            return Err(Fault::InvalidState);
+        }
+        Ok(u64::from(digit))
+    }
+}
+
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    if call.new_target.is_some() || matches!(call.arg(0), Value::Null | Value::Undefined) {
+        return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Error(
+            ErrorKind::Type,
+        ))));
+    }
+    let progress = pin!(Record::open(host, budget, heap, call.arg(0))).await?;
+    advance(host, budget, heap, &mut [], None, None, progress)
+}
+
+pub fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    registers: &mut [Value],
+    resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let progress = match resume.stage {
+        Stage::Prepare(first) => {
+            if !matches!(result, Ok(Value::Undefined)) || resume.partial.is_some() {
+                return Err(Fault::InvalidState);
+            }
+            if registers.len() != REGISTERS {
+                return Err(Fault::Capacity);
+            }
+            Progress::Value(Value::Number(first))
+        }
+        Stage::Iterator(iterator) => {
+            let expected = if resume.partial.is_some() {
+                REGISTERS
+            } else {
+                0
+            };
+            if registers.len() != expected {
+                return Err(Fault::Capacity);
+            }
+            iterator.resume(host, budget, heap, result)?
+        }
+    };
+    advance(
+        host,
+        budget,
+        heap,
+        registers,
+        resume.record,
+        resume.partial,
+        progress,
+    )
+}
+
+fn advance<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    registers: &mut [Value],
+    mut record: Option<Record>,
+    mut partial: Option<Partial>,
+    mut progress: Progress,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    loop {
+        progress = match progress {
+            Progress::Opened(next) => {
+                record = Some(next);
+                next.step(host, budget, heap)?
+            }
+            Progress::Value(value) => {
+                let next = record.ok_or(Fault::InvalidState)?;
+                // Empty iterators and invalid first elements need no scratch.
+                if registers.is_empty()
+                    && let Value::Number(first) = value
+                {
+                    return Ok(WorkStep::Prepare {
+                        slots: REGISTERS,
+                        resume: Resume {
+                            record,
+                            partial,
+                            stage: Stage::Prepare(first),
+                        },
+                    });
+                }
+                budget.charge(host, Resource::Fuel, 1)?;
+                let mut sum = Sum::default();
+                if let Some(saved) = partial {
+                    saved.restore(registers, &mut sum)?;
+                }
+                // Iterator step failures bypass close. Only an error
+                // consuming a value closes the iterator.
+                match sum.add(value) {
+                    Ok(()) => {
+                        let step = next.step(host, budget, heap)?;
+                        partial = Some(Partial::store(&sum, registers)?);
+                        step
+                    }
+                    Err(error) => next.close(host, budget, heap, BuiltinStep::Error(error))?,
+                }
+            }
+            Progress::Done => {
+                budget.charge(host, Resource::Fuel, 1)?;
+                let mut sum = Sum::default();
+                if let Some(saved) = partial {
+                    saved.restore(registers, &mut sum)?;
+                }
+                let result = sum.result();
+                return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Return(
+                    Value::Number(result),
+                ))));
+            }
+            Progress::Step(step) => {
+                return Ok(WorkStep::Run(step.map_resume(|iterator| Resume {
+                    record,
+                    partial,
+                    stage: Stage::Iterator(iterator),
+                })));
+            }
         }
     }
 }
