@@ -40,6 +40,21 @@ pub struct Heap<H: HeapHost> {
 }
 
 impl<H: HeapHost> Heap<H> {
+    /// Domain for validating references that cross snapshot sections.
+    pub fn slot_count(&self) -> Result<u32, Fault<H::Error>> {
+        encode(self.cursor.slots)
+    }
+
+    pub fn object_at(&self, index: u32) -> Result<Option<ObjectKind>, Fault<H::Error>> {
+        if let Entry::Object(object) = self.slot(index)? {
+            Ok(Some(object.kind))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl<H: HeapHost> Heap<H> {
     pub const fn new() -> Self {
         Self {
             slots: None,

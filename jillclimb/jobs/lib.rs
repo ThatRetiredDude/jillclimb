@@ -6,6 +6,7 @@
 use core::future::Future;
 
 use policy::{Budget, Fault, Host, Resource};
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, Value};
 
 pub trait JobHost: Host {
@@ -155,7 +156,7 @@ impl<H: JobHost> Jobs<H> {
         promise.pair = resolver;
         promise.state = State::Pending {
             reactions,
-            claimed: false,
+            phase: Phase::Adopting,
         };
         Ok(())
     }
@@ -249,7 +250,7 @@ impl Promise {
         };
         let state = State::Pending {
             reactions: List::EMPTY,
-            claimed: false,
+            phase: Phase::Open,
         };
         (
             Self {
@@ -265,13 +266,26 @@ impl Promise {
     /// writes the slot back and reloads it after the getter, which may have
     /// attached additional reactions. Duplicate calls are ignored.
     pub fn claim(&mut self, pair: Resolver) -> bool {
-        let State::Pending { claimed, .. } = &mut self.state else {
+        let State::Pending { phase, .. } = &mut self.state else {
             return false;
         };
-        if *claimed || self.pair != pair {
+        if *phase != Phase::Open || self.pair != pair {
             return false;
         }
-        *claimed = true;
+        *phase = Phase::Claimed;
+        true
+    }
+
+    /// The new pair cannot be used until the thenable job issues its
+    /// resolving functions. No stale pair can reactivate a promise.
+    pub fn start_thenable(&mut self, pair: Resolver) -> bool {
+        let State::Pending { phase, .. } = &mut self.state else {
+            return false;
+        };
+        if *phase != Phase::Adopting || self.pair != pair {
+            return false;
+        }
+        *phase = Phase::Open;
         true
     }
 
@@ -286,6 +300,95 @@ impl Promise {
         self.handled
     }
 
+    /// The job stream separately encodes the reactions in registration
+    /// order. No list indices or spare slot contents enter the snapshot.
+    pub fn write_snapshot<H, W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        self.pair.write_snapshot(out)?;
+        out.flag(self.handled)?;
+        match self.state {
+            State::Pending {
+                phase: Phase::Open, ..
+            } => out.u8(0),
+            State::Pending {
+                phase: Phase::Adopting,
+                ..
+            } => out.u8(1),
+            State::Pending {
+                phase: Phase::Claimed,
+                ..
+            } => Err(SnapshotError::Busy),
+            State::Pending {
+                phase: Phase::Unlinked,
+                ..
+            } => Err(SnapshotError::Invalid),
+            State::Settled(Settlement::Fulfilled(value)) => {
+                out.u8(2)?;
+                out.value(value)
+            }
+            State::Settled(Settlement::Rejected(value)) => {
+                out.u8(3)?;
+                out.value(value)
+            }
+        }
+    }
+
+    /// Produces provisional slots. Job restore checks the owner, links
+    /// every dormant list and validates all referenced guest values.
+    pub fn read_snapshot<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let pair = Resolver::read_snapshot(input)?;
+        let handled = input.flag()?;
+        let state = match input.u8()? {
+            0 => State::Pending {
+                reactions: List::EMPTY,
+                phase: Phase::Open,
+            },
+            1 if pair.round != 0 => State::Pending {
+                reactions: List::EMPTY,
+                phase: Phase::Unlinked,
+            },
+            2 => {
+                let value = input.value()?;
+                if value == Value::Object(pair.promise) {
+                    return Err(SnapshotError::Invalid);
+                }
+                State::Settled(Settlement::Fulfilled(value))
+            }
+            3 => State::Settled(Settlement::Rejected(input.value()?)),
+            _ => return Err(SnapshotError::Invalid),
+        };
+        Ok(Self {
+            pair,
+            state,
+            handled,
+        })
+    }
+
+    /// Every promised adoption must have been linked and no getter may
+    /// still be active at a checkpoint.
+    pub fn valid_idle(self, id: ObjectId) -> bool {
+        self.pair.promise == id
+            && match self.state {
+                State::Settled(_) => true,
+                State::Pending { reactions, phase } => {
+                    matches!(phase, Phase::Open | Phase::Adopting)
+                        && self.handled == (reactions.count != 0)
+                }
+            }
+    }
+
     fn claimed(self, pair: Resolver) -> Option<List> {
         if self.pair != pair {
             return None;
@@ -293,17 +396,26 @@ impl Promise {
         match self.state {
             State::Pending {
                 reactions,
-                claimed: true,
+                phase: Phase::Claimed,
             } => Some(reactions),
-            State::Pending { claimed: false, .. } | State::Settled(_) => None,
+            State::Pending { .. } | State::Settled(_) => None,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
-    Pending { reactions: List, claimed: bool },
+    Pending { reactions: List, phase: Phase },
     Settled(Settlement),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Open,
+    Claimed,
+    Adopting,
+    /// Awaiting exactly one thenable job in a provisional snapshot.
+    Unlinked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -318,6 +430,38 @@ pub enum Function {
     Reject(Resolver),
 }
 
+impl Function {
+    pub fn write_snapshot<H, W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        let (tag, pair) = match self {
+            Self::Resolve(pair) => (0, pair),
+            Self::Reject(pair) => (1, pair),
+        };
+        out.u8(tag)?;
+        pair.write_snapshot(out)
+    }
+
+    pub fn read_snapshot<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        match input.u8()? {
+            0 => Ok(Self::Resolve(Resolver::read_snapshot(input)?)),
+            1 => Ok(Self::Reject(Resolver::read_snapshot(input)?)),
+            _ => Err(SnapshotError::Invalid),
+        }
+    }
+}
+
 /// Identity of the shared one-shot cell for a resolve/reject pair.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Resolver {
@@ -328,6 +472,46 @@ pub struct Resolver {
 impl Resolver {
     pub const fn promise(self) -> ObjectId {
         self.promise
+    }
+
+    /// Queued thenables have not issued their callbacks. Earlier rounds
+    /// may survive in guest objects, but remain permanently consumed.
+    pub fn issued(self, promise: Promise) -> bool {
+        self.promise == promise.pair.promise
+            && (self.round < promise.pair.round
+                || (self.round == promise.pair.round
+                    && !matches!(
+                        promise.state,
+                        State::Pending {
+                            phase: Phase::Adopting | Phase::Unlinked,
+                            ..
+                        }
+                    )))
+    }
+
+    fn write_snapshot<H, W>(
+        self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        out.u32(self.promise.index())?;
+        out.u32(self.round)
+    }
+
+    fn read_snapshot<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        Ok(Self {
+            promise: ObjectId::new(input.u32()?),
+            round: input.u32()?,
+        })
     }
 }
 

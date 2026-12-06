@@ -164,6 +164,10 @@ fn one_shot_through_nested_adoption() {
                 then
             }
         );
+        assert!(!p.claim(resolver));
+        assert!(!p.start_thenable(current));
+        assert!(p.start_thenable(resolver));
+        assert!(!p.start_thenable(resolver));
         current = resolver;
     }
     assert!(p.claim(current));

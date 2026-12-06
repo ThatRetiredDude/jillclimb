@@ -646,11 +646,18 @@ where
             thenable,
             then,
         } => {
+            let ObjectKind::Promise(mut promise) = heap.kind(resolver.promise())? else {
+                return Err(Fault::InvalidState);
+            };
+            if !promise.start_thenable(resolver) {
+                return Err(Fault::InvalidState);
+            }
             heap.reserve(host, budget, 9, 10).await?;
             let mut batch = heap.batch();
             let pair = callbacks(host, budget, &mut batch, resolver)?;
             jobs.pop(host, budget)?;
             batch.commit();
+            heap.set_kind(resolver.promise(), ObjectKind::Promise(promise))?;
             Action::call(
                 then,
                 Value::Object(thenable),
