@@ -974,7 +974,7 @@ where
             if !promise.start_thenable(resolver) {
                 return Err(Fault::InvalidState);
             }
-            heap.reserve(host, budget, 9, 10).await?;
+            pin!(heap.reserve(host, budget, 9, 10)).await?;
             let mut batch = heap.batch();
             let pair = Functions::new(host, budget, &mut batch)?.callbacks(resolver)?;
             batch.commit_transition(host, budget, resolver.promise(), |budget| {

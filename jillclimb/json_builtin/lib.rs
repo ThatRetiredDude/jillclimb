@@ -550,8 +550,7 @@ where
     if !interned {
         layout.add(1, units.len())?;
     }
-    heap.reserve(host, budget, layout.slots, layout.units)
-        .await?;
+    pin!(heap.reserve(host, budget, layout.slots, layout.units)).await?;
     let mut batch = heap.batch();
     let source = source.intern(host, budget, &mut batch)?;
     let key = batch.intern_str(host, budget, RAW)?;

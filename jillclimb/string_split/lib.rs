@@ -144,7 +144,7 @@ where
         .and_then(|n| n.checked_add(1))
         .ok_or(Fault::Overflow)?;
     let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
-    heap.reserve(host, budget, slots, units).await?;
+    pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
     let array = batch.create_object(
         host,

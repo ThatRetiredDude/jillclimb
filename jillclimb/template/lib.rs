@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use bytecode::{Constant, ConstantId, Instruction, Program, Target, Text};
 use heap::{Heap, HeapHost, ObjectKind, TemplateSite};
 use intrinsic::Intrinsic;
@@ -177,7 +179,7 @@ where
         return Ok(object);
     }
     let (slots, units) = parts.capacity(host, budget)?;
-    heap.reserve(host, budget, slots, units).await?;
+    pin!(heap.reserve(host, budget, slots, units)).await?;
     parts.publish(host, budget, heap, site)
 }
 
