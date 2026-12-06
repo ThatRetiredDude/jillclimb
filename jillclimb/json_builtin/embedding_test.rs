@@ -148,3 +148,45 @@ fn frame_budget() {
         .join()
         .unwrap();
 }
+
+/// Sort windows survive nested JSON work, then unwind on a throw and
+/// leave the original array available for a complete retry.
+#[test]
+fn work_windows() {
+    let source = r#"
+        const a = [3, 1, 2];
+        const sentinel = {};
+        function comparator(x,y) {
+            return JSON.parse('1', function(k, v) {
+                return [4, 2].sort(function(a,b) { return a - b; })[0] - v;
+            }) * (x - y);
+        }
+        try {
+            JSON.stringify(a, function() {
+                a.sort(function() {
+                    JSON.parse('1', function() { throw sentinel; });
+                });
+            });
+            throw 99;
+        } catch (e) {
+            if (e !== sentinel || a[0] !== 3) throw 98;
+        }
+        JSON.stringify({a:a}, function(k,v) {
+            if (k === 'a') return v.sort(comparator);
+            return v;
+        }) === '{"a":[1,2,3]}';
+    "#;
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        assert_eq!(
+            run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
+            Value::Boolean(true)
+        );
+    }
+}
