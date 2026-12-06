@@ -262,3 +262,28 @@ fn changed_during_definition() {
         None,
     );
 }
+
+/// An inherited write can ignore an invalid index, reject a definition or
+/// throw during conversion. Proxy forwarding preserves each outcome.
+#[test]
+fn inherited_write_outcomes() {
+    check(
+        &[
+            "let o = Object.create(new Uint8Array(1)), p = new Proxy(o, {});
+             let value = { valueOf() { throw 1 } };
+             Reflect.set(p, 1, value, o) && !Object.hasOwn(o, 1) &&
+             Reflect.set(p, 0, value, o) && o[0] === value",
+            "let receiver = new Proxy({}, { defineProperty() { return false } });
+             let home = { write() { 'use strict'; super.x = 1 } };
+             let rejected = !Reflect.set({}, 'x', 1, receiver);
+             try { home.write.call(receiver); false }
+             catch (e) { rejected && e instanceof TypeError && !Object.hasOwn(receiver, 'x') }",
+            "let view = new BigInt64Array([3n]);
+             let receiver = new Proxy(view, { defineProperty: Reflect.defineProperty });
+             let value = { valueOf() { throw view } };
+             try { Reflect.set({}, 0, value, receiver); false }
+             catch (e) { e === view && view[0] === 3n }",
+        ],
+        None,
+    );
+}
