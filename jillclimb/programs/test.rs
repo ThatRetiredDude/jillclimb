@@ -3,20 +3,23 @@
 
 use std::cell::Cell;
 use std::collections::TryReserveError;
+use std::convert::Infallible;
 use std::future::{Future, pending};
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    Builder, CodeHost, CompileOptions, Function, FunctionKind, Instruction, Layout, Program,
-    Register, Sections, Target,
+    Builder, CodeHost, CompileOptions, Constant, Declaration, Function, FunctionKind, Goal,
+    Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Register, Sections, Target, Text,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use programs::{CodeId, ProgramHost, ProgramSlot, Programs};
+use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 
 #[derive(Default)]
 struct Storage {
     code: Cell<Mode>,
+    skip_code: Cell<usize>,
     slots: Cell<Mode>,
     cancel_after: Cell<Option<usize>>,
 }
@@ -38,7 +41,12 @@ impl CodeHost for Storage {
     type BytecodeBuffer = Vec<u8>;
 
     async fn bytecode_buffer(&self, size: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
-        self.code.get().allocate(size).await
+        if let Some(left) = self.skip_code.get().checked_sub(1) {
+            self.skip_code.set(left);
+            Mode::Success.allocate(size).await
+        } else {
+            self.code.get().allocate(size).await
+        }
     }
 }
 
@@ -80,6 +88,29 @@ impl Mode {
             pending::<()>().await;
         }
         Ok(buffer)
+    }
+}
+
+#[derive(Default)]
+struct Stream(Vec<Atom>);
+
+impl Writer for Stream {
+    type Error = TryReserveError;
+
+    fn write(&mut self, atom: Atom) -> Result<(), Self::Error> {
+        self.0.try_reserve(1)?;
+        self.0.push(atom);
+        Ok(())
+    }
+}
+
+struct Input<'a>(std::slice::Iter<'a, Atom>);
+
+impl Reader for Input<'_> {
+    type Error = Infallible;
+
+    fn read(&mut self) -> Result<Option<Atom>, Self::Error> {
+        Ok(self.0.next().copied())
     }
 }
 
@@ -318,4 +349,273 @@ fn refused_adoption() {
     ));
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
     assert!(programs.get(CodeId(0)).is_none());
+}
+
+fn save(programs: &Programs<Storage>, budget: &Budget) -> (Vec<Atom>, Checkpoint) {
+    let host = Storage::default();
+    let mut stream = Stream::default();
+    let mut encoder = Encoder::new(&host, &mut stream, budget, 7).unwrap();
+    programs.write_snapshot(&mut encoder).unwrap();
+    let checkpoint = encoder.finish().unwrap();
+    (stream.0, checkpoint)
+}
+
+fn restore(
+    host: &Storage,
+    atoms: &[Atom],
+    checkpoint: &Checkpoint,
+    policy: &Policy,
+) -> Result<(Programs<Storage>, Budget), SnapshotError<TryReserveError, Infallible>> {
+    let mut input = Input(atoms.iter());
+    let (mut decoder, mut budget) = Decoder::new(host, &mut input, checkpoint, policy, 7)?;
+    let result = ready(Programs::read_snapshot(host, &mut budget, &mut decoder));
+    assert_eq!(budget.used(Resource::HostOperations), 0);
+    if result.is_err() {
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+    let programs = result?;
+    decoder.finish()?;
+    Ok((programs, budget))
+}
+
+fn module() -> Program<Vec<u8>> {
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let source = format!("/*{}🪶*/ export var x;", " ".repeat(1021));
+    let (mut builder, mut memory) = ready(Builder::with_sections(
+        &host,
+        &mut budget,
+        &source,
+        CompileOptions {
+            goal: Goal::Module,
+            strict: true,
+        },
+        Layout {
+            registers: 1,
+            constants: 1,
+            instructions: 1,
+        },
+        Sections {
+            functions: 0,
+            text_units: 1,
+            module_entries: 2,
+        },
+    ))
+    .unwrap();
+    builder.unit(u16::from(b'x')).unwrap();
+    let name = builder
+        .constant(Constant::String(Text { start: 0, len: 1 }))
+        .unwrap();
+    builder
+        .module_entry(ModuleEntry::Binding {
+            name,
+            kind: Declaration::Var,
+        })
+        .unwrap();
+    builder
+        .module_entry(ModuleEntry::Export {
+            local: name,
+            exported: name,
+        })
+        .unwrap();
+    builder
+        .emit(Instruction::Return { src: Register(0) })
+        .unwrap();
+    builder.finish(&host, &mut memory).unwrap()
+}
+
+/// Restored closure and module IDs, source spanning a UTF-8 chunk boundary,
+/// spare slots and later growth match uninterrupted execution.
+#[test]
+fn retained_snapshots() {
+    let host = Storage::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut programs = Programs::new();
+        let mut budget = Budget::new(&policy);
+        let (empty, checkpoint) = save(&programs, &budget);
+        let (restored, balance) = restore(&host, &empty, &checkpoint, &policy).unwrap();
+        assert!(restored.get(CodeId(0)).is_none());
+        assert_eq!(balance.used(Resource::MemoryBytes), 0);
+
+        let module = module();
+        for program in [&code(), &module, &code()] {
+            ready(programs.retain(&host, &mut budget, program)).unwrap();
+        }
+        let (atoms, saved) = save(&programs, &budget);
+        let (mut restored, mut balance) = restore(&host, &atoms, &saved, &policy).unwrap();
+        assert_eq!(save(&restored, &balance).0, atoms);
+        assert!(restored.valid_function(0, 0));
+        assert!(!restored.valid_function(1, 0));
+        let dependency = restored.get(CodeId(1)).unwrap();
+        assert_eq!(dependency.source(), module.source());
+        assert_eq!(
+            dependency.module_entry(ModuleEntryId(1)),
+            module.module_entry(ModuleEntryId(1))
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                ready(programs.retain(&host, &mut budget, &module)).unwrap(),
+                ready(restored.retain(&host, &mut balance, &module)).unwrap()
+            );
+            for &resource in Resource::ALL {
+                assert_eq!(budget.used(resource), balance.used(resource));
+            }
+        }
+    }
+}
+
+/// Truncation or an invalid table extent, version, selector, source, work
+/// count, function header or instruction releases all prior images.
+#[test]
+fn broken_snapshots() {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut programs = Programs::new();
+    let code = code();
+    for _ in 0..2 {
+        ready(programs.retain(&host, &mut budget, &code)).unwrap();
+    }
+    let (atoms, saved) = save(&programs, &budget);
+    let header = 3 + (atoms.len() - 3) / 2;
+    let work = u64::try_from(code.verify_work()).unwrap();
+    for (index, atom) in [
+        (1, Atom::U32(3)),
+        (1, Atom::U32(0)),
+        (2, Atom::U32(u32::MAX)),
+        (header, Atom::U32(u32::MAX)),
+        (header + 1, Atom::U8(255)),
+        (header + 2, Atom::U8(2)),
+        (header + 3, Atom::U64(u64::MAX)),
+        (header + 4, Atom::U32(0)),
+        (header + 6, Atom::U32(0)),
+        (header + 9, Atom::U32(1)),
+        (header + 10, Atom::U64(work - 1)),
+        (header + 10, Atom::U64(work + 1)),
+        (header + 11, Atom::U8(255)),
+        (header + 11 + code.source_len(), Atom::U8(255)),
+        (atoms.len() - 1, Atom::U8(255)),
+    ] {
+        let mut invalid = atoms.clone();
+        invalid[index] = atom;
+        assert!(
+            restore(&host, &invalid, &saved, &policy).is_err(),
+            "field {index}"
+        );
+    }
+    for end in 0..atoms.len() {
+        assert!(
+            restore(&host, &atoms[..end], &saved, &policy).is_err(),
+            "prefix {end}"
+        );
+    }
+}
+
+/// A tighter policy applies independently to every code image. Snapshot
+/// verification consumes its own bounded work and preserves spent fuel.
+#[test]
+fn snapshot_limits() {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut programs = Programs::new();
+    let code = code();
+    for _ in 0..2 {
+        ready(programs.retain(&host, &mut budget, &code)).unwrap();
+    }
+    let (atoms, saved) = save(&programs, &budget);
+    for (resource, limit) in [
+        (Resource::VerifyWork, code.verify_work()),
+        (Resource::BytecodeBytes, code.byte_len()),
+        (Resource::SourceBytes, code.source_len()),
+        (Resource::MemoryBytes, budget.used(Resource::MemoryBytes)),
+        (Resource::Fuel, budget.used(Resource::Fuel)),
+        (Resource::SnapshotBytes, saved.bytes()),
+        (
+            Resource::SnapshotWork,
+            atoms.len() + 2 * (1 + code.verify_work() + code.source_len()),
+        ),
+        (Resource::HostOperations, 1),
+    ] {
+        let mut policy = policy.clone();
+        for below in [0, limit - 1] {
+            policy.set(resource, Limit::Finite(below));
+            assert!(matches!(
+                restore(&host, &atoms, &saved, &policy),
+                Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource
+            ));
+        }
+        policy.set(resource, Limit::Finite(limit));
+        restore(&host, &atoms, &saved, &policy).unwrap();
+    }
+}
+
+/// Refusal, wrong capacity and dropped pending requests at every storage
+/// boundary release earlier images and allow retry with the same checkpoint.
+#[test]
+fn snapshot_storage_errors() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut programs = Programs::new();
+        for _ in 0..2 {
+            ready(programs.retain(&host, &mut budget, &code())).unwrap();
+        }
+        let (atoms, saved) = save(&programs, &budget);
+        for (cell, skip) in [(&host.slots, 0), (&host.code, 0), (&host.code, 1)] {
+            for mode in [Mode::Refuse, Mode::Short, Mode::Long] {
+                cell.set(mode);
+                host.skip_code.set(skip);
+                let result = restore(&host, &atoms, &saved, &policy);
+                if matches!(mode, Mode::Refuse) {
+                    assert!(matches!(result, Err(SnapshotError::Fault(Fault::Host(_)))));
+                } else {
+                    assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))));
+                }
+            }
+            cell.set(Mode::Pending);
+            host.skip_code.set(skip);
+            let mut input = Input(atoms.iter());
+            let (mut decoder, mut balance) =
+                Decoder::new(&host, &mut input, &saved, &policy, 7).unwrap();
+            {
+                let pending = pin!(Programs::read_snapshot(&host, &mut balance, &mut decoder));
+                assert!(
+                    pending
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            assert_eq!(balance.used(Resource::MemoryBytes), 0);
+            assert_eq!(balance.used(Resource::HostOperations), 0);
+            cell.set(Mode::Success);
+            restore(&host, &atoms, &saved, &policy).unwrap();
+        }
+    }
+}
+
+/// Cancellation at every poll through a multi-image restore returns a
+/// terminal host fault even when all quotas are disabled.
+#[test]
+fn cancelled_snapshot() {
+    let policy = Policy::permissive();
+    let host = Storage::default();
+    let mut budget = Budget::new(&policy);
+    let mut programs = Programs::new();
+    for _ in 0..3 {
+        ready(programs.retain(&host, &mut budget, &code())).unwrap();
+    }
+    let (atoms, saved) = save(&programs, &budget);
+    for poll in 0..1000 {
+        host.cancel_after.set(Some(poll));
+        let result = restore(&host, &atoms, &saved, &policy);
+        if result.is_ok() {
+            return;
+        }
+        assert!(matches!(
+            result,
+            Err(SnapshotError::Fault(Fault::Cancelled))
+        ));
+    }
+    panic!("never reached the commit point");
 }

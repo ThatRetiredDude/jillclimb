@@ -8,6 +8,7 @@ use core::mem;
 
 use bytecode::{CodeHost, FunctionId, Program};
 use policy::{Budget, Fault, Host, Reservation, Resource};
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 
 /// Return exclusively owned, initialized slots. Both slice views must expose
 /// the same stable storage. A pending request must release storage on drop.
@@ -128,6 +129,83 @@ impl<H: ProgramHost> Programs<H> {
         self.count = count;
         memory.keep();
         Ok(id)
+    }
+
+    /// Save in ID order, including capacity so subsequent growth has the
+    /// same cost. Spare slots never contribute executable data.
+    pub fn write_snapshot<W>(
+        &self,
+        encoder: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        W: Writer,
+    {
+        encoder.u32(self.count)?;
+        encoder.u32(u32::try_from(self.capacity).map_err(|_| Fault::Overflow)?)?;
+        for index in 0..self.count {
+            let program = self.get(CodeId(index)).ok_or(Fault::InvalidState)?;
+            program.write_snapshot(encoder)?;
+        }
+        Ok(())
+    }
+
+    /// Restore into private storage. The enclosing guard also owns every
+    /// previously verified image if a later one fails or suspends.
+    pub async fn read_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        decoder: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let count = decoder.u32()?;
+        let size = usize::try_from(count).map_err(|_| SnapshotError::Invalid)?;
+        let capacity = usize::try_from(decoder.u32()?).map_err(|_| SnapshotError::Invalid)?;
+        // Growth either fits exactly or doubles an earlier full table.
+        if capacity < size
+            || (capacity > size && (!capacity.is_multiple_of(2) || capacity >> 1 >= size))
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        if capacity == 0 {
+            budget.check(host)?;
+            return Ok(Self::new());
+        }
+        let bytes = capacity
+            .checked_mul(size_of::<ProgramSlot<H::BytecodeBuffer>>())
+            .ok_or(SnapshotError::Invalid)?;
+        decoder.require_memory(budget, bytes)?;
+        decoder.require_remaining(
+            size.checked_mul(size_of::<u32>())
+                .ok_or(SnapshotError::Invalid)?,
+        )?;
+        decoder.work(capacity)?;
+        let (mut slots, mut memory) = budget
+            .storage(host, capacity, || host.program_buffer(capacity))
+            .await?;
+        let buffer = slots.as_mut();
+        if buffer.len() != capacity {
+            return Err(Fault::Capacity.into());
+        }
+        let (occupied, spare) = buffer.split_at_mut_checked(size).ok_or(Fault::Capacity)?;
+        for slot in spare {
+            memory.check(host)?;
+            slot.0 = None;
+        }
+        for slot in occupied {
+            let (code, guard) = Program::read_snapshot(host, &mut memory, decoder).await?;
+            guard.keep();
+            memory.reclaim_storage(code.byte_len())?;
+            slot.0 = Some(code);
+        }
+        memory.check(host)?;
+        memory.keep();
+        Ok(Self {
+            slots: Some(slots),
+            count,
+            capacity,
+        })
     }
 }
 

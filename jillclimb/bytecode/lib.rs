@@ -8,6 +8,7 @@ use core::ops::Range;
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use records::Encoding;
 use sections::Image;
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use validation::verify;
 
 pub use records::{
@@ -46,19 +47,75 @@ impl<B: AsRef<[u8]>> Program<B> {
     where
         H: Host,
     {
-        budget.check(host)?;
-        for (resource, size) in [
-            (Resource::SourceBytes, self.source_len()),
-            (Resource::BytecodeBytes, self.byte_len()),
-            (Resource::VerifyWork, self.verify_work()),
-        ] {
-            if let Limit::Finite(limit) = budget.policy().limit(resource)
-                && size > limit
-            {
-                return Err(Fault::Exhausted(resource));
+        admit(host, budget, &self.image, self.verify_work())
+    }
+
+    /// Emit versioned, immutable code with its compilation goal and source.
+    pub fn write_snapshot<H, W>(
+        &self,
+        encoder: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        image_snapshot::write(
+            encoder,
+            BYTECODE_VERSION,
+            self.options,
+            &self.image,
+            self.buffer.as_ref(),
+        )
+    }
+
+    /// Reverify guest bytes before constructing executable code. The host
+    /// controls snapshot provenance. No host service is serialized here.
+    pub async fn read_snapshot<'a, H, R>(
+        host: &H,
+        budget: &'a mut Budget,
+        decoder: &mut Decoder<'_, H, R>,
+    ) -> Result<(Self, Reservation<'a>), SnapshotError<H::Error, R::Error>>
+    where
+        H: CodeHost<BytecodeBuffer = B>,
+        B: AsMut<[u8]>,
+        R: Reader,
+    {
+        let header = image_snapshot::Header::read(decoder, BYTECODE_VERSION)?;
+        admit(host, budget, &header.image, header.work)?;
+        let bytes = header.image.bytes;
+        decoder.require_memory(budget, bytes)?;
+        decoder.work(header.work)?;
+        decoder.work(header.image.source)?;
+        let (mut buffer, mut memory) = budget
+            .storage(host, bytes, || host.bytecode_buffer(bytes))
+            .await?;
+        let mut verification = header.read_payload(host, &mut memory, decoder, buffer.as_mut())?;
+        let options = header.options;
+        let mut image = header.image;
+        match verify_image(
+            host,
+            &mut verification,
+            &mut image,
+            buffer.as_ref(),
+            options,
+        ) {
+            Err(Fault::InvalidState | Fault::Exhausted(Resource::VerifyWork)) => {
+                return Err(SnapshotError::Invalid);
             }
+            result => result?,
         }
-        Ok(())
+        if image.work != header.work {
+            return Err(SnapshotError::Invalid);
+        }
+        memory.check(host)?;
+        Ok((
+            Self {
+                buffer,
+                image,
+                options,
+            },
+            memory,
+        ))
     }
 
     /// Uniform view for frames executing borrowed or realm-retained code.
@@ -248,13 +305,10 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         H: CodeHost<BytecodeBuffer = B>,
     {
         budget.check(host)?;
-        if layout.registers == 0 || sections.functions >= layout.instructions {
-            return Err(Fault::InvalidState);
-        }
-        if sections.module_entries != 0 && options.goal != Goal::Module {
-            return Err(Fault::InvalidState);
-        }
         let image = Image::new(source.len(), layout, sections).ok_or(Fault::Overflow)?;
+        if !image.valid_for(options.goal) {
+            return Err(Fault::InvalidState);
+        }
         budget.charge(host, Resource::BytecodeBytes, image.bytes)?;
         budget.charge(host, Resource::VerifyWork, image.work)?;
         let (mut buffer, mut budget) = budget
@@ -400,19 +454,57 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
             return Err(Fault::InvalidState);
         }
         let mut image = self.image;
-        let before = budget.used(Resource::VerifyWork);
-        verify(&image, host, budget, self.buffer.as_ref(), self.options)?;
-        let extra = budget
-            .used(Resource::VerifyWork)
-            .checked_sub(before)
-            .ok_or(Fault::InvalidState)?;
-        image.work = image.work.checked_add(extra).ok_or(Fault::Overflow)?;
+        verify_image(host, budget, &mut image, self.buffer.as_ref(), self.options)?;
         Ok(Program {
             image,
             buffer: self.buffer,
             options: self.options,
         })
     }
+}
+
+fn verify_image<H>(
+    host: &H,
+    budget: &mut Budget,
+    image: &mut Image,
+    bytes: &[u8],
+    options: CompileOptions,
+) -> Result<(), Fault<H::Error>>
+where
+    H: Host,
+{
+    let before = budget.used(Resource::VerifyWork);
+    verify(image, host, budget, bytes, options)?;
+    let extra = budget
+        .used(Resource::VerifyWork)
+        .checked_sub(before)
+        .ok_or(Fault::InvalidState)?;
+    image.work = image.work.checked_add(extra).ok_or(Fault::Overflow)?;
+    Ok(())
+}
+
+fn admit<H>(
+    host: &H,
+    budget: &mut Budget,
+    image: &Image,
+    work: usize,
+) -> Result<(), Fault<H::Error>>
+where
+    H: Host,
+{
+    budget.check(host)?;
+    for (resource, size) in [
+        (Resource::SourceBytes, image.source),
+        (Resource::BytecodeBytes, image.bytes),
+        (Resource::VerifyWork, work),
+    ] {
+        if let Limit::Finite(limit) = budget.policy().limit(resource)
+            && size > limit
+        {
+            return Err(Fault::Exhausted(resource));
+        }
+    }
+    Ok(())
 }
 
 fn copy_bytes<H>(

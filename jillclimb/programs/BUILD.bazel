@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/bytecode",
         "//jillclimb/policy",
+        "//jillclimb/snapshot",
     ],
 )
 
@@ -18,5 +19,6 @@ host_test(
         ":programs",
         "//jillclimb/bytecode",
         "//jillclimb/policy",
+        "//jillclimb/snapshot",
     ],
 )

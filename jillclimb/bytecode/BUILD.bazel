@@ -5,10 +5,12 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/bytecode/image_snapshot",
         "//jillclimb/bytecode/records",
         "//jillclimb/bytecode/sections",
         "//jillclimb/bytecode/validation",
         "//jillclimb/policy",
+        "//jillclimb/snapshot",
     ],
 )
 

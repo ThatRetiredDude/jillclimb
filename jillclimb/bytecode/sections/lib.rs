@@ -88,6 +88,13 @@ impl Image {
         })
     }
 
+    /// A program has a nonempty entry region and one region per function.
+    pub const fn valid_for(&self, goal: Goal) -> bool {
+        self.layout.registers != 0
+            && self.sections.functions < self.layout.instructions
+            && (self.sections.module_entries == 0 || matches!(goal, Goal::Module))
+    }
+
     pub fn text(&self, text: Text) -> Option<Range<usize>> {
         let end = text.start.checked_add(text.len)?;
         if end > self.sections.text_units {
