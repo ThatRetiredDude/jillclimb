@@ -884,7 +884,40 @@ pub struct Batch<'a, H: HeapHost> {
     floor: Option<usize>,
 }
 
-impl<H: HeapHost> Batch<'_, H> {
+impl<'a, H: HeapHost> Batch<'a, H> {
+    /// Stage new global properties in the same transaction as their names.
+    pub fn globals(self) -> Result<GlobalBatch<'a, H>, Fault<H::Error>> {
+        let id = self.intrinsic(Intrinsic::Global)?;
+        let global = self.object(id)?;
+        if self.floor.is_some()
+            || offset(id.index())? >= self.cursor.slots
+            || !matches!(global.kind, ObjectKind::Ordinary)
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(GlobalBatch {
+            batch: self,
+            id,
+            global,
+        })
+    }
+
+    /// Publish together with a trusted internal-slot transition such as
+    /// advancing the iterator that produced the newly allocated result.
+    pub fn commit_kind(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        kind: ObjectKind,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        self.heap.floor = self.floor;
+        self.heap.set_kind(id, kind)?;
+        self.commit();
+        Ok(())
+    }
+
     /// Publish together with a final write, for example an update of
     /// `RegExp.lastIndex`. Accessors and virtual properties require VM steps.
     pub fn commit_set(
@@ -941,6 +974,66 @@ impl<H: HeapHost> Drop for Batch<'_, H> {
     fn drop(&mut self) {
         self.heap.cursor = self.cursor;
         self.heap.floor = self.floor;
+    }
+}
+
+/// Global property additions share a private chain head until commit.
+/// Declarations must first check lexical conflicts outside this heap.
+#[must_use]
+pub struct GlobalBatch<'a, H: HeapHost> {
+    batch: Batch<'a, H>,
+    id: ObjectId,
+    global: Object,
+}
+
+impl<H: HeapHost> GlobalBatch<'_, H> {
+    /// Create only missing global `var` bindings, preserving existing
+    /// descriptors and avoiding inherited setters.
+    pub fn stage_global_var(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        name: StringId,
+    ) -> Result<bool, Fault<H::Error>> {
+        let key = PropertyKey::String(name);
+        if self.locate(host, budget, self.global, key)?.is_some() {
+            return Ok(true);
+        }
+        if !self.global.extensible {
+            return Ok(false);
+        }
+        let descriptor = Descriptor {
+            configurable: false,
+            ..Descriptor::data(Value::Undefined)
+        };
+        let property = Property {
+            owner: self.id,
+            key,
+            descriptor: Some(descriptor),
+            previous: self.global.last,
+        };
+        self.global.last = Some(self.batch.push(Entry::Property(property))?);
+        Ok(true)
+    }
+
+    pub fn commit(self) -> Result<(), Fault<H::Error>> {
+        self.batch.heap.floor = None;
+        self.batch.heap.object_mut(self.id)?.last = self.global.last;
+        self.batch.commit();
+        Ok(())
+    }
+}
+
+impl<H: HeapHost> Deref for GlobalBatch<'_, H> {
+    type Target = Heap<H>;
+    fn deref(&self) -> &Self::Target {
+        &self.batch
+    }
+}
+
+impl<H: HeapHost> DerefMut for GlobalBatch<'_, H> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.batch
     }
 }
 
@@ -1019,7 +1112,8 @@ impl Growth {
     }
 }
 
-fn copy<H, T>(
+/// Meter and copy a bounded prefix into pre-reserved, unpublished storage.
+pub fn copy<H, T>(
     host: &H,
     budget: &mut Budget,
     source: &[T],

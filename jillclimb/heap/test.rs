@@ -581,3 +581,105 @@ fn string_exotic_units() {
         assert!(!heap.delete(&host, &mut budget, wrapper, key).unwrap());
     }
 }
+
+/// New script globals are invisible on capacity failure, collapse duplicate
+/// declarations and never replace an existing non-writable own property.
+#[test]
+fn global_declarations() {
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    finish(heap.reserve(
+        &host,
+        &mut budget,
+        Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 3,
+        0,
+    ))
+    .unwrap();
+    heap.initialize_roots(&host, &mut budget).unwrap();
+    let global = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::Global, global).unwrap();
+    let x = heap.intern(&host, &mut budget, &[120]).unwrap();
+    let y = heap.intern(&host, &mut budget, &[121]).unwrap();
+    let z = heap.intern(&host, &mut budget, &[122]).unwrap();
+    let old = PropertyKey::String(x);
+    let new = PropertyKey::String(y);
+    assert!(
+        heap.define(&host, &mut budget, global, old, Partial::value(Value::Null))
+            .unwrap()
+    );
+    {
+        let mut batch = heap.batch().globals().unwrap();
+        assert!(batch.stage_global_var(&host, &mut budget, y).unwrap());
+        assert_eq!(
+            batch.stage_global_var(&host, &mut budget, z),
+            Err(Fault::Capacity)
+        );
+        assert!(
+            batch
+                .own(&host, &mut budget, global, new)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(heap.own(&host, &mut budget, global, new).unwrap().is_none());
+    let mut batch = heap.batch().globals().unwrap();
+    for name in [x, y, y] {
+        assert!(batch.stage_global_var(&host, &mut budget, name).unwrap());
+    }
+    batch.commit().unwrap();
+    let property = heap.own(&host, &mut budget, global, new).unwrap().unwrap();
+    assert!(!property.configurable && property.enumerable);
+    assert!(matches!(
+        property.kind,
+        Kind::Data {
+            value: Value::Undefined,
+            writable: true
+        }
+    ));
+    assert!(matches!(
+        heap.own(&host, &mut budget, global, old)
+            .unwrap()
+            .unwrap()
+            .kind,
+        Kind::Data {
+            value: Value::Null,
+            writable: false
+        }
+    ));
+    heap.prevent_extensions(&host, &mut budget, global).unwrap();
+    let mut batch = heap.batch().globals().unwrap();
+    assert!(batch.stage_global_var(&host, &mut budget, x).unwrap());
+    assert!(!batch.stage_global_var(&host, &mut budget, z).unwrap());
+}
+
+/// Cancellation before an iterator's final update rolls back its entire
+/// batch, including the fresh result, without advancing the iterator.
+#[test]
+fn cancelled_kind_change() {
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+    let string = heap.intern(&host, &mut budget, &[32]).unwrap();
+    let kind = ObjectKind::StringIterator { string, index: 0 };
+    let id = heap.create_object(&host, &mut budget, kind, None).unwrap();
+    let mut batch = heap.batch();
+    let result = batch
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    host.cancelled.set(true);
+    assert_eq!(
+        batch.commit_kind(
+            &host,
+            &mut budget,
+            id,
+            ObjectKind::StringIterator { string, index: 1 }
+        ),
+        Err(Fault::Cancelled)
+    );
+    assert_eq!(heap.kind(id), Ok(kind));
+    assert_eq!(heap.kind(result), Err(Fault::InvalidState));
+}
