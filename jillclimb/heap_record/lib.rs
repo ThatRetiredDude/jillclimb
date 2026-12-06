@@ -10,7 +10,8 @@ use date::Time;
 use disposal::{Action, Stack};
 use intrinsic::Builtin;
 use object_kind::{
-    ActiveIterator, ArrayIteration, GeneratorState, JointIterator, JointKind, ObjectKind, ProxyKind, ProxySlots, ZipMode,
+    ActiveIterator, ArrayIteration, GeneratorState, JointIterator, JointKind, ObjectKind,
+    ProxyKind, ProxySlots, ZipMode,
 };
 use policy::{Fault, Host};
 use private_element::PrivateElement;

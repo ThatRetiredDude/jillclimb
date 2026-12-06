@@ -25,7 +25,8 @@ pub use heap_record::{ClassField, JointItem};
 pub use heap_storage::copy;
 pub use namespace::{PropertyRead, Target as NamespaceTarget};
 pub use object_kind::{
-    ActiveIterator, ArrayIteration, GeneratorState, JointIterator, JointKind, ObjectKind, ProxyKind, ProxySlots, ZipMode,
+    ActiveIterator, ArrayIteration, GeneratorState, JointIterator, JointKind, ObjectKind,
+    ProxyKind, ProxySlots, ZipMode,
 };
 pub use private_element::{PrivateElement, PrivateSet};
 
@@ -3443,29 +3444,7 @@ impl<H: HeapHost> Heap<H> {
                 }
                 self.object(iterator)?;
             }
-            ObjectKind::JointIterator(joint) => {
-                if let JointKind::Concat(Some(active)) = joint.kind {
-                    // The active iterator and next method may have been
-                    // created lazily, after all immutable input slots.
-                    self.object(active.iterator)?;
-                    let next = active.next.ok_or(SnapshotError::Invalid)?;
-                    if !self.kind(next)?.is_callable() {
-                        return Err(SnapshotError::Invalid);
-                    }
-                } else if joint.state == GeneratorState::SuspendedYield {
-                    let mut live = false;
-                    for i in 0..joint.count {
-                        input.work(1)?;
-                        if !self.joint_item(ObjectId::new(index), i)?.done {
-                            live = true;
-                            break;
-                        }
-                    }
-                    if !live {
-                        return Err(SnapshotError::Invalid);
-                    }
-                }
-            }
+            ObjectKind::JointIterator(joint) => return self.check_joint_iterator(input, index, joint),
             ObjectKind::BoundFunction { target, .. } => {
                 if target.index() >= index || !self.kind(target)?.is_callable() {
                     return Err(SnapshotError::Invalid);
@@ -3510,16 +3489,7 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::String(id) => {
                 self.string(id)?;
             }
-            ObjectKind::Locale(id) => {
-                let text = self.string(id)?;
-                match canonical_tag::is_canonical(text, || input.work(1)) {
-                    Ok(true) => {}
-                    Ok(false) => return Err(SnapshotError::Invalid),
-                    Err(canonical_tag::Error::Step(error)) => return Err(error),
-                    Err(canonical_tag::Error::Overflow) => return Err(Fault::Overflow.into()),
-                    Err(canonical_tag::Error::Capacity) => return Err(Fault::Capacity.into()),
-                }
-            }
+            ObjectKind::Locale(id) => return self.check_locale(input, id),
             ObjectKind::DateTimeFormat {
                 locale,
                 options,
@@ -3578,22 +3548,7 @@ impl<H: HeapHost> Heap<H> {
                 }
                 self.string(text)?;
             }
-            ObjectKind::SegmentIterator { segments, index } => {
-                let ObjectKind::Segments {
-                    segmenter,
-                    input: text,
-                } = self.kind(segments)?
-                else {
-                    return Err(SnapshotError::Invalid);
-                };
-                let ObjectKind::Segmenter { granularity, .. } = self.kind(segmenter)? else {
-                    return Err(SnapshotError::Invalid);
-                };
-                let kind =
-                    Granularity::parse(self.string(granularity)?).ok_or(SnapshotError::Invalid)?;
-                Segments::at_boundary(kind, self.string(text)?, index, || input.work(1))?
-                    .ok_or(SnapshotError::Invalid)?;
-            }
+            ObjectKind::SegmentIterator { segments, index } => return self.check_segment_iterator(input, segments, index),
             ObjectKind::Function {
                 home: Some(home), ..
             } => {
@@ -3648,6 +3603,85 @@ impl<H: HeapHost> Heap<H> {
                 return Err(SnapshotError::Invalid);
             }
         }
+        Ok(())
+    }
+
+    fn check_joint_iterator<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        index: u32, joint: JointIterator,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+                if let JointKind::Concat(Some(active)) = joint.kind {
+                    // The active iterator and next method may have been
+                    // created lazily, after all immutable input slots.
+                    self.object(active.iterator)?;
+                    let next = active.next.ok_or(SnapshotError::Invalid)?;
+                    if !self.kind(next)?.is_callable() {
+                        return Err(SnapshotError::Invalid);
+                    }
+                } else if joint.state == GeneratorState::SuspendedYield {
+                    let mut live = false;
+                    for i in 0..joint.count {
+                        input.work(1)?;
+                        if !self.joint_item(ObjectId::new(index), i)?.done {
+                            live = true;
+                            break;
+                        }
+                    }
+                    if !live {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
+
+        Ok(())
+    }
+
+    fn check_segment_iterator<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        segments: ObjectId, index: usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+                let ObjectKind::Segments {
+                    segmenter,
+                    input: text,
+                } = self.kind(segments)?
+                else {
+                    return Err(SnapshotError::Invalid);
+                };
+                let ObjectKind::Segmenter { granularity, .. } = self.kind(segmenter)? else {
+                    return Err(SnapshotError::Invalid);
+                };
+                let kind =
+                    Granularity::parse(self.string(granularity)?).ok_or(SnapshotError::Invalid)?;
+                Segments::at_boundary(kind, self.string(text)?, index, || input.work(1))?
+                    .ok_or(SnapshotError::Invalid)?;
+
+        Ok(())
+    }
+
+    fn check_locale<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        id: StringId,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+                let text = self.string(id)?;
+                match canonical_tag::is_canonical(text, || input.work(1)) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(SnapshotError::Invalid),
+                    Err(canonical_tag::Error::Step(error)) => return Err(error),
+                    Err(canonical_tag::Error::Overflow) => return Err(Fault::Overflow.into()),
+                    Err(canonical_tag::Error::Capacity) => return Err(Fault::Capacity.into()),
+                }
+
         Ok(())
     }
 
