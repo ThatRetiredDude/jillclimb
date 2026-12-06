@@ -188,3 +188,47 @@ fn discarded_registry_lookup() {
         trace === 'string!'";
     assert_eq!(eval(&realm, source), Value::Boolean(true));
 }
+
+/// A symbol's description does not determine its registry membership or
+/// eligibility as a weak key, even when it names a well-known symbol.
+#[test]
+fn restored_registry_membership() {
+    let policy = Policy::default();
+    let original = Realm::new(&Local, &policy);
+    eval(
+        &original,
+        "
+        const absent = Symbol(), empty = Symbol(''), blank = Symbol.for('');
+        const known = Symbol.iterator, local = Symbol(known.description);
+        const registered = Symbol.for(known.description);
+        const weak = new WeakMap([[known, absent], [local, empty]]);
+        ",
+    );
+    let check = "
+        let rejected = false;
+        try { weak.set(registered, blank); }
+        catch (e) { rejected = e instanceof TypeError; }
+        rejected && !weak.has(registered) && known === Symbol.iterator
+            && local.description === known.description
+            && Symbol.keyFor(known) === undefined && Symbol.keyFor(local) === undefined
+            && Symbol.keyFor(registered) === known.description
+            && registered === Symbol.for(local.description)
+            && weak.get(known) === absent && absent.description === undefined
+            && weak.get(local) === empty && empty.description === ''
+            && Symbol.keyFor(empty) === undefined && Symbol.keyFor(blank) === ''
+            && blank === Symbol.for(empty.description)
+    ";
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let mut out = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut out).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut out.input(),
+        ))
+        .unwrap();
+        assert_eq!(eval(&restored, check), Value::Boolean(true));
+    }
+    assert_eq!(eval(&original, check), Value::Boolean(true));
+}
