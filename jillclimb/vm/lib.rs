@@ -9,6 +9,7 @@ use core::pin::pin;
 
 use bigint_store::{BigIntHost, BigInts};
 use bootstrap::Pristine;
+use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
 use bytecode::{FunctionId, FunctionKind, Goal, Instruction, Program, Register};
 use call::{BuiltinStep, Call, ErrorKind};
@@ -43,6 +44,7 @@ pub trait Runtime:
     + ProgramHost
     + JobHost
     + BigIntHost
+    + BufferHost
 {
     type Lock<T>: Lock<T>;
 }
@@ -115,10 +117,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
             programs,
             jobs,
             integers,
+            buffers,
             suspensions,
         } = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
         // TODO(anp) Verify parked generator sites and ownership during restore.
         if suspensions.capacity() != 0 {
+            return Err(Fault::Unsupported.into());
+        }
+        // TODO(anp) Admit buffers once all external view links are verified.
+        if buffers.count() != 0 {
             return Err(Fault::Unsupported.into());
         }
         let mut out = Encoder::new(self.host, writer, budget, SNAPSHOT_VERSION)?;
@@ -411,6 +418,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             programs: &mut state.programs,
             jobs: &mut state.jobs,
             integers: &mut state.integers,
+            buffers: &mut state.buffers,
         };
         let root = if let Entry::Script(program) = entry {
             Some(program)
@@ -650,6 +658,7 @@ struct State<H: Runtime> {
     jobs: Jobs<H>,
     suspensions: Suspensions<H, Activation>,
     integers: BigInts<H>,
+    buffers: Buffers<H>,
 }
 
 impl<H: Runtime> State<H> {
@@ -662,6 +671,7 @@ impl<H: Runtime> State<H> {
             jobs: Jobs::new(),
             suspensions: Suspensions::new(),
             integers: BigInts::new(),
+            buffers: Buffers::new(),
         }
     }
 
@@ -806,6 +816,7 @@ struct Stores<'a, H: Runtime> {
     programs: &'a mut Programs<H>,
     jobs: &'a mut Jobs<H>,
     integers: &'a mut BigInts<H>,
+    buffers: &'a mut Buffers<H>,
 }
 
 impl<H: Runtime> Stores<'_, H> {
@@ -854,6 +865,7 @@ impl<H: Runtime> Stores<'_, H> {
             programs: self.programs,
             jobs: self.jobs,
             integers: self.integers,
+            buffers: self.buffers,
         })
     }
 }

@@ -6,6 +6,7 @@
 use core::pin::pin;
 
 use bigint_store::{BigIntHost, BigInts};
+use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
 use bytecode::{FunctionId, Register};
 use call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
@@ -84,7 +85,7 @@ pub enum Flow {
 
 pub struct Calls<'a, H>
 where
-    H: BuiltinHost + EnvironmentHost + ProgramHost + JobHost + BigIntHost,
+    H: BuiltinHost + EnvironmentHost + ProgramHost + JobHost + BigIntHost + BufferHost,
 {
     pub host: &'a H,
     pub heap: &'a mut Heap<H>,
@@ -92,6 +93,7 @@ where
     pub programs: &'a Programs<H>,
     pub jobs: &'a mut Jobs<H>,
     pub integers: &'a mut BigInts<H>,
+    pub buffers: &'a mut Buffers<H>,
 }
 
 impl<H> Calls<'_, H>
@@ -102,8 +104,41 @@ where
         + ProgramHost
         + JobHost
         + FrameHost<Activation>
-        + BigIntHost,
+        + BigIntHost
+        + BufferHost,
 {
+    async fn buffer(
+        &mut self,
+        budget: &mut Budget,
+        method: Builtin,
+        call: Call<'_>,
+    ) -> Result<BuiltinStep, Fault<H::Error>> {
+        if matches!(
+            method,
+            Builtin::ArrayBuffer(_) | Builtin::SharedArrayBuffer(_)
+        ) {
+            return pin!(buffer_builtin::call(
+                self.host,
+                budget,
+                self.heap,
+                self.buffers,
+                method,
+                call
+            ))
+            .await;
+        }
+        pin!(view_builtin::call(
+            self.host,
+            budget,
+            self.heap,
+            self.buffers,
+            self.integers,
+            method,
+            call
+        ))
+        .await
+    }
+
     pub async fn start(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
@@ -263,6 +298,14 @@ where
             ))
             .await?
             .map_resume(Resume::BigInt)
+        } else if let ObjectKind::Builtin(
+            method @ (Builtin::ArrayBuffer(_)
+            | Builtin::SharedArrayBuffer(_)
+            | Builtin::DataView(_)
+            | Builtin::TypedArray(_)),
+        ) = kind
+        {
+            CallStep::Complete(pin!(self.buffer(view.budget, method, call)).await?)
         } else if let ObjectKind::Builtin(builtin) = kind {
             pin!(builtin::begin(host, view.budget, self.heap, builtin, call))
                 .await?

@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/bigint_store",
         "//jillclimb/bootstrap",
+        "//jillclimb/buffers",
         "//jillclimb/builtin",
         "//jillclimb/bytecode",
         "//jillclimb/call",
@@ -38,6 +39,16 @@ interpreter_library(
 host_test(
     name = "bigint_test",
     src = "bigint_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
+
+host_test(
+    name = "view_test",
+    size = "small",
+    src = "view_test.rs",
     deps = [
         "//conformance/host",
         "//jillclimb",

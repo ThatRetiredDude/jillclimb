@@ -10,6 +10,7 @@ use parser::ParseError;
 
 pub use bigint_store::BigIntHost;
 pub use bootstrap::Pristine;
+pub use buffers::{BufferHost, BufferSlot};
 pub use builtin::{JsonHost, JsonRecord, MatchFrame, MatchHost};
 pub use bytecode;
 pub use bytecode::{CodeHost, CompileOptions, Goal, Program, VerificationSlot};

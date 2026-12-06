@@ -7,6 +7,8 @@ interpreter_library(
     deps = [
         "//jillclimb/bigint_builtin",
         "//jillclimb/bigint_store",
+        "//jillclimb/buffer_builtin",
+        "//jillclimb/buffers",
         "//jillclimb/builtin",
         "//jillclimb/builtin_work",
         "//jillclimb/bytecode",
@@ -26,6 +28,7 @@ interpreter_library(
         "//jillclimb/programs",
         "//jillclimb/promise_builtin",
         "//jillclimb/value",
+        "//jillclimb/view_builtin",
         "//jillclimb/vm_forward",
     ],
 )
