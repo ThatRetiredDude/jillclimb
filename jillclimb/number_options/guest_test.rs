@@ -139,6 +139,68 @@ fn locale_string() {
     );
 }
 
+/// A boxed integer keeps its exact value across option hooks.
+/// Prototype inheritance alone does not confer the `BigInt` brand.
+#[test]
+fn integer_locale_string() {
+    expect_true(
+        r"
+        var boxed = Object(9007199254740993n), log = '';
+        var locales = [{toString: function() {log += 'a'; return 'en';}}];
+        var opts = {get useGrouping(){log += 'b'; return false;}};
+        boxed.valueOf = function() {throw 1;};
+        BigInt.prototype.toString = function() {throw 2;};
+        Intl.NumberFormat = function() {throw 3;};
+        var fake = Object.create(boxed), kind;
+        try {fake.toLocaleString(locales, opts);} catch (err) {kind = err;}
+        kind instanceof TypeError && log === '' &&
+            boxed.toLocaleString(locales, opts) === '9007199254740993' &&
+            log === 'ab' && (-12345n).toLocaleString() === '-12,345';
+    ",
+    );
+}
+
+/// An exact integer multiple of the rounding increment keeps every
+/// digit even beyond 34 decimal places after scaling by a hundred.
+#[test]
+fn integer_percent_grid() {
+    expect_true(
+        r"
+        var digits = '6'.repeat(34);
+        var value = BigInt(digits);
+        var opts = {
+            style: 'percent', minimumFractionDigits: 4, maximumFractionDigits: 4,
+            roundingIncrement: 5000, roundingMode: 'halfTrunc', useGrouping: false
+        };
+        var fmt = Intl.NumberFormat('en', opts), show = fmt.format;
+        var expected = digits + '00.0000%';
+        show(value) === expected && value.toLocaleString('en', opts) === expected &&
+            show(-value) === '-' + expected && show({valueOf(){return value;}}) === expected;
+    ",
+    );
+}
+
+/// Integers preserve magnitudes beyond Number overflow. Text and parts
+/// handle mixed ranges, formatting aliases and supplementary digits.
+#[test]
+fn integer_ranges() {
+    expect_true(
+        r"
+        var digits = '9'.repeat(513), value = BigInt(digits);
+        var fmt = Intl.NumberFormat('en', {useGrouping: false}), log = '';
+        var start = {valueOf(){log += 'a'; return value;}};
+        var end = {valueOf(){log += 'b'; return 3.125;}};
+        var parts = fmt.formatRangeToParts(start, end);
+        var bold = Intl.NumberFormat('en-u-nu-mathbold', {useGrouping: false});
+        log === 'ab' && parts[0].value === digits && parts[0].source === 'startRange' &&
+            parts[1].source === 'shared' && parts[4].source === 'endRange' &&
+            parts[4].value === '125' && fmt.format(digits) === '∞' &&
+            fmt.format(value) === digits && bold.formatToParts(value)[0].value === '𝟗'.repeat(513) &&
+            fmt.formatRange('9007199254740993', 9007199254740993n) === '~9007199254740993';
+    ",
+    );
+}
+
 /// Receiver validation takes precedence over locale access. For a valid
 /// receiver, even NaN, locale and option exceptions remain observable.
 #[test]

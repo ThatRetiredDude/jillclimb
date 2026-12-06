@@ -2,6 +2,7 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use bigint_store::BigInts;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
@@ -13,13 +14,18 @@ use value::{ObjectId, PropertyKey, Value};
 struct Realm {
     budget: Budget,
     heap: Heap<Local>,
+    integers: BigInts<Local>,
 }
 
 impl Realm {
     fn new() -> Self {
         let mut budget = Budget::new(&Policy::default());
         let heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
-        Self { budget, heap }
+        Self {
+            budget,
+            heap,
+            integers: BigInts::new(),
+        }
     }
 
     fn text(&mut self, text: &str) -> Value {
@@ -87,6 +93,7 @@ impl Realm {
                 &Local,
                 &mut self.budget,
                 &mut self.heap,
+                &self.integers,
                 method,
                 call,
             ))
@@ -123,6 +130,7 @@ impl Realm {
                 &Local,
                 &mut self.budget,
                 &mut self.heap,
+                &self.integers,
                 id(formatter),
                 call,
             ))
@@ -183,6 +191,7 @@ fn derived_prototype() {
             &Local,
             &mut js.budget,
             &mut js.heap,
+            &js.integers,
             Method::Constructor,
             call,
         ))
@@ -204,6 +213,7 @@ fn derived_prototype() {
                     &Local,
                     &mut js.budget,
                     &mut js.heap,
+                    &js.integers,
                     resume,
                     call,
                     reply,

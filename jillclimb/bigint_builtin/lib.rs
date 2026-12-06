@@ -155,7 +155,8 @@ where
                 return Ok(CallStep::Complete(BuiltinStep::Return(Value::BigInt(id))));
             }
             if method == BigIntMethod::ToLocaleString {
-                // TODO(anp) use Intl.NumberFormat for explicit locales and options.
+                // The VM routes locale methods through numeric_call.
+                // Direct callers can request the English default here.
                 if !matches!(first, Value::Undefined) || !matches!(call.arg(1), Value::Undefined) {
                     return Err(Fault::Unsupported);
                 }
@@ -345,7 +346,8 @@ where
 
 /// `ThisBigIntValue` inspects only the internal slot, without calling
 /// conversion methods or following the receiver's prototype chain.
-fn receiver<H>(heap: &Heap<H>, value: Value) -> Result<Option<BigIntId>, Fault<H::Error>>
+/// Extract a primitive or boxed integer before locale option getters run.
+pub fn receiver<H>(heap: &Heap<H>, value: Value) -> Result<Option<BigIntId>, Fault<H::Error>>
 where
     H: HeapHost,
 {

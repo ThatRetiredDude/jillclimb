@@ -59,7 +59,7 @@ fn restored_bound_function() {
         });
         var display = fmt.format;
         var date = Intl.DateTimeFormat('en', {timeZone: 'UTC'});
-        var saved = {f: display, g: date.format};
+        var saved = {f: display, g: date.format, x: Object(12345n)};
     ",
         CompileOptions::default(),
         &policy,
@@ -71,6 +71,7 @@ fn restored_bound_function() {
         display === saved.f && display === fmt.format &&
             saved.g !== display && saved.g === date.format && saved.g(0) === '1/1/1970' &&
             fmt.resolvedOptions().locale === 'en-u-nu-mathbold' &&
+            saved.f(saved.x) === '𝟏𝟐,𝟑𝟒𝟓.𝟎𝟎' &&
             saved.f('1234.325') === '𝟏,𝟐𝟑𝟒.𝟑𝟐';
     ",
         CompileOptions::default(),

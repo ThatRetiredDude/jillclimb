@@ -27,6 +27,7 @@ host_test(
     name = "number_format_builtin_test",
     src = "test.rs",
     deps = [
+        "//jillclimb/bigint_store",
         "//jillclimb/bootstrap",
         "//jillclimb/call",
         "//jillclimb/heap",

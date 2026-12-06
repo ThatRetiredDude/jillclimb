@@ -70,14 +70,24 @@ where
 {
     let mut output = Err(Fault::InvalidState);
     match method {
-        Method::Number(NumberMethod::ToLocaleString) => {
-            let Some(number) = number_builtin::this_number_value(heap, call.receiver)? else {
-                return Ok(TYPE_ERROR);
+        Method::Number(NumberMethod::ToLocaleString)
+        | Method::BigInt(BigIntMethod::ToLocaleString) => {
+            let value = if matches!(method, Method::Number(_)) {
+                let Some(number) = number_builtin::this_number_value(heap, call.receiver)? else {
+                    return Ok(TYPE_ERROR);
+                };
+                Value::Number(number)
+            } else {
+                let Some(integer) = bigint_builtin::receiver(heap, call.receiver)? else {
+                    return Ok(TYPE_ERROR);
+                };
+                integers.get(integer)?;
+                Value::BigInt(integer)
             };
             invoke!(
                 output,
                 Format,
-                number_format_call::locale(host, budget, heap, Value::Number(number), call)
+                number_format_call::locale(host, budget, heap, integers, value, call)
             );
         }
         Method::Number(method) => invoke!(
@@ -93,12 +103,12 @@ where
         Method::Format(method) => invoke!(
             output,
             Format,
-            number_format_call::begin(host, budget, heap, method, call)
+            number_format_call::begin(host, budget, heap, integers, method, call)
         ),
         Method::Bound(formatter) => invoke!(
             output,
             Format,
-            number_format_call::invoke(host, budget, heap, formatter, call)
+            number_format_call::invoke(host, budget, heap, integers, formatter, call)
         ),
     }
     output
@@ -132,7 +142,7 @@ where
         Resume::Format(next) => invoke!(
             output,
             Format,
-            number_format_call::resume(host, budget, heap, next, call, result)
+            number_format_call::resume(host, budget, heap, integers, next, call, result)
         ),
     }
     output

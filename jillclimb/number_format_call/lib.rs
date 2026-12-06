@@ -4,10 +4,11 @@
 
 use core::pin::pin;
 
+use bigint_store::{BigIntHost, BigInts};
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, NumberFormatMethod};
-use number_format_builtin::Output;
+use number_format_builtin::{Output, Values};
 use number_style::Options;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
@@ -46,10 +47,11 @@ impl Display {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
+        integers: &BigInts<H>,
         start: Value,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost,
+        H: HeapHost + BigIntHost,
     {
         // Both range arguments are required before either conversion begins.
         if let Endpoint::Start(last) = self.endpoint
@@ -58,7 +60,7 @@ impl Display {
             return Ok(TYPE_ERROR);
         }
         let step = pin!(primitive::begin(host, budget, heap, start, Hint::Number)).await?;
-        pin!(self.advance(host, budget, heap, step)).await
+        pin!(self.advance(host, budget, heap, integers, step)).await
     }
 
     async fn advance<H>(
@@ -66,10 +68,11 @@ impl Display {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
+        integers: &BigInts<H>,
         mut step: CallStep<primitive::Resume>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost,
+        H: HeapHost + BigIntHost,
     {
         loop {
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
@@ -80,22 +83,22 @@ impl Display {
             }
             // A first NaN still requires the second conversion. Preserve
             // original decimal strings through both conversions.
-            let (first, last) = match self.endpoint {
-                Endpoint::Single => (value, None),
+            let values = match self.endpoint {
+                Endpoint::Single => Values::Single(value),
                 Endpoint::Start(last) => {
                     self.endpoint = Endpoint::End(value);
                     step = pin!(primitive::begin(host, budget, heap, last, Hint::Number)).await?;
                     continue;
                 }
-                Endpoint::End(first) => (first, Some(value)),
+                Endpoint::End(first) => Values::Range(first, value),
             };
-            let outcome = pin!(number_format_builtin::format(
+            let outcome = pin!(number_format_builtin::format_with_integers(
                 host,
                 budget,
                 heap,
+                integers,
                 self.options,
-                first,
-                last,
+                values,
                 self.output
             ))
             .await?;
@@ -116,11 +119,12 @@ pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    integers: &BigInts<H>,
     method: NumberFormatMethod,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BigIntHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
     if method == NumberFormatMethod::Constructor {
@@ -140,6 +144,7 @@ where
                     host,
                     budget,
                     heap,
+                    integers,
                     Purpose::Construct(prototype),
                     call
                 ))
@@ -202,7 +207,7 @@ where
         output,
         endpoint,
     };
-    pin!(display.begin(host, budget, heap, call.arg(0))).await
+    pin!(display.begin(host, budget, heap, integers, call.arg(0))).await
 }
 
 /// A validated receiver uses the intrinsic formatter even if a script
@@ -211,11 +216,12 @@ pub async fn locale<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    integers: &BigInts<H>,
     value: Value,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BigIntHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
     if call.new_target.is_some() {
@@ -225,6 +231,7 @@ where
         host,
         budget,
         heap,
+        integers,
         Purpose::LocaleString(value),
         call
     ))
@@ -236,11 +243,12 @@ pub async fn invoke<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    integers: &BigInts<H>,
     formatter: ObjectId,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BigIntHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
     if call.new_target.is_some() {
@@ -254,19 +262,20 @@ where
         output: Output::Text,
         endpoint: Endpoint::Single,
     };
-    pin!(display.begin(host, budget, heap, call.arg(0))).await
+    pin!(display.begin(host, budget, heap, integers, call.arg(0))).await
 }
 
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    integers: &BigInts<H>,
     state: Resume,
     call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BigIntHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
     let value = match result {
@@ -281,6 +290,7 @@ where
                 host,
                 budget,
                 heap,
+                integers,
                 Purpose::Construct(prototype),
                 call
             ))
@@ -288,11 +298,11 @@ where
         }
         Next::Options(purpose, next) => {
             let step = pin!(number_options::resume(host, budget, heap, next, Ok(value))).await?;
-            pin!(configured(host, budget, heap, purpose, step)).await
+            pin!(configured(host, budget, heap, integers, purpose, step)).await
         }
         Next::Convert(display, next) => {
             let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
-            pin!(display.advance(host, budget, heap, step)).await
+            pin!(display.advance(host, budget, heap, integers, step)).await
         }
     }
 }
@@ -301,11 +311,12 @@ async fn configure<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    integers: &BigInts<H>,
     purpose: Purpose,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BigIntHost,
 {
     let step = pin!(number_options::begin(
         host,
@@ -315,18 +326,19 @@ where
         call.arg(1)
     ))
     .await?;
-    pin!(configured(host, budget, heap, purpose, step)).await
+    pin!(configured(host, budget, heap, integers, purpose, step)).await
 }
 
 async fn configured<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    integers: &BigInts<H>,
     purpose: Purpose,
     step: number_options::Step,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BigIntHost,
 {
     let resolved = match step {
         number_options::Step::Ready(resolved) => resolved,
@@ -342,13 +354,13 @@ where
             .await?
         }
         Purpose::LocaleString(value) => {
-            pin!(number_format_builtin::format(
+            pin!(number_format_builtin::format_with_integers(
                 host,
                 budget,
                 heap,
+                integers,
                 resolved.options,
-                value,
-                None,
+                Values::Single(value),
                 Output::Text
             ))
             .await?
