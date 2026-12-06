@@ -182,3 +182,26 @@ fn positional_output() {
         b"-Infinity"
     );
 }
+
+/// The rounding interval for 2^67 extends 8192 below and 16384 above.
+/// On the 27^3 grid the nearer candidate misses by 9326 below, while
+/// the one 10357 above rounds back. No multiple of 27^4 rounds back.
+#[test]
+fn asymmetric_integer_interval() {
+    let mut bytes = [0; 15];
+    assert_eq!(
+        radix(2_f64.powi(67), 27, &mut bytes).unwrap(),
+        b"19b5f5f5fpid000"
+    );
+    assert_eq!(
+        decimal(-2_f64.powi(896)).unwrap().as_bytes(),
+        b"-5.282945311356653e+269"
+    );
+}
+
+/// Both nearest coefficients for 1.5 in base 27 round back at 12 digits.
+/// The even coefficient ends in the odd digit d.
+#[test]
+fn odd_radix_tie_uses_whole_coefficient() {
+    assert_eq!(radix(1.5, 27, &mut [0; 13]).unwrap(), b"1.ddddddddddd");
+}
