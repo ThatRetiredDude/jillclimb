@@ -100,7 +100,7 @@ where
         let mut frame = budget.reserve(host, Resource::Frames, 1)?;
         pin!(self.insert(host, &mut frame, saved, Resource::SnapshotWork)).await?;
         frame.keep();
-        Ok(())
+        budget.check(host)
     }
 
     /// Move the active frame into this table, preserving its live charge.
@@ -110,7 +110,7 @@ where
         stack: &mut Stack<'_, H, C>,
         owner: ObjectId,
     ) -> Result<C, Fault<H::Error>> {
-        pin!(stack.park(async |budget, context, arguments, registers| {
+        let context = pin!(stack.park(async |budget, context, arguments, registers| {
             let image = Saved {
                 owner,
                 context,
@@ -119,11 +119,16 @@ where
             };
             pin!(self.insert(host, budget, image, Resource::Fuel)).await
         }))
-        .await
+        .await?;
+        // Retiring host storage can cancel after a move has committed.
+        // Finish transferring the charge before reporting terminal failure.
+        stack.budget().check(host)?;
+        Ok(context)
     }
 
-    /// Transfer the charge back to a new stack window. A failed or dropped
-    /// request leaves the parked data and the previous caller intact.
+    /// Move the charge into a stack window. A refused or dropped reservation
+    /// preserves the parked frame. Cancellation during retirement is terminal
+    /// and the new window owns the transferred charge until stack cleanup.
     pub async fn resume(
         &mut self,
         host: &H,
@@ -149,7 +154,8 @@ where
                 self.remove(host, budget, owner, index, Some((values, refund)))
             }
         ))
-        .await
+        .await?;
+        stack.budget().check(host)
     }
 
     /// An abrupt completion of a not-yet-started generator skips its body.
@@ -163,7 +169,8 @@ where
             .find(host, budget, owner, Resource::Fuel)?
             .ok_or(Fault::InvalidState)?;
         self.remove(host, budget, owner, index, None)?;
-        budget.release(Resource::Frames, 1)
+        budget.release(Resource::Frames, 1)?;
+        budget.check(host)
     }
 
     fn live(&self) -> Option<&[Slot<C, H::Registers>]> {

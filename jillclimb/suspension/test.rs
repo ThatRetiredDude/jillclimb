@@ -100,6 +100,7 @@ struct State {
     live: Cell<usize>,
     views: Cell<usize>,
     cancel_at: Cell<usize>,
+    cancel_on_drop: Cell<bool>,
     cancelled: Cell<bool>,
 }
 impl State {
@@ -131,6 +132,9 @@ impl<T> AsMut<[T]> for Buffer<T> {
 }
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
+        if self.state.cancel_on_drop.replace(false) {
+            self.state.cancelled.set(true);
+        }
         self.state
             .live
             .set(self.state.live.get() - std::mem::size_of_val(self.data.as_slice()));
@@ -831,6 +835,42 @@ fn verification_uses_original_budget_and_links_only_to_prior_entries() {
                 assert_eq!(budget.used(Resource::Frames), 0);
                 assert_eq!(host.state.live.get(), 0);
             }
+        }
+    }
+}
+
+/// Cancellation raised by a host destructor must be terminal even when
+/// it arrives during retirement after the frame transfer already committed.
+#[test]
+fn retired_suspension_storage_latches_cancellation() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for action in 0..4 {
+            let host = Storage::default();
+            let mut budget = Budget::new(&policy);
+            let mut table = Suspensions::new();
+            run(table.restore(&host, &mut budget, image(FIRST))).unwrap();
+            let mut stack = Stack::new(&mut budget);
+            run(stack.push(&host, 31, 1, NONE)).unwrap();
+            host.state.cancel_on_drop.set(true);
+            let result = match action {
+                0 => run(table.restore(&host, stack.budget(), image(SECOND))),
+                1 => run(table.suspend(&host, &mut stack, SECOND)).map(|_| ()),
+                2 => run(table.resume(&host, &mut stack, FIRST)),
+                _ => table.discard(&host, stack.budget(), FIRST),
+            };
+            assert!(host.state.cancelled.replace(false));
+            assert!(matches!(result, Err(Fault::Cancelled)), "action {action}");
+            assert!(matches!(stack.budget().check(&host), Err(Fault::Cancelled)));
+            assert_eq!(stack.budget().used(Resource::HostOperations), 0);
+            assert_eq!(
+                stack.budget().used(Resource::MemoryBytes),
+                host.state.live.get()
+            );
+            drop(stack);
+            assert_eq!(budget.used(Resource::Frames), table.len());
+            assert_eq!(budget.used(Resource::MemoryBytes), host.state.live.get());
+            drop(table);
+            assert_eq!(host.state.live.get(), 0);
         }
     }
 }
