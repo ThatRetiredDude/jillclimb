@@ -12,6 +12,7 @@ use sections::Image;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use validation::verify;
 
+pub use errors::BytecodeError;
 pub use flow::VerificationSlot;
 pub use records::{
     BinaryOp, CallKind, Condition, Constant, ConstantId, Cursor, Declaration, Function, FunctionId,

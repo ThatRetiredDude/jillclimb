@@ -4,6 +4,7 @@ interpreter_library(
     name = "policy",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/bytecode/errors"],
 )
 
 host_test(

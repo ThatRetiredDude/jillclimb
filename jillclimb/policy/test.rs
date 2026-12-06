@@ -235,6 +235,7 @@ fn refused_or_invalid_storage() {
             ready(Err::<[u32; 1], _>("".parse::<bool>().unwrap_err()))
         }))
         .unwrap_err();
+        assert_eq!(error.to_string(), "host failure");
         assert!(error.source().unwrap().is::<ParseBoolError>());
         for slots in [0, 2] {
             assert_eq!(

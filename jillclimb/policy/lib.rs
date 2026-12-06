@@ -8,6 +8,8 @@ use core::future::{Future, poll_fn, ready};
 use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 
+use errors::BytecodeError;
+
 // Keep the inventory, finite defaults and exhaustive field access in sync.
 // New resources automatically participate in both presets and boundary tests.
 macro_rules! resources {
@@ -562,6 +564,7 @@ impl Stop {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Fault<E> {
     Host(E),
+    Bytecode(BytecodeError),
     MissingCapability(Capability),
     Cancelled,
     Exhausted(Resource),
@@ -571,10 +574,11 @@ pub enum Fault<E> {
     Unsupported,
 }
 
-impl<E: Display> Display for Fault<E> {
+impl<E> Display for Fault<E> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Host(error) => write!(f, "host failure: {error}"),
+            Self::Host(_) => f.write_str("host failure"),
+            Self::Bytecode(error) => error.fmt(f),
             Self::MissingCapability(capability) => {
                 write!(f, "missing host capability: {capability:?}")
             }
@@ -590,10 +594,16 @@ impl<E: Display> Display for Fault<E> {
 
 impl<E: Error + 'static> Error for Fault<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        if let Self::Host(error) = self {
-            Some(error)
-        } else {
-            None
+        match self {
+            Self::Host(error) => Some(error),
+            Self::Bytecode(error) => Some(error),
+            Self::MissingCapability(_)
+            | Self::Cancelled
+            | Self::Exhausted(_)
+            | Self::Capacity
+            | Self::Overflow
+            | Self::InvalidState
+            | Self::Unsupported => None,
         }
     }
 }
