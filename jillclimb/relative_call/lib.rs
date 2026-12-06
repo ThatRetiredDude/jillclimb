@@ -12,12 +12,10 @@ use intl_option::Kind;
 use intl_record::{Data, PartField, Size};
 use intl_render::{Output, Pattern};
 use intrinsic::{Intrinsic, RelativeTimeFormatMethod as Method};
-use language_tag::is_well_formed_type;
 use locale_list::Available;
 use locale_request::Goal;
 use number_localize::Part;
 use number_round::WIDTH;
-use numbering_system::System;
 use policy::{Budget, Fault, Resource};
 use relative_format::{Relative, Unit};
 use relative_style::{Locale, Numeric, Options, Style};
@@ -383,14 +381,14 @@ where
         let name = text.units(self.heap.strings()?)?;
         match field {
             Field::System => {
-                if !is_well_formed_type(name, || self.budget.charge(self.host, Resource::Fuel, 1))?
-                {
-                    return Ok(Err(ErrorKind::Range));
-                }
-                if let Some(system) = System::parse(name) {
-                    options.extension &= options.system == system;
-                    options.system = system;
-                }
+                let current = options.system;
+                let system =
+                    match locale_list::system_option(self.host, self.budget, current, name)? {
+                        Ok(system) => system,
+                        Err(error) => return Ok(Err(error)),
+                    };
+                options.extension &= current == system;
+                options.system = system;
             }
             Field::Style => {
                 let Some(style) = Style::parse(name) else {

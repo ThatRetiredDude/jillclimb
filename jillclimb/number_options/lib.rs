@@ -9,7 +9,6 @@ use coerce::{Text, to_boolean, to_number};
 use heap::{Heap, HeapHost};
 use intl_available::Available;
 use intl_option::Kind;
-use language_tag::is_well_formed_type;
 use number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Locale, Notation,
     OptionError, Options, PluralKind, PluralLocale, PluralOptions, Precision, Range, RoundingMode,
@@ -17,7 +16,7 @@ use number_style::{
 };
 use number_unit::{Currency, Unit};
 use numbering_system::System;
-use policy::{Budget, Fault, Resource};
+use policy::{Budget, Fault};
 use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 macro_rules! choices {
@@ -227,12 +226,8 @@ impl Builder {
             Key::NumberingSystem => {
                 if let Some(text) = r.text()? {
                     let units = text.units(r.heap.strings()?)?;
-                    if !is_well_formed_type(units, || r.budget.charge(r.host, Resource::Fuel, 1))? {
-                        return Err(ErrorKind::Range.into());
-                    }
-                    if let Some(requested) = System::parse(units) {
-                        self.options.system = requested;
-                    }
+                    self.options.system =
+                        locale_list::system_option(r.host, r.budget, self.options.system, units)??;
                 }
                 Key::Style
             }

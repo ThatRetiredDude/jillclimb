@@ -282,6 +282,24 @@ where
     Ok(Some(result))
 }
 
+/// Apply an already converted `numberingSystem` option during
+/// `ResolveLocale`. An unsupported but well-formed type preserves the
+/// selected system. Only a changed system supersedes a locale extension.
+pub fn system_option<H>(
+    host: &H,
+    budget: &mut Budget,
+    current: System,
+    name: &[u16],
+) -> Result<Result<System, ErrorKind>, Fault<H::Error>>
+where
+    H: Host,
+{
+    if !language_tag::is_well_formed_type(name, || budget.charge(host, Resource::Fuel, 1))? {
+        return Ok(Err(ErrorKind::Range));
+    }
+    Ok(Ok(System::parse(name).unwrap_or(current)))
+}
+
 /// Resolve a request selected with `Available::Number`. No temporary
 /// heap reference to the canonical spelling escapes the inspection.
 pub fn number<H>(

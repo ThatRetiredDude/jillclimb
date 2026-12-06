@@ -12,7 +12,7 @@ use heap::HeapHost;
 use intl_record::{Data, Size};
 use locale_list::Number;
 use numbering_system::System;
-use policy::{Fault, Resource};
+use policy::Fault;
 use temporal_object::{Context, Error};
 use temporal_read::{Cast, Request};
 use value::{ObjectId, Value};
@@ -73,14 +73,7 @@ impl Fields {
                         return Err(Fault::InvalidState.into());
                     };
                     let text = cx.heap.string(id)?;
-                    if !language_tag::is_well_formed_type(text, || {
-                        cx.budget.charge(cx.host, Resource::Fuel, 1)
-                    })? {
-                        return Err(ErrorKind::Range.into());
-                    }
-                    if let Some(request) = System::parse(text) {
-                        system = request;
-                    }
+                    system = locale_list::system_option(cx.host, cx.budget, system, text)??;
                 }
                 Field::Style(selected.locale, system, Some(system) == selected.extension)
             }

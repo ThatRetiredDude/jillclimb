@@ -53,6 +53,39 @@ fn renderer_locales() {
     );
 }
 
+/// Only a different, supported digit option supersedes the locale extension.
+/// A malformed type aborts construction before reading later options.
+#[test]
+fn digit_overrides() {
+    expect_true(
+        r"
+        const tag = 'en-u-nu-thai';
+        for (const F of [Intl.NumberFormat, Intl.RelativeTimeFormat,
+                         Intl.DurationFormat, Intl.DateTimeFormat]) {
+            const make = value => new F(tag, {numberingSystem: value}).resolvedOptions();
+            const same = make('ThAI');
+            const unavailable = make('unknown-type');
+            const changed = make('aRaB');
+            if (same.locale !== tag || same.numberingSystem !== 'thai' ||
+                unavailable.locale !== tag || unavailable.numberingSystem !== 'thai' ||
+                changed.locale !== 'en' || changed.numberingSystem !== 'arab') throw F;
+            let hint;
+            try {
+                new F(tag, {
+                    numberingSystem: { [Symbol.toPrimitive](kind) { hint = kind; return 'thai-x'; } },
+                    get style() { throw 1; },
+                    get hour12() { throw 2; }
+                });
+                throw 3;
+            } catch (e) {
+                if (!(e instanceof RangeError) || hint !== 'string') throw e;
+            }
+        }
+        true;
+        ",
+    );
+}
+
 /// Sharing regional pattern data must preserve each resolved locale name
 /// across the four formatters that use number and list patterns.
 #[test]

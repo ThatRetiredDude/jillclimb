@@ -290,7 +290,19 @@ impl Request {
             return Ok(Err(ErrorKind::Type));
         };
         let units = text.units(heap.strings()?)?;
-        if matches!(key, Key::Calendar | Key::NumberingSystem)
+        if key == Key::NumberingSystem {
+            let current = self.settings.numbering_system;
+            let system = match locale_list::system_option(host, budget, current, units)? {
+                Ok(system) => system,
+                Err(error) => return Ok(Err(error)),
+            };
+            if system != current {
+                self.settings.numbering_system = system;
+                self.locale.numbering_system = None;
+            }
+            return Ok(Ok(()));
+        }
+        if key == Key::Calendar
             && !is_well_formed_type(units, || budget.charge(host, Resource::Fuel, 1))?
         {
             return Ok(Err(ErrorKind::Range));
@@ -317,14 +329,6 @@ impl Request {
                     self.locale.calendar = None;
                 }
             }
-            Key::NumberingSystem => {
-                if let Some(system) = NumberingSystem::parse(units)
-                    && self.settings.numbering_system != system
-                {
-                    self.settings.numbering_system = system;
-                    self.locale.numbering_system = None;
-                }
-            }
             Key::HourCycle => {
                 let cycle = HourCycle::parse(units)?;
                 if self.settings.hour_cycle != cycle {
@@ -349,7 +353,11 @@ impl Request {
                     return None;
                 }
             }
-            Key::TimeZone | Key::Hour12 | Key::Fraction | Key::LocaleMatcher => return None,
+            Key::NumberingSystem
+            | Key::TimeZone
+            | Key::Hour12
+            | Key::Fraction
+            | Key::LocaleMatcher => return None,
         }
         Some(())
     }

@@ -12,7 +12,6 @@ interpreter_library(
         "//jillclimb/intl_available",
         "//jillclimb/intl_choice",
         "//jillclimb/intl_option",
-        "//jillclimb/language_tag",
         "//jillclimb/locale_list",
         "//jillclimb/locale_request",
         "//jillclimb/number_data",
