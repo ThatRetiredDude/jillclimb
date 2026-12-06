@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "object_definitions",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/call",
+        "//jillclimb/descriptor_read",
+        "//jillclimb/heap",
+        "//jillclimb/key_scope",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/property_definition",
+        "//jillclimb/to_object",
+        "//jillclimb/value",
+    ],
+)

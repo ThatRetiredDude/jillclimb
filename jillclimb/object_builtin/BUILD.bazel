@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/descriptor_value",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/object_definitions",
         "//jillclimb/own_properties",
         "//jillclimb/policy",
         "//jillclimb/property",

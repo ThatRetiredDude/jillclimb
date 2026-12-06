@@ -12,11 +12,12 @@ use coerce::to_property_key;
 use descriptor_value::Definition;
 use heap::{Heap, HeapHost, Integrity, ObjectKind};
 use intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
+use object_definitions::Target;
 use own_properties::{Properties, own_properties};
 use policy::{Budget, Fault, Resource};
 use property::{Change, Kind, Partial};
 use to_object::{get_prototype_from_constructor, to_object};
-use value::{PropertyKey, Value};
+use value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -24,11 +25,46 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Action);
 
+impl Resume {
+    pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self.0 {
+            Action::String(_) => Ok(()),
+            Action::Definitions(next) => next.abandon(budget, heap),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Action {
+    String(Text),
+    Definitions(object_definitions::Resume),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Text {
     Return,
     InvokeToString,
     Tag(&'static str),
+}
+
+enum Operation {
+    Done(BuiltinStep),
+    Immediate(Immediate),
+    Definitions(Target),
+    String,
+}
+
+enum Immediate {
+    Construct,
+    Prototype(Value),
+    IsPrototypeOf(ObjectId),
+    Query,
+    Define,
+    Legacy,
+    List(Properties),
 }
 
 /// Synchronous guest operations can be used without a guest call stack.
@@ -43,10 +79,14 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
-    let Complete(step) = pin!(begin(host, budget, heap, method, call)).await? else {
-        return Err(Fault::Unsupported);
-    };
-    Ok(step)
+    let step = pin!(begin(host, budget, heap, method, call)).await?;
+    match step {
+        Complete(outcome) => Ok(outcome),
+        CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => {
+            resume.abandon(budget, heap)?;
+            Err(Fault::Unsupported)
+        }
+    }
 }
 
 /// Run with the same heap and budget as the calling guest frame.
@@ -60,46 +100,74 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    match prepare(host, budget, heap, method, call)? {
+        Operation::Done(outcome) => Ok(Complete(outcome)),
+        Operation::Immediate(op) => {
+            let outcome = pin!(immediate(host, budget, heap, op, method, call)).await?;
+            Ok(Complete(outcome))
+        }
+        Operation::String => pin!(object_string(host, budget, heap, method, call.receiver)).await,
+        Operation::Definitions(target) => {
+            let step = pin!(object_definitions::begin(
+                host,
+                budget,
+                heap,
+                target,
+                call.arg(1)
+            ))
+            .await?;
+            Ok(step.map_resume(|next| Resume(Action::Definitions(next))))
+        }
+    }
+}
+
+fn prepare<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: ObjectMethod,
+    call: Call<'_>,
+) -> Result<Operation, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     budget.check(host)?;
     if call.new_target.is_some() && method != ObjectMethod::Constructor {
-        return Ok(Complete(TYPE_ERROR));
+        return Ok(Operation::Done(TYPE_ERROR));
     }
     let arg = call.arg(0);
     let step = match method {
-        ObjectMethod::Constructor => pin!(construct(host, budget, heap, call)).await,
+        ObjectMethod::Constructor => return Ok(Operation::Immediate(Immediate::Construct)),
         ObjectMethod::Create => {
             let prototype = if let Value::Object(id) = arg {
                 Some(id)
             } else if matches!(arg, Value::Null) {
                 None
             } else {
-                return Ok(Complete(TYPE_ERROR));
+                return Ok(Operation::Done(TYPE_ERROR));
             };
-            if matches!(call.arg(1), Value::Null) {
-                return Ok(Complete(TYPE_ERROR));
-            }
-            if !matches!(call.arg(1), Value::Undefined) {
-                // TODO(anp) stage the descriptor list for ObjectDefineProperties.
-                return Err(Fault::Unsupported);
-            }
-            pin!(heap.reserve(host, budget, 1, 0)).await?;
-            let object = heap.create_object(host, budget, ObjectKind::Ordinary, prototype)?;
-            Ok(Return(Value::Object(object)))
+            return Ok(Operation::Definitions(Target::Create(prototype)));
         }
-        ObjectMethod::Is => Ok(Return(Value::Boolean(arg.same_value(call.arg(1))))),
+        ObjectMethod::DefineProperties => {
+            let Value::Object(object) = arg else {
+                return Ok(Operation::Done(TYPE_ERROR));
+            };
+            return Ok(Operation::Definitions(Target::Existing(object)));
+        }
+        ObjectMethod::Is => Return(Value::Boolean(arg.same_value(call.arg(1)))),
         ObjectMethod::IsExtensible => {
             let extensible = if let Value::Object(id) = arg {
                 heap.extensible(id)?
             } else {
                 false
             };
-            Ok(Return(Value::Boolean(extensible)))
+            Return(Value::Boolean(extensible))
         }
         ObjectMethod::PreventExtensions => {
             if let Value::Object(id) = arg {
                 heap.prevent_extensions(host, budget, id)?;
             }
-            Ok(Return(arg))
+            Return(arg)
         }
         ObjectMethod::Seal | ObjectMethod::Freeze => {
             if let Value::Object(id) = arg {
@@ -110,7 +178,7 @@ where
                 };
                 heap.set_integrity(host, budget, id, level)?;
             }
-            Ok(Return(arg))
+            Return(arg)
         }
         ObjectMethod::IsSealed | ObjectMethod::IsFrozen => {
             let level = if method == ObjectMethod::IsSealed {
@@ -123,7 +191,7 @@ where
             } else {
                 true
             };
-            Ok(Return(Value::Boolean(holds)))
+            Return(Value::Boolean(holds))
         }
         ObjectMethod::GetPrototypeOf | ObjectMethod::ProtoGet | ObjectMethod::ValueOf => {
             let target = if method == ObjectMethod::GetPrototypeOf {
@@ -131,81 +199,99 @@ where
             } else {
                 call.receiver
             };
-            let Some(id) = pin!(to_object(host, budget, heap, target)).await? else {
-                return Ok(Complete(TYPE_ERROR));
-            };
-            if method == ObjectMethod::ValueOf {
-                return Ok(Complete(Return(Value::Object(id))));
-            }
-            Ok(Return(
-                heap.prototype(id)?.map_or(Value::Null, Value::Object),
-            ))
+            return Ok(Operation::Immediate(Immediate::Prototype(target)));
         }
         ObjectMethod::SetPrototypeOf | ObjectMethod::ProtoSet => {
-            set_prototype(host, budget, heap, method, call)
+            set_prototype(host, budget, heap, method, call)?
         }
         ObjectMethod::IsPrototypeOf => {
-            let Value::Object(mut current) = arg else {
-                return Ok(Complete(Return(Value::Boolean(false))));
-            };
-            let Some(prototype) = pin!(to_object(host, budget, heap, call.receiver)).await? else {
-                return Ok(Complete(TYPE_ERROR));
-            };
-            while let Some(parent) = heap.prototype(current)? {
-                budget.charge(host, Resource::Fuel, 1)?;
-                if parent == prototype {
-                    return Ok(Complete(Return(Value::Boolean(true))));
-                }
-                current = parent;
+            if let Value::Object(id) = arg {
+                return Ok(Operation::Immediate(Immediate::IsPrototypeOf(id)));
             }
-            Ok(Return(Value::Boolean(false)))
+            Return(Value::Boolean(false))
         }
         ObjectMethod::HasOwn
         | ObjectMethod::HasOwnProperty
         | ObjectMethod::PropertyIsEnumerable
         | ObjectMethod::GetOwnPropertyDescriptor => {
-            pin!(query(host, budget, heap, method, call)).await
+            return Ok(Operation::Immediate(Immediate::Query));
         }
-        ObjectMethod::DefineProperty => pin!(define_property(host, budget, heap, call)).await,
+        ObjectMethod::DefineProperty => return Ok(Operation::Immediate(Immediate::Define)),
         ObjectMethod::DefineGetter
         | ObjectMethod::DefineSetter
         | ObjectMethod::LookupGetter
-        | ObjectMethod::LookupSetter => {
-            pin!(legacy_accessor(host, budget, heap, method, call)).await
-        }
-        ObjectMethod::ToString | ObjectMethod::ToLocaleString => {
-            return pin!(object_string(host, budget, heap, method, call.receiver)).await;
-        }
+        | ObjectMethod::LookupSetter => return Ok(Operation::Immediate(Immediate::Legacy)),
+        ObjectMethod::ToString | ObjectMethod::ToLocaleString => return Ok(Operation::String),
         ObjectMethod::GetOwnPropertyNames => {
-            pin!(own_properties(host, budget, heap, arg, Properties::Names)).await
+            return Ok(Operation::Immediate(Immediate::List(Properties::Names)));
         }
         ObjectMethod::GetOwnPropertySymbols => {
-            pin!(own_properties(host, budget, heap, arg, Properties::Symbols)).await
+            return Ok(Operation::Immediate(Immediate::List(Properties::Symbols)));
         }
         ObjectMethod::GetOwnPropertyDescriptors => {
-            pin!(own_properties(
-                host,
-                budget,
-                heap,
-                arg,
-                Properties::Descriptors
-            ))
-            .await
+            return Ok(Operation::Immediate(Immediate::List(
+                Properties::Descriptors,
+            )));
         }
-        ObjectMethod::Keys => pin!(own_properties(host, budget, heap, arg, Properties::Keys)).await,
+        ObjectMethod::Keys => return Ok(Operation::Immediate(Immediate::List(Properties::Keys))),
         ObjectMethod::Entries => {
-            pin!(own_properties(host, budget, heap, arg, Properties::Entries)).await
+            return Ok(Operation::Immediate(Immediate::List(Properties::Entries)));
         }
         ObjectMethod::Values => {
-            pin!(own_properties(host, budget, heap, arg, Properties::Values)).await
+            return Ok(Operation::Immediate(Immediate::List(Properties::Values)));
         }
-        // TODO(anp) support multi-property mutations and resumable guest operations.
-        ObjectMethod::Assign
-        | ObjectMethod::DefineProperties
-        | ObjectMethod::FromEntries
-        | ObjectMethod::GroupBy => Err(Fault::Unsupported),
-    }?;
-    Ok(Complete(step))
+        // TODO(anp) route shared iterable and assignment operations.
+        ObjectMethod::Assign | ObjectMethod::FromEntries | ObjectMethod::GroupBy => {
+            return Err(Fault::Unsupported);
+        }
+    };
+    Ok(Operation::Done(step))
+}
+
+async fn immediate<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    op: Immediate,
+    method: ObjectMethod,
+    call: Call<'_>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    match op {
+        Immediate::Construct => pin!(construct(host, budget, heap, call)).await,
+        Immediate::Prototype(target) => {
+            let Some(id) = pin!(to_object(host, budget, heap, target)).await? else {
+                return Ok(TYPE_ERROR);
+            };
+            if method == ObjectMethod::ValueOf {
+                return Ok(Return(Value::Object(id)));
+            }
+            Ok(Return(
+                heap.prototype(id)?.map_or(Value::Null, Value::Object),
+            ))
+        }
+        Immediate::IsPrototypeOf(mut current) => {
+            let Some(prototype) = pin!(to_object(host, budget, heap, call.receiver)).await? else {
+                return Ok(TYPE_ERROR);
+            };
+            while let Some(parent) = heap.prototype(current)? {
+                budget.charge(host, Resource::Fuel, 1)?;
+                if parent == prototype {
+                    return Ok(Return(Value::Boolean(true)));
+                }
+                current = parent;
+            }
+            Ok(Return(Value::Boolean(false)))
+        }
+        Immediate::Query => pin!(query(host, budget, heap, method, call)).await,
+        Immediate::Define => pin!(define_property(host, budget, heap, call)).await,
+        Immediate::Legacy => pin!(legacy_accessor(host, budget, heap, method, call)).await,
+        Immediate::List(selection) => {
+            pin!(own_properties(host, budget, heap, call.arg(0), selection)).await
+        }
+    }
 }
 
 pub async fn resume<H>(
@@ -219,6 +305,13 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
+    let text = match state.0 {
+        Action::Definitions(next) => {
+            let step = pin!(object_definitions::resume(host, budget, heap, next, result)).await?;
+            return Ok(step.map_resume(|next| Resume(Action::Definitions(next))));
+        }
+        Action::String(text) => text,
+    };
     budget.charge(host, Resource::Fuel, 1)?;
     let value = match result {
         Ok(value) => value,
@@ -228,10 +321,10 @@ where
         }
     };
     heap.check_value(value)?;
-    match state.0 {
-        Action::Return => Ok(Complete(Return(value))),
-        Action::InvokeToString => invoke(heap, value, call.receiver),
-        Action::Tag(fallback) => pin!(tag_string(host, budget, heap, value, fallback)).await,
+    match text {
+        Text::Return => Ok(Complete(Return(value))),
+        Text::InvokeToString => invoke(heap, value, call.receiver),
+        Text::Tag(fallback) => pin!(tag_string(host, budget, heap, value, fallback)).await,
     }
 }
 
@@ -434,26 +527,24 @@ async fn object_string<H>(
 where
     H: HeapHost,
 {
-    let object = pin!(to_object(host, budget, heap, receiver)).await?;
     if method == ObjectMethod::ToLocaleString {
-        let Some(object) = object else {
-            return Ok(Complete(TYPE_ERROR));
-        };
-        let Some(name) = heap.find(host, budget, &b"toString".map(u16::from))? else {
+        let name = b"toString".map(u16::from);
+        let Some(target) = pin!(access::named_v(host, budget, heap, receiver, &name)).await? else {
             return Ok(Complete(TYPE_ERROR));
         };
         // Invoke uses GetV, preserving the original receiver for both calls.
-        return match access::get(host, budget, heap, object, PropertyKey::String(name))? {
+        return match target {
             Get::Value(target) => invoke(heap, target, receiver),
             Get::Getter(callee) => Ok(CallStep::Call {
                 callee,
                 receiver,
                 args: Arguments::None,
-                resume: Resume(Action::InvokeToString),
+                resume: Resume(Action::String(Text::InvokeToString)),
             }),
         };
     }
 
+    let object = pin!(to_object(host, budget, heap, receiver)).await?;
     let (tag, fallback) = if let Some(object) = object {
         let fallback = builtin_tag(heap.kind(object)?);
         let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToStringTag)?);
@@ -464,7 +555,7 @@ where
                     callee,
                     receiver: Value::Object(object),
                     args: Arguments::None,
-                    resume: Resume(Action::Tag(fallback)),
+                    resume: Resume(Action::String(Text::Tag(fallback))),
                 });
             }
         }
@@ -491,7 +582,7 @@ where
             callee,
             receiver,
             args: Arguments::None,
-            resume: Resume(Action::Return),
+            resume: Resume(Action::String(Text::Return)),
         });
     }
     Ok(Complete(TYPE_ERROR))

@@ -79,6 +79,18 @@ impl Realm {
         )
     }
 
+    fn key(&mut self, name: &str) -> PropertyKey {
+        let Value::String(id) = self.text(name) else {
+            panic!()
+        };
+        PropertyKey::String(id)
+    }
+
+    fn descriptor(&mut self, id: ObjectId, name: &str) -> Option<Descriptor> {
+        let key = self.key(name);
+        self.heap.own(&Local, &mut self.budget, id, key).unwrap()
+    }
+
     fn read(&mut self, object: ObjectId, key: PropertyKey) -> Value {
         let property = self
             .heap
@@ -639,4 +651,168 @@ fn locale_invoke() {
         panic!()
     };
     assert_eq!(step, Return(proto));
+}
+
+/// Descriptor conversion is atomic. Failure to apply a later descriptor
+/// leaves earlier writes intact, and symbols are ordinary definition keys.
+#[test]
+fn multiple_definitions() {
+    let mut realm = Realm::new();
+    let target = realm.object(Value::Null);
+    let attrs = realm.object(Value::Null);
+    let list = realm.object(Value::Null);
+    realm.put(attrs, "value", Value::Number(3.0));
+    realm.put(list, "first", Value::Object(attrs));
+    realm.put(list, "second", Value::Null);
+    let args = [Value::Object(target), Value::Object(list)];
+    assert_eq!(
+        realm.call(ObjectMethod::DefineProperties, Value::Null, &args),
+        TYPE_ERROR
+    );
+    assert!(realm.descriptor(target, "first").is_none());
+    assert!(!realm.heap.has_work());
+
+    let symbol = PropertyKey::Symbol(realm.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+    assert!(
+        realm
+            .heap
+            .define(
+                &Local,
+                &mut realm.budget,
+                list,
+                symbol,
+                Descriptor::data(Value::Object(attrs)).into()
+            )
+            .unwrap()
+    );
+    realm.put(list, "second", Value::Object(attrs));
+    let key = realm.key("second");
+    assert!(
+        realm
+            .heap
+            .define(
+                &Local,
+                &mut realm.budget,
+                target,
+                key,
+                property::Partial::value(Value::Null)
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        realm.call(ObjectMethod::DefineProperties, Value::Null, &args),
+        TYPE_ERROR
+    );
+    let first = realm.descriptor(target, "first").unwrap();
+    assert!(!first.configurable && !first.enumerable);
+    assert!(matches!(
+        first.kind,
+        Kind::Data {
+            value: Value::Number(3.0),
+            writable: false
+        }
+    ));
+    assert!(
+        realm
+            .heap
+            .own(&Local, &mut realm.budget, target, symbol)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!realm.heap.has_work());
+
+    let Return(Value::Object(id)) = realm.call(ObjectMethod::Create, Value::Null, &args) else {
+        panic!()
+    };
+    assert_eq!(realm.heap.prototype(id).unwrap(), Some(target));
+    assert!(
+        realm
+            .heap
+            .own(&Local, &mut realm.budget, id, symbol)
+            .unwrap()
+            .is_some()
+    );
+    assert!(!realm.heap.has_work());
+}
+
+/// Getters observe the unmodified target. Replacing an earlier descriptor,
+/// deleting a later key and adding a new name cannot change the saved list.
+#[test]
+fn staged_getters() {
+    let mut realm = Realm::new();
+    let target = realm.object(Value::Null);
+    let attrs = realm.object(Value::Null);
+    let later = realm.object(Value::Null);
+    let list = realm.object(Value::Null);
+    realm.put(attrs, "value", Value::Number(1.0));
+    realm.put(list, "first", Value::Object(attrs));
+    let getter = realm.heap.intrinsic(Intrinsic::Object).unwrap();
+    for (obj, name) in [(list, "second"), (later, "value")] {
+        let name = realm.text(name);
+        assert_eq!(
+            realm.call(
+                ObjectMethod::DefineGetter,
+                Value::Object(obj),
+                &[name, Value::Object(getter)]
+            ),
+            Return(Value::Undefined)
+        );
+    }
+    realm.put(list, "third", Value::Null);
+    let args = [Value::Object(target), Value::Object(list)];
+    let call = Call {
+        receiver: Value::Null,
+        new_target: None,
+        args: &args,
+    };
+    let CallStep::Call {
+        receiver: Value::Object(id),
+        resume,
+        ..
+    } = realm.begin(ObjectMethod::DefineProperties, call)
+    else {
+        panic!()
+    };
+    assert_eq!(id, list);
+    assert!(realm.descriptor(target, "first").is_none());
+    let CallStep::Complete(step) = realm.resume(resume, call, Err(Value::Null)) else {
+        panic!()
+    };
+    assert_eq!(step, BuiltinStep::Throw(Value::Null));
+    assert!(!realm.heap.has_work());
+    let CallStep::Call { resume, .. } = realm.begin(ObjectMethod::DefineProperties, call) else {
+        panic!()
+    };
+    realm.put(attrs, "value", Value::Number(4.0));
+    realm.put(list, "extra", Value::Null);
+    let key = realm.key("third");
+    assert!(
+        realm
+            .heap
+            .delete(&Local, &mut realm.budget, list, key)
+            .unwrap()
+    );
+    let CallStep::Call {
+        receiver: Value::Object(id),
+        resume,
+        ..
+    } = realm.resume(resume, call, Ok(Value::Object(later)))
+    else {
+        panic!()
+    };
+    assert_eq!(id, later);
+    assert!(realm.descriptor(target, "first").is_none());
+    let CallStep::Complete(step) = realm.resume(resume, call, Ok(Value::Number(2.0))) else {
+        panic!()
+    };
+    assert_eq!(step, Return(Value::Object(target)));
+    for (name, expected) in [("first", 1.0), ("second", 2.0)] {
+        let Kind::Data { value, .. } = realm.descriptor(target, name).unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(value, Value::Number(expected));
+    }
+    assert!(realm.descriptor(target, "extra").is_none());
+    assert!(realm.descriptor(target, "third").is_none());
+    assert!(!realm.heap.has_work());
 }
