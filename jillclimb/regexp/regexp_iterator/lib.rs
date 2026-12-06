@@ -12,11 +12,11 @@ use intrinsic::Intrinsic;
 use length::Length;
 use policy::{Budget, Fault, Resource};
 use regexp_exec::{MatchHost, native_exec, run};
-use regexp_index::advance;
+use regexp_index::{Modes, advance};
 use regexp_instance::{LastIndex, PatternSource, read};
 use regexp_result::Captures;
 use regexp_species::{Constructed, construct};
-use value::{ObjectId, Value};
+use value::{ObjectId, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -71,6 +71,23 @@ where
         return Ok(TYPE_ERROR);
     }
     let input = subject.intern(host, budget, &mut batch)?;
+    let result = install(host, budget, &mut batch, regexp, input, modes)?;
+    batch.commit_set(host, budget, regexp, last.key, value)?;
+    Ok(BuiltinStep::Return(Value::Object(result)))
+}
+
+/// Install the new iterator in the caller's unpublished storage.
+pub fn install<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    regexp: ObjectId,
+    input: StringId,
+    modes: Modes,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     let kind = ObjectKind::RegExpStringIterator {
         regexp,
         input,
@@ -78,9 +95,38 @@ where
         unicode: modes.unicode,
         done: false,
     };
-    let prototype = batch.intrinsic(Intrinsic::RegExpStringIteratorPrototype)?;
-    let result = batch.create_object(host, budget, kind, Some(prototype))?;
-    batch.commit_set(host, budget, regexp, last.key, value)?;
+    let prototype = heap.intrinsic(Intrinsic::RegExpStringIteratorPrototype)?;
+    heap.create_object(host, budget, kind, Some(prototype))
+}
+
+/// Publish one guest match. Re-entry may already have finished this
+/// iterator while the custom exec or a result getter was running.
+pub async fn yield_match<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+    matched: Option<ObjectId>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let mut kind = heap.kind(id)?;
+    let ObjectKind::RegExpStringIterator { global, done, .. } = &mut kind else {
+        return Err(Fault::InvalidState);
+    };
+    let finish = !*done && (matched.is_none() || !*global);
+    pin!(heap.reserve(host, budget, iterator_result::SLOTS, iterator_result::UNITS)).await?;
+    let mut batch = heap.batch();
+    let value = matched.map_or(Value::Undefined, Value::Object);
+    let result = iterator_result::create(host, budget, &mut batch, value, matched.is_none())?;
+    if finish {
+        *done = true;
+        batch.commit_kind(host, budget, id, kind)?;
+    } else {
+        budget.check(host)?;
+        batch.commit();
+    }
     Ok(BuiltinStep::Return(Value::Object(result)))
 }
 
@@ -105,9 +151,7 @@ where
         return Ok(TYPE_ERROR);
     };
     if done {
-        pin!(heap.reserve(host, budget, iterator_result::SLOTS, iterator_result::UNITS)).await?;
-        let result = iterator_result::create(host, budget, heap, Value::Undefined, true)?;
-        return Ok(BuiltinStep::Return(Value::Object(result)));
+        return pin!(yield_match(host, budget, heap, id, None)).await;
     }
     // Look up exec anew for each step. A guest can change the prototype
     // between calls, even while the matcher itself is inaccessible.

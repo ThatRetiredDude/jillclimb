@@ -119,12 +119,8 @@ impl Conversion {
                 let Some(n) = coerce::to_number(host, budget, heap, value)? else {
                     return Ok(CallStep::Complete(TYPE_ERROR));
                 };
-                let index = Length::from_number(n).get();
-                let next = regexp_index::advance(heap.string(input)?, index, unicode)
-                    .ok_or(Fault::Overflow)?;
-                // Advancing the maximum length can produce exactly 2^53.
-                let number = binary::from_int64(i64::try_from(next).map_err(|_| Fault::Overflow)?);
-                return pin!(assign(host, budget, heap, receiver, Value::Number(number))).await;
+                let next = next_index(heap, input, unicode, n)?;
+                return pin!(assign(host, budget, heap, receiver, next)).await;
             }
             Self::Raw => return Err(Fault::InvalidState),
         };
@@ -258,33 +254,75 @@ where
     pin!(how.begin(host, budget, heap, raw)).await
 }
 
-async fn assign<H>(
+/// Advancing the maximum string position can produce exactly 2^53.
+pub fn next_index<H>(
+    heap: &Heap<H>,
+    input: StringId,
+    unicode: bool,
+    position: f64,
+) -> Result<Value, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let index = Length::from_number(position).get();
+    let next = regexp_index::advance(heap.string(input)?, index, unicode).ok_or(Fault::Overflow)?;
+    let number = binary::from_int64(i64::try_from(next).map_err(|_| Fault::Overflow)?);
+    Ok(Value::Number(number))
+}
+
+fn assign<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     id: ObjectId,
     value: Value,
+) -> impl Future<Output = Result<CallStep<Resume>, Fault<H::Error>>>
+where
+    H: HeapHost,
+{
+    assign_with(host, budget, heap, id, value, (0, 0), |_, _| {
+        Ok(Value::Undefined)
+    })
+}
+
+/// Publish a staged result atomically with an ordinary lastIndex write.
+/// A setter suspends before staging. After it returns, the caller must
+/// publish the result separately, without repeating the assignment.
+pub async fn assign_with<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+    value: Value,
+    space: (usize, usize),
+    stage: impl FnOnce(&mut Budget, &mut Heap<H>) -> Result<Value, Fault<H::Error>>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let name = LAST_INDEX.map(u16::from);
-    let Some(key) = heap.find(host, budget, &name)? else {
-        // No prototype can own this uninterned, non-virtual name. Publish
-        // the string with the first property so a late fault discards both.
-        if !heap.extensible(id)? {
-            budget.check(host)?;
-            return Ok(CallStep::Complete(TYPE_ERROR));
-        }
-        pin!(heap.reserve(host, budget, 2, name.len())).await?;
-        let mut batch = heap.batch();
-        let key = PropertyKey::String(batch.intern(host, budget, &name)?);
-        let wrote = batch.commit_define(host, budget, id, key, Descriptor::data(value).into())?;
-        return Ok(written(wrote));
-    };
-    let key = PropertyKey::String(key);
+    let key = heap.find(host, budget, &name)?;
     let receiver = Value::Object(id);
-    let action = access::prepare_set(host, budget, heap, id, key, value, receiver)?;
+    let action = if let Some(key) = key {
+        access::prepare_set(
+            host,
+            budget,
+            heap,
+            id,
+            PropertyKey::String(key),
+            value,
+            receiver,
+        )?
+    } else if heap.extensible(id)? {
+        // No prototype can own this uninterned, non-virtual name.
+        Set::Define {
+            object: id,
+            descriptor: Descriptor::data(value).into(),
+            create: true,
+        }
+    } else {
+        Set::Reject
+    };
     budget.check(host)?;
     match action {
         Set::Reject => Ok(CallStep::Complete(TYPE_ERROR)),
@@ -299,18 +337,31 @@ where
             descriptor,
             create,
         } => {
-            if create {
-                pin!(heap.reserve(host, budget, 1, 0)).await?;
+            let (mut slots, mut units) = space;
+            if key.is_none() {
+                slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+                units = units.checked_add(name.len()).ok_or(Fault::Overflow)?;
             }
-            Ok(written(heap.define(host, budget, object, key, descriptor)?))
+            if create {
+                slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+            if slots != 0 || units != 0 {
+                pin!(heap.reserve(host, budget, slots, units)).await?;
+            }
+            let mut batch = heap.batch();
+            let key = if let Some(key) = key {
+                key
+            } else {
+                batch.intern(host, budget, &name)?
+            };
+            let result = stage(budget, &mut batch)?;
+            let success =
+                batch.commit_define(host, budget, object, PropertyKey::String(key), descriptor)?;
+            Ok(CallStep::Complete(if success {
+                BuiltinStep::Return(result)
+            } else {
+                TYPE_ERROR
+            }))
         }
-    }
-}
-
-const fn written(wrote: bool) -> CallStep<Resume> {
-    if wrote {
-        CallStep::Complete(BuiltinStep::Return(Value::Undefined))
-    } else {
-        CallStep::Complete(TYPE_ERROR)
     }
 }

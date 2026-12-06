@@ -1,0 +1,478 @@
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Intrinsic, RegExpMethod, WellKnownSymbol};
+use policy::{Budget, Fault, Limit, Policy, Resource};
+use property::{Descriptor, Kind};
+use regexp_protocol::{Resume, begin, resume};
+use regexp_species::check_inert;
+use value::{ObjectId, PropertyKey, Value};
+
+struct Realm {
+    budget: Budget,
+    heap: Heap<Local>,
+    hook: ObjectId,
+}
+
+impl Realm {
+    fn new() -> Self {
+        let mut budget = Budget::new(&Policy::default());
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 80, 160)).unwrap();
+        let hook = heap.intrinsic(Intrinsic::String).unwrap();
+        Self { budget, heap, hook }
+    }
+
+    fn object(&mut self) -> ObjectId {
+        self.heap
+            .create_object(&Local, &mut self.budget, ObjectKind::Ordinary, None)
+            .unwrap()
+    }
+
+    fn string(&mut self, text: &str) -> Value {
+        Value::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, text)
+                .unwrap(),
+        )
+    }
+
+    fn define(&mut self, id: ObjectId, key: PropertyKey, desc: Descriptor) {
+        assert!(
+            self.heap
+                .define(&Local, &mut self.budget, id, key, desc.into())
+                .unwrap()
+        );
+    }
+
+    fn set(&mut self, id: ObjectId, name: &str, value: Value) {
+        let key = PropertyKey::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, name)
+                .unwrap(),
+        );
+        self.define(id, key, Descriptor::data(value));
+    }
+
+    fn access(&mut self, id: ObjectId, name: &str) {
+        let key = PropertyKey::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, name)
+                .unwrap(),
+        );
+        self.define(
+            id,
+            key,
+            Descriptor {
+                configurable: true,
+                enumerable: false,
+                kind: Kind::Accessor {
+                    get: Some(self.hook),
+                    set: Some(self.hook),
+                },
+            },
+        );
+    }
+
+    fn get(&mut self, id: ObjectId, name: &str) -> Value {
+        regexp_instance::read(
+            &Local,
+            &mut self.budget,
+            &self.heap,
+            id,
+            &name.encode_utf16().collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    fn start(&mut self, id: ObjectId, method: RegExpMethod, value: Value) -> CallStep<Resume> {
+        let args = [value];
+        let call = Call {
+            receiver: Value::Object(id),
+            args: &args,
+            new_target: None,
+        };
+        let future = begin(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            method,
+            call,
+            check_inert,
+        );
+        assert!(size_of_val(&future) <= 8192);
+        ready(future).unwrap()
+    }
+
+    fn pass(&mut self, after: Resume, value: Value) -> CallStep<Resume> {
+        let future = resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            after,
+            Ok(value),
+            check_inert,
+        );
+        assert!(size_of_val(&future) <= 8192);
+        ready(future).unwrap()
+    }
+
+    fn checked(&self, step: CallStep<Resume>, id: ObjectId, expected: &[Value]) -> Resume {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, self.hook);
+        assert_eq!(receiver, Value::Object(id));
+        assert_eq!(args.as_ref().len(), expected.len());
+        for (a, b) in args.as_ref().iter().zip(expected) {
+            assert!(a.same_value(*b));
+        }
+        resume
+    }
+
+    fn custom(&mut self, modes: &str, subject: Value) -> (ObjectId, ObjectId, Resume) {
+        let id = self.object();
+        self.set(id, "constructor", Value::Object(id));
+        let species = PropertyKey::Symbol(self.heap.well_known(WellKnownSymbol::Species).unwrap());
+        self.define(id, species, Descriptor::data(Value::Object(self.hook)));
+        let flags = self.string(modes);
+        self.set(id, "flags", flags);
+        let step = self.start(id, RegExpMethod::MatchAll, subject);
+        let CallStep::Forward {
+            callee,
+            new_target,
+            args: Source::Values(args),
+            resume,
+            ..
+        } = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, self.hook);
+        assert_eq!(new_target, Some(self.hook));
+        assert_eq!(args.as_ref(), [Value::Object(id), flags]);
+        let matcher = self.object();
+        self.set(matcher, "exec", Value::Object(self.hook));
+        (id, matcher, resume)
+    }
+
+    fn next(&mut self, iterator: ObjectId) -> CallStep<Resume> {
+        self.start(iterator, RegExpMethod::Next, Value::Undefined)
+    }
+}
+
+fn complete(step: CallStep<Resume>) -> BuiltinStep {
+    let CallStep::Complete(outcome) = step else {
+        panic!("{step:?}")
+    };
+    outcome
+}
+
+fn object(step: CallStep<Resume>) -> ObjectId {
+    let BuiltinStep::Return(Value::Object(id)) = complete(step) else {
+        panic!("{step:?}")
+    };
+    id
+}
+
+/// Search resets and restores signed zero with `SameValue`. Only after
+/// restoration does it read the result index, without numeric coercion.
+#[test]
+fn search_setter_order() {
+    let mut f = Realm::new();
+    let rx = f.object();
+    let hit = f.object();
+    let input = f.string("subject");
+    f.access(rx, "lastIndex");
+    f.access(rx, "exec");
+    f.access(hit, "index");
+    let step = f.start(rx, RegExpMethod::Search, input);
+    let previous = f.checked(step, rx, &[]);
+    let step = f.pass(previous, Value::Number(-0.0));
+    let reset = f.checked(step, rx, &[Value::Number(0.0)]);
+    let step = f.pass(reset, Value::Null);
+    let getter = f.checked(step, rx, &[]);
+    let step = f.pass(getter, Value::Object(f.hook));
+    let exec = f.checked(step, rx, &[input]);
+    let step = f.pass(exec, Value::Object(hit));
+    let current = f.checked(step, rx, &[]);
+    let step = f.pass(current, Value::Number(0.0));
+    let restore = f.checked(step, rx, &[Value::Number(-0.0)]);
+    let step = f.pass(restore, Value::Boolean(false));
+    let index = f.checked(step, hit, &[]);
+    let result = Value::Object(rx);
+    assert_eq!(complete(f.pass(index, result)), BuiltinStep::Return(result));
+    for after in [previous, reset, getter, exec, current, restore, index] {
+        let thrown = Value::Object(hit);
+        let step = ready(resume(
+            &Local,
+            &mut f.budget,
+            &mut f.heap,
+            after,
+            Err(thrown),
+            check_inert,
+        ))
+        .unwrap();
+        assert_eq!(complete(step), BuiltinStep::Throw(thrown));
+        let mut limit = Policy::permissive();
+        limit.set(Resource::Fuel, Limit::Finite(0));
+        let denied = ready(resume(
+            &Local,
+            &mut Budget::new(&limit),
+            &mut f.heap,
+            after,
+            Err(thrown),
+            check_inert,
+        ));
+        assert!(matches!(denied, Err(Fault::Exhausted(Resource::Fuel))));
+    }
+}
+
+/// A matching previous object is never coerced. Null is still followed
+/// by an index restoration. A throwing or invalid exec bypasses it.
+#[test]
+fn search_abrupt_or_miss() {
+    let mut f = Realm::new();
+    let rx = f.object();
+    let input = f.string("subject");
+    let saved = Value::Object(rx);
+    f.set(rx, "exec", Value::Object(f.hook));
+    f.set(rx, "lastIndex", saved);
+    let step = f.start(rx, RegExpMethod::Search, input);
+    let after = f.checked(step, rx, &[input]);
+    assert!(f.get(rx, "lastIndex").same_value(Value::Number(0.0)));
+    f.set(rx, "lastIndex", Value::Number(13.0));
+    let step = ready(resume(
+        &Local,
+        &mut f.budget,
+        &mut f.heap,
+        after,
+        Err(saved),
+        check_inert,
+    ))
+    .unwrap();
+    assert_eq!(complete(step), BuiltinStep::Throw(saved));
+    assert_eq!(f.get(rx, "lastIndex"), Value::Number(13.0));
+    let step = f.pass(after, Value::Boolean(false));
+    assert_eq!(complete(step), BuiltinStep::Error(ErrorKind::Type));
+    assert_eq!(f.get(rx, "lastIndex"), Value::Number(13.0));
+    let step = f.pass(after, Value::Null);
+    assert_eq!(complete(step), BuiltinStep::Return(Value::Number(-1.0)));
+    assert_eq!(f.get(rx, "lastIndex"), saved);
+}
+
+/// Species may return an ordinary object. Its lastIndex setter must see
+/// the source's current value as a length only after construction.
+#[test]
+fn copy_then_global_iteration() {
+    let mut f = Realm::new();
+    let input = f.string("🐛s");
+    let (source, matcher, construct) = f.custom("xvg?", input);
+    f.access(source, "lastIndex");
+    f.access(matcher, "lastIndex");
+    let step = f.pass(construct, Value::Object(matcher));
+    let get = f.checked(step, source, &[]);
+    let step = f.pass(get, Value::Number(3.9));
+    let set = f.checked(step, matcher, &[Value::Number(3.0)]);
+    let iterator = object(f.pass(set, Value::Null));
+    let hit = f.object();
+    f.access(hit, "0");
+    let empty = f.string("");
+    let step = f.next(iterator);
+    let exec = f.checked(step, matcher, &[input]);
+    let step = f.pass(exec, Value::Object(hit));
+    let whole = f.checked(step, hit, &[]);
+    let step = f.pass(whole, empty);
+    let get = f.checked(step, matcher, &[]);
+    let step = f.pass(get, Value::Number(-1.0));
+    let set = f.checked(step, matcher, &[Value::Number(2.0)]);
+    let result = object(f.pass(set, Value::Undefined));
+    assert_eq!(f.get(result, "value"), Value::Object(hit));
+    assert_eq!(f.get(result, "done"), Value::Boolean(false));
+    f.access(matcher, "exec");
+    let step = f.next(iterator);
+    let lookup = f.checked(step, matcher, &[]);
+    let step = f.pass(lookup, Value::Object(f.hook));
+    let exec = f.checked(step, matcher, &[input]);
+    let result = object(f.pass(exec, Value::Null));
+    assert_eq!(f.get(result, "done"), Value::Boolean(true));
+    let result = object(f.next(iterator));
+    assert_eq!(f.get(result, "done"), Value::Boolean(true));
+}
+
+/// A non-global iterator returns its exact result without reading "0".
+/// A failed exec has no completion effect and the iterator can be retried.
+#[test]
+fn one_unexamined_hit() {
+    let mut f = Realm::new();
+    let input = Value::Number(903_431.25);
+    let (source, matcher, construct) = f.custom("u", input);
+    f.set(source, "lastIndex", Value::Number(f64::INFINITY));
+    let iterator = object(f.pass(construct, Value::Object(matcher)));
+    assert_eq!(
+        f.get(matcher, "lastIndex"),
+        Value::Number(9_007_199_254_740_991.0)
+    );
+    let hit = f.object();
+    f.access(hit, "0");
+    let text = f.string("903431.25");
+    let step = f.next(iterator);
+    let after = f.checked(step, matcher, &[text]);
+    assert_eq!(
+        complete(f.pass(after, Value::Undefined)),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    let step = f.next(iterator);
+    let after = f.checked(step, matcher, &[text]);
+    let result = object(f.pass(after, Value::Object(hit)));
+    assert_eq!(f.get(result, "done"), Value::Boolean(false));
+    assert_eq!(f.get(result, "value"), Value::Object(hit));
+    let result = object(f.next(iterator));
+    assert_eq!(f.get(result, "done"), Value::Boolean(true));
+    assert_eq!(f.get(result, "value"), Value::Undefined);
+}
+
+/// If an inner next call finishes a global iterator, the older step
+/// must leave it done when yielding or advancing an empty match.
+#[test]
+fn reentrant_completion() {
+    let mut f = Realm::new();
+    let input = f.string("🐛");
+    for empty in [false, true] {
+        let (_, matcher, construct) = f.custom("gu", input);
+        let it = object(f.pass(construct, Value::Object(matcher)));
+        let hit = f.object();
+        f.access(hit, "0");
+        let step = f.next(it);
+        let exec = f.checked(step, matcher, &[input]);
+        let step = f.pass(exec, Value::Object(hit));
+        let whole = f.checked(step, hit, &[]);
+        let step = f.next(it);
+        let inner = f.checked(step, matcher, &[input]);
+        let done = object(f.pass(inner, Value::Null));
+        assert_eq!(f.get(done, "done"), Value::Boolean(true));
+        let value = if empty {
+            f.string("")
+        } else {
+            Value::Number(486_109.0)
+        };
+        let result = object(f.pass(whole, value));
+        assert_eq!(f.get(result, "done"), Value::Boolean(false));
+        assert_eq!(f.get(result, "value"), Value::Object(hit));
+        assert_eq!(
+            f.get(matcher, "lastIndex"),
+            Value::Number(if empty { 2.0 } else { 0.0 })
+        );
+        let final_result = object(f.next(it));
+        assert_eq!(f.get(final_result, "done"), Value::Boolean(true));
+        assert!(
+            f.heap
+                .find(&Local, &mut f.budget, &b"486109".map(u16::from))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+/// On the last unit of fuel, both the output and the copied or
+/// advanced index must be published together. One unit short rolls back.
+#[test]
+fn staged_guest_index() {
+    for advance in [false, true] {
+        let mut needed = 0;
+        for offset in [None, Some(1), Some(0)] {
+            let mut f = Realm::new();
+            let input = Value::Number(654_723.0);
+            let (source, matcher, construct) = f.custom("g", input);
+            let original = Value::Number(-0.0);
+            f.set(source, "lastIndex", Value::Number(4.9));
+            f.set(matcher, "lastIndex", original);
+            let (after, value, expected) = if advance {
+                let it = object(f.pass(construct, Value::Object(matcher)));
+                let hit = f.object();
+                let empty = f.string("");
+                f.set(hit, "0", empty);
+                let text = f.string("654723");
+                let step = f.next(it);
+                let after = f.checked(step, matcher, &[text]);
+                f.set(matcher, "lastIndex", original);
+                (after, Value::Object(hit), 1.0)
+            } else {
+                (construct, Value::Object(matcher), 4.0)
+            };
+            let count = f.heap.slot_count().unwrap();
+            let mut policy = Policy::permissive();
+            if let Some(offset) = offset {
+                policy.set(Resource::Fuel, Limit::Finite(needed - offset));
+            }
+            let mut budget = Budget::new(&policy);
+            let step = ready(resume(
+                &Local,
+                &mut budget,
+                &mut f.heap,
+                after,
+                Ok(value),
+                check_inert,
+            ));
+            if offset.is_none() {
+                needed = budget.used(Resource::Fuel);
+            }
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            if offset == Some(1) {
+                assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                assert_eq!(f.heap.slot_count().unwrap(), count);
+                assert!(f.get(matcher, "lastIndex").same_value(original));
+            } else {
+                object(step.unwrap());
+                assert_eq!(f.get(matcher, "lastIndex"), Value::Number(expected));
+            }
+        }
+    }
+}
+
+/// Native search, matcher construction and iteration all pass through
+/// the same call protocol on a small stack without invoking a callback.
+#[test]
+fn native_dispatch_stack() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let mut f = Realm::new();
+            let Value::String(pattern) = f.string("(?<item>.)") else {
+                panic!()
+            };
+            let Value::String(flags) = f.string("ugd") else {
+                panic!()
+            };
+            let BuiltinStep::Return(Value::Object(id)) = ready(regexp_instance::create(
+                &Local,
+                &mut f.budget,
+                &mut f.heap,
+                pattern,
+                flags,
+            ))
+            .unwrap() else {
+                panic!()
+            };
+            let input = f.string("🐛");
+            let step = f.start(id, RegExpMethod::Search, input);
+            assert_eq!(complete(step), BuiltinStep::Return(Value::Number(0.0)));
+            let iterator = object(f.start(id, RegExpMethod::MatchAll, input));
+            for done in [false, true, true] {
+                let result = object(f.next(iterator));
+                assert_eq!(f.get(result, "done"), Value::Boolean(done));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
