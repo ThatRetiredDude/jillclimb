@@ -1074,6 +1074,28 @@ impl<H: HeapHost> Heap<H> {
         Ok(true)
     }
 
+    /// Set an Array's virtual length after checking numeric bounds. Ordinary
+    /// Set rejects even an unchanged value when the length is read-only.
+    pub fn set_array_length(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        length: u32,
+    ) -> Result<bool, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        self.writable(offset(id.index())?)?;
+        let object = self.object(id)?;
+        let ObjectKind::Array { writable, .. } = object.kind else {
+            return Err(Fault::InvalidState);
+        };
+        if !writable {
+            return Ok(false);
+        }
+        let descriptor = Partial::value(Value::Number(f64::from(length)));
+        self.define_length(host, budget, id, object, descriptor)
+    }
+
     /// The VM must already have performed both observable numeric
     /// conversions and thrown any required guest `RangeError`.
     fn define_length(
