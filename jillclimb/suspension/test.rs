@@ -576,3 +576,129 @@ fn snapshot_storage_boundaries() {
         }
     }
 }
+
+/// Every snapshot storage view may cancel synchronously, including the
+/// final access to the completed entry. No staged live charge survives.
+#[test]
+fn cancellation_in_all_snapshot_views() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut tape, checkpoint) = two_frames(&policy);
+        let clean = tape.clone();
+        let host = Storage::default();
+        let (mut input, mut budget) =
+            Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+        let table = run(decode(&host, &mut budget, &mut input)).unwrap();
+        input.finish().unwrap();
+        let views = host.state.views.get();
+        let bytes = budget.used(Resource::MemoryBytes);
+        drop(table);
+        for at in 1..=views {
+            let h = Storage::default();
+            h.state.cancel_at.set(at);
+            let mut tape = clean.clone();
+            let (mut input, mut b) = Decoder::new(&h, &mut tape, &checkpoint, &policy, 1).unwrap();
+            assert!(
+                matches!(
+                    run(decode(&h, &mut b, &mut input)),
+                    Err(SnapshotError::Fault(Fault::Cancelled))
+                ),
+                "{at}"
+            );
+            assert_eq!(h.state.live.get(), 0);
+            for resource in [
+                Resource::Frames,
+                Resource::HostOperations,
+                Resource::MemoryBytes,
+            ] {
+                assert_eq!(b.used(resource), 0);
+            }
+        }
+        for (resource, bound) in [
+            (Resource::MemoryBytes, bytes),
+            (Resource::Frames, 2),
+            (Resource::HostOperations, 1),
+        ] {
+            for limit in [0, bound - 1, bound, bound + 1] {
+                let h = Storage::default();
+                let mut data = clean.clone();
+                let mut ceiling = policy.clone();
+                ceiling.set(resource, Limit::Finite(limit));
+                let (mut input, mut b) =
+                    Decoder::new(&h, &mut data, &checkpoint, &ceiling, 1).unwrap();
+                let result = run(decode(&h, &mut b, &mut input));
+                if limit < bound {
+                    assert!(
+                        matches!(result,Err(SnapshotError::Fault(Fault::Exhausted(r))) if r==resource)
+                    );
+                    assert_eq!(b.used(Resource::MemoryBytes), 0);
+                    assert_eq!(b.used(Resource::Frames), 0);
+                } else {
+                    assert!(result.is_ok());
+                    input.finish().unwrap();
+                    assert_eq!(b.used(Resource::MemoryBytes), bytes);
+                    drop(result);
+                }
+                assert_eq!(h.state.live.get(), 0);
+            }
+        }
+    }
+}
+
+/// Empty and variable windows preserve raw negative-zero and NaN bits,
+/// owner order, exact fuel and charges even after swap-removing frames.
+#[test]
+fn variable_snapshot_windows() {
+    let host = Storage::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut parked = Suspensions::new();
+    for i in 0..65usize {
+        let id = u32::try_from(i).unwrap();
+        let bits = 0xfff0_0000_0000_0001_u64 + u64::from(id);
+        let registers = vec![Value::Number(f64::from_bits(bits)); i % 13];
+        let arguments = vec![Value::Number(-0.0); i % 11];
+        run(parked.restore(
+            &host,
+            &mut budget,
+            Saved {
+                context: id,
+                owner: ObjectId::new(id),
+                arguments: &arguments,
+                registers: &registers,
+            },
+        ))
+        .unwrap();
+    }
+    for i in (1..65).step_by(3) {
+        parked
+            .discard(&host, &mut budget, ObjectId::new(i))
+            .unwrap();
+    }
+    let (mut tape, checkpoint) = packet(&host, &budget, &parked);
+    let saved = tape.0.clone();
+    let (mut input, mut imported) =
+        Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+    let mut restored = run(Suspensions::read_snapshot(
+        &host,
+        &mut imported,
+        &mut input,
+        |input, _, _| input.u32(),
+        |_, _| Ok(()),
+    ))
+    .unwrap();
+    input.finish().unwrap();
+    assert_eq!(packet(&host, &imported, &restored).0.0, saved);
+    for (table, meter) in [(&mut parked, &mut budget), (&mut restored, &mut imported)] {
+        while !table.is_empty() {
+            let owner = table.entry(0).unwrap().owner;
+            let mut stack = Stack::new(meter);
+            run(table.resume(&host, &mut stack, owner)).unwrap();
+            assert_eq!(*stack.top().unwrap().context, owner.index());
+            stack.pop().unwrap();
+        }
+    }
+    for &resource in Resource::ALL {
+        assert_eq!(budget.used(resource), imported.used(resource));
+    }
+    assert_eq!(host.state.live.get(), 0);
+}
