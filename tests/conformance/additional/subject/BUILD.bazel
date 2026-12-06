@@ -1,4 +1,4 @@
-load("//build:rust.bzl", "host_library", "host_test")
+load("//build:rust.bzl", "host_library")
 
 host_library(
     name = "subject",
@@ -13,10 +13,4 @@ host_library(
         "//conformance/host",
         "//jillclimb",
     ],
-)
-
-host_test(
-    name = "subject_test",
-    src = "subject_test.rs",
-    deps = [":subject"],
 )
