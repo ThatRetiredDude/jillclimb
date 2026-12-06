@@ -326,10 +326,16 @@ fn suspended_call_excludes_reentry() {
             assert_eq!(host.requests.get(), 1);
             match finish {
                 Finish::Resume => realm.bind_function(id, None).unwrap(),
-                Finish::Cancel | Finish::Drop => assert!(matches!(
-                    realm.bind_function(id, None),
-                    Err(ExecutionError::Fault(Fault::InvalidState))
-                )),
+                Finish::Cancel | Finish::Drop => {
+                    assert!(matches!(
+                        realm.inspect_ordinary(id, &[]),
+                        Err(ExecutionError::Fault(Fault::InvalidState))
+                    ));
+                    assert!(matches!(
+                        realm.bind_function(id, None),
+                        Err(ExecutionError::Fault(Fault::InvalidState))
+                    ));
+                }
             }
         }
     }

@@ -227,7 +227,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         object: ObjectId,
         service: Option<ExtensionId>,
     ) -> Result<(), ExecutionError<H::Error>> {
-        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let Some(mut lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
         extension::bind(self.host, &mut state.budget, heap, object, service)?;
@@ -259,7 +261,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         object: ObjectId,
         key: &[u16],
     ) -> Result<Option<OrdinaryProperty>, ExecutionError<H::Error>> {
-        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let Some(mut lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
         Ok(extension::inspect_ordinary(
