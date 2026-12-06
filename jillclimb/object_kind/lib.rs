@@ -114,6 +114,7 @@ pub enum ObjectKind {
         options: collator_style::Options,
         bound: Option<ObjectId>,
     },
+    PluralRules(number_style::PluralOptions),
     FormatFunction(ObjectId),
     Segmenter {
         granularity: StringId,

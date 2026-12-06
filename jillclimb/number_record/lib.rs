@@ -1,10 +1,11 @@
-//! Logical snapshot fields of a resolved number formatter.
+//! Logical snapshot fields of number formatters and plural rules.
 #![no_std]
 #![forbid(unsafe_code)]
 
 use number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, Options,
-    Precision, Range, RoundingMode, Sign, Style, TrailingZero, UnitDisplay,
+    PluralKind, PluralOptions, Precision, Range, RoundingMode, Sign, Style, TrailingZero,
+    UnitDisplay,
 };
 use number_unit::{Currency, UNIT_WIDTH, Unit};
 use numbering_system::System;
@@ -64,6 +65,7 @@ tags!(
     8 => HalfEven,
 );
 tags!(TrailingZero, 0 => Auto, 1 => StripIfInteger);
+tags!(PluralKind, 0 => Cardinal, 1 => Ordinal);
 
 /// A locale can retain the numbering system extension only when the
 /// formatter uses that same system.
@@ -115,9 +117,37 @@ where
     out.u8(options.sign.tag())?;
     out.u8(options.mode.tag())?;
     out.u8(options.trailing.tag())?;
-    out.u8(options.digits.integer())?;
-    out.u16(options.digits.increment())?;
-    let (tag, first, second) = match options.digits.precision() {
+    write_digits(out, options.digits)
+}
+
+/// English has no locale extension slots for plural selection.
+pub fn write_plural<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    options: PluralOptions,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    out.u8(VERSION)?;
+    out.u8(options.kind.tag())?;
+    out.u8(options.notation.tag())?;
+    out.u8(options.mode.tag())?;
+    out.u8(options.trailing.tag())?;
+    write_digits(out, options.digits)
+}
+
+fn write_digits<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    digits: DigitOptions,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    out.u8(digits.integer())?;
+    out.u16(digits.increment())?;
+    let (tag, first, second) = match digits.precision() {
         Precision::Fraction(r) => (0, r, None),
         Precision::Significant(r) => (1, r, None),
         Precision::More {
@@ -189,11 +219,46 @@ where
         }
         _ => return Err(SnapshotError::Invalid),
     };
-    let notation = read_tag(input)?;
-    let grouping = read_tag(input)?;
-    let sign = read_tag(input)?;
-    let mode = read_tag(input)?;
-    let trailing = read_tag(input)?;
+    Ok(Options {
+        system,
+        style,
+        notation: read_tag(input)?,
+        grouping: read_tag(input)?,
+        sign: read_tag(input)?,
+        mode: read_tag(input)?,
+        trailing: read_tag(input)?,
+        digits: read_digits(input)?,
+    })
+}
+
+/// Every tag and precision combination is verified before constructing
+/// the slot. This record contains no handles or capability bindings.
+pub fn read_plural<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<PluralOptions, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    if input.u8()? != VERSION {
+        return Err(SnapshotError::Version);
+    }
+    Ok(PluralOptions {
+        kind: read_tag(input)?,
+        notation: read_tag(input)?,
+        mode: read_tag(input)?,
+        trailing: read_tag(input)?,
+        digits: read_digits(input)?,
+    })
+}
+
+fn read_digits<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<DigitOptions, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
     let integer = input.u8()?;
     let increment = input.u16()?;
     let precision = match input.u8()? {
@@ -209,18 +274,7 @@ where
         },
         _ => return Err(SnapshotError::Invalid),
     };
-    let digits =
-        DigitOptions::new(integer, precision, increment).map_err(|_| SnapshotError::Invalid)?;
-    Ok(Options {
-        system,
-        style,
-        notation,
-        grouping,
-        sign,
-        mode,
-        trailing,
-        digits,
-    })
+    DigitOptions::new(integer, precision, increment).map_err(|_| SnapshotError::Invalid)
 }
 
 fn write_name<H, W>(

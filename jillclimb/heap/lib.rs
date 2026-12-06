@@ -3227,6 +3227,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::HtmlDda(None)
             | ObjectKind::Number(_)
             | ObjectKind::Boolean(_)
+            | ObjectKind::PluralRules(_)
             | ObjectKind::Temporal(_)
             | ObjectKind::IteratorUnwrap(_)
             | ObjectKind::Date(_)

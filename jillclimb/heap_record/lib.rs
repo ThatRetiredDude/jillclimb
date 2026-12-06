@@ -482,6 +482,10 @@ where
             write_index(out, bound.map(ObjectId::index))?;
             number_record::write(out, options)
         }
+        ObjectKind::PluralRules(options) => {
+            out.u8(74)?;
+            number_record::write_plural(out, options)
+        }
         ObjectKind::Symbol(id) => {
             out.u8(8)?;
             out.u32(id.index())
@@ -697,6 +701,7 @@ where
             bound: read_index(input)?.map(ObjectId::new),
             options: number_record::read(input)?,
         },
+        74 => ObjectKind::PluralRules(number_record::read_plural(input)?),
         8 => ObjectKind::Symbol(SymbolId::new(input.u32()?)),
         9 => ObjectKind::StringIterator {
             string: StringId::new(input.u32()?),

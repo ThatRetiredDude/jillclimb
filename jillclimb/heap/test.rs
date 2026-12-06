@@ -1566,6 +1566,62 @@ fn restored_number_options() {
     }
 }
 
+/// Plural slots round-trip with both active precisions. Unsupported
+/// tags, invalid bounds and incompatible increments release staging.
+#[test]
+fn restored_plural_options() {
+    use number_style::{
+        CompactDisplay, DigitOptions, Notation, PluralKind, PluralOptions, Precision, Range,
+        RoundingMode, TrailingZero,
+    };
+    let precision = Precision::More {
+        fraction: Range { min: 2, max: 100 },
+        significant: Range { min: 1, max: 21 },
+    };
+    let kind = ObjectKind::PluralRules(PluralOptions {
+        kind: PluralKind::Ordinal,
+        notation: Notation::Compact(CompactDisplay::Long),
+        mode: RoundingMode::HalfFloor,
+        trailing: TrailingZero::StripIfInteger,
+        digits: DigitOptions::new(21, precision, 1).unwrap(),
+    });
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        let id = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+        let mut data = saved.clone();
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let heap = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        input.finish().unwrap();
+        assert_eq!(heap.kind(id).unwrap(), kind);
+        assert_eq!(Packet::capture(&host, &resumed, &heap).0.0, saved.0);
+        drop(heap);
+
+        let tag = saved.0.iter().position(|a| *a == Atom::U8(74)).unwrap();
+        for i in tag + 1..saved.0.len() {
+            let mut invalid = saved.clone();
+            invalid.0[i] = if matches!(saved.0[i], Atom::U16(_)) {
+                Atom::U16(2)
+            } else {
+                Atom::U8(u8::MAX)
+            };
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut invalid, &checkpoint, &policy, 1).unwrap();
+            assert!(matches!(
+                finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+                Err(SnapshotError::Invalid | SnapshotError::Version)
+            ));
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
+    }
+}
+
 /// A Locale retains a canonical string handle. Reject wrong slot kinds,
 /// malformed and noncanonical spelling, and interrupted validation.
 #[test]
