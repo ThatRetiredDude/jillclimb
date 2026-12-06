@@ -1615,9 +1615,8 @@ impl<H: HeapHost> Heap<H> {
         &self,
         callbacks: jobs::Callbacks,
     ) -> Result<jobs::Resolver, Fault<H::Error>> {
-        let ObjectKind::PromiseFunction(jobs::Function::Resolve(pair)) =
-            self.kind(callbacks.resolve)?
-        else {
+        let resolve = self.object(callbacks.resolve)?;
+        let ObjectKind::PromiseFunction(jobs::Function::Resolve(pair)) = resolve.kind else {
             return Err(Fault::InvalidState);
         };
         if pair.promise().index() >= callbacks.resolve.index()
@@ -1625,6 +1624,8 @@ impl<H: HeapHost> Heap<H> {
             || jobs::Promise::new(pair.promise()).1 != pair
             || self.kind(callbacks.reject)?
                 != ObjectKind::PromiseFunction(jobs::Function::Reject(pair))
+            || self.realm_of(callbacks.reject)? != resolve.realm
+            || self.realm_of(pair.promise())? != resolve.realm
         {
             return Err(Fault::InvalidState);
         }

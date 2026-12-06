@@ -185,6 +185,7 @@ where
         sent: Value,
     ) -> Result<Flow, Fault<H::Error>> {
         let Handlers {
+            realm,
             source,
             owner,
             reject,
@@ -199,7 +200,7 @@ where
             Some(Settlement::Rejected(value)) => rejected && sent.same_value(value),
             None => false,
         };
-        if !matches {
+        if !matches || realm != self.heap.realm() {
             return Err(Fault::InvalidState);
         }
         pin!(self.suspensions.resume(self.host, stack, owner)).await?;

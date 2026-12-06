@@ -100,6 +100,11 @@ impl Native {
         }
     }
 
+    /// A native caller retains its realm across a guest activation.
+    pub const fn realm(&self) -> RealmId {
+        self.realm
+    }
+
     fn call<'a, E>(&self, args: &'a [Value]) -> Result<Call<'a>, Fault<E>> {
         let target = self.target.ok_or(Fault::InvalidState)?;
         Ok(Call {
@@ -922,9 +927,10 @@ where
         let host = self.host;
         // Proxies and bound functions forward calls without entering a
         // new execution context. Their eventual target chooses its realm.
+        // Internal await handlers retain the verified job realm.
         if !matches!(
             kind,
-            ObjectKind::BoundFunction { .. } | ObjectKind::Proxy { .. }
+            ObjectKind::BoundFunction { .. } | ObjectKind::Proxy { .. } | ObjectKind::Await { .. }
         ) {
             self.heap.enter_realm(self.heap.realm_of(target.callee)?)?;
         }

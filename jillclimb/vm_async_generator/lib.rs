@@ -47,6 +47,12 @@ where
                 (owner, Ok(value), false, queue)
             }
             Pull::Finish(owner, result) => {
+                // AsyncGeneratorStart removes the body context before
+                // completing the front request and draining the rest.
+                let Activation::Native(caller) = stack.top()?.context else {
+                    return Err(Fault::InvalidState);
+                };
+                self.heap.enter_realm(caller.realm())?;
                 let AsyncGenerator::Executing(queue) = self.state(owner)? else {
                     return Err(Fault::InvalidState);
                 };
@@ -232,7 +238,7 @@ where
     /// Only an injected return awaits its argument. A throw unwinds at
     /// the pending yield, and the first next ignores its argument.
     fn inject(
-        &self,
+        &mut self,
         stack: &mut Stack<'_, H, Activation>,
         owner: ObjectId,
         completion: Resumption,
@@ -267,7 +273,12 @@ where
             match completion {
                 Resumption::Next(value) => write(view.registers, dst, value)?,
                 Resumption::Throw(reason) => return Ok(Flow::Complete(None, Err(reason))),
-                Resumption::Return(value) => return Ok(Flow::Async(Async::Value(value))),
+                Resumption::Return(value) => {
+                    // AsyncGeneratorUnwrapYieldResumption awaits inside
+                    // the generator even if a foreign method resumed it.
+                    self.heap.enter_realm(self.heap.realm_of(owner)?)?;
+                    return Ok(Flow::Async(Async::Value(value)));
+                }
             }
         }
         cursor.advance()?;

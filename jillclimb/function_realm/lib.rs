@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use await_pair::Handlers;
 use heap::{Heap, HeapHost, ObjectKind, ProxyKind};
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, RealmId};
@@ -25,7 +26,7 @@ pub fn get<H>(
 where
     H: HeapHost,
 {
-    walk(heap, target, check, || {
+    walk(heap, target, check, None, || {
         budget.charge(host, Resource::Fuel, 1)
     })
 }
@@ -47,13 +48,14 @@ where
         work()?;
         return Ok(Some(heap.realm_of(source)?));
     };
-    walk(heap, handler, RealmCheck::Always, work)
+    walk(heap, handler, RealmCheck::Always, Some(source), work)
 }
 
 fn walk<H, E>(
     heap: &Heap<H>,
     mut target: ObjectId,
     mut check: RealmCheck,
+    mut source: Option<ObjectId>,
     mut work: impl FnMut() -> Result<(), E>,
 ) -> Result<Option<RealmId>, E>
 where
@@ -62,6 +64,20 @@ where
 {
     loop {
         work()?;
+        // Only a reaction directly issued by this promise can call an
+        // internal handler. Bound and proxy hops use ordinary heap access.
+        if let Some(promise) = source.take()
+            && matches!(
+                heap.object_at(target.index())?,
+                Some(ObjectKind::Await { .. })
+            )
+        {
+            let pair = Handlers::active(heap, target)?;
+            if pair.source != promise {
+                return Err(Fault::InvalidState.into());
+            }
+            return Ok(Some(pair.realm));
+        }
         let kind = heap.kind(target)?;
         let next = if let ObjectKind::BoundFunction { target, .. } = kind {
             target

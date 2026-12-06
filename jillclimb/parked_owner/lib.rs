@@ -97,6 +97,11 @@ impl Role {
             if !awaiting || registers != 0 {
                 return Err(Fault::InvalidState);
             }
+            if let Activation::Native(native) = context
+                && native.realm() != heap.await_realm(holder)?
+            {
+                return Err(Fault::InvalidState);
+            }
             if context.callbacks().is_some() {
                 return Ok(Self::Array);
             }
@@ -119,6 +124,7 @@ impl Role {
             || cursor.destination.is_some()
             || callee.index() >= result.index()
             || heap.realm_of(callee)? != heap.realm_of(result)?
+            || (awaiting && heap.await_realm(holder)? != heap.realm_of(callee)?)
         {
             return Err(Fault::InvalidState);
         }

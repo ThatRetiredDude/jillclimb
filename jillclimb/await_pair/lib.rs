@@ -6,9 +6,10 @@
 use heap::{Heap, HeapHost, ObjectKind};
 use jobs::{Callbacks, Reactions};
 use policy::Fault;
-use value::ObjectId;
+use value::{ObjectId, RealmId};
 
 pub struct Handlers {
+    pub realm: RealmId,
     pub source: ObjectId,
     pub owner: ObjectId,
     pub reject: ObjectId,
@@ -91,7 +92,19 @@ impl Handlers {
         {
             return Err(Fault::InvalidState);
         }
+        // Await creates its pair in the running context. PromiseResolve
+        // can return a foreign promise with a matching constructor.
+        let realm = heap.await_realm(owner)?;
+        if heap.await_realm(reject)? != realm {
+            return Err(Fault::InvalidState);
+        }
+        if let Some(callbacks) = output
+            && heap.realm_of(callbacks.resolve)? != realm
+        {
+            return Err(Fault::InvalidState);
+        }
         Ok(Self {
+            realm,
             source,
             owner,
             reject,

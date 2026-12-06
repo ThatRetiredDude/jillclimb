@@ -125,6 +125,7 @@ where
     if !custom {
         if target.index() <= cap.callbacks.reject.index()
             || !matches!(heap.kind(target)?, ObjectKind::Array { .. })
+            || heap.realm_of(target)? != realm
         {
             return Err(SnapshotError::Invalid);
         }
