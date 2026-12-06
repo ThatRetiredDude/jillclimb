@@ -584,3 +584,41 @@ fn revoked_job_realm() {
         check(&realm, "seen.join(',')==='1,2,3,4,5,6,7'");
     }
 }
+
+/// Strict tail calls can retire a frame in another realm. Forwarding
+/// through a borrowed apply, a proxy and a bound function keeps the final
+/// callee's globals and error prototypes without reviving a retired caller.
+#[test]
+fn tail_calls_restore_the_remaining_caller() {
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Frames, Limit::Finite(5));
+        let host = Services::default();
+        let realm = host.start(&policy);
+        check(
+            &realm,
+            r#"
+            'use strict';
+            let g = create(), foreign;
+            function local(n) {
+                if (!n) return globalThis;
+                return foreign(n - 1)
+            }
+            g.local = local;
+            foreign = g.Function('n', '"use strict"; if (!n) return globalThis; return local(n-1)');
+            local(70) === globalThis && local(71) === g
+        "#,
+        );
+        check(
+            &realm,
+            r#"
+            g.forward = Reflect.apply;
+            g.local = new Proxy(local.bind(null), {});
+            foreign = g.Function('n', '"use strict"; if (!n) throw new TypeError(); return forward(local,null,[n-1])');
+            let result;
+            try { local(71) }
+            catch (e) { result = Object.getPrototypeOf(e) === g.TypeError.prototype }
+            result && local(70) === globalThis && Object.getPrototypeOf([]) === Array.prototype
+        "#,
+        );
+    }
+}
