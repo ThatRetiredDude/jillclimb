@@ -10,9 +10,11 @@ interpreter_library(
         "//jillclimb/descriptor_read",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/key_list",
         "//jillclimb/length",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/proxy_trap",
         "//jillclimb/value",
     ],
 )

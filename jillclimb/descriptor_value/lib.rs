@@ -4,11 +4,11 @@
 
 use core::pin::pin;
 
-use call::ErrorKind;
+use call::{Arguments, CallStep, ErrorKind};
 use coerce::to_number;
 use descriptor_read::Read;
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::Intrinsic;
+use intrinsic::{Intrinsic, ReflectMethod};
 use length::array_length;
 use policy::{Budget, Fault};
 use property::{Change, Descriptor, Partial};
@@ -88,6 +88,39 @@ where
     budget.check(host)?;
     batch.commit();
     Ok(result)
+}
+
+/// Schedule a checked internal definition. Keep the sparse attributes
+/// private to the original Reflect method and roll them back on failure.
+pub async fn request<H, R>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    key: PropertyKey,
+    update: Partial,
+    resume: R,
+) -> Result<CallStep<R>, Fault<H::Error>>
+where
+    H: HeapHost,
+    R: Copy,
+{
+    let target = Value::Object(object);
+    let name = key_list::as_value(key);
+    heap.check_value(target)?;
+    heap.check_value(name)?;
+    pin!(heap.reserve(host, budget, SLOTS, UNITS)).await?;
+    let mut batch = heap.batch();
+    let attributes = stage(host, budget, &mut batch, update, Exposure::Internal)?;
+    let step = proxy_trap::reflect(
+        &batch,
+        ReflectMethod::DefineProperty,
+        Arguments::Three([target, name, Value::Object(attributes)]),
+        resume,
+    )?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(step)
 }
 
 /// Shared by `Object.defineProperty` and `Reflect.defineProperty` after

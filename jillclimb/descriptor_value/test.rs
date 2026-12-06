@@ -318,6 +318,82 @@ fn intercepted_fields() {
     ));
 }
 
+/// A missing internal method aborts publication. A successful request
+/// carries only the intended fields, on a private null prototype.
+#[test]
+fn internal_definition() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    ready(heap.reserve(&Local, &mut budget, roots + 3, 1)).unwrap();
+    heap.initialize_roots(&Local, &mut budget).unwrap();
+    let object = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let name = heap.intern_str(&Local, &mut budget, "x").unwrap();
+    let key = PropertyKey::String(name);
+    let update = Partial {
+        configurable: Some(false),
+        ..Partial::default()
+    };
+    let before = heap.slot_count().unwrap();
+    assert!(matches!(
+        ready(descriptor_value::request(
+            &Local,
+            &mut budget,
+            &mut heap,
+            object,
+            key,
+            update,
+            7
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.slot_count().unwrap(), before);
+    let builtin = Builtin::Reflect(ReflectMethod::DefineProperty);
+    let id = heap
+        .create_object(&Local, &mut budget, ObjectKind::Builtin(builtin), None)
+        .unwrap();
+    heap.install_intrinsic(builtin.original().unwrap(), id)
+        .unwrap();
+    let CallStep::Call {
+        callee,
+        args,
+        resume,
+        ..
+    } = ready(descriptor_value::request(
+        &Local,
+        &mut budget,
+        &mut heap,
+        object,
+        key,
+        update,
+        7,
+    ))
+    .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(callee, id);
+    assert_eq!(resume, 7);
+    let [target, property, Value::Object(attributes)] = args.as_ref() else {
+        panic!()
+    };
+    assert_eq!(*target, Value::Object(object));
+    assert_eq!(*property, Value::String(name));
+    assert_eq!(heap.prototype(*attributes).unwrap(), None);
+    assert_eq!(
+        heap.own_key_count(&Local, &mut budget, *attributes)
+            .unwrap(),
+        1
+    );
+    let decoded = to_descriptor(&Local, &mut budget, &heap, *attributes)
+        .unwrap()
+        .unwrap();
+    assert_eq!(decoded.configurable, Some(false));
+    assert!(matches!(decoded.change, Change::Generic));
+}
+
 /// Materializing an accessor descriptor preserves the function's identity
 /// without calling it. Missing accessors become explicit undefined values.
 #[test]
