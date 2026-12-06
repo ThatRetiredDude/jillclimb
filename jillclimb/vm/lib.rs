@@ -26,6 +26,7 @@ use lexical::Bindings;
 use modules::Instance;
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use programs::{CodeId, ProgramHost, Programs};
+use regexp_host::PatternHost;
 use snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use suspension::{SuspensionHost, Suspensions};
 use value::{BigIntId, ObjectId, StringId, Value};
@@ -151,6 +152,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         reader: &mut R,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
+        H: PatternHost,
         R: Reader,
     {
         let mut state = State::new(policy);
@@ -683,6 +685,7 @@ impl<H: Runtime> State<H> {
         reader: &mut R,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
+        H: PatternHost,
         R: Reader,
     {
         let (mut input, budget) = Decoder::new(host, reader, checkpoint, policy, SNAPSHOT_VERSION)?;
@@ -707,7 +710,9 @@ impl<H: Runtime> State<H> {
                     } else {
                         matches!(
                             kind,
-                            ObjectKind::Promise(_) | ObjectKind::PromiseFunction(_)
+                            ObjectKind::Promise(_)
+                                | ObjectKind::PromiseFunction(_)
+                                | ObjectKind::RegExp { .. }
                         )
                     }
                 }
@@ -777,7 +782,18 @@ impl<H: Runtime> State<H> {
         if let Some(heap) = heap {
             for index in 0..heap.slot_count()? {
                 input.work(1)?;
-                if let Some(ObjectKind::Function { environment, .. }) = heap.object_at(index)? {
+                let kind = heap.object_at(index)?;
+                if let Some(ObjectKind::RegExp { source, flags }) = kind {
+                    pin!(regexp_snapshot::check(
+                        host,
+                        &mut self.budget,
+                        &mut input,
+                        heap.string(source)?,
+                        heap.string(flags)?,
+                    ))
+                    .await?;
+                }
+                if let Some(ObjectKind::Function { environment, .. }) = kind {
                     self.environments
                         .environment(environment)
                         .map_err(|_| SnapshotError::Invalid)?;

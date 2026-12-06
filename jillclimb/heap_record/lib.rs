@@ -325,6 +325,11 @@ where
             out.u8(16)?;
             out.u32(id.index())
         }
+        ObjectKind::RegExp { source, flags } => {
+            out.u8(17)?;
+            out.u32(source.index())?;
+            out.u32(flags.index())
+        }
         ObjectKind::Segmenter {
             granularity,
             locale,
@@ -348,7 +353,6 @@ where
         // internal-slot validator is available.
         ObjectKind::Arguments { .. }
         | ObjectKind::Generator(_)
-        | ObjectKind::RegExp { .. }
         | ObjectKind::RegExpStringIterator { .. }
         | ObjectKind::ArrayBuffer(_)
         | ObjectKind::TypedArray { .. }
@@ -418,6 +422,10 @@ where
         14 => ObjectKind::Promise(jobs::Promise::read_snapshot(input)?),
         15 => ObjectKind::PromiseFunction(jobs::Function::read_snapshot(input)?),
         16 => ObjectKind::BigInt(BigIntId::new(input.u32()?)),
+        17 => ObjectKind::RegExp {
+            source: StringId::new(input.u32()?),
+            flags: StringId::new(input.u32()?),
+        },
         18 => ObjectKind::Segmenter {
             granularity: StringId::new(input.u32()?),
             locale: StringId::new(input.u32()?),

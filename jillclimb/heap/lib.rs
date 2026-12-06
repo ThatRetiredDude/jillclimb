@@ -2013,10 +2013,17 @@ impl<H: HeapHost> Heap<H> {
                     return Err(SnapshotError::Invalid);
                 }
             }
+            ObjectKind::RegExp { source, flags } => {
+                if !external(object.kind) {
+                    return Err(SnapshotError::Invalid);
+                }
+                self.string(source)?;
+                self.string(flags)?;
+                self.check_last_index(input, object)?;
+            }
             ObjectKind::HostFunction(Some(_))
             | ObjectKind::Generator(_)
             | ObjectKind::Arguments { .. }
-            | ObjectKind::RegExp { .. }
             | ObjectKind::RegExpStringIterator { .. }
             | ObjectKind::ArrayBuffer(_)
             | ObjectKind::TypedArray { .. }
@@ -2028,6 +2035,40 @@ impl<H: HeapHost> Heap<H> {
             }
         }
         Ok(())
+    }
+
+    // RegExp instances have an own lastIndex data property. Its value is
+    // arbitrary and a guest can make it non-writable.
+    fn check_last_index<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        object: Object,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let mut next = object.last;
+        while let Some(index) = next {
+            input.work(1)?;
+            let Entry::Property(property) = self.slot(index)? else {
+                return Err(SnapshotError::Invalid);
+            };
+            if let PropertyKey::String(key) = property.key
+                && self.string(key)? == b"lastIndex".map(u16::from)
+                && matches!(
+                    property.descriptor,
+                    Some(Descriptor {
+                        configurable: false,
+                        enumerable: false,
+                        kind: Kind::Data { .. },
+                    })
+                )
+            {
+                return Ok(());
+            }
+            next = property.previous;
+        }
+        Err(SnapshotError::Invalid)
     }
 
     // JSON.stringify trusts this brand to bypass quoting. The object must

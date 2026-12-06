@@ -763,6 +763,75 @@ fn restored_locale() {
     }
 }
 
+/// A standalone heap cannot verify the pattern. Even when a caller links
+/// it, the object must own the permanent, non-enumerable index property.
+#[test]
+fn regexp_last_index() {
+    let policy = Policy::permissive();
+    for (name, configurable, enumerable, writable, valid) in [
+        ("lastIndex", false, false, true, true),
+        ("lastIndex", false, false, false, true),
+        ("lastIndex", false, true, true, false),
+        ("lastIndex", true, false, true, false),
+        ("lastindex", false, false, true, false),
+    ] {
+        let host = Provider::default();
+        let mut live = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut live, 6, 22)).unwrap();
+        let source = heap.intern_str(&host, &mut live, "a+").unwrap();
+        let flags = heap.intern_str(&host, &mut live, "yg").unwrap();
+        let key = heap.intern_str(&host, &mut live, name).unwrap();
+        let object = heap
+            .create_object(&host, &mut live, ObjectKind::RegExp { source, flags }, None)
+            .unwrap();
+        let descriptor = Descriptor {
+            configurable,
+            enumerable,
+            kind: Kind::Data {
+                writable,
+                value: Value::Object(object),
+            },
+        };
+        assert!(
+            heap.define(
+                &host,
+                &mut live,
+                object,
+                PropertyKey::String(key),
+                descriptor.into()
+            )
+            .unwrap()
+        );
+        let (records, checkpoint) = Packet::capture(&host, &live, &heap);
+        drop(heap);
+        for linked in [false, true] {
+            let mut tape = records.clone();
+            let (mut input, mut budget) =
+                Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+            let result = if linked {
+                finish(Heap::stage_snapshot(
+                    &host,
+                    &mut budget,
+                    &mut input,
+                    |kind| matches!(kind, ObjectKind::RegExp { .. }),
+                ))
+            } else {
+                finish(Heap::read_snapshot(&host, &mut budget, &mut input))
+            };
+            if linked && valid {
+                let heap = result.unwrap();
+                input.finish().unwrap();
+                assert_eq!(Packet::capture(&host, &budget, &heap).0.0, records.0);
+            } else {
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            }
+            assert_eq!(host.live.get(), 0);
+        }
+    }
+}
+
 /// Reject malformed ownership, ranges, registry collisions, aliases to the
 /// wrong kind and cycles even under a fully permissive policy.
 #[test]
