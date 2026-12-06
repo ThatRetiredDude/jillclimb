@@ -9,10 +9,12 @@ fn check(source: &str) {
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy))
         .unwrap_or_else(|e| panic!("{source} failed compilation with {e}"));
-    let realm = Realm::new(&Local, &policy);
-    let result =
-        run(realm.execute(&program)).unwrap_or_else(|e| panic!("{source} failed with {e}"));
-    assert_eq!(result, Value::Boolean(true), "{source}");
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let result =
+            run(realm.execute(&program)).unwrap_or_else(|e| panic!("{source} failed with {e}"));
+        assert_eq!(result, Value::Boolean(true), "{source}");
+    }
 }
 
 /// A copied event queue retains its callbacks independently of edits to
@@ -61,5 +63,46 @@ fn species() {
         "let target={set length(n){throw n}};let a=[3,4];let count=0;\
            function make(n){count=n;return target} a.constructor={[Symbol.species]:make};\
            try{a.slice(-1);false}catch(e){e===1 && count===1 && target[0]===4}",
+    );
+}
+
+/// Construction reads the new target's prototype exactly once, before
+/// checking an invalid sparse length, and with the genuine receiver.
+#[test]
+fn constructor_prototype() {
+    for script in [
+        "let seen=0, base={}, ctor=new Proxy(function(){},{
+            get(t,k,r){if(k!=='prototype'||r!==ctor)throw 7;seen++;return base}
+          });
+          Reflect.get=function(){throw 8};
+          let a=Reflect.construct(Array,[1,2],ctor);
+          let b=Reflect.construct(Array,[5],ctor);
+          Array.isArray(a) && seen===2 && Object.getPrototypeOf(a)===base &&
+          a.length===2 && a[1]===2 && Object.getPrototypeOf(b)===base &&
+          b.length===5 && !(0 in b)",
+        "let tag={}, ctor=new Proxy(function(){},{get(){throw tag}});
+         try{Reflect.construct(Array,[-1],ctor);false}catch(e){e===tag}",
+        "let ctor=new Proxy(function(){},{get(){return null}});
+         let a=Reflect.construct(Array,[],ctor);
+         Array.isArray(a) && Object.getPrototypeOf(a)===Array.prototype",
+    ] {
+        check(script);
+    }
+}
+
+/// Only a non-object prototype triggers realm lookup, where a new
+/// target revoked during the property read must now be rejected.
+#[test]
+fn revoke_during_prototype_get() {
+    check(
+        "function test(proto) {
+           let pair=Proxy.revocable(function(){},{
+             get(t,k){if(k!=='prototype')throw 1;pair.revoke();return proto}
+           });
+           return Reflect.construct(Array,[],pair.proxy)
+         }
+         let base={}, a=test(base), threw=false;
+         try{test(0)}catch(e){threw=e instanceof TypeError}
+         threw && Array.isArray(a) && Object.getPrototypeOf(a)===base",
     );
 }

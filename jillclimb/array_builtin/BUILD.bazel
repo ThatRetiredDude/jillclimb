@@ -16,6 +16,7 @@ interpreter_library(
         "//jillclimb/binary",
         "//jillclimb/call",
         "//jillclimb/coerce",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/length",

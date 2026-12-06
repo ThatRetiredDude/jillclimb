@@ -40,7 +40,7 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Prototype,
+    Prototype(ObjectId),
     Concat(array_concat::Resume),
     Deque(array_deque::Resume),
     Slice(array_slice::Resume),
@@ -219,20 +219,24 @@ where
     }
     let method = match method {
         ArrayMethod::Constructor => {
-            let prototype = if let Some(target) = call.new_target {
-                match access::named(host, budget, heap, target, &b"prototype".map(u16::from))? {
-                    Get::Value(value) => value,
-                    Get::Getter(callee) => {
-                        return Ok(Step::Call {
-                            callee,
-                            receiver: Value::Object(target),
-                            args: Arguments::None,
-                            resume: Resume(Phase::Prototype),
-                        });
-                    }
-                }
+            let target = if let Some(target) = call.new_target {
+                target
             } else {
-                Value::Undefined
+                heap.intrinsic(Intrinsic::Array)?
+            };
+            let step = pin!(constructor_prototype::begin(
+                host,
+                budget,
+                heap,
+                target,
+                Intrinsic::ArrayPrototype
+            ))
+            .await?;
+            let prototype = match step {
+                constructor_prototype::Step::Ready(id) => id,
+                constructor_prototype::Step::Invoke(step) => {
+                    return Ok(step.map_resume(|()| Resume(Phase::Prototype(target))));
+                }
             };
             return pin!(construct(host, budget, heap, call, prototype)).await;
         }
@@ -370,7 +374,20 @@ where
             Deque,
             array_deque::resume(host, budget, heap, next, call, Ok(value))
         ),
-        Phase::Prototype => pin!(construct(host, budget, heap, call, value)).await,
+        Phase::Prototype(target) => {
+            let Some(prototype) = constructor_prototype::finish(
+                host,
+                budget,
+                heap,
+                target,
+                value,
+                Intrinsic::ArrayPrototype,
+            )?
+            else {
+                return Ok(TYPE_ERROR);
+            };
+            pin!(construct(host, budget, heap, call, prototype)).await
+        }
         Phase::Length(search, next) => {
             let step = pin!(array_length::resume(host, budget, heap, next, Ok(value))).await?;
             pin!(search.length(host, budget, heap, call, step)).await
@@ -403,16 +420,11 @@ async fn construct<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     call: Call<'_>,
-    prototype: Value,
+    prototype: ObjectId,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let prototype = if let Value::Object(id) = prototype {
-        id
-    } else {
-        heap.intrinsic(Intrinsic::ArrayPrototype)?
-    };
     if let [Value::Number(n)] = call.args {
         let Some(length) = array_length(*n) else {
             return Ok(RANGE_ERROR);
