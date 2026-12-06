@@ -532,6 +532,16 @@ fn parse_comparison() {
     assert_ne!(parse("({1.0: 3})"), parse("({'1.0': 3})"));
     assert_ne!(parse("({x: 3})"), parse("({y: 3})"));
     assert_ne!(parse("({x: 3})"), parse("({[x]: 3})"));
+    let accessor = parse("class C { accessor x = 5; }");
+    assert_eq!(accessor, parse("class C { accessor 'x' = 5; }"));
+    assert_eq!(
+        parse("class C { accessor 1.0; }"),
+        parse("class C { accessor '1'; }")
+    );
+    assert_ne!(accessor, parse("class C { accessor [x] = 5; }"));
+    assert_ne!(accessor, parse("class C { x = 5; }"));
+    assert_ne!(accessor, parse("class C { static accessor x = 5; }"));
+    assert_ne!(accessor, parse("class C { accessor x = '5'; }"));
     let setter = parse("({__proto__: null})");
     assert_eq!(setter, parse("({'__proto__': null})"));
     assert_ne!(setter, parse("({['__proto__']: null})"));

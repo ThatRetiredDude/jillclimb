@@ -42,6 +42,7 @@ pub fn normalized(source: &str, nodes: &[Node]) -> Option<u64> {
                                 | Kind::Setter
                                 | Kind::Constructor
                                 | Kind::Field
+                                | Kind::AutoAccessor
                         )
                     })
                 {
