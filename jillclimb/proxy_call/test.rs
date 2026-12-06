@@ -194,3 +194,178 @@ fn metered_frames() {
         .join()
         .unwrap();
 }
+
+/// Binding snapshots the prototype first. The own length descriptor only
+/// controls whether to Get length. Public Reflect replacements cannot interfere.
+#[test]
+fn bind_metadata_order() {
+    check(
+        r#"
+        const parent = {};
+        const receiver = {};
+        const getParent = Reflect.getPrototypeOf;
+        Reflect.get = Reflect.getPrototypeOf = Reflect.getOwnPropertyDescriptor = () => { throw 1; };
+        let trace = "", present = true;
+        function f(x) { return this === receiver && x === 23; }
+        const p = new Proxy(f, {
+            getPrototypeOf(t) { if (t !== f) throw 2; trace += "P"; return parent; },
+            getOwnPropertyDescriptor(t, k) {
+                if (t !== f || k !== "length") throw 3;
+                trace += "H";
+                if (present) return { value: 99, configurable: true };
+            },
+            get(t, k, r) {
+                if (t !== f || r !== p) throw 4;
+                if (k === "length") { trace += "L"; return 5.9; }
+                if (k === "name") { trace += "N"; return "trap"; }
+                throw 5;
+            }
+        });
+        const bind = Function.prototype.bind;
+        const first = bind.call(p, receiver, 23);
+        if (getParent(first) !== parent || first.length !== 4 || first.name !== "bound trap") throw 6;
+        present = false;
+        const second = bind.call(p, receiver, 23);
+        getParent(second) === parent && second.length === 0 && first() && second() && trace === "PHLNPHN";
+    "#,
+    );
+}
+
+/// The instance operator reads the method before the prototype and
+/// observes each live parent trap, including a transient self reference.
+#[test]
+fn instance_trap_order() {
+    check(
+        r#"
+        const marker = {};
+        const has = Symbol.hasInstance;
+        const ordinary = Function.prototype[has];
+        let trace = "", first = true;
+        const ctor = new Proxy(function() {}, {
+            get(t, k, r) {
+                if (r !== ctor) throw 1;
+                if (k === has) { trace += "H"; return ordinary; }
+                if (k === "prototype") { trace += "P"; return marker; }
+                throw 2;
+            }
+        });
+        const value = new Proxy({}, {
+            getPrototypeOf() {
+                trace += "V";
+                if (first) { first = false; return value; }
+                return marker;
+            }
+        });
+        const custom = new Proxy({}, {
+            get(t, k, r) {
+                if (k !== has || r !== custom) throw 3;
+                return function(x) { return this === custom && x === 17; };
+            }
+        });
+        Reflect.getPrototypeOf = Reflect.get = () => { throw 4; };
+        !(3 instanceof ctor) && value instanceof ctor && 17 instanceof custom && trace === "HHPVV";
+    "#,
+    );
+}
+
+/// Forwarding retains new.target. Only a primitive prototype result
+/// needs realm lookup, which observes revocation inside the get trap.
+#[test]
+fn constructor_realm_after_revocation() {
+    check(
+        r#"
+        let entered = 0, reads = 0;
+        function C() { entered++; this.target = new.target; }
+        const p = new Proxy(C, {});
+        Reflect.get = () => { throw 1; };
+        const instance = new p();
+        if (instance.target !== p || Object.getPrototypeOf(instance) !== C.prototype) throw 2;
+        function alternate(result) {
+            const pair = Proxy.revocable(C, {
+                get(t, k, r) {
+                    if (k !== "prototype" || r !== pair.proxy) throw 3;
+                    reads++;
+                    pair.revoke();
+                    return result;
+                }
+            });
+            return pair.proxy;
+        }
+        const marker = {};
+        const other = alternate(marker);
+        const provided = Reflect.construct(C, [], other);
+        if (provided.target !== other || Object.getPrototypeOf(provided) !== marker) throw 4;
+        try { Reflect.construct(C, [], alternate(null)); throw 5; }
+        catch (e) { if (!(e instanceof TypeError)) throw 6; }
+        const pair = Proxy.revocable(C, {});
+        const bound = Function.prototype.bind.call(pair.proxy);
+        Object.defineProperty(bound, "prototype", { get() { pair.revoke(); return 0; } });
+        try { Reflect.construct(C, [], bound); throw 7; }
+        catch (e) { if (!(e instanceof TypeError)) throw 8; }
+        entered === 2 && reads === 2;
+    "#,
+    );
+}
+
+/// Repeated proxy parent queries resume in the same frame. A dynamic
+/// chain can revisit a proxy many times on a small native stack.
+#[test]
+fn repeated_parent_queries() {
+    let program = run(compile(
+        &Local,
+        r#"
+        function C() {}
+        let visits = 0;
+        const node = new Proxy({}, {
+            getPrototypeOf() { return ++visits < 512 ? node : C.prototype; }
+        });
+        node instanceof C && visits === 512;
+        "#,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut policy = Policy::default();
+            policy.set(Resource::Frames, Limit::Finite(8));
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A proxy list intercepts length conversion and each following Get.
+/// Invalid constructors fail before any of those effects.
+#[test]
+fn argument_trap_order() {
+    check(
+        r#"
+        let trace = "";
+        const target = [3, 4];
+        const args = new Proxy(target, {
+            get(t, k, r) {
+                if (t !== target || r !== args) throw 1;
+                if (k === "length") {
+                    trace += "L";
+                    return { valueOf() { trace += "V"; return 2; } };
+                }
+                if (k === "0") { trace += "A"; t[1] = 5; return 6; }
+                if (k === "1") { trace += "B"; return t[1]; }
+                throw 2;
+            }
+        });
+        function C(a, b) { this.sum = a + b; trace += "C"; }
+        const invalid = new Proxy(() => 0, {});
+        Reflect.get = () => { throw 3; };
+        try { Reflect.construct(C, args, invalid); throw 4; }
+        catch (e) { if (!(e instanceof TypeError)) throw 5; }
+        const obj = Reflect.construct(C, args);
+        C.apply(obj, args);
+        trace === "LVABCLVABC" && obj.sum === 11;
+    "#,
+    );
+}
