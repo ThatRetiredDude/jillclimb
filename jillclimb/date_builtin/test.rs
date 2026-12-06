@@ -1,0 +1,494 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use call::{BuiltinStep, Call, ErrorKind};
+use heap::{Heap, HeapHost};
+use heap_test_host::{Local, ready};
+use intrinsic::{DateMethod, Intrinsic, WellKnownSymbol};
+use policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
+use property::Kind;
+use value::{PropertyKey, Value};
+
+struct Realm {
+    heap: Heap<Local>,
+    budget: Budget,
+}
+
+impl Realm {
+    fn new() -> Self {
+        let mut budget = Budget::new(&Policy::default());
+        let heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        Self { heap, budget }
+    }
+
+    fn call(&mut self, method: DateMethod, receiver: Value, args: &[Value]) -> BuiltinStep {
+        let new_target = if method == DateMethod::Constructor {
+            Some(self.heap.intrinsic(Intrinsic::Date).unwrap())
+        } else {
+            None
+        };
+        ready(date_builtin::call(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            method,
+            Call {
+                receiver,
+                new_target,
+                args,
+            },
+        ))
+        .unwrap()
+    }
+
+    fn create(&mut self, args: &[Value]) -> Value {
+        let BuiltinStep::Return(date @ Value::Object(_)) =
+            self.call(DateMethod::Constructor, Value::Undefined, args)
+        else {
+            panic!("expected Date object");
+        };
+        date
+    }
+
+    fn read(&mut self, method: DateMethod, receiver: Value) -> f64 {
+        let BuiltinStep::Return(Value::Number(n)) = self.call(method, receiver, &[]) else {
+            panic!("expected numeric result");
+        };
+        n
+    }
+
+    fn string(&mut self, text: &str) -> Value {
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, text.len())).unwrap();
+        Value::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, text)
+                .unwrap(),
+        )
+    }
+}
+
+struct Clock {
+    reads: Cell<usize>,
+    millis: Cell<i64>,
+    cancelled: Cell<bool>,
+    pending: bool,
+}
+
+impl Clock {
+    const fn new(millis: i64) -> Self {
+        Self {
+            reads: Cell::new(0),
+            millis: Cell::new(millis),
+            cancelled: Cell::new(false),
+            pending: false,
+        }
+    }
+}
+
+impl Host for Clock {
+    type Error = <Local as Host>::Error;
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+
+    fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> {
+        self.reads.set(self.reads.get() + 1);
+        poll_fn(|_| {
+            if self.pending {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(Some(self.millis.get())))
+            }
+        })
+    }
+}
+
+impl HeapHost for Clock {
+    type HeapSlots = <Local as HeapHost>::HeapSlots;
+    type StringUnits = <Local as HeapHost>::StringUnits;
+
+    fn heap_slots(&self, n: usize) -> impl Future<Output = Result<Self::HeapSlots, Self::Error>> {
+        Local.heap_slots(n)
+    }
+
+    fn string_units(
+        &self,
+        n: usize,
+    ) -> impl Future<Output = Result<Self::StringUnits, Self::Error>> {
+        Local.string_units(n)
+    }
+}
+
+/// A one-argument Date copies its internal time or parses a string. Copying
+/// preserves milliseconds that are omitted by ordinary string conversion.
+#[test]
+fn constructor_and_getters() {
+    let mut realm = Realm::new();
+    let text = realm.string("1970-01-01T00:59:59.999+01:00");
+    let date = realm.create(&[text]);
+    let copy = realm.create(&[date]);
+    assert_ne!(date, copy);
+    for (method, expected) in [
+        (DateMethod::GetTime, -1.0),
+        (DateMethod::ValueOf, -1.0),
+        (DateMethod::GetFullYear, 1969.0),
+        (DateMethod::GetYear, 69.0),
+        (DateMethod::GetUtcMonth, 11.0),
+        (DateMethod::GetDay, 3.0),
+        (DateMethod::GetDate, 31.0),
+        (DateMethod::GetUtcHours, 23.0),
+        (DateMethod::GetUtcMinutes, 59.0),
+        (DateMethod::GetSeconds, 59.0),
+        (DateMethod::GetMilliseconds, 999.0),
+        (DateMethod::GetTimezoneOffset, 0.0),
+    ] {
+        assert_eq!(realm.read(method, copy), expected);
+    }
+    let iso = realm.string("1969-12-31T23:59:59.999Z");
+    assert_eq!(
+        realm.call(DateMethod::ToIsoString, date, &[]),
+        BuiltinStep::Return(iso)
+    );
+    assert_eq!(
+        realm.call(DateMethod::Parse, Value::Undefined, &[iso]),
+        BuiltinStep::Return(Value::Number(-1.0))
+    );
+    let prototype = Value::Object(realm.heap.intrinsic(Intrinsic::DatePrototype).unwrap());
+    assert_eq!(
+        realm.call(DateMethod::GetTime, prototype, &[]),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+}
+
+/// Omitted optional fields retain defaults. Explicit undefined invalidates a
+/// date, and only full-year, legacy year and time setters can recover it.
+#[test]
+fn setters_and_invalid_dates() {
+    let mut realm = Realm::new();
+    let date = realm.create(&[Value::Number(0.0)]);
+    assert_eq!(
+        realm.call(DateMethod::SetUtcHours, date, &[Value::Number(-1.0)]),
+        BuiltinStep::Return(Value::Number(-3_600_000.0))
+    );
+    realm.call(
+        DateMethod::SetMonth,
+        date,
+        &[Value::Number(0.0), Value::Undefined],
+    );
+    assert!(realm.read(DateMethod::GetTime, date).is_nan());
+    assert!(realm.read(DateMethod::GetTimezoneOffset, date).is_nan());
+    assert_eq!(
+        realm.call(DateMethod::ToIsoString, date, &[]),
+        BuiltinStep::Error(ErrorKind::Range)
+    );
+    let invalid = realm.string("Invalid Date");
+    assert_eq!(
+        realm.call(DateMethod::ToLocaleDateString, date, &[]),
+        BuiltinStep::Return(invalid)
+    );
+    realm.call(DateMethod::SetSeconds, date, &[Value::Number(0.0)]);
+    assert!(realm.read(DateMethod::GetTime, date).is_nan());
+    realm.call(DateMethod::SetUtcFullYear, date, &[Value::Number(0.0)]);
+    assert_eq!(realm.read(DateMethod::GetTime, date), -62_167_219_200_000.0);
+    realm.call(DateMethod::SetYear, date, &[Value::Number(-0.9)]);
+    assert_eq!(realm.read(DateMethod::GetFullYear, date), 1900.0);
+    realm.call(DateMethod::SetTime, date, &[Value::Number(-0.9)]);
+    assert_eq!(realm.read(DateMethod::GetTime, date).to_bits(), 0);
+}
+
+/// Coercion errors precede an invalid-date early return and cannot publish a
+/// partial update. Extra arguments beyond a method's arity are ignored.
+#[test]
+fn coercion_order() {
+    let mut realm = Realm::new();
+    let symbol = Value::Symbol(realm.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+    let date = realm.create(&[Value::Null]);
+    let args = [Value::Number(10.0), symbol];
+    for value in [0.0, f64::NAN] {
+        realm.call(DateMethod::SetTime, date, &[Value::Number(value)]);
+        assert_eq!(
+            realm.call(DateMethod::SetSeconds, date, &args),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert_eq!(
+            realm.read(DateMethod::GetTime, date).to_bits(),
+            value.to_bits()
+        );
+    }
+    assert_eq!(
+        realm.call(DateMethod::SetTime, date, &args),
+        BuiltinStep::Return(Value::Number(10.0))
+    );
+    assert_eq!(
+        realm.call(DateMethod::Parse, date, &[symbol]),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    let mut args = [Value::Number(0.0); 8];
+    args[0] = realm.string("70");
+    args[2] = Value::Boolean(true);
+    args[7] = symbol;
+    assert_eq!(
+        realm.call(DateMethod::Utc, date, &args),
+        BuiltinStep::Return(Value::Number(0.0))
+    );
+    assert!(realm.read(DateMethod::Utc, Value::Undefined).is_nan());
+}
+
+/// The three clock-reading paths use only the selected host. Date called as
+/// a function ignores its arguments, even a symbol which cannot be coerced.
+#[test]
+fn explicit_clock() {
+    let host = Clock::new(123);
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&host, &mut budget)).unwrap();
+    let constructor = heap.intrinsic(Intrinsic::Date).unwrap();
+    let symbol = heap.well_known(WellKnownSymbol::Iterator).unwrap();
+    let mut invoke = |method, receiver, new_target, args: &[Value]| {
+        ready(date_builtin::call(
+            &host,
+            &mut budget,
+            &mut heap,
+            method,
+            Call {
+                receiver,
+                new_target,
+                args,
+            },
+        ))
+    };
+    let now = invoke(DateMethod::Now, Value::Undefined, None, &[]).unwrap();
+    assert_eq!(now, BuiltinStep::Return(Value::Number(123.0)));
+    let BuiltinStep::Return(date) = invoke(
+        DateMethod::Constructor,
+        Value::Undefined,
+        Some(constructor),
+        &[],
+    )
+    .unwrap() else {
+        panic!("expected a date");
+    };
+    assert_eq!(invoke(DateMethod::GetTime, date, None, &[]).unwrap(), now);
+    let rendered = invoke(DateMethod::ToString, date, None, &[]).unwrap();
+    assert_eq!(
+        invoke(
+            DateMethod::Constructor,
+            Value::Undefined,
+            None,
+            &[Value::Symbol(symbol)]
+        )
+        .unwrap(),
+        rendered
+    );
+    assert_eq!(host.reads.get(), 3);
+    host.millis.set(i64::MAX);
+    assert!(matches!(
+        invoke(DateMethod::Now, Value::Undefined, None, &[]),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(budget.used(Resource::HostOperations), 0);
+}
+
+/// A permissive policy grants no capability, and a zero host-operation
+/// quota prevents the clock from being read even when it is available.
+#[test]
+fn denied_clock() {
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[],
+    };
+    let mut policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    assert!(matches!(
+        ready(date_builtin::call(
+            &Local,
+            &mut budget,
+            &mut Heap::new(),
+            DateMethod::Now,
+            call
+        )),
+        Err(Fault::MissingCapability(Capability::Clock))
+    ));
+    assert_eq!(budget.used(Resource::HostOperations), 0);
+    let host = Clock::new(0);
+    policy.set(Resource::HostOperations, Limit::Finite(0));
+    let mut budget = Budget::new(&policy);
+    assert!(matches!(
+        ready(date_builtin::call(
+            &host,
+            &mut budget,
+            &mut Heap::new(),
+            DateMethod::Now,
+            call
+        )),
+        Err(Fault::Exhausted(Resource::HostOperations))
+    ));
+    assert_eq!(host.reads.get(), 0);
+}
+
+/// A cancelled or dropped pending clock request releases its host-operation
+/// reservation but does not refund fuel. Cancellation survives unlimited quotas.
+#[test]
+fn suspended_clock() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Clock {
+            pending: true,
+            ..Clock::new(0)
+        };
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: None,
+            args: &[],
+        };
+        let mut context = Context::from_waker(Waker::noop());
+        for cancel in [false, true] {
+            {
+                let mut request = pin!(date_builtin::call(
+                    &host,
+                    &mut budget,
+                    &mut heap,
+                    DateMethod::Now,
+                    call
+                ));
+                assert!(request.as_mut().poll(&mut context).is_pending());
+                if cancel {
+                    host.cancelled.set(true);
+                    assert!(matches!(
+                        request.poll(&mut context),
+                        Poll::Ready(Err(Fault::Cancelled))
+                    ));
+                }
+            }
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        assert_eq!(budget.used(Resource::Fuel), 2);
+        assert_eq!(host.reads.get(), 2);
+    }
+}
+
+/// Date.parse converts primitive values to text. Generic prototype methods
+/// reject invalid hints and nullish receivers before any guest callback.
+#[test]
+fn primitive_conversions() {
+    let mut realm = Realm::new();
+    assert_eq!(
+        realm.call(
+            DateMethod::Parse,
+            Value::Undefined,
+            &[Value::Number(1970.0)]
+        ),
+        BuiltinStep::Return(Value::Number(0.0))
+    );
+    let date = realm.create(&[Value::Boolean(true)]);
+    let invalid = realm.string("default\0");
+    let valid = realm.string("number");
+    for (receiver, hint) in [(date, invalid), (date, Value::Null), (Value::Null, valid)] {
+        assert_eq!(
+            realm.call(DateMethod::ToPrimitive, receiver, &[hint]),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+    }
+    assert_eq!(
+        realm.call(DateMethod::ToJson, Value::Null, &[]),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+}
+
+/// Annex B shares the original UTC formatter with toGMTString. The symbol
+/// conversion method is configurable but not initially writable.
+#[test]
+fn prototype_alias_and_attributes() {
+    let mut realm = Realm::new();
+    let proto = realm.heap.intrinsic(Intrinsic::DatePrototype).unwrap();
+    let mut method = |name: &str| {
+        let Value::String(id) = realm.string(name) else {
+            panic!("expected key");
+        };
+        let d = realm
+            .heap
+            .own(&Local, &mut realm.budget, proto, PropertyKey::String(id))
+            .unwrap()
+            .unwrap();
+        assert!(d.configurable && !d.enumerable);
+        let Kind::Data {
+            value: Value::Object(id),
+            writable: true,
+        } = d.kind
+        else {
+            panic!("expected method");
+        };
+        id
+    };
+    assert_eq!(method("toGMTString"), method("toUTCString"));
+    let key = PropertyKey::Symbol(realm.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let d = realm
+        .heap
+        .own(&Local, &mut realm.budget, proto, key)
+        .unwrap()
+        .unwrap();
+    assert!(d.configurable && !d.enumerable);
+    assert!(matches!(
+        d.kind,
+        Kind::Data {
+            value: Value::Object(_),
+            writable: false
+        }
+    ));
+}
+
+/// A distinct new target supplies the prototype without changing the
+/// internal Date brand.
+#[test]
+fn alternate_new_target() {
+    let mut realm = Realm::new();
+    let constructor = realm.heap.intrinsic(Intrinsic::Number).unwrap();
+    let prototype = realm.heap.intrinsic(Intrinsic::NumberPrototype).unwrap();
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: Some(constructor),
+        args: &[Value::Number(42.0)],
+    };
+    let result = ready(date_builtin::call(
+        &Local,
+        &mut realm.budget,
+        &mut realm.heap,
+        DateMethod::Constructor,
+        call,
+    ))
+    .unwrap();
+    let BuiltinStep::Return(Value::Object(id)) = result else {
+        panic!("expected Date");
+    };
+    assert_eq!(realm.heap.prototype(id).unwrap(), Some(prototype));
+    assert_eq!(realm.read(DateMethod::GetTime, Value::Object(id)), 42.0);
+}
+
+/// A non-finite component invalidates the stored date. An out-of-range
+/// year may still be valid after month balancing in `MakeDay`.
+#[test]
+fn setter_clips_after_balancing() {
+    let mut realm = Realm::new();
+    let date = realm.create(&[Value::Number(0.0)]);
+    let result = realm.call(DateMethod::SetUtcDate, date, &[Value::Number(f64::NAN)]);
+    assert!(matches!(result, BuiltinStep::Return(Value::Number(n)) if n.is_nan()));
+    assert!(realm.read(DateMethod::GetTime, date).is_nan());
+    realm.call(DateMethod::SetTime, date, &[Value::Number(0.0)]);
+    let result = realm.call(
+        DateMethod::SetUtcFullYear,
+        date,
+        &[Value::Number(-300_000.0), Value::Number(3_600_000.0)],
+    );
+    assert_eq!(
+        result,
+        BuiltinStep::Return(Value::Number(-62_167_219_200_000.0))
+    );
+    assert_eq!(realm.read(DateMethod::GetUtcFullYear, date), 0.0);
+}
