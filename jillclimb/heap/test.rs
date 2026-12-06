@@ -1593,6 +1593,88 @@ fn template_publication() {
     }
 }
 
+/// Field links preserve each class's source order and stay out of own keys.
+/// An unauthorized ordinal or mismatched capture discards the initializer.
+#[test]
+fn instance_fields() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        finish(heap.reserve(&host, &mut budget, 12, 0)).unwrap();
+        let closure = |function, environment| ObjectKind::Function {
+            program: 0,
+            function,
+            environment,
+        };
+        let a = heap
+            .create_object(&host, &mut budget, closure(0, 1), None)
+            .unwrap();
+        let b = heap
+            .create_object(&host, &mut budget, closure(0, 1), None)
+            .unwrap();
+        let key = PropertyKey::Symbol(heap.create_symbol(&host, &mut budget, None).unwrap());
+        for (class, index, capture, expected) in [
+            (a, 0, 1, true),
+            (b, 0, 1, true),
+            (a, 0, 1, false),
+            (a, 1, 2, false),
+            (a, 1, 1, true),
+        ] {
+            let mut batch = heap.batch();
+            let initializer = batch
+                .create_object(&host, &mut budget, closure(1, capture), None)
+                .unwrap();
+            let field = heap::ClassField {
+                class,
+                key,
+                initializer,
+            };
+            let result = batch.commit_field(&host, &mut budget, field, |ordinal| index == ordinal);
+            if expected {
+                result.unwrap();
+                assert_eq!(
+                    heap.class_field(&host, &mut budget, class, index).unwrap(),
+                    field
+                );
+            } else {
+                assert_eq!(result, Err(Fault::InvalidState));
+                assert_eq!(heap.kind(initializer), Err(Fault::InvalidState));
+            }
+        }
+        assert_ne!(
+            heap.class_field(&host, &mut budget, a, 0).unwrap(),
+            heap.class_field(&host, &mut budget, a, 1).unwrap()
+        );
+        assert_eq!(
+            heap.class_field(&host, &mut budget, b, 1),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(heap.own_key_count(&host, &mut budget, a), Ok(0));
+        let mut data = Packet::default();
+        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+        assert_eq!(
+            heap.write_snapshot(&mut out),
+            Err(SnapshotError::Fault(Fault::Unsupported))
+        );
+        let mut batch = heap.batch();
+        let initializer = batch
+            .create_object(&host, &mut budget, closure(2, 1), None)
+            .unwrap();
+        let field = heap::ClassField {
+            class: a,
+            key,
+            initializer,
+        };
+        host.cancel_on_write.set(true);
+        assert_eq!(
+            batch.commit_field(&host, &mut budget, field, |index| index == 2),
+            Err(Fault::Cancelled)
+        );
+        assert_eq!(heap.kind(initializer), Err(Fault::InvalidState));
+    }
+}
+
 /// Root links are installed once. Prototype mutation rejects cycles,
 /// invalid handles and changing the intrinsic object prototype.
 #[test]
