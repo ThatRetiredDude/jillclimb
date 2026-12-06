@@ -14,8 +14,13 @@ fn embedder() -> Command {
 }
 
 fn send(bytes: &[u8]) -> Output {
+    send_lane(bytes, &[])
+}
+
+fn send_lane(bytes: &[u8], lane: &[&str]) -> Output {
     let mut child = embedder()
         .arg("--conformance")
+        .args(lane)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -145,6 +150,24 @@ fn async_signal() {
         output.stdout,
         b"ok\nfailure\nfailure\nfailure\nfailure\nfailure\nfailure\n"
     );
+}
+
+/// Parallel diagnostics must name the same global request as serial
+/// diagnostics. A missing completion remains a failure on every worker.
+#[test]
+fn global_request_ordinals() {
+    let requests = frame("async-script", &["1;", "a.js", "default"]).repeat(2);
+    let output = send_lane(&requests, &["3", "4"]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"failure\nfailure\n");
+    assert_eq!(
+        output.stderr,
+        b"request 3: missing async completion\nrequest 7: missing async completion\n"
+    );
+    for invalid in [["0", "1"], ["2", "1"], ["1", "0"], ["-1", "4"]] {
+        assert!(!send_lane(&[], &invalid).status.success());
+    }
+    assert!(!send_lane(&[], &["2"]).status.success());
 }
 
 /// Ordinary script success, an unverified pass signal and inconsistent

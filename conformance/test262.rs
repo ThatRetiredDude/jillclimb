@@ -9,7 +9,7 @@ use std::iter::Peekable;
 use std::path::Path;
 use std::str::Lines;
 
-use harness::{Result, Suite};
+use harness::{Ordered, Result};
 
 type Files = BTreeMap<String, Vec<u8>>;
 
@@ -122,7 +122,7 @@ fn files(root: &Path) -> Result<Vec<String>> {
 /// Harness entries run as separate global scripts in order. Module fixtures
 /// resolve relative to the program. Async success requires the completion signal.
 fn execute(
-    suite: &mut Suite,
+    suite: &mut Ordered,
     path: &str,
     source: &str,
     harness: &Files,
@@ -172,12 +172,7 @@ fn execute(
         };
         let mut parts = vec![code.as_bytes()];
         parts.extend_from_slice(&context);
-        let result = suite.request(mode, &parts)?;
-        suite.record(
-            &format!("{path}:{variant}"),
-            result == meta.expected,
-            &result,
-        )?;
+        suite.submit(mode, &parts, format!("{path}:{variant}"), &meta.expected)?;
     }
     Ok(())
 }
@@ -216,7 +211,7 @@ fn run() -> Result<()> {
     if fixtures.values().map(Files::len).sum::<usize>() != 313 {
         return Err("fixture inventory differs from pinned Test262".into());
     }
-    let mut suite = Suite::start()?;
+    let mut suite = Ordered::start()?;
     for path in programs {
         let (dir, _) = path.rsplit_once('/').ok_or("missing test directory")?;
         let source = fs::read_to_string(test.join(&path))?;

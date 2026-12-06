@@ -1,7 +1,7 @@
-//! One persistent embedding process per suite. Only case verdicts are eligible for XFAIL.
+//! Ordered suite accounting. Only case verdicts are eligible for XFAIL.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -12,9 +12,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub struct Suite {
-    child: Child,
-    input: BufWriter<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    workers: Vec<Worker>,
     report: BufWriter<File>,
     baseline: Baseline,
     seen: BTreeSet<String>,
@@ -30,21 +28,20 @@ pub struct Suite {
 impl Suite {
     /// Start the binary from the test's declared Bazel runfiles.
     pub fn start() -> Result<Self> {
+        Self::workers(1)
+    }
+
+    fn workers(count: usize) -> Result<Self> {
         let baseline = Baseline::parse(&fs::read_to_string(env::var("BASELINE")?)?)?;
         let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR")?;
         let mut report = BufWriter::new(File::create(Path::new(&dir).join("results.tsv"))?);
         writeln!(report, "case\tverdict\tobservation")?;
-        let mut child = Command::new(env::current_dir()?.join(env::var("EMBEDDER")?))
-            .arg("--conformance")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let input = BufWriter::new(child.stdin.take().ok_or("no stdin")?);
-        let output = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+        let mut workers = Vec::with_capacity(count);
+        for lane in 1..=count {
+            workers.push(Worker::start(lane, count)?);
+        }
         Ok(Self {
-            child,
-            input,
-            output,
+            workers,
             report,
             baseline,
             seen: BTreeSet::new(),
@@ -61,24 +58,12 @@ impl Suite {
     /// A payload begins with the mode and decimal part lengths separated by
     /// spaces, then LF and the concatenated bytes. Expectations stay in the grader.
     pub fn request(&mut self, mode: &str, parts: &[&[u8]]) -> Result<String> {
-        let mut frame = Vec::new();
-        write!(frame, "{mode}")?;
-        for part in parts {
-            write!(frame, " {}", part.len())?;
-        }
-        writeln!(frame)?;
-        for part in parts {
-            frame.extend_from_slice(part);
-        }
-        let size = u32::try_from(frame.len())?;
-        self.input.write_all(&size.to_le_bytes())?;
-        self.input.write_all(&frame)?;
-        self.input.flush()?;
-        let mut reply = String::new();
-        self.output.by_ref().take(4096).read_line(&mut reply)?;
-        if reply.pop() != Some('\n') || !valid_reply(&reply) {
-            return Err(format!("invalid or missing response {reply:?}").into());
-        }
+        self.workers[0].send(mode, parts)?;
+        self.receive(0, mode)
+    }
+
+    fn receive(&mut self, lane: usize, mode: &str) -> Result<String> {
+        let reply = self.workers[lane].receive()?;
         self.requested = true;
         // The plain greeting has no language semantics, including for negatives.
         self.unsupported |=
@@ -113,14 +98,12 @@ impl Suite {
 
     /// Require a clean shutdown, complete inventory and exact baseline match.
     pub fn finish(mut self) -> Result<()> {
-        drop(self.input);
         self.report.flush()?;
-        if !self.output.fill_buf()?.is_empty() {
-            return Err("unexpected trailing response".into());
+        for worker in self.workers {
+            worker.finish()?;
         }
-        let status = self.child.wait()?;
-        if !status.success() || self.requested {
-            return Err(format!("incomplete suite (interpreter {status})").into());
+        if self.requested {
+            return Err("unrecorded evaluation".into());
         }
 
         let name = env::var("SUITE")?;
@@ -147,6 +130,146 @@ impl Suite {
             Ok(value) if value == "1" && self.xfailed == 0 => Ok(()),
             Ok(value) if value == "1" => Err("known failures remain".into()),
             _ => Err("unset JILLCLIMB_STRICT or set it to 1".into()),
+        }
+    }
+}
+
+/// Test262 cases each require a single request and an exact reply.
+/// Keep one request outstanding per interpreter. Only the oldest may
+/// enter the report, irrespective of when the other workers finish.
+pub struct Ordered {
+    suite: Suite,
+    pending: VecDeque<Pending>,
+}
+
+impl Ordered {
+    pub fn start() -> Result<Self> {
+        Ok(Self {
+            suite: Suite::workers(4)?,
+            pending: VecDeque::new(),
+        })
+    }
+
+    pub fn submit(
+        &mut self,
+        mode: &'static str,
+        parts: &[&[u8]],
+        id: String,
+        expected: &str,
+    ) -> Result<()> {
+        let lane = if self.pending.len() == self.suite.workers.len() {
+            self.record_first()?
+        } else {
+            self.pending.len()
+        };
+        self.suite.workers[lane].send(mode, parts)?;
+        self.pending.push_back(Pending {
+            lane,
+            mode,
+            id,
+            expected: expected.to_owned(),
+        });
+        Ok(())
+    }
+
+    fn record_first(&mut self) -> Result<usize> {
+        let case = self.pending.pop_front().ok_or("no pending request")?;
+        let result = self
+            .suite
+            .receive(case.lane, case.mode)
+            .map_err(|error| format!("{}: {error}", case.id))?;
+        self.suite
+            .record(&case.id, result == case.expected, &result)?;
+        Ok(case.lane)
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        while !self.pending.is_empty() {
+            self.record_first()?;
+        }
+        self.suite.finish()
+    }
+}
+
+struct Pending {
+    lane: usize,
+    mode: &'static str,
+    id: String,
+    expected: String,
+}
+
+struct Worker {
+    child: Child,
+    input: Option<BufWriter<ChildStdin>>,
+    output: BufReader<ChildStdout>,
+}
+
+impl Worker {
+    fn start(first: usize, stride: usize) -> Result<Self> {
+        let mut command = Command::new(env::current_dir()?.join(env::var("EMBEDDER")?));
+        command.arg("--conformance");
+        if stride > 1 {
+            command.arg(first.to_string()).arg(stride.to_string());
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let input = BufWriter::new(child.stdin.take().ok_or("no stdin")?);
+        let output = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+        Ok(Self {
+            child,
+            input: Some(input),
+            output,
+        })
+    }
+
+    fn send(&mut self, mode: &str, parts: &[&[u8]]) -> Result<()> {
+        let mut frame = Vec::new();
+        write!(frame, "{mode}")?;
+        for part in parts {
+            write!(frame, " {}", part.len())?;
+        }
+        writeln!(frame)?;
+        for part in parts {
+            frame.extend_from_slice(part);
+        }
+        let size = u32::try_from(frame.len())?;
+        let input = self.input.as_mut().ok_or("closed request stream")?;
+        input.write_all(&size.to_le_bytes())?;
+        input.write_all(&frame)?;
+        input.flush()?;
+        Ok(())
+    }
+
+    fn receive(&mut self) -> Result<String> {
+        let mut reply = String::new();
+        self.output.by_ref().take(4096).read_line(&mut reply)?;
+        if reply.pop() != Some('\n') || !valid_reply(&reply) {
+            return Err(format!("invalid or missing response {reply:?}").into());
+        }
+        Ok(reply)
+    }
+
+    fn finish(mut self) -> Result<()> {
+        drop(self.input.take());
+        if !self.output.fill_buf()?.is_empty() {
+            return Err("unexpected trailing response".into());
+        }
+        let status = self.child.wait()?;
+        if !status.success() {
+            return Err(format!("incomplete suite (interpreter {status})").into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Also reap idle or blocked siblings on transport/setup failure.
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }

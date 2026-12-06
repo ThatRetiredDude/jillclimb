@@ -186,21 +186,46 @@ fn main() -> io::Result<()> {
             };
             println!("{number}");
         }
-        Some(arg) if arg == "--conformance" && args.next().is_none() => run_cases()?,
-        Some(_) => return Err(io::Error::other("usage: embedder [--conformance]")),
+        Some(arg) if arg == "--conformance" => {
+            let (first, stride) = match (args.next(), args.next(), args.next()) {
+                (None, None, None) => (1, 1),
+                (Some(first), Some(stride), None) => {
+                    let first = first
+                        .to_str()
+                        .ok_or_else(invalid)?
+                        .parse()
+                        .map_err(io::Error::other)?;
+                    let stride = stride
+                        .to_str()
+                        .ok_or_else(invalid)?
+                        .parse()
+                        .map_err(io::Error::other)?;
+                    if first == 0 || first > stride {
+                        return Err(invalid());
+                    }
+                    (first, stride)
+                }
+                _ => return Err(invalid()),
+            };
+            run_cases(first, stride)?;
+        }
+        Some(_) => {
+            return Err(io::Error::other(
+                "usage: embedder [--conformance [first stride]]",
+            ));
+        }
     }
     Ok(())
 }
 
 /// Each request is a little-endian u32 byte count followed by an opaque payload.
-fn run_cases() -> io::Result<()> {
+fn run_cases(mut ordinal: u64, stride: u64) -> io::Result<()> {
     let policy = Policy::default();
     let template = run(Pristine::new(&Services::default(), &policy)).map_err(io::Error::other)?;
     let mut helpers = Helpers::new(&policy);
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut payload = Vec::new();
-    let mut ordinal = 0_u64;
     while !input.fill_buf()?.is_empty() {
         let mut header = [0; 4];
         input.read_exact(&mut header)?;
@@ -212,7 +237,6 @@ fn run_cases() -> io::Result<()> {
         payload.try_reserve(size).map_err(io::Error::other)?;
         payload.resize(size, 0);
         input.read_exact(&mut payload)?;
-        ordinal += 1;
         let services = Services::default();
         let realm = Realm::from_template(&services, &policy, &template);
         let mut reply = request(&payload, &realm, &policy, &mut helpers, &services)?;
@@ -220,14 +244,22 @@ fn run_cases() -> io::Result<()> {
             reply = Reply::Terminal(error);
         }
         match &reply {
-            Reply::Terminal(error) => eprintln!("request {ordinal}: {error}"),
-            Reply::NoCompletion => eprintln!("request {ordinal}: missing async completion"),
+            Reply::Terminal(error) => diagnostic(ordinal, error)?,
+            Reply::NoCompletion => diagnostic(ordinal, "missing async completion")?,
             _ => {}
         }
         writeln!(output, "{reply}")?;
         output.flush()?;
+        ordinal = ordinal.checked_add(stride).ok_or_else(invalid)?;
     }
     Ok(())
+}
+
+/// Workers share stderr. Write a complete diagnostic in one short write
+/// so concurrent faults cannot interleave their ordinals and messages.
+fn diagnostic(ordinal: u64, message: impl fmt::Display) -> io::Result<()> {
+    let line = format!("request {ordinal}: {message}\n");
+    io::stderr().lock().write_all(line.as_bytes())
 }
 
 /// The harness sends a mode followed by decimal byte counts, LF and the
