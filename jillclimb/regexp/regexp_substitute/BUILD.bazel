@@ -1,0 +1,27 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_substitute",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/coerce",
+        "//jillclimb/heap",
+        "//jillclimb/length",
+        "//jillclimb/policy",
+        "//jillclimb/substitution",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "regexp_substitute_test",
+    src = "test.rs",
+    deps = [
+        ":regexp_substitute",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
