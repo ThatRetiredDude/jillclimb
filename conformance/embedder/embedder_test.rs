@@ -123,6 +123,73 @@ fn standalone_modules() {
     );
 }
 
+/// Resolve transitive imports by exact name, including an escaped
+/// specifier and a cycle back to the root. Observe live exported cells.
+#[test]
+fn module_graph() {
+    let source = r"
+        import {count, increment} from './\u0062.js';
+        export function initial() { return 40; }
+        if (count !== 40) throw 1;
+        increment();
+        if (count !== 41) throw 2;";
+    assert_eq!(
+        request_parts(
+            "module",
+            &[
+                source,
+                "root.js",
+                "default",
+                "./b.js",
+                "export * from './c.js';",
+                "./c.js",
+                "import {initial} from './root.js'; export let count = initial();
+             export function increment() { count++; }",
+            ]
+        ),
+        "ok\n"
+    );
+}
+
+/// Only a genuine dependency or linking error may provide a resolution
+/// verdict. A guest throw from dependency evaluation remains a runtime error.
+#[test]
+fn module_phases() {
+    let module = |subject, dependency| {
+        request_parts(
+            "module",
+            &[subject, "root.js", "default", "./dep.js", dependency],
+        )
+    };
+    let imports = "import {item} from './dep.js';";
+    assert_eq!(module("import", "/*"), "parse SyntaxError\n");
+    assert_eq!(module(imports, "/*"), "resolution SyntaxError\n");
+    assert_eq!(module(imports, "throw 1;"), "resolution SyntaxError\n");
+    assert_eq!(
+        module(imports, "export const item = 1; item = 2;"),
+        "throw TypeError\n"
+    );
+    assert_eq!(module("import './absent.js';", "/*"), "unsupported\n");
+    assert_eq!(module("import '../dep.js';", "/*"), "unsupported\n");
+    assert_eq!(
+        request_parts(
+            "module",
+            &["import './a.json';", "root.js", "default", "./a.json", "/*"]
+        ),
+        "unsupported\n"
+    );
+    for files in [
+        ["./dep.js", "", "./dep.js", "/*"],
+        ["./root.js", "", "./dep.js", ""],
+    ] {
+        let mut parts = vec![imports, "root.js", "default"];
+        parts.extend(files);
+        let output = send(&frame("module", &parts));
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+}
+
 /// Reused helper code must execute in each fresh global environment.
 /// A changed script under the same filename must never use the old code.
 #[test]

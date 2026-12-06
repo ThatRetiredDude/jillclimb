@@ -5,10 +5,11 @@ use std::env;
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 
+use fixtures::Fixtures;
 use host::{Local, run};
 use jillclimb::{
-    CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, Policy, Pristine,
-    Program, Realm, Resource, Value, compile, parse,
+    CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, ModuleError,
+    Policy, Pristine, Program, Realm, Resource, Value, compile, parse,
 };
 use services::{Services, Signal};
 
@@ -62,6 +63,7 @@ enum Reply {
     Parsed(u64),
     Promises,
     SyntaxError,
+    Resolution(ErrorKind),
     Throw(ErrorKind),
     Unsupported,
     Terminal(Fault<TryReserveError>),
@@ -118,11 +120,19 @@ impl fmt::Display for Reply {
             Self::Parsed(hash) => write!(f, "ok {hash:016x}"),
             Self::Promises => f.write_str("ok promises"),
             Self::SyntaxError => f.write_str("parse SyntaxError"),
+            Self::Resolution(kind) => write!(f, "resolution {kind}"),
             Self::Throw(kind) => write!(f, "throw {kind}"),
             Self::Unsupported => f.write_str("unsupported"),
             Self::Terminal(_) | Self::NoCompletion | Self::Failure => f.write_str("failure"),
         }
     }
+}
+
+struct Subject<'a> {
+    name: &'a str,
+    source: &'a str,
+    goal: Goal,
+    asynchronous: bool,
 }
 
 /// Decode the harness's decimal part lengths without allocating a
@@ -299,11 +309,17 @@ fn request(
             Ok(promises(realm, policy, source))
         }
         ("script" | "module" | "async-script" | "async-module", Some(code), Some(name)) => {
-            if name.is_empty() || str::from_utf8(name).is_err() {
-                return Err(invalid());
-            }
-            let source = str::from_utf8(code).map_err(|_| invalid())?;
-            test262(realm, policy, source, mode, parts, helpers, services)
+            let subject = Subject {
+                name: str::from_utf8(name).map_err(|_| invalid())?,
+                source: str::from_utf8(code).map_err(|_| invalid())?,
+                goal: if matches!(mode, "module" | "async-module") {
+                    Goal::Module
+                } else {
+                    Goal::Script
+                },
+                asynchronous: matches!(mode, "async-script" | "async-module"),
+            };
+            test262(realm, policy, subject, parts, helpers, services)
         }
         _ => Err(invalid()),
     }
@@ -312,8 +328,7 @@ fn request(
 fn test262(
     realm: &Realm<'_, Services>,
     policy: &Policy,
-    source: &str,
-    mode: &str,
+    subject: Subject<'_>,
     mut parts: Parts<'_>,
     helpers: &mut Helpers,
     services: &Services,
@@ -323,29 +338,29 @@ fn test262(
         return Err(invalid());
     }
     // A malformed frame must fail even if the subject has an early error.
+    let mut modules = Fixtures::new(subject.name)?;
     let mut files = parts.clone();
     while let Some((path, bytes)) = parts.file()? {
         if path.starts_with("harness/") && str::from_utf8(bytes).is_err() {
             return Err(invalid());
         }
+        if subject.goal == Goal::Module
+            && let Some(name) = path.strip_prefix("./")
+        {
+            modules.add(name, bytes)?;
+        }
     }
-    let goal = if matches!(mode, "module" | "async-module") {
-        Goal::Module
-    } else {
-        Goal::Script
-    };
     let options = CompileOptions {
-        goal,
+        goal: subject.goal,
         ..CompileOptions::default()
     };
     // Parse only the subject in its requested goal. The suite supplies any
     // strict directive. A prelude error must not satisfy a negative case.
-    let program = match run(compile(&Local, source, options, policy)) {
+    let program = match run(compile(&Local, subject.source, options, policy)) {
         Ok(program) => program,
         Err(error) => return Ok(Reply::compilation(error)),
     };
-    // TODO(anp) Enable blocking agents when supported. Until a module
-    // loader is supplied, static requests fail before module execution.
+    // TODO(anp) Enable blocking agents when supported.
     if can_block == b"true" {
         return Ok(Reply::Unsupported);
     }
@@ -364,17 +379,25 @@ fn test262(
             }
         }
     }
-    let asynchronous = matches!(mode, "async-script" | "async-module");
-    if asynchronous && services.signal() != Signal::Pending {
+    if subject.asynchronous && services.signal() != Signal::Pending {
         return Ok(Reply::Failure);
     }
-    if let Err(error) = run(realm.execute(&program)) {
+    let result = if subject.goal == Goal::Module {
+        match modules.execute(realm, program, policy) {
+            Ok(value) => Ok(value),
+            Err(ModuleError::Link(kind)) => return Ok(Reply::Resolution(kind)),
+            Err(ModuleError::Execution(error)) => Err(error),
+        }
+    } else {
+        run(realm.execute(&program))
+    };
+    if let Err(error) = result {
         return Ok(Reply::execution(realm, Err(error)));
     }
     if let Err(error) = drain_jobs(realm) {
         return Ok(Reply::execution(realm, Err(error)).setup());
     }
-    if asynchronous {
+    if subject.asynchronous {
         return Ok(match services.signal() {
             Signal::Pending => Reply::NoCompletion,
             Signal::Complete => Reply::Ok,
