@@ -24,7 +24,7 @@ pub struct Resume(Phase);
 enum Phase {
     Ordinary(access_vm::Resume),
     Key(Reference, primitive::Resume),
-    Value(Write, primitive::Resume),
+    Value(Assignment),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -46,14 +46,7 @@ impl Reference {
             return Ok(step.map_resume(|next| Resume(Phase::Key(self, next))));
         };
         let receiver = Value::Object(self.object);
-        let index = match key {
-            Value::Number(n) => Some(Index::number(n)),
-            Value::String(name) => typed_index::classify(views.heap.string(name)?)?,
-            Value::Symbol(_) | Value::Null | Value::Undefined | Value::Boolean(_) => None,
-            Value::BigInt(id) => integer_index(views, id)?,
-            Value::Object(_) => return Err(Fault::InvalidState),
-        };
-        let Some(index) = index else {
+        let Some(index) = index(views, key)? else {
             return pin!(ordinary(views, receiver, key, self.action)).await;
         };
         if let Action::Get = self.action {
@@ -81,20 +74,8 @@ impl Reference {
         if matches!(self.action, Action::Define(_)) && !views.has(self.object, index)? {
             return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
         }
-        let write = Write {
-            object: self.object,
-            index,
-            assigned,
-        };
-        let step = pin!(primitive::begin(
-            views.host,
-            views.budget,
-            views.heap,
-            assigned,
-            Hint::Number
-        ))
-        .await?;
-        write.value(views, step)
+        let step = pin!(assign(views, self.object, index, assigned, assigned)).await?;
+        Ok(step.map_resume(|next| Resume(Phase::Value(next))))
     }
 }
 
@@ -102,7 +83,7 @@ impl Reference {
 struct Write {
     object: ObjectId,
     index: Index,
-    assigned: Value,
+    result: Value,
 }
 
 impl Write {
@@ -110,21 +91,88 @@ impl Write {
         self,
         views: &mut Views<'_, H>,
         step: CallStep<primitive::Resume>,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Assignment>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
         let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-            return Ok(step.map_resume(|next| Resume(Phase::Value(self, next))));
+            return Ok(step.map_resume(|next| Assignment(self, next)));
         };
         // Direct Set converts even for a missing element. A conversion
         // can detach, shrink or grow the buffer and change validity.
         let done = match views.set(self.object, self.index, value) {
-            Ok(()) => BuiltinStep::Return(self.assigned),
+            Ok(()) => BuiltinStep::Return(self.result),
             Err(failure) => failure.completion()?,
         };
         Ok(CallStep::Complete(done))
     }
+}
+
+/// The only suspended step of a numeric write is value conversion.
+#[derive(Clone, Copy, Debug)]
+pub struct Assignment(Write, primitive::Resume);
+
+impl Assignment {
+    pub async fn resume<H>(
+        self,
+        views: &mut Views<'_, H>,
+        result: Result<Value, Value>,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let step = pin!(primitive::resume(
+            views.host,
+            views.budget,
+            views.heap,
+            self.1,
+            result
+        ))
+        .await?;
+        self.0.value(views, step)
+    }
+}
+
+/// Classify a primitive key without retaining a temporary spelling.
+pub fn index<H>(views: &mut Views<'_, H>, key: Value) -> Result<Option<Index>, Fault<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    Ok(match key {
+        Value::Number(n) => Some(Index::number(n)),
+        Value::String(name) => typed_index::classify(views.heap.string(name)?)?,
+        Value::Symbol(_) | Value::Null | Value::Undefined | Value::Boolean(_) => None,
+        Value::BigInt(id) => integer_index(views, id)?,
+        Value::Object(_) => return Err(Fault::InvalidState),
+    })
+}
+
+/// Assign a numeric element after any descriptor checks. Callers choose
+/// the success value required by the guest operation.
+pub async fn assign<H>(
+    views: &mut Views<'_, H>,
+    object: ObjectId,
+    index: Index,
+    assigned: Value,
+    result: Value,
+) -> Result<CallStep<Assignment>, Fault<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    let write = Write {
+        object,
+        index,
+        result,
+    };
+    let step = pin!(primitive::begin(
+        views.host,
+        views.budget,
+        views.heap,
+        assigned,
+        Hint::Number
+    ))
+    .await?;
+    write.value(views, step)
 }
 
 pub async fn begin<H>(
@@ -191,16 +239,9 @@ where
             .await?;
             pin!(reference.key(views, step)).await
         }
-        Phase::Value(write, next) => {
-            let step = pin!(primitive::resume(
-                views.host,
-                views.budget,
-                views.heap,
-                next,
-                result
-            ))
-            .await?;
-            write.value(views, step)
+        Phase::Value(next) => {
+            let step = pin!(next.resume(views, result)).await?;
+            Ok(step.map_resume(|next| Resume(Phase::Value(next))))
         }
     }
 }

@@ -17,6 +17,7 @@ interpreter_library(
         "//jillclimb/value",
         "//jillclimb/view_access",
         "//jillclimb/view_builtin",
+        "//jillclimb/view_reflect",
     ],
 )
 

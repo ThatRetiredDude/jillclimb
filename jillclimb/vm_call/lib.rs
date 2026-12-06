@@ -966,7 +966,12 @@ where
             Method::Buffer(next) => invoke!(
                 output,
                 Method::Buffer,
-                view_vm::resume(&mut self.views(view.budget), next, result)
+                view_vm::resume(
+                    &mut self.views(view.budget),
+                    next,
+                    native.call(view.arguments)?,
+                    result
+                )
             ),
             Method::Builtin(next) => {
                 let call = native.call(view.arguments)?;

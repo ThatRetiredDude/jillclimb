@@ -21,6 +21,7 @@ interpreter_library(
     deps = _DEPS + [
         "//jillclimb/bigint_builtin",
         "//jillclimb/coerce",
+        "//jillclimb/descriptor_value",
     ],
 )
 

@@ -1,0 +1,75 @@
+//! Reflective indexed property operations through the public VM.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use host::{Local, run};
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+
+fn cases(programs: &[&str]) {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for source in programs {
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy))
+                .unwrap_or_else(|error| panic!("{source} {error:?}"));
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(
+                run(realm.execute(&program)).unwrap_or_else(|error| panic!("{source} {error:?}")),
+                Value::Boolean(true),
+                "{source}"
+            );
+        }
+    }
+}
+
+/// Only valid integer keys appear present. They cannot be deleted, and
+/// their descriptors expose the current element as a writable value.
+#[test]
+fn own_element() {
+    cases(&[
+        "var a=new Uint8Array(2); a[0]=257; var d=Object.getOwnPropertyDescriptor(a,-0); d.value===1 && d.writable && d.configurable && d.enumerable && Object.hasOwn(a,0n) && a.hasOwnProperty(1) && a.propertyIsEnumerable(0) && !Reflect.deleteProperty(a,0)",
+        "var a=new BigInt64Array(1); a[0]=-4n; Reflect.getOwnPropertyDescriptor(a,0).value===-4n && Object.getOwnPropertyDescriptor(new BigUint64Array(a.buffer),0).value===18446744073709551612n",
+        "var a=new Uint8Array(0); Uint8Array.prototype[0]=99; !Reflect.has(a,0) && Reflect.get(a,0,{})===undefined && Reflect.deleteProperty(a,0) && Reflect.getOwnPropertyDescriptor(a,0)===undefined && !Object.hasOwn(a,'-0')",
+        "var a=new Uint8Array(1); a['01']=3; a[9007199254740993n]=7; var k=Symbol();a[k]=4; Reflect.get(a,'01')===3 && Reflect.get(a,9007199254740993n)===7 && Reflect.has(a,k) && a.propertyIsEnumerable(k) && Reflect.deleteProperty(a,k) && !Object.hasOwn(a,k)",
+    ]);
+}
+
+/// An invalid index discards a write through another receiver. Present
+/// elements check the receiver's own descriptor before any coercion.
+#[test]
+fn distinct_receiver() {
+    cases(&[
+        "var a=new Uint8Array(1), b={}; var v={valueOf:function(){throw 1;}}; Reflect.set(a,0,v,b) && b[0]===v && a[0]===0 && Reflect.set(a,7,v,b) && !Object.hasOwn(b,7)",
+        "var a=new Uint8Array(1), b=[]; a[0]=5; Reflect.get(a,0,undefined)===5 && !Reflect.set(a,0,9,undefined) && Reflect.set(a,0,9,b) && b.length===1 && b[0]===9 && a[0]===5",
+        "var a=new Uint8Array(1), b={}; Object.defineProperty(b,'0',{set:function(){throw 8;}}); !Reflect.set(a,0,9,b) && !Reflect.set(a,0,9,Object.preventExtensions({}))",
+        "var a=new Uint8Array(1), b=new BigInt64Array(1); Reflect.set(a,0,'-1',b) && b[0]===-1n && !Reflect.set(a,0,1,new BigInt64Array(0)) && a[0]===0",
+        "var a=new Int8Array(0), n=0; var value={ valueOf:function(){n++;return 3;}}; Reflect.set(a,0,value) && Reflect.set(a,0,value,a) && Reflect.set(a,0,value,undefined) && n===2",
+    ]);
+}
+
+/// Rejected attributes and invalid indices suppress value coercion. Descriptor
+/// getters themselves always run, and may change the set of valid indices.
+#[test]
+fn define_element() {
+    cases(&[
+        "var a=new Uint8Array(1); var v={valueOf:function(){throw 9;}}; !Reflect.defineProperty(a,0,{value:v,writable:false}) && !Reflect.defineProperty(a,0,{enumerable:false}) && !Reflect.defineProperty(a,0,{configurable:false}) && !Reflect.defineProperty(a,0,{get:undefined}) && !Reflect.defineProperty(a,2,{value:v}) && Reflect.defineProperty(a,0,{})",
+        "var b=new ArrayBuffer(0,{ maxByteLength: 2 });var a=new Uint8Array(b);var k={toString:function(){b.resize(1);return '1';}}; var d={get value(){b.resize(2);return {valueOf:function(){return 259;}};}}; Object.defineProperty(a,k,d)===a && a[1]===3",
+        "var b=new ArrayBuffer(2,{ maxByteLength: 2 });var a=new Uint8Array(b);var ok=Reflect.defineProperty(a,1,{value:{valueOf:function(){b.resize(0);return 7;}}}); b.resize(2); ok && a[1]===0",
+        "var a=new Uint8Array(1), n=0;try{Object.defineProperty(a,1,{get value(){n++;return 7;}});}catch(e){if(e instanceof TypeError)n++;} n===2",
+    ]);
+}
+
+/// A non-numeric key observes one conversion and preserves getter receivers.
+#[test]
+fn ordinary_fallback() {
+    cases(&[
+        "var a=new Uint8Array(1), n=0;var key={toString:function(){n++;return '00';}}; Object.defineProperty(a,key,{get:function(){return this.x;}}); Reflect.get(a,key,{ x: 9 })===9 && Object.hasOwn(a,key) && !a.propertyIsEnumerable(key) && n===4",
+        "var a=new Uint8Array(1), n=0;var k={toString:function(){throw 33;}};try{Reflect.has(a,k);}catch(e){n=e;} n===33",
+    ]);
+}
+
+/// Guest recursion through descriptor getters must not grow the native stack.
+#[test]
+fn nested_descriptors() {
+    std::thread::Builder::new().stack_size(128*1024).spawn(|| {
+        cases(&["var a=new Int8Array(1), n=240; var d={get value(){ if(n){n--;Reflect.defineProperty(a,0,d);} return 17;}}; Object.defineProperty(a,0,d)===a && n===0 && a[0]===17"]);
+    }).unwrap().join().unwrap();
+}

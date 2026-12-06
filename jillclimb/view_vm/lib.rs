@@ -17,6 +17,7 @@ use view_access::Views;
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
     Codec(uint8_builtin::Resume),
+    Reflect(view_reflect::Resume),
     Atomics(atomics_builtin::Resume),
 }
 
@@ -24,7 +25,9 @@ pub fn handles<H>(heap: &Heap<H>, method: Builtin, call: Call<'_>) -> Result<boo
 where
     H: HeapHost,
 {
-    if matches!(method, Builtin::Atomics(_)) {
+    if matches!(method, Builtin::Atomics(_))
+        || view_reflect::Target::select(heap, method, call)?.is_some()
+    {
         return Ok(true);
     }
     view_builtin::handles(heap, method, call.receiver)
@@ -38,6 +41,10 @@ pub async fn begin<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
+    if let Some(target) = view_reflect::Target::select(state.heap, method, call)? {
+        let step = pin!(target.begin(state, call)).await?;
+        return Ok(step.map_resume(Resume::Reflect));
+    }
     if let Builtin::Atomics(m) = method {
         let step = pin!(atomics_builtin::begin(state, m, call)).await?;
         return Ok(step.map_resume(Resume::Atomics));
@@ -79,12 +86,16 @@ where
 pub async fn resume<H>(
     state: &mut Views<'_, H>,
     next: Resume,
+    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
     Ok(match next {
+        Resume::Reflect(next) => pin!(view_reflect::resume(state, next, call, result))
+            .await?
+            .map_resume(Resume::Reflect),
         Resume::Atomics(next) => pin!(atomics_builtin::resume(state, next, result))
             .await?
             .map_resume(Resume::Atomics),

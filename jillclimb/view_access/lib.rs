@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use core::ops::Range;
+use core::pin::pin;
 
 use bigint_store::{BigIntHost, BigInts};
 use binary::{ByteOrder, ElementType, Numeric};
@@ -11,7 +12,7 @@ use buffers::{BufferHost, Buffers};
 use call::ErrorKind;
 use heap::{Heap, HeapHost, ObjectKind};
 use policy::{Budget, Fault, Resource};
-use property::{Change, Partial};
+use property::{Change, Descriptor, Partial};
 use typed_array::TypedArray;
 use typed_index::Index;
 use value::{ObjectId, Value};
@@ -76,6 +77,57 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         Ok(Some(self.value(numeric).await?))
     }
 
+    /// Publish a fresh descriptor and its integer value together. Guest
+    /// code cannot run between reading the element and exposing the result.
+    pub async fn describe(
+        &mut self,
+        object: ObjectId,
+        index: Index,
+    ) -> Result<Value, Fault<H::Error>> {
+        let host = self.host;
+        self.budget.charge(host, Resource::Fuel, 1)?;
+        let Some(numeric) = self.read(object, index)? else {
+            return Ok(Value::Undefined);
+        };
+        pin!(self.heap.reserve(
+            host,
+            self.budget,
+            descriptor_value::SLOTS,
+            descriptor_value::UNITS
+        ))
+        .await?;
+        let mut batch = self.heap.batch();
+        let mut stage = |budget: &mut Budget, value| {
+            let desc = descriptor_value::from_descriptor(
+                host,
+                budget,
+                &mut batch,
+                Descriptor::data(value),
+            )?;
+            budget.check(host)?;
+            Ok(Value::Object(desc))
+        };
+        let (bits, signed) = match numeric {
+            Numeric::Number(n) => {
+                let result = stage(self.budget, Value::Number(n))?;
+                batch.commit();
+                return Ok(result);
+            }
+            Numeric::BigInt64(bits) => (bits.cast_unsigned(), true),
+            Numeric::BigUint64(bits) => (bits, false),
+        };
+        let result = pin!(self.integers.intern64_with(
+            host,
+            self.budget,
+            bits,
+            signed,
+            |budget, id| stage(budget, Value::BigInt(id))
+        ))
+        .await?;
+        batch.commit();
+        Ok(result)
+    }
+
     /// Retrieve one element after the caller meters an indexed operation.
     pub fn read(&self, object: ObjectId, index: Index) -> Result<Option<Numeric>, Fault<H::Error>> {
         let indexed = self.indexed(object)?;
@@ -123,18 +175,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         index: Index,
         desc: Partial,
     ) -> Result<bool, Failure<H::Error>> {
-        if !self.has(object, index)?
-            || desc.configurable == Some(false)
-            || desc.enumerable == Some(false)
-            || matches!(
-                desc.change,
-                Change::Accessor { .. }
-                    | Change::Data {
-                        writable: Some(false),
-                        ..
-                    }
-            )
-        {
+        if !self.can_define(object, index, desc)? {
             return Ok(false);
         }
         if let Change::Data {
@@ -144,6 +185,27 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
             self.set(object, index, value)?;
         }
         Ok(true)
+    }
+
+    /// Check the complete descriptor before suspending for value conversion.
+    /// An accepted write still needs a fresh buffer witness after that call.
+    pub fn can_define(
+        &mut self,
+        object: ObjectId,
+        index: Index,
+        desc: Partial,
+    ) -> Result<bool, Fault<H::Error>> {
+        Ok(self.has(object, index)?
+            && desc.configurable != Some(false)
+            && desc.enumerable != Some(false)
+            && !matches!(
+                desc.change,
+                Change::Accessor { .. }
+                    | Change::Data {
+                        writable: Some(false),
+                        ..
+                    }
+            ))
     }
 
     pub fn numeric(
