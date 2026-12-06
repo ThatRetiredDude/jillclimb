@@ -148,7 +148,10 @@ impl<'a, H: HeapHost> Functions<'a, H> {
         if !kind.is_callable() {
             return Err(Fault::InvalidState);
         }
-        self.create(kind, 1)
+        // Complete ordinary metadata before hiding either await handler.
+        let id = self.create(ObjectKind::Ordinary, 1)?;
+        self.heap.set_kind(id, kind)?;
+        Ok(id)
     }
 
     fn create(&mut self, kind: ObjectKind, length: u8) -> Result<ObjectId, Fault<H::Error>> {

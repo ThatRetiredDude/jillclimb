@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/activation_site",
+        "//jillclimb/await_pair",
         "//jillclimb/bytecode",
         "//jillclimb/call",
         "//jillclimb/cursor",

@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use activation_site::{Site, site};
+use await_pair::Handlers;
 use bytecode::{Register, Target};
 use call::{Arguments, CallStep};
 use cursor::{AsyncBody, Cursor};
@@ -183,36 +184,13 @@ where
         handler: ObjectId,
         sent: Value,
     ) -> Result<Flow, Fault<H::Error>> {
-        let ObjectKind::Await { peer, rejected, .. } = self.heap.kind(handler)? else {
-            return Err(Fault::InvalidState);
-        };
-        let (owner, reject) = if rejected {
-            (peer, handler)
-        } else {
-            (handler, peer)
-        };
-        let ObjectKind::Await {
+        let Handlers {
             source,
-            peer: other,
-            rejected: false,
-            linked: true,
+            owner,
+            reject,
             output,
-        } = self.heap.kind(owner)?
-        else {
-            return Err(Fault::InvalidState);
-        };
-        if reject != other
-            || self.heap.kind(reject)?
-                != (ObjectKind::Await {
-                    source,
-                    peer: owner,
-                    rejected: true,
-                    linked: true,
-                    output: None,
-                })
-        {
-            return Err(Fault::InvalidState);
-        }
+        } = Handlers::active(self.heap, handler)?;
+        let rejected = handler == reject;
         let ObjectKind::Promise(promise) = self.heap.kind(source)? else {
             return Err(Fault::InvalidState);
         };
@@ -229,7 +207,7 @@ where
         if view.context.callbacks() != output {
             return Err(Fault::InvalidState);
         }
-        for id in [handler, peer] {
+        for id in [owner, reject] {
             self.heap
                 .transition(self.host, view.budget, id, |_| Ok(ObjectKind::Ordinary))?;
         }

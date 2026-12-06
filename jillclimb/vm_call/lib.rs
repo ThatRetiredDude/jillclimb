@@ -607,7 +607,12 @@ where
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
         stack.budget().charge(host, Resource::Fuel, 1)?;
-        let kind = self.heap.kind(target.callee)?;
+        // Internal reactions enter here too. resume_await verifies the
+        // Promise job caller before resuming a private handler.
+        let kind = self
+            .heap
+            .object_at(target.callee.index())?
+            .ok_or(Fault::InvalidState)?;
         if !matches!(kind, ObjectKind::Function { .. })
             || target.new_target.is_some()
             || matches!(args, CallArgs::Pending(_))

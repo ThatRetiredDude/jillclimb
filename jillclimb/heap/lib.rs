@@ -1382,6 +1382,16 @@ impl<H: HeapHost> Heap<H> {
     }
 
     fn object(&self, id: ObjectId) -> Result<Object, Fault<H::Error>> {
+        let object = self.raw_object(id)?;
+        // Await handlers belong to one internal Promise reaction. Even
+        // typed guest edges such as a bound target cannot refer to them.
+        if matches!(object.kind, ObjectKind::Await { .. }) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(object)
+    }
+
+    fn raw_object(&self, id: ObjectId) -> Result<Object, Fault<H::Error>> {
         let Entry::Object(object) = self.slot(id.index())? else {
             return Err(Fault::InvalidState);
         };
@@ -3177,7 +3187,9 @@ impl<H: HeapHost> Heap<H> {
                     key,
                     descriptor,
                 } => {
-                    let object = self.object(owner)?;
+                    // Private functions have length and name records too.
+                    // Their descriptors undergo the same guest edge checks.
+                    let object = self.raw_object(owner)?;
                     let links =
                         self.check_property(input, owner, object, key, descriptor.is_some())?;
                     let previous = self.object_mut(owner)?.last.replace(slot);
