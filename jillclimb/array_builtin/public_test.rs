@@ -31,6 +31,88 @@ fn queue() {
     );
 }
 
+/// A string contributes one own property per UTF-16 code unit. Slicing any
+/// primitive allocates a fresh Array without looking up its constructor.
+#[test]
+fn primitive_slices() {
+    check(
+        r#"
+        const slice = Array.prototype.slice;
+        Object.defineProperty(String.prototype, "constructor", {get() { throw 1 }});
+        const pair = slice.call("a\u{10001}b", 1, -1);
+        const empty = slice.call(7);
+        Array.isArray(pair) && pair.length === 2 &&
+            pair[0] === "\ud800" && pair[1] === "\udc01" &&
+            Array.isArray(empty) && empty.length === 0 && empty !== slice.call(7)
+        "#,
+    );
+}
+
+/// A strict length getter sees the same boxed receiver as the later
+/// indexed read, even when length conversion invokes another guest call.
+#[test]
+fn slice_retains_boxed_identity() {
+    check(
+        r#"
+        Object.defineProperty(Number.prototype, "length", { get() {
+            "use strict";
+            const box = this;
+            return {valueOf() { box[0] = box; return 1 }};
+        }});
+        const a = Array.prototype.slice.call(7);
+        a.length === 1 && a[0] === a[0][0] && a[0].valueOf() === 7
+        "#,
+    );
+}
+
+/// Null receivers, invalid bounds and an unrepresentable intrinsic length
+/// fail in that order. No indexed getter runs before species creation.
+#[test]
+fn slice_abrupt_order() {
+    check(
+        r#"
+        const slice = Array.prototype.slice;
+        Number.prototype.length = 4294967296;
+        Object.defineProperty(Number.prototype, 0, {get() { throw 1 }});
+        let log = "";
+        const start = {valueOf() { log += "s"; return 0 }};
+        const end = {valueOf() { log += "e"; return 1n }};
+        try { slice.call(null, start, end) } catch (e) {
+            if (e instanceof TypeError) log += "n";
+        }
+        try { slice.call(7, start, end) } catch (e) {
+            if (e instanceof TypeError) log += "t";
+        }
+        try { slice.call(7, start) } catch (e) {
+            if (e instanceof RangeError) log += "r";
+        }
+        log === "nsetsr"
+        "#,
+    );
+}
+
+/// Even a sloppy caller sees a `TypeError` when the species proxy rejects
+/// the final length write. Earlier data property definitions remain visible.
+#[test]
+fn rejected_slice_length() {
+    check(
+        r#"
+        const array = [7];
+        const result = {};
+        let rejected = false;
+        array.constructor = { [Symbol.species]: function() {
+            return new Proxy(result, {set(t, key, n) {
+                rejected = key === "length" && n === 1 && t[0] === 7;
+                return false;
+            }});
+        }};
+        try { array.slice(); false } catch (e) {
+            e instanceof TypeError && rejected && result[0] === 7 && !("length" in result)
+        }
+        "#,
+    );
+}
+
 /// Missing and present undefined elements differ for strict searches.
 /// `SameValueZero` finds NaN. Relative indexing handles either end.
 #[test]

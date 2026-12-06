@@ -58,6 +58,97 @@ fn to_string() {
     );
 }
 
+/// Null and invalid typed receivers fail before separator conversion.
+/// A symbolic separator fails even for an empty array.
+#[test]
+fn join_conversion_errors() {
+    check(
+        r#"
+        let calls = 0;
+        const separator = { toString() { ++calls; return Symbol() }};
+        function rejects(method, receiver) {
+            if (typeof method !== "function") return false;
+            try { method.call(receiver, separator) } catch (e) { return e instanceof TypeError }
+            return false;
+        }
+        rejects(Array.prototype.join, null) &&
+            rejects(Uint8Array.prototype.join, 1) && calls === 0 &&
+            rejects(Array.prototype.join, []) && calls === 1
+        "#,
+    );
+}
+
+/// A join getter is sampled once per conversion. The callable case returns
+/// its result untouched. Only the non-callable case reads the object tag.
+#[test]
+fn live_join_getter() {
+    check(
+        r#"
+        const convert = Array.prototype.toString;
+        const result = {};
+        let log = "";
+        const obj = {
+            get join() {
+                log += "g";
+                if (log === "g") return function() {
+                    if (this !== obj || arguments.length !== 0) throw 1;
+                    log += "j";
+                    return result;
+                };
+                return 0;
+            },
+            get [Symbol.toStringTag]() { log += "t"; return "Custom" }
+        };
+        convert.call(obj) === result && convert.call(obj) === "[object Custom]" && log === "gjgt"
+        "#,
+    );
+}
+
+/// Locale result coercion runs before the next indexed read, even when both
+/// ordinary conversion methods are needed to produce a primitive.
+#[test]
+fn locale_result_order() {
+    check(
+        r#"
+        let log = "";
+        const text = {
+            toString() { log += "s"; return this },
+            valueOf() { log += "v"; return 13 }
+        };
+        const item = { toLocaleString() { log += "l"; return text } };
+        const obj = {
+            length: 2,
+            get 0() { log += "a"; return item },
+            get 1() { log += "b"; return null }
+        };
+        Array.prototype.toLocaleString.call(obj) === "13," && log === "alsvb"
+        "#,
+    );
+}
+
+/// A missing method, non-callable method or Symbol result aborts conversion.
+/// A throwing getter preserves the exact guest exception.
+#[test]
+fn locale_method_errors() {
+    check(
+        r#"
+        const convert = Array.prototype.toLocaleString;
+        const mark = {};
+        const obj = {length: 2, get 1() { throw 1 }};
+        function rejects(item) {
+            obj[0] = item;
+            try { convert.call(obj) } catch (e) { return e instanceof TypeError }
+            return false;
+        }
+        const refused = rejects(Object.create(null)) && rejects({toLocaleString: 0}) &&
+            rejects({get toLocaleString() { return {} }}) &&
+            rejects({toLocaleString() { return Symbol() }});
+        obj[0] = {get toLocaleString() { throw mark }};
+        try { convert.call(obj); false } catch (e) { refused && e === mark }
+        "#,
+    );
+}
+
 /// Locale conversion passes both locale arguments, preserves the receiver,
 /// and stringifies method results even when the result is nullish.
 #[test]
