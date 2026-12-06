@@ -48,6 +48,10 @@ fn shadowed_keys() {
          Object.defineProperties(t, {x:{value: 5}, first:{enumerable:true,value:0}});
          for (let key in t) seen+=key+' ';
          seen==='first y '",
+        "let child=Object.create(new Proxy({ 0:1 },{})), count=0;
+         Object.defineProperty(child,0,{ value:2 });
+         for (let k in child) count++;
+         count===0",
     ]);
 }
 
@@ -70,6 +74,37 @@ fn mutation() {
             if (key==='own') Object.setPrototypeOf(t,p)
          }
          seen==='own added '",
+    ]);
+}
+
+/// Integer indices precede named properties. Shrinking or detaching
+/// the buffer can invalidate a pending key before its descriptor is read.
+#[test]
+fn integer_indices() {
+    check(&[
+        "let a=new Int16Array(2), names='';
+         a.tag=7;
+         a[Symbol()]=3;
+         for (let k in a) names+=k+' ';
+         names==='0 1 tag '",
+        "let a=new BigUint64Array(2), names='', child=Object.create(a);
+         Object.defineProperty(child,'0',{ value:1 });
+         Object.defineProperty(a,'extra',{ value:2, enumerable:true });
+         for (let k in new Proxy(child,{})) names+=k+' ';
+         names==='1 extra '",
+        "let b=new ArrayBuffer(4, { maxByteLength:8 }), a=new Uint8Array(b), names='';
+         for (let k in a) {
+             names+=k;
+             if(k==='0') b.resize(2);
+         }
+         names==='01' && a.length===2",
+        "let a=new Float32Array(2), names='';
+         a.last=3;
+         for (let k in a) {
+             names+=k;
+             if(k==='0') a.buffer.transfer()
+         }
+         names==='0last' && a.length===0",
     ]);
 }
 

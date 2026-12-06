@@ -532,6 +532,24 @@ fn namespace_integrity() {
     );
 }
 
+/// Enumeration reads export descriptors through proxies and prototypes.
+/// Each visit sees the current binding and skips inherited shadows.
+#[test]
+fn namespace_iteration() {
+    check_self_import(
+        "let child=Object.create(ns);
+         fails(()=>{for (let k in ns) throw 2}, ReferenceError);
+         fails(()=>{for (let k in new Proxy(ns,{})) throw 3}, ReferenceError);
+         fails(()=>{for (let k in child) throw 4}, ReferenceError);
+         export let value=3;
+         let seen='';
+         for (let k in ns) { value++; seen+=k+ns[k] }
+         if(seen!=='value4') throw 5;
+         Object.defineProperty(child,'value',{ value:7 });
+         for (let k in child) throw 6;",
+    );
+}
+
 /// Field conversion happens before a namespace definition. A proxy trap
 /// must check its target even if the guest requests only symbol names.
 #[test]
