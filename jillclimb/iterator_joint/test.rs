@@ -250,6 +250,130 @@ fn keyed() {
     );
 }
 
+/// Inherited traps see the original receiver. Opening occurs lazily,
+/// through the captured method, after its supplying proxy is revoked.
+#[test]
+fn inherited_traps() {
+    check(
+        r#"
+        let log='';
+        const pair=Proxy.revocable({}, {get(target,key,receiver) {
+            if(key!==Symbol.iterator || receiver!==input) throw 1;
+            log+='i';
+            return function() {
+                if(this!==input || arguments.length) throw 2;
+                log+='o'; return [7].values();
+            };
+        }});
+        const input=Object.create(pair.proxy);
+        const h=Iterator.concat(input);
+        pair.revoke();
+        const opts=Object.create(new Proxy({}, {get(t,k,r) {
+            if(r!==opts) throw 3;
+            log+=k;
+            return k==='mode'?'longest':[2,3];
+        }}));
+        const z=Iterator.zip([h,[]],opts), row=z.next().value;
+        log==='imodepaddingo' && row[0]===7 && row[1]===3 && z.next().done;
+    "#,
+    );
+}
+
+/// A protected ownKeys list is fixed before descriptor and value
+/// lookups. Each key observes the current descriptor and a separate get.
+#[test]
+fn protected_keys() {
+    check(
+        r#"
+        let log='';
+        const s=Symbol(), keys=[s,'a','b','gone','missing'];
+        const name=k=>k===s?'s':k;
+        const source=new Proxy({}, {
+            ownKeys(){log+='K'; return keys},
+            getOwnPropertyDescriptor(t,k){
+                log+='D'+name(k);
+                if(k==='gone') return;
+                return {enumerable:k!=='b',configurable:true,value:0};
+            },
+            get(t,k,r){
+                if(r!==source)throw 1;
+                log+='G'+name(k);
+                keys[1]='changed';
+                if(k!=='missing')return k===s?[]:[4];
+            }
+        });
+        const padding=new Proxy({}, {get(t,k,r){
+            if(r!==padding)throw 2; log+='P'+name(k); return 9;
+        }});
+        const list=Reflect.ownKeys;
+        Reflect.ownKeys=Reflect.getOwnPropertyDescriptor=Reflect.get=()=>{throw 3};
+        const h=Iterator.zipKeyed(source,{mode:'longest',padding});
+        const row=h.next().value;
+        log==='KDsGsDaGaDbDgoneDmissingGmissingPsPa' &&
+            row[s]===9 && row.a===4 && list(row).length===2 &&
+            Object.getPrototypeOf(row)===null && h.next().done;
+    "#,
+    );
+}
+
+/// A descriptor error closes only previously opened inputs. Duplicate
+/// proxy keys and revoked sources fail before any keys can be acquired.
+#[test]
+fn protected_failures() {
+    check(
+        r#"
+        let log='', n=0;
+        const source=new Proxy({},{
+            ownKeys(){return ['a','b','c']},
+            getOwnPropertyDescriptor(t,k){
+                log+=k;
+                if(k==='c')throw 9;
+                return {enumerable:true,configurable:true};
+            },
+            get(t,k){return {return(){log+=k;throw 8}}}
+        });
+        try{Iterator.zipKeyed(source)}catch(e){if(e===9)n++}
+        const bad=new Proxy({}, {
+            ownKeys(){return ['x','x']},
+            getOwnPropertyDescriptor(){throw 1}
+        });
+        try{Iterator.zipKeyed(bad)}catch(e){if(e instanceof TypeError)n++}
+        const revoked=Proxy.revocable({},{}); revoked.revoke();
+        try{Iterator.zipKeyed(revoked.proxy)}catch(e){if(e instanceof TypeError)n++}
+        try{Iterator.concat(revoked.proxy)}catch(e){if(e instanceof TypeError)n++}
+        try{Iterator.zip([],revoked.proxy)}catch(e){if(e instanceof TypeError)n++}
+        n===5 && log==='abcba';
+    "#,
+    );
+}
+
+/// A strict probe bypasses value and keeps the mismatch error through
+/// a failed return. Ordinary stepping reads both protected properties.
+#[test]
+fn protected_step() {
+    check(
+        r#"
+        let log='';
+        const result=new Proxy({}, {get(t,k,r) {
+            if (r!==result) throw 1;
+            log+=k; return k==='value'?17:false;
+        }});
+        const it=new Proxy({}, {get(t,k,r){
+            if(r!==it) throw 2;
+            if(k===Symbol.iterator){ log+='i'; return ()=>it }
+            log+=k;
+            if(k==='next')return function(){if(this!==it)throw 3;return result};
+            if(k==='return')throw 4;
+        }});
+        const h=Iterator.zip([[],it],{mode:'strict'});
+        let typed=false;
+        try{h.next()}catch(e){typed=e instanceof TypeError}
+        const c=Iterator.concat(it);
+        typed && c.next().value===17 && log==='inextdonereturninextdonevalue' && h.next().done;
+    "#,
+    );
+}
+
 /// Options are inspected before acquiring any iterator. Reject invalid
 /// mode types without coercion and do not read padding outside longest.
 #[test]
@@ -343,11 +467,35 @@ fn snapshots() {
 /// cannot be caught by guest code, even under a permissive policy.
 #[test]
 fn nesting() {
-    let source = r#"
+    exercise_frames(
+        r#"
         let h=[8];
         for (let i=0;i<64;i++) h=Iterator.concat(h);
         try {h.next().value===8 && h.next().done} catch(e){false}
-    "#;
+    "#,
+    );
+}
+
+/// Nested proxy callbacks use the same guest frame quota and bounded
+/// native dispatch loop as ordinary helper calls.
+#[test]
+fn nested_traps() {
+    exercise_frames(
+        r#"
+        function run(n) {
+            const source=new Proxy({}, {
+                ownKeys(){return ['x']},
+                getOwnPropertyDescriptor(){return {enumerable:true,configurable:true}},
+                get(){return [n===0 ? 5 : run(n-1)]}
+            });
+            return 1+Iterator.zipKeyed(source).next().value.x;
+        }
+        try {run(64)===70} catch(e){false}
+    "#,
+    );
+}
+
+fn exercise_frames(source: &'static str) {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(move || check(source))

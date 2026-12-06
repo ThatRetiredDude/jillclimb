@@ -5,11 +5,13 @@
 
 use core::pin::pin;
 
-use access::{Get, get, named};
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use heap::{Heap, HeapHost, JointItem, JointKind, ZipMode, snapshot_keys};
-use intrinsic::{IteratorMethod, WellKnownSymbol};
-use iterator_record::{Progress, Record, Strings};
+use heap::{
+    Heap, HeapHost, JointItem, JointKind, ObjectKind, PropertyRead, ZipMode, snapshot_keys,
+};
+use intrinsic::{IteratorMethod, ReflectMethod, WellKnownSymbol};
+use iterator_record::{Progress, Protocol, Record};
+use key_list::{Array, as_key, as_value};
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, PropertyKey, Value};
 
@@ -41,14 +43,76 @@ impl Resume {
         if !rest.is_empty() {
             return Err(Fault::InvalidState);
         }
+        let (mut build, mut action) = match self.entry(host, budget, heap, call, rows, result)? {
+            Entry::Build(build, action) => (build, action),
+            Entry::Close(step) => return Ok(WorkStep::Run(step)),
+        };
+        // Finish synchronous bookkeeping before deeper property reads or
+        // storage requests. This bounds the live native stack during polling.
+        loop {
+            action = match build.run(host, budget, heap, call, rows, action)? {
+                Request::Keys(keys) => {
+                    pin!(keys.save(host, budget, heap, rows)).await?;
+                    Action::Input
+                }
+                Request::Read(field) => {
+                    let step = pin!(field.read(host, budget, heap)).await?;
+                    match step {
+                        CallStep::Complete(BuiltinStep::Return(value)) => {
+                            Action::Value(field, value)
+                        }
+                        CallStep::Complete(error) => Action::Fail(error, None),
+                        CallStep::Call { .. } | CallStep::Forward { .. } => {
+                            return Ok(WorkStep::Run(
+                                step.map_resume(|()| Self(Pending::Getter(build, field))),
+                            ));
+                        }
+                    }
+                }
+                Request::Open(phase, source) => {
+                    let protocol = if phase == Phase::Inner {
+                        Protocol::Flattenable
+                    } else {
+                        Protocol::Iterable
+                    };
+                    let progress = protocol.object(host, budget, heap, source)?;
+                    Action::Progress(phase, progress)
+                }
+                Request::Publish => {
+                    let slots = size(build.count)?.checked_add(1).ok_or(Fault::Overflow)?;
+                    pin!(heap.reserve(host, budget, slots, 0)).await?;
+                    let id =
+                        heap.create_joint_iterator(host, budget, build.kind(), build.count, |i| {
+                            captured(rows, i)
+                        })?;
+                    return Ok(complete(BuiltinStep::Return(Value::Object(id))));
+                }
+                Request::Step(step) => return Ok(step),
+            };
+        }
+    }
+
+    fn entry<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        call: Call<'_>,
+        rows: &Rows,
+        result: Result<Value, Value>,
+    ) -> Result<Entry, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         let (build, action) = match self.0 {
+            Pending::Begin(method) => start(method, call)?,
             Pending::Prepared(build, expected, resume) => {
                 if rows.len() != expected || !matches!(result, Ok(Value::Undefined)) {
                     return Err(Fault::InvalidState);
                 }
                 let action = match resume {
                     Prepared::Concat => Action::Input,
-                    Prepared::Keys => Action::Keys,
+                    Prepared::Keys(keys) => Action::Keys(keys),
                     Prepared::Append(record) => Action::Append(record),
                 };
                 (build, action)
@@ -66,17 +130,23 @@ impl Resume {
             }
             Pending::Close(outer, next) => {
                 let step = next.resume(host, budget, heap, result, |i| closing(rows, outer, i))?;
-                return Ok(WorkStep::Run(
+                return Ok(Entry::Close(
                     step.map_resume(|r| Self(Pending::Close(outer, r))),
                 ));
             }
         };
-        pin!(build.run(host, budget, heap, call, rows, action)).await
+        Ok(Entry::Build(build, action))
     }
+}
+
+enum Entry {
+    Build(Build, Action),
+    Close(CallStep<Resume>),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Pending {
+    Begin(IteratorMethod),
     Prepared(Build, usize, Prepared),
     Getter(Build, Field),
     Iterator(Build, Phase, iterator_record::Resume),
@@ -104,23 +174,23 @@ impl Build {
         }
     }
 
-    fn prepare<E>(self, n: usize, resume: Prepared) -> Result<WorkStep<Resume>, Fault<E>> {
+    fn prepare<E>(self, n: usize, resume: Prepared) -> Result<Request, Fault<E>> {
         let slots = n.checked_mul(WIDTH).ok_or(Fault::Overflow)?;
-        Ok(WorkStep::Prepare {
+        Ok(Request::Step(WorkStep::Prepare {
             slots,
             resume: Resume(Pending::Prepared(self, n, resume)),
-        })
+        }))
     }
 
-    async fn run<H>(
-        mut self,
+    fn run<H>(
+        &mut self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
+        heap: &Heap<H>,
         call: Call<'_>,
         rows: &mut Rows,
         mut action: Action,
-    ) -> Result<WorkStep<Resume>, Fault<H::Error>>
+    ) -> Result<Request, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -136,33 +206,31 @@ impl Build {
                     }
                     Shape::Zip => Action::Open(Phase::Outer, call.arg(0)),
                     Shape::Keyed => {
-                        let n = heap.own_key_count(host, budget, object(call.arg(0))?)?;
-                        if n != 0 {
-                            return self.prepare(n, Prepared::Keys);
+                        let source = object(call.arg(0))?;
+                        if protected(heap.kind(source)?) {
+                            Action::Read(Field::OwnKeys(source))
+                        } else {
+                            Action::KeyList(Keys::Ordinary(source))
                         }
-                        Action::Finish
                     }
                 },
-                Action::Keys => {
-                    pin!(save_keys(host, budget, heap, object(call.arg(0))?, rows)).await?;
-                    Action::Input
+                Action::KeyList(keys) => {
+                    let n = match keys {
+                        Keys::Ordinary(source) => heap.own_key_count(host, budget, source)?,
+                        Keys::Captured(array) => size(array.length())?,
+                    };
+                    if n != 0 {
+                        return self.prepare(n, Prepared::Keys(keys));
+                    }
+                    Action::Finish
                 }
+                Action::Keys(keys) => return Ok(Request::Keys(keys)),
                 Action::Input => self.input(host, budget, heap, call, rows)?,
-                Action::Read(field, receiver, Get::Getter(callee)) => {
-                    return Ok(WorkStep::Run(CallStep::Call {
-                        callee,
-                        receiver: Value::Object(receiver),
-                        args: Arguments::None,
-                        resume: Resume(Pending::Getter(self, field)),
-                    }));
-                }
-                Action::Read(field, _, Get::Value(value)) | Action::Value(field, value) => {
+                Action::Read(field) => return Ok(Request::Read(field)),
+                Action::Value(field, value) => {
                     self.value(host, budget, heap, rows, field, value)?
                 }
-                Action::Open(phase, source) => {
-                    let progress = pin!(phase.open(host, budget, heap, source)).await?;
-                    Action::Progress(phase, progress)
-                }
+                Action::Open(phase, source) => return Ok(Request::Open(phase, source)),
                 Action::Progress(phase, Progress::Step(CallStep::Complete(outcome))) => {
                     if phase == Phase::ClosePadding && matches!(outcome, BuiltinStep::Return(_)) {
                         Action::Finish
@@ -178,8 +246,8 @@ impl Build {
                     }
                 }
                 Action::Progress(phase, Progress::Step(step)) => {
-                    let step = step.map_resume(|r| Resume(Pending::Iterator(self, phase, r)));
-                    return Ok(WorkStep::Run(step));
+                    let step = step.map_resume(|r| Resume(Pending::Iterator(*self, phase, r)));
+                    return Ok(Request::Step(WorkStep::Run(step)));
                 }
                 Action::Progress(Phase::Inner, Progress::Opened(record)) => {
                     if self.shape == Shape::Zip {
@@ -206,17 +274,11 @@ impl Build {
                     }
                 }
                 Action::Pad => self.pad(host, budget, heap, rows)?,
-                Action::Finish => {
-                    let slots = size(self.count)?.checked_add(1).ok_or(Fault::Overflow)?;
-                    pin!(heap.reserve(host, budget, slots, 0)).await?;
-                    let id =
-                        heap.create_joint_iterator(host, budget, self.kind(), self.count, |i| {
-                            captured(rows, i)
-                        })?;
-                    return Ok(complete(BuiltinStep::Return(Value::Object(id))));
-                }
+                Action::Finish => return Ok(Request::Publish),
                 Action::Fail(error, outer) => {
-                    return self.fail(host, budget, heap, rows, error, outer);
+                    return Ok(Request::Step(
+                        self.fail(host, budget, heap, rows, error, outer)?,
+                    ));
                 }
             };
         }
@@ -268,9 +330,7 @@ impl Build {
                 let Value::Object(source) = value else {
                     return Ok(Action::Fail(TYPE_ERROR, None));
                 };
-                let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);
-                let method = get(host, budget, heap, source, key)?;
-                Ok(Action::Read(Field::Method(source), source, method))
+                Ok(Action::Read(Field::Method(source)))
             }
             Shape::Zip => {
                 let record = self.outer.ok_or(Fault::InvalidState)?;
@@ -286,20 +346,25 @@ impl Build {
                 let key = read_key(rows, self.cursor)?;
                 let source = object(call.arg(0))?;
                 // Earlier getters may delete keys or alter enumerability.
-                if heap
-                    .own(host, budget, source, key)?
-                    .is_none_or(|d| !d.enumerable)
-                {
-                    self.cursor = self.cursor.checked_add(1).ok_or(Fault::Overflow)?;
-                    return Ok(Action::Input);
+                if protected(heap.kind(source)?) {
+                    return Ok(Action::Read(Field::Descriptor(source, key)));
                 }
-                Ok(Action::Read(
-                    Field::Input,
-                    source,
-                    get(host, budget, heap, source, key)?,
-                ))
+                match heap.read_own(host, budget, source, key)? {
+                    PropertyRead::Uninitialized => {
+                        Ok(Action::Fail(BuiltinStep::Error(ErrorKind::Reference), None))
+                    }
+                    PropertyRead::Present(d) if d.enumerable => {
+                        Ok(Action::Read(Field::Input(source, key)))
+                    }
+                    PropertyRead::Absent | PropertyRead::Present(_) => self.skip(),
+                }
             }
         }
+    }
+
+    fn skip<E>(&mut self) -> Result<Action, Fault<E>> {
+        self.cursor = self.cursor.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(Action::Input)
     }
 
     fn value<H>(
@@ -321,12 +386,11 @@ impl Build {
                 };
                 self.mode = mode;
                 if mode == ZipMode::Longest {
-                    let padding = named(host, budget, heap, options, &b"padding".map(u16::from))?;
-                    return Ok(Action::Read(Field::Padding, options, padding));
+                    return Ok(Action::Read(Field::Padding(options)));
                 }
                 Ok(Action::Collect)
             }
-            Field::Padding => {
+            Field::Padding(_) => {
                 if let Value::Object(id) = value {
                     self.padding = Some(id);
                 } else if !matches!(value, Value::Undefined) {
@@ -343,15 +407,24 @@ impl Build {
                 }
                 Ok(Action::Fail(TYPE_ERROR, None))
             }
-            Field::Input => {
+            Field::OwnKeys(_) => Ok(Action::KeyList(Keys::Captured(Array::new(heap, value)?))),
+            Field::Descriptor(source, key) => {
+                if proxy_trap::descriptor(host, budget, heap, value)?.is_some_and(|d| d.enumerable)
+                {
+                    // The value in the reported descriptor need not match [[Get]].
+                    Ok(Action::Read(Field::Input(source, key)))
+                } else {
+                    self.skip()
+                }
+            }
+            Field::Input(..) => {
                 if matches!(value, Value::Undefined) {
-                    self.cursor = self.cursor.checked_add(1).ok_or(Fault::Overflow)?;
-                    Ok(Action::Input)
+                    self.skip()
                 } else {
                     Ok(Action::Open(Phase::Inner, value))
                 }
             }
-            Field::PadItem => self.pad_item(rows, value),
+            Field::PadItem(..) => self.pad_item(rows, value),
         }
     }
 
@@ -435,11 +508,7 @@ impl Build {
         }
         let source = self.padding.ok_or(Fault::InvalidState)?;
         let key = read_key(rows, self.cursor)?;
-        Ok(Action::Read(
-            Field::PadItem,
-            source,
-            get(host, budget, heap, source, key)?,
-        ))
+        Ok(Action::Read(Field::PadItem(source, key)))
     }
 
     fn pad_item<E>(&mut self, rows: &mut Rows, value: Value) -> Result<Action, Fault<E>> {
@@ -462,17 +531,64 @@ enum Shape {
 #[derive(Clone, Copy, Debug)]
 enum Prepared {
     Concat,
-    Keys,
+    Keys(Keys),
     Append(Record),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Field {
     Mode(ObjectId),
-    Padding,
+    Padding(ObjectId),
     Method(ObjectId),
-    Input,
-    PadItem,
+    OwnKeys(ObjectId),
+    Descriptor(ObjectId, PropertyKey),
+    Input(ObjectId, PropertyKey),
+    PadItem(ObjectId, PropertyKey),
+}
+
+impl Field {
+    async fn read<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<CallStep<()>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (source, key) = match self {
+            Self::Mode(options) | Self::Padding(options) => {
+                let name: &[u16] = if matches!(self, Self::Mode(_)) {
+                    &b"mode".map(u16::from)
+                } else {
+                    &b"padding".map(u16::from)
+                };
+                return pin!(proxy_trap::read_named(host, budget, heap, options, name)).await;
+            }
+            Self::OwnKeys(source) => {
+                return proxy_trap::reflect(
+                    heap,
+                    ReflectMethod::OwnKeys,
+                    Arguments::One(Value::Object(source)),
+                    (),
+                );
+            }
+            Self::Descriptor(source, key) => {
+                return proxy_trap::reflect(
+                    heap,
+                    ReflectMethod::GetOwnPropertyDescriptor,
+                    Arguments::Two([Value::Object(source), as_value(key)]),
+                    (),
+                );
+            }
+            Self::Method(source) => {
+                let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);
+                (source, key)
+            }
+            Self::Input(source, key) | Self::PadItem(source, key) => (source, key),
+        };
+        proxy_trap::read_key(host, budget, heap, source, key, Value::Object(source))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -485,37 +601,12 @@ enum Phase {
     ClosePadding,
 }
 
-impl Phase {
-    async fn open<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        source: Value,
-    ) -> Result<Progress, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        if self == Self::Inner {
-            pin!(Record::flattenable(
-                host,
-                budget,
-                heap,
-                source,
-                Strings::Reject
-            ))
-            .await
-        } else {
-            pin!(Record::open(host, budget, heap, source)).await
-        }
-    }
-}
-
 enum Action {
     Collect,
-    Keys,
+    KeyList(Keys),
+    Keys(Keys),
     Input,
-    Read(Field, ObjectId, Get),
+    Read(Field),
     Value(Field, Value),
     Open(Phase, Value),
     Progress(Phase, Progress),
@@ -526,17 +617,63 @@ enum Action {
     Fail(BuiltinStep, Option<ObjectId>),
 }
 
-pub async fn begin<H>(
+enum Request {
+    Keys(Keys),
+    Read(Field),
+    Open(Phase, Value),
+    Publish,
+    Step(WorkStep<Resume>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Keys {
+    Ordinary(ObjectId),
+    // Only the original Reflect.ownKeys can supply this dense array.
+    // The proxy's own trap result never reaches this path directly.
+    Captured(Array),
+}
+
+impl Keys {
+    /// Stage every key before invoking guest code, including keys that
+    /// become enumerable later. Never consult the array's prototype.
+    async fn save<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        rows: &mut Rows,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self {
+            Self::Ordinary(source) => {
+                let mut keys = pin!(snapshot_keys(host, budget, heap, source, &[])).await?;
+                let saved = stage_keys(rows, || keys.next(host, budget, heap));
+                keys.release(budget, heap)?;
+                saved
+            }
+            Self::Captured(mut array) => stage_keys(rows, || array.next(host, budget, heap)),
+        }
+    }
+}
+
+/// Collect arguments and follow guest continuations in the same future.
+/// No host or guest state changes before the first poll.
+pub fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     method: IteratorMethod,
     call: Call<'_>,
-) -> Result<WorkStep<Resume>, Fault<H::Error>>
+) -> impl Future<Output = Result<WorkStep<Resume>, Fault<H::Error>>>
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    Resume(Pending::Begin(method)).resume(host, budget, heap, call, &mut [], Ok(Value::Undefined))
+}
+
+fn start<E>(method: IteratorMethod, call: Call<'_>) -> Result<(Build, Action), Fault<E>> {
     let shape = if method == IteratorMethod::Concat {
         Shape::Concat
     } else if method == IteratorMethod::Zip {
@@ -557,19 +694,15 @@ where
     let mut first = Action::Collect;
     if shape != Shape::Concat {
         if !matches!(call.arg(0), Value::Object(_)) {
-            return Ok(complete(TYPE_ERROR));
+            return Ok((build, Action::Fail(TYPE_ERROR, None)));
         }
         if let Value::Object(id) = call.arg(1) {
-            first = Action::Read(
-                Field::Mode(id),
-                id,
-                named(host, budget, heap, id, &b"mode".map(u16::from))?,
-            );
+            first = Action::Read(Field::Mode(id));
         } else if !matches!(call.arg(1), Value::Undefined) {
-            return Ok(complete(TYPE_ERROR));
+            return Ok((build, Action::Fail(TYPE_ERROR, None)));
         }
     }
-    pin!(build.run(host, budget, heap, call, &mut [], first)).await
+    Ok((build, first))
 }
 
 fn mode<H>(heap: &Heap<H>, value: Value) -> Result<Option<ZipMode>, Fault<H::Error>>
@@ -591,46 +724,35 @@ where
     Ok(matches!(value, Value::Undefined).then_some(ZipMode::Shortest))
 }
 
-/// Release the temporary key list before invoking any guest code. The
-/// frame retains all keys, including initially non-enumerable ones.
-async fn save_keys<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    source: ObjectId,
+const fn protected(kind: ObjectKind) -> bool {
+    matches!(
+        kind,
+        ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
+    )
+}
+
+fn stage_keys<E>(
     rows: &mut Rows,
-) -> Result<(), Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let mut keys = pin!(snapshot_keys(host, budget, heap, source, &[])).await?;
-    let saved = (|| {
-        for row in rows {
-            let key = keys.next(host, budget, heap)?.ok_or(Fault::InvalidState)?;
-            let name = match key {
-                PropertyKey::String(s) => Value::String(s),
-                PropertyKey::Symbol(s) => Value::Symbol(s),
-            };
-            *row = [Value::Undefined, Value::Undefined, name, Value::Undefined];
-        }
-        if keys.next(host, budget, heap)?.is_some() {
-            return Err(Fault::InvalidState);
-        }
-        Ok(())
-    })();
-    keys.release(budget, heap)?;
-    saved
+    mut next: impl FnMut() -> Result<Option<PropertyKey>, Fault<E>>,
+) -> Result<(), Fault<E>> {
+    for row in rows {
+        let key = next()?.ok_or(Fault::InvalidState)?;
+        *row = [
+            Value::Undefined,
+            Value::Undefined,
+            as_value(key),
+            Value::Undefined,
+        ];
+    }
+    if next()?.is_some() {
+        return Err(Fault::InvalidState);
+    }
+    Ok(())
 }
 
 fn read_key<E>(rows: &Rows, index: u32) -> Result<PropertyKey, Fault<E>> {
     let [_, _, name, _] = rows.get(size(index)?).ok_or(Fault::InvalidState)?;
-    if let Value::String(s) = name {
-        return Ok(PropertyKey::String(*s));
-    }
-    if let Value::Symbol(s) = name {
-        return Ok(PropertyKey::Symbol(*s));
-    }
-    Err(Fault::InvalidState)
+    as_key(*name).ok_or(Fault::InvalidState)
 }
 
 fn captured<E>(rows: &Rows, index: u32) -> Result<JointItem, Fault<E>> {
