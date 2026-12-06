@@ -1,4 +1,5 @@
-//! Reconcile an unfiltered LLVM export with a second export using --empty-profile.
+//! Reconcile a full LLVM export with --empty-profile maps of the same objects
+//! and of the interpreter archives alone.
 //! Counts only distinct mapped source lines in interpreter libraries. Grouped
 //! metrics from llvm-cov report are retained separately, including grouped lines.
 
@@ -73,6 +74,8 @@ impl Source {
 
 struct Measurement {
     lines: Vec<Option<bool>>,
+    starts: BTreeSet<usize>,
+    archive: Option<u64>,
     summary: Summary,
 }
 
@@ -212,12 +215,15 @@ impl<'a> Trace<'a> {
 
     fn measure(&mut self, physical: usize) -> Result<Measurement> {
         let mut names = Vec::new();
+        let mut starts = BTreeSet::new();
         while self.profile.starts_with("FN:") {
             let (start, name) = pair(self.same("FN:")?)?;
-            if name.is_empty() || !(1..=physical).contains(&start.parse()?) {
+            let line = start.parse()?;
+            if name.is_empty() || !(1..=physical).contains(&line) {
                 return Err("invalid LCOV function".into());
             }
             names.push(name);
+            starts.insert(line);
         }
         let mut instances = Counts::default();
         for name in names {
@@ -277,7 +283,12 @@ impl<'a> Trace<'a> {
             instances,
             branches,
         };
-        Ok(Measurement { lines, summary })
+        Ok(Measurement {
+            lines,
+            starts,
+            archive: None,
+            summary,
+        })
     }
 }
 
@@ -317,7 +328,56 @@ fn measure(sources: &mut BTreeMap<String, Source>, evidence: &Path) -> Result<()
         source.measured = Some(measurement);
     }
     let report = fs::read_to_string(evidence.join("llvm-report.txt"))?;
-    reconcile(sources, &report)
+    reconcile(sources, &report)?;
+    check_archives(
+        sources,
+        BufReader::new(File::open(evidence.join("archive.lcov"))?),
+    )
+}
+
+/// A linked binary may omit unused library code. Every line and every
+/// function start in the archive-only map must survive the combined export.
+fn check_archives(sources: &mut BTreeMap<String, Source>, mut input: impl BufRead) -> Result<()> {
+    loop {
+        let text = record(&mut input)?;
+        if text.is_empty() {
+            break;
+        }
+        // The control validator checks that every execution count is zero.
+        let mut trace = Trace {
+            profile: &text,
+            control: &text,
+        };
+        let name = trace.same("SF:")?;
+        let source = sources
+            .get_mut(name)
+            .filter(|s| s.interpreter)
+            .ok_or_else(|| format!("unexpected interpreter archive source {name}"))?;
+        let measurement = source
+            .measured
+            .as_mut()
+            .ok_or_else(|| format!("missing archived library {name}"))?;
+        if measurement.archive.is_some() {
+            return Err(format!("repeated archive source {name}").into());
+        }
+        let baseline = trace
+            .measure(source.physical)
+            .map_err(|e| format!("{name}: {e}"))?;
+        if let Some(line) = baseline.starts.difference(&measurement.starts).next() {
+            return Err(format!("lost archived function start at {name}:{line}").into());
+        }
+        let mut total = 0;
+        for (offset, entry) in baseline.lines.iter().enumerate() {
+            if entry.is_some() {
+                if measurement.lines[offset].is_none() {
+                    return Err(format!("lost archived line at {name}:{}", offset + 1).into());
+                }
+                total += 1;
+            }
+        }
+        measurement.archive = Some(total);
+    }
+    Ok(())
 }
 
 /// llvm-cov report strips the common directory prefix. Recover only that
@@ -399,11 +459,12 @@ fn report(sources: BTreeMap<String, Source>, out: &mut impl Write) -> Result<Exi
         out,
         "source\tstate\tphysical\tcovered\ttotal\tgrouped_covered\tgrouped_total\t\
         regions_covered\tregions_total\tfunctions_covered\tfunctions_total\t\
-        instances_covered\tinstances_total\tbranches_covered\tbranches_total\tmissed\tunmapped"
+        instances_covered\tinstances_total\tbranches_covered\tbranches_total\tmissed\tunmapped\tarchive_total"
     )?;
     let mut grouped = Summary::default();
     let mut overall = Counts::default();
     let mut physical = 0usize;
+    let mut archive_total = 0u64;
     let mut incomplete = false;
     for (path, source) in sources {
         if !source.interpreter {
@@ -415,15 +476,21 @@ fn report(sources: BTreeMap<String, Source>, out: &mut impl Write) -> Result<Exi
         let mut counts = Counts::default();
         let measurement = source.measured.unwrap_or_else(|| Measurement {
             lines: vec![None; source.physical],
+            starts: BTreeSet::new(),
+            archive: None,
             summary: Summary::default(),
         });
         for hit in measurement.lines.iter().flatten() {
             counts.total += 1;
             counts.covered += u64::from(*hit);
         }
+        let archive = measurement.archive.unwrap_or(0);
         let state = if counts.total == 0 {
             incomplete = true;
             "unmapped"
+        } else if archive == 0 {
+            incomplete = true;
+            "archive-unmapped"
         } else if counts.above_target() {
             "above"
         } else {
@@ -435,9 +502,12 @@ fn report(sources: BTreeMap<String, Source>, out: &mut impl Write) -> Result<Exi
         spans(out, &measurement.lines, Some(false))?;
         write!(out, "\t")?;
         spans(out, &measurement.lines, None)?;
-        writeln!(out)?;
+        writeln!(out, "\t{archive}")?;
         grouped.accumulate(measurement.summary)?;
         overall.add(counts)?;
+        archive_total = archive_total
+            .checked_add(archive)
+            .ok_or("archive line count overflow")?;
     }
     let (state, code) = if incomplete {
         ("incomplete", 2)
@@ -448,7 +518,7 @@ fn report(sources: BTreeMap<String, Source>, out: &mut impl Write) -> Result<Exi
     };
     write!(out, "TOTAL\t{state}\t{physical}")?;
     grouped.write(out, overall)?;
-    writeln!(out, "\t-\t-")?;
+    writeln!(out, "\t-\t-\t{archive_total}")?;
     out.flush()?;
     Ok(ExitCode::from(code))
 }

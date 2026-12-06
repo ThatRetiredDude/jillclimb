@@ -61,6 +61,9 @@ impl Fixture {
             )
             .unwrap();
             self.save(file, &trace);
+            if file == "empty.lcov" {
+                self.save("archive.lcov", &trace);
+            }
         }
         let percent = 100.0 * hits as f64 / size as f64;
         let counts = format!(
@@ -103,6 +106,10 @@ fn complementary_hits_and_overlapping_lines() {
             n * 2
         );
         fixture.save(file, &data);
+        if n == 0 {
+            let (archive, _) = data.split_once(&format!("SF:{HOST}")).unwrap();
+            fixture.save("archive.lcov", archive);
+        }
     }
     fixture.save(
         "llvm-report.txt",
@@ -116,7 +123,7 @@ fn complementary_hits_and_overlapping_lines() {
     let output = fixture.run(1);
     let counts = "short\t8\t3\t6\t2\t7\t2\t5\t1\t2\t2\t3\t1\t2";
     assert!(output.ends_with(&format!(
-        "{LIB}\t{counts}\t5-6,8\t1,7\nTOTAL\t{counts}\t-\t-\n"
+        "{LIB}\t{counts}\t5-6,8\t1,7\t6\nTOTAL\t{counts}\t-\t-\t6\n"
     )));
 }
 
@@ -148,6 +155,9 @@ fn reject_damaged_evidence() {
         ("coverage.lcov", "end_of_record\n", ""),
         ("empty.lcov", "DA:2,0", "DA:2,1"),
         ("empty.lcov", "LF:2", "LF:1"),
+        ("archive.lcov", "FNDA:0,f", "FNDA:1,f"),
+        ("archive.lcov", "FN:2,f", "FN:3,f"),
+        ("archive.lcov", LIB, HOST),
         ("llvm-report.txt", "TOTAL", "lib.rs"),
         ("llvm-report.txt", "2 1 50.00%", "2 0 100.00%"),
         ("llvm-report.txt", "50.00%", "NaN%"),
@@ -166,4 +176,37 @@ fn reject_damaged_evidence() {
         fixture.save(file, &original.replace("DA:3,0", "DA:2,0"));
     }
     fixture.run(3);
+}
+
+/// Losing a miss from both combined exports must still fail against the
+/// archive. An omitted archive blocks the gate even at 100% observed hits.
+#[test]
+fn archived_code_remains_in_the_denominator() {
+    let fixture = Fixture::new("archive", 2);
+    fixture.sample(2, 1);
+    for file in ["coverage.lcov", "empty.lcov"] {
+        let data = fs::read_to_string(fixture.0.join(file)).unwrap();
+        fixture.save(file, &data.replace("DA:3,0\n", ""));
+    }
+    fixture.run(3);
+    fixture.sample(2, 2);
+    fixture.save("archive.lcov", "");
+    let output = fixture.run(2);
+    assert!(output.contains(&format!("{LIB}\tarchive-unmapped\t3\t2\t2\t")));
+    assert!(output.contains("TOTAL\tincomplete\t3\t2\t2\t"));
+}
+
+/// Executable lines introduced by host instantiations extend the archive
+/// baseline. Their misses remain visible and can make the threshold fail.
+#[test]
+fn host_instantiations_can_add_misses() {
+    let fixture = Fixture::new("instances", 2);
+    fixture.sample(1, 1);
+    let archive = fs::read_to_string(fixture.0.join("archive.lcov")).unwrap();
+    fixture.sample(2, 1);
+    fixture.save("archive.lcov", &archive);
+    let output = fixture.run(1);
+    assert!(output.contains(&format!("{LIB}\tshort\t3\t1\t2\t")));
+    assert!(output.contains("\t3\t1\t1\nTOTAL\tshort\t3\t1\t2\t"));
+    assert!(output.ends_with("\t-\t-\t1\n"));
 }

@@ -5,5 +5,8 @@ host_test(
     size = "small",
     src = "test.rs",
     data = ["//build/coverage_report"],
-    env = {"REPORT": "$(rootpath //build/coverage_report)"},
+    env = {
+        "JILLCLIMB_TEST_PROGRAM": "REPORT",
+        "REPORT": "$(rootpath //build/coverage_report)",
+    },
 )
