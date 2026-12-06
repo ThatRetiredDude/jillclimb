@@ -6,6 +6,7 @@ use std::fmt::Write;
 use std::future::{Future, pending};
 use std::io;
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use parser::{
@@ -20,9 +21,31 @@ struct Storage {
     fail_at: usize,
     mode: Mode,
     cancelled: Cell<bool>,
+    resize: Option<(usize, Rc<Cell<isize>>)>,
 }
 
 impl Storage {
+    async fn syntax<T>(&self, slots: usize) -> io::Result<Views<T>>
+    where
+        T: Default + Clone,
+    {
+        let mut data = self.slots(slots).await?;
+        let count = data.len();
+        let mut delta = None;
+        if let Some((request, change)) = &self.resize
+            && *request == self.requests.get()
+        {
+            data.push(T::default());
+            delta = Some(Rc::clone(change));
+        }
+        Ok(Views {
+            data,
+            count,
+            delta,
+            checked: false,
+        })
+    }
+
     async fn slots<T>(&self, n: usize) -> io::Result<Vec<T>>
     where
         T: Default + Clone,
@@ -56,13 +79,45 @@ impl PatternHost for Storage {
 }
 
 impl ParseHost for Storage {
-    type ParseNodes = Vec<Node>;
-    type ParseFrames = Vec<ParseFrame>;
+    type ParseNodes = Views<Node>;
+    type ParseFrames = Views<ParseFrame>;
     async fn parse_nodes(&self, slots: usize) -> io::Result<Self::ParseNodes> {
-        self.slots(slots).await
+        self.syntax(slots).await
     }
     async fn parse_frames(&self, slots: usize) -> io::Result<Self::ParseFrames> {
-        self.slots(slots).await
+        self.syntax(slots).await
+    }
+}
+
+struct Views<T> {
+    data: Vec<T>,
+    count: usize,
+    delta: Option<Rc<Cell<isize>>>,
+    checked: bool,
+}
+
+impl<T> Views<T> {
+    fn length(&self) -> usize {
+        if self.checked
+            && let Some(delta) = &self.delta
+        {
+            return self.count.checked_add_signed(delta.get()).unwrap();
+        }
+        self.count
+    }
+}
+
+impl<T> AsRef<[T]> for Views<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.data[..self.length()]
+    }
+}
+
+impl<T> AsMut<[T]> for Views<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        let length = self.length();
+        self.checked = true;
+        &mut self.data[..length]
     }
 }
 
@@ -605,6 +660,63 @@ fn storage_failures() {
             );
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
             assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+    }
+}
+
+/// A new or grown buffer must keep its reserved length after validation.
+/// Refusal releases every slot and permits retry on the same budget.
+#[test]
+fn changed_views() {
+    let source = "(((((((((1)))))))));2;3;4;";
+    for policy in [Policy::default(), Policy::permissive()] {
+        let count = Storage::default();
+        run(parse(
+            &count,
+            &mut Budget::new(&policy),
+            source,
+            false,
+            false,
+        ))
+        .unwrap();
+        assert!(count.requests.get() >= 4);
+        for request in 1..=count.requests.get() {
+            for delta in [-1, 1] {
+                let host = Storage {
+                    resize: Some((request, Rc::new(Cell::new(delta)))),
+                    ..Storage::default()
+                };
+                let mut budget = Budget::new(&policy);
+                let result = run(parse(&host, &mut budget, source, false, false));
+                assert!(matches!(result, Err(ParseError::Fault(Fault::Capacity))));
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+                let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
+                assert_eq!(budget.used(Resource::MemoryBytes), tree.storage_bytes());
+            }
+        }
+    }
+}
+
+/// Once returned, a tree retains its exact charge even when the host
+/// changes an unused portion of the node buffer before lowering.
+#[test]
+fn tree_charge() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let change = Rc::new(Cell::new(0));
+        let host = Storage {
+            resize: Some((1, Rc::clone(&change))),
+            ..Storage::default()
+        };
+        let mut budget = Budget::new(&policy);
+        let tree = run(parse(&host, &mut budget, "42;     ", false, false)).unwrap();
+        let charged = budget.used(Resource::MemoryBytes);
+        assert_eq!(charged, 8 * size_of::<Node>());
+        assert_eq!(tree.nodes().unwrap().len(), 3);
+        for delta in [-1, 1] {
+            change.set(delta);
+            assert!(tree.nodes().is_none());
+            assert_eq!(tree.storage_bytes(), charged);
         }
     }
 }

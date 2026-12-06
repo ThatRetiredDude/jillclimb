@@ -5,6 +5,7 @@
 
 use core::future::Future;
 use core::pin::pin;
+use core::slice::SliceIndex;
 
 use parse_core::{Action, Context, Cursor, Error, Reader, Rule};
 use policy::{Budget, Fault, Host, Reservation, Resource};
@@ -31,16 +32,22 @@ pub trait ParseHost: PatternHost {
 pub struct Tree<B> {
     buffer: B,
     used: usize,
+    bytes: usize,
 }
 
 impl<B: AsRef<[Node]>> Tree<B> {
+    /// Reject a host view whose length changed after parsing.
     pub fn nodes(&self) -> Option<&[Node]> {
-        self.buffer.as_ref().get(..self.used)
+        let nodes = self.buffer.as_ref();
+        if size_of_val(nodes) != self.bytes {
+            return None;
+        }
+        nodes.get(..self.used)
     }
 
     /// Live bytes charged to the caller, including unused capacity.
-    pub fn storage_bytes(&self) -> usize {
-        size_of_val(self.buffer.as_ref())
+    pub const fn storage_bytes(&self) -> usize {
+        self.bytes
     }
 }
 
@@ -109,6 +116,61 @@ enum State {
     Module(parse_module::State),
 }
 
+/// Only a reservation can change the number of parser slots.
+struct Scratch<B> {
+    slots: usize,
+    buffer: B,
+}
+
+impl<B> Scratch<B> {
+    fn view<'a, H, T, I>(
+        &'a mut self,
+        host: &H,
+        budget: &mut Budget,
+        index: I,
+    ) -> Result<&'a mut I::Output, Fault<H::Error>>
+    where
+        H: Host,
+        T: 'a,
+        B: AsMut<[T]>,
+        I: SliceIndex<[T]>,
+    {
+        let view = self.buffer.as_mut();
+        budget.check(host)?;
+        if view.len() != self.slots {
+            return Err(Fault::Capacity);
+        }
+        view.get_mut(index).ok_or(Fault::Capacity)
+    }
+
+    /// Account for both allocations until the old buffer has been dropped.
+    async fn grow<H, T, F>(
+        &mut self,
+        host: &H,
+        memory: &mut Reservation<'_>,
+        request: impl FnOnce(usize) -> F,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+        T: Copy,
+        B: AsRef<[T]> + AsMut<[T]>,
+        F: Future<Output = Result<B, H::Error>>,
+    {
+        let required = self.slots.checked_add(1).ok_or(Fault::Overflow)?;
+        let slots = memory.growth::<T, _>(self.slots, required, usize::MAX)?;
+        memory.charge(host, Resource::ParseWork, self.slots)?;
+        let mut next = Self {
+            slots,
+            buffer: pin!(memory.extend_storage(host, slots, || request(slots))).await?,
+        };
+        let src = self.view(host, memory, ..)?;
+        let size = size_of_val(src);
+        next.view(host, memory, ..src.len())?.copy_from_slice(src);
+        *self = next;
+        memory.shrink(size)
+    }
+}
+
 /// Charge source bytes and parser work even if grammar fails. Only storage
 /// for the resulting tree remains charged on success.
 pub fn parse<H>(
@@ -155,10 +217,14 @@ where
     let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
     let mut cursor = Cursor::new(source, module);
     let initial = source.len().clamp(1, 8);
-    let mut nodes =
-        pin!(memory.extend_storage(host, initial, || host.parse_nodes(initial))).await?;
-    let mut frames =
-        pin!(memory.extend_storage(host, initial, || host.parse_frames(initial))).await?;
+    let mut nodes = Scratch {
+        slots: initial,
+        buffer: pin!(memory.extend_storage(host, initial, || host.parse_nodes(initial))).await?,
+    };
+    let mut frames = Scratch {
+        slots: initial,
+        buffer: pin!(memory.extend_storage(host, initial, || host.parse_frames(initial))).await?,
+    };
     let mut used = 0;
     let mut depth = 1_usize;
     let mut patterns = false;
@@ -167,25 +233,21 @@ where
         strict: strict || module,
         ..Context::default()
     };
-    *frames.as_mut().first_mut().ok_or(Fault::Capacity)? = ParseFrame::new(Rule::Program, context);
+    let first = frames.view(host, &mut memory, 0)?;
+    *first = ParseFrame::new(Rule::Program, context);
 
     while let Some(index) = depth.checked_sub(1) {
         memory.charge(host, Resource::ParseWork, 1)?;
-        let frame = frames.as_mut().get_mut(index).ok_or(Fault::Capacity)?;
-        let (action, pending) = frame.step(
-            &mut cursor,
-            nodes.as_mut().get_mut(..used).ok_or(Fault::Capacity)?,
-        )?;
+        let frame = frames.view(host, &mut memory, index)?;
+        let parsed = nodes.view(host, &mut memory, ..used)?;
+        let (action, pending) = frame.step(&mut cursor, parsed)?;
         let context = frame.context;
         if let Some(node) = pending {
             patterns |= node.kind == Kind::RegExp;
-            if used == nodes.as_ref().len() {
-                pin!(grow(host, &mut memory, &mut nodes, |slots| {
-                    host.parse_nodes(slots)
-                }))
-                .await?;
+            if used == nodes.slots {
+                pin!(nodes.grow(host, &mut memory, |slots| host.parse_nodes(slots))).await?;
             }
-            *nodes.as_mut().get_mut(used).ok_or(Fault::Capacity)? = node;
+            *nodes.view(host, &mut memory, used)? = node;
             used = used.checked_add(1).ok_or(Fault::Overflow)?;
         }
         let (rule, context) = match action {
@@ -197,19 +259,19 @@ where
             Action::Call(rule) => (rule, context),
             Action::CallIn(rule, context) => (rule, context),
         };
-        if depth == frames.as_ref().len() {
-            pin!(grow(host, &mut memory, &mut frames, |slots| {
-                host.parse_frames(slots)
-            }))
-            .await?;
+        if depth == frames.slots {
+            pin!(frames.grow(host, &mut memory, |slots| host.parse_frames(slots))).await?;
         }
-        *frames.as_mut().get_mut(depth).ok_or(Fault::Capacity)? = ParseFrame::new(rule, context);
+        *frames.view(host, &mut memory, depth)? = ParseFrame::new(rule, context);
         depth = depth.checked_add(1).ok_or(Fault::Overflow)?;
     }
-    let size = size_of_val(frames.as_ref());
+    let size = frames
+        .slots
+        .checked_mul(size_of::<ParseFrame>())
+        .ok_or(Fault::Overflow)?;
     drop(frames);
     memory.shrink(size)?;
-    let output = nodes.as_mut().get_mut(..used).ok_or(Fault::Capacity)?;
+    let output = nodes.view(host, &mut memory, ..used)?;
     strictness(host, &mut memory, output)?;
     parse_literal::resolve(host, &mut memory, source, output)?;
     parse_context::check(host, &mut memory, source, output, eval)?;
@@ -218,52 +280,24 @@ where
     parse_stmt::check(host, &mut memory, source, output)?;
     parse_scope::check(host, &mut memory, source, output)?;
     let tree = Tree {
-        buffer: nodes,
+        buffer: nodes.buffer,
         used,
+        bytes: memory.storage_bytes().ok_or(Fault::InvalidState)?,
     };
-    let root = tree
-        .nodes()
-        .and_then(|nodes| nodes.last())
-        .ok_or(Fault::InvalidState)?;
+    let syntax = tree.nodes();
+    memory.check(host)?;
+    let syntax = syntax.ok_or(Fault::Capacity)?;
+    let root = syntax.last().ok_or(Fault::InvalidState)?;
     let kind = if module { Kind::Module } else { Kind::Script };
     if root.kind != kind || root.subtree_start != 0 {
         return Err(Fault::InvalidState.into());
     }
     if patterns {
-        let syntax = tree.nodes().ok_or(Fault::Capacity)?;
         pin!(parse_regexp::check(host, &mut memory, source, syntax)).await?;
     }
     memory.check(host)?;
     memory.keep();
     Ok(tree)
-}
-
-/// Account for both allocations until the old buffer has been dropped.
-async fn grow<H, T, B, F>(
-    host: &H,
-    memory: &mut Reservation<'_>,
-    buffer: &mut B,
-    request: impl FnOnce(usize) -> F,
-) -> Result<(), Fault<H::Error>>
-where
-    H: Host,
-    T: Copy,
-    B: AsRef<[T]> + AsMut<[T]>,
-    F: Future<Output = Result<B, H::Error>>,
-{
-    let used = buffer.as_ref().len();
-    let required = used.checked_add(1).ok_or(Fault::Overflow)?;
-    let capacity = memory.growth::<T, _>(used, required, usize::MAX)?;
-    memory.charge(host, Resource::ParseWork, used)?;
-    let mut next = pin!(memory.extend_storage(host, capacity, || request(capacity))).await?;
-    let src = buffer.as_ref().get(..used).ok_or(Fault::Capacity)?;
-    let size = size_of_val(src);
-    next.as_mut()
-        .get_mut(..used)
-        .ok_or(Fault::Capacity)?
-        .copy_from_slice(src);
-    *buffer = next;
-    memory.shrink(size)
 }
 
 /// Strictness also applies to text parsed before a directive, notably the
