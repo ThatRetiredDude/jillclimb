@@ -10,7 +10,7 @@ use bytecode::{
 };
 use lower_binding::Scope;
 use lower_core::{Exit, Pass, Slot, Task};
-use policy::{Budget, Fault};
+use policy::{Budget, Fault, Resource};
 use syntax::{Id, Kind, Legacy, Node};
 
 /// Keep the host stack opaque while each lowering crate owns its steps.
@@ -65,6 +65,7 @@ impl Default for LowerFrame {
 
 steps! {
     Core(Task),
+    Accessor(lower_class_method::Step),
     Class(lower_class::Step),
     Expression(lower_expr::Step),
     Function(lower_function::Step),
@@ -94,8 +95,15 @@ where
     ) {
         return Err(Fault::InvalidState);
     }
-    // Each suspended operation represents a distinct node in the tree.
-    let slots = nodes.len();
+    // Each suspended operation has a syntax node except the two synthetic
+    // method bodies of an auto-accessor. The initializer owns the field node.
+    let mut slots = nodes.len();
+    for node in children {
+        budget.charge(host, Resource::CompileWork, 1)?;
+        if node.kind == Kind::AutoAccessor {
+            slots = slots.checked_add(2).ok_or(Fault::Overflow)?;
+        }
+    }
     let (mut storage, mut memory) =
         pin!(budget.storage(host, slots, || host.lower_frames(slots))).await?;
     // Keep one checked view across both passes and the intervening host call.
@@ -150,6 +158,7 @@ where
     scope.start(&mut pass, COMPLETION, *root)?;
     while let Some(LowerFrame { dst, step }) = pass.pop()? {
         match step {
+            Step::Accessor(step) => step.resume(&mut pass, dst)?,
             Step::Class(step) => lower_class::resume(&mut pass, dst, step)?,
             Step::Member(step) => lower_member::resume(&mut pass, dst, step)?,
             Step::Statement(step) => lower_stmt::resume(&mut pass, dst, step)?,

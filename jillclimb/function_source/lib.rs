@@ -4,7 +4,7 @@
 
 use core::pin::pin;
 
-use bytecode::FunctionId;
+use bytecode::{FunctionId, FunctionKind};
 use call::{BuiltinStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use policy::{Budget, Fault, Resource};
@@ -31,7 +31,7 @@ where
     };
     let kind = heap.kind(object)?;
     let code;
-    let parts: [&[u8]; 3] = if let ObjectKind::Function {
+    let source = if let ObjectKind::Function {
         program, function, ..
     } = kind
     {
@@ -45,6 +45,17 @@ where
             .source_bytes()
             .and_then(|s| s.get(start..end))
             .ok_or(Fault::InvalidState)?;
+        // Generated class accessors have no method source. Use the
+        // NativeFunction form without reading a mutable guest property.
+        if meta.kind == FunctionKind::Method && bytes.is_empty() {
+            None
+        } else {
+            Some(bytes)
+        }
+    } else {
+        None
+    };
+    let parts: [&[u8]; 3] = if let Some(bytes) = source {
         [b"", bytes, b""]
     } else if kind.is_callable() {
         let name = if let ObjectKind::Builtin(builtin) = kind {

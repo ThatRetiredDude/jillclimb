@@ -5,8 +5,9 @@
 
 use bytecode::{
     CodeHost, Constant, ConstantId, Declaration, Function, FunctionId, FunctionKind, Instruction,
-    MethodKind, PrivateMethodKind, Register, Target,
+    Register, Target,
 };
+use lower_class_method::{Home, backing_name};
 use lower_core::{Pass, Slot, Task};
 use policy::Fault;
 use syntax::{Id, Kind, Node, Span};
@@ -161,7 +162,7 @@ pub fn resume<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
+    F: Slot<Task> + Slot<Step> + Slot<lower_class_method::Step> + Slot<lower_function::Step>,
 {
     let (kind, entry, span, name) = match step.0 {
         Operation::Heritage(id, definition) => {
@@ -368,27 +369,31 @@ where
         pass.charge(1)?;
         let outer = pass.node(id)?;
         let member = member(pass, outer)?;
-        // TODO(anp) Synthesize the private slot and its paired accessors
-        // before enabling auto-accessor execution.
-        if member.kind == Kind::AutoAccessor {
-            return Err(Fault::Unsupported);
-        }
         if member.kind == Kind::Constructor {
             let key = pass.take(member.first_child.ok_or(Fault::InvalidState)?)?;
             explicit = Some(key.next.ok_or(Fault::InvalidState)?);
         } else if member.kind != Kind::StaticBlock {
-            if member.kind == Kind::Field && outer.kind != Kind::Static {
+            if matches!(member.kind, Kind::Field | Kind::AutoAccessor) && outer.kind != Kind::Static
+            {
                 count = count.checked_add(1).ok_or(Fault::Overflow)?;
             }
             let key = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
+            let auto = member.kind == Kind::AutoAccessor;
+            if !shared && !private_scope && (auto || key.kind == Kind::PrivateIdentifier) {
+                pass.emit(Instruction::EnterScope)?;
+                private_scope = true;
+            }
             if key.kind == Kind::PrivateIdentifier
                 && !accessors.paired(pass, id, member.kind, key)?
             {
-                if !shared && !private_scope {
-                    pass.emit(Instruction::EnterScope)?;
-                    private_scope = true;
-                }
                 let name = pass.name(key)?;
+                pass.emit(Instruction::Declare {
+                    name,
+                    kind: Declaration::PrivateName,
+                })?;
+            }
+            if auto {
+                let name = backing_name(pass, member.span.start)?;
                 pass.emit(Instruction::Declare {
                     name,
                     kind: Declaration::PrivateName,
@@ -436,7 +441,7 @@ where
         let property = member.first_child.ok_or(Fault::InvalidState)?;
         if pass.node(property)?.kind == Kind::PrivateIdentifier {
             let name = pass.take(property)?;
-            if member.kind != Kind::Field {
+            if !matches!(member.kind, Kind::Field | Kind::AutoAccessor) {
                 return Ok(());
             }
             // Only the spelling is needed for NamedEvaluation. AddPrivate
@@ -460,7 +465,7 @@ fn define<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
+    F: Slot<Task> + Slot<Step> + Slot<lower_class_method::Step> + Slot<lower_function::Step>,
 {
     let outer = pass.node(cursor.current)?;
     let is_static = outer.kind == Kind::Static;
@@ -477,13 +482,21 @@ where
         ) {
             pass.emit(Instruction::ToPropertyKey { dst: key, src: key })?;
         }
-        if member.kind == Kind::Field {
+        if member.kind != Kind::Field {
+            if name.kind == Kind::PrivateIdentifier {
+                cursor.methods.get_or_insert(cursor.current);
+            } else {
+                let object = if is_static { class } else { pass.after(class)? };
+                Home::Public { object, key }.define(pass, member, name)?;
+            }
+        }
+        if matches!(member.kind, Kind::Field | Kind::AutoAccessor) {
             if is_static {
                 // Keep the key below any scratch registers used by later
                 // elements until static initialization starts.
                 cursor.statics.get_or_insert(cursor.current);
                 cursor.key = pass.after(key)?;
-                if name.next.is_some() || name.kind == Kind::PrivateIdentifier {
+                if needs_initializer(member, name) {
                     let field = outer.first_child.ok_or(Fault::InvalidState)?;
                     cursor.key = capture_static(pass, class, cursor.key, field)?;
                 }
@@ -496,27 +509,6 @@ where
                     function,
                 })?;
             }
-        } else if name.kind == Kind::PrivateIdentifier {
-            cursor.methods.get_or_insert(cursor.current);
-        } else {
-            let object = if is_static { class } else { pass.after(class)? };
-            let kind = if member.kind == Kind::Method {
-                MethodKind::ClassMethod
-            } else if member.kind == Kind::Getter {
-                MethodKind::ClassGetter
-            } else if member.kind == Kind::Setter {
-                MethodKind::ClassSetter
-            } else {
-                return Err(Fault::InvalidState);
-            };
-            let function =
-                lower_function::method(pass, name.next.ok_or(Fault::InvalidState)?, None)?;
-            pass.emit(Instruction::DefineMethod {
-                object,
-                key,
-                function,
-                kind,
-            })?;
         }
     }
     if let Some(next) = outer.next {
@@ -548,7 +540,7 @@ fn private_methods<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task> + Slot<lower_function::Step>,
+    F: Slot<Task> + Slot<lower_class_method::Step> + Slot<lower_function::Step>,
 {
     let mut next = Some(first);
     while let Some(id) = next {
@@ -557,26 +549,21 @@ where
         next = outer.next;
         let is_static = outer.kind == Kind::Static;
         let member = member(pass, outer)?;
-        let kind = match (member.kind, is_static) {
-            (Kind::Method, false) => PrivateMethodKind::InstanceMethod,
-            (Kind::Method, true) => PrivateMethodKind::StaticMethod,
-            (Kind::Getter, false) => PrivateMethodKind::InstanceGetter,
-            (Kind::Getter, true) => PrivateMethodKind::StaticGetter,
-            (Kind::Setter, false) => PrivateMethodKind::InstanceSetter,
-            (Kind::Setter, true) => PrivateMethodKind::StaticSetter,
-            _ => continue,
-        };
+        if !matches!(
+            member.kind,
+            Kind::Method | Kind::Getter | Kind::Setter | Kind::AutoAccessor
+        ) {
+            continue;
+        }
         let key = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
         if key.kind == Kind::PrivateIdentifier {
             let name = pass.name(key)?;
-            let function =
-                lower_function::method(pass, key.next.ok_or(Fault::InvalidState)?, None)?;
-            pass.emit(Instruction::DefinePrivateMethod {
+            Home::Private {
                 class,
                 name,
-                function,
-                kind,
-            })?;
+                is_static,
+            }
+            .define(pass, member, key)?;
         }
     }
     Ok(())
@@ -624,13 +611,13 @@ where
         next = outer.next;
         let field = if outer.kind == Kind::Static {
             let node = pass.node(outer.first_child.ok_or(Fault::InvalidState)?)?;
-            if node.kind != Kind::Field {
+            if !matches!(node.kind, Kind::Field | Kind::AutoAccessor) {
                 continue;
             }
             let key = saved;
             saved = pass.after(saved)?;
             let name = pass.node(node.first_child.ok_or(Fault::InvalidState)?)?;
-            if name.next.is_none() && name.kind != Kind::PrivateIdentifier {
+            if !needs_initializer(node, name) {
                 pass.load(scratch, Constant::Undefined)?;
                 pass.emit(Instruction::DefineProperty {
                     object: class,
@@ -704,8 +691,12 @@ where
     pass.emit(Instruction::This { dst })?;
     pass.emit(Instruction::Argument { dst: key, index: 0 })?;
     let property = pass.node(child)?;
-    let add = if property.kind == Kind::PrivateIdentifier {
-        let name = pass.name(property)?;
+    let add = if property.kind == Kind::PrivateIdentifier || node.kind == Kind::AutoAccessor {
+        let name = if node.kind == Kind::AutoAccessor {
+            backing_name(pass, node.span.start)?
+        } else {
+            pass.name(property)?
+        };
         Instruction::AddPrivate {
             object: dst,
             name,
@@ -736,4 +727,9 @@ where
     } else {
         Ok(outer)
     }
+}
+
+/// Only an ordinary, uninitialized public static field needs no closure.
+fn needs_initializer(field: Node, key: Node) -> bool {
+    key.next.is_some() || key.kind == Kind::PrivateIdentifier || field.kind == Kind::AutoAccessor
 }

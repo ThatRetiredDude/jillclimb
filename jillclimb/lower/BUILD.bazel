@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/bytecode",
         "//jillclimb/lower_binding",
         "//jillclimb/lower_class",
+        "//jillclimb/lower_class_method",
         "//jillclimb/lower_core",
         "//jillclimb/lower_expr",
         "//jillclimb/lower_function",

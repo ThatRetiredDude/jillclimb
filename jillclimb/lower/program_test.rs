@@ -43,27 +43,32 @@ fn phase_imports_require_backend_support() {
     }
 }
 
-/// Valid auto-accessors must never silently become ordinary fields.
+/// Each auto-accessor emits a private initializer and two strict methods
+/// with no source text. Missing initializers still need all three regions.
 #[test]
-fn auto_accessors_require_backend_support() {
+fn auto_accessor_regions() {
     for source in [
         "class C { accessor x; }",
         "class C { static accessor #x = 3; }",
         "(class { accessor [name]; })",
     ] {
-        assert!(
-            matches!(
-                run(compile(
-                    &Local,
-                    source,
-                    CompileOptions::default(),
-                    &Policy::default()
-                )),
-                Err(CompileError::Fault(Fault::Unsupported))
-            ),
-            "{source}"
-        );
+        let code = program(source);
+        assert_eq!(code.sections().functions, 4);
+        let mut lengths = Vec::new();
+        for index in 1..4 {
+            let function = code.function(FunctionId(index)).unwrap();
+            assert!(function.strict);
+            assert_eq!(function.source_start, function.source_end);
+            if function.kind == FunctionKind::Method {
+                lengths.push(function.length);
+            } else {
+                assert_eq!(function.kind, FunctionKind::Initializer);
+            }
+        }
+        assert_eq!(lengths, [0, 1]);
     }
+    let many = format!("(class {{ {} }})", "accessor x;".repeat(64));
+    assert_eq!(program(&many).sections().functions, 1 + 64 * 3);
 }
 
 /// Pattern declarations exclude computed keys and bind nested names

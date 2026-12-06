@@ -380,3 +380,80 @@ fn suspended_private_target() {
     ";
     expect_resumed(setup, [capture, write]);
 }
+
+/// Computed keys run once before static initialization. Both generated halves
+/// use the visible name, while every repeated element has its own private slot.
+#[test]
+fn auto_accessor_order() {
+    expect(
+        "let log='', key=Symbol('n');
+         class C {
+             static accessor empty;
+             static accessor state=(log+='s', 10);
+             static { log+='b'; C.state++; }
+             accessor [(log+='k',key)] = () => 3;
+             accessor x=(log+='i',1);
+             accessor x=(log+='j',2);
+             accessor #read=()=>this.x;
+             f() { return this.#read.name+':'+this.#read() }
+         }
+         let first=new C, second=new C;
+         let pair=Object.getOwnPropertyDescriptor(C.prototype, key);
+         log==='ksbijij' && C.empty===undefined && C.state===11 &&
+         first[key].name==='[n]' && second.f()==='#read:2' &&
+         pair.get.name==='get [n]' && pair.set.name==='set [n]' &&
+         pair.get.length===0 && pair.set.length===1 && pair.configurable &&
+         !pair.enumerable && !('value' in pair) && Reflect.ownKeys(first).length===0",
+    );
+}
+
+/// Detached generated accessors retain strict receiver checks and cannot
+/// reveal the private spelling, even after their public names change.
+#[test]
+fn auto_accessor_receivers() {
+    expect(
+        "class C { accessor n=42; }
+         let c=new C, {get, set}=Object.getOwnPropertyDescriptor(C.prototype,'n');
+         let failed=0;
+         try { get.call(new Proxy(c, {})) } catch(e) { if (e instanceof TypeError) failed++; }
+         try { set.call(Object.create(c), 1) } catch(e) { if (e instanceof TypeError) failed++; }
+         try { get.call(null) } catch(e) { if (e instanceof TypeError) failed++; }
+         try { new set() } catch(e) { if (e instanceof TypeError) failed++; }
+         Object.freeze(c);
+         let source=get.toString();
+         Object.defineProperty(get,'name',{get(){throw 9}});
+         failed===4 && get.call(c)===42 && set.call(c,11)===undefined &&
+         c.n===11 && source.includes('[native code]') && get.toString()===source &&
+         C.toString()==='class C { accessor n=42; }'",
+    );
+}
+
+/// Both codecs preserve inherited accessors, private brands, super receivers
+/// and the separation between repeated evaluations of the same class body.
+#[test]
+fn auto_accessor_homes_after_restore() {
+    let setup = "
+        class Base { accessor n=2; }
+        let make=seed=>class extends Base {
+            static accessor #total=0;
+            accessor #offset=seed;
+            accessor n=super.n+this.#offset;
+            step() { super.n++; this.#offset++; return super.n+this.#offset; }
+            static count(x) { return #offset in x ? ++this.#total : -1; }
+        };
+        let A=make(3), B=make(7), a=new A, b=new B;
+        let get=Object.getOwnPropertyDescriptor(A.prototype,'n').get;
+    ";
+    expect_resumed(
+        setup,
+        [
+            "a.n===5 && b.n===9 && a.step()===7 && get.call(a)===5 &&
+         A.count(b)===-1 && A.count(a)===1 && B.count(b)===1",
+            "let rejected=false;
+         try { get.call(b) } catch(e) { rejected=e instanceof TypeError; }
+         a.n=13;
+         rejected && get.call(a)===13 && b.n===9 && a.step()===9 &&
+         (new A).n===5 && A.count(a)===2 && B.count(a)===-1",
+        ],
+    );
+}

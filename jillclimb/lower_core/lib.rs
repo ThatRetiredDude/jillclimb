@@ -172,7 +172,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 
     /// Enqueue function bodies from the opposite end of the stack. Draining
     /// them in ID order after the current region keeps instruction ranges
-    /// disjoint even for nested functions. Each entry owns a distinct node.
+    /// disjoint even for nested functions.
     pub fn defer<T>(&mut self, dst: Register, step: T) -> Result<FunctionId, Fault<H::Error>>
     where
         F: Slot<T>,
