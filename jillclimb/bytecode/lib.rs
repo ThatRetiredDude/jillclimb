@@ -283,16 +283,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         let image = Image::new(source.len(), layout).ok_or(Fault::Overflow)?;
         budget.charge(host, Resource::BytecodeBytes, image.bytes)?;
         budget.charge(host, Resource::VerifyWork, image.work)?;
-        let mut budget = budget.reserve(host, Resource::MemoryBytes, image.bytes)?;
-        let mut buffer = {
-            let mut operation = budget.reserve(host, Resource::HostOperations, 1)?;
-            let storage = host.bytecode_buffer(image.bytes).await;
-            operation.check(host)?;
-            storage.map_err(Fault::Host)?
-        };
-        if buffer.as_ref().len() != image.bytes || buffer.as_mut().len() != image.bytes {
-            return Err(Fault::Capacity);
-        }
+        let (mut buffer, mut budget) = budget
+            .storage(host, image.bytes, || host.bytecode_buffer(image.bytes))
+            .await?;
         let dest = buffer
             .as_mut()
             .get_mut(..image.source)

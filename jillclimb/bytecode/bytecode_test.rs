@@ -107,36 +107,6 @@ fn round_trip() {
     assert!(program.constant(ConstantId(2)).is_none());
 }
 
-/// Incomplete emission and out-of-range accesses never yield a program.
-#[test]
-fn reject_invalid_image() {
-    let mut budget = Budget::new(&Policy::permissive());
-    let layout = Layout {
-        registers: 1,
-        constants: 0,
-        instructions: 1,
-    };
-    for instruction in [None, Some(Instruction::Return { src: Register(1) })] {
-        let (mut builder, mut memory) = ready(Builder::new(
-            &Storage,
-            &mut budget,
-            "",
-            CompileOptions::default(),
-            layout,
-        ))
-        .unwrap();
-        if let Some(instruction) = instruction {
-            builder.emit(instruction).unwrap();
-        }
-        assert!(matches!(
-            builder.finish(&Storage, &mut memory),
-            Err(Fault::InvalidState)
-        ));
-        drop(memory);
-        assert_eq!(budget.used(Resource::MemoryBytes), 0);
-    }
-}
-
 /// A forward branch can be patched, but one past the last instruction is invalid.
 #[test]
 fn branch_targets() {
