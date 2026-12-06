@@ -2,7 +2,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use access::Get;
+use core::pin::pin;
+
+use call::{BuiltinStep, CallStep};
 use coerce::Text;
 use heap::{Heap, HeapHost, Strings};
 use policy::{Budget, Fault};
@@ -28,8 +30,47 @@ pub struct Walk {
 #[derive(Clone, Copy)]
 pub enum Member {
     Root(Value),
-    Element(ObjectId, u32),
+    Element(ObjectId, usize),
     Property(ObjectId, Key),
+}
+
+impl Member {
+    /// An intercepted index or property still uses its original holder
+    /// as receiver. Missing ordinary properties need no interned name.
+    pub async fn read<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<CallStep<()>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let text;
+        let mut digits = [0; 20];
+        let (target, units) = match self {
+            Self::Root(value) => return Ok(CallStep::Complete(BuiltinStep::Return(value))),
+            Self::Property(id, Key::Name(name)) => {
+                return proxy_trap::read_key(
+                    host,
+                    budget,
+                    heap,
+                    id,
+                    PropertyKey::String(name),
+                    Value::Object(id),
+                );
+            }
+            Self::Property(id, Key::Inline(value)) => {
+                text = Text::new(value)?.ok_or(Fault::InvalidState)?;
+                (id, text.inline().ok_or(Fault::InvalidState)?)
+            }
+            Self::Element(id, index) => (
+                id,
+                heap::index_units(index, &mut digits).ok_or(Fault::Overflow)?,
+            ),
+        };
+        pin!(proxy_trap::read_named(host, budget, heap, target, units)).await
+    }
 }
 
 /// ECMA-262 specifies an indentation width of at most ten UTF-16 units.
@@ -117,25 +158,6 @@ impl Key {
         let right = Text::new(other.primitive())?.ok_or(Fault::InvalidState)?;
         let strings = heap.strings()?;
         Ok(left.units(strings)? == right.units(strings)?)
-    }
-
-    pub fn read<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        object: ObjectId,
-    ) -> Result<Get, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        match self {
-            Self::Name(id) => access::get(host, budget, heap, object, PropertyKey::String(id)),
-            Self::Inline(value) => {
-                let text = Text::new(value)?.ok_or(Fault::InvalidState)?;
-                access::named(host, budget, heap, object, text.units(heap.strings()?)?)
-            }
-        }
     }
 
     fn quote<E>(
@@ -257,6 +279,6 @@ impl Frame {
 #[derive(Clone, Copy)]
 pub enum Children {
     None,
-    Array { next: u32, end: u32 },
+    Array { next: usize, end: usize },
     Names { next: usize, end: usize },
 }

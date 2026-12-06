@@ -4,11 +4,10 @@
 
 use core::pin::pin;
 
-use access::Get;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::Text;
 use heap::{Heap, ObjectKind};
-use json_output::{Gap, Key, Options};
+use json_output::{Gap, Key, Member, Options};
 use json_work::{Context, Entry, JsonHost, Work};
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
@@ -125,28 +124,16 @@ where
                 } else {
                     let index = usize::try_from(list.next).map_err(|_| Fault::Overflow)?;
                     list.next = list.next.checked_add(1).ok_or(Fault::Overflow)?;
-                    let item = pin!(array_like::element_get(
-                        host, budget, heap, list.array, index
-                    ))
-                    .await?;
-                    match item {
-                        None => Action::Read(list),
-                        Some(Get::Value(v)) => {
-                            value = v;
-                            Action::Element(list)
-                        }
-                        Some(Get::Getter(callee)) => {
-                            return Ok(Step::Invoke(CallStep::Call {
-                                callee,
-                                receiver: Value::Object(list.array),
-                                args: Arguments::None,
-                                resume: Resume {
-                                    base,
-                                    next: Next::Element(list),
-                                },
-                            }));
-                        }
-                    }
+                    let member = Member::Element(list.array, index);
+                    let step = pin!(member.read(host, budget, heap)).await?;
+                    let CallStep::Complete(BuiltinStep::Return(v)) = step else {
+                        return Ok(Step::Invoke(step.map_resume(|()| Resume {
+                            base,
+                            next: Next::Element(list),
+                        })));
+                    };
+                    value = v;
+                    Action::Element(list)
                 }
             }
             Action::Element(list) => match value {

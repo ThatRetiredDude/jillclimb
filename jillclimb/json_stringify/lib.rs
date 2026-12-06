@@ -70,7 +70,7 @@ impl<H: JsonHost> Plan<'_, H> {
         let cursor = if let ObjectKind::Array { length, .. } = heap.kind(object)? {
             Children::Array {
                 next: 0,
-                end: length,
+                end: usize::try_from(length).map_err(|_| Fault::Overflow)?,
             }
         } else if let Some(end) = self.walk.options.list {
             Children::Names {

@@ -5,7 +5,7 @@
 use std::collections::TryReserveError;
 
 use call::{Arguments, BuiltinStep, Call, CallStep};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, JsonMethod, WellKnownSymbol};
 use json_builtin::{Resume, WorkScope, begin, resume};
@@ -135,6 +135,32 @@ impl<'a> Driver<'a> {
             },
         };
         self.set(object, name, d);
+    }
+
+    fn proxy(&mut self, target: ObjectId) -> ObjectId {
+        let handler = self.heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+        let kind = ObjectKind::Proxy {
+            kind: ProxyKind::Object,
+            slots: Some(ProxySlots { target, handler }),
+        };
+        let (budget, _) = self.scope.split();
+        ready(self.heap.reserve(&Local, budget, 1, 0)).unwrap();
+        self.heap.create_object(&Local, budget, kind, None).unwrap()
+    }
+
+    fn intercepted(&self, active: Active, target: ObjectId, name: &str, this: Value) {
+        let CallStep::Call {
+            callee,
+            args: Arguments::Three([object, Value::String(key), receiver]),
+            ..
+        } = active.step
+        else {
+            panic!("{active:?}")
+        };
+        assert_eq!(callee, self.heap.intrinsic(Intrinsic::ReflectGet).unwrap());
+        assert_eq!(object, Value::Object(target));
+        assert_eq!(self.text(key), name);
+        assert_eq!(receiver, this);
     }
 
     fn conversion(&self, active: Active, wrapper: Value, hint: &str) {
@@ -667,4 +693,58 @@ fn bigint_hook_returns_raw_json() {
         .returned();
     let step = d.reply(step, raw);
     assert_eq!(d.output(step), "9007199254740993123");
+}
+
+/// Intercepted toJSON and missing array elements must preserve the
+/// original receiver, including an unboxed primitive.
+#[test]
+fn inherited_proxy_reads() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut d = Driver::new(&mut budget);
+        let Value::Object(root) = d.parse("[0]", false).returned() else {
+            panic!()
+        };
+        let proto = d.heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+        let proxy = d.proxy(proto);
+        let zero = d.key("0");
+        let (budget, _) = d.scope.split();
+        assert!(
+            d.heap
+                .delete(&Local, budget, root, PropertyKey::String(zero))
+                .unwrap()
+        );
+        assert!(
+            d.heap
+                .set_prototype(&Local, budget, root, Some(proxy))
+                .unwrap()
+        );
+        let root = Value::Object(root);
+        let step = d.start(
+            JsonMethod::Stringify,
+            [root, Value::Undefined, Value::Undefined],
+        );
+        d.intercepted(step, proxy, "toJSON", root);
+        let step = d.reply(step, Value::Undefined);
+        d.intercepted(step, proxy, "0", root);
+        let step = d.reply(step, Value::Number(12.0));
+        assert_eq!(d.output(step), "[12]");
+        let proto = d.heap.intrinsic(Intrinsic::BigIntPrototype).unwrap();
+        assert!(
+            d.heap
+                .set_prototype(&Local, d.scope.split().0, proto, Some(proxy))
+                .unwrap()
+        );
+        let primitive = Value::BigInt(value::BigIntId::new(0));
+        let step = d.start(
+            JsonMethod::Stringify,
+            [primitive, Value::Undefined, Value::Undefined],
+        );
+        d.intercepted(step, proxy, "toJSON", primitive);
+        assert_eq!(
+            d.try_reply(step, Err(root)).unwrap().complete(),
+            BuiltinStep::Throw(root)
+        );
+        assert_eq!(d.scope.split().1.end(), 0);
+    }
 }

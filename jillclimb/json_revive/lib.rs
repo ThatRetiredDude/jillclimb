@@ -6,7 +6,6 @@
 
 use core::pin::pin;
 
-use access::Get;
 use call::{Arguments, BuiltinStep, CallStep};
 use heap::{Heap, ObjectKind};
 use intrinsic::Intrinsic;
@@ -207,24 +206,21 @@ where
         let value = match read {
             Read::Next => None,
             Read::Got(value) => Some(value),
-            Read::Get => match access::get(
-                host,
-                budget,
-                heap,
-                visit.holder,
-                PropertyKey::String(visit.name),
-            )? {
-                Get::Value(value) => Some(value),
-                Get::Getter(callee) => {
+            Read::Get => {
+                let step = proxy_trap::read_key(
+                    host,
+                    budget,
+                    heap,
+                    visit.holder,
+                    PropertyKey::String(visit.name),
+                    Value::Object(visit.holder),
+                )?;
+                let CallStep::Complete(BuiltinStep::Return(value)) = step else {
                     state.getter = true;
-                    return Ok(CallStep::Call {
-                        callee,
-                        receiver: Value::Object(visit.holder),
-                        args: Arguments::None,
-                        resume: state,
-                    });
-                }
-            },
+                    return Ok(step.map_resume(|()| state));
+                };
+                Some(value)
+            }
         };
         if let Some(value) = value {
             visit.value = value;
@@ -240,7 +236,7 @@ where
                 visit.children = if let ObjectKind::Array { length, .. } = heap.kind(object)? {
                     Children::Array {
                         next: 0,
-                        end: length,
+                        end: usize::try_from(length).map_err(|_| Fault::Overflow)?,
                     }
                 } else {
                     let names = pin!(work.names(host, budget, heap, object)).await?;
@@ -253,7 +249,7 @@ where
         }
         let name = match &mut visit.children {
             Children::Array { next, end } if *next < *end => {
-                let index = usize::try_from(*next).map_err(|_| Fault::Overflow)?;
+                let index = *next;
                 *next = next.checked_add(1).ok_or(Fault::Overflow)?;
                 Some(pin!(array_like::index_key(host, budget, heap, index)).await?)
             }

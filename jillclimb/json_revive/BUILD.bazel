@@ -5,7 +5,6 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
-        "//jillclimb/access",
         "//jillclimb/array_like",
         "//jillclimb/call",
         "//jillclimb/heap",
@@ -13,6 +12,7 @@ interpreter_library(
         "//jillclimb/json_work",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/proxy_trap",
         "//jillclimb/value",
     ],
 )

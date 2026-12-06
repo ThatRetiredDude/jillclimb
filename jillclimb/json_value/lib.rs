@@ -71,14 +71,12 @@ where
         budget.charge(host, Resource::Fuel, 1)?;
         phase = match phase {
             Phase::Read => {
-                let (receiver, get) = pin!(read(host, budget, heap, walk.member)).await?;
-                match get {
-                    Get::Value(v) => value = v,
-                    Get::Getter(callee) => {
-                        pin!(save(host, budget, work, walk)).await?;
-                        return Ok(invoke(callee, receiver, Arguments::None, Phase::Hook));
-                    }
-                }
+                let step = pin!(walk.member.read(host, budget, heap)).await?;
+                let CallStep::Complete(BuiltinStep::Return(v)) = step else {
+                    pin!(save(host, budget, work, walk)).await?;
+                    return Ok(Step::Invoke(step.map_resume(|()| Resume(Phase::Hook))));
+                };
+                value = v;
                 Phase::Hook
             }
             Phase::Hook => {
@@ -91,15 +89,20 @@ where
                 };
                 if let Some(object) = target {
                     let next = Phase::Method(value);
-                    let method =
-                        access::named(host, budget, heap, object, &b"toJSON".map(u16::from))?;
-                    match method {
-                        Get::Value(v) => value = v,
-                        Get::Getter(callee) => {
-                            pin!(save(host, budget, work, walk)).await?;
-                            return Ok(invoke(callee, value, Arguments::None, next));
-                        }
-                    }
+                    let step = pin!(proxy_trap::read_named_as(
+                        host,
+                        budget,
+                        heap,
+                        object,
+                        &b"toJSON".map(u16::from),
+                        value
+                    ))
+                    .await?;
+                    let CallStep::Complete(BuiltinStep::Return(method)) = step else {
+                        pin!(save(host, budget, work, walk)).await?;
+                        return Ok(Step::Invoke(step.map_resume(|()| Resume(next))));
+                    };
+                    value = method;
                     next
                 } else {
                     Phase::Replace
@@ -145,31 +148,47 @@ where
             }
             Phase::Convert(hint, input) => {
                 pin!(save(host, budget, work, walk)).await?;
-                let step = if let Some(input) = input {
-                    pin!(primitive::resume(host, budget, heap, input, Ok(value))).await?
-                } else {
-                    pin!(primitive::begin(host, budget, heap, value, hint)).await?
-                };
-                let CallStep::Complete(BuiltinStep::Return(primitive)) = step else {
-                    return Ok(Step::Invoke(
-                        step.map_resume(|next| Resume(Phase::Convert(hint, Some(next)))),
-                    ));
-                };
-                work.pop_walk()?;
-                if hint == Hint::String {
-                    let text = pin!(context.spelling(budget, heap, primitive)).await?;
-                    let Some(text) = Key::new(host, budget, heap, text)? else {
-                        return Ok(TYPE_ERROR);
-                    };
-                    return Ok(Step::Emit(Item::Scalar(Scalar::String(text))));
-                }
-                let Some(n) = coerce::to_number(host, budget, heap, primitive)? else {
-                    return Ok(TYPE_ERROR);
-                };
-                return classify(host, budget, heap, Value::Number(n));
+                return pin!(unbox(context, budget, heap, work, hint, input, value)).await;
             }
         };
     }
+}
+
+async fn unbox<H>(
+    context: &Context<'_, H>,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    work: &mut Work<H>,
+    hint: Hint,
+    input: Option<primitive::Resume>,
+    value: Value,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: JsonHost,
+{
+    let host = context.host();
+    let step = if let Some(input) = input {
+        pin!(primitive::resume(host, budget, heap, input, Ok(value))).await?
+    } else {
+        pin!(primitive::begin(host, budget, heap, value, hint)).await?
+    };
+    let CallStep::Complete(BuiltinStep::Return(primitive)) = step else {
+        return Ok(Step::Invoke(
+            step.map_resume(|next| Resume(Phase::Convert(hint, Some(next)))),
+        ));
+    };
+    work.pop_walk()?;
+    if hint == Hint::String {
+        let text = pin!(context.spelling(budget, heap, primitive)).await?;
+        let Some(text) = Key::new(host, budget, heap, text)? else {
+            return Ok(TYPE_ERROR);
+        };
+        return Ok(Step::Emit(Item::Scalar(Scalar::String(text))));
+    }
+    let Some(n) = coerce::to_number(host, budget, heap, primitive)? else {
+        return Ok(TYPE_ERROR);
+    };
+    classify(host, budget, heap, Value::Number(n))
 }
 
 const fn invoke(callee: ObjectId, receiver: Value, args: Arguments, next: Phase) -> Step {
@@ -198,31 +217,6 @@ where
     Ok(())
 }
 
-async fn read<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    member: Member,
-) -> Result<(Value, Get), Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    match member {
-        Member::Root(value) => Ok((Value::Undefined, Get::Value(value))),
-        Member::Property(holder, key) => {
-            Ok((Value::Object(holder), key.read(host, budget, heap, holder)?))
-        }
-        Member::Element(holder, index) => {
-            let index = usize::try_from(index).map_err(|_| Fault::Overflow)?;
-            let get = pin!(array_like::element_get(host, budget, heap, holder, index)).await?;
-            Ok((
-                Value::Object(holder),
-                get.unwrap_or(Get::Value(Value::Undefined)),
-            ))
-        }
-    }
-}
-
 async fn name<H>(
     host: &H,
     budget: &mut Budget,
@@ -243,10 +237,7 @@ where
                 .await?
                 .ok_or(Fault::InvalidState)
         }
-        Member::Element(_, index) => {
-            let index = usize::try_from(index).map_err(|_| Fault::Overflow)?;
-            pin!(array_like::index_key(host, budget, heap, index)).await
-        }
+        Member::Element(_, index) => pin!(array_like::index_key(host, budget, heap, index)).await,
     }
 }
 
