@@ -169,3 +169,34 @@ fn nested_method_jobs() {
         }
     }
 }
+
+/// Number converts before reading the prototype, while Boolean skips
+/// primitive conversion. Revocation only prevents primitive fallback.
+#[test]
+fn intercepted_wrapper_prototypes() {
+    let source = "
+        Reflect.get=null;
+        function check(C, useObject) {
+            let trace='', value, error;
+            let proto={};
+            let input={valueOf(){trace+='n'; return 9007199254740993n}};
+            let ctor=Proxy.revocable(function(){}, {get(t,k,r){
+                if(k!=='prototype' || r!==ctor.proxy) throw 'wrong lookup';
+                trace+='p'; ctor.revoke(); return useObject ? proto : null;
+            }});
+            try {value=Reflect.construct(C,[input],ctor.proxy)} catch(e){error=e}
+            if(trace!==(C===Number?'np':'p')) return false;
+            if(!useObject) return error instanceof TypeError;
+            return Object.getPrototypeOf(value)===proto
+                && C.prototype.valueOf.call(value)===(C===Number?9007199254740992:true);
+        }
+        check(Number,true) && check(Number,false)
+            && check(Boolean,true) && check(Boolean,false)
+    ";
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for limits in [policy, Policy::permissive()] {
+        let realm = Realm::new(&Local, &limits);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
