@@ -2101,7 +2101,10 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::BigInt(_)
             | ObjectKind::Function { .. }
             | ObjectKind::Promise(_)
-            | ObjectKind::PromiseFunction(_) => {
+            | ObjectKind::PromiseFunction(_)
+            | ObjectKind::ArrayBuffer(_)
+            | ObjectKind::TypedArray { .. }
+            | ObjectKind::DataView { .. } => {
                 if !external(object.kind) {
                     return Err(SnapshotError::Invalid);
                 }
@@ -2133,12 +2136,9 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::HostFunction(Some(_))
             | ObjectKind::Generator(_)
             | ObjectKind::Arguments { .. }
-            | ObjectKind::ArrayBuffer(_)
-            | ObjectKind::TypedArray { .. }
             | ObjectKind::DateTimeFormat { .. }
             | ObjectKind::NumberFormat { .. }
-            | ObjectKind::FormatFunction(_)
-            | ObjectKind::DataView { .. } => {
+            | ObjectKind::FormatFunction(_) => {
                 return Err(SnapshotError::Invalid);
             }
         }

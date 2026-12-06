@@ -1,0 +1,274 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::collections::{TryReserveError, VecDeque};
+use std::convert::Infallible;
+
+use binary::ElementType;
+use buffer_snapshot::{external, validate};
+use buffers::{BufferId, Buffers};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use policy::{Budget, Policy, Resource};
+use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use typed_array::{Buffer, DataView, TypedArray};
+use value::{ObjectId, PropertyKey, Value};
+
+#[derive(Clone, Default)]
+struct Tape(VecDeque<Atom>);
+
+impl Reader for Tape {
+    type Error = Infallible;
+    fn read(&mut self) -> Result<Option<Atom>, Self::Error> {
+        Ok(self.0.pop_front())
+    }
+}
+
+impl Writer for Tape {
+    type Error = Infallible;
+    fn write(&mut self, atom: Atom) -> Result<(), Self::Error> {
+        self.0.push_back(atom);
+        Ok(())
+    }
+}
+
+struct State {
+    heap: Heap<Local>,
+    buffers: Buffers<Local>,
+    budget: Budget,
+}
+
+impl State {
+    fn new(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&Local, &mut budget, 5, 0)).unwrap();
+        let mut buffers = Buffers::new();
+        let shape = Buffer::new(8, Some(16)).unwrap();
+        let first = ready(buffers.prepare(&Local, &mut budget, shape))
+            .unwrap()
+            .commit()
+            .unwrap();
+        let buffer = heap
+            .create_object(&Local, &mut budget, ObjectKind::ArrayBuffer(first), None)
+            .unwrap();
+        let view = TypedArray::new(ElementType::Uint16, shape, 2, None).unwrap();
+        heap.create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::TypedArray { buffer, view },
+            None,
+        )
+        .unwrap();
+        let view = DataView::new(shape, 2, Some(5)).unwrap();
+        heap.create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::DataView { buffer, view },
+            None,
+        )
+        .unwrap();
+        buffers.get_mut(first).unwrap().1.fill(17);
+        ready(buffers.resize(&Local, &mut budget, first, shape.resized(4).unwrap())).unwrap();
+        let shape = Buffer::new(4, None).unwrap();
+        let second = ready(buffers.prepare(&Local, &mut budget, shape))
+            .unwrap()
+            .commit()
+            .unwrap();
+        let buffer = heap
+            .create_object(&Local, &mut budget, ObjectKind::ArrayBuffer(second), None)
+            .unwrap();
+        let view = DataView::new(shape, 4, None).unwrap();
+        heap.create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::DataView { buffer, view },
+            None,
+        )
+        .unwrap();
+        buffers.detach(&Local, &mut budget, second).unwrap();
+        Self {
+            heap,
+            buffers,
+            budget,
+        }
+    }
+
+    fn save(&self) -> (Tape, Checkpoint) {
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&Local, &mut tape, &self.budget, 1).unwrap();
+        self.buffers.write_snapshot(&mut out).unwrap();
+        self.heap.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        (tape, checkpoint)
+    }
+
+    fn restore(
+        mut tape: Tape,
+        checkpoint: &Checkpoint,
+        linked: bool,
+    ) -> Result<Self, SnapshotError<TryReserveError, Infallible>> {
+        let (mut input, mut budget) = Decoder::new(
+            &Local,
+            &mut tape,
+            checkpoint,
+            checkpoint.budget().policy(),
+            1,
+        )?;
+        let buffers = ready(Buffers::read_snapshot(&Local, &mut budget, &mut input))?;
+        let heap = if linked {
+            ready(Heap::stage_snapshot(
+                &Local,
+                &mut budget,
+                &mut input,
+                external,
+            ))?
+        } else {
+            ready(Heap::read_snapshot(&Local, &mut budget, &mut input))?
+        };
+        validate(&mut input, &heap, &buffers)?;
+        input.finish()?;
+        Ok(Self {
+            heap,
+            buffers,
+            budget,
+        })
+    }
+}
+
+/// Existing fixed and tracking aliases may be temporarily out of bounds.
+/// Restoration retains their identities and grows the same backing store.
+#[test]
+fn surviving_aliases() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut original = State::new(&policy);
+        let (tape, checkpoint) = original.save();
+        assert!(matches!(
+            State::restore(tape.clone(), &checkpoint, false),
+            Err(SnapshotError::Invalid)
+        ));
+        let mut restored = State::restore(tape, &checkpoint, true).unwrap();
+        for state in [&mut original, &mut restored] {
+            let Some(ObjectKind::TypedArray {
+                buffer,
+                view: typed,
+            }) = state.heap.object_at(1).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(buffer, ObjectId::new(0));
+            let Some(ObjectKind::DataView {
+                buffer: other,
+                view: data,
+            }) = state.heap.object_at(2).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(buffer, other);
+            let ObjectKind::ArrayBuffer(id) = state.heap.kind(buffer).unwrap() else {
+                panic!()
+            };
+            let (shape, bytes) = state.buffers.get(id).unwrap();
+            assert_eq!(bytes, [17; 4]);
+            assert_eq!(typed.length(shape), 1);
+            assert_eq!(data.bounds(shape), Err(typed_array::Error::ViewOutOfBounds));
+            let shape = shape.resized(13).unwrap();
+            ready(state.buffers.resize(&Local, &mut state.budget, id, shape)).unwrap();
+            assert_eq!(typed.length(shape), 5);
+            assert_eq!(data.bounds(shape).unwrap(), 2..7);
+            assert!(state.buffers.get(BufferId::new(1)).unwrap().0.is_detached());
+        }
+        assert_eq!(
+            original.budget.used(Resource::Fuel),
+            restored.budget.used(Resource::Fuel)
+        );
+        assert_eq!(
+            original.budget.used(Resource::MemoryBytes),
+            restored.budget.used(Resource::MemoryBytes)
+        );
+        assert_eq!(original.save().0.0, restored.save().0.0);
+    }
+}
+
+/// Forged or duplicate identities, self references, impossible layouts and
+/// non-extensible tracking views are rejected before any realm can be used.
+#[test]
+fn malformed_links() {
+    let (tape, checkpoint) = State::new(&Policy::default()).save();
+    let first = tape.0.iter().position(|a| *a == Atom::U8(31)).unwrap();
+    let second = tape.0.iter().rposition(|a| *a == Atom::U8(31)).unwrap();
+    let typed = tape.0.iter().position(|a| *a == Atom::U8(32)).unwrap();
+    let data = tape.0.iter().position(|a| *a == Atom::U8(33)).unwrap();
+    for (offset, value) in [
+        (first + 1, Atom::U32(1)),
+        (second + 1, Atom::U32(0)),
+        (second + 1, Atom::U32(2)),
+        (typed - 2, Atom::U8(0)),
+        (typed + 1, Atom::U32(1)),
+        (typed + 1, Atom::U32(3)),
+        (typed + 2, Atom::U8(255)),
+        (typed + 3, Atom::U64(3)),
+        (typed + 3, Atom::U64(18)),
+        (data + 1, Atom::U32(1)),
+        (data + 1, Atom::U32(u32::MAX)),
+        (data + 4, Atom::U64(17)),
+    ] {
+        let mut altered = tape.clone();
+        altered.0[offset] = value;
+        assert!(
+            matches!(
+                State::restore(altered, &checkpoint, true),
+                Err(SnapshotError::Invalid)
+            ),
+            "{offset}"
+        );
+    }
+}
+
+/// A snapshot can carry ordinary string properties on a typed object, but
+/// neither live nor deleted raw properties may impersonate numeric elements.
+#[test]
+fn numeric_own_properties() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for deleted in [false, true] {
+            for (name, first) in [("~0", b'-'), ("~aN", b'N'), ("~.5", b'1'), ("~2", b'1')] {
+                let mut state = State::new(&policy);
+                let owner = ObjectId::new(1);
+                ready(state.heap.reserve(&Local, &mut state.budget, 2, name.len())).unwrap();
+                let key = PropertyKey::String(
+                    state
+                        .heap
+                        .intern_str(&Local, &mut state.budget, name)
+                        .unwrap(),
+                );
+                let desc = property::Descriptor::data(Value::Null).into();
+                assert!(
+                    state
+                        .heap
+                        .define(&Local, &mut state.budget, owner, key, desc)
+                        .unwrap()
+                );
+                if deleted {
+                    assert!(
+                        state
+                            .heap
+                            .delete(&Local, &mut state.budget, owner, key)
+                            .unwrap()
+                    );
+                }
+                let (mut tape, checkpoint) = state.save();
+                State::restore(tape.clone(), &checkpoint, true).unwrap();
+                let unit = tape
+                    .0
+                    .iter_mut()
+                    .find(|unit| **unit == Atom::U16(u16::from(b'~')))
+                    .unwrap();
+                *unit = Atom::U16(u16::from(first));
+                assert!(matches!(
+                    State::restore(tape, &checkpoint, true),
+                    Err(SnapshotError::Invalid)
+                ));
+            }
+        }
+    }
+}

@@ -3,12 +3,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use buffers::BufferId;
 use date::Time;
 use intrinsic::Builtin;
 use object_kind::{ArrayIteration, ObjectKind};
 use policy::{Fault, Host};
 use property::{Descriptor, Kind};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use typed_array::{DataView, TypedArray};
 use value::{BigIntId, ObjectId, PropertyKey, StringId, SymbolId, Value};
 
 /// Indices in a record remain untrusted until the heap checks all references.
@@ -363,16 +365,27 @@ where
             out.size(index)
         }
         ObjectKind::RawJson => out.u8(21),
+        ObjectKind::ArrayBuffer(id) => {
+            out.u8(31)?;
+            out.u32(id.index())
+        }
+        ObjectKind::TypedArray { buffer, view } => {
+            out.u8(32)?;
+            out.u32(buffer.index())?;
+            view.write_snapshot(out)
+        }
+        ObjectKind::DataView { buffer, view } => {
+            out.u8(33)?;
+            out.u32(buffer.index())?;
+            view.write_snapshot(out)
+        }
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
         ObjectKind::Arguments { .. }
         | ObjectKind::Generator(_)
-        | ObjectKind::ArrayBuffer(_)
-        | ObjectKind::TypedArray { .. }
         | ObjectKind::DateTimeFormat { .. }
         | ObjectKind::NumberFormat { .. }
-        | ObjectKind::FormatFunction(_)
-        | ObjectKind::DataView { .. } => Err(Fault::Unsupported.into()),
+        | ObjectKind::FormatFunction(_) => Err(Fault::Unsupported.into()),
     }
 }
 
@@ -459,6 +472,15 @@ where
             index: input.size()?,
         },
         21 => ObjectKind::RawJson,
+        31 => ObjectKind::ArrayBuffer(BufferId::new(input.u32()?)),
+        32 => ObjectKind::TypedArray {
+            buffer: ObjectId::new(input.u32()?),
+            view: TypedArray::read_snapshot(input)?,
+        },
+        33 => ObjectKind::DataView {
+            buffer: ObjectId::new(input.u32()?),
+            view: DataView::read_snapshot(input)?,
+        },
         _ => return Err(SnapshotError::Invalid),
     };
     Ok(kind)

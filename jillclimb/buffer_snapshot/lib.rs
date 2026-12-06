@@ -1,0 +1,69 @@
+//! Links between provisional heap objects and their buffer storage.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use buffers::{BufferHost, Buffers};
+use heap::{Heap, HeapHost, ObjectKind};
+use policy::Fault;
+use snapshot::{Decoder, Reader, SnapshotError};
+use value::ObjectId;
+
+/// Staging may admit these slots only if validation follows before publication.
+pub const fn external(kind: ObjectKind) -> bool {
+    matches!(
+        kind,
+        ObjectKind::ArrayBuffer(_) | ObjectKind::TypedArray { .. } | ObjectKind::DataView { .. }
+    )
+}
+
+/// Each new buffer and its unique object are committed together. Both stores
+/// are append-only, including after detachment. Checking publication order
+/// proves the inverse link for every buffer in one pass without scratch space.
+pub fn validate<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    heap: &Heap<H>,
+    buffers: &Buffers<H>,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost + BufferHost,
+    R: Reader,
+{
+    let mut owners = 0usize;
+    for slot in 0..heap.slot_count()? {
+        input.work(1)?;
+        let kind = heap.object_at(slot)?;
+        if let Some(ObjectKind::ArrayBuffer(id)) = kind {
+            if owners >= buffers.count() || usize::try_from(id.index()).ok() != Some(owners) {
+                return Err(SnapshotError::Invalid);
+            }
+            owners = owners.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        let Some(ObjectKind::TypedArray { buffer, .. } | ObjectKind::DataView { buffer, .. }) =
+            kind
+        else {
+            continue;
+        };
+        if buffer.index() >= slot {
+            return Err(SnapshotError::Invalid);
+        }
+        let Some(ObjectKind::ArrayBuffer(id)) = heap.object_at(buffer.index())? else {
+            return Err(SnapshotError::Invalid);
+        };
+        let shape = buffers.get(id)?.0;
+        if let Some(ObjectKind::TypedArray { view, .. }) = kind
+            && (!view.valid_for(shape)
+                || (!view.is_fixed_length(shape) && !heap.extensible(ObjectId::new(slot))?))
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        if let Some(ObjectKind::DataView { view, .. }) = kind
+            && !view.valid_for(shape)
+        {
+            return Err(SnapshotError::Invalid);
+        }
+    }
+    if owners != buffers.count() {
+        return Err(SnapshotError::Invalid);
+    }
+    Ok(())
+}

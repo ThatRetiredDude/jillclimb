@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/bigint_store",
         "//jillclimb/bootstrap",
+        "//jillclimb/buffer_snapshot",
         "//jillclimb/buffers",
         "//jillclimb/builtin",
         "//jillclimb/bytecode",
@@ -43,6 +44,17 @@ host_test(
     src = "bigint_test.rs",
     deps = [
         "//conformance/host",
+        "//jillclimb",
+    ],
+)
+
+host_test(
+    name = "buffer_snapshot_test",
+    size = "small",
+    src = "buffer_snapshot_test.rs",
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
         "//jillclimb",
     ],
 )

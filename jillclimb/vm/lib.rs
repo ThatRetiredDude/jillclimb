@@ -34,7 +34,7 @@ use vm_call::{Activation, CallArgs, Calls, Flow, Generator};
 use vm_flow::{Step, write};
 use vm_step::Action;
 
-const SNAPSHOT_VERSION: u32 = 3;
+const SNAPSHOT_VERSION: u32 = 4;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
@@ -125,18 +125,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
         if suspensions.capacity() != 0 {
             return Err(Fault::Unsupported.into());
         }
-        // TODO(anp) Admit buffers once all external view links are verified.
-        if buffers.count() != 0 {
-            return Err(Fault::Unsupported.into());
-        }
         let mut out = Encoder::new(self.host, writer, budget, SNAPSHOT_VERSION)?;
         programs.write_snapshot(&mut out)?;
         integers.write_snapshot(&mut out)?;
+        buffers.write_snapshot(&mut out)?;
         out.flag(heap.is_some())?;
         if let Some(heap) = heap {
             heap.write_snapshot(&mut out)?;
             job_snapshot::write_snapshot(&mut out, heap, jobs)?;
-        } else if jobs.capacity() != 0 {
+        } else if jobs.capacity() != 0 || buffers.count() != 0 {
             return Err(Fault::InvalidState.into());
         }
         environments.write_snapshot(&mut out)?;
@@ -693,6 +690,7 @@ impl<H: Runtime> State<H> {
         self.programs = pin!(Programs::read_snapshot(host, &mut self.budget, &mut input)).await?;
         let programs = &self.programs;
         self.integers = pin!(BigInts::read_snapshot(host, &mut self.budget, &mut input)).await?;
+        self.buffers = pin!(Buffers::read_snapshot(host, &mut self.budget, &mut input)).await?;
         let valid_bigint = |id| self.integers.contains(id);
         if input.flag()? {
             let mut heap = pin!(Heap::stage_snapshot(
@@ -700,6 +698,9 @@ impl<H: Runtime> State<H> {
                 &mut self.budget,
                 &mut input,
                 |kind| {
+                    if buffer_snapshot::external(kind) {
+                        return true;
+                    }
                     if let ObjectKind::Function {
                         program, function, ..
                     } = kind
@@ -719,6 +720,7 @@ impl<H: Runtime> State<H> {
             ))
             .await?;
             heap.check_realm(&mut input)?;
+            buffer_snapshot::validate(&mut input, &heap, &self.buffers)?;
             self.jobs = pin!(job_snapshot::read_snapshot(
                 host,
                 &mut self.budget,
@@ -731,6 +733,8 @@ impl<H: Runtime> State<H> {
             ))
             .await?;
             self.heap = Some(heap);
+        } else if self.buffers.count() != 0 {
+            return Err(SnapshotError::Invalid);
         }
         let heap = self.heap.as_ref();
         let valid_value = |value| match value {
