@@ -41,7 +41,7 @@ impl Binding<'_> {
                 return pin!(op.run(&mut bindings, program, context.function, slots, key)).await;
             }
             Self::Private(id, receiver, op) => {
-                return Ok(pin!(op.run(&mut bindings, program, id, receiver))
+                return Ok(pin!(op.run(&mut bindings, program, context, id, receiver))
                     .await?
                     .into());
             }

@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use core::pin::pin;
+
 use bytecode::{FunctionId, FunctionKind, Instruction};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use environment::{EnvironmentHost, EnvironmentId, Environments};
@@ -75,12 +77,12 @@ impl Derived {
     }
 
     /// A repeated super call still constructs its base. Only then does
-    /// binding fail. If an initializer throws, the receiver stays bound.
-    pub fn bind<H>(
+    /// binding fail. An instance element failure leaves the receiver bound.
+    pub async fn bind<H>(
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         env: &mut Environments<H>,
         object: ObjectId,
     ) -> Result<CallStep<Fields>, Fault<H::Error>>
@@ -90,6 +92,9 @@ impl Derived {
         heap.check_value(Value::Object(object))?;
         if !env.bind_receiver(host, budget, self.scope, self.class, object)? {
             return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference)));
+        }
+        if !pin!(heap.add_instance_methods(host, budget, self.class, object)).await? {
+            return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
         }
         let fields = Fields {
             class: self.class,

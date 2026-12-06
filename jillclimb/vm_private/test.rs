@@ -2,9 +2,15 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use bytecode::{Builder, Constant, ConstantId, Instruction, Layout, Register, Text};
+use bytecode::{
+    Builder, Constant, ConstantId, Declaration, Function, FunctionId, FunctionKind, Instruction,
+    Layout, PrivateMethodKind, Register, Sections, Text,
+};
 use host::{Local, run};
-use jillclimb::{Budget, CompileOptions, ExecutionError, Fault, Policy, Realm, Value, compile};
+use jillclimb::{
+    Budget, CompileOptions, ExecutionError, Fault, Policy, Realm, Value, compile, export_cache,
+    import_cache,
+};
 
 fn check(source: &str) {
     let program = run(compile(
@@ -127,4 +133,108 @@ fn undeclared_operand() {
         run(realm.execute(&program)),
         Err(ExecutionError::Fault(Fault::InvalidState))
     ));
+}
+
+/// A verified cache can rearrange valid operations. Only a class in
+/// the declaring scope may install a method on its own private name.
+#[test]
+fn private_method_authority() {
+    let dst = Register(0);
+    let name = ConstantId(0);
+    let enter = Instruction::EnterScope;
+    let leave = Instruction::LeaveScope;
+    let class = Instruction::Closure {
+        dst,
+        function: FunctionId(0),
+    };
+    let define = Instruction::DefinePrivateMethod {
+        class: dst,
+        name,
+        function: FunctionId(1),
+        kind: PrivateMethodKind::StaticMethod,
+    };
+    for (kind, sequence, valid) in [
+        (FunctionKind::Class, [enter, leave, class, define], true),
+        (FunctionKind::Class, [class, enter, define, leave], false),
+        (FunctionKind::Class, [enter, class, define, leave], false),
+        (FunctionKind::Class, [enter, class, leave, define], false),
+        (FunctionKind::Normal, [enter, leave, class, define], false),
+    ] {
+        let options = CompileOptions::default();
+        let mut budget = Budget::new(&Policy::default());
+        let (mut code, mut memory) = run(Builder::with_sections(
+            &Local,
+            &mut budget,
+            "",
+            options,
+            Layout {
+                registers: 1,
+                constants: 1,
+                instructions: 11,
+            },
+            Sections {
+                text_units: 2,
+                functions: 2,
+                module_entries: 0,
+            },
+        ))
+        .unwrap();
+        for unit in "#m".encode_utf16() {
+            code.unit(unit).unwrap();
+        }
+        code.constant(Constant::String(Text { start: 0, len: 2 }))
+            .unwrap();
+        code.emit(enter).unwrap();
+        code.emit(Instruction::Declare {
+            name,
+            kind: Declaration::PrivateName,
+        })
+        .unwrap();
+        for op in sequence {
+            code.emit(op).unwrap();
+        }
+        code.emit(Instruction::HasPrivate {
+            dst,
+            object: dst,
+            name,
+        })
+        .unwrap();
+        code.emit(leave).unwrap();
+        code.emit(Instruction::Return { src: dst }).unwrap();
+        for kind in [kind, FunctionKind::Method] {
+            code.function(Function {
+                kind,
+                strict: true,
+                entry: code.current(),
+                registers: 1,
+                length: 0,
+                name: None,
+                source_start: 0,
+                source_end: 0,
+            })
+            .unwrap();
+            code.emit(Instruction::Return { src: dst }).unwrap();
+        }
+        let image = run(code.finish(&Local, &mut memory)).unwrap();
+        for policy in [Policy::default(), Policy::permissive()] {
+            let imported = run(import_cache(
+                &Local,
+                "",
+                options,
+                &policy,
+                &mut export_cache(&image),
+            ))
+            .unwrap();
+            let realm = Realm::new(&Local, &policy);
+            let result = run(realm.execute(&imported));
+            if valid {
+                assert_eq!(result.unwrap(), Value::Boolean(true));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ExecutionError::Fault(Fault::InvalidState))
+                ));
+            }
+        }
+    }
 }

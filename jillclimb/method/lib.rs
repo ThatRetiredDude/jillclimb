@@ -1,25 +1,33 @@
-//! Property definition for methods and accessors of objects and classes.
+//! Closure creation and installation for public and private methods.
 #![no_std]
 #![forbid(unsafe_code)]
 
 use core::pin::pin;
 
-use bytecode::{Function, MethodKind};
+use bytecode::{Function, MethodKind, PrivateMethodKind};
 use functions::{Closure, Heritage};
-use heap::{Batch, Heap, HeapHost};
+use heap::{Batch, Heap, HeapHost, PrivateElement};
 use policy::{Budget, Fault, Resource};
 use property::{Change, Partial};
-use value::{ObjectId, PropertyKey, StringId, Value};
+use value::{ObjectId, PrivateId, PropertyKey, StringId, Value};
 
-pub struct Definition {
-    pub object: ObjectId,
-    pub key: PropertyKey,
-    pub kind: MethodKind,
+pub enum Definition {
+    Public {
+        object: ObjectId,
+        key: PropertyKey,
+        kind: MethodKind,
+    },
+    Private {
+        class: ObjectId,
+        id: PrivateId,
+        spelling: StringId,
+        kind: PrivateMethodKind,
+    },
 }
 
 impl Definition {
-    /// Publish a closure and its own property as one transaction. A rejected
-    /// definition returns false, which the caller reports as a guest `TypeError`.
+    /// Publish a closure and its property or private element atomically.
+    /// The caller reports a rejected definition as a guest `TypeError`.
     /// The closure and metadata must come from the same verified instruction.
     pub async fn install<H>(
         self,
@@ -32,7 +40,23 @@ impl Definition {
     where
         H: HeapHost,
     {
-        let (form, enumerable) = match self.kind {
+        let (home, key, kind) = match self {
+            Self::Public { object, key, kind } => (object, key, kind),
+            Self::Private {
+                class,
+                spelling,
+                kind,
+                ..
+            } => {
+                let home = if kind.is_static() {
+                    class
+                } else {
+                    heap.home(class)?.ok_or(Fault::InvalidState)?
+                };
+                (home, PropertyKey::String(spelling), kind.method_kind())
+            }
+        };
+        let (form, enumerable) = match kind {
             MethodKind::ObjectMethod => (Form::Method, true),
             MethodKind::ObjectGetter => (Form::Get, true),
             MethodKind::ObjectSetter => (Form::Set, true),
@@ -41,15 +65,32 @@ impl Definition {
             MethodKind::ClassSetter => (Form::Set, false),
             _ => return Err(Fault::Unsupported),
         };
-        let name = Name::new(heap, self.key, form)?;
+        let name = Name::new(heap, key, form)?;
         let (slots, units) = name.capacity(meta)?;
-        // Reserve the own property as well, in case this key is new.
+        // Reserve a link for the new property or private element.
         let slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
         let name = name.intern(host, budget, &mut batch)?;
         let method = closure.create_reserved(host, budget, &mut batch, meta, Some(name))?;
-        batch.set_home(method, self.object)?;
+        batch.set_home(method, home)?;
+        if let Self::Private {
+            class, id, kind, ..
+        } = self
+        {
+            let element = match form {
+                Form::Method => PrivateElement::Method(method),
+                Form::Get => PrivateElement::Accessor {
+                    get: Some(method),
+                    set: None,
+                },
+                Form::Set => PrivateElement::Accessor {
+                    get: None,
+                    set: Some(method),
+                },
+            };
+            return batch.define_private_method(host, budget, class, id, element, kind.is_static());
+        }
         let change = match form {
             Form::Method => Change::Data {
                 value: Some(Value::Object(method)),
@@ -69,7 +110,7 @@ impl Definition {
             enumerable: Some(enumerable),
             change,
         };
-        batch.commit_define(host, budget, self.object, self.key, descriptor)
+        batch.commit_define(host, budget, home, key, descriptor)
     }
 }
 

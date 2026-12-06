@@ -7,10 +7,12 @@ interpreter_library(
     deps = [
         "//jillclimb/bytecode",
         "//jillclimb/call",
+        "//jillclimb/cursor",
         "//jillclimb/environment",
         "//jillclimb/functions",
         "//jillclimb/heap",
         "//jillclimb/lexical",
+        "//jillclimb/method",
         "//jillclimb/policy",
         "//jillclimb/value",
         "//jillclimb/vm_flow",

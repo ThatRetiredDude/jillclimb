@@ -264,3 +264,77 @@ fn derived_regions() {
         assert_eq!(super_calls, 1);
     }
 }
+
+/// Accessor pairs share one private declaration in either source order
+/// and across escaped spellings. All roles install before static evaluation.
+#[test]
+fn private_method_definitions() {
+    use bytecode::{Declaration, PrivateMethodKind};
+
+    let p = program(
+        r"class C {
+            static first = this.#m();
+            #n(){} get #x(){} static set #\u0079(v){}
+            static #m(){} set #\u{78}(v){} static get #y(){}
+            [1](){}
+        }",
+    );
+    let bounds = p.bounds(None).unwrap();
+    let mut declarations = 0;
+    let mut roles = Vec::new();
+    let mut last_key = false;
+    let mut called = false;
+    for at in bounds.start.0..bounds.end.0 {
+        match p.instruction(Target(at)).unwrap() {
+            Instruction::Declare {
+                kind: Declaration::PrivateName,
+                ..
+            } => {
+                assert!(!last_key);
+                declarations += 1;
+            }
+            Instruction::DefineMethod { .. } => last_key = true,
+            Instruction::DefinePrivateMethod { kind, function, .. } => {
+                assert!(last_key && !called);
+                let meta = p.function(function).unwrap();
+                assert!(meta.strict && meta.name.is_none());
+                roles.push(kind);
+            }
+            Instruction::Call { .. } => called = true,
+            _ => {}
+        }
+    }
+    assert!(called);
+    assert_eq!(declarations, 4);
+    assert_eq!(
+        roles,
+        [
+            PrivateMethodKind::InstanceMethod,
+            PrivateMethodKind::InstanceGetter,
+            PrivateMethodKind::StaticSetter,
+            PrivateMethodKind::StaticMethod,
+            PrivateMethodKind::InstanceSetter,
+            PrivateMethodKind::StaticGetter,
+        ]
+    );
+}
+
+/// Anonymous class expressions can contain a single private member
+/// without an outer binding or another member to provide work space.
+#[test]
+fn minimal_private_methods() {
+    for source in [
+        "(class {#m(){}})",
+        "(class {get #m(){}})",
+        "(class {set #m(x){}})",
+        "(class {static get #m(){}})",
+        "(class {static *#m(){}})",
+        "(class {async #m(){}})",
+        "(class {async *#m(){}})",
+    ] {
+        let p = program(source);
+        assert!(p.function(FunctionId(2)).is_none());
+        let method = p.function(FunctionId(1)).unwrap();
+        assert!(method.strict && method.kind.is_method());
+    }
+}

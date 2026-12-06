@@ -370,6 +370,27 @@ fn private_program(
     kind: FunctionKind,
     body: &[Instruction],
 ) -> Result<Program<Buffer>, Fault<io::Error>> {
+    private_body(script, private_header(kind), body)
+}
+
+fn private_header(kind: FunctionKind) -> Function {
+    Function {
+        entry: Target(0),
+        registers: 2,
+        kind,
+        strict: true,
+        name: None,
+        length: 0,
+        source_start: 0,
+        source_end: 0,
+    }
+}
+
+fn private_body(
+    script: &[Instruction],
+    mut header: Function,
+    body: &[Instruction],
+) -> Result<Program<Buffer>, Fault<io::Error>> {
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     let instructions = u32::try_from(script.len() + body.len()).unwrap();
@@ -397,21 +418,193 @@ fn private_program(
     ] {
         code.constant(constant).unwrap();
     }
-    code.function(Function {
-        entry: Target(u32::try_from(script.len()).unwrap()),
-        registers: 2,
-        kind,
-        strict: true,
-        name: None,
-        length: 0,
-        source_start: 0,
-        source_end: 0,
-    })
-    .unwrap();
+    header.entry = Target(u32::try_from(script.len()).unwrap());
+    code.function(header).unwrap();
     for &op in script.iter().chain(body) {
         code.emit(op).unwrap();
     }
     ready(code.finish(&host, &mut memory))
+}
+
+/// Static field and block closures have a class home and no declared
+/// parameters or name. Ordinary function metadata cannot impersonate one.
+#[test]
+fn static_initializers() {
+    let make = |dst, class, index| Instruction::StaticInitializer {
+        dst: Register(dst),
+        class: Register(class),
+        function: bytecode::FunctionId(index),
+    };
+    for kind in [FunctionKind::Method, FunctionKind::Initializer] {
+        let op = make(1, 0, 0);
+        let program = private_program(&[op, RETURN], kind, &[RETURN]).unwrap();
+        assert_eq!(program.instruction(Target(0)), Some(op));
+        for bad in [make(2, 0, 0), make(1, 2, 0), make(1, 0, 1)] {
+            assert!(private_program(&[bad, RETURN], kind, &[RETURN]).is_err());
+        }
+        let header = private_header(kind);
+        for bad in [
+            Function {
+                length: 1,
+                ..header
+            },
+            Function {
+                strict: false,
+                ..header
+            },
+            Function {
+                name: Some(ConstantId(0)),
+                ..header
+            },
+            Function {
+                kind: FunctionKind::AsyncMethod,
+                ..header
+            },
+            Function {
+                kind: FunctionKind::Normal,
+                ..header
+            },
+        ] {
+            assert!(private_body(&[op, RETURN], bad, &[RETURN]).is_err());
+        }
+    }
+}
+
+/// All six selectors preserve placement. Private output requires an
+/// anonymous strict method, a valid private spelling and matching accessor arity.
+#[test]
+fn private_methods() {
+    use bytecode::{MethodKind, PrivateMethodKind};
+
+    for (kind, role, is_static) in [
+        (
+            PrivateMethodKind::InstanceMethod,
+            MethodKind::ClassMethod,
+            false,
+        ),
+        (
+            PrivateMethodKind::InstanceGetter,
+            MethodKind::ClassGetter,
+            false,
+        ),
+        (
+            PrivateMethodKind::InstanceSetter,
+            MethodKind::ClassSetter,
+            false,
+        ),
+        (
+            PrivateMethodKind::StaticMethod,
+            MethodKind::ClassMethod,
+            true,
+        ),
+        (
+            PrivateMethodKind::StaticGetter,
+            MethodKind::ClassGetter,
+            true,
+        ),
+        (
+            PrivateMethodKind::StaticSetter,
+            MethodKind::ClassSetter,
+            true,
+        ),
+    ] {
+        assert_eq!(kind.is_static(), is_static);
+        assert_eq!(kind.method_kind(), role);
+        let make = |class, name, id| Instruction::DefinePrivateMethod {
+            class: Register(class),
+            name: ConstantId(name),
+            function: bytecode::FunctionId(id),
+            kind,
+        };
+        let header = private_header(FunctionKind::Method);
+        let script = [make(0, 0, 0), RETURN];
+        let program = private_body(&script, header, &[RETURN]).unwrap();
+        assert_eq!(program.instruction(Target(0)), Some(script[0]));
+        for op in [
+            make(2, 0, 0),
+            make(0, 1, 0),
+            make(0, 2, 0),
+            make(0, 3, 0),
+            make(0, 0, 1),
+        ] {
+            assert!(private_body(&[op, RETURN], header, &[RETURN]).is_err());
+        }
+        for bad in [
+            Function {
+                strict: false,
+                ..header
+            },
+            Function {
+                name: Some(ConstantId(0)),
+                ..header
+            },
+            private_header(FunctionKind::Class),
+            private_header(FunctionKind::Initializer),
+        ] {
+            assert!(private_body(&script, bad, &[RETURN]).is_err());
+        }
+        for length in [1, 2] {
+            let expected =
+                role == MethodKind::ClassMethod || (role == MethodKind::ClassSetter && length == 1);
+            let metadata = Function { length, ..header };
+            assert_eq!(private_body(&script, metadata, &[RETURN]).is_ok(), expected);
+        }
+        let method = role == MethodKind::ClassMethod;
+        assert_eq!(
+            private_program(&script, FunctionKind::AsyncMethod, &[RETURN]).is_ok(),
+            method
+        );
+        for k in [
+            FunctionKind::GeneratorMethod,
+            FunctionKind::AsyncGeneratorMethod,
+        ] {
+            let body = [Instruction::GeneratorStart, RETURN];
+            assert_eq!(private_program(&script, k, &body).is_ok(), method);
+        }
+    }
+}
+
+/// Private list storage must stay disjoint from class operands and
+/// initializer destinations in either instruction order.
+#[test]
+fn classes_cannot_alias_a_list() {
+    use bytecode::{FunctionId, PrivateMethodKind as P};
+
+    let list = Instruction::StartList { list: Cursor(0) };
+    let function = FunctionId(0);
+    let check = |op, valid| {
+        for script in [[list, op, RETURN], [op, list, RETURN]] {
+            let built = private_program(&script, FunctionKind::Method, &[RETURN]);
+            assert_eq!(built.is_ok(), valid, "{script:?}");
+        }
+    };
+    for i in [0, 1, 2, u32::MAX] {
+        let class = Register(i);
+        for kind in [
+            P::InstanceMethod,
+            P::InstanceGetter,
+            P::InstanceSetter,
+            P::StaticMethod,
+            P::StaticGetter,
+            P::StaticSetter,
+        ] {
+            let op = Instruction::DefinePrivateMethod {
+                class,
+                name: ConstantId(0),
+                function,
+                kind,
+            };
+            check(op, i == 0);
+        }
+        for j in [0, 1, 2, u32::MAX] {
+            let op = Instruction::StaticInitializer {
+                dst: Register(j),
+                class,
+                function,
+            };
+            check(op, i == 0 && j == 0);
+        }
+    }
 }
 
 /// Private declarations require a new lexical scope, even in a function

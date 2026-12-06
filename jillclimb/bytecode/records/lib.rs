@@ -272,6 +272,9 @@ records! {
     81 => PrepareHeritage { dst: Register, parent: Register },
     // Constructor, instance prototype and optional inferred name.
     82 => DerivedClosure { dst: Register, function: FunctionId, heritage: Register; named: bool },
+    83 => DefinePrivateMethod { class: Register, name: ConstantId, function: FunctionId;
+                                kind: PrivateMethodKind },
+    84 => StaticInitializer { dst: Register, class: Register, function: FunctionId },
 }
 
 trait Selector: Sized {
@@ -462,6 +465,30 @@ operators!(MethodKind {
     ObjectMethod = 0, ObjectGetter = 1, ObjectSetter = 2,
     ClassMethod = 3, ClassGetter = 4, ClassSetter = 5,
 });
+
+operators!(PrivateMethodKind {
+    InstanceMethod = 0, InstanceGetter = 1, InstanceSetter = 2,
+    StaticMethod = 3, StaticGetter = 4, StaticSetter = 5,
+});
+
+impl PrivateMethodKind {
+    pub const fn is_static(self) -> bool {
+        matches!(
+            self,
+            Self::StaticMethod | Self::StaticGetter | Self::StaticSetter
+        )
+    }
+
+    /// Class methods and accessors share function metadata rules across
+    /// both namespaces. A private element is never an ordinary property.
+    pub const fn method_kind(self) -> MethodKind {
+        match self {
+            Self::InstanceMethod | Self::StaticMethod => MethodKind::ClassMethod,
+            Self::InstanceGetter | Self::StaticGetter => MethodKind::ClassGetter,
+            Self::InstanceSetter | Self::StaticSetter => MethodKind::ClassSetter,
+        }
+    }
+}
 
 /// Range in the pool of decoded UTF-16 code units.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

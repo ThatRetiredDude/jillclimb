@@ -210,14 +210,20 @@ impl Closure {
                 let instance =
                     heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
                 construct = Some(Receiver::Base(instance));
-                scopes.nest_callee(
+                let base = scopes.nest_callee(
                     host,
                     budget,
                     self.environment,
                     call.callee,
                     Value::Object(instance),
                     Some(target),
-                )?
+                )?;
+                if meta.kind.is_class()
+                    && !pin!(heap.add_instance_methods(host, budget, call.callee, instance)).await?
+                {
+                    return Ok(None);
+                }
+                base
             }
             None if meta.kind.is_arrow() => scopes.nest_checked(host, budget, self.environment)?,
             None => {

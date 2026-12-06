@@ -7,7 +7,7 @@ use core::num::NonZeroU32;
 use policy::Fault;
 use value::{ObjectId, PrivateId, Value};
 
-/// A private accessor is installed once, with both halves already collected.
+/// The value or captured functions belonging to one private name.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PrivateElement {
     Field(Value),
@@ -19,6 +19,52 @@ pub enum PrivateElement {
 }
 
 impl PrivateElement {
+    /// A class member declaration provides exactly one new function.
+    pub const fn function(self) -> Option<ObjectId> {
+        match self {
+            Self::Method(id)
+            | Self::Accessor {
+                get: Some(id),
+                set: None,
+            }
+            | Self::Accessor {
+                get: None,
+                set: Some(id),
+            } => Some(id),
+            Self::Field(_) | Self::Accessor { .. } => None,
+        }
+    }
+
+    /// Only complementary getter and setter declarations can share a name.
+    pub const fn pair(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (
+                Self::Accessor {
+                    get: Some(get),
+                    set: None,
+                },
+                Self::Accessor {
+                    get: None,
+                    set: Some(set),
+                },
+            )
+            | (
+                Self::Accessor {
+                    get: None,
+                    set: Some(set),
+                },
+                Self::Accessor {
+                    get: Some(get),
+                    set: None,
+                },
+            ) => Some(Self::Accessor {
+                get: Some(get),
+                set: Some(set),
+            }),
+            _ => None,
+        }
+    }
+
     /// Check references fixed at installation. A mutable field can point to
     /// a newer object, so restore checks its value after reading the heap.
     pub fn check_functions<E>(
@@ -53,15 +99,33 @@ pub enum PrivateSet {
     Setter(ObjectId),
 }
 
+/// Definitions retained on a class become brands only on its instances.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Role {
+    Installed,
+    InstanceDefinition,
+}
+
 #[derive(Clone, Copy)]
 pub struct Link {
     pub owner: ObjectId,
+    pub role: Role,
     pub name: PrivateId,
     pub element: PrivateElement,
     pub previous: Option<NonZeroU32>,
 }
 
 impl Link {
+    pub fn check<E>(&self, owner: ObjectId, index: NonZeroU32) -> Result<(), Fault<E>> {
+        if self.owner != owner
+            || index.get() <= owner.index()
+            || self.previous.is_some_and(|p| p >= index)
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
     /// Every link follows its owner and points strictly backwards. The
     /// caller meters and checks the slot role on each visit.
     pub fn find<E, F>(
@@ -75,13 +139,8 @@ impl Link {
     {
         while let Some(index) = next {
             let link = read(index.get())?;
-            if link.owner != owner
-                || index.get() <= owner.index()
-                || link.previous.is_some_and(|p| p >= index)
-            {
-                return Err(Fault::InvalidState.into());
-            }
-            if link.name == name {
+            link.check(owner, index)?;
+            if link.role == Role::Installed && link.name == name {
                 return Ok(Some((index.get(), link.element)));
             }
             next = link.previous;

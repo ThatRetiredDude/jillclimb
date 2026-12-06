@@ -5117,3 +5117,97 @@ fn restored_display_names() {
         assert_eq!(accepted, 42);
     }
 }
+
+/// Failed or suspended growth and fuel exhaustion partway through installation
+/// publish no brands. A subsequent attempt with a fresh budget sees all methods.
+#[test]
+fn atomic_instance_methods() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 6, 0)).unwrap();
+        let kind = |function| ObjectKind::Function {
+            program: 0,
+            function,
+            environment: 0,
+            home: None,
+        };
+        let mut constructors = heap.batch();
+        let class = constructors
+            .create_object(&host, &mut budget, kind(0), None)
+            .unwrap();
+        let target = constructors
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        constructors.set_home(class, target).unwrap();
+        constructors.commit();
+        let name = |n| value::PrivateId::new(n).unwrap();
+        for index in 1..=2 {
+            let mut batch = heap.batch();
+            let method = batch
+                .create_object(&host, &mut budget, kind(index), None)
+                .unwrap();
+            batch.set_home(method, target).unwrap();
+            assert!(
+                batch
+                    .define_private_method(
+                        &host,
+                        &mut budget,
+                        class,
+                        name(index),
+                        heap::PrivateElement::Method(method),
+                        false
+                    )
+                    .unwrap()
+            );
+        }
+        let bytes = budget.used(Resource::MemoryBytes);
+        for request in [
+            Request::Refuse,
+            Request::Short,
+            Request::Long,
+            Request::Delay,
+        ] {
+            host.slots.set(request);
+            let result = pin!(heap.add_instance_methods(&host, &mut budget, class, target))
+                .poll(&mut Context::from_waker(Waker::noop()));
+            match request {
+                Request::Refuse => assert!(matches!(result, Poll::Ready(Err(Fault::Host(_))))),
+                Request::Short | Request::Long => {
+                    assert_eq!(result, Poll::Ready(Err(Fault::Capacity)))
+                }
+                Request::Delay => assert_eq!(result, Poll::Pending),
+                Request::Ready => unreachable!(),
+            }
+            assert_eq!(host.live.get(), 1);
+            assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert_eq!(heap.slot_count(), Ok(6));
+        }
+        host.slots.set(Request::Ready);
+        finish(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+        let mut limit = policy.clone();
+        for fuel in 0..5 {
+            limit.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut attempt = Budget::new(&limit);
+            assert_eq!(
+                finish(heap.add_instance_methods(&host, &mut attempt, class, target)),
+                Err(Fault::Exhausted(Resource::Fuel))
+            );
+            assert_eq!(heap.slot_count(), Ok(6));
+        }
+        host.cancel_on_write.set(true);
+        let mut attempt = Budget::new(&policy);
+        assert_eq!(
+            finish(heap.add_instance_methods(&host, &mut attempt, class, target)),
+            Err(Fault::Cancelled)
+        );
+        host.cancelled.set(false);
+        for n in [1, 2] {
+            assert_eq!(heap.private(&host, &mut budget, target, name(n)), Ok(None));
+        }
+        assert!(finish(heap.add_instance_methods(&host, &mut budget, class, target)).unwrap());
+        assert_eq!(heap.slot_count(), Ok(8));
+    }
+}

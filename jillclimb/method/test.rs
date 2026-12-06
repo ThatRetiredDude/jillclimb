@@ -51,7 +51,7 @@ impl Sample {
     }
 
     fn install(&mut self, key: PropertyKey, kind: MethodKind) -> Descriptor {
-        let definition = Definition {
+        let definition = Definition::Public {
             object: self.target,
             key,
             kind,
@@ -223,7 +223,7 @@ fn rejected_definition() {
         else {
             panic!()
         };
-        let definition = Definition {
+        let definition = Definition::Public {
             object: class,
             key,
             kind: MethodKind::ClassGetter,
@@ -263,7 +263,7 @@ fn fuel_boundary() {
     let run = |policy: &Policy| {
         let mut s = Sample::new(policy);
         let key = PropertyKey::String(s.heap.intern_str(&Local, &mut s.budget, "quota").unwrap());
-        let definition = Definition {
+        let definition = Definition::Public {
             object: s.target,
             key,
             kind: MethodKind::ClassGetter,
@@ -326,7 +326,7 @@ fn computed_closure_name() {
         .unwrap();
         assert_eq!(s.name(f), &[91, 0xdc00, 93]);
     }
-    let definition = Definition {
+    let definition = Definition::Public {
         object: s.target,
         key,
         kind: MethodKind::ClassMethod,

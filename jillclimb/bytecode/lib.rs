@@ -14,14 +14,14 @@ use validation::verify;
 pub use flow::VerificationSlot;
 pub use records::{
     BinaryOp, CallKind, Condition, Constant, ConstantId, Cursor, Declaration, Function, FunctionId,
-    FunctionKind, Instruction, Limbs, MethodKind, ModuleEntry, ModuleEntryId, Register, Target,
-    Text, UnaryOp,
+    FunctionKind, Instruction, Limbs, MethodKind, ModuleEntry, ModuleEntryId, PrivateMethodKind,
+    Register, Target, Text, UnaryOp,
 };
 pub use sections::{CompileOptions, Goal, Layout, Sections};
 
 /// Compatibility version of the typed instruction set and cache metadata.
 /// Bump for incompatible changes, including changes in opcode semantics.
-pub const BYTECODE_VERSION: u32 = 9;
+pub const BYTECODE_VERSION: u32 = 10;
 
 /// The two slice views must refer to the same exclusively owned, stable bytes.
 /// Dropping the buffer or a pending allocation must release its reservation.

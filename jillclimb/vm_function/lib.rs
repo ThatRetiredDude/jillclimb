@@ -22,7 +22,7 @@ use vm_flow::{Input, Step};
 pub enum FunctionAction {
     Closure(Register, FunctionId, Option<PropertyKey>, Option<Heritage>),
     Method(FunctionId, Definition),
-    Field(FunctionId, ObjectId, PropertyKey),
+    Initialize(FunctionId, ObjectId, Initializer),
     RunField(u32),
     Rest(Register, u32),
     Arguments(Register, bool),
@@ -78,11 +78,9 @@ impl FunctionAction {
                     Step::Error(ErrorKind::Type)
                 }
             }
-            Self::Field(function, class, key) => {
+            Self::Initialize(function, class, initializer) => {
                 let closure = capture(context, function)?;
-                let field = Field { class, key };
-                pin!(field.attach(host, budget, heap, program, closure)).await?;
-                Step::Next
+                pin!(initializer.attach(host, budget, heap, program, closure, class)).await?
             }
             Self::RunField(index) => run_field(host, budget, heap, context, index)?,
             Self::Rest(dst, start) => {
@@ -120,14 +118,14 @@ impl FunctionAction {
     }
 }
 
-struct Field {
-    class: ObjectId,
-    key: PropertyKey,
+/// Capture the class itself as the home of static code. An instance
+/// initializer has the original class prototype as its home.
+pub enum Initializer {
+    Instance(PropertyKey),
+    Static(Register),
 }
 
-impl Field {
-    /// A class only accepts fields from its own retained code and lexical
-    /// scope, up to the length of its verified initialization prefix.
+impl Initializer {
     async fn attach<H, B>(
         self,
         host: &H,
@@ -135,7 +133,8 @@ impl Field {
         heap: &mut Heap<H>,
         program: &Program<B>,
         closure: Closure,
-    ) -> Result<(), Fault<H::Error>>
+        object: ObjectId,
+    ) -> Result<Step<Infallible>, Fault<H::Error>>
     where
         H: HeapHost,
         B: AsRef<[u8]>,
@@ -145,7 +144,7 @@ impl Field {
             environment,
             function,
             home: Some(home),
-        } = heap.kind(self.class)?
+        } = heap.kind(object)?
         else {
             return Err(Fault::InvalidState);
         };
@@ -153,19 +152,34 @@ impl Field {
             return Err(Fault::InvalidState);
         }
         let class = FunctionId(function);
-        let meta = field_meta(program, class, closure.function).ok_or(Fault::InvalidState)?;
+        let instance = matches!(self, Self::Instance(_));
+        let meta = initializer_meta(program, class, closure.function, instance)
+            .ok_or(Fault::InvalidState)?;
         let (slots, units) = Closure::capacity(meta)?;
-        let slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+        let slots = slots
+            .checked_add(usize::from(instance))
+            .ok_or(Fault::Overflow)?;
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
         let initializer = closure.create_reserved(host, budget, &mut batch, meta, None)?;
-        batch.set_home(initializer, home)?;
-        let field = ClassField {
-            class: self.class,
-            key: self.key,
-            initializer,
-        };
-        batch.commit_field(host, budget, field, |index| permits(program, class, index))
+        match self {
+            Self::Instance(key) => {
+                batch.set_home(initializer, home)?;
+                let field = ClassField {
+                    class: object,
+                    key,
+                    initializer,
+                };
+                batch.commit_field(host, budget, field, |index| permits(program, class, index))?;
+                Ok(Step::Next)
+            }
+            Self::Static(dst) => {
+                batch.set_home(initializer, object)?;
+                budget.check(host)?;
+                batch.commit();
+                Ok(Step::Write(dst, Value::Object(initializer)))
+            }
+        }
     }
 }
 
@@ -226,19 +240,23 @@ pub fn valid_field<B>(
 where
     B: AsRef<[u8]>,
 {
-    field_meta(program, class, initializer).is_some() && permits(program, class, index)
+    initializer_meta(program, class, initializer, true).is_some() && permits(program, class, index)
 }
 
-fn field_meta<B>(
+fn initializer_meta<B>(
     program: &Program<B>,
     class: FunctionId,
     initializer: FunctionId,
+    instance: bool,
 ) -> Option<Function>
 where
     B: AsRef<[u8]>,
 {
     let meta = program.function(initializer)?;
-    if meta.kind != FunctionKind::Initializer || !program.function(class)?.kind.is_class() {
+    if !program.function(class)?.kind.is_class()
+        || !(meta.kind == FunctionKind::Initializer
+            || (!instance && meta.kind == FunctionKind::Method))
+    {
         return None;
     }
     Some(meta)

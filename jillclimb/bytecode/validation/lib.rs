@@ -303,6 +303,32 @@ impl Verifier<'_> {
                         .function(function)
                         .is_some_and(|body| body.kind == FunctionKind::Initializer)
             }
+            Instruction::StaticInitializer {
+                dst,
+                class,
+                function,
+            } => {
+                register(dst)
+                    && register(class)
+                    && self.function(function).is_some_and(|body| {
+                        body.strict
+                            && body.name.is_none()
+                            && body.length == 0
+                            && matches!(body.kind, FunctionKind::Method | FunctionKind::Initializer)
+                    })
+            }
+            Instruction::DefinePrivateMethod {
+                class,
+                name,
+                function,
+                kind,
+            } => {
+                register(class)
+                    && self.private_name(name)
+                    && self.function(function).is_some_and(|body| {
+                        body.name.is_none() && accepts_method(kind.method_kind(), body)
+                    })
+            }
             Instruction::Unary { dst, src, .. }
             | Instruction::ToString { dst, src }
             | Instruction::Move { dst, src }

@@ -25,7 +25,7 @@ use policy::{Budget, Fault};
 use programs::{ProgramHost, Programs};
 use value::{ObjectId, PropertyKey, Value};
 use vm_flow::{Input, Resume, Step, SuperCall, read};
-use vm_function::FunctionAction;
+use vm_function::{FunctionAction, Initializer};
 use vm_iteration::Operation;
 use vm_private::Private;
 use vm_reference::{Binding, Name, Property, Resolved, Super};
@@ -70,7 +70,9 @@ impl<'a> Action<'a> {
             Instruction::EnterWith { .. } => {
                 return Err(Fault::Unsupported);
             }
-            Instruction::PrepareHeritage { .. } | Instruction::DerivedClosure { .. } => {
+            Instruction::PrepareHeritage { .. }
+            | Instruction::DerivedClosure { .. }
+            | Instruction::StaticInitializer { .. } => {
                 return Self::class(slots, instruction);
             }
             Instruction::Closure { dst, function } => {
@@ -154,6 +156,14 @@ impl<'a> Action<'a> {
                 Self::Heap(HeapAction::Property(op))
             }
             Instruction::Declare { .. } => Self::Heap(HeapAction::Declare),
+            Instruction::DefinePrivateMethod {
+                class,
+                name,
+                function,
+                kind,
+            } => {
+                return Self::private(slots, class, name, Private::Define(function, kind));
+            }
             Instruction::HasPrivate { dst, object, name } => {
                 return Self::private(slots, object, name, Private::Has(dst));
             }
@@ -477,6 +487,18 @@ impl<'a> Action<'a> {
             }
             return Ok(Self::Direct(Step::Error(ErrorKind::Type)));
         }
+        if let Instruction::StaticInitializer {
+            dst,
+            class,
+            function,
+        } = instruction
+        {
+            let Value::Object(class) = read(slots, class)? else {
+                return Err(Fault::InvalidState);
+            };
+            let action = FunctionAction::Initialize(function, class, Initializer::Static(dst));
+            return Ok(Self::Heap(HeapAction::Function(action)));
+        }
         let Instruction::DerivedClosure {
             dst,
             function,
@@ -555,9 +577,9 @@ impl<'a> Action<'a> {
         };
         let key = property_key(read(slots, key)?)?;
         let action = if let Some(kind) = kind {
-            FunctionAction::Method(function, Definition { object, key, kind })
+            FunctionAction::Method(function, Definition::Public { object, key, kind })
         } else {
-            FunctionAction::Field(function, object, key)
+            FunctionAction::Initialize(function, object, Initializer::Instance(key))
         };
         Ok(Self::Heap(HeapAction::Function(action)))
     }

@@ -631,7 +631,9 @@ where
                 Ok(Flow::Invoke(target, input))
             }
             SuperCall::Bind(object) => {
-                let step = derived.bind(host, view.budget, self.heap, self.environments, object)?;
+                let step =
+                    pin!(derived.bind(host, view.budget, self.heap, self.environments, object))
+                        .await?;
                 match step {
                     CallStep::Complete(done) => Ok(Flow::completion(None, done)),
                     CallStep::Call { .. } | CallStep::Forward { .. } => {

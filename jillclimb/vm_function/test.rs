@@ -494,3 +494,143 @@ fn derived_construction_defers_prototype_lookup() {
     ",
     );
 }
+
+/// A static initializer and a closure created in a static block keep the
+/// class as their home. Super reads use its most recent parent and receiver.
+#[test]
+fn static_super() {
+    expect(
+        "
+        class A { static get v(){return this.n} static set v(n){this.n=n} }
+        class C extends A {
+            static n=40;
+            static #p = super.v;
+            static x = () => super.v;
+            static {
+                super.v += 1;
+                this.y = () => super.v;
+                this.p = this.#p;
+            }
+        }
+        let before = C.x()===41 && C.y()===41;
+        Object.setPrototypeOf(C, { get v(){return this.n+1} });
+        before && C.p===40 && C.x()===42 && C.y()===42 && A.n===undefined
+    ",
+    );
+    expect(
+        "
+        class A { static get v() {return this.n} }
+        class B extends A {
+            static n=3;
+            static x=eval('super.v');
+            static { this.y=eval('super.v') }
+        }
+        B.x===3 && B.y===3
+    ",
+    );
+}
+
+/// Base methods install before fields and parameter evaluation. Instances
+/// of one class share methods, while another evaluation has a distinct brand.
+#[test]
+fn installed_private_methods() {
+    expect(
+        "
+        let make=()=>class {
+            static first=this.#init();
+            data=this.#m();
+            constructor(n=this.#m()) {this.n=n}
+            #m(n=5) {return n+3}
+            static #init() {return this}
+            method(){return this.#m}
+            static check(o){return #m in o && !(#init in o)}
+            write(){try {this.#m=1} catch(e) {return e.name==='TypeError'}}
+        };
+        let A=make(), B=make(), x=new A, y=new A, z=new B;
+        A.first===A && x.data===8 && x.n===8 && x.write() &&
+          x.method()===y.method() && x.method()!==z.method() && x.method().name==='#m' &&
+          A.check(x) && !A.check(A) && !A.check(z) && !A.check(Object.create(x))
+    ",
+    );
+}
+
+/// Paired private accessors preserve effects and their receiver for updates.
+/// A one-sided accessor throws on a request for the missing half.
+#[test]
+fn paired_private_accessors() {
+    expect(
+        r"
+        let log='';
+        class C {
+            n=4;
+            set #\u0078(v){log+='s'; this.n=v}
+            get #x(){log+='g'; return this.n}
+            get #once(){return 1}
+            set #only(v){}
+            static get #count(){return this.k}
+            static set #count(v){this.k=v}
+            static {this.#count=10; ++this.#count}
+            run(){
+                let before=this.#x++, errors=0;
+                try {this.#once=7} catch(e){if(e.name==='TypeError')errors++}
+                try {this.#only} catch(e){if(e.name==='TypeError')errors++}
+                return before===4 && this.#x===5 && errors===2
+            }
+        }
+        C.k===11 && (new C).run() && log==='gsg'
+    ",
+    );
+}
+
+/// A substituted receiver may be the class itself. Reinstalling its
+/// brand fails after binding this and before running the fields again.
+#[test]
+fn substituted_private_receiver() {
+    expect(
+        "
+        let runs=0, bound=false;
+        class A {constructor(o){return o}}
+        class C extends A {
+            first=(runs++, this.#one()===this.#two());
+            #one(){return this}
+            #two(){return this}
+            constructor(o){
+                try {super(o)}
+                catch(e){bound=e.name==='TypeError' && this===o}
+            }
+            static has(o){return #one in o && #two in o}
+        }
+        let empty=!C.has(C) && !C.has(C.prototype);
+        let x=new C(C), y=new C(C);
+        empty && x===C && y===C && C.has(C) && C.first && runs===1 && bound
+    ",
+    );
+}
+
+/// Private methods use the same home rules as public methods. Computed
+/// keys can capture a private identity whose static member installs later.
+#[test]
+fn private_method_homes() {
+    expect(
+        "
+        let seen;
+        class A {
+            get v(){return this.n}
+            static get v(){return this.n}
+        }
+        class C extends A {
+            static n=42;
+            n=17;
+            [(seen=o=>#s in o,'p')](){}
+            static ok = seen(this) && this.#s()===42;
+            static #s(){return super.v}
+            #m(){return super.v}
+            *#g(){yield this.#m()}
+            value(){return this.#g().next().value}
+        }
+        class D extends C {}
+        let d=new D;
+        C.ok && !seen(D) && !seen(d) && d.value()===17
+    ",
+    );
+}

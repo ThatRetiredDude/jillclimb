@@ -13,7 +13,7 @@ use heap_record::{KeyRole, Record};
 use heap_storage::Storage;
 use intrinsic::{Builtin, Intrinsic, IteratorField, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
-use private_element::Link;
+use private_element::{Link, Role};
 use property::{Change, Descriptor, Kind, Partial, array_index};
 use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -760,13 +760,18 @@ impl<H: HeapHost> Heap<H> {
         Ok(None)
     }
 
-    fn field_functions(&self, field: ClassField) -> Result<FieldFunctions, Fault<H::Error>> {
+    fn member_functions(
+        &self,
+        class: ObjectId,
+        member: ObjectId,
+        purpose: ClassMember,
+    ) -> Result<FieldFunctions, Fault<H::Error>> {
         let ObjectKind::Function {
             program,
             environment,
             function,
             home,
-        } = self.kind(field.class)?
+        } = self.kind(class)?
         else {
             return Err(Fault::InvalidState);
         };
@@ -775,11 +780,24 @@ impl<H: HeapHost> Heap<H> {
             environment: scope,
             function: initializer,
             home: owner,
-        } = self.kind(field.initializer)?
+        } = self.kind(member)?
         else {
             return Err(Fault::InvalidState);
         };
-        if program != other || environment != scope || function == initializer || home != owner {
+        let expected = match purpose {
+            ClassMember::Field => home,
+            ClassMember::InstanceMethod => Some(home.ok_or(Fault::InvalidState)?),
+            ClassMember::StaticMethod => {
+                home.ok_or(Fault::InvalidState)?;
+                Some(class)
+            }
+        };
+        if expected != owner
+            || class.index() >= member.index()
+            || program != other
+            || environment != scope
+            || function == initializer
+        {
             return Err(Fault::InvalidState);
         }
         Ok(FieldFunctions {
@@ -797,13 +815,11 @@ impl<H: HeapHost> Heap<H> {
     where
         E: From<Fault<H::Error>>,
     {
-        self.field_functions(field)?;
+        self.member_functions(field.class, field.initializer, ClassMember::Field)?;
         let previous = self.cursor.last_field;
         // Every successful attachment publishes a fresh initializer after
         // its constructor. This also prevents reuse across different lists.
-        if field.class.index() >= field.initializer.index()
-            || previous.is_some_and(|p| p >= field.initializer.index())
-        {
+        if previous.is_some_and(|p| p >= field.initializer.index()) {
             return Err(Fault::InvalidState.into());
         }
         match field.key {
@@ -841,7 +857,14 @@ impl<H: HeapHost> Heap<H> {
         while let Some(index) = next {
             input.work(1)?;
             let link = self.field_link(index)?;
-            if !accepts(self.field_functions(link.field)?, link.ordinal) {
+            if !accepts(
+                self.member_functions(
+                    link.field.class,
+                    link.field.initializer,
+                    ClassMember::Field,
+                )?,
+                link.ordinal,
+            ) {
                 return Err(SnapshotError::Invalid);
             }
             next = link.previous;
@@ -1326,6 +1349,20 @@ impl<H: HeapHost> Heap<H> {
         if let PrivateElement::Field(value) = element {
             self.check_value(value)?;
         }
+        self.link_private(host, budget, owner, name, element, Role::Installed)?;
+        Ok(true)
+    }
+
+    fn link_private(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: ObjectId,
+        name: PrivateId,
+        element: PrivateElement,
+        role: Role,
+    ) -> Result<(), Fault<H::Error>> {
+        self.writable(offset(owner.index())?)?;
         let mut object = self.object(owner)?;
         let index = NonZeroU32::new(encode(self.cursor.slots)?).ok_or(Fault::InvalidState)?;
         let previous = object.private.replace(index);
@@ -1333,10 +1370,84 @@ impl<H: HeapHost> Heap<H> {
             owner,
             name,
             element,
+            role,
             previous,
         };
-        self.link_entry(host, budget, owner, object, Entry::Private(link))?;
+        self.link_entry(host, budget, owner, object, Entry::Private(link))
+    }
+
+    /// Install the constructor's private methods before running any fields.
+    /// No guest code runs between the duplicate check and final publication.
+    pub async fn add_instance_methods(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        class: ObjectId,
+        receiver: ObjectId,
+    ) -> Result<bool, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        self.writable(offset(receiver.index())?)?;
+        let origin = self.object(class)?;
+        if !matches!(origin.kind, ObjectKind::Function { .. }) {
+            return Err(Fault::InvalidState);
+        }
+        let old = self.object(receiver)?.private;
+        let mut next = origin.private;
+        let mut count = 0usize;
+        while let Some(index) = next {
+            let link = self.class_member(host, budget, class, index)?;
+            next = link.previous;
+            if link.role == Role::InstanceDefinition {
+                if old.is_some() && self.private(host, budget, receiver, link.name)?.is_some() {
+                    return Ok(false);
+                }
+                count = count.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+        }
+        budget.check(host)?;
+        if count == 0 {
+            return Ok(true);
+        }
+
+        pin!(self.reserve(host, budget, count, 0)).await?;
+        let mut batch = self.batch();
+        let mut previous = old;
+        next = origin.private;
+        while let Some(index) = next {
+            let link = batch.class_member(host, budget, class, index)?;
+            next = link.previous;
+            if link.role == Role::InstanceDefinition {
+                let installed = Link {
+                    owner: receiver,
+                    role: Role::Installed,
+                    previous,
+                    ..link
+                };
+                let id = batch.push(host, budget, Entry::Private(installed))?;
+                previous = Some(NonZeroU32::new(id).ok_or(Fault::InvalidState)?);
+            }
+        }
+        batch.heap.floor = batch.floor;
+        let object = batch.heap.object_mut(receiver)?;
+        budget.check(host)?;
+        object.private = previous;
+        batch.commit();
         Ok(true)
+    }
+
+    fn class_member(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        class: ObjectId,
+        index: NonZeroU32,
+    ) -> Result<Link, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let Entry::Private(link) = self.slot(index.get())? else {
+            return Err(Fault::InvalidState);
+        };
+        link.check(class, index)?;
+        Ok(link)
     }
 
     /// A missing brand, method or getter-only accessor rejects assignment.
@@ -2627,11 +2738,17 @@ impl<H: HeapHost> Heap<H> {
                         role,
                     }
                 }
-                Entry::Private(link) => Record::Private {
-                    owner: link.owner,
-                    name: link.name,
-                    element: link.element,
-                },
+                Entry::Private(link) => {
+                    // TODO(anp) Preserve method definitions after validating their code roles.
+                    if link.role == Role::InstanceDefinition {
+                        return Err(Fault::Unsupported.into());
+                    }
+                    Record::Private {
+                        owner: link.owner,
+                        name: link.name,
+                        element: link.element,
+                    }
+                }
                 // TODO(anp) Encode live bindings once restore can verify environment owners.
                 Entry::Export { .. }
                 | Entry::Namespace(_)
@@ -2887,6 +3004,7 @@ impl<H: HeapHost> Heap<H> {
                     let previous = self.object_mut(owner)?.private.replace(current);
                     Entry::Private(Link {
                         owner,
+                        role: Role::Installed,
                         name,
                         element,
                         previous,
@@ -3990,6 +4108,13 @@ pub struct FieldFunctions {
 }
 
 #[derive(Clone, Copy)]
+enum ClassMember {
+    Field,
+    InstanceMethod,
+    StaticMethod,
+}
+
+#[derive(Clone, Copy)]
 struct FieldLink {
     field: ClassField,
     ordinal: u32,
@@ -4783,6 +4908,64 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         } else {
             Ok(false)
         }
+    }
+
+    /// Commit one newly captured method or one half of a private accessor.
+    /// Instance definitions stay hidden on the constructor. Static members
+    /// become brands on the constructor itself.
+    pub fn define_private_method(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        class: ObjectId,
+        name: PrivateId,
+        element: PrivateElement,
+        is_static: bool,
+    ) -> Result<bool, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let method = element.function().ok_or(Fault::InvalidState)?;
+        self.heap.writable(offset(method.index())?)?;
+        let purpose = if is_static {
+            ClassMember::StaticMethod
+        } else {
+            ClassMember::InstanceMethod
+        };
+        self.heap.member_functions(class, method, purpose)?;
+        self.heap
+            .writable_from(offset(class.index())?, self.floor)?;
+        let role = if is_static {
+            Role::Installed
+        } else {
+            Role::InstanceDefinition
+        };
+        let mut next = self.heap.object(class)?.private;
+        while let Some(index) = next {
+            let link = self.heap.class_member(host, budget, class, index)?;
+            next = link.previous;
+            if link.name != name {
+                continue;
+            }
+            budget.check(host)?;
+            if link.role != role {
+                return Ok(false);
+            }
+            let Some(pair) = link.element.pair(element) else {
+                return Ok(false);
+            };
+            self.heap.floor = self.floor;
+            let Entry::Private(link) = self.heap.slot_mut(offset(index.get())?)? else {
+                return Err(Fault::InvalidState);
+            };
+            budget.check(host)?;
+            link.element = pair;
+            self.commit();
+            return Ok(true);
+        }
+        self.heap.floor = self.floor;
+        self.heap
+            .link_private(host, budget, class, name, element, role)?;
+        self.commit();
+        Ok(true)
     }
 
     /// Publish the staged initializer and its field together. The code owner

@@ -1534,7 +1534,7 @@ fn lexical_private_identity() {
     host.views.set(Some(1));
     assert_eq!(batch.commit(&host, &mut budget), Err(Fault::Cancelled));
     assert_eq!(env.check_private(provisional), Err(Fault::InvalidState));
-    assert_eq!(env.check_private(second), Ok(X));
+    assert_eq!(env.check_private(second), Ok((body, X)));
 }
 
 /// Restoring derives private links from prior class scopes and consults

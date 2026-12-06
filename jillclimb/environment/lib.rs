@@ -444,12 +444,16 @@ impl<H: EnvironmentHost> Environments<H> {
         Ok(None)
     }
 
-    /// Check a private element's identity against a restored environment.
-    pub fn check_private(&self, id: PrivateId) -> Result<StringId, Fault<H::Error>> {
-        let Record::Private { name, .. } = self.record(id.index())? else {
+    /// A class may use enclosing private names, but may define methods
+    /// only for private identities declared in its own scope.
+    pub fn check_private(
+        &self,
+        id: PrivateId,
+    ) -> Result<(EnvironmentId, StringId), Fault<H::Error>> {
+        let Record::Private { owner, name, .. } = self.record(id.index())? else {
             return Err(Fault::InvalidState);
         };
-        Ok(*name)
+        Ok((*owner, *name))
     }
 
     fn find_private<E>(
