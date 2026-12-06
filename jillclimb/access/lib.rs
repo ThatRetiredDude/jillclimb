@@ -43,6 +43,49 @@ pub enum Set {
     },
 }
 
+impl Set {
+    /// Resolve a setter or refusal before inspecting the receiver. Otherwise
+    /// the caller must ask the receiver for its own descriptor.
+    pub const fn inherited(property: Option<Descriptor>) -> Option<Self> {
+        let Some(property) = property else {
+            return None;
+        };
+        match property.kind {
+            Kind::Accessor {
+                set: Some(setter), ..
+            } => Some(Self::Setter(setter)),
+            Kind::Accessor { set: None, .. }
+            | Kind::Data {
+                writable: false, ..
+            } => Some(Self::Reject),
+            Kind::Data { writable: true, .. } => None,
+        }
+    }
+
+    /// Finish a writable data assignment after the receiver's own property
+    /// lookup. Its `[[DefineOwnProperty]]` decides whether creation is allowed.
+    pub fn receiver(object: ObjectId, value: Value, own: Option<Descriptor>) -> Self {
+        match own.map(|d| d.kind) {
+            Some(Kind::Data { writable: true, .. }) => Self::Define {
+                object,
+                descriptor: Partial::value(value),
+                create: false,
+            },
+            None => Self::Define {
+                object,
+                descriptor: Descriptor::data(value).into(),
+                create: true,
+            },
+            Some(
+                Kind::Data {
+                    writable: false, ..
+                }
+                | Kind::Accessor { .. },
+            ) => Self::Reject,
+        }
+    }
+}
+
 /// Distinguish an absent property from any present property, even an
 /// accessor without a getter.
 pub fn lookup<H>(
@@ -151,40 +194,17 @@ where
     H: HeapHost,
 {
     budget.check(host)?;
-    if let Some(property) = own {
-        match property.kind {
-            Kind::Accessor {
-                set: Some(setter), ..
-            } => return Ok(Set::Setter(setter)),
-            Kind::Accessor { set: None, .. }
-            | Kind::Data {
-                writable: false, ..
-            } => return Ok(Set::Reject),
-            Kind::Data { writable: true, .. } => {}
-        }
+    if let Some(step) = Set::inherited(own) {
+        return Ok(step);
     }
     let Value::Object(object) = receiver else {
         return Ok(Set::Reject);
     };
-    Ok(match heap.own(host, budget, object, key)?.map(|d| d.kind) {
-        Some(Kind::Data { writable: true, .. }) => Set::Define {
-            object,
-            descriptor: Partial::value(value),
-            create: false,
-        },
-        None if heap.extensible(object)? => Set::Define {
-            object,
-            descriptor: Descriptor::data(value).into(),
-            create: true,
-        },
-        None
-        | Some(
-            Kind::Data {
-                writable: false, ..
-            }
-            | Kind::Accessor { .. },
-        ) => Set::Reject,
-    })
+    let current = heap.own(host, budget, object, key)?;
+    if current.is_none() && !heap.extensible(object)? {
+        return Ok(Set::Reject);
+    }
+    Ok(Set::receiver(object, value, current))
 }
 
 /// ECMA-262 `GetV`. A getter receives the original primitive or object.
