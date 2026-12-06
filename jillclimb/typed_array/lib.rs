@@ -8,9 +8,27 @@ use core::fmt;
 use core::ops::Range;
 
 use binary::ElementType;
+use policy::Host;
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 
 // ToIndex and CreateByteDataBlock impose this limit independently of quotas.
 const MAX_BYTE_LENGTH: usize = 9_007_199_254_740_991;
+
+// Stable tags independent of Rust's enum representation.
+const ELEMENTS: [ElementType; 12] = [
+    ElementType::Int8,
+    ElementType::Uint8,
+    ElementType::Uint8Clamped,
+    ElementType::Int16,
+    ElementType::Uint16,
+    ElementType::Int32,
+    ElementType::Uint32,
+    ElementType::Float16,
+    ElementType::Float32,
+    ElementType::Float64,
+    ElementType::BigInt64,
+    ElementType::BigUint64,
+];
 
 /// A buffer witness and its growth policy. Transitions prepare new metadata.
 /// Publish it only after the backing storage operation succeeds.
@@ -107,6 +125,54 @@ impl Buffer {
         })
     }
 
+    /// The pre-detach length is needed to validate surviving views.
+    pub fn write_snapshot<H, W>(
+        self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        out.u8(match self.kind {
+            Kind::Ordinary => 0,
+            Kind::Shared => 1,
+            Kind::Detached => 2,
+        })?;
+        out.size(self.length)?;
+        out.flag(self.maximum.is_some())?;
+        if let Some(maximum) = self.maximum {
+            out.size(maximum)?;
+        }
+        Ok(())
+    }
+
+    pub const MIN_SNAPSHOT_BYTES: usize = 10;
+
+    pub fn read_snapshot<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let kind = match input.u8()? {
+            0 => Kind::Ordinary,
+            1 => Kind::Shared,
+            2 => Kind::Detached,
+            _ => return Err(SnapshotError::Invalid),
+        };
+        let length = input.size()?;
+        let maximum = if input.flag()? {
+            Some(input.size()?)
+        } else {
+            None
+        };
+        let mut shape = Self::new(length, maximum).map_err(|_| SnapshotError::Invalid)?;
+        shape.kind = kind;
+        Ok(shape)
+    }
+
     const fn require_ordinary(self) -> Result<(), Error> {
         match self.kind {
             Kind::Ordinary => Ok(()),
@@ -196,6 +262,48 @@ impl TypedArray {
         let byte_index = index.checked_mul(self.element.size())?;
         self.view.access(buffer, byte_index, self.element).ok()
     }
+
+    pub fn write_snapshot<H, W>(
+        self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        let tag = ELEMENTS
+            .iter()
+            .position(|&element| element == self.element)
+            .ok_or(SnapshotError::Invalid)?;
+        out.u8(u8::try_from(tag).map_err(|_| SnapshotError::Invalid)?)?;
+        self.view.write_snapshot(out)
+    }
+
+    /// Check the layout now and call `valid_for` once the heap resolves
+    /// the identity of the backing buffer.
+    pub fn read_snapshot<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let tag = usize::from(input.u8()?);
+        let element = *ELEMENTS.get(tag).ok_or(SnapshotError::Invalid)?;
+        let view = DataView::read_snapshot(input)?;
+        if !view.offset.is_multiple_of(element.size())
+            || view
+                .end
+                .is_some_and(|end| !end.is_multiple_of(element.size()))
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(Self { element, view })
+    }
+
+    pub fn valid_for(self, buffer: Buffer) -> bool {
+        self.view.valid_for(buffer)
+    }
 }
 
 /// A byte range in an `ArrayBuffer`. An absent end tracks the buffer length.
@@ -266,6 +374,57 @@ impl DataView {
             return Err(Error::InvalidIndex);
         }
         Ok(start..end)
+    }
+
+    pub fn write_snapshot<H, W>(
+        self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        out.size(self.offset)?;
+        out.flag(self.end.is_some())?;
+        if let Some(end) = self.end {
+            out.size(end)?;
+        }
+        Ok(())
+    }
+
+    /// The heap must also call `valid_for` on the resolved buffer.
+    pub fn read_snapshot<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let offset = input.size()?;
+        let end = if input.flag()? {
+            Some(input.size()?)
+        } else {
+            None
+        };
+        if offset > MAX_BYTE_LENGTH || end.is_some_and(|end| end < offset || end > MAX_BYTE_LENGTH)
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(Self { offset, end })
+    }
+
+    /// A resizable buffer may have shrunk since view creation. Shared
+    /// buffers can only grow, so their current length bounds every view.
+    pub fn valid_for(self, buffer: Buffer) -> bool {
+        if buffer.is_fixed_length() && self.end.is_none() {
+            return false;
+        }
+        let limit = if buffer.is_shared() {
+            buffer.length
+        } else {
+            buffer.maximum.unwrap_or(buffer.length)
+        };
+        self.end.unwrap_or(self.offset) <= limit
     }
 }
 

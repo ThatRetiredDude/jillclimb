@@ -4,7 +4,11 @@ interpreter_library(
     name = "typed_array",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
-    deps = ["//jillclimb/binary"],
+    deps = [
+        "//jillclimb/binary",
+        "//jillclimb/policy",
+        "//jillclimb/snapshot",
+    ],
 )
 
 host_test(

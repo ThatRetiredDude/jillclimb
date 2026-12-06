@@ -4,6 +4,7 @@
 #![cfg(test)]
 
 use std::cell::Cell;
+use std::convert::Infallible;
 use std::fmt;
 use std::future::poll_fn;
 use std::mem::size_of_val;
@@ -11,9 +12,11 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+use binary::ElementType;
 use buffers::{BufferHost, BufferId, BufferSlot, Buffers, Prepared};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use typed_array::{Buffer, Transfer};
+use snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
+use typed_array::{Buffer, DataView, Transfer, TypedArray};
 
 const SLOT: usize = size_of::<BufferSlot<Storage<u8>>>();
 
@@ -21,6 +24,7 @@ const SLOT: usize = size_of::<BufferSlot<Storage<u8>>>();
 struct TestHost {
     live: Rc<Cell<usize>>,
     action: Cell<Option<(Service, Action)>>,
+    target_count: Cell<Option<usize>>,
     cancel_after: Cell<Option<usize>>,
 }
 
@@ -34,6 +38,7 @@ impl TestHost {
         let count = poll_fn(|_| {
             if let Some((target, action)) = self.action.get()
                 && target == service
+                && self.target_count.get().is_none_or(|n| count == n)
             {
                 match action {
                     Action::Wait => Poll::Pending,
@@ -139,6 +144,28 @@ impl fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+#[derive(Clone, Default)]
+struct Tape(Vec<Atom>, usize);
+
+impl Writer for Tape {
+    type Error = Infallible;
+
+    fn write(&mut self, atom: Atom) -> Result<(), Infallible> {
+        self.0.push(atom);
+        Ok(())
+    }
+}
+
+impl Reader for Tape {
+    type Error = Infallible;
+
+    fn read(&mut self) -> Result<Option<Atom>, Infallible> {
+        let field = self.0.get(self.1).copied();
+        self.1 += 1;
+        Ok(field)
+    }
+}
 
 fn finish<F>(future: F) -> F::Output
 where
@@ -457,4 +484,233 @@ fn repeated_suspension() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Restore preserves temporarily invalid views, detached buffers, aliases,
+/// growth charges and spent fuel. It never exports discarded data.
+#[test]
+fn snapshot_revives_shrunken_views() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut buffers = Buffers::new();
+    let ordinary = Buffer::new(8, Some(18)).unwrap();
+    let fixed = Buffer::new(8, None).unwrap();
+    let shared = Buffer::shared(3, Some(12)).unwrap();
+    let array = TypedArray::new(ElementType::Uint32, ordinary, 4, Some(1)).unwrap();
+    let tracking = DataView::new(ordinary, 3, None).unwrap();
+    let detached = TypedArray::new(ElementType::BigInt64, fixed, 0, None).unwrap();
+    let first = BufferId::new(0);
+    let second = BufferId::new(1);
+    for shape in [ordinary, fixed, shared] {
+        let id = finish(buffers.prepare(&host, &mut budget, shape))
+            .unwrap()
+            .commit()
+            .unwrap();
+        buffers.get_mut(id).unwrap().1.fill(0xee);
+    }
+    finish(buffers.resize(&host, &mut budget, first, ordinary.resized(2).unwrap())).unwrap();
+    buffers.detach(&host, &mut budget, second).unwrap();
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    buffers.write_snapshot(&mut out).unwrap();
+    array.write_snapshot(&mut out).unwrap();
+    tracking.write_snapshot(&mut out).unwrap();
+    detached.write_snapshot(&mut out).unwrap();
+    let saved = out.finish().unwrap();
+    assert_eq!(
+        tape.0
+            .iter()
+            .filter(|&&item| item == Atom::U8(0xee))
+            .count(),
+        5
+    );
+
+    let other = TestHost::default();
+    let (mut input, mut restored_budget) =
+        Decoder::new(&other, &mut tape, &saved, &Policy::permissive(), 1).unwrap();
+    let mut restored = finish(Buffers::read_snapshot(
+        &other,
+        &mut restored_budget,
+        &mut input,
+    ))
+    .unwrap();
+    assert_eq!(TypedArray::read_snapshot(&mut input).unwrap(), array);
+    assert_eq!(DataView::read_snapshot(&mut input).unwrap(), tracking);
+    assert_eq!(TypedArray::read_snapshot(&mut input).unwrap(), detached);
+    input.finish().unwrap();
+    assert_eq!(restored.count(), 3);
+    assert!(array.valid_for(restored.get(first).unwrap().0));
+    assert!(tracking.valid_for(restored.get(first).unwrap().0));
+    assert!(detached.valid_for(restored.get(second).unwrap().0));
+    assert!(!tracking.valid_for(fixed));
+    assert!(!array.valid_for(shared));
+    assert!(!array.valid_for(Buffer::new(3, Some(7)).unwrap()));
+    for (provider, live, store) in [
+        (&host, &mut budget, &mut buffers),
+        (&other, &mut restored_budget, &mut restored),
+    ] {
+        let shape = store.get(first).unwrap().0;
+        assert_eq!(array.index(shape, 0), None);
+        finish(store.resize(provider, live, first, ordinary)).unwrap();
+        let (shape, bytes) = store.get_mut(first).unwrap();
+        bytes[array.index(shape, 0).unwrap()].fill(1);
+        assert_eq!(&bytes[tracking.bounds(shape).unwrap()], [0, 1, 1, 1, 1]);
+        let new = finish(store.prepare(provider, live, ordinary))
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert_eq!(new.index(), 3);
+        provider.check(live, 4 * SLOT + 8 + 3 + 8);
+    }
+    assert_eq!(restored_budget.policy(), budget.policy());
+    assert_eq!(
+        restored_budget.used(Resource::Fuel),
+        budget.used(Resource::Fuel)
+    );
+    for i in 0..4 {
+        assert_eq!(
+            buffers.get(BufferId::new(i)),
+            restored.get(BufferId::new(i))
+        );
+    }
+}
+
+/// Invalid tags, impossible lengths and incomplete buffers abort restore,
+/// releasing even bytes belonging to earlier well-formed records.
+#[test]
+fn malformed_snapshot_unwinds_every_block() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut buffers = Buffers::new();
+    for _ in 0..2 {
+        finish(buffers.prepare(&host, &mut budget, Buffer::new(2, Some(4)).unwrap()))
+            .unwrap()
+            .commit()
+            .unwrap();
+    }
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    buffers.write_snapshot(&mut out).unwrap();
+    let saved = out.finish().unwrap();
+    let other = TestHost::default();
+    for (field, corrupt) in [
+        (1, Atom::U64(u64::MAX)),
+        (1, Atom::U64(1000)),
+        (8, Atom::U8(3)),
+        (9, Atom::U64(3)),
+        (9, Atom::U64(u64::MAX)),
+        (10, Atom::U8(2)),
+        (11, Atom::U64(1)),
+        (11, Atom::U64(u64::MAX)),
+        (13, Atom::U16(1)),
+    ] {
+        let mut data = tape.clone();
+        data.0[field] = corrupt;
+        let (mut input, mut live) = Decoder::new(&other, &mut data, &saved, &policy, 1).unwrap();
+        assert!(matches!(
+            finish(Buffers::read_snapshot(&other, &mut live, &mut input)),
+            Err(SnapshotError::Incomplete | SnapshotError::Invalid)
+        ));
+        other.check(&live, 0);
+        assert_eq!(live.used(Resource::Fuel), budget.used(Resource::Fuel));
+    }
+    let mut stricter = policy;
+    stricter.set(Resource::MemoryBytes, Limit::Finite(2 * SLOT + 3));
+    let (mut input, mut live) = Decoder::new(&other, &mut tape, &saved, &stricter, 1).unwrap();
+    assert!(matches!(
+        finish(Buffers::read_snapshot(&other, &mut live, &mut input)),
+        Err(SnapshotError::Fault(Fault::Exhausted(
+            Resource::MemoryBytes
+        )))
+    ));
+    other.check(&live, 0);
+}
+
+/// Unknown element kinds, reversed extents and unaligned fixed views
+/// never become descriptors, even under a permissive policy.
+#[test]
+fn malformed_view() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let budget = Budget::new(&policy);
+    let buffer = Buffer::new(16, None).unwrap();
+    let array = TypedArray::new(ElementType::Float64, buffer, 8, Some(1)).unwrap();
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    array.write_snapshot(&mut out).unwrap();
+    let saved = out.finish().unwrap();
+    for (field, corrupt) in [
+        (1, Atom::U8(255)),
+        (2, Atom::U64(7)),
+        (2, Atom::U64(u64::MAX)),
+        (3, Atom::U8(2)),
+        (4, Atom::U64(0)),
+        (4, Atom::U64(9)),
+        (4, Atom::U64(u64::MAX)),
+    ] {
+        let mut data = tape.clone();
+        data.0[field] = corrupt;
+        let (mut input, _) = Decoder::new(&host, &mut data, &saved, &policy, 1).unwrap();
+        assert_eq!(
+            TypedArray::read_snapshot(&mut input),
+            Err(SnapshotError::Invalid)
+        );
+    }
+}
+
+/// Each host request during restore is independently cancellable and
+/// fallible. A failure never leaves charges for previously restored blocks.
+#[test]
+fn restore_host_failures() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut buffers = Buffers::new();
+        for n in [1, 2] {
+            let shape = Buffer::new(n, None).unwrap();
+            finish(buffers.prepare(&host, &mut budget, shape))
+                .unwrap()
+                .commit()
+                .unwrap();
+        }
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+        buffers.write_snapshot(&mut out).unwrap();
+        let saved = out.finish().unwrap();
+        for (service, count) in [
+            (Service::Slots, 2),
+            (Service::Bytes, 1),
+            (Service::Bytes, 2),
+        ] {
+            for action in [Action::Reject, Action::Short, Action::Long, Action::Wait] {
+                let other = TestHost::default();
+                let mut data = tape.clone();
+                let (mut input, mut live) =
+                    Decoder::new(&other, &mut data, &saved, &policy, 1).unwrap();
+                other.action.set(Some((service, action)));
+                other.target_count.set(Some(count));
+                {
+                    let mut task = pin!(Buffers::read_snapshot(&other, &mut live, &mut input));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let expected = match action {
+                        Action::Reject => Fault::Host(Refused),
+                        Action::Short | Action::Long => Fault::Capacity,
+                        Action::Wait => {
+                            assert!(task.as_mut().poll(&mut cx).is_pending());
+                            other.cancel_after.set(Some(0));
+                            Fault::Cancelled
+                        }
+                    };
+                    let Poll::Ready(Err(failure)) = task.poll(&mut cx) else {
+                        panic!("expected refused restore");
+                    };
+                    assert_eq!(failure, SnapshotError::Fault(expected));
+                }
+                other.check(&live, 0);
+                assert_eq!(live.used(Resource::Fuel), budget.used(Resource::Fuel));
+            }
+        }
+    }
 }

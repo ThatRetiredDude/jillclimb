@@ -7,6 +7,7 @@
 use core::mem::{size_of_val, swap};
 
 use policy::{Budget, Fault, Host, Reservation, Resource};
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use typed_array::{Buffer, Transfer};
 
 /// Storage for one agent. Neither service can provide externally shared
@@ -69,6 +70,7 @@ impl<H: BufferHost> Buffers<H> {
         } else {
             None
         };
+        memory.charge(host, Resource::Fuel, shape.byte_length())?;
         let mut entry = Self::allocate(host, &mut memory, shape).await?;
         copy_and_zero(host, &mut memory, &[], entry.bytes_mut()?)?;
         Ok(Prepared {
@@ -104,6 +106,7 @@ impl<H: BufferHost> Buffers<H> {
             return Ok(());
         }
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
+        memory.charge(host, Resource::Fuel, shape.byte_length())?;
         let mut entry = Self::allocate(host, &mut memory, shape).await?;
         let old = self.entry_mut(id)?;
         copy_and_zero(host, &mut memory, old.bytes()?, entry.bytes_mut()?)?;
@@ -141,6 +144,88 @@ impl<H: BufferHost> Buffers<H> {
         Ok((entry.shape, entry.bytes_mut()?))
     }
 
+    /// Restore must also verify that each identity occurs in exactly one
+    /// buffer object. Views reference that object through the heap.
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn write_snapshot<W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        W: Writer,
+    {
+        out.size(self.count)?;
+        for index in 0..self.count {
+            let id = BufferId(u32::try_from(index).map_err(|_| Fault::Overflow)?);
+            let (shape, bytes) = self.get(id)?;
+            shape.write_snapshot(out)?;
+            for &byte in bytes {
+                out.u8(byte)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore in isolation. Guard every allocation until all fields have
+    /// been validated. The table's deterministic capacity affects future
+    /// fuel and memory charges, so recreate it without restoring padding.
+    pub async fn read_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let count = input.size()?;
+        let Some(last) = count.checked_sub(1) else {
+            return Ok(Self::new());
+        };
+        if u32::try_from(last).is_err() {
+            return Err(SnapshotError::Invalid);
+        }
+        let mut headers = count
+            .checked_mul(Buffer::MIN_SNAPSHOT_BYTES)
+            .ok_or(Fault::Overflow)?;
+        input.require_remaining(headers)?;
+        let capacity = count.checked_next_power_of_two().ok_or(Fault::Overflow)?;
+        input.work(capacity)?;
+        let (mut slots, mut memory) = budget
+            .storage(host, capacity, || host.buffer_slots(capacity))
+            .await?;
+        for slot in slots.as_mut() {
+            memory.check(host)?;
+            *slot = BufferSlot::default();
+        }
+        for index in 0..count {
+            let shape = Buffer::read_snapshot(input)?;
+            headers = headers
+                .checked_sub(Buffer::MIN_SNAPSHOT_BYTES)
+                .ok_or(Fault::Overflow)?;
+            input.require_remaining(
+                headers
+                    .checked_add(shape.byte_length())
+                    .ok_or(Fault::Overflow)?,
+            )?;
+            let mut entry = Self::allocate(host, &mut memory, shape).await?;
+            for byte in entry.bytes_mut()? {
+                *byte = input.u8()?;
+            }
+            let slot = slots.as_mut().get_mut(index).ok_or(Fault::Capacity)?;
+            slot.0 = Some(entry);
+        }
+        memory.check(host)?;
+        memory.keep();
+        Ok(Self {
+            slots: Some(slots),
+            count,
+            capacity,
+        })
+    }
+
     fn entry_mut(&mut self, id: BufferId) -> Result<&mut Entry<H::BufferBytes>, Fault<H::Error>> {
         let index = id.slot(self.count)?;
         let slots = self.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
@@ -158,7 +243,6 @@ impl<H: BufferHost> Buffers<H> {
         shape: Buffer,
     ) -> Result<Entry<H::BufferBytes>, Fault<H::Error>> {
         let length = shape.byte_length();
-        memory.charge(host, Resource::Fuel, length)?;
         let data = if length == 0 {
             None
         } else {
