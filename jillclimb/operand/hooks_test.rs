@@ -17,6 +17,20 @@ fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
         .unwrap_or_else(|error| panic!("failed to evaluate {source} ({error})"))
 }
 
+fn check_modes(source: &str) {
+    for strict in [false, true] {
+        let options = CompileOptions {
+            strict,
+            ..CompileOptions::default()
+        };
+        let program = run(compile(&Local, source, options, &Policy::default())).unwrap();
+        for policy in [Policy::default(), Policy::permissive()] {
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+        }
+    }
+}
+
 /// Both forms of object conversion return a string that cannot be
 /// parsed as a `BigInt`. All four orderings must return false.
 #[test]
@@ -110,15 +124,29 @@ fn typed_membership_after_key_conversion() {
             && ('01' in child) && !(detach in view) && !(1n in child)
             && ('01' in child) && steps === 2
     ";
-    for strict in [false, true] {
-        let options = CompileOptions {
-            strict,
-            ..CompileOptions::default()
-        };
-        let program = run(compile(&Local, source, options, &Policy::default())).unwrap();
-        for policy in [Policy::default(), Policy::permissive()] {
-            let realm = Realm::new(&Local, &policy);
-            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
-        }
-    }
+    check_modes(source);
+}
+
+/// A typed array on the prototype chain checks its live bounds. A
+/// successful write creates an unconverted property on the child.
+#[test]
+fn inherited_typed_references() {
+    let source = "
+        const buffer = new ArrayBuffer(2, {maxByteLength: 2});
+        const view = new Uint8Array(buffer);
+        const child = Object.create(view);
+        const item = { valueOf() { throw 21; } };
+        view[1] = 33;
+        Reflect.get = function() { throw 22; };
+        Reflect.set = function() { throw 23; };
+        const valid = child[1] === 33 && child[1n] === 33 && child['1'] === 33;
+        child[1n] = item;
+        const shadow = child[1] === item && view[1] === 33 && delete child[1n];
+        child['-0'] = item;
+        child[2n] = item;
+        const invalid = !('-0' in child) && !(2 in child) && child[1] === 33;
+        buffer.resize(1);
+        valid && shadow && invalid && child[1] === undefined && !(1 in child)
+    ";
+    check_modes(source);
 }
