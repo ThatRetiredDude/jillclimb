@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 use core::future::Future;
+use core::pin::pin;
 
+use heap_storage::Storage;
 use policy::{Budget, Fault, Host, Resource};
 use promise_elements::Element;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -24,7 +26,7 @@ pub trait JobHost: Host {
 /// list to the FIFO after checking the job quota, without allocation.
 /// Async generators keep separate FIFOs of requests in the same storage.
 pub struct Jobs<H: JobHost> {
-    slots: Option<H::JobBuffer>,
+    slots: Storage<H::JobBuffer>,
     free: Option<u32>,
     ready: List,
 }
@@ -32,7 +34,7 @@ pub struct Jobs<H: JobHost> {
 impl<H: JobHost> Jobs<H> {
     pub const fn new() -> Self {
         Self {
-            slots: None,
+            slots: Storage::empty(),
             free: None,
             ready: List::EMPTY,
         }
@@ -42,8 +44,9 @@ impl<H: JobHost> Jobs<H> {
         self.ready.count
     }
 
-    pub fn capacity(&self) -> usize {
-        self.slots.as_ref().map_or(0, |s| s.as_ref().len())
+    /// The charged extent also determines snapshot size and future growth.
+    pub const fn capacity(&self) -> usize {
+        self.slots.capacity()
     }
 
     pub const fn ready_jobs(&self) -> Records {
@@ -65,19 +68,18 @@ impl<H: JobHost> Jobs<H> {
             .checked_mul(size_of::<JobSlot>())
             .ok_or(Fault::Overflow)?;
         budget.charge(host, Resource::Fuel, count)?;
-        let (mut buffer, mut memory) = budget
-            .storage(host, count, || host.job_buffer(count))
-            .await?;
-        let slots = buffer.as_mut();
-        if let Some(previous) = &self.slots {
-            for (out, slot) in slots.iter_mut().zip(previous.as_ref()) {
-                memory.check(host)?;
-                *out = *slot;
-            }
+        let (buffer, mut memory) =
+            pin!(budget.storage(host, count, || host.job_buffer(count))).await?;
+        let mut replacement = Storage::accepted(buffer, count);
+        let slots = replacement.write()?;
+        for (out, slot) in slots.iter_mut().zip(self.slots.read()?) {
+            memory.check(host)?;
+            *out = *slot;
         }
         let free = initialize_free(host, &mut memory, slots, old)?;
+        memory.check(host)?;
         memory.release(Resource::MemoryBytes, old_bytes)?;
-        self.slots = Some(buffer);
+        self.slots = replacement;
         self.free = free;
         memory.keep();
         Ok(())
@@ -117,7 +119,10 @@ impl<H: JobHost> Jobs<H> {
         let count = usize::try_from(reactions.count).map_err(|_| Fault::Overflow)?;
         let mut quota = budget.reserve(host, Resource::Jobs, count)?;
         if count != 0 {
-            let slots = self.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
+            let slots = self.slots.write()?;
+            if slots.is_empty() {
+                return Err(Fault::InvalidState);
+            }
             quota.check(host)?;
             self.ready.append(slots, reactions)?;
         }
@@ -210,8 +215,7 @@ impl<H: JobHost> Jobs<H> {
         if requests.0.count == 0 {
             return Ok(None);
         }
-        let slots = self.slots.as_ref().ok_or(Fault::InvalidState)?.as_ref();
-        let slot = slots.get(index(requests.0.first)?).ok_or(Fault::Capacity)?;
+        let slot = self.slot(requests.0.first)?;
         let request = slot
             .payload
             .and_then(|v| v.request(owner))
@@ -231,6 +235,14 @@ impl<H: JobHost> Jobs<H> {
         Ok(request)
     }
 
+    fn slot(&self, id: u32) -> Result<&JobSlot, Fault<H::Error>> {
+        let slots = self.slots.read()?;
+        if slots.is_empty() {
+            return Err(Fault::InvalidState);
+        }
+        slots.get(index(id)?).ok_or(Fault::Capacity)
+    }
+
     fn take<T>(
         &mut self,
         host: &H,
@@ -240,7 +252,10 @@ impl<H: JobHost> Jobs<H> {
     ) -> Result<(T, List), Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         let head = list.first;
-        let slots = self.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
+        let slots = self.slots.write()?;
+        if slots.is_empty() {
+            return Err(Fault::InvalidState);
+        }
         let slot = slots.get_mut(index(head)?).ok_or(Fault::Capacity)?;
         let item = slot.payload.and_then(decode).ok_or(Fault::InvalidState)?;
         let rest = list.rest(slot.next).ok_or(Fault::InvalidState)?;
@@ -288,11 +303,10 @@ impl<H: JobHost> Jobs<H> {
         let mut memory = quota.reserve(host, Resource::MemoryBytes, 0)?;
         let mut jobs = Self::new();
         if capacity != 0 {
-            let mut slots = memory
-                .extend_storage(host, capacity, || host.job_buffer(capacity))
-                .await?;
-            jobs.free = initialize_free(host, &mut memory, slots.as_mut(), 0)?;
-            jobs.slots = Some(slots);
+            let buffer =
+                pin!(memory.extend_storage(host, capacity, || host.job_buffer(capacity))).await?;
+            jobs.slots = Storage::accepted(buffer, capacity);
+            jobs.free = initialize_free(host, &mut memory, jobs.slots.write()?, 0)?;
         }
         decode(
             input,
@@ -333,7 +347,7 @@ impl<H: JobHost> Jobs<H> {
         dormant: Option<&mut List>,
     ) -> Result<(), Fault<H::Error>> {
         let head = self.free.ok_or(Fault::Capacity)?;
-        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.slots.write()?;
         let pos = index(head)?;
         let free = slots.get(pos).ok_or(Fault::Capacity)?;
         if free.payload.is_some() {
@@ -803,8 +817,7 @@ impl Records {
         if self.0.count == 0 {
             return Ok(None);
         }
-        let slots = jobs.slots.as_ref().ok_or(Fault::InvalidState)?.as_ref();
-        let slot = slots.get(index(self.0.first)?).ok_or(Fault::Capacity)?;
+        let slot = jobs.slot(self.0.first)?;
         let job = slot
             .payload
             .and_then(Payload::job)

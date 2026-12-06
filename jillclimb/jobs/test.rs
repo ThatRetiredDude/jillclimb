@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::future::{Future, pending};
 use std::io;
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use jobs::{
@@ -17,6 +18,7 @@ use value::{ObjectId, Value};
 #[derive(Default)]
 struct Store {
     mode: Cell<Mode>,
+    shorten: Rc<Cell<bool>>,
     cancel: Cell<bool>,
 }
 
@@ -29,9 +31,9 @@ impl Host for Store {
 }
 
 impl JobHost for Store {
-    type JobBuffer = Vec<JobSlot>;
+    type JobBuffer = Slots;
 
-    async fn job_buffer(&self, slots: usize) -> io::Result<Vec<JobSlot>> {
+    async fn job_buffer(&self, slots: usize) -> io::Result<Slots> {
         let count = match self.mode.get() {
             Mode::Exact => slots,
             Mode::Short => slots - 1,
@@ -43,7 +45,29 @@ impl JobHost for Store {
                 slots
             }
         };
-        Ok(vec![JobSlot::default(); count])
+        Ok(Slots {
+            data: vec![JobSlot::default(); count],
+            shorten: Rc::clone(&self.shorten),
+        })
+    }
+}
+
+struct Slots {
+    data: Vec<JobSlot>,
+    shorten: Rc<Cell<bool>>,
+}
+
+impl AsRef<[JobSlot]> for Slots {
+    fn as_ref(&self) -> &[JobSlot] {
+        let length = self.data.len() - usize::from(self.shorten.get());
+        &self.data[..length]
+    }
+}
+
+impl AsMut<[JobSlot]> for Slots {
+    fn as_mut(&mut self) -> &mut [JobSlot] {
+        let length = self.data.len() - usize::from(self.shorten.get());
+        &mut self.data[..length]
     }
 }
 
@@ -506,5 +530,50 @@ fn requests_are_charged_while_dormant() {
             assert_eq!(requests, before);
             assert_eq!(jobs.ready(), 0);
         }
+    }
+}
+
+/// Even a missing slot beyond the queue head invalidates the view.
+/// A failed read or pop leaves the FIFO and its charges intact for retry.
+#[test]
+fn later_queue_capacity() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let owner = ObjectId::new(0);
+        let mut requests = Requests::EMPTY;
+        for i in 0..2 {
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            jobs.push_request(&host, &mut budget, owner, &mut requests, request(i))
+                .unwrap();
+        }
+        let before = requests;
+        let capacity = jobs.capacity();
+        host.shorten.set(true);
+        assert_eq!(jobs.capacity(), capacity);
+        assert!(matches!(
+            jobs.first_request(owner, requests),
+            Err(Fault::Capacity)
+        ));
+        assert!(matches!(
+            jobs.pop_request(&host, &mut budget, owner, &mut requests),
+            Err(Fault::Capacity)
+        ));
+        assert_eq!(requests, before);
+        assert_eq!(budget.used(Resource::Jobs), 2);
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            capacity * size_of::<JobSlot>()
+        );
+        host.shorten.set(false);
+        for i in 0..2 {
+            assert_eq!(
+                jobs.pop_request(&host, &mut budget, owner, &mut requests)
+                    .unwrap(),
+                request(i)
+            );
+        }
+        assert_eq!(budget.used(Resource::Jobs), 0);
     }
 }
