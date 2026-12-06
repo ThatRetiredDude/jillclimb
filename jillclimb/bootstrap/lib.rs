@@ -354,6 +354,9 @@ impl<'a, H: HeapHost> Installer<'a, H> {
                 .heap
                 .create_object(self.host, self.budget, kind, parent)?;
             self.heap.install_intrinsic(root, object)?;
+            if root == Intrinsic::RegExp {
+                self.heap.initialize_regexp(self.host, self.budget)?;
+            }
         }
         for &key in WellKnownSymbol::ALL {
             if self.heap.realm() == RealmId::PRIMARY {
@@ -624,6 +627,8 @@ impl Capacity {
     fn realm() -> Option<Self> {
         let mut c = Self::default();
         c.add(Intrinsic::ALL.len().checked_mul(2)?, 0)?;
+        // Match history follows the original RegExp constructor.
+        c.add(2, 0)?;
         c.add(6, "lengthnameprototypeconstructormessage".len())?;
         for field in IteratorField::RESULTS {
             c.add(1, field.units().len())?;

@@ -679,6 +679,84 @@ fn check_image(records: &[Record], units: &[u16], valid: bool) {
     assert_eq!(host.live.get(), 0);
 }
 
+/// History records must be attached to their realm's original constructor.
+/// Restore validates even unused ranges, forward string links and overrides.
+#[test]
+fn regexp_history_images() {
+    use intrinsic::RegExpMethod;
+    use regexp_record::{History, Subject};
+
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    let owner = u32::try_from(roots).unwrap();
+    let text = StringId::new(owner + 3);
+    let image = |history: History| {
+        let mut records = Vec::new();
+        for _ in 0..roots {
+            records.push(Record::Root(None));
+        }
+        records[Intrinsic::RegExp.index()] = Record::Root(Some(owner));
+        records.push(Record::Object {
+            kind: ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor)),
+            prototype: None,
+            extensible: true,
+        });
+        let (head, tail) = history.split();
+        records.push(Record::RegExpHead(head));
+        records.push(Record::RegExpTail(tail));
+        records.push(Record::String { end: 4 });
+        records
+    };
+    let units = [65, 0xd83d, 0xdc1b, 66];
+    let range = |i| match i {
+        0 => Some(1..3),
+        1 => Some(0..1),
+        9 => Some(3..4),
+        _ => None,
+    };
+    let mut good = History::matched::<()>(Subject::String(text), 9, range).unwrap();
+    good.set_input(text);
+    check_image(&image(good), &units, true);
+    check_image(&image(History::empty()), &units, true);
+    check_image(&image(History::invalid()), &units, true);
+    let mut disabled = History::invalid();
+    disabled.set_input(text);
+    check_image(&image(disabled), &units, true);
+    let mut invalid = good;
+    invalid.set_input(StringId::new(owner));
+    check_image(&image(invalid), &units, false);
+    let wrong = Subject::String(StringId::new(owner + 2));
+    check_image(
+        &image(History::matched::<()>(wrong, 9, range).unwrap()),
+        &units,
+        false,
+    );
+    for capture in [0, 1, 7, 9, 12] {
+        let invalid = History::matched::<()>(Subject::String(text), 12, |n| {
+            if n == capture { Some(4..5) } else { range(n) }
+        })
+        .unwrap();
+        check_image(&image(invalid), &units, false);
+    }
+    for index in [roots + 1, roots + 2] {
+        let mut records = image(History::empty());
+        records.remove(index);
+        check_image(&records, &units, false);
+    }
+    let mut records = image(good);
+    records[Intrinsic::RegExp.index()] = Record::Root(None);
+    check_image(&records, &units, false);
+    let mut records = image(good);
+    records[roots] = Record::Object {
+        kind: ObjectKind::Ordinary,
+        prototype: None,
+        extensible: true,
+    };
+    check_image(&records, &units, false);
+    let mut records = image(History::invalid());
+    records[roots + 2] = Record::RegExpTail(good.split().1);
+    check_image(&records, &units, false);
+}
+
 /// Private argument slots cannot be used as guest values. Each serialized
 /// link and handle must already exist when its node is restored.
 #[test]

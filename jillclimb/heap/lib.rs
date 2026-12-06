@@ -421,6 +421,8 @@ impl<H: HeapHost> Heap<H> {
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
             | Entry::Argument { .. }
+            | Entry::RegExpHead(_)
+            | Entry::RegExpTail(_)
             | Entry::DurationTail(_)
             | Entry::FinalizationCell { .. }
             | Entry::BoundArgument(_)
@@ -584,6 +586,8 @@ impl<H: HeapHost> Heap<H> {
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
             | Entry::Argument { .. }
+            | Entry::RegExpHead(_)
+            | Entry::RegExpTail(_)
             | Entry::DurationTail(_)
             | Entry::FinalizationCell { .. }
             | Entry::BoundArgument(_)
@@ -978,6 +982,47 @@ impl<H: HeapHost> Heap<H> {
             budget,
             Entry::Object(object),
         )?))
+    }
+
+    /// Called immediately after creating the current realm's original
+    /// constructor. Neither history slot can be named by guest code.
+    pub fn initialize_regexp(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<(), Fault<H::Error>> {
+        let ctor = self.intrinsic(Intrinsic::RegExp)?;
+        let next = ctor.index().checked_add(1).ok_or(Fault::Overflow)?;
+        if self.slot_count()? != next {
+            return Err(Fault::InvalidState);
+        }
+        budget.charge(host, Resource::Fuel, 2)?;
+        let mut batch = self.batch();
+        let (head, tail) = regexp_record::History::empty().split();
+        batch.push(host, budget, Entry::RegExpHead(head))?;
+        batch.push(host, budget, Entry::RegExpTail(tail))?;
+        batch.commit();
+        Ok(())
+    }
+
+    pub fn regexp_history(&self) -> Result<regexp_record::History, Fault<H::Error>> {
+        self.history_of(self.intrinsic(Intrinsic::RegExp)?)
+    }
+
+    fn history_of(&self, ctor: ObjectId) -> Result<regexp_record::History, Fault<H::Error>> {
+        let start = offset(ctor.index())?;
+        let Some(
+            [
+                HeapSlot(Entry::Object(_)),
+                HeapSlot(Entry::RegExpHead(head)),
+                HeapSlot(Entry::RegExpTail(tail)),
+                ..,
+            ],
+        ) = self.slots()?.get(start..)
+        else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(regexp_record::History::join(*head, *tail))
     }
 
     /// Reserve two slots before publication. Keeping the seven time fields
@@ -2785,6 +2830,8 @@ impl<H: HeapHost> Heap<H> {
                 },
                 Entry::Root(root) => Record::Root(root),
                 Entry::BoundArgument(value) => Record::BoundArgument(value),
+                Entry::RegExpHead(head) => Record::RegExpHead(head),
+                Entry::RegExpTail(tail) => Record::RegExpTail(tail),
                 Entry::DurationTail(fields) => Record::DurationTail(fields),
                 Entry::JointItem(item) => Record::JointItem(item),
                 Entry::String { end, .. } => Record::String { end },
@@ -3034,6 +3081,8 @@ impl<H: HeapHost> Heap<H> {
                     self.read_for_in_key(input, ForInId(owner), name, role)?
                 }
                 Record::Root(id) => Entry::Root(id),
+                Record::RegExpHead(head) => Entry::RegExpHead(head),
+                Record::RegExpTail(tail) => Entry::RegExpTail(tail),
                 Record::DurationTail(fields) => Entry::DurationTail(fields),
                 Record::String { end } => {
                     let start = self.cursor.units;
@@ -3177,6 +3226,26 @@ impl<H: HeapHost> Heap<H> {
             input.work(1)?;
             match slot.0 {
                 Entry::Root(Some(id)) => self.check_root(input, index, id)?,
+                Entry::RegExpHead(_) => {
+                    let owner = index.checked_sub(1).ok_or(SnapshotError::Invalid)?;
+                    let ctor = ObjectId::new(encode(owner)?);
+                    if self.intrinsic_in(self.realm_of(ctor)?, Intrinsic::RegExp)? != ctor {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    input.work(11)?;
+                    if !self
+                        .history_of(ctor)?
+                        .valid(|id| self.string(id).map(<[u16]>::len))?
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
+                Entry::RegExpTail(_) => {
+                    let before = index.checked_sub(1).ok_or(SnapshotError::Invalid)?;
+                    if !matches!(self.slot(encode(before)?)?, Entry::RegExpHead(_)) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
                 Entry::Object(object) => {
                     self.check_object(input, encode(index)?, object, external)?
                 }
@@ -3643,6 +3712,14 @@ impl<H: HeapHost> Heap<H> {
         }
         if let Some(name) = Intrinsic::ALL.get(index) {
             let object = self.object(ObjectId::new(id))?;
+            if *name == Intrinsic::RegExp {
+                if object.kind
+                    != ObjectKind::Builtin(Builtin::RegExp(intrinsic::RegExpMethod::Constructor))
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+                self.history_of(ObjectId::new(id))?;
+            }
             if *name == Intrinsic::ObjectPrototype && object.prototype.is_some() {
                 return Err(SnapshotError::Invalid);
             }
@@ -4971,6 +5048,106 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         Ok(())
     }
 
+    /// Atomically publish the optional match history, lastIndex write,
+    /// iterator transition and newly created results. Obtain every mutable
+    /// destination from a single checked host view before changing any slot.
+    pub fn commit_regexp(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        history: Option<&regexp_record::History>,
+        write: Option<(ObjectId, PropertyKey, Value)>,
+        done: Option<ObjectId>,
+    ) -> Result<(), Fault<H::Error>> {
+        let mut fields = 0..0;
+        if let Some(history) = history {
+            budget.charge(host, Resource::Fuel, 11)?;
+            if !history.valid(|id| self.heap.string(id).map(<[u16]>::len))? {
+                return Err(Fault::InvalidState);
+            }
+            let id = self.heap.intrinsic(Intrinsic::RegExp)?;
+            let index = offset(id.index())?;
+            self.heap.writable_from(index, self.floor)?;
+            let start = index.checked_add(1).ok_or(Fault::Overflow)?;
+            fields = start..start.checked_add(2).ok_or(Fault::Overflow)?;
+        }
+        let mut property = 0..0;
+        let data = if let Some((id, key, value)) = write {
+            let (index, descriptor) = self.data_write(host, budget, id, key, value)?;
+            self.heap.writable_from(offset(id.index())?, self.floor)?;
+            let index = offset(index)?;
+            self.heap.writable_from(index, self.floor)?;
+            property = index..index.checked_add(1).ok_or(Fault::Overflow)?;
+            Some((id, key, descriptor))
+        } else {
+            None
+        };
+        let mut iterator = 0..0;
+        if let Some(id) = done {
+            let index = offset(id.index())?;
+            self.heap.writable_from(index, self.floor)?;
+            iterator = index..index.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        budget.charge(host, Resource::Fuel, 1)?;
+        let slots = self.heap.slots.write();
+        budget.check(host)?;
+        let slots = slots?
+            .get_mut(..self.heap.cursor.slots)
+            .ok_or(Fault::Capacity)?;
+        let [fields, property, iterator] = slots
+            .get_disjoint_mut([fields, property, iterator])
+            .map_err(|_| Fault::InvalidState)?;
+        let fields = if let Some(history) = history {
+            let [
+                HeapSlot(Entry::RegExpHead(head)),
+                HeapSlot(Entry::RegExpTail(tail)),
+            ] = fields
+            else {
+                return Err(Fault::InvalidState);
+            };
+            Some((head, tail, history))
+        } else {
+            None
+        };
+        let property = if let Some((id, key, descriptor)) = data {
+            let [HeapSlot(Entry::Property(slot))] = property else {
+                return Err(Fault::InvalidState);
+            };
+            if slot.owner != id || slot.key != key || slot.parameter.is_some() {
+                return Err(Fault::InvalidState);
+            }
+            Some((slot, descriptor))
+        } else {
+            None
+        };
+        let done = if done.is_some() {
+            let [
+                HeapSlot(Entry::Object(Object {
+                    kind: ObjectKind::RegExpStringIterator { done, .. },
+                    ..
+                })),
+            ] = iterator
+            else {
+                return Err(Fault::InvalidState);
+            };
+            Some(done)
+        } else {
+            None
+        };
+        budget.check(host)?;
+        if let Some((head, tail, history)) = fields {
+            (*head, *tail) = history.split();
+        }
+        if let Some((slot, descriptor)) = property {
+            slot.descriptor = Some(descriptor);
+        }
+        if let Some(done) = done {
+            *done = true;
+        }
+        self.commit();
+        Ok(())
+    }
+
     fn data_write(
         &self,
         host: &H,
@@ -5376,6 +5553,8 @@ enum Entry {
         count: u32,
         item: Option<(ArgumentList, Value)>,
     },
+    RegExpHead(regexp_record::Head),
+    RegExpTail(regexp_record::Tail),
     DurationTail([f64; 7]),
     FinalizationCell {
         owner: ObjectId,

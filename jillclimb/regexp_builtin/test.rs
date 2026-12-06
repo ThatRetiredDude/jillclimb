@@ -47,6 +47,7 @@ impl Realm {
             )
             .unwrap();
         heap.install_intrinsic(Intrinsic::RegExp, ctor).unwrap();
+        heap.initialize_regexp(&host, &mut budget).unwrap();
         let array = heap
             .create_object(
                 &host,

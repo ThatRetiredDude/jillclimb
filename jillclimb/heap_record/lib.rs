@@ -33,6 +33,8 @@ const NAMED_LIST: u8 = 0x80;
 pub enum Record {
     Root(Option<u32>),
     BoundArgument(Value),
+    RegExpHead(regexp_record::Head),
+    RegExpTail(regexp_record::Tail),
     DurationTail([f64; 7]),
     FinalizationCell(ObjectId, weak_cell::Cell),
     JointItem(JointItem),
@@ -127,6 +129,14 @@ impl Record {
             Self::BoundArgument(value) => {
                 out.u8(7)?;
                 out.value(value)
+            }
+            Self::RegExpHead(head) => {
+                out.u8(104)?;
+                head.write(out)
+            }
+            Self::RegExpTail(tail) => {
+                out.u8(105)?;
+                tail.write(out)
             }
             Self::DurationTail(fields) => {
                 out.u8(20)?;
@@ -281,6 +291,8 @@ impl Record {
             }),
             0 => Ok(Self::Root(read_index(input)?)),
             7 => Ok(Self::BoundArgument(input.value()?)),
+            104 => Ok(Self::RegExpHead(regexp_record::Head::read(input)?)),
+            105 => Ok(Self::RegExpTail(regexp_record::Tail::read(input)?)),
             20 => Ok(Self::DurationTail(duration_fields(input)?)),
             25 => Ok(Self::FinalizationCell(
                 ObjectId::new(input.u32()?),
