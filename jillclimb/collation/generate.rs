@@ -150,6 +150,7 @@ impl Table {
                     .or_insert_with(|| weights.clone());
             }
         }
+        self.inherit_contexts(entries, &suppressed);
         // Emoji contractions can have incomplete prefixes. These edges
         // have no standalone mapping, and only arise at CCC-zero points.
         let mut missing = BTreeSet::new();
@@ -269,6 +270,39 @@ impl Table {
         }
     }
 
+    /// `FractionalUCA` gives middle dot a prefix mapping after L or l.
+    /// It also matches after a contraction consumes the L. Preserve that
+    /// contraction and append only the contextual suffix from allkeys.
+    fn inherit_contexts(
+        &self,
+        entries: &mut BTreeMap<Vec<u32>, Vec<Element>>,
+        suppressed: &BTreeSet<u32>,
+    ) {
+        let mut overlaps = Vec::new();
+        for (key, weights) in entries.iter() {
+            let &last = key.last().unwrap();
+            if key.len() < 2 || !matches!(last, 0x4c | 0x6c) || suppressed.contains(&last) {
+                continue;
+            }
+            for dot in [0xb7, 0x387] {
+                if suppressed.contains(&dot) {
+                    continue;
+                }
+                let prefix = &self.entries[&[last][..]];
+                let context = &self.entries[&[last, dot][..]];
+                let suffix = context.strip_prefix(prefix.as_slice()).unwrap();
+                let mut path = key.clone();
+                path.push(dot);
+                let mut combined = weights.clone();
+                combined.extend_from_slice(suffix);
+                overlaps.push((path, combined));
+            }
+        }
+        for (path, weights) in overlaps {
+            assert!(entries.insert(path, weights).is_none());
+        }
+    }
+
     fn insert(
         self,
         root: Tailoring,
@@ -313,7 +347,7 @@ impl Table {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Element {
     primary: Rank,
     secondary: Rank,

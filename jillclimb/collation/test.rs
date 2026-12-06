@@ -171,6 +171,21 @@ fn traditional() {
     check(settings, "Ch", "CH", Ordering::Equal);
     check(settings, "ll", "lz", Ordering::Greater);
     check(settings, "cH", "cz", Ordering::Less);
+    for end in ["ll", "Ll", "LL", "llll", "llLl"] {
+        for ignore_punctuation in [true, false] {
+            let dotted = format!("{end}·");
+            let base = Settings {
+                ignore_punctuation,
+                ..settings
+            };
+            check(base, end, &dotted, Ordering::Equal);
+            let accent = Settings {
+                sensitivity: Sensitivity::Accent,
+                ..base
+            };
+            check(accent, end, &dotted, Ordering::Less);
+        }
+    }
     settings.order = Order::new(Locale::Swedish, trad).unwrap();
     check(settings, "W", "v", Ordering::Equal);
     check(settings, "þ", "th", Ordering::Equal);

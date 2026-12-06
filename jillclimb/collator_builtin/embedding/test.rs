@@ -109,6 +109,8 @@ fn latin_collators() {
             new Intl.Locale('es').getCollations().join() === 'emoji,eor,trad' &&
             spanish.resolvedOptions().locale === 'es-u-co-trad' &&
             spanish.compare('ll','lz') > 0 && 'll'.localeCompare('lz','es') < 0 &&
+            'LL'.localeCompare('LL·','es-u-co-trad',{sensitivity:'base'}) === 0 &&
+            'll'.localeCompare('ll·','es-u-co-trad',{sensitivity:'accent',ignorePunctuation:true}) < 0 &&
             swedish.resolvedOptions().locale === 'sv' && swedish.compare('v','W') === 0 &&
             swedish.compare('ä','z') > 0 && 'ä'.localeCompare('z','fr') < 0 &&
             Intl.Collator(['it','tr']).resolvedOptions().locale === 'it' &&
