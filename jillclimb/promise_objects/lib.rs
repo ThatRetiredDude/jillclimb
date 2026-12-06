@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use jobs::{Callbacks, Capture, Function, JobHost, Jobs, Promise, Reactions, Resolver, Settlement};
@@ -148,6 +150,30 @@ where
     heap.set_kind(object, ObjectKind::Promise(promise))?;
     budget.check(host)?;
     Ok(pair)
+}
+
+/// Return a settled intrinsic promise for a synchronous disposal method.
+/// Its successful return value is discarded without looking up `then`.
+pub async fn completed<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    result: Result<(), Value>,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Err(reason) = result {
+        heap.check_value(reason)?;
+    }
+    let proto = heap.intrinsic(Intrinsic::PromisePrototype)?;
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
+    let mut batch = heap.batch();
+    let id = batch.create_object(host, budget, ObjectKind::Ordinary, Some(proto))?;
+    batch.set_kind(id, ObjectKind::Promise(Promise::completed(id, result)))?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(id)
 }
 
 /// Stage an intrinsic promise and callbacks in ten slots and ten code units.

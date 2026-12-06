@@ -1,4 +1,4 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//build:rust.bzl", "host_test", "interpreter_library")
 
 interpreter_library(
     name = "promise_objects",
@@ -10,6 +10,21 @@ interpreter_library(
         "//jillclimb/jobs",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "completed_test",
+    size = "small",
+    src = "completed_test.rs",
+    deps = [
+        ":promise_objects",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
+        "//jillclimb/jobs",
+        "//jillclimb/policy",
         "//jillclimb/value",
     ],
 )
