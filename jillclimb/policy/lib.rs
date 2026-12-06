@@ -162,14 +162,21 @@ impl Budget {
         self.used.get(resource)
     }
 
+    /// Inspect the first latched failure without modifying the meter.
+    pub const fn status<E>(&self) -> Result<(), Fault<E>> {
+        if let Some(stop) = self.stopped {
+            Err(stop.fault())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Latch cancellation and repeat the first terminal failure.
     pub fn check<H>(&mut self, host: &H) -> Result<(), Fault<H::Error>>
     where
         H: Host,
     {
-        if let Some(stop) = self.stopped {
-            return Err(stop.fault());
-        }
+        self.status()?;
         if host.cancelled() {
             return Err(self.stop(Stop::Cancelled));
         }
@@ -214,17 +221,14 @@ impl Budget {
             return Err(self.stop(Stop::InvalidState));
         }
         let previous = self.reserved.get(resource);
-        let Some(next) = previous.checked_add(amount) else {
-            return Err(self.stop(Stop::Overflow));
-        };
-        self.charge(host, resource, amount)?;
-        self.reserved.set(resource, next);
-        Ok(Reservation {
+        let mut guard = Reservation {
             budget: self,
             resource,
-            amount,
+            amount: 0,
             previous,
-        })
+        };
+        guard.grow(host, amount)?;
+        Ok(guard)
     }
 
     /// Return a live charge. Cleanup remains possible even after termination.
@@ -307,7 +311,7 @@ impl Budget {
     }
 }
 
-/// A reservation can only be refunded by dropping its guard. Nested guards
+/// A reservation can only be refunded through its guard. Nested guards
 /// release in reverse order and do not roll back charges for work performed.
 #[derive(Debug)]
 #[must_use]
@@ -319,9 +323,76 @@ pub struct Reservation<'a> {
 }
 
 impl Reservation<'_> {
+    /// Add a purpose-specific buffer to this memory reservation. On failure
+    /// or cancellation only the new request is rolled back.
+    pub async fn extend_storage<H, F, T, B>(
+        &mut self,
+        host: &H,
+        slots: usize,
+        start: impl FnOnce() -> F,
+    ) -> Result<B, Fault<H::Error>>
+    where
+        H: Host,
+        F: Future<Output = Result<B, H::Error>>,
+        B: AsRef<[T]> + AsMut<[T]>,
+    {
+        if self.resource != Resource::MemoryBytes {
+            return Err(self.budget.stop(Stop::InvalidState));
+        }
+        let (buffer, mut inner) = self.budget.storage(host, slots, start).await?;
+        let Some(total) = self.amount.checked_add(inner.amount) else {
+            return Err(inner.stop(Stop::Overflow));
+        };
+        // Transfer protection from the inner guard without refunding any bytes.
+        let protected = inner.reserved.get(self.resource);
+        inner.keep();
+        self.budget.reserved.set(self.resource, protected);
+        self.amount = total;
+        Ok(buffer)
+    }
+
+    /// Add units to this guard before requesting additional storage.
+    pub fn grow<H>(&mut self, host: &H, amount: usize) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let Some(next) = self.amount.checked_add(amount) else {
+            return Err(self.budget.stop(Stop::Overflow));
+        };
+        let Some(reserved) = self.previous.checked_add(next) else {
+            return Err(self.budget.stop(Stop::Overflow));
+        };
+        self.budget.charge(host, self.resource, amount)?;
+        self.budget.reserved.set(self.resource, reserved);
+        self.amount = next;
+        Ok(())
+    }
+
+    /// Return units after storage is freed. Works even on a stopped budget.
+    pub fn shrink<E>(&mut self, amount: usize) -> Result<(), Fault<E>> {
+        self.refund(amount).map_err(|stop| self.budget.stop(stop))
+    }
+
     /// Transfer the charge to the caller. Release it when storage is freed.
     pub fn keep(mut self) {
         self.amount = 0;
+    }
+
+    fn refund(&mut self, amount: usize) -> Result<(), Stop> {
+        let next = self.amount.checked_sub(amount).ok_or(Stop::InvalidState)?;
+        let reserved = self.previous.checked_add(next).ok_or(Stop::InvalidState)?;
+        let used = self
+            .budget
+            .used(self.resource)
+            .checked_sub(amount)
+            .ok_or(Stop::InvalidState)?;
+        if used < reserved {
+            return Err(Stop::InvalidState);
+        }
+        self.budget.reserved.set(self.resource, reserved);
+        self.budget.used.set(self.resource, used);
+        self.amount = next;
+        Ok(())
     }
 }
 
@@ -341,15 +412,10 @@ impl DerefMut for Reservation<'_> {
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.budget.reserved.set(self.resource, self.previous);
         // A protected reservation cannot be released through Budget. If
         // a caller replaced the entire meter, fail closed on underflow.
-        if let Some(next) = self.budget.used(self.resource).checked_sub(self.amount)
-            && next >= self.previous
-        {
-            self.budget.used.set(self.resource, next);
-        } else {
-            self.budget.stopped.get_or_insert(Stop::InvalidState);
+        if let Err(stop) = self.refund(self.amount) {
+            self.budget.stopped.get_or_insert(stop);
         }
     }
 }

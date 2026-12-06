@@ -284,3 +284,82 @@ fn cancel_during_storage() {
         }
     }
 }
+
+/// Growth counts the old and new buffers together. Failure leaves preexisting
+/// charges untouched, and an inner guard cannot release its parent's charge.
+#[test]
+fn resize_reservations() {
+    let host = TestHost(false);
+    let bytes = Resource::MemoryBytes;
+    let mut policy = Policy::permissive();
+    policy.set(bytes, Limit::Finite(12));
+    let mut budget = Budget::new(&policy);
+    {
+        let mut parent = budget.reserve(&host, bytes, 3).unwrap();
+        {
+            let mut child = parent.reserve(&host, bytes, 3).unwrap();
+            child.grow(&host, 6).unwrap();
+            assert_eq!(child.used(bytes), 12);
+            child.shrink::<Infallible>(3).unwrap();
+            assert_eq!(child.used(bytes), 9);
+            assert_eq!(child.grow(&host, 4), Err(Fault::Exhausted(bytes)));
+            assert_eq!(child.used(bytes), 9);
+            child.shrink::<Infallible>(5).unwrap();
+        }
+        assert_eq!(parent.used(bytes), 3);
+    }
+    assert_eq!(budget.used(bytes), 0);
+    assert_eq!(budget.check(&host), Err(Fault::Exhausted(bytes)));
+
+    let mut budget = Budget::new(&policy);
+    {
+        let mut parent = budget.reserve(&host, bytes, 3).unwrap();
+        let mut child = parent.reserve(&host, bytes, 1).unwrap();
+        assert_eq!(child.shrink::<Infallible>(2), Err(Fault::InvalidState));
+        assert_eq!(child.used(bytes), 4);
+    }
+    assert_eq!(budget.used(bytes), 0);
+    assert_eq!(budget.check(&host), Err(Fault::InvalidState));
+}
+
+/// A reservation can stage multiple arrays. Cancelling or refusing a later
+/// request cannot refund earlier arrays or release the parent reservation.
+#[test]
+fn staged_storage() {
+    let host = TestHost(false);
+    let bytes = Resource::MemoryBytes;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        {
+            let mut parent = budget.reserve(&host, bytes, 1).unwrap();
+            let (first, mut stage) =
+                finish(parent.storage(&host, 1, || ready(Ok([3_u32])))).unwrap();
+            assert_eq!(stage.used(bytes), 5);
+            {
+                let request =
+                    stage.extend_storage(&host, 2, pending::<Result<[u16; 2], Infallible>>);
+                assert!(
+                    pin!(request)
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            assert_eq!(
+                finish(stage.extend_storage(&host, 2, || ready(Ok([0_u16])))),
+                Err(Fault::Capacity)
+            );
+            assert_eq!(stage.used(bytes), 5);
+            assert_eq!(stage.used(Resource::HostOperations), 0);
+            let second = finish(stage.extend_storage(&host, 3, || ready(Ok([7_u16; 3])))).unwrap();
+            assert_eq!(first, [3]);
+            assert_eq!(second, [7; 3]);
+            assert_eq!(stage.used(bytes), 11);
+            stage.keep();
+            assert_eq!(parent.used(bytes), 11);
+        }
+        assert_eq!(budget.used(bytes), 10);
+        budget.release::<Infallible>(bytes, 10).unwrap();
+        budget.status::<Infallible>().unwrap();
+        assert_eq!(budget.used(bytes), 0);
+    }
+}
