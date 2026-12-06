@@ -680,6 +680,9 @@ impl<H: Runtime> State<H> {
                 &mut input,
                 &mut heap,
                 valid_bigint,
+                |input, heap, id| vm_forward::is_constructor_with(heap, &self.programs, id, || {
+                    input.work(1)
+                }),
             ))
             .await?;
             self.heap = Some(heap);

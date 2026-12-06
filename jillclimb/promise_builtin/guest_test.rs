@@ -307,3 +307,49 @@ fn finally_on_a_guest_receiver() {
     assert_eq!(result, Value::Boolean(true));
     assert!(!run(realm.run_next_job()).unwrap());
 }
+
+/// Finally captures a constructor from verified code and invokes the
+/// internal `PromiseResolve` even when that constructor has no resolve method.
+#[test]
+fn finally_uses_the_guest_species() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        let trace=0;
+        function C(executor) {
+            trace=trace*10+3;
+            executor(n=>{trace=trace*10+n}, e=>{throw e});
+            this.then=fn=>fn();
+        }
+        const obj={constructor:{}};
+        obj.constructor[Symbol.species]=C;
+        obj.cleanup=Promise.prototype.finally;
+        obj.then=f=>{trace=1; return f(7)};
+        const result=obj.cleanup(()=>{trace=trace*10+2; return 4});
+        trace===1234 && result===7;
+    "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// An arrow species causes a `TypeError` before accessing then, including
+/// when the cleanup argument is non-callable.
+#[test]
+fn arrow_species_is_not_a_constructor() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        let seen=0;
+        const obj={constructor:{}};
+        obj.constructor[Symbol.species]=()=>{seen=4};
+        obj.cleanup=Promise.prototype.finally;
+        obj.then=()=>{seen=8};
+        try { obj.cleanup(1); } catch(e) { seen=seen+1; }
+        seen;
+    "#,
+    );
+    assert_eq!(result, Value::Number(1.0));
+}

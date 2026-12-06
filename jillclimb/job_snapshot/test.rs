@@ -226,7 +226,11 @@ impl Instance {
                 &mut instance.budget,
                 &mut input,
                 &mut instance.heap,
-                |_| false
+                |_| false,
+                |input, heap, id| {
+                    input.work(1)?;
+                    Ok(matches!(heap.kind(id)?,ObjectKind::Builtin(b) if b.is_constructor()))
+                }
             ));
             let mut cx = Context::from_waker(Waker::noop());
             match request.as_mut().poll(&mut cx) {

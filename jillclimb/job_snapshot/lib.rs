@@ -79,6 +79,11 @@ pub async fn read_snapshot<H, R>(
     input: &mut Decoder<'_, H, R>,
     heap: &mut Heap<H>,
     valid_bigint: impl Fn(BigIntId) -> bool,
+    is_constructor: impl Fn(
+        &mut Decoder<'_, H, R>,
+        &Heap<H>,
+        ObjectId,
+    ) -> Result<bool, SnapshotError<H::Error, R::Error>>,
 ) -> Result<Jobs<H>, SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost + JobHost,
@@ -122,8 +127,8 @@ where
                         resolver.issued(source(heap, resolver.promise())?)
                     }
                     Function::Finally { ctor, callback, .. } => {
-                        // TODO(anp) Validate guest constructors against retained programs.
-                        matches!(heap.kind(ctor), Ok(ObjectKind::Builtin(b)) if b.is_constructor())
+                        heap.kind(ctor).is_ok_and(ObjectKind::is_callable)
+                            && is_constructor(input, heap, ctor)?
                             && heap.kind(callback).is_ok_and(ObjectKind::is_callable)
                     }
                     Function::Thunk(Settlement::Fulfilled(value) | Settlement::Rejected(value)) => {

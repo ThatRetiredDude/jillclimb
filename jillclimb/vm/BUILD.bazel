@@ -28,6 +28,7 @@ interpreter_library(
         "//jillclimb/value",
         "//jillclimb/vm_call",
         "//jillclimb/vm_flow",
+        "//jillclimb/vm_forward",
         "//jillclimb/vm_step",
     ],
 )

@@ -49,6 +49,7 @@ impl Instance {
             &mut self.jobs,
             method,
             input,
+            builtin_constructor,
         ))
         .unwrap()
     }
@@ -69,6 +70,7 @@ impl Instance {
             &mut self.jobs,
             function,
             input,
+            builtin_constructor,
         ))
         .unwrap()
     }
@@ -81,6 +83,7 @@ impl Instance {
             &mut self.jobs,
             next,
             result,
+            builtin_constructor,
         ))
         .unwrap()
     }
@@ -245,6 +248,17 @@ enum Transition {
     Dequeue,
 }
 
+fn builtin_constructor<H>(
+    _: &mut Budget,
+    heap: &Heap<H>,
+    id: ObjectId,
+) -> Result<bool, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(matches!(heap.kind(id)?,ObjectKind::Builtin(method) if method.is_constructor()))
+}
+
 fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
     let host = CancelAt(Rc::new(Cell::new(usize::MAX)));
     let mut budget = Budget::new(policy);
@@ -323,6 +337,7 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
             &mut queue,
             PromiseMethod::Then,
             input,
+            builtin_constructor,
         )),
         Transition::Settle | Transition::Claim | Transition::Adopt => ready(invoke(
             &host,
@@ -331,6 +346,7 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
             &mut queue,
             Function::Resolve(pair),
             input,
+            builtin_constructor,
         )),
     };
     if view == usize::MAX {
@@ -446,6 +462,7 @@ fn executor_throw_before_and_after_resolution() {
             &mut i.jobs,
             PromiseMethod::Constructor,
             input,
+            builtin_constructor,
         ))
         .unwrap();
         let Step::Call {

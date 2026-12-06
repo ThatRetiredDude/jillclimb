@@ -192,15 +192,20 @@ enum Key {
     Prototype,
 }
 
-struct Context<'a, H: HeapHost + JobHost> {
+struct Context<'a, H: HeapHost + JobHost, C> {
+    is_constructor: C,
     host: &'a H,
     budget: &'a mut Budget,
     heap: &'a mut Heap<H>,
     jobs: &'a mut Jobs<H>,
 }
 
-impl<H: HeapHost + JobHost> Context<'_, H> {
-    fn start(&self, method: PromiseMethod, call: Call<'_>) -> Result<Action, Fault<H::Error>> {
+impl<H, C> Context<'_, H, C>
+where
+    H: HeapHost + JobHost,
+    C: Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
+{
+    fn start(&mut self, method: PromiseMethod, call: Call<'_>) -> Result<Action, Fault<H::Error>> {
         if let Some(target) = call.new_target {
             if method != PromiseMethod::Constructor {
                 return Ok(Action::TYPE_ERROR);
@@ -295,7 +300,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
     }
 
     fn promise_resolve(
-        &self,
+        &mut self,
         ctor: ObjectId,
         value: Value,
         original: Option<Settlement>,
@@ -319,16 +324,11 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         )
     }
 
-    fn chain(&self, ctor: ObjectId, chain: Chain) -> Result<Action, Fault<H::Error>> {
+    fn chain(&mut self, ctor: ObjectId, chain: Chain) -> Result<Action, Fault<H::Error>> {
         match chain {
             Chain::Then(then) => self.capability(ctor, Purpose::Then(then)),
             Chain::Finally { source, handler } => {
-                let kind = self.heap.kind(ctor)?;
-                // TODO(anp) Query guest constructor metadata through the VM.
-                if matches!(kind, ObjectKind::Function { .. }) {
-                    return Err(Fault::Unsupported);
-                }
-                if !matches!(kind,ObjectKind::Builtin(b) if b.is_constructor()) {
+                if !(self.is_constructor)(self.budget, self.heap, ctor)? {
                     return Ok(Action::TYPE_ERROR);
                 }
                 let Some(callback) = self.callable(handler)? else {
@@ -343,15 +343,11 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         }
     }
 
-    fn capability(&self, ctor: ObjectId, purpose: Purpose) -> Result<Action, Fault<H::Error>> {
+    fn capability(&mut self, ctor: ObjectId, purpose: Purpose) -> Result<Action, Fault<H::Error>> {
         if ctor == self.heap.intrinsic(Intrinsic::Promise)? {
             return Ok(Action::Create(Create::Intrinsic(purpose)));
         }
-        let kind = self.heap.kind(ctor)?;
-        if !kind.is_callable()
-            || matches!(kind, ObjectKind::PromiseFunction(_))
-            || matches!(kind, ObjectKind::Builtin(method) if !method.is_constructor())
-        {
+        if !(self.is_constructor)(self.budget, self.heap, ctor)? {
             return Ok(Action::TYPE_ERROR);
         }
         Ok(Action::Create(Create::Custom(ctor, purpose)))
@@ -756,12 +752,14 @@ pub async fn call<H>(
     jobs: &mut Jobs<H>,
     method: PromiseMethod,
     call: Call<'_>,
+    is_constructor: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost + JobHost,
 {
     budget.check(host)?;
     let mut context = Context {
+        is_constructor,
         host,
         budget,
         heap,
@@ -779,6 +777,7 @@ pub async fn invoke<H>(
     jobs: &mut Jobs<H>,
     function: Function,
     call: Call<'_>,
+    is_constructor: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost + JobHost,
@@ -788,6 +787,7 @@ where
         return Ok(Step::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
     let mut context = Context {
+        is_constructor,
         host,
         budget,
         heap,
@@ -847,12 +847,14 @@ pub async fn resume<H>(
     jobs: &mut Jobs<H>,
     resume: Resume,
     result: Result<Value, Value>,
+    is_constructor: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost + JobHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
     let mut context = Context {
+        is_constructor,
         host,
         budget,
         heap,

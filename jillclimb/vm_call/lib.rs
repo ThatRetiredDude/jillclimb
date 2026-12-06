@@ -17,7 +17,7 @@ use functions::{Closure, Invocation};
 use heap::{Heap, ObjectKind};
 use intrinsic::{Builtin, FunctionMethod};
 use jobs::{JobHost, Jobs};
-use policy::{Fault, Resource};
+use policy::{Budget, Fault, Resource};
 use programs::{CodeId, ProgramHost, Programs};
 use value::{ObjectId, Value};
 
@@ -188,7 +188,8 @@ where
                 self.heap,
                 self.jobs,
                 method,
-                call
+                call,
+                constructor_check(self.host, self.programs)
             ))
             .await?
             .map_resume(Resume::Promise)
@@ -199,7 +200,8 @@ where
                 self.heap,
                 self.jobs,
                 function,
-                call
+                call,
+                constructor_check(self.host, self.programs)
             ))
             .await?
             .map_resume(Resume::Promise)
@@ -319,7 +321,8 @@ where
                 self.heap,
                 self.jobs,
                 next,
-                result
+                result,
+                constructor_check(self.host, self.programs)
             ))
             .await?
             .map_resume(Resume::Promise),
@@ -451,4 +454,14 @@ where
     };
     native.resume = Some(resume);
     Ok(Flow::Invoke(target, Input::Native(input)))
+}
+
+fn constructor_check<H>(
+    host: &H,
+    programs: &Programs<H>,
+) -> impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>
+where
+    H: BuiltinHost + ProgramHost,
+{
+    move |budget, heap, id| vm_forward::is_constructor(host, budget, heap, programs, id)
 }
