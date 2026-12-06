@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use enumerate::{next, start};
-use heap::{ForInId, Heap, ObjectKind};
+use std::collections::TryReserveError;
+
+use call::{BuiltinStep, CallStep};
+use enumerate::{Resume, next, start};
+use heap::{ForInId, Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
-use intrinsic::{Intrinsic, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, ReflectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Descriptor;
 use value::{ObjectId, PropertyKey, StringId, Value};
@@ -59,6 +62,148 @@ impl Realm {
 
     fn next(&mut self, iterator: Value) -> Value {
         ready(next(&Local, &mut self.budget, &mut self.heap, iterator)).unwrap()
+    }
+}
+
+struct Intercept {
+    r: Realm,
+    iterator: ForInId,
+    proxy: Value,
+    keys: Value,
+    first: Value,
+    second: Value,
+    hidden: Value,
+    visible: Value,
+}
+
+impl Intercept {
+    fn new(policy: &Policy) -> Self {
+        let mut r = Realm::new(policy);
+        let proto = r.object(None);
+        r.heap
+            .install_intrinsic(Intrinsic::ObjectPrototype, proto)
+            .unwrap();
+        r.heap
+            .install_intrinsic(Intrinsic::ArrayPrototype, proto)
+            .unwrap();
+        for method in [
+            ReflectMethod::OwnKeys,
+            ReflectMethod::GetOwnPropertyDescriptor,
+            ReflectMethod::GetPrototypeOf,
+        ] {
+            let builtin = Builtin::Reflect(method);
+            let id = r
+                .heap
+                .create_object(&Local, &mut r.budget, ObjectKind::Builtin(builtin), None)
+                .unwrap();
+            r.heap
+                .install_intrinsic(builtin.original().unwrap(), id)
+                .unwrap();
+        }
+        let target = r.object(None);
+        let first = Value::String(r.define(target, "hidden", false));
+        let second = Value::String(r.define(target, "visible", true));
+        let last = Value::String(r.define(target, "last", true));
+        let symbol = Value::Symbol(r.heap.create_symbol(&Local, &mut r.budget, None).unwrap());
+        let kind = ObjectKind::Proxy {
+            kind: ProxyKind::Object,
+            slots: Some(ProxySlots {
+                target,
+                handler: proto,
+            }),
+        };
+        let proxy = Value::Object(
+            r.heap
+                .create_object(&Local, &mut r.budget, kind, None)
+                .unwrap(),
+        );
+        let keys = Value::Object(
+            array_like::array_from_list(
+                &Local,
+                &mut r.budget,
+                &mut r.heap,
+                &[first, symbol, second, last],
+            )
+            .unwrap(),
+        );
+        let mut descriptor = |enumerable| {
+            let attributes = Descriptor {
+                enumerable,
+                ..Descriptor::data(Value::Undefined)
+            };
+            Value::Object(
+                descriptor_value::from_descriptor(&Local, &mut r.budget, &mut r.heap, attributes)
+                    .unwrap(),
+            )
+        };
+        let hidden = descriptor(false);
+        let visible = descriptor(true);
+        let Value::Object(id) = r.start(proxy) else {
+            panic!()
+        };
+        Self {
+            r,
+            iterator: ForInId(id.index()),
+            proxy,
+            keys,
+            first,
+            second,
+            hidden,
+            visible,
+        }
+    }
+
+    fn request(&self, step: CallStep<Resume>, method: ReflectMethod, args: &[Value]) -> Resume {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args: actual,
+            resume,
+        } = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(
+            self.r.heap.kind(callee).unwrap(),
+            ObjectKind::Builtin(Builtin::Reflect(method))
+        );
+        assert_eq!(receiver, Value::Undefined);
+        assert_eq!(actual.as_ref(), args);
+        resume
+    }
+
+    fn read(
+        &mut self,
+        state: Resume,
+        value: Value,
+    ) -> Result<CallStep<Resume>, Fault<TryReserveError>> {
+        ready(enumerate::resume(
+            &Local,
+            &mut self.r.budget,
+            &mut self.r.heap,
+            state,
+            Ok(value),
+        ))
+    }
+
+    fn pending(&mut self) -> Result<Resume, Fault<TryReserveError>> {
+        let step = ready(enumerate::begin(
+            &Local,
+            &mut self.r.budget,
+            &mut self.r.heap,
+            Value::Object(ObjectId::new(self.iterator.0)),
+        ))?;
+        let request = self.request(step, ReflectMethod::OwnKeys, &[self.proxy]);
+        let step = self.read(request, self.keys)?;
+        let method = ReflectMethod::GetOwnPropertyDescriptor;
+        let request = self.request(step, method, &[self.proxy, self.first]);
+        let step = self.read(request, self.hidden)?;
+        Ok(self.request(step, method, &[self.proxy, self.second]))
+    }
+
+    fn step(&mut self) -> Result<CallStep<Resume>, Fault<TryReserveError>> {
+        let request = self.pending()?;
+        self.read(request, self.visible)
     }
 }
 
@@ -216,4 +361,76 @@ fn atomicity_and_ownership() {
         ready(next(&Local, &mut r.budget, &mut r.heap, copy)),
         Err(Fault::InvalidState)
     );
+}
+
+/// A thrown value, malformed internal response or unpolled future
+/// releases stored shadows without advancing a persistent private link.
+#[test]
+fn dropped_shadows() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut p = Intercept::new(&policy);
+        let initial = p.r.heap.for_in(p.iterator).unwrap();
+        let before = p.r.budget.used(Resource::MemoryBytes);
+        let request = p.pending().unwrap();
+        assert!(p.r.budget.used(Resource::MemoryBytes) > before);
+        drop(enumerate::resume(
+            &Local,
+            &mut p.r.budget,
+            &mut p.r.heap,
+            request,
+            Ok(p.visible),
+        ));
+        assert_eq!(p.r.budget.used(Resource::MemoryBytes), before);
+        let request = p.pending().unwrap();
+        assert!(matches!(p.read(request, p.keys), Err(Fault::InvalidState)));
+        let request = p.pending().unwrap();
+        let step = ready(enumerate::resume(
+            &Local,
+            &mut p.r.budget,
+            &mut p.r.heap,
+            request,
+            Err(p.first),
+        ))
+        .unwrap();
+        assert!(matches!(step, CallStep::Complete(BuiltinStep::Throw(v)) if v == p.first));
+        assert!(!p.r.heap.has_work());
+        assert_eq!(p.r.heap.for_in(p.iterator).unwrap(), initial);
+        assert!(
+            matches!(p.step().unwrap(), CallStep::Complete(BuiltinStep::Return(v)) if v == p.second)
+        );
+    }
+}
+
+/// Every interrupted pre-yield operation is atomic, including shadow
+/// growth and copying the pending tail. The exact fuel boundary succeeds.
+#[test]
+fn intercepted_fuel_boundaries() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut sample = Intercept::new(&policy);
+        let start = sample.r.budget.used(Resource::Fuel);
+        sample.step().unwrap();
+        let end = sample.r.budget.used(Resource::Fuel);
+        for limit in start..=end {
+            let mut bounded = policy.clone();
+            bounded.set(Resource::Fuel, Limit::Finite(limit));
+            let mut p = Intercept::new(&bounded);
+            let initial = p.r.heap.for_in(p.iterator).unwrap();
+            let slots = p.r.heap.slot_count().unwrap();
+            let result = p.step();
+            assert!(!p.r.heap.has_work());
+            if limit == end {
+                assert!(
+                    matches!(result, Ok(CallStep::Complete(BuiltinStep::Return(v))) if v == p.second)
+                );
+                assert!(p.r.heap.for_in(p.iterator).unwrap().pending.is_some());
+            } else {
+                assert!(
+                    matches!(result, Err(Fault::Exhausted(Resource::Fuel))),
+                    "{result:?}"
+                );
+                assert_eq!(p.r.heap.for_in(p.iterator).unwrap(), initial);
+                assert_eq!(p.r.heap.slot_count().unwrap(), slots);
+            }
+        }
+    }
 }
