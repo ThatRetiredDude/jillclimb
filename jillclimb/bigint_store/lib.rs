@@ -113,20 +113,26 @@ impl<H: BigIntHost> BigInts<H> {
         signed: bool,
         stage: impl FnOnce(&mut Budget, BigIntId) -> Result<T, Fault<H::Error>>,
     ) -> Result<T, Fault<H::Error>> {
-        let negative = signed && bits >> 63 != 0;
-        let magnitude = if negative { bits.wrapping_neg() } else { bits };
-        let low = u32::try_from(magnitude & u64::from(u32::MAX)).map_err(|_| Fault::Overflow)?;
-        let high = u32::try_from(magnitude >> 32).map_err(|_| Fault::Overflow)?;
-        let pair = [low, high];
-        let limbs: &[u32] = if high != 0 {
-            &pair
-        } else if low != 0 {
-            core::slice::from_ref(&low)
+        let number = if signed {
+            i128::from(bits.cast_signed())
         } else {
-            &[]
+            i128::from(bits)
         };
-        let value = BigInt::new(negative, limbs).ok_or(Fault::InvalidState)?;
+        let mut limbs = [0; 4];
+        let value = BigInt::from_i128(number, &mut limbs);
         pin!(self.intern_with(host, budget, value, stage)).await
+    }
+
+    /// Intern an exact epoch nanosecond count or other signed integer.
+    pub async fn intern_i128(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        number: i128,
+    ) -> Result<BigIntId, Fault<H::Error>> {
+        let mut limbs = [0; 4];
+        let value = BigInt::from_i128(number, &mut limbs);
+        pin!(self.intern(host, budget, value)).await
     }
 
     /// Reserve a temporary output buffer. Only a completed, canonical

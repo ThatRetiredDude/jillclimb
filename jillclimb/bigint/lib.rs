@@ -38,6 +38,40 @@ impl<'a> BigInt<'a> {
         }
     }
 
+    /// Borrow the canonical signed magnitude of a bounded integer.
+    pub fn from_i128(number: i128, words: &'a mut [u32; 4]) -> Self {
+        let bytes = number.unsigned_abs().to_le_bytes();
+        for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
+        }
+        let mut limbs = words.as_slice();
+        while let Some((0, tail)) = limbs.split_last() {
+            limbs = tail;
+        }
+        Self {
+            negative: number < 0,
+            limbs,
+        }
+    }
+
+    /// Return the exact value when it fits in a signed 128-bit integer.
+    pub fn as_i128(self) -> Option<i128> {
+        if self.limbs.len() > 4 {
+            return None;
+        }
+        let mut result = 0i128;
+        for &word in self.limbs.iter().rev() {
+            let prefix = result.checked_mul(1 << 32)?;
+            let digit = i128::from(word);
+            result = if self.negative {
+                prefix.checked_sub(digit)?
+            } else {
+                prefix.checked_add(digit)?
+            };
+        }
+        Some(result)
+    }
+
     /// Canonicalize the initialized portion of a calculation's output.
     pub fn finish<E>(
         negative: bool,

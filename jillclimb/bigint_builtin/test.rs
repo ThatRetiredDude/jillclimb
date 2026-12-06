@@ -675,3 +675,41 @@ fn exhausted_resume() {
     assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
     assert!(!r.integers.contains(BigIntId::new(1)));
 }
+
+/// Exact primitive conversion distinguishes type, syntax and range
+/// failures and requires no scratch space or extra identities.
+#[test]
+fn bounded_integers() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::new();
+        r.budget = Budget::new(&policy);
+        let min = finish(r.integers.intern_i128(&r.host, &mut r.budget, i128::MIN)).unwrap();
+        let text = r.text("-170141183460469231731687303715884105728");
+        assert_eq!(r.integer(text), Value::BigInt(min));
+        let wider = r.text("0x80000000000000000000000000000000");
+        let integer = r.integer(wider);
+        let bad = r.text("9999999999999999999999999999999999999999999.");
+        let zero = r.text(" -000 ");
+        r.host.delay.set(1);
+        let before = r.budget.used(Resource::MemoryBytes);
+        for (input, want) in [
+            (Value::BigInt(min), Ok(i128::MIN)),
+            (text, Ok(i128::MIN)),
+            (integer, Err(ErrorKind::Range)),
+            (wider, Err(ErrorKind::Range)),
+            (zero, Ok(0)),
+            (bad, Err(ErrorKind::Syntax)),
+            (Value::Boolean(true), Ok(1)),
+            (Value::Number(1.0), Err(ErrorKind::Type)),
+            (Value::Null, Err(ErrorKind::Type)),
+        ] {
+            assert_eq!(
+                bigint_builtin::to_i128(&r.host, &mut r.budget, &r.heap, &r.integers, input),
+                Ok(want)
+            );
+        }
+        assert_eq!(r.host.delay.get(), 1);
+        assert_eq!(r.budget.used(Resource::MemoryBytes), before);
+        assert!(!r.integers.contains(BigIntId::new(3)));
+    }
+}

@@ -210,26 +210,73 @@ pub fn to_biguint64<H>(
 where
     H: HeapHost + BigIntHost,
 {
+    fixed(
+        host,
+        budget,
+        heap,
+        primitive,
+        |id| Ok(Some(integers.bits64(id)?)),
+        |units, budget| {
+            let n =
+                bigint_convert::parse_u64(units, &mut || budget.charge(host, Resource::Fuel, 1))?;
+            Ok(Some(n))
+        },
+    )
+}
+
+/// Exact primitive `ToBigInt` for APIs whose entire valid domain fits
+/// in i128. Callers check their domain after conversion and must
+/// complete any object conversion with number hint first.
+pub fn to_i128<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    integers: &BigInts<H>,
+    primitive: Value,
+) -> Result<Result<i128, ErrorKind>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    fixed(
+        host,
+        budget,
+        heap,
+        primitive,
+        |id| Ok(integers.get(id)?.as_i128()),
+        |units, budget| {
+            bigint_convert::parse_i128(units, &mut || budget.charge(host, Resource::Fuel, 1))
+        },
+    )
+}
+
+fn fixed<H, T>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    primitive: Value,
+    integer: impl FnOnce(BigIntId) -> Result<Option<T>, Fault<H::Error>>,
+    text: impl FnOnce(&[u16], &mut Budget) -> Result<Option<T>, bigint::Error<Fault<H::Error>>>,
+) -> Result<Result<T, ErrorKind>, Fault<H::Error>>
+where
+    H: HeapHost,
+    T: From<bool>,
+{
     budget.charge(host, Resource::Fuel, 1)?;
-    let bits = match primitive {
+    let n = match primitive {
         Value::Undefined | Value::Null | Value::Number(_) | Value::Symbol(_) => {
             return Ok(Err(ErrorKind::Type));
         }
-        Value::Boolean(value) => u64::from(value),
-        Value::BigInt(id) => integers.bits64(id)?,
-        Value::String(id) => {
-            match bigint_convert::parse_u64(heap.string(id)?, &mut || {
-                budget.charge(host, Resource::Fuel, 1)
-            }) {
-                Ok(bits) => bits,
-                Err(bigint::Error::InvalidSyntax) => return Ok(Err(ErrorKind::Syntax)),
-                Err(bigint::Error::Interrupted(cause)) => return Err(cause),
-                Err(_) => return Err(Fault::InvalidState),
-            }
-        }
+        Value::Boolean(value) => Some(T::from(value)),
+        Value::BigInt(id) => integer(id)?,
+        Value::String(id) => match text(heap.string(id)?, budget) {
+            Ok(n) => n,
+            Err(bigint::Error::InvalidSyntax) => return Ok(Err(ErrorKind::Syntax)),
+            Err(bigint::Error::Interrupted(cause)) => return Err(cause),
+            Err(_) => return Err(Fault::InvalidState),
+        },
         Value::Object(_) => return Err(Fault::Unsupported),
     };
-    Ok(Ok(bits))
+    Ok(n.ok_or(ErrorKind::Range))
 }
 
 /// The primitive part of `ToBigInt` for integer widths and typed storage.

@@ -295,6 +295,35 @@ pub fn parse_u64<E>(
     })
 }
 
+/// Parse the exact integer without storage. An out-of-range value
+/// returns `None` only after checking all remaining digits for syntax.
+pub fn parse_i128<E>(
+    input: &[u16],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Option<i128>, Error<E>> {
+    let Some(digits) = StringDigits::new(input, tick)? else {
+        return Ok(Some(0));
+    };
+    let mut result = Some(0i128);
+    for &unit in digits.body {
+        tick().map_err(Error::Interrupted)?;
+        let n = i128::from(digit(unit, digits.radix).ok_or(Error::InvalidSyntax)?);
+        if let Some(previous) = result {
+            // Accumulate signed prefixes so the minimum also fits.
+            let Some(prefix) = previous.checked_mul(i128::from(digits.radix)) else {
+                result = None;
+                continue;
+            };
+            result = if digits.negative {
+                prefix.checked_sub(n)
+            } else {
+                prefix.checked_add(n)
+            };
+        }
+    }
+    Ok(result)
+}
+
 /// Convert a complete numeric token, including its trailing `n`. The sign
 /// in source is a separate unary operator.
 pub fn literal<'a, T, E>(

@@ -435,3 +435,68 @@ fn text_failures() {
     );
     assert_eq!(parse_capacity(usize::MAX), (usize::MAX >> 3) + 1);
 }
+
+/// Bounded integer conversion covers both signed endpoints, consumes the
+/// complete grammar and never mistakes malformed text for overflow.
+#[test]
+fn exact_signed_words() {
+    let mut words = [u32::MAX; 4];
+    let mut seed = 0xc3a9_2e7e_fb69_88b4_78af_ccde_9402_221f_u128;
+    for i in 0..256 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 29;
+        let n = match i {
+            0 => i128::MIN,
+            1 => i128::MAX,
+            2 => 0,
+            3 => 1,
+            4 => -1,
+            5 => i128::from(u64::MAX),
+            _ => seed.cast_signed(),
+        };
+        let value = BigInt::from_i128(n, &mut words);
+        assert_eq!(value.as_i128(), Some(n));
+        assert_eq!(value.negative(), n < 0);
+        assert_ne!(value.limbs().last(), Some(&0));
+        let decimal = utf16(&n.to_string());
+        assert_eq!(
+            bigint_convert::parse_i128(&decimal, &mut unlimited()),
+            Ok(Some(n))
+        );
+        for digits in [
+            format!("0x{:x}", n.unsigned_abs()),
+            format!("0o{:o}", n.unsigned_abs()),
+            format!("0B{:b}", n.unsigned_abs()),
+        ] {
+            assert_eq!(
+                bigint_convert::parse_i128(&utf16(&digits), &mut unlimited()),
+                Ok(n.checked_abs())
+            );
+        }
+    }
+    for text in [
+        "170141183460469231731687303715884105728",
+        "-170141183460469231731687303715884105729",
+        "0x100000000000000000000000000000000",
+    ] {
+        let input = utf16(text);
+        assert_eq!(
+            bigint_convert::parse_i128(&input, &mut unlimited()),
+            Ok(None)
+        );
+        let mut storage = vec![0; parse_capacity(input.len())];
+        assert_eq!(
+            parse(&input, &mut storage, &mut unlimited())
+                .unwrap()
+                .as_i128(),
+            None
+        );
+        let mut bad = input;
+        bad.push(0xd800);
+        assert_eq!(
+            bigint_convert::parse_i128(&bad, &mut unlimited()),
+            Err(Error::InvalidSyntax)
+        );
+    }
+}
