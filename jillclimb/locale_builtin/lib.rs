@@ -13,7 +13,6 @@ use intrinsic::{Intrinsic, LocaleMethod};
 use language_tag::{Keyword, LanguageTag};
 use locale_options::Settings;
 use policy::{Budget, Fault, Host, Resource};
-use primitive::Hint;
 use value::{ObjectId, StringId, Value};
 
 const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -23,7 +22,7 @@ const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 #[derive(Debug, Clone, Copy)]
 pub struct Resume {
     stage: Stage,
-    conversion: Option<primitive::Resume>,
+    conversion: Option<text_primitive::Resume>,
 }
 
 impl Resume {
@@ -89,10 +88,11 @@ where
         loop {
             self.budget.charge(self.host, Resource::Fuel, 1)?;
             let converted = waiting.conversion.is_some()
-                || matches!(value, Value::Object(_)) && waiting.stage.needs_string();
+                || matches!(value, Value::Object(_) | Value::BigInt(_))
+                    && waiting.stage.needs_string();
             if converted {
                 let step = if let Some(inner) = waiting.conversion.take() {
-                    pin!(primitive::resume(
+                    pin!(text_primitive::resume(
                         self.host,
                         self.budget,
                         self.heap,
@@ -101,12 +101,11 @@ where
                     ))
                     .await?
                 } else {
-                    pin!(primitive::begin(
+                    pin!(text_primitive::begin(
                         self.host,
                         self.budget,
                         self.heap,
                         value,
-                        Hint::String
                     ))
                     .await?
                 };

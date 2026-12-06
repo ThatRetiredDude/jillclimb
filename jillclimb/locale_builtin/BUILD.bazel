@@ -14,7 +14,7 @@ interpreter_library(
         "//jillclimb/language_tag",
         "//jillclimb/locale_options",
         "//jillclimb/policy",
-        "//jillclimb/primitive",
+        "//jillclimb/text_primitive",
         "//jillclimb/to_object",
         "//jillclimb/value",
     ],

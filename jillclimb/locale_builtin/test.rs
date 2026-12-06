@@ -546,3 +546,33 @@ fn exposed_primitive() {
     let id = object(done(f.resume(state, Ok(Value::Undefined))));
     f.assert_text(id, LocaleMethod::ToString, "zh-TW");
 }
+
+/// An integer option uses the retained decimal formatter without reading
+/// a guest override. Numeric only needs truthiness.
+#[test]
+fn integer_options() {
+    let mut f = Fixture::new(&Policy::default());
+    let proto = f.heap.intrinsic(Intrinsic::BigIntPrototype).unwrap();
+    let formatter = f.heap.intrinsic(Intrinsic::BigIntToString).unwrap();
+    f.getter(proto, "toString");
+    let tag = f.text("en");
+    let options = f.object(None);
+    let value = Value::BigInt(value::BigIntId::new(1));
+    f.define(options, "firstDayOfWeek", Partial::value(value));
+    f.define(options, "numeric", Partial::value(value));
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = f.make(tag, Value::Object(options))
+    else {
+        panic!("expected integer conversion")
+    };
+    assert_eq!(callee, formatter);
+    assert_eq!(receiver, value);
+    assert!(args.as_ref().is_empty());
+    let decimal = f.text("5");
+    let id = object(done(f.resume(resume, Ok(decimal))));
+    f.assert_text(id, LocaleMethod::ToString, "en-u-fw-fri-kn");
+}
