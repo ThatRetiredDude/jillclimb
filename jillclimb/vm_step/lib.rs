@@ -70,7 +70,6 @@ impl<'a> Action<'a> {
             | Instruction::StartList { .. }
             | Instruction::AppendList { .. }
             | Instruction::CallList { .. }
-            | Instruction::DisposeResult { .. }
             | Instruction::CallEval { .. }
             | Instruction::Await { .. }
             | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
@@ -166,6 +165,7 @@ impl<'a> Action<'a> {
             Instruction::IteratorKey { .. }
             | Instruction::AsyncIteratorKey { .. }
             | Instruction::DisposeKey { .. }
+            | Instruction::DisposeResult { .. }
             | Instruction::RequireCallable { .. }
             | Instruction::RequireObject { .. }
             | Instruction::SuppressedError { .. } => {
@@ -255,6 +255,13 @@ impl<'a> Action<'a> {
         } = instruction
         {
             HeapAction::SuppressedError(dst, read(slots, error)?, read(slots, suppressed)?)
+        } else if let Instruction::DisposeResult { dst, rejected } = instruction {
+            let result = if rejected {
+                Err(read(slots, dst)?)
+            } else {
+                Ok(())
+            };
+            HeapAction::DisposeResult(dst, result)
         } else if let Instruction::IteratorKey { dst } = instruction {
             HeapAction::Symbol(dst, WellKnownSymbol::Iterator)
         } else if let Instruction::AsyncIteratorKey { dst } = instruction {
@@ -358,6 +365,7 @@ pub enum HeapAction<'a> {
     ForInStart(Register, Value),
     ForInNext(Register, Value),
     Symbol(Register, WellKnownSymbol),
+    DisposeResult(Register, Result<(), Value>),
     SuppressedError(Register, Value, Value),
     SetPrototype(Value, Value),
 }
@@ -437,6 +445,13 @@ impl HeapAction<'_> {
                 Step::Write(dst, key)
             }
             Self::Symbol(dst, key) => Step::Write(dst, Value::Symbol(heap.well_known(key)?)),
+            Self::DisposeResult(dst, result) => {
+                if let Err(Value::BigInt(id)) = result {
+                    integers.get(id)?;
+                }
+                let id = pin!(promise_objects::completed(host, budget, heap, result)).await?;
+                Step::Write(dst, Value::Object(id))
+            }
             Self::SuppressedError(dst, error, suppressed) => {
                 let id = pin!(error_object::suppressed(
                     host, budget, heap, error, suppressed
