@@ -757,3 +757,80 @@ fn suspended_site_verification_is_transactional() {
         }
     }
 }
+
+/// When context verification runs, only earlier windows are live and
+/// temporary verification storage counts against the same memory ceiling.
+#[test]
+fn verification_uses_original_budget_and_links_only_to_prior_entries() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (source, checkpoint) = two_frames(&policy);
+        let retained = checkpoint.budget().used(Resource::MemoryBytes);
+        // The second window holds two values. Three scratch slots peak
+        // one value above the final retained size.
+        let peak = retained + size_of::<Value>();
+        for limit in [peak - 1, peak, peak + 1] {
+            for reject_last in [false, true] {
+                let host = Storage::default();
+                let mut ceiling = policy.clone();
+                ceiling.set(Resource::MemoryBytes, Limit::Finite(limit));
+                let mut tape = source.clone();
+                let (mut input, mut budget) =
+                    Decoder::new(&host, &mut tape, &checkpoint, &ceiling, 1).unwrap();
+                let outcome = run(Suspensions::read_linked_snapshot(
+                    &host,
+                    &mut budget,
+                    &mut input,
+                    async |budget, input, owner, _| {
+                        let missing = if owner == FIRST { 4 } else { 2 };
+                        assert_eq!(budget.used(Resource::Frames), 2);
+                        assert_eq!(
+                            budget.used(Resource::MemoryBytes),
+                            retained - missing * size_of::<Value>()
+                        );
+                        let (scratch, reservation) =
+                            pin!(budget.storage(&host, 3, || host.registers(3))).await?;
+                        drop(scratch);
+                        drop(reservation);
+                        input.u32()
+                    },
+                    |_, prefix, saved| {
+                        if saved.owner == FIRST {
+                            assert!(prefix.is_empty());
+                            assert!(matches!(prefix.entry(0), Err(Fault::InvalidState)));
+                        } else {
+                            assert_eq!(prefix.len(), 1);
+                            let previous = prefix.entry(0)?;
+                            assert_eq!(previous.owner, FIRST);
+                            assert_eq!(previous.registers, image(FIRST).registers);
+                            assert!(matches!(prefix.entry(1), Err(Fault::InvalidState)));
+                            if reject_last {
+                                return Err(SnapshotError::Invalid);
+                            }
+                        }
+                        Ok(())
+                    },
+                ));
+                if limit < peak {
+                    assert!(matches!(
+                        outcome,
+                        Err(SnapshotError::Fault(Fault::Exhausted(
+                            Resource::MemoryBytes
+                        )))
+                    ));
+                } else if reject_last {
+                    assert!(matches!(outcome, Err(SnapshotError::Invalid)));
+                } else {
+                    let mut parked = outcome.unwrap();
+                    input.finish().unwrap();
+                    assert_eq!(packet(&host, &budget, &parked).0.0, source.0);
+                    parked.discard(&host, &mut budget, FIRST).unwrap();
+                    parked.discard(&host, &mut budget, SECOND).unwrap();
+                }
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+                assert_eq!(budget.used(Resource::Frames), 0);
+                assert_eq!(host.state.live.get(), 0);
+            }
+        }
+    }
+}
