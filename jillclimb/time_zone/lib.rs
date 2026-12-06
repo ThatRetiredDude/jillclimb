@@ -16,11 +16,13 @@ impl Zone {
     /// changes. Snapshots must save this revision with the token.
     pub const VERSION: u32 = 1;
     pub const UTC: Self = TABLES.utc;
+    /// Maximum length of any available identifier in ASCII or UTF-16 units.
+    pub const WIDTH: usize = TABLES.width;
 
     /// ASCII-case-insensitive lookup, with a bound derived from tzdb.
     /// Numeric offsets are separate from named time zone identifiers.
     pub fn parse(input: &[u16]) -> Option<Self> {
-        if input.is_empty() || input.len() > TABLES.width {
+        if input.is_empty() || input.len() > Self::WIDTH {
             return None;
         }
         let fold =
