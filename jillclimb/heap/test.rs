@@ -394,6 +394,65 @@ fn proxy_snapshot_links() {
     }
 }
 
+/// A private field stamped on a proxy belongs to the proxy even after
+/// revocation. Public property invariants do not exclude this private slot.
+#[test]
+fn proxy_private_field() {
+    let policy = Policy::default();
+    let host = Provider::default();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 4, 0)).unwrap();
+    let target = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let proxy = heap
+        .create_object(
+            &host,
+            &mut budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: Some(ProxySlots {
+                    target,
+                    handler: target,
+                }),
+            },
+            None,
+        )
+        .unwrap();
+    let revoker = heap
+        .create_object(
+            &host,
+            &mut budget,
+            ObjectKind::ProxyRevoker(Some(proxy)),
+            None,
+        )
+        .unwrap();
+    let name = value::PrivateId::new(1).unwrap();
+    let field = heap::PrivateElement::Field(Value::Object(proxy));
+    assert!(
+        heap.add_private(&host, &mut budget, proxy, name, field)
+            .unwrap()
+    );
+    heap.revoke_proxy(&host, &mut budget, revoker).unwrap();
+    let (mut records, checkpoint) = Packet::capture(&host, &budget, &heap);
+    let (mut input, mut resumed) =
+        Decoder::new(&host, &mut records, &checkpoint, &policy, 1).unwrap();
+    let staged = finish(Heap::stage_snapshot(
+        &host,
+        &mut resumed,
+        &mut input,
+        |kind| matches!(kind, ObjectKind::Proxy { .. }),
+    ))
+    .unwrap();
+    input.finish().unwrap();
+    assert_eq!(staged.private(&host, &mut resumed, target, name), Ok(None));
+    assert_eq!(
+        staged.private(&host, &mut resumed, proxy, name),
+        Ok(Some(field))
+    );
+}
+
 /// Object identities, deleted properties, registry symbols and future
 /// growth costs survive restore. Spare host capacity is never disclosed.
 #[test]

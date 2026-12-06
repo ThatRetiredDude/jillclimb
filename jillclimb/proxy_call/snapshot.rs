@@ -274,3 +274,50 @@ fn malformed_links() {
         .unwrap();
     }
 }
+
+/// A target can store its own proxy in a private field. The proxy itself
+/// never acquires that brand, and private reads invoke no public traps.
+#[test]
+fn private_brand_and_alias() {
+    let policy = Policy::default();
+    let script = |s: &str| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(
+        r#"
+        class C {
+            #slot;
+            set(x) { this.#slot = x; }
+            static read(obj) { return obj.#slot; }
+            static has(obj) { return #slot in obj; }
+        }
+        const target = new C();
+        const pair = Proxy.revocable(target, { has() { throw 1; }, get() { throw 2; } });
+        target.set(pair.proxy);
+        "#,
+    );
+    let check = script(
+        r#"
+        const alias = C.read(target);
+        if (alias !== pair.proxy || C.has(alias)) throw 3;
+        try { C.read(alias); throw 4; }
+        catch (e) { if (!(e instanceof TypeError)) throw 5; }
+        pair.revoke();
+        C.has(target) && !C.has(alias) && C.read(target) === alias;
+        "#,
+    );
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let original = Realm::new(&Local, &policy);
+        run(original.execute(&setup)).unwrap();
+        let mut output = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut output).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        for realm in [&original, &restored] {
+            assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+        }
+    }
+}
