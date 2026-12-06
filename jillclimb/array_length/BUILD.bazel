@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/length",
+        "//jillclimb/object_receiver",
         "//jillclimb/policy",
         "//jillclimb/primitive",
         "//jillclimb/value",

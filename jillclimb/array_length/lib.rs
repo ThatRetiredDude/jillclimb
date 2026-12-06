@@ -8,6 +8,7 @@ use access::Get;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use length::Length;
+use object_receiver::Receiver;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
 use value::{ObjectId, Value};
@@ -32,11 +33,25 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    let got = access::named(host, budget, heap, object, &b"length".map(u16::from))?;
-    match got {
+    pin!(of(host, budget, heap, &mut Receiver::from(object))).await
+}
+
+/// Read the length of a list whose boxed identity may become observable.
+pub async fn of<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: &mut Receiver,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let name = b"length".map(u16::from);
+    let got = pin!(receiver.lookup(host, budget, heap, &name)).await?;
+    match got.unwrap_or(Get::Value(Value::Undefined)) {
         Get::Getter(callee) => Ok(Step::Invoke(CallStep::Call {
             callee,
-            receiver: Value::Object(object),
+            receiver: receiver.value(),
             args: Arguments::None,
             resume: Resume(None),
         })),
