@@ -62,6 +62,7 @@ impl<H: HeapHost> Heap<H> {
             units: None,
             cursor: Cursor {
                 slots: 0,
+                replacements: 0,
                 units: 0,
                 last_string: None,
             },
@@ -217,6 +218,16 @@ impl<H: HeapHost> Heap<H> {
         Ok(&mut all.get_mut(index).ok_or(Fault::Capacity)?.0)
     }
 
+    /// The high end of the buffer may hold unpublished global replacements.
+    fn available_slots(&mut self) -> Result<&mut [HeapSlot], Fault<H::Error>> {
+        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let end = slots
+            .len()
+            .checked_sub(self.cursor.replacements)
+            .ok_or(Fault::Capacity)?;
+        slots.get_mut(..end).ok_or(Fault::Capacity)
+    }
+
     fn push(
         &mut self,
         host: &H,
@@ -226,8 +237,10 @@ impl<H: HeapHost> Heap<H> {
         let index = self.cursor.slots;
         let id = encode(index)?;
         let next = index.checked_add(1).ok_or(Fault::Overflow)?;
-        let all = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
-        let slot = all.get_mut(index).ok_or(Fault::Capacity)?;
+        let slot = self
+            .available_slots()?
+            .get_mut(index)
+            .ok_or(Fault::Capacity)?;
         budget.check(host)?;
         slot.0 = entry;
         self.cursor.slots = next;
@@ -860,7 +873,7 @@ impl<H: HeapHost> Heap<H> {
         let index = self.cursor.slots;
         object.last = Some(encode(index)?);
         let next = index.checked_add(1).ok_or(Fault::Overflow)?;
-        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.available_slots()?;
         let [obj, prop] = slots
             .get_disjoint_mut([offset(id.index())?, index])
             .map_err(|_| Fault::Capacity)?;
@@ -1066,7 +1079,7 @@ impl<H: HeapHost> Heap<H> {
         let end = self.cursor.slots;
         let id = ParameterId::new(encode(end)?).ok_or(Fault::InvalidState)?;
         let next = end.checked_add(1).ok_or(Fault::Overflow)?;
-        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.available_slots()?;
         let [slot, cell] = slots
             .get_disjoint_mut([pos, end])
             .map_err(|_| Fault::Capacity)?;
@@ -2027,43 +2040,152 @@ pub struct GlobalBatch<'a, H: HeapHost> {
 }
 
 impl<H: HeapHost> GlobalBatch<'_, H> {
-    /// Create only missing global `var` bindings, preserving existing
-    /// descriptors and avoiding inherited setters.
+    /// Add a missing script binding. Ignore any inherited setter.
     pub fn stage_global_var(
         &mut self,
         host: &H,
         budget: &mut Budget,
         name: StringId,
     ) -> Result<bool, Fault<H::Error>> {
+        self.declare(host, budget, name, Declaration::Var, false)
+    }
+
+    /// Newly created global bindings of a non-strict eval are deletable.
+    pub fn stage_eval_var(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        name: StringId,
+    ) -> Result<bool, Fault<H::Error>> {
+        self.declare(host, budget, name, Declaration::Var, true)
+    }
+
+    /// Check `CanDeclareGlobalFunction` and prepare a writable own binding.
+    /// The prologue must store the closure before evaluating any statements.
+    pub fn stage_global_function(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        name: StringId,
+        deletable: bool,
+    ) -> Result<bool, Fault<H::Error>> {
+        self.declare(host, budget, name, Declaration::Function, deletable)
+    }
+
+    fn declare(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        name: StringId,
+        kind: Declaration,
+        configurable: bool,
+    ) -> Result<bool, Fault<H::Error>> {
         let key = PropertyKey::String(name);
-        if self.locate(host, budget, self.global, key)?.is_some() {
-            return Ok(true);
-        }
-        if !self.global.extensible {
-            return Ok(false);
-        }
         let descriptor = Descriptor {
-            configurable: false,
+            configurable,
             ..Descriptor::data(Value::Undefined)
         };
-        let property = Property {
+        let mut property = Property {
             owner: self.id,
             key,
             descriptor: Some(descriptor),
             parameter: None,
             previous: self.global.last,
         };
+        if let Some(current) = self.locate(host, budget, self.global, key)? {
+            if matches!(kind, Declaration::Var) {
+                return Ok(true);
+            }
+            if !current.descriptor.configurable {
+                return Ok(current.descriptor.enumerable
+                    && matches!(current.descriptor.kind, Kind::Data { writable: true, .. }));
+            }
+            // Replacing a configurable global must preserve its position in
+            // [[OwnPropertyKeys]]. Reserve one scratch slot pointing to the
+            // original property. Rollback discards the entire scratch range.
+            property.previous = Some(current.index.ok_or(Fault::InvalidState)?);
+            let used = self.cursor.slots;
+            let count = self
+                .cursor
+                .replacements
+                .checked_add(1)
+                .ok_or(Fault::Overflow)?;
+            let slot = self
+                .available_slots()?
+                .get_mut(used..)
+                .and_then(|spare| spare.last_mut())
+                .ok_or(Fault::Capacity)?;
+            budget.check(host)?;
+            slot.0 = Entry::Property(property);
+            self.cursor.replacements = count;
+            return Ok(true);
+        }
+        if !self.global.extensible {
+            return Ok(false);
+        }
         self.global.last = Some(self.batch.push(host, budget, Entry::Property(property))?);
         Ok(true)
     }
 
     pub fn commit(self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>> {
-        self.batch.heap.floor = None;
-        let global = self.batch.heap.object_mut(self.id)?;
+        let heap = &mut *self.batch.heap;
+        let slots = heap.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let end = slots
+            .len()
+            .checked_sub(heap.cursor.replacements)
+            .ok_or(Fault::Capacity)?;
+        let (slots, updates) = slots.split_at_mut_checked(end).ok_or(Fault::Capacity)?;
+        let slots = slots.get_mut(..heap.cursor.slots).ok_or(Fault::Capacity)?;
+        let index = offset(self.id.index())?;
+        if !matches!(slots.get(index), Some(HeapSlot(Entry::Object(_)))) {
+            return Err(Fault::InvalidState);
+        }
+        for update in updates.iter() {
+            budget.charge(host, Resource::Fuel, 2)?;
+            update.global_change(slots, self.id)?;
+        }
         budget.check(host)?;
-        global.last = self.global.last;
+        // Apply in declaration order in the same view. No host calls or
+        // changes to links, slot tags or descriptor presence occur here.
+        for update in updates.iter().rev() {
+            let (old, new) = update.global_change(slots, self.id)?;
+            if old.configurable {
+                *old = new;
+            }
+        }
+        slots.get_mut(index).ok_or(Fault::InvalidState)?.0 = Entry::Object(self.global);
+        heap.cursor.replacements = 0;
         self.batch.commit();
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Declaration {
+    Var,
+    Function,
+}
+
+impl HeapSlot {
+    fn global_change<'a, E>(
+        &self,
+        slots: &'a mut [Self],
+        id: ObjectId,
+    ) -> Result<(&'a mut Descriptor, Descriptor), Fault<E>> {
+        let Entry::Property(update) = self.0 else {
+            return Err(Fault::InvalidState);
+        };
+        let index = offset(update.previous.ok_or(Fault::InvalidState)?)?;
+        let Some(Self(Entry::Property(property))) = slots.get_mut(index) else {
+            return Err(Fault::InvalidState);
+        };
+        if property.owner != id || update.owner != id || property.key != update.key {
+            return Err(Fault::InvalidState);
+        }
+        Ok((
+            property.descriptor.as_mut().ok_or(Fault::InvalidState)?,
+            update.descriptor.ok_or(Fault::InvalidState)?,
+        ))
     }
 }
 
@@ -2083,6 +2205,7 @@ impl<H: HeapHost> DerefMut for GlobalBatch<'_, H> {
 #[derive(Clone, Copy)]
 struct Cursor {
     slots: usize,
+    replacements: usize,
     units: usize,
     last_string: Option<StringId>,
 }

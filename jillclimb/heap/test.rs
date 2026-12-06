@@ -1362,6 +1362,207 @@ fn global_declarations() {
     assert!(!batch.stage_global_var(&host, &mut budget, z).unwrap());
 }
 
+/// Replacing a configurable global accessor preserves key order. The write
+/// disappears on rollback, including cancellation during the final host view.
+#[test]
+fn global_functions() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+        finish(heap.reserve(&host, &mut budget, roots + 5, 0)).unwrap();
+        heap.initialize_roots(&host, &mut budget).unwrap();
+        let global = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::Global, global).unwrap();
+        let [a, b, c] = [97, 98, 99].map(|unit| heap.intern(&host, &mut budget, &[unit]).unwrap());
+        let accessor = Descriptor {
+            configurable: true,
+            enumerable: false,
+            kind: Kind::Accessor {
+                get: None,
+                set: None,
+            },
+        };
+        let key = PropertyKey::String(a);
+        assert!(
+            heap.define(&host, &mut budget, global, key, accessor.into())
+                .unwrap()
+        );
+        let mut batch = heap.batch().globals().unwrap();
+        assert!(batch.stage_eval_var(&host, &mut budget, b).unwrap());
+        batch.commit(&host, &mut budget).unwrap();
+
+        let mut interrupted = Budget::new(&policy);
+        let mut batch = heap.batch().globals().unwrap();
+        assert!(
+            batch
+                .stage_global_function(&host, &mut interrupted, a, false)
+                .unwrap()
+        );
+        assert!(
+            batch
+                .stage_global_function(&host, &mut interrupted, c, true)
+                .unwrap()
+        );
+        assert!(matches!(
+            batch.create_symbol(&host, &mut interrupted, None),
+            Err(Fault::Capacity)
+        ));
+        host.cancel_on_write.set(true);
+        assert_eq!(batch.commit(&host, &mut interrupted), Err(Fault::Cancelled));
+        host.cancelled.set(false);
+        assert_eq!(interrupted.used(Resource::MemoryBytes), 0);
+        assert!(matches!(
+            heap.own(&host, &mut budget, global, key)
+                .unwrap()
+                .unwrap()
+                .kind,
+            Kind::Accessor { .. }
+        ));
+        assert!(
+            heap.own(&host, &mut budget, global, PropertyKey::String(c))
+                .unwrap()
+                .is_none()
+        );
+        let mut batch = heap.batch().globals().unwrap();
+        assert!(
+            batch
+                .stage_global_function(&host, &mut budget, a, false)
+                .unwrap()
+        );
+        assert!(
+            batch
+                .stage_global_function(&host, &mut budget, c, true)
+                .unwrap()
+        );
+        batch.commit(&host, &mut budget).unwrap();
+        let mut keys = heap.own_keys(&host, &mut budget, global).unwrap();
+        for name in [a, b, c] {
+            let key = PropertyKey::String(name);
+            assert_eq!(keys.next(&host, &mut budget, &mut heap), Ok(Some(key)));
+            let d = heap.own(&host, &mut budget, global, key).unwrap().unwrap();
+            assert_eq!(d.configurable, name != a);
+            assert!(
+                d.enumerable
+                    && matches!(
+                        d.kind,
+                        Kind::Data {
+                            writable: true,
+                            value: Value::Undefined
+                        }
+                    )
+            );
+        }
+        assert_eq!(keys.next(&host, &mut budget, &mut heap), Ok(None));
+        // The scratch slot is now free for a live entry.
+        heap.create_symbol(&host, &mut budget, None).unwrap();
+    }
+}
+
+/// A non-extensible global still permits replacement of configurable
+/// properties. Restricted properties must be enumerable writable data.
+#[test]
+fn restricted_global_functions() {
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    finish(heap.reserve(&host, &mut budget, roots + 12, 0)).unwrap();
+    heap.initialize_roots(&host, &mut budget).unwrap();
+    let global = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::Global, global).unwrap();
+    let [ordinary, hidden, fixed, accessor, replaceable, missing] =
+        [97, 98, 99, 100, 101, 102].map(|unit| heap.intern(&host, &mut budget, &[unit]).unwrap());
+    let data = Descriptor {
+        configurable: false,
+        ..Descriptor::data(Value::Null)
+    };
+    for (name, descriptor) in [
+        (ordinary, data),
+        (
+            hidden,
+            Descriptor {
+                enumerable: false,
+                ..data
+            },
+        ),
+        (
+            fixed,
+            Descriptor {
+                kind: Kind::Data {
+                    value: Value::Null,
+                    writable: false,
+                },
+                ..data
+            },
+        ),
+        (
+            accessor,
+            Descriptor {
+                kind: Kind::Accessor {
+                    get: None,
+                    set: None,
+                },
+                ..data
+            },
+        ),
+        (replaceable, Descriptor::data(Value::Null)),
+    ] {
+        assert!(
+            heap.define(
+                &host,
+                &mut budget,
+                global,
+                PropertyKey::String(name),
+                descriptor.into()
+            )
+            .unwrap()
+        );
+    }
+    heap.prevent_extensions(&host, &mut budget, global).unwrap();
+    let mut batch = heap.batch().globals().unwrap();
+    for name in [ordinary, hidden, fixed, accessor, replaceable, missing] {
+        assert_eq!(
+            batch.stage_global_function(&host, &mut budget, name, true),
+            Ok(name == ordinary || name == replaceable)
+        );
+    }
+    batch.commit(&host, &mut budget).unwrap();
+    let old = heap
+        .own(&host, &mut budget, global, PropertyKey::String(ordinary))
+        .unwrap()
+        .unwrap();
+    assert!(
+        !old.configurable
+            && matches!(
+                old.kind,
+                Kind::Data {
+                    value: Value::Null,
+                    ..
+                }
+            )
+    );
+    let new = heap
+        .own(&host, &mut budget, global, PropertyKey::String(replaceable))
+        .unwrap()
+        .unwrap();
+    assert!(
+        new.configurable
+            && matches!(
+                new.kind,
+                Kind::Data {
+                    value: Value::Undefined,
+                    ..
+                }
+            )
+    );
+}
+
 /// Cancellation before an iterator's final update rolls back its entire
 /// batch, including the fresh result, without advancing the iterator.
 #[test]
