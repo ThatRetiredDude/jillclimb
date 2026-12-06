@@ -88,7 +88,9 @@
   guest exceptions across frames, never host faults. Retain verified code in
   the realm when closures escape the original evaluation. Host calls use
   realm-local handles. Promise executors run synchronously and reactions run
-  FIFO when the embedder calls `Realm::run_next_job`.
+  FIFO when the embedder calls `Realm::run_next_job`. Charge ready jobs
+  and queued async generator requests against `Resource::Jobs`. Count
+  dormant promise reactions against memory until they become ready.
 - Use `Budget::host_call` for async services. Start the request inside
   the callback after admission. Keep clock and randomness disabled unless
   the executing host supplies them. The embedder must wake suspended tasks

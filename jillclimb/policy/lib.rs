@@ -138,7 +138,7 @@ resources! {
     Frames, frames, 1024;
     /// Retained modules per realm.
     Modules, modules, 1024;
-    /// Queued jobs per realm.
+    /// Ready jobs and queued async generator requests per realm.
     Jobs, jobs, 4096;
     /// Simultaneously outstanding host operations per compilation, import or realm.
     HostOperations, host_operations, 64;

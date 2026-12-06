@@ -7,7 +7,10 @@ use std::io;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use jobs::{Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
+use jobs::{
+    Callbacks, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request, Requests, Resumption,
+    Settlement,
+};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use value::{ObjectId, Value};
 
@@ -74,6 +77,21 @@ fn handlers(index: u32) -> Reactions {
     Reactions {
         fulfilled: Some(ObjectId::new(index)),
         ..Reactions::default()
+    }
+}
+
+const fn request(i: u32) -> Request {
+    let value = Value::Object(ObjectId::new(i));
+    Request {
+        completion: match i % 3 {
+            0 => Resumption::Next(value),
+            1 => Resumption::Throw(value),
+            _ => Resumption::Return(value),
+        },
+        callbacks: Callbacks {
+            resolve: ObjectId::new(11),
+            reject: ObjectId::new(12),
+        },
     }
 }
 
@@ -227,6 +245,11 @@ fn failed_growth_retains_old_queue() {
         let (mut p, pair) = Promise::new(ObjectId::new(1));
         reserve(&mut jobs, &host, &mut budget).unwrap();
         jobs.then(&host, &mut budget, &mut p, handlers(2)).unwrap();
+        let owner = ObjectId::new(9);
+        let mut requests = Requests::EMPTY;
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        jobs.push_request(&host, &mut budget, owner, &mut requests, request(1))
+            .unwrap();
         for mode in [Mode::Short, Mode::Long, Mode::Refuse, Mode::Suspend] {
             host.mode.set(mode);
             let result = poll(jobs.reserve(&host, &mut budget));
@@ -240,11 +263,21 @@ fn failed_growth_retains_old_queue() {
                 Mode::Suspend => assert!(result.is_pending()),
                 Mode::Exact | Mode::Cancel => unreachable!(),
             }
-            assert_eq!(budget.used(Resource::MemoryBytes), size_of::<JobSlot>());
+            assert_eq!(budget.used(Resource::MemoryBytes), 2 * size_of::<JobSlot>());
             assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert_eq!(budget.used(Resource::Jobs), 1);
+            assert_eq!(
+                jobs.first_request(owner, requests).unwrap(),
+                Some(request(1))
+            );
         }
         host.mode.set(Mode::Exact);
         reserve(&mut jobs, &host, &mut budget).unwrap();
+        assert_eq!(
+            jobs.pop_request(&host, &mut budget, owner, &mut requests)
+                .unwrap(),
+            request(1)
+        );
         assert!(p.claim(pair));
         jobs.settle(
             &host,
@@ -372,5 +405,106 @@ fn completed_promises() {
             })
         );
         assert_eq!(jobs.ready(), 0);
+    }
+}
+
+/// Generator FIFOs coexist with the one runnable FIFO across arena growth.
+/// Mismatched owners cannot take or append another generator's request.
+#[test]
+fn independent_requests() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let (a, b) = (ObjectId::new(1), ObjectId::new(2));
+        let (mut one, mut two) = (Requests::EMPTY, Requests::EMPTY);
+        let mut settled = Promise::completed(ObjectId::new(3), Ok(()));
+        for i in 0..12 {
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            jobs.push_request(&host, &mut budget, a, &mut one, request(i))
+                .unwrap();
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            jobs.push_request(&host, &mut budget, b, &mut two, request(11 - i))
+                .unwrap();
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            jobs.then(&host, &mut budget, &mut settled, handlers(i))
+                .unwrap();
+        }
+        assert_eq!(jobs.ready(), 12);
+        assert!(matches!(
+            jobs.first_request(a, two),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            jobs.pop_request(&host, &mut budget, b, &mut one),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            jobs.push_request(&host, &mut budget, a, &mut two, request(0)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(budget.used(Resource::Jobs), 36);
+        host.mode.set(Mode::Refuse);
+        for i in 0..12 {
+            assert_eq!(one.count(), 12 - i);
+            assert_eq!(
+                jobs.pop_request(&host, &mut budget, b, &mut two).unwrap(),
+                request(11 - i)
+            );
+            assert_eq!(jobs.first_request(a, one).unwrap(), Some(request(i)));
+            assert_eq!(
+                jobs.pop_request(&host, &mut budget, a, &mut one).unwrap(),
+                request(i)
+            );
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            jobs.push_request(&host, &mut budget, b, &mut two, request(i))
+                .unwrap();
+            let Some(Job::Reaction { reactions, .. }) = jobs.pop(&host, &mut budget).unwrap()
+            else {
+                panic!("missing ready job")
+            };
+            assert_eq!(reactions, handlers(i));
+        }
+        assert_eq!(jobs.pop(&host, &mut budget).unwrap(), None);
+        assert_eq!(budget.used(Resource::Jobs), 12);
+        for i in 0..12 {
+            assert_eq!(
+                jobs.pop_request(&host, &mut budget, b, &mut two).unwrap(),
+                request(i)
+            );
+        }
+        assert_eq!(budget.used(Resource::Jobs), 0);
+        assert_eq!(one, Requests::EMPTY);
+        assert_eq!(two, Requests::EMPTY);
+    }
+}
+
+/// Requests stay charged while the generator awaits another promise.
+/// Quota exhaustion must leave all preceding requests intact.
+#[test]
+fn requests_are_charged_while_dormant() {
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for limit in [0, 1, 2] {
+            let host = Store::default();
+            policy.set(Resource::Jobs, Limit::Finite(limit));
+            let mut budget = Budget::new(&policy);
+            let mut jobs = Jobs::new();
+            let owner = ObjectId::new(0);
+            let mut requests = Requests::EMPTY;
+            for _ in 0..limit {
+                reserve(&mut jobs, &host, &mut budget).unwrap();
+                jobs.push_request(&host, &mut budget, owner, &mut requests, request(0))
+                    .unwrap();
+            }
+            let before = requests;
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            assert!(matches!(
+                jobs.push_request(&host, &mut budget, owner, &mut requests, request(1)),
+                Err(Fault::Exhausted(Resource::Jobs))
+            ));
+            assert_eq!(budget.used(Resource::Jobs), limit);
+            assert_eq!(requests, before);
+            assert_eq!(jobs.ready(), 0);
+        }
     }
 }

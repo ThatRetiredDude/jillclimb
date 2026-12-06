@@ -22,6 +22,7 @@ pub trait JobHost: Host {
 /// Reactions waiting for a promise and ready jobs share one arena. The
 /// promise owns a list of dormant reactions. Settlement appends the whole
 /// list to the FIFO after checking the job quota, without allocation.
+/// Async generators keep separate FIFOs of requests in the same storage.
 pub struct Jobs<H: JobHost> {
     slots: Option<H::JobBuffer>,
     free: Option<u32>,
@@ -175,21 +176,82 @@ impl<H: JobHost> Jobs<H> {
         if self.ready.count == 0 {
             return Ok(None);
         }
+        let (job, rest) = self.take(host, budget, self.ready, Payload::job)?;
+        self.ready = rest;
+        Ok(Some(job))
+    }
+
+    /// Charge a queued generator request until its capability is taken for
+    /// settlement. Only ready Promise jobs count towards `ready()`.
+    pub fn push_request(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: ObjectId,
+        requests: &mut Requests,
+        request: Request,
+    ) -> Result<(), Fault<H::Error>> {
+        let mut quota = budget.reserve(host, Resource::Jobs, 1)?;
+        self.link(
+            host,
+            &mut quota,
+            Payload::Request(owner, request),
+            Some(&mut requests.0),
+        )?;
+        quota.keep();
+        Ok(())
+    }
+
+    pub fn first_request(
+        &self,
+        owner: ObjectId,
+        requests: Requests,
+    ) -> Result<Option<Request>, Fault<H::Error>> {
+        if requests.0.count == 0 {
+            return Ok(None);
+        }
+        let slots = self.slots.as_ref().ok_or(Fault::InvalidState)?.as_ref();
+        let slot = slots.get(index(requests.0.first)?).ok_or(Fault::Capacity)?;
+        let request = slot
+            .payload
+            .and_then(|v| v.request(owner))
+            .ok_or(Fault::InvalidState)?;
+        Ok(Some(request))
+    }
+
+    pub fn pop_request(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: ObjectId,
+        requests: &mut Requests,
+    ) -> Result<Request, Fault<H::Error>> {
+        let (request, rest) = self.take(host, budget, requests.0, |v| v.request(owner))?;
+        requests.0 = rest;
+        Ok(request)
+    }
+
+    fn take<T>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        list: List,
+        decode: impl FnOnce(Payload) -> Option<T>,
+    ) -> Result<(T, List), Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
-        let head = self.ready.first;
+        let head = list.first;
         let slots = self.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
         let slot = slots.get_mut(index(head)?).ok_or(Fault::Capacity)?;
-        let job = slot.job.ok_or(Fault::InvalidState)?;
-        let rest = self.ready.rest(slot.next).ok_or(Fault::InvalidState)?;
+        let item = slot.payload.and_then(decode).ok_or(Fault::InvalidState)?;
+        let rest = list.rest(slot.next).ok_or(Fault::InvalidState)?;
         budget.check(host)?;
         budget.release(Resource::Jobs, 1)?;
-        self.ready = rest;
         *slot = JobSlot {
-            job: None,
+            payload: None,
             next: self.free,
         };
         self.free = Some(head);
-        Ok(Some(job))
+        Ok((item, rest))
     }
 
     /// Rebuild private links only from logical records. Retain both
@@ -258,7 +320,7 @@ impl<H: JobHost> Jobs<H> {
         dormant: Option<&mut List>,
     ) -> Result<(), Fault<H::Error>> {
         let mut quota = budget.reserve(host, Resource::Jobs, usize::from(dormant.is_none()))?;
-        self.link(host, &mut quota, job, dormant)?;
+        self.link(host, &mut quota, Payload::Job(job), dormant)?;
         quota.keep();
         Ok(())
     }
@@ -267,19 +329,27 @@ impl<H: JobHost> Jobs<H> {
         &mut self,
         host: &H,
         budget: &mut Budget,
-        job: Job,
+        payload: Payload,
         dormant: Option<&mut List>,
     ) -> Result<(), Fault<H::Error>> {
         let head = self.free.ok_or(Fault::Capacity)?;
         let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
         let pos = index(head)?;
         let free = slots.get(pos).ok_or(Fault::Capacity)?;
-        if free.job.is_some() {
+        if free.payload.is_some() {
             return Err(Fault::InvalidState);
         }
         let next = free.next;
         budget.check(host)?;
         let list = dormant.unwrap_or(&mut self.ready);
+        if let Payload::Request(owner, _) = payload
+            && list.count != 0
+        {
+            let last = slots.get(index(list.last)?).ok_or(Fault::Capacity)?;
+            if last.payload.and_then(|v| v.request(owner)).is_none() {
+                return Err(Fault::InvalidState);
+            }
+        }
         list.append(
             slots,
             List {
@@ -289,7 +359,7 @@ impl<H: JobHost> Jobs<H> {
             },
         )?;
         *slots.get_mut(pos).ok_or(Fault::Capacity)? = JobSlot {
-            job: Some(job),
+            payload: Some(payload),
             next: None,
         };
         self.free = next;
@@ -735,7 +805,10 @@ impl Records {
         }
         let slots = jobs.slots.as_ref().ok_or(Fault::InvalidState)?.as_ref();
         let slot = slots.get(index(self.0.first)?).ok_or(Fault::Capacity)?;
-        let job = slot.job.ok_or(Fault::InvalidState)?;
+        let job = slot
+            .payload
+            .and_then(Payload::job)
+            .ok_or(Fault::InvalidState)?;
         self.0 = self.0.rest(slot.next).ok_or(Fault::InvalidState)?;
         Ok(Some(job))
     }
@@ -767,7 +840,8 @@ impl<H: JobHost> Restore<'_, H> {
             State::Pending { reactions, .. } => Some(reactions),
             State::Settled(_) => None,
         };
-        self.jobs.link(self.host, self.budget, job, list)?;
+        self.jobs
+            .link(self.host, self.budget, Payload::Job(job), list)?;
         Ok(())
     }
 
@@ -787,11 +861,11 @@ impl<H: JobHost> Restore<'_, H> {
         self.jobs.link(
             self.host,
             self.budget,
-            Job::Thenable {
+            Payload::Job(Job::Thenable {
                 resolver: source.pair,
                 thenable,
                 then,
-            },
+            }),
             None,
         )?;
         *phase = Phase::Adopting;
@@ -799,11 +873,63 @@ impl<H: JobHost> Restore<'_, H> {
     }
 }
 
-/// Opaque, flat storage for a pending reaction, ready job, or free link.
+/// The generator's pending requests. Only an executing or draining
+/// generator has a queue. Its links are private to the job arena.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Requests(List);
+
+impl Requests {
+    pub const EMPTY: Self = Self(List::EMPTY);
+
+    pub const fn count(self) -> u32 {
+        self.0.count
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Request {
+    pub completion: Resumption,
+    pub callbacks: Callbacks,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Resumption {
+    Next(Value),
+    Return(Value),
+    Throw(Value),
+}
+
+/// Opaque storage for a reaction, ready job, generator request or free link.
 #[derive(Clone, Copy, Default)]
 pub struct JobSlot {
-    job: Option<Job>,
+    payload: Option<Payload>,
     next: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum Payload {
+    Job(Job),
+    Request(ObjectId, Request),
+}
+
+impl Payload {
+    const fn job(self) -> Option<Job> {
+        if let Self::Job(job) = self {
+            Some(job)
+        } else {
+            None
+        }
+    }
+
+    fn request(self, owner: ObjectId) -> Option<Request> {
+        if let Self::Request(generator, request) = self
+            && generator == owner
+        {
+            Some(request)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -827,7 +953,7 @@ impl List {
         }
         let count = self.count.checked_add(other.count).ok_or(Fault::Overflow)?;
         let last = slots.get_mut(index(self.last)?).ok_or(Fault::Capacity)?;
-        if self.last == other.last || last.next.is_some() || last.job.is_none() {
+        if self.last == other.last || last.next.is_some() || last.payload.is_none() {
             return Err(Fault::InvalidState);
         }
         last.next = Some(other.first);
@@ -862,7 +988,7 @@ where
     for (index, slot) in slots.iter_mut().enumerate().skip(old).rev() {
         budget.check(host)?;
         *slot = JobSlot {
-            job: None,
+            payload: None,
             next: free,
         };
         free = Some(u32::try_from(index).map_err(|_| Fault::Overflow)?);
