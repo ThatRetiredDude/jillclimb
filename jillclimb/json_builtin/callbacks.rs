@@ -69,6 +69,22 @@ impl<'a> Driver<'a> {
         self.try_reply(active, Ok(value)).unwrap()
     }
 
+    fn abandon(&mut self, active: Active) {
+        let CallStep::Call { resume: next, .. } = active.step else {
+            panic!("{active:?}")
+        };
+        let (budget, work) = self.scope.split();
+        drop(resume(
+            &Local,
+            budget,
+            &mut self.heap,
+            work,
+            next,
+            arguments(&active.args),
+            Ok(Value::Undefined),
+        ));
+    }
+
     fn key(&mut self, name: &str) -> StringId {
         let (budget, _) = self.scope.split();
         ready(self.heap.reserve(&Local, budget, 1, name.len())).unwrap();
@@ -965,21 +981,10 @@ fn abandoned_proxy_enumeration() {
             let step = d.start(JsonMethod::Stringify, args);
             let step = d.reply(step, Value::Undefined);
             let step = d.reply(step, keys);
-            let CallStep::Call { resume: next, .. } = step.step else {
-                panic!()
-            };
             assert!(d.heap.has_work());
-            let (budget, work) = d.scope.split();
+            let (budget, _) = d.scope.split();
             if cancel {
-                drop(resume(
-                    &Local,
-                    budget,
-                    &mut d.heap,
-                    work,
-                    next,
-                    arguments(&args),
-                    Ok(Value::Undefined),
-                ));
+                d.abandon(step);
             } else if let Limit::Finite(cap) = budget.policy().limit(Resource::Fuel) {
                 let left = cap - budget.used(Resource::Fuel);
                 budget.charge(&Local, Resource::Fuel, left).unwrap();
@@ -994,5 +999,86 @@ fn abandoned_proxy_enumeration() {
             assert!(!d.heap.has_work());
             assert_eq!(d.scope.split().1.end(), 0);
         }
+    }
+}
+
+/// Dropping an unpolled nested reviver releases only its own records and
+/// descriptor list. Resuming the outer reviver out of order cannot consume either.
+#[test]
+fn abandoned_nested_reviver() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut d = Driver::new(&mut budget);
+        let object = d.heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+        let proxy = Value::Object(d.proxy(object));
+        let keys = d.parse(r#"["x"]"#, false).returned();
+        let outer = d.start(
+            JsonMethod::Parse,
+            [Value::Null, Value::Object(d.callback), Value::Undefined],
+        );
+        d.visit(outer, "", Some("null"));
+        let end = d.scope.split().1.end();
+
+        let inner = d.parse("[0,1]", true);
+        let (array, zero, _) = d.visit(inner, "0", Some("0"));
+        d.set(array, "1", Descriptor::data(proxy));
+        let inner = d.reply(inner, zero);
+        assert_eq!(
+            d.request(inner, Intrinsic::ReflectOwnKeys).as_ref(),
+            &[proxy]
+        );
+        let inner = d.reply(inner, keys);
+        assert!(d.heap.has_work());
+        assert!(matches!(
+            d.try_reply(outer, Ok(Value::Null)),
+            Err(Fault::InvalidState)
+        ));
+        assert!(d.heap.has_work());
+        d.abandon(inner);
+        assert!(!d.heap.has_work());
+        assert_eq!(d.scope.split().1.end(), end);
+        assert_eq!(d.reply(outer, proxy).returned(), proxy);
+        assert_eq!(d.scope.split().1.end(), 0);
+    }
+}
+
+/// A direct call has no guest frame. It must refuse requests for coercion,
+/// proxy reads and callbacks while refunding temporary storage.
+#[test]
+fn direct_calls_refuse_callbacks() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut d = Driver::new(&mut budget);
+        let wrapper = d.boxed(ObjectKind::Number(3.0));
+        let callback = Value::Object(d.callback);
+        let Value::Object(array) = d.parse("[]", false).returned() else {
+            panic!("expected array")
+        };
+        let proxy = Value::Object(d.proxy(array));
+        for (method, args) in [
+            (JsonMethod::Parse, [wrapper, Value::Null, Value::Null]),
+            (JsonMethod::Parse, [Value::Null, callback, Value::Null]),
+            (JsonMethod::Stringify, [proxy, Value::Null, Value::Null]),
+            (JsonMethod::Stringify, [Value::Null, proxy, Value::Null]),
+            (JsonMethod::Stringify, [Value::Null, callback, Value::Null]),
+            (JsonMethod::Stringify, [Value::Null, Value::Null, wrapper]),
+        ] {
+            let (budget, _) = d.scope.split();
+            let bytes = budget.used(Resource::MemoryBytes);
+            let result = ready(json_builtin::call(
+                &Local,
+                budget,
+                &mut d.heap,
+                method,
+                arguments(&args),
+            ));
+            assert!(matches!(result, Err(Fault::Unsupported)), "{result:?}");
+            assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+            assert!(!d.heap.has_work());
+        }
+        let step = d.start(JsonMethod::Parse, [wrapper, Value::Null, Value::Null]);
+        d.conversion(step, wrapper, "string");
+        d.abandon(step);
+        assert_eq!(d.parse("3", false).returned(), Value::Number(3.0));
     }
 }
