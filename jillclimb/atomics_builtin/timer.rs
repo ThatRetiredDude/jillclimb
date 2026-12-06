@@ -4,6 +4,9 @@
 
 use std::cell::Cell;
 use std::collections::TryReserveError;
+use std::future::{Future, pending};
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 
 use host::{Local, implement_storage, run};
 use jillclimb::{
@@ -18,17 +21,22 @@ const EDGE: i64 = 8_640_000_000_000_000;
 struct Clock {
     now: Cell<i64>,
     reads: Cell<usize>,
+    blocked: Cell<bool>,
+    cancelled: Cell<bool>,
 }
 
 impl Host for Clock {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        false
+        self.cancelled.get()
     }
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
         self.reads.set(self.reads.get() + 1);
+        if self.blocked.get() {
+            pending::<()>().await;
+        }
         Ok(Some(self.now.get()))
     }
 }
@@ -212,6 +220,65 @@ fn outside_clock_range() {
             assert_eq!(run(realm.execute(&notify)).unwrap(), Value::Number(1.0));
             assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Idle);
             assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
+        }
+    }
+}
+
+/// Dropping a clean clock poll releases the host operation without
+/// losing the timer. Explicit cancellation still stops the realm.
+#[test]
+fn suspended_clock_poll() {
+    let setup = script(
+        "const view=new Int32Array(new SharedArrayBuffer(4));
+        let answer; Atomics.waitAsync(view,0,0,1).value.then(v=>{answer=v;});",
+    );
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::HostOperations, Limit::Finite(1));
+        let mut cx = Context::from_waker(Waker::noop());
+        for cancel in [false, true] {
+            let host = Clock::default();
+            let realm = Realm::new(&host, &policy);
+            run(realm.execute(&setup)).unwrap();
+            host.now.set(1);
+            host.blocked.set(true);
+            let mut stream = Output::new(Encoding::Varint);
+            {
+                let mut sample = pin!(realm.poll_timeout());
+                assert!(sample.as_mut().poll(&mut cx).is_pending());
+                assert!(matches!(
+                    run(realm.poll_timeout()),
+                    Err(ExecutionError::Busy)
+                ));
+                assert!(matches!(
+                    realm.snapshot(&mut stream),
+                    Err(SnapshotError::Busy)
+                ));
+                if cancel {
+                    host.cancelled.set(true);
+                    assert!(matches!(
+                        sample.as_mut().poll(&mut cx),
+                        Poll::Ready(Err(ExecutionError::Fault(Fault::Cancelled)))
+                    ));
+                }
+            }
+            host.blocked.set(false);
+            if cancel {
+                host.cancelled.set(false);
+                assert!(matches!(
+                    run(realm.poll_timeout()),
+                    Err(ExecutionError::Fault(Fault::Cancelled))
+                ));
+            } else {
+                let saved = realm.snapshot(&mut stream).unwrap();
+                assert_eq!(saved.budget().used(Resource::HostOperations), 0);
+                assert_eq!(saved.budget().used(Resource::Jobs), 1);
+                assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
+                assert!(run(realm.run_next_job()).unwrap());
+                assert_eq!(
+                    run(realm.execute(&script("answer==='timed-out'"))).unwrap(),
+                    Value::Boolean(true)
+                );
+            }
         }
     }
 }

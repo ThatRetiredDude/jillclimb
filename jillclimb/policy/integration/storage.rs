@@ -59,6 +59,7 @@ enum Mode {
 struct Probe {
     live: Rc<Cell<usize>>,
     cancelled: Rc<Cell<bool>>,
+    clock: Cell<Option<i64>>,
     trace: RefCell<Vec<(&'static str, usize)>>,
     target: usize,
     mode: Mode,
@@ -235,6 +236,10 @@ impl<T> AsMut<[T]> for Buffer<T> {
 
 impl Host for Probe {
     type Error = io::Error;
+
+    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
+        Ok(self.clock.get())
+    }
 
     fn allow_string_compilation(&self) -> bool {
         true
@@ -592,5 +597,58 @@ fn restore_storage() {
                 },
             );
         }
+    }
+}
+
+/// Interrupt each storage site while registering a deadline, expiring it
+/// through the embedder, and invoking the resulting guest reaction.
+#[test]
+fn finite_wait_storage() {
+    let setup = "
+        const a=new Int32Array(new SharedArrayBuffer(4));
+        let observed='waiting';
+        try {
+            const wait=Atomics.waitAsync(a,0,0,1);
+            wait.value.then(v=>{ observed=v; });
+        } catch (_) { observed='caught'; }";
+    for (preset, policy) in presets() {
+        let options = CompileOptions::default();
+        let code = run(compile(&Local, setup, options, &policy)).unwrap();
+        let check = run(compile(&Local, "observed==='timed-out'", options, &policy)).unwrap();
+        let owner = Probe::default();
+        let template = run(Pristine::new(&owner, &policy)).unwrap();
+        exercise(
+            preset,
+            "finite-wait",
+            &["buffer_bytes", "job_buffer", "frames"],
+            |host| {
+                let realm = Realm::from_template(host, &policy, &template);
+                host.clock.set(Some(0));
+                let trial = async {
+                    pin!(realm.execute(&code)).await?;
+                    host.clock.set(Some(1));
+                    assert!(matches!(
+                        pin!(realm.poll_timeout()).await?,
+                        jillclimb::Timeout::Fired
+                    ));
+                    assert!(pin!(realm.run_next_job()).await?);
+                    pin!(realm.execute(&check)).await
+                };
+                let busy = || {
+                    assert!(matches!(
+                        run(realm.poll_timeout()),
+                        Err(ExecutionError::Busy)
+                    ))
+                };
+                host.drive(trial, busy).map(|result| match result {
+                    Ok(value) => {
+                        assert_eq!(value, Value::Boolean(true));
+                        Ok(())
+                    }
+                    Err(ExecutionError::Fault(error)) => Err(error),
+                    Err(error) => panic!("{error:?}"),
+                })
+            },
+        );
     }
 }
