@@ -50,7 +50,9 @@ fn bounded_unwind() {
     let mut budget = Budget::new(&Policy::default());
     ready(scopes.reserve(&Local, &mut budget, 3)).unwrap();
     let mut cursor = Cursor::script();
-    cursor.base = scopes.nest(cursor.current).unwrap();
+    cursor.base = scopes
+        .nest_checked(&Local, &mut budget, cursor.current)
+        .unwrap();
     cursor.current = cursor.base;
     ready(cursor.enter(&Local, &mut budget, &mut scopes)).unwrap();
     let outer = cursor.current;
@@ -78,7 +80,9 @@ fn bounded_unwind() {
 
 fn function(scopes: &mut Environments<Local>, budget: &mut Budget) -> Cursor {
     ready(scopes.reserve(&Local, budget, 1)).unwrap();
-    let base = scopes.nest(EnvironmentId::GLOBAL).unwrap();
+    let base = scopes
+        .nest_checked(&Local, budget, EnvironmentId::GLOBAL)
+        .unwrap();
     Cursor {
         base,
         current: base,

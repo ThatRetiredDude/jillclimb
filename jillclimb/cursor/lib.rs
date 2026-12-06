@@ -75,8 +75,8 @@ impl Cursor {
         H: EnvironmentHost,
     {
         let depth = self.depth.checked_add(1).ok_or(Fault::Overflow)?;
-        scopes.reserve(host, budget, 1).await?;
-        self.current = scopes.nest(self.current)?;
+        pin!(scopes.reserve(host, budget, 1)).await?;
+        self.current = scopes.nest_checked(host, budget, self.current)?;
         self.depth = depth;
         Ok(())
     }
@@ -169,6 +169,7 @@ impl Cursor {
             budget.charge(host, Resource::Fuel, 1)?;
             next.leave(scopes)?;
         }
+        budget.check(host)?;
         *self = next;
         Ok(())
     }
