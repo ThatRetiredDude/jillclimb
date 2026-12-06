@@ -709,13 +709,14 @@ fn restored_date_formatter() {
         let host = Provider::default();
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
-        let name = "en-u-ca-gregory-hc-h12-nu-latn";
+        let name = "en-u-ca-gregory-hc-h12-nu-mathbold";
         finish(heap.reserve(&host, &mut budget, 4, name.len())).unwrap();
         let locale = heap.intern_str(&host, &mut budget, name).unwrap();
         let options = Options::resolve(
             Settings {
                 time_zone: TimeZone::from_minutes(-1439).unwrap(),
                 time_style: Some(Style::Full),
+                numbering_system: date_style::NumberingSystem::Mathbold,
                 ..Settings::default()
             },
             Mode::Constructor,

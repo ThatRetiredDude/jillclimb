@@ -7,8 +7,8 @@ use core::fmt::{self, Write};
 
 use date::{Components, Time};
 use date_style::{
-    Calendar, Digits, Fields, Fraction, HourCycle, Month, Name, Options, Settings, Style, TimeZone,
-    ZoneName,
+    Calendar, Digits, Fields, Fraction, HourCycle, Month, Name, NumberingSystem, Options, Settings,
+    Style, TimeZone, ZoneName,
 };
 use utf16::Writer;
 
@@ -35,9 +35,10 @@ const MONTHS: [&str; 12] = [
     "November",
     "December",
 ];
-// Eleven fields and at most ten intervening literals. Field lengths are
-// bounded by 9 + 9 + 2 + 6 + 13 + 2 + 2 + 2 + 3 + 16 + 26 units.
-// The date/time connector takes at most four units and other literals two.
+// Eleven fields and at most ten intervening literals. Even astral digits
+// fit in 9 + 9 + 4 + 12 + 13 + 4 + 4 + 4 + 6 + 16 + 26 field units.
+// The connector takes at most four units, four date literals two each
+// and five time literals one each. The total is at most 124 units.
 const MAX_PARTS: usize = 21;
 const MAX_UNITS: usize = 128;
 
@@ -68,6 +69,7 @@ impl<'a> Pattern<'a> {
 /// Scratch space bounded by the supported field names and literals. Output
 /// becomes visible only when all fields have been written.
 pub struct Buffer {
+    system: NumberingSystem,
     units: [u16; MAX_UNITS],
     spans: [Span; MAX_PARTS],
     len: usize,
@@ -78,6 +80,7 @@ impl Buffer {
     pub const fn new() -> Self {
         Self {
             units: [0; MAX_UNITS],
+            system: NumberingSystem::Latn,
             spans: [Span {
                 kind: Part::Literal,
                 start: 0,
@@ -92,6 +95,7 @@ impl Buffer {
         self.len = 0;
         self.count = 0;
         let settings = options.settings();
+        self.system = settings.numbering_system;
         let fields = options.fields();
         let parts = time.components_at(settings.time_zone.offset_minutes());
         self.date(parts, fields, settings.calendar)?;
@@ -308,7 +312,15 @@ impl Buffer {
     fn push(&mut self, kind: Part, args: fmt::Arguments<'_>) -> fmt::Result {
         let start = u8::try_from(self.len).map_err(|_| fmt::Error)?;
         let mut output = Writer::new(self.units.get_mut(self.len..).ok_or(fmt::Error)?);
-        output.write_fmt(args)?;
+        if self.system == NumberingSystem::Latn {
+            output.write_fmt(args)?;
+        } else {
+            Localized {
+                system: self.system,
+                writer: &mut output,
+            }
+            .write_fmt(args)?;
+        }
         self.len = MAX_UNITS
             .checked_sub(output.remaining())
             .ok_or(fmt::Error)?;
@@ -322,6 +334,28 @@ impl Buffer {
 impl Default for Buffer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// Rendering always supplies the decimal digits as ASCII. Write each
+// selected digit as one scalar so part boundaries never split a pair.
+struct Localized<'a, 'b> {
+    system: NumberingSystem,
+    writer: &'a mut Writer<'b>,
+}
+
+impl Write for Localized<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for c in text.chars() {
+            let scalar = if let Some(value) = c.to_digit(10) {
+                let value = u8::try_from(value).map_err(|_| fmt::Error)?;
+                self.system.digit(value).ok_or(fmt::Error)?
+            } else {
+                c
+            };
+            self.writer.write_char(scalar)?;
+        }
+        Ok(())
     }
 }
 

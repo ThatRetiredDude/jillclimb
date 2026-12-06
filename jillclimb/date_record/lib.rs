@@ -5,8 +5,8 @@
 #![forbid(unsafe_code)]
 
 use date_style::{
-    Calendar, Digits, Fields, Fraction, HourCycle, Mode, Month, Name, Options, Settings, Style,
-    TimeZone, ZoneName,
+    Calendar, Digits, Fields, Fraction, HourCycle, Mode, Month, Name, NumberingSystem, Options,
+    Settings, Style, TimeZone, ZoneName,
 };
 use policy::Host;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -29,7 +29,7 @@ pub fn valid_locale(units: &[u16], options: Options) -> bool {
     for (key, value) in [
         (*b"-ca-", settings.calendar.name()),
         (*b"-hc-", settings.hour_cycle.name()),
-        (*b"-nu-", "latn"),
+        (*b"-nu-", settings.numbering_system.name()),
     ] {
         if let Some(tail) = remaining.strip_prefix(&key.map(u16::from)) {
             let Some((word, rest)) = tail.split_at_checked(value.len()) else {
@@ -63,7 +63,7 @@ where
     for name in [
         Some(s.calendar.name()),
         Some(s.hour_cycle.name()),
-        Some("latn"),
+        Some(s.numbering_system.name()),
         s.date_style.map(Style::name),
         s.time_style.map(Style::name),
         f.weekday.map(Name::name),
@@ -109,10 +109,17 @@ where
     };
     let calendar = word(input, Calendar::parse)?.ok_or(SnapshotError::Invalid)?;
     let hour_cycle = word(input, HourCycle::parse)?.ok_or(SnapshotError::Invalid)?;
-    word(input, |text| (text == b"latn".map(u16::from)).then_some(()))?
-        .ok_or(SnapshotError::Invalid)?;
+    let numbering_system = word(input, |text| {
+        let system = NumberingSystem::parse(text)?;
+        text.iter()
+            .copied()
+            .eq(system.name().encode_utf16())
+            .then_some(system)
+    })?
+    .ok_or(SnapshotError::Invalid)?;
     let settings = Settings {
         calendar,
+        numbering_system,
         hour_cycle,
         time_zone,
         date_style: word(input, Style::parse)?,

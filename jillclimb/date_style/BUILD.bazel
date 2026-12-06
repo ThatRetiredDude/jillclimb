@@ -4,6 +4,7 @@ interpreter_library(
     name = "date_style",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/numbering_system"],
 )
 
 host_test(

@@ -262,7 +262,10 @@ fn fields(
     [
         Some(("locale", Data::Value(Value::String(locale)))),
         Some(("calendar", Data::String(settings.calendar.name()))),
-        Some(("numberingSystem", Data::String("latn"))),
+        Some((
+            "numberingSystem",
+            Data::String(settings.numbering_system.name()),
+        )),
         Some(("timeZone", Data::Units(zone))),
         has_hour.then_some(("hourCycle", Data::String(settings.hour_cycle.name()))),
         has_hour.then_some((

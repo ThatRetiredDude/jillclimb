@@ -4,8 +4,8 @@
 use date::Time;
 use date_pattern::Buffer;
 use date_style::{
-    Calendar, Digits, Fields, Fraction, HourCycle, Mode, Month, Name, Options, Settings, Style,
-    TimeZone, ZoneName,
+    Calendar, Digits, Fields, Fraction, HourCycle, Mode, Month, Name, NumberingSystem, Options,
+    Settings, Style, TimeZone, ZoneName,
 };
 
 fn render(time: i64, settings: Settings, mode: Mode) -> String {
@@ -126,22 +126,31 @@ fn all_component_subsets() {
             },
             ..Settings::default()
         };
-        let options = Options::resolve(settings, Mode::Both).unwrap();
-        for value in [-8_640_000_000_000_000, -1, 0, 8_640_000_000_000_000] {
-            let pattern = buffer
-                .render(Time::from_millis(value).unwrap(), options)
-                .unwrap();
-            let mut joined = Vec::new();
-            let mut literal = false;
-            for part in pattern.parts() {
-                let (kind, text) = part.unwrap();
-                assert!(!text.is_empty());
-                assert_eq!(kind == "literal", literal);
-                literal = !literal;
-                joined.extend_from_slice(text);
+        for numbering_system in [NumberingSystem::Latn, NumberingSystem::Mathbold] {
+            let options = Options::resolve(
+                Settings {
+                    numbering_system,
+                    ..settings
+                },
+                Mode::Both,
+            )
+            .unwrap();
+            for value in [-8_640_000_000_000_000, -1, 0, 8_640_000_000_000_000] {
+                let pattern = buffer
+                    .render(Time::from_millis(value).unwrap(), options)
+                    .unwrap();
+                let mut joined = Vec::new();
+                let mut literal = false;
+                for part in pattern.parts() {
+                    let (kind, text) = part.unwrap();
+                    assert!(!text.is_empty());
+                    assert_eq!(kind == "literal", literal);
+                    literal = !literal;
+                    joined.extend_from_slice(text);
+                }
+                assert!(literal);
+                assert_eq!(joined, pattern.units());
             }
-            assert!(literal);
-            assert_eq!(joined, pattern.units());
         }
     }
 }

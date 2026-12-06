@@ -6,6 +6,8 @@
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};
 
+pub use numbering_system::System as NumberingSystem;
+
 // Use one spelling table for GetOption and resolvedOptions.
 macro_rules! choices {
     ($name:ident { $($variant:ident: $text:literal),+ $(,)? }) => {
@@ -130,6 +132,7 @@ pub enum Mode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Settings {
     pub calendar: Calendar,
+    pub numbering_system: NumberingSystem,
     pub hour_cycle: HourCycle,
     pub time_zone: TimeZone,
     pub date_style: Option<Style>,
@@ -141,6 +144,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             calendar: Calendar::Gregorian,
+            numbering_system: NumberingSystem::Latn,
             hour_cycle: HourCycle::H12,
             time_zone: TimeZone::UTC,
             date_style: None,

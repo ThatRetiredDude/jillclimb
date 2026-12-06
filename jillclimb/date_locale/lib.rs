@@ -10,8 +10,8 @@ use coerce::{Text, to_boolean, to_number};
 use date::Time;
 use date_pattern::Buffer;
 use date_style::{
-    Calendar, Digits, Fraction, HourCycle, Month, Name, Options, Settings, Style, TimeZone,
-    ZoneName,
+    Calendar, Digits, Fraction, HourCycle, Month, Name, NumberingSystem, Options, Settings, Style,
+    TimeZone, ZoneName,
 };
 use heap::{Heap, HeapHost};
 use language_tag::{Keyword, LanguageTag, is_well_formed_type};
@@ -51,11 +51,11 @@ const KEYS: &[(&str, Key)] = &[
 pub struct Locale {
     calendar: Option<Calendar>,
     hour_cycle: Option<HourCycle>,
-    latin: bool,
+    numbering_system: Option<NumberingSystem>,
 }
 
 impl Locale {
-    pub const MAX_UNITS: usize = "en-u-ca-iso8601-hc-h24-nu-latn".len();
+    pub const MAX_UNITS: usize = "en-u-ca-iso8601-hc-h24-nu-mathbold".len();
 
     fn requested<H>(
         host: &H,
@@ -74,13 +74,13 @@ impl Locale {
         let hour_cycle = tag
             .keyword(Keyword::HourCycle, &mut step)?
             .and_then(HourCycle::parse);
-        let latin = tag
+        let numbering_system = tag
             .keyword(Keyword::NumberingSystem, &mut step)?
-            .is_some_and(|s| s == b"latn".map(u16::from));
+            .and_then(NumberingSystem::parse);
         Ok(Self {
             calendar,
             hour_cycle,
-            latin,
+            numbering_system,
         })
     }
 }
@@ -97,8 +97,8 @@ impl Display for Locale {
         if let Some(cycle) = self.hour_cycle {
             write!(out, "-hc-{}", cycle.name())?;
         }
-        if self.latin {
-            out.write_str("-nu-latn")?;
+        if let Some(system) = self.numbering_system {
+            write!(out, "-nu-{}", system.name())?;
         }
         Ok(())
     }
@@ -144,6 +144,7 @@ impl Request {
         let settings = Settings {
             calendar: locale.calendar.unwrap_or(Calendar::Gregorian),
             hour_cycle: locale.hour_cycle.unwrap_or(HourCycle::H12),
+            numbering_system: locale.numbering_system.unwrap_or_default(),
             ..Settings::default()
         };
         Self {
@@ -221,7 +222,14 @@ impl Request {
                     }
                 }
             }
-            Key::NumberingSystem => {} // The only available system is latn.
+            Key::NumberingSystem => {
+                if let Some(system) = NumberingSystem::parse(units)
+                    && self.settings.numbering_system != system
+                {
+                    self.settings.numbering_system = system;
+                    self.locale.numbering_system = None;
+                }
+            }
             Key::HourCycle => {
                 let cycle = HourCycle::parse(units)?;
                 if self.settings.hour_cycle != cycle {

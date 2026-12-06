@@ -392,3 +392,32 @@ fn exhausted_result() {
         assert_eq!(js.heap.kind(id(fmt)).unwrap(), original);
     }
 }
+
+/// Locale and overriding options select digits for every numeric part.
+/// Surrogate pairs must remain intact in the parts and complete string.
+#[test]
+fn numbering_systems() {
+    let mut js = Realm::new();
+    let locale = js.text("en-u-ca-iso8601-hc-h24-nu-mathbold");
+    let overrides = js.options(&[("numberingSystem", "ARAB")]);
+    for (options, identifier, system, expected) in [
+        (
+            Value::Undefined,
+            "en-u-ca-iso8601-hc-h24-nu-mathbold",
+            "mathbold",
+            "𝟏𝟗𝟕𝟎-𝟎𝟏-𝟎𝟏",
+        ),
+        (overrides, "en-u-ca-iso8601-hc-h24", "arab", "١٩٧٠-٠١-٠١"),
+    ] {
+        let fmt = js.build(locale, options);
+        let resolved = js.call(DateTimeFormatMethod::ResolvedOptions, fmt, &[]);
+        assert_eq!(js.get(resolved, "locale"), js.text(identifier));
+        assert_eq!(js.get(resolved, "numberingSystem"), js.text(system));
+        assert_eq!(
+            js.invoke(fmt, Value::Null).unwrap(),
+            BuiltinStep::Return(js.text(expected))
+        );
+        let parts = js.call(DateTimeFormatMethod::FormatToParts, fmt, &[Value::Null]);
+        assert_eq!(js.parts(parts).0, expected);
+    }
+}
