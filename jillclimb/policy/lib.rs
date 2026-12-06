@@ -294,14 +294,19 @@ impl Budget {
         F: Future<Output = Result<T, H::Error>>,
     {
         let mut guard = self.reserve(host, Resource::HostOperations, 1)?;
-        let mut request = pin!(start());
-        poll_fn(|cx| {
-            guard.check(host)?;
-            let result = request.as_mut().poll(cx);
-            guard.check(host)?;
-            result.map_err(Fault::Host)
-        })
-        .await
+        let result = {
+            let mut request = pin!(start());
+            poll_fn(|cx| {
+                guard.check(host)?;
+                let result = request.as_mut().poll(cx);
+                guard.check(host)?;
+                result.map_err(Fault::Host)
+            })
+            .await
+        };
+        // The completed request's destructor is also host code.
+        guard.check(host)?;
+        result
     }
 
     /// Meter a purpose-specific service supplied by the caller. The host must
@@ -326,11 +331,13 @@ impl Budget {
         let mut guard = self.reserve(host, Resource::MemoryBytes, bytes)?;
         let mut buffer = guard.host_call(host, start).await?;
         let read = buffer.as_ref();
+        guard.check(host)?;
         if read.len() != slots {
             return Err(Fault::Capacity);
         }
         let ptr = read.as_ptr();
         let write = buffer.as_mut();
+        guard.check(host)?;
         if write.len() != slots || (slots != 0 && write.as_ptr() != ptr) {
             return Err(Fault::Capacity);
         }

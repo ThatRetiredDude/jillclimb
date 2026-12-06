@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
+
 use std::cell::Cell;
 use std::convert::Infallible;
 use std::error::Error;
@@ -45,6 +46,42 @@ impl AsRef<[u8]> for Disjoint {
 impl AsMut<[u8]> for Disjoint {
     fn as_mut(&mut self) -> &mut [u8] {
         &mut self.write
+    }
+}
+
+#[derive(Debug)]
+struct CancelView<'a> {
+    cancel: &'a Cell<bool>,
+    on_read: bool,
+    slot: [u8; 1],
+}
+
+impl AsRef<[u8]> for CancelView<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self.cancel.set(self.on_read);
+        &self.slot
+    }
+}
+
+impl AsMut<[u8]> for CancelView<'_> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        assert!(!self.cancel.get());
+        self.cancel.set(true);
+        &mut self.slot
+    }
+}
+
+struct CancelOnDrop<'a>(&'a Cell<bool>);
+
+impl CancelOnDrop<'_> {
+    fn cancelled(&self) -> bool {
+        self.0.get()
+    }
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.set(true);
     }
 }
 
@@ -424,4 +461,47 @@ fn no_ambient_services() {
         );
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
+}
+
+/// Cancellation during host buffer validation prevents commitment and
+/// stops before requesting another view, even if the capacity is valid.
+#[test]
+fn cancellation_in_storage_views() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for on_read in [true, false] {
+            let host = Cancellable(Cell::new(false));
+            let mut budget = Budget::new(&policy);
+            let error = finish(budget.storage(&host, 1, || {
+                ready(Ok(CancelView {
+                    cancel: &host.0,
+                    on_read,
+                    slot: [0],
+                }))
+            }))
+            .unwrap_err();
+            assert_eq!(error, Fault::Cancelled);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+    }
+}
+
+/// A ready request can still cancel the operation in its destructor.
+#[test]
+fn cancellation_on_completion() {
+    let host = Cancellable(Cell::new(false));
+    let mut budget = Budget::new(&Policy::permissive());
+    let polled = Cell::new(false);
+    let result = finish(budget.host_call(&host, || {
+        let marker = CancelOnDrop(&host.0);
+        let polled = &polled;
+        poll_fn(move |_| {
+            polled.set(true);
+            assert!(!marker.cancelled());
+            Poll::Ready(Ok(()))
+        })
+    }));
+    assert!(polled.get());
+    assert_eq!(result, Err(Fault::Cancelled));
+    assert_eq!(budget.used(Resource::HostOperations), 0);
 }
