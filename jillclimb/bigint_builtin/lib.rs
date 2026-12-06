@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use bigint::BigInt;
+use bigint_ops::Integer;
 use bigint_store::{BigIntHost, BigInts};
 use binary::to_integer_saturating;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
@@ -282,17 +283,17 @@ where
 
 /// The primitive part of `ToBigInt` for integer widths and typed storage.
 /// Only the explicit `BigInt` function accepts a Number.
-pub async fn to_bigint<H>(
+pub fn to_bigint<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
     integers: &mut BigInts<H>,
     primitive: Value,
-) -> Result<Result<BigIntId, ErrorKind>, Fault<H::Error>>
+) -> impl Future<Output = Result<Result<BigIntId, ErrorKind>, Fault<H::Error>>>
 where
     H: HeapHost + BigIntHost,
 {
-    convert(host, budget, heap, integers, primitive, None).await
+    convert(host, budget, heap, integers, primitive, None)
 }
 
 async fn convert<H>(
@@ -307,39 +308,40 @@ where
     H: HeapHost + BigIntHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
-    let id = match primitive {
+    let integer = match primitive {
         Value::Undefined | Value::Null | Value::Number(_) | Value::Symbol(_) => {
             return Ok(Err(ErrorKind::Type));
         }
-        Value::Boolean(boolean) => {
-            let integer = if boolean { BigInt::ONE } else { BigInt::ZERO };
-            if let Some(width) = width {
-                bigint_ops::truncate(host, budget, integers, integer, width.bits, width.signed)
-                    .await?
-            } else {
-                integers.intern(host, budget, integer).await?
-            }
-        }
+        Value::Boolean(true) => Integer::Borrowed(BigInt::ONE),
+        Value::Boolean(false) => Integer::Borrowed(BigInt::ZERO),
+        Value::BigInt(id) => Integer::Stored(id),
         Value::String(id) => {
             let units = heap.string(id)?;
-            let integer = if let Some(width) = width {
-                bigint_ops::truncate_string(host, budget, integers, units, width.bits, width.signed)
-                    .await?
+            let parsed = if let Some(Width { bits, signed }) = width {
+                pin!(bigint_ops::truncate_string(
+                    host, budget, integers, units, bits, signed
+                ))
+                .await
             } else {
-                bigint_ops::from_string(host, budget, integers, units).await?
+                pin!(bigint_ops::from_string(host, budget, integers, units)).await
             };
-            return Ok(integer.ok_or(ErrorKind::Syntax));
-        }
-        Value::BigInt(id) => {
-            if let Some(width) = width {
-                bigint_ops::truncate(host, budget, integers, id, width.bits, width.signed).await?
-            } else {
-                integers.get(id)?;
-                id
-            }
+            return Ok(parsed?.ok_or(ErrorKind::Syntax));
         }
         // Callers must complete ToPrimitive before entering this operation.
         Value::Object(_) => return Err(Fault::Unsupported),
+    };
+    let id = match (width, integer) {
+        (Some(Width { bits, signed }), integer) => {
+            pin!(bigint_ops::truncate(
+                host, budget, integers, integer, bits, signed
+            ))
+            .await?
+        }
+        (None, Integer::Borrowed(value)) => pin!(integers.intern(host, budget, value)).await?,
+        (None, Integer::Stored(id)) => {
+            integers.get(id)?;
+            id
+        }
     };
     Ok(Ok(id))
 }
