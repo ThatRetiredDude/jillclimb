@@ -700,10 +700,22 @@ fn cancel_on_scratch_release() {
             realm.invoke(RegExpMethod::Constructor, Value::Undefined, &invalid),
             Err(Fault::Cancelled)
         );
-        for method in [RegExpMethod::Exec, RegExpMethod::Test] {
+        for method in [
+            RegExpMethod::Exec,
+            RegExpMethod::Test,
+            RegExpMethod::Match,
+            RegExpMethod::Search,
+            RegExpMethod::Replace,
+            RegExpMethod::Split,
+        ] {
             let mut realm = Realm::new(&policy);
             let id = realm.regexp("b", "g");
             let arg = [Value::String(realm.string("ab"))];
+            let name = PropertyKey::String(realm.string("flags"));
+            let flags = Value::String(realm.string("g"));
+            realm.define(id, name, Partial::value(flags));
+            let key = realm.last_index(id).key;
+            realm.define(id, key, Partial::value(Value::Number(-0.0)));
             realm.host.cancel_on_release.set(true);
             assert_eq!(
                 realm.invoke(method, Value::Object(id), &arg),
@@ -714,7 +726,7 @@ fn cancel_on_scratch_release() {
             assert_eq!(realm.budget.check(&realm.host), Err(Fault::Cancelled));
             let mut inspect = Budget::new(&policy);
             let last = LastIndex::get(&realm.host, &mut inspect, &realm.heap, id).unwrap();
-            assert!(last.value.same_value(Value::Number(0.0)));
+            assert!(last.value.same_value(Value::Number(-0.0)));
             assert!(
                 realm
                     .heap
@@ -724,6 +736,59 @@ fn cancel_on_scratch_release() {
             );
         }
     }
+}
+
+/// Deeply nested lookaheads and native symbol dispatch stay on a bounded
+/// host stack. Only a global match or replacement resets the index.
+#[test]
+fn native_symbol_methods() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(check_symbol_methods)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn check_symbol_methods() {
+    let mut realm = Realm::new(&Policy::default());
+    realm.string("length");
+    let source = format!("{}b{}(b)", "(?=".repeat(512), ")".repeat(512));
+    let id = realm.regexp(&source, "g");
+    let receiver = Value::Object(id);
+    let flags = Value::String(realm.string("g"));
+    let name = PropertyKey::String(realm.string("flags"));
+    realm.define(id, name, Partial::value(flags));
+    let key = realm.last_index(id).key;
+    realm.define(id, key, Partial::value(Value::Number(-0.0)));
+    let arg = [Value::String(realm.string("aabc"))];
+    assert_eq!(
+        realm.invoke(RegExpMethod::Search, receiver, &arg),
+        Ok(BuiltinStep::Return(Value::Number(2.0)))
+    );
+    let BuiltinStep::Return(Value::Object(parts)) =
+        realm.invoke(RegExpMethod::Split, receiver, &arg).unwrap()
+    else {
+        panic!("expected split array")
+    };
+    assert_eq!(realm.field(parts, "length"), Value::Number(3.0));
+    for (key, text) in [("0", "aa"), ("1", "b"), ("2", "c")] {
+        assert_eq!(realm.field(parts, key), Value::String(realm.string(text)));
+    }
+    assert!(realm.last_index(id).value.same_value(Value::Number(-0.0)));
+    let BuiltinStep::Return(Value::Object(matches)) =
+        realm.invoke(RegExpMethod::Match, receiver, &arg).unwrap()
+    else {
+        panic!("expected matches")
+    };
+    assert_eq!(realm.field(matches, "length"), Value::Number(1.0));
+    assert_eq!(realm.field(matches, "0"), Value::String(realm.string("b")));
+    assert!(realm.last_index(id).value.same_value(Value::Number(0.0)));
+    let replacement = [arg[0], Value::String(realm.string("$1!"))];
+    let step = realm
+        .invoke(RegExpMethod::Replace, receiver, &replacement)
+        .unwrap();
+    assert_eq!(realm.text(step), "aab!c");
 }
 
 /// Refusal, invalid capacity and suspension at each growth release
