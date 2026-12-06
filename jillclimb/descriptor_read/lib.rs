@@ -7,7 +7,7 @@ use core::pin::pin;
 use access::{Get, Selection, select_named};
 use call::{Arguments, CallStep};
 use coerce::to_boolean;
-use heap::{Heap, HeapHost};
+use heap::{PropertyRead, Heap, HeapHost};
 use intrinsic::ReflectMethod;
 use policy::{Budget, Fault};
 use property::{Change, Partial};
@@ -115,13 +115,13 @@ impl Resume {
                     let mut units = [0; "configurable".len()];
                     let name = self.field.name(&mut units).ok_or(Fault::InvalidState)?;
                     match select_named(host, budget, heap, self.object, name)? {
-                        Selection::Absent => None,
+                        Selection::Absent | Selection::Namespace(PropertyRead::Absent) => None,
                         Selection::Indexed(..) => return Err(Fault::InvalidState),
-                        Selection::Proxy(_) | Selection::Uninitialized => {
+                        Selection::Proxy(_) | Selection::Namespace(PropertyRead::Uninitialized) => {
                             self.phase = Phase::Has;
                             return Ok(Read::Intercept(self));
                         }
-                        Selection::Own(desc) => match Get::from_descriptor(desc) {
+                        Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => match Get::from_descriptor(desc) {
                             Get::Value(value) => Some(value),
                             Get::Getter(callee) => {
                                 return Ok(Read::Getter {

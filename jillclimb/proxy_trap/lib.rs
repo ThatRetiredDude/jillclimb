@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use access::{Get, Selection};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use heap::{Heap, HeapHost, ObjectKind, ProxySlots};
+use heap::{PropertyRead, Heap, HeapHost, ObjectKind, ProxySlots};
 use intrinsic::{Builtin, ReflectMethod};
 use policy::{Budget, Fault};
 use property::{Descriptor, Kind};
@@ -32,13 +32,13 @@ enum Read {
 impl Read {
     const fn selected(selection: Selection, receiver: Value) -> Self {
         let get = match selection {
-            Selection::Absent => Get::Value(Value::Undefined),
-            Selection::Uninitialized => {
+            Selection::Absent | Selection::Namespace(PropertyRead::Absent) => Get::Value(Value::Undefined),
+            Selection::Namespace(PropertyRead::Uninitialized) => {
                 return Self::Ordinary(CallStep::Complete(BuiltinStep::Error(
                     ErrorKind::Reference,
                 )));
             }
-            Selection::Own(desc) => Get::from_descriptor(desc),
+            Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => Get::from_descriptor(desc),
             Selection::Proxy(owner) | Selection::Indexed(owner, _) => {
                 return Self::Get(owner, receiver);
             }
@@ -57,7 +57,8 @@ impl Read {
     const fn presence(selection: Selection) -> Self {
         let found = match selection {
             Selection::Absent | Selection::Indexed(_, Index::Invalid) => false,
-            Selection::Own(_) | Selection::Uninitialized => true,
+            Selection::Own(_) => true,
+            Selection::Namespace(property) => property.is_present(),
             Selection::Proxy(owner) | Selection::Indexed(owner, Index::At(_)) => {
                 return Self::Has(owner);
             }

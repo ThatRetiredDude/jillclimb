@@ -857,3 +857,47 @@ fn nullish_super_receiver() {
         assert_eq!(complete(step), BuiltinStep::Return(expected));
     }
 }
+
+/// A namespace anywhere along an ordinary prototype chain rejects
+/// writes before and after initialization, even to an absent property.
+#[test]
+fn namespace_set() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let ns = ready(heap.create_namespace(&Local, &mut budget, 0)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 5, 4)).unwrap();
+        let name = heap.intern_index(&Local, &mut budget, 1).unwrap();
+        let mut batch = heap.batch();
+        let cell = batch.create_export(&Local, &mut budget, 1, None).unwrap();
+        batch.commit();
+        heap.prepend_export(&Local,&mut budget,ns,name,heap::NamespaceTarget::Cell(cell)).unwrap();
+        let derived = heap.create_object(&Local,&mut budget,ObjectKind::Ordinary,Some(ns)).unwrap();
+        for init in [false,true] {
+            if init {
+                heap.set_export(&Local, &mut budget, cell, Value::Null).unwrap();
+            }
+            for receiver in [Value::Object(ns),Value::Object(derived)] {
+                for key in [Value::Number(1.0),Value::String(name),Value::Number(12345.0)] {
+                    let value = Value::Boolean(true);
+                    for strict in [false, true] {
+                        let got = direct(&mut budget,&mut heap,receiver,key,Action::Set { value, strict });
+                        if strict {
+                            assert!(matches!(got,BuiltinStep::Error(ErrorKind::Type)));
+                        } else {
+                            assert_eq!(result(got),value);
+                        }
+                    }
+                    let got = direct(&mut budget,&mut heap,receiver,key,Action::Get);
+                    if key == Value::Number(12345.0) {
+                        assert_eq!(result(got), Value::Undefined);
+                    } else if init {
+                        assert_eq!(result(got), Value::Null);
+                    } else {
+                        assert!(matches!(got, BuiltinStep::Error(ErrorKind::Reference)));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -8,7 +8,7 @@ use access::{Get, Selection, Set};
 use bigint_store::{BigIntHost, BigInts};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use coerce::Text;
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{PropertyRead, Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, ReflectMethod};
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -190,10 +190,13 @@ impl Reference {
             .await?
             .ok_or(Fault::InvalidState)?;
             match selection {
-                Selection::Absent => {
+                Selection::Namespace(PropertyRead::Uninitialized) => {
+                    return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference)));
+                }
+                Selection::Absent | Selection::Namespace(PropertyRead::Absent) => {
                     return Ok(getter(self.receiver, Get::Value(Value::Undefined)));
                 }
-                Selection::Own(desc) => {
+                Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => {
                     return Ok(getter(self.receiver, Get::from_descriptor(desc)));
                 }
                 Selection::Indexed(owner, index) => return self.indexed(heap, owner, index),
@@ -331,7 +334,16 @@ impl Reference {
         let selection = pin!(access::select_v(host, budget, heap, self.base(), key))
             .await?
             .ok_or(Fault::InvalidState)?;
+        // ECMA-262 10.4.6.9 rejects [[Set]] irrespective of the receiver.
+        if matches!(selection, Selection::Namespace(_))
+            && let (Action::Set { value, strict } | Action::SetFrom { value, strict, .. }) = self.action
+        {
+            return Ok(Decision::Step(assigned(false, value, strict)));
+        }
         let own = match selection {
+            Selection::Namespace(PropertyRead::Uninitialized) => {
+                return Ok(Decision::Step(CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference))));
+            }
             Selection::Proxy(owner) => return self.intercept(heap, owner, name),
             Selection::Indexed(owner, index) => {
                 if index == Index::Invalid
@@ -343,8 +355,8 @@ impl Reference {
                 }
                 return Ok(Decision::Step(self.indexed(heap, owner, index)?));
             }
-            Selection::Own(desc) => Some(desc),
-            Selection::Absent => None,
+            Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => Some(desc),
+            Selection::Absent | Selection::Namespace(PropertyRead::Absent) => None,
         };
         let (Action::Set { value, strict } | Action::SetFrom { value, strict, .. }) = self.action
         else {

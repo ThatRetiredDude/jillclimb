@@ -4536,8 +4536,8 @@ struct Located {
 #[derive(Clone, Copy, Debug)]
 pub enum Selection {
     Absent,
-    /// `HasProperty` succeeds, while `Get` throws before the binding initializes.
-    Uninitialized,
+    /// Namespace [[Set]] rejects every write, including absent names.
+    Namespace(PropertyRead),
     Own(Descriptor),
     Proxy(ObjectId),
     Indexed(ObjectId, typed_index::Index),
@@ -4548,7 +4548,8 @@ impl Selection {
         match self {
             Self::Absent => Ok(None),
             Self::Own(property) => Ok(Some(property)),
-            Self::Uninitialized | Self::Proxy(_) | Self::Indexed(..) => Err(Fault::Unsupported),
+            Self::Namespace(property) => property.ordinary(),
+            Self::Proxy(_) | Self::Indexed(..) => Err(Fault::Unsupported),
         }
     }
 }
@@ -4598,12 +4599,19 @@ impl Name<'_> {
                     return Ok(Selection::Indexed(id, index));
                 }
             }
+            if matches!(object.kind, ObjectKind::ModuleNamespace { .. }) {
+                let property = match self {
+                    Self::Existing(key) => heap.read_own(host, budget, id, key)?,
+                    Self::Unstored(_) => {
+                        budget.charge(host, Resource::Fuel, 1)?;
+                        PropertyRead::Absent
+                    }
+                };
+                budget.check(host)?;
+                return Ok(Selection::Namespace(property));
+            }
             let own = match self {
-                Self::Existing(key) => match heap.read_own(host, budget, id, key)? {
-                    PropertyRead::Absent => None,
-                    PropertyRead::Present(descriptor) => Some(descriptor),
-                    PropertyRead::Uninitialized => return Ok(Selection::Uninitialized),
-                },
+                Self::Existing(key) => heap.locate(host, budget, object, key)?.map(|p| p.descriptor),
                 Self::Unstored(text) => {
                     budget.charge(host, Resource::Fuel, 1)?;
                     heap.virtual_property(object.kind, text)?
