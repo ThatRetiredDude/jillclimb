@@ -36,6 +36,11 @@ pub enum Record {
         name: PrivateId,
         element: PrivateElement,
     },
+    Template {
+        program: u32,
+        target: u32,
+        cooked: ObjectId,
+    },
     Object {
         kind: ObjectKind,
         prototype: Option<ObjectId>,
@@ -157,6 +162,16 @@ impl Record {
                     }
                 }
             }
+            Self::Template {
+                program,
+                target,
+                cooked,
+            } => {
+                out.u8(8)?;
+                out.u32(program)?;
+                out.u32(target)?;
+                out.u32(cooked.index())
+            }
             Self::Object {
                 kind,
                 prototype,
@@ -255,6 +270,11 @@ impl Record {
                     },
                     _ => return Err(SnapshotError::Invalid),
                 },
+            }),
+            8 => Ok(Self::Template {
+                program: input.u32()?,
+                target: input.u32()?,
+                cooked: ObjectId::new(input.u32()?),
             }),
             4 => Ok(Self::Object {
                 extensible: input.flag()?,

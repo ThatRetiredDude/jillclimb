@@ -851,27 +851,38 @@ impl<H: HeapHost> Heap<H> {
         budget: &mut Budget,
         site: TemplateSite,
     ) -> Result<Option<ObjectId>, Fault<H::Error>> {
+        let object = self.find_template(site, || budget.charge(host, Resource::Fuel, 1))?;
+        budget.check(host)?;
+        Ok(object)
+    }
+
+    fn find_template<E>(
+        &self,
+        site: TemplateSite,
+        mut work: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<ObjectId>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
         let mut next = self.cursor.last_template;
         while let Some(index) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
+            work()?;
             let Entry::Template {
                 site: current,
                 value,
                 previous,
             } = self.slot(index)?
             else {
-                return Err(Fault::InvalidState);
+                return Err(Fault::InvalidState.into());
             };
             if value.index() >= index || previous.is_some_and(|p| p >= index) {
-                return Err(Fault::InvalidState);
+                return Err(Fault::InvalidState.into());
             }
             if current == site {
-                budget.check(host)?;
                 return Ok(Some(value));
             }
             next = previous;
         }
-        budget.check(host)?;
         Ok(None)
     }
 
@@ -2289,10 +2300,6 @@ impl<H: HeapHost> Heap<H> {
         if self.floor.is_some() || self.has_work() {
             return Err(SnapshotError::Busy);
         }
-        // TODO(anp) Preserve template sites once restore checks them against retained code.
-        if self.cursor.last_template.is_some() {
-            return Err(Fault::Unsupported.into());
-        }
         out.u32(encode(self.slots.capacity())?)?;
         out.u32(encode(self.units.capacity())?)?;
         out.u32(encode(self.cursor.slots)?)?;
@@ -2302,7 +2309,7 @@ impl<H: HeapHost> Heap<H> {
         }
         for (index, slot) in self.slots()?.iter().enumerate() {
             let record = match slot.0 {
-                Entry::Empty | Entry::Pending(..) | Entry::Template { .. } => {
+                Entry::Empty | Entry::Pending(..) => {
                     return Err(Fault::InvalidState.into());
                 }
                 Entry::ClassField(link) => Record::ClassField(link.field),
@@ -2341,6 +2348,11 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::Property(Property {
                     parameter: Some(_), ..
                 }) => return Err(Fault::Unsupported.into()),
+                Entry::Template { site, value, .. } => Record::Template {
+                    program: site.program,
+                    target: site.target,
+                    cooked: value,
+                },
                 Entry::Root(root) => Record::Root(root),
                 Entry::BoundArgument(value) => Record::BoundArgument(value),
                 Entry::DurationTail(fields) => Record::DurationTail(fields),
@@ -2595,6 +2607,31 @@ impl<H: HeapHost> Heap<H> {
                         index: links,
                     }
                 }
+                Record::Template {
+                    program,
+                    target,
+                    cooked,
+                } => {
+                    let site = TemplateSite { program, target };
+                    let index = encode(index)?;
+                    // Every pair is created by its own batch before registration.
+                    if !linked
+                        || cooked.index() >= index
+                        || self
+                            .cursor
+                            .last_template
+                            .is_some_and(|prev| prev >= cooked.index())
+                        || self.find_template(site, || input.work(1))?.is_some()
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    let previous = self.cursor.last_template.replace(index);
+                    Entry::Template {
+                        site,
+                        value: cooked,
+                        previous,
+                    }
+                }
                 Record::Symbol(id) => {
                     if let Some(id) = id {
                         self.string(id)?;
@@ -2731,8 +2768,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::Pending(..)
                 | Entry::Parameter(_)
                 | Entry::Export { .. }
-                | Entry::Namespace(_)
-                | Entry::Template { .. } => {
+                | Entry::Namespace(_) => {
                     return Err(SnapshotError::Invalid);
                 }
                 Entry::Root(None)
@@ -2741,6 +2777,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::DurationTail(_)
                 | Entry::FinalizationCell { .. }
                 | Entry::BoundArgument(_)
+                | Entry::Template { .. }
                 | Entry::String { .. }
                 | Entry::Symbol(_)
                 | Entry::RegisteredSymbol(_)
@@ -2856,6 +2893,140 @@ impl<H: HeapHost> Heap<H> {
             list,
             next,
         }))
+    }
+
+    /// Check the frozen object pairs of a staged heap before publication.
+    /// The caller must also match each pair to a retained template instruction.
+    pub fn check_templates<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        mut check: impl FnMut(
+            &mut Decoder<'_, H, R>,
+            TemplatePart<'_>,
+        ) -> Result<(), SnapshotError<H::Error, R::Error>>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let mut next = self.cursor.last_template;
+        while let Some(slot) = next {
+            input.work(1)?;
+            let Entry::Template {
+                site,
+                value: cooked,
+                previous,
+            } = self.slot(slot)?
+            else {
+                return Err(SnapshotError::Invalid);
+            };
+            if cooked.index() >= slot || previous.is_some_and(|p| p >= cooked.index()) {
+                return Err(SnapshotError::Invalid);
+            }
+            next = previous;
+            let cooked_array = self.object(cooked)?;
+            let ObjectKind::Array {
+                length,
+                writable: false,
+            } = cooked_array.kind
+            else {
+                return Err(SnapshotError::Invalid);
+            };
+            let mut cooked_keys = cooked_array.last;
+            let Value::Object(raw) = self.template_data(input, cooked, &mut cooked_keys, None)?
+            else {
+                return Err(SnapshotError::Invalid);
+            };
+            if raw.index() <= cooked.index() || raw.index() >= slot {
+                return Err(SnapshotError::Invalid);
+            }
+            let raw_array = self.object(raw)?;
+            let prototype = Some(self.intrinsic(Intrinsic::ArrayPrototype)?);
+            if length == 0
+                || cooked_array.kind != raw_array.kind
+                || cooked_array.prototype != prototype
+                || raw_array.prototype != prototype
+                || cooked_array.extensible
+                || raw_array.extensible
+                || cooked_array.last.is_some_and(|p| p >= slot)
+                || raw_array.last.is_some_and(|p| p >= slot)
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            let mut raw_keys = raw_array.last;
+            for index in (0..length).rev() {
+                let value = self.template_data(input, cooked, &mut cooked_keys, Some(index))?;
+                let cooked = if let Value::String(id) = value {
+                    Some(self.string(id)?)
+                } else if matches!(value, Value::Undefined) {
+                    None
+                } else {
+                    return Err(SnapshotError::Invalid);
+                };
+                let Value::String(id) =
+                    self.template_data(input, raw, &mut raw_keys, Some(index))?
+                else {
+                    return Err(SnapshotError::Invalid);
+                };
+                check(
+                    input,
+                    TemplatePart {
+                        site,
+                        length,
+                        index,
+                        cooked,
+                        raw: self.string(id)?,
+                    },
+                )?;
+            }
+            if cooked_keys.is_some() || raw_keys.is_some() {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        Ok(())
+    }
+
+    /// Property links follow reverse insertion order. The raw link was
+    /// created last, immediately after the numbered elements.
+    fn template_data<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        owner: ObjectId,
+        next: &mut Option<u32>,
+        index: Option<u32>,
+    ) -> Result<Value, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        input.work(1)?;
+        let slot = next.ok_or(SnapshotError::Invalid)?;
+        let Entry::Property(row) = self.slot(slot)? else {
+            return Err(SnapshotError::Invalid);
+        };
+        *next = row.previous_for(owner, slot)?;
+        let PropertyKey::String(key) = row.key else {
+            return Err(SnapshotError::Invalid);
+        };
+        let units = self.string(key)?;
+        let valid = if index.is_some() {
+            array_index(units) == index
+        } else {
+            units.iter().copied().eq("raw".encode_utf16())
+        };
+        let Some(Descriptor {
+            configurable: false,
+            enumerable,
+            kind: Kind::Data {
+                value,
+                writable: false,
+            },
+        }) = row.descriptor
+        else {
+            return Err(SnapshotError::Invalid);
+        };
+        if !valid || row.parameter.is_some() || enumerable != index.is_some() {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(value)
     }
 
     /// A realm with an initialized heap must have every bootstrap root
@@ -3393,6 +3564,15 @@ struct FieldLink {
 pub struct TemplateSite {
     pub program: u32,
     pub target: u32,
+}
+
+/// Immutable text from the two arrays being linked to retained code.
+pub struct TemplatePart<'a> {
+    pub site: TemplateSite,
+    pub length: u32,
+    pub index: u32,
+    pub cooked: Option<&'a [u16]>,
+    pub raw: &'a [u16],
 }
 
 // This separate buffer never forms part of the guest object graph.

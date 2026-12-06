@@ -945,6 +945,7 @@ impl<H: Runtime> State<H> {
                 valid_value,
                 |id| matches!(heap.symbol_key(id), Ok(None)),
             )?;
+            template::check_snapshot(input, heap, programs)?;
             for index in 0..heap.slot_count()? {
                 input.work(1)?;
                 if let Some((name, element)) = heap.private_at(index)? {

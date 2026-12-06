@@ -34,6 +34,7 @@ interpreter_library(
         "//jillclimb/regexp/regexp_snapshot",
         "//jillclimb/snapshot",
         "//jillclimb/suspension",
+        "//jillclimb/template",
         "//jillclimb/value",
         "//jillclimb/vm_async",
         "//jillclimb/vm_call",

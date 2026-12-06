@@ -2366,12 +2366,14 @@ fn template_publication() {
         );
         assert_eq!(heap.kind(other), Err(Fault::InvalidState));
         assert_eq!(heap.template(&host, &mut budget, site), Ok(Some(array)));
-        let mut data = Packet::default();
-        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
-        assert_eq!(
-            heap.write_snapshot(&mut out),
-            Err(SnapshotError::Fault(Fault::Unsupported))
-        );
+        let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+        let (mut input, mut staging) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        assert!(matches!(
+            finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        assert_eq!(staging.used(Resource::MemoryBytes), 0);
         assert_eq!(
             heap.template(
                 &host,

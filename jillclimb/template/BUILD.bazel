@@ -11,7 +11,19 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/programs",
         "//jillclimb/property",
+        "//jillclimb/snapshot",
         "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "restore_test",
+    size = "small",
+    src = "restore_test.rs",
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
+        "//jillclimb",
     ],
 )
 

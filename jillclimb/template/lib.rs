@@ -7,8 +7,9 @@ use bytecode::{Constant, ConstantId, Instruction, Program, Target, Text};
 use heap::{Heap, HeapHost, ObjectKind, TemplateSite};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Host, Resource};
-use programs::CodeId;
+use programs::{CodeId, ProgramHost, Programs};
 use property::Partial;
+use snapshot::{Decoder, Reader, SnapshotError};
 use value::{ObjectId, PropertyKey, Value};
 
 struct Parts<'a, B> {
@@ -17,7 +18,18 @@ struct Parts<'a, B> {
     count: u32,
 }
 
-impl<B: AsRef<[u8]>> Parts<'_, B> {
+impl<'a, B: AsRef<[u8]>> Parts<'a, B> {
+    fn at(program: &'a Program<B>, target: Target) -> Option<Self> {
+        let Instruction::Template { first, count, .. } = program.instruction(target)? else {
+            return None;
+        };
+        Some(Self {
+            program,
+            first,
+            count,
+        })
+    }
+
     fn pair<E>(&self, index: u32) -> Result<(Option<Text>, Text), Fault<E>> {
         let offset = index.checked_mul(2).ok_or(Fault::Overflow)?;
         let first = self.first.0.checked_add(offset).ok_or(Fault::Overflow)?;
@@ -31,6 +43,31 @@ impl<B: AsRef<[u8]>> Parts<'_, B> {
             return Err(Fault::InvalidState);
         };
         Ok((cooked, raw))
+    }
+
+    fn check_text<H, R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        text: Text,
+        actual: &[u16],
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let mut expected = self.program.text(text).ok_or(SnapshotError::Invalid)?;
+        if expected.len() != actual.len() {
+            return Err(SnapshotError::Invalid);
+        }
+        for chunk in actual.chunks(256) {
+            input.work(chunk.len())?;
+            for &unit in chunk {
+                if expected.next() != Some(unit) {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn capacity<H>(&self, host: &H, budget: &mut Budget) -> Result<(usize, usize), Fault<H::Error>>
@@ -131,9 +168,7 @@ where
     B: AsRef<[u8]>,
 {
     budget.charge(host, Resource::Fuel, 1)?;
-    let Some(Instruction::Template { first, count, .. }) = program.instruction(target) else {
-        return Err(Fault::InvalidState);
-    };
+    let parts = Parts::at(program, target).ok_or(Fault::InvalidState)?;
     let site = TemplateSite {
         program: id.0,
         target: target.0,
@@ -141,12 +176,40 @@ where
     if let Some(object) = heap.template(host, budget, site)? {
         return Ok(object);
     }
-    let parts = Parts {
-        program,
-        first,
-        count,
-    };
     let (slots, units) = parts.capacity(host, budget)?;
     heap.reserve(host, budget, slots, units).await?;
     parts.publish(host, budget, heap, site)
+}
+
+/// Check every staged site and its exact UTF-16 contents against retained code.
+/// Validation consumes snapshot work and leaves guest fuel unchanged.
+pub fn check_snapshot<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    heap: &Heap<H>,
+    programs: &Programs<H>,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost + ProgramHost,
+    R: Reader,
+{
+    let result = heap.check_templates(input, |input, part| {
+        let program = programs
+            .get(CodeId(part.site.program))
+            .ok_or(SnapshotError::Invalid)?;
+        let parts = Parts::at(program, Target(part.site.target)).ok_or(SnapshotError::Invalid)?;
+        if parts.count != part.length {
+            return Err(SnapshotError::Invalid);
+        }
+        let (cooked, raw) = parts.pair(part.index)?;
+        match (cooked, part.cooked) {
+            (None, None) => {}
+            (Some(text), Some(actual)) => parts.check_text(input, text, actual)?,
+            _ => return Err(SnapshotError::Invalid),
+        }
+        parts.check_text(input, raw, part.raw)
+    });
+    if matches!(result, Err(SnapshotError::Fault(Fault::InvalidState))) {
+        return Err(SnapshotError::Invalid);
+    }
+    result
 }
