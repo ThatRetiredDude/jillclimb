@@ -9,7 +9,7 @@ use object_kind::{ArrayIteration, ObjectKind};
 use policy::{Fault, Host};
 use property::{Descriptor, Kind};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, PropertyKey, StringId, SymbolId, Value};
+use value::{BigIntId, ObjectId, PropertyKey, StringId, SymbolId, Value};
 
 /// Indices in a record remain untrusted until the heap checks all references.
 pub enum Record {
@@ -109,10 +109,6 @@ impl Record {
                     out.flag(d.enumerable)?;
                     match d.kind {
                         Kind::Data { value, writable } => {
-                            // TODO(anp) Remove when the realm restores BigInt storage.
-                            if matches!(value, Value::BigInt(_)) {
-                                return Err(Fault::Unsupported.into());
-                            }
                             out.u8(0)?;
                             out.flag(writable)?;
                             out.value(value)?;
@@ -325,6 +321,10 @@ where
             out.u8(15)?;
             function.write_snapshot(out)
         }
+        ObjectKind::BigInt(id) => {
+            out.u8(16)?;
+            out.u32(id.index())
+        }
         ObjectKind::Segmenter {
             granularity,
             locale,
@@ -346,8 +346,7 @@ where
         ObjectKind::RawJson => out.u8(21),
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
-        ObjectKind::BigInt(_)
-        | ObjectKind::Arguments { .. }
+        ObjectKind::Arguments { .. }
         | ObjectKind::RegExp { .. }
         | ObjectKind::RegExpStringIterator { .. }
         | ObjectKind::ArrayBuffer(_)
@@ -417,6 +416,7 @@ where
         },
         14 => ObjectKind::Promise(jobs::Promise::read_snapshot(input)?),
         15 => ObjectKind::PromiseFunction(jobs::Function::read_snapshot(input)?),
+        16 => ObjectKind::BigInt(BigIntId::new(input.u32()?)),
         18 => ObjectKind::Segmenter {
             granularity: StringId::new(input.u32()?),
             locale: StringId::new(input.u32()?),

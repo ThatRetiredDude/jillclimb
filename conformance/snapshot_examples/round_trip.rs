@@ -473,6 +473,30 @@ fn module_captures() {
         let restored = run(Realm::restore(
             &Local,
             &stricter,
+
+/// Properties, lexical aliases and queued reactions retain one integer
+/// identity. Both formats restore the same canonical limbs and spent fuel.
+#[test]
+fn bigint_references() {
+    let policy = Policy::default();
+    let compile_script =
+        |text| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+    let setup = compile_script(
+        "let n = BigInt('-18446744073709551617'); let obj = { n: n }; Promise.resolve(n).then(v => { obj.settled = v; }); n",
+    );
+    let step = compile_script("obj.n === n && n === BigInt('-18446744073709551617')");
+    let settled = compile_script("obj.settled === n");
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let original = Realm::new(&Local, &policy);
+        let Value::BigInt(id) = run(original.execute(&setup)).unwrap() else {
+            panic!("expected integer")
+        };
+        let mut output = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut output).unwrap();
+        let host = Local;
+        let restored = run(Realm::restore(
+            &host,
+            &policy,
             &checkpoint,
             &mut output.input(),
         ))
@@ -486,4 +510,98 @@ fn module_captures() {
             Err(ExecutionError::Fault(Fault::Exhausted(Resource::Modules)))
         ));
     }
+}
+
+        for instance in [&original, &restored] {
+            instance
+                .with_bigint(id, |negative, limbs| {
+                    assert!(negative);
+                    assert_eq!(limbs, [1, 0, 1]);
+                    assert!(matches!(
+                        instance.snapshot(&mut Output::new(encoding)),
+                        Err(SnapshotError::Busy)
+                    ));
+                })
+                .unwrap();
+            assert_eq!(run(instance.execute(&step)).unwrap(), Value::Boolean(true));
+            assert!(run(instance.run_next_job()).unwrap());
+            assert!(!run(instance.run_next_job()).unwrap());
+            assert_eq!(
+                run(instance.execute(&settled)).unwrap(),
+                Value::Boolean(true)
+            );
+        }
+        let mut before = Output::new(encoding);
+        let mut after = Output::new(encoding);
+        let a = original.snapshot(&mut before).unwrap();
+        let b = restored.snapshot(&mut after).unwrap();
+        assert_eq!(before.bytes(), after.bytes());
+        for &resource in Resource::ALL {
+            assert_eq!(a.budget().used(resource), b.budget().used(resource));
+        }
+    }
+}
+
+/// Each integer reference must resolve, even when all quotas are disabled.
+#[test]
+fn invalid_bigint_references() {
+    let policy = Policy::permissive();
+    let program = run(compile(
+        &Local,
+        "let n = 42n; let box = { n: n }; Promise.resolve(n); n",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let realm = Realm::new(&Local, &policy);
+    let Value::BigInt(id) = run(realm.execute(&program)).unwrap() else {
+        panic!("expected integer")
+    };
+    let mut output = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut output).unwrap();
+    let mut input = output.input();
+    let mut data = Vec::new();
+    while let Some(atom) = input.read().unwrap() {
+        data.push(atom);
+    }
+    let mut count = 0;
+    for (at, pair) in data.windows(2).enumerate() {
+        // Value tag 8 occurs in the property, binding and Promise result.
+        if pair != [Atom::U8(8), Atom::U32(id.index())] {
+            continue;
+        }
+        count += 1;
+        let mut bad = Output::new(Encoding::Varint);
+        for (index, &atom) in data.iter().enumerate() {
+            bad.write(if index == at + 1 {
+                Atom::U32(u32::MAX)
+            } else {
+                atom
+            })
+            .unwrap();
+        }
+        assert!(matches!(
+            run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut bad.input()
+            )),
+            Err(SnapshotError::Invalid)
+        ));
+    }
+    assert!(count >= 3);
+    let restored = run(Realm::restore(
+        &Local,
+        &policy,
+        &checkpoint,
+        &mut output.input(),
+    ))
+    .unwrap();
+    restored
+        .with_bigint(id, |negative, words| {
+            assert!(!negative);
+            assert_eq!(words, [42]);
+        })
+        .unwrap();
 }

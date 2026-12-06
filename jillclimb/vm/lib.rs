@@ -31,7 +31,7 @@ use vm_call::{Activation, CallArgs, Calls, Flow};
 use vm_flow::{Step, write};
 use vm_step::Action;
 
-const SNAPSHOT_VERSION: u32 = 2;
+const SNAPSHOT_VERSION: u32 = 3;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
@@ -115,12 +115,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
             jobs,
             integers,
         } = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
-        // TODO(anp) Write the integer store with checked references in every section.
-        if integers.contains(BigIntId::new(1)) {
-            return Err(Fault::Unsupported.into());
-        }
         let mut out = Encoder::new(self.host, writer, budget, SNAPSHOT_VERSION)?;
         programs.write_snapshot(&mut out)?;
+        integers.write_snapshot(&mut out)?;
         out.flag(heap.is_some())?;
         if let Some(heap) = heap {
             heap.write_snapshot(&mut out)?;
@@ -652,6 +649,8 @@ impl<H: Runtime> State<H> {
         self.budget = budget;
         self.programs = pin!(Programs::read_snapshot(host, &mut self.budget, &mut input)).await?;
         let programs = &self.programs;
+        self.integers = pin!(BigInts::read_snapshot(host, &mut self.budget, &mut input)).await?;
+        let valid_bigint = |id| self.integers.contains(id);
         if input.flag()? {
             let mut heap = pin!(Heap::stage_snapshot(
                 host,
@@ -663,6 +662,8 @@ impl<H: Runtime> State<H> {
                     } = kind
                     {
                         programs.valid_function(program, function)
+                    } else if let ObjectKind::BigInt(id) = kind {
+                        valid_bigint(id)
                     } else {
                         matches!(
                             kind,
@@ -678,7 +679,7 @@ impl<H: Runtime> State<H> {
                 &mut self.budget,
                 &mut input,
                 &mut heap,
-                |_| false,
+                valid_bigint,
             ))
             .await?;
             self.heap = Some(heap);
@@ -689,7 +690,7 @@ impl<H: Runtime> State<H> {
             Value::Object(_) | Value::String(_) | Value::Symbol(_) => {
                 heap.is_some_and(|h| h.check_value(value).is_ok())
             }
-            Value::BigInt(_) => false,
+            Value::BigInt(id) => valid_bigint(id),
         };
         let is_constructor = |id| match heap.and_then(|h| h.kind(id).ok()) {
             Some(ObjectKind::Builtin(b)) => b.is_constructor(),

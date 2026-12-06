@@ -1691,14 +1691,12 @@ impl<H: HeapHost> Heap<H> {
                     descriptor: Some(d),
                     ..
                 }) => {
-                    // TODO(anp) Check external integer-store handles when the store is retained.
-                    if matches!(
-                        d.kind,
-                        Kind::Data {
-                            value: Value::BigInt(_),
-                            ..
-                        }
-                    ) {
+                    if let Kind::Data {
+                        value: Value::BigInt(id),
+                        ..
+                    } = d.kind
+                        && !external(ObjectKind::BigInt(id))
+                    {
                         return Err(SnapshotError::Invalid);
                     }
                     self.check_descriptor(d)?;
@@ -2003,7 +2001,8 @@ impl<H: HeapHost> Heap<H> {
                 Segments::at_boundary(kind, self.string(text)?, index, || input.work(1))?
                     .ok_or(SnapshotError::Invalid)?;
             }
-            ObjectKind::Function { .. }
+            ObjectKind::BigInt(_)
+            | ObjectKind::Function { .. }
             | ObjectKind::Promise(_)
             | ObjectKind::PromiseFunction(_) => {
                 if !external(object.kind) {
@@ -2011,7 +2010,6 @@ impl<H: HeapHost> Heap<H> {
                 }
             }
             ObjectKind::HostFunction(Some(_))
-            | ObjectKind::BigInt(_)
             | ObjectKind::Arguments { .. }
             | ObjectKind::RegExp { .. }
             | ObjectKind::RegExpStringIterator { .. }

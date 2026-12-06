@@ -897,23 +897,64 @@ fn hostile_heap_records() {
     }
 }
 
-/// A snapshot cannot preserve data handles into a store the realm has
-/// not installed. Reject them instead of producing an unusable checkpoint.
+/// Neither boxed integers nor primitive property values can be restored
+/// into a standalone heap without an integer store.
 #[test]
 fn missing_bigint_store() {
+    for number in [0, 1, u32::MAX] {
+        let id = BigIntId::new(number);
+        let object = |kind| Record::Object {
+            kind,
+            prototype: None,
+            extensible: true,
+        };
+        check_image(&[object(ObjectKind::BigInt(id))], &[], false);
+        let rows = [
+            Record::String { end: 0 },
+            object(ObjectKind::Ordinary),
+            Record::Property {
+                owner: ObjectId::new(1),
+                key: PropertyKey::String(StringId::new(0)),
+                descriptor: Some(Descriptor::data(Value::BigInt(id))),
+            },
+        ];
+        check_image(&rows, &[], false);
+    }
+}
+
+/// A boxed integer is recognized only when the linked store confirms
+/// the precise identity carried by the object record.
+#[test]
+fn linked_integer_wrapper() {
     let host = Provider::default();
-    let budget = Budget::new(&Policy::permissive());
-    let mut packet = Packet::default();
-    let mut out = Encoder::new(&host, &mut packet, &budget, 1).unwrap();
-    let row = Record::Property {
-        owner: ObjectId::new(0),
-        key: PropertyKey::String(StringId::new(1)),
-        descriptor: Some(Descriptor::data(Value::BigInt(BigIntId::new(0)))),
-    };
-    assert!(matches!(
-        row.write(&mut out),
-        Err(SnapshotError::Fault(Fault::Unsupported))
-    ));
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+    let id = BigIntId::new(5);
+    let object = heap
+        .create_object(&host, &mut budget, ObjectKind::BigInt(id), None)
+        .unwrap();
+    let (data, checkpoint) = Packet::capture(&host, &budget, &heap);
+    for accepted in [BigIntId::new(4), id] {
+        let mut stream = data.clone();
+        let (mut input, mut budget) =
+            Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+        let result = finish(Heap::stage_snapshot(
+            &host,
+            &mut budget,
+            &mut input,
+            |kind| matches!(kind, ObjectKind::BigInt(value) if value == accepted),
+        ));
+        if id == accepted {
+            let heap = result.unwrap();
+            input.finish().unwrap();
+            assert!(matches!(heap.kind(object).unwrap(), ObjectKind::BigInt(value) if value == id));
+        } else {
+            assert!(matches!(result, Err(SnapshotError::Invalid)));
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
+    }
 }
 
 /// Every restore allocation can fail, supply invalid capacity, suspend or
