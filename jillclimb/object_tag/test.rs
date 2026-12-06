@@ -93,3 +93,62 @@ fn primitive_identity() {
     };
     assert_eq!(value, Value::String(expected));
 }
+
+/// Revocation precedes tag lookup. A trap returning a non-string
+/// falls back to the array brand captured before the trap ran.
+#[test]
+fn proxy_tag() {
+    use heap::{ProxyKind, ProxySlots};
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 8, 0)).unwrap();
+    let handler = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let target = heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
+    let kind = ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(ProxySlots { target, handler }),
+    };
+    let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+    let revoker = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::ProxyRevoker(Some(proxy)),
+            None,
+        )
+        .unwrap();
+    let source = Value::Object(proxy);
+    let step = ready(begin(&Local, &mut budget, &mut heap, source)).unwrap();
+    let CallStep::Call {
+        callee,
+        args,
+        resume: next,
+        ..
+    } = step
+    else {
+        panic!("unexpected {step:?}")
+    };
+    assert_eq!(callee, heap.intrinsic(Intrinsic::ReflectGet).unwrap());
+    let key = Value::Symbol(heap.well_known(WellKnownSymbol::ToStringTag).unwrap());
+    assert_eq!(args.as_ref(), [source, key, source]);
+    heap.revoke_proxy(&Local, &mut budget, revoker).unwrap();
+    let tag = ready(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        next,
+        Ok(Value::Null),
+    ))
+    .unwrap();
+    let CallStep::Complete(BuiltinStep::Return(Value::String(id))) = tag else {
+        panic!()
+    };
+    assert_eq!(heap.string(id).unwrap(), b"[object Array]".map(u16::from));
+    let step = ready(begin(&Local, &mut budget, &mut heap, source)).unwrap();
+    assert!(matches!(
+        step,
+        CallStep::Complete(BuiltinStep::Error(call::ErrorKind::Type))
+    ));
+}

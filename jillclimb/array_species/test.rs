@@ -209,3 +209,60 @@ fn resumption() {
         Err(Fault::Exhausted(Resource::Fuel))
     ));
 }
+
+/// A proxy around an array intercepts its constructor read. A proxy
+/// returned for that constructor intercepts the separate species read.
+#[test]
+fn proxy_reads() {
+    use heap::{ProxyKind, ProxySlots};
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 8, 0)).unwrap();
+    let target = object(ready(array_create(&Local, &mut budget, &mut heap, 1, None)).unwrap());
+    let handler = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let kind = ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(ProxySlots { target, handler }),
+    };
+    let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+    let revoker = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::ProxyRevoker(Some(proxy)),
+            None,
+        )
+        .unwrap();
+    let PropertyKey::String(ctor) = constructor(&heap, &mut budget) else {
+        panic!()
+    };
+    let species = Value::Symbol(heap.well_known(WellKnownSymbol::Species).unwrap());
+    let mut step = ready(begin(&Local, &mut budget, &mut heap, proxy, 3)).unwrap();
+    let source = Value::Object(proxy);
+    for (key, read) in [(Value::String(ctor), source), (species, Value::Null)] {
+        let CallStep::Call {
+            callee,
+            args,
+            resume: next,
+            ..
+        } = step
+        else {
+            panic!("unexpected {step:?}")
+        };
+        assert_eq!(callee, heap.intrinsic(Intrinsic::ReflectGet).unwrap());
+        assert_eq!(args.as_ref(), [source, key, source]);
+        step = ready(resume(&Local, &mut budget, &mut heap, next, Ok(read))).unwrap();
+    }
+    let array = object(complete(step));
+    assert!(matches!(
+        heap.kind(array).unwrap(),
+        ObjectKind::Array { length: 3, .. }
+    ));
+    heap.revoke_proxy(&Local, &mut budget, revoker).unwrap();
+    assert_eq!(
+        complete(ready(begin(&Local, &mut budget, &mut heap, proxy, 1)).unwrap()),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+}

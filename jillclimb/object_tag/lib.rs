@@ -5,10 +5,9 @@
 
 use core::pin::pin;
 
-use access::Get;
 use call::BuiltinStep::Return;
 use call::CallStep::Complete;
-use call::{Arguments, BuiltinStep, CallStep};
+use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::WellKnownSymbol;
 use policy::{Budget, Fault, Resource};
@@ -89,16 +88,18 @@ fn lookup<H>(
 where
     H: HeapHost,
 {
-    let fallback = builtin_tag(heap.kind(object)?);
+    let receiver = Value::Object(object);
+    let fallback = match array_like::is_array(host, budget, heap, receiver)? {
+        None => return Ok(Tag::Invoke(Complete(BuiltinStep::Error(ErrorKind::Type)))),
+        Some(true) => "[object Array]",
+        Some(false) => builtin_tag(heap.kind(object)?),
+    };
     let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToStringTag)?);
-    match access::get(host, budget, heap, object, key)? {
-        Get::Value(value) => Ok(Tag::Format(value, fallback)),
-        Get::Getter(callee) => Ok(Tag::Invoke(CallStep::Call {
-            callee,
-            receiver: Value::Object(object),
-            args: Arguments::None,
-            resume: Resume(fallback),
-        })),
+    let step = proxy_trap::read_key(host, budget, heap, object, key, receiver)?;
+    if let Complete(Return(value)) = step {
+        Ok(Tag::Format(value, fallback))
+    } else {
+        Ok(Tag::Invoke(step.map_resume(|()| Resume(fallback))))
     }
 }
 
@@ -146,8 +147,6 @@ where
 const fn builtin_tag(kind: ObjectKind) -> &'static str {
     if kind.is_callable() {
         "[object Function]"
-    } else if matches!(kind, ObjectKind::Array { .. }) {
-        "[object Array]"
     } else if matches!(kind, ObjectKind::Arguments { .. }) {
         "[object Arguments]"
     } else if matches!(kind, ObjectKind::Boolean(_)) {

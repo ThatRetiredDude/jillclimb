@@ -4,7 +4,6 @@
 
 use core::pin::pin;
 
-use access::Get;
 use array_like::{array_with_prototype, list_capacity};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind, Source};
 use heap::{Batch, Heap, HeapHost, ObjectKind};
@@ -142,16 +141,12 @@ where
             pin!(array_create(host, budget, heap, length.get(), None)).await?,
         ));
     }
-    let constructor = access::named(host, budget, heap, original, &b"constructor".map(u16::from))?;
-    match constructor {
-        Get::Getter(callee) => Ok(CallStep::Call {
-            callee,
-            receiver: Value::Object(original),
-            args: Arguments::None,
-            resume: Resume(Phase::Constructor(length)),
-        }),
-        Get::Value(value) => pin!(species(host, budget, heap, length, value)).await,
-    }
+    let name = b"constructor".map(u16::from);
+    let step = pin!(proxy_trap::read_named(host, budget, heap, original, &name)).await?;
+    let CallStep::Complete(BuiltinStep::Return(constructor)) = step else {
+        return Ok(step.map_resume(|()| Resume(Phase::Constructor(length))));
+    };
+    pin!(species(host, budget, heap, length, constructor)).await
 }
 
 pub async fn resume<H>(
@@ -196,22 +191,18 @@ where
         // TODO(anp) add the foreign intrinsic Array check when objects
         // can be shared between realms.
         let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species)?);
-        match access::get(host, budget, heap, id, key)? {
-            Get::Value(value) => value,
-            Get::Getter(callee) => {
-                if !matches!(
-                    heap.kind(callee)?,
-                    ObjectKind::Builtin(Builtin::Array(ArrayMethod::Species))
-                ) {
-                    return Ok(CallStep::Call {
-                        callee,
-                        receiver: constructor,
-                        args: Arguments::None,
-                        resume: Resume(Phase::Species(length)),
-                    });
-                }
-                constructor
-            }
+        let step = proxy_trap::read_key(host, budget, heap, id, key, constructor)?;
+        if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+            value
+        } else if let CallStep::Call { callee, .. } = step
+            && matches!(
+                heap.kind(callee)?,
+                ObjectKind::Builtin(Builtin::Array(ArrayMethod::Species))
+            )
+        {
+            constructor
+        } else {
+            return Ok(step.map_resume(|()| Resume(Phase::Species(length))));
         }
     } else if matches!(constructor, Value::Undefined) {
         Value::Undefined
