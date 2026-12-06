@@ -577,6 +577,16 @@ fn inherited_namespace_set() {
                 REJECT
             );
         }
-        assert!(ready(define(&Local, &mut budget, &mut heap, child, index, Value::Null)).unwrap());
+        assert!(
+            ready(define(
+                &Local,
+                &mut budget,
+                &mut heap,
+                child,
+                index,
+                Value::Null
+            ))
+            .unwrap()
+        );
     }
 }
