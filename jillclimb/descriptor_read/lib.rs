@@ -117,7 +117,7 @@ impl Resume {
                     match select_named(host, budget, heap, self.object, name)? {
                         Selection::Absent => None,
                         Selection::Indexed(..) => return Err(Fault::InvalidState),
-                        Selection::Proxy(_) => {
+                        Selection::Proxy(_) | Selection::Uninitialized => {
                             self.phase = Phase::Has;
                             return Ok(Read::Intercept(self));
                         }

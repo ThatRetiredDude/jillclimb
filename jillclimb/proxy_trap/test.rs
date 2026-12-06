@@ -537,3 +537,37 @@ fn inherited_presence() {
         CallStep::Complete(BuiltinStep::Return(Value::Boolean(true)))
     ));
 }
+
+/// An inherited live export exists before module initialization. Reading it
+/// must throw, then follow the cell after the binding receives its value.
+#[test]
+fn inherited_module_binding() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let ns = ready(heap.create_namespace(&Local, &mut budget, 0)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 4, 1)).unwrap();
+        let name = heap.intern(&Local, &mut budget, &[120]).unwrap();
+        let key = PropertyKey::String(name);
+        let mut batch = heap.batch();
+        let cell = batch.create_export(&Local, &mut budget, 1, None).unwrap();
+        batch.commit();
+        heap.prepend_export(&Local, &mut budget, ns, name, heap::NamespaceTarget::Cell(cell)).unwrap();
+        let target = heap.create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(ns)).unwrap();
+        assert!(matches!(
+            has_key(&Local, &mut budget, &heap, target, key).unwrap(),
+            CallStep::Complete(BuiltinStep::Return(Value::Boolean(true)))
+        ));
+        assert!(matches!(
+            read_key(&Local, &mut budget, &heap, target, key, Value::Object(target)).unwrap(),
+            CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference))
+        ));
+        for value in [Value::Undefined, Value::Number(9.0)] {
+            heap.set_export(&Local, &mut budget, cell, value).unwrap();
+            assert!(matches!(
+                ready(read_named(&Local, &mut budget, &mut heap, target, &[120])).unwrap(),
+                CallStep::Complete(BuiltinStep::Return(actual)) if actual == value
+            ));
+        }
+    }
+}

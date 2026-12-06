@@ -4426,6 +4426,8 @@ struct Located {
 #[derive(Clone, Copy, Debug)]
 pub enum Selection {
     Absent,
+    /// HasProperty succeeds, while Get throws before the binding initializes.
+    Uninitialized,
     Own(Descriptor),
     Proxy(ObjectId),
     Indexed(ObjectId, typed_index::Index),
@@ -4436,7 +4438,7 @@ impl Selection {
         match self {
             Self::Absent => Ok(None),
             Self::Own(property) => Ok(Some(property)),
-            Self::Proxy(_) | Self::Indexed(..) => Err(Fault::Unsupported),
+            Self::Uninitialized | Self::Proxy(_) | Self::Indexed(..) => Err(Fault::Unsupported),
         }
     }
 }
@@ -4487,7 +4489,11 @@ impl Name<'_> {
                 }
             }
             let own = match self {
-                Self::Existing(key) => heap.read_own(host, budget, id, key)?.ordinary()?,
+                Self::Existing(key) => match heap.read_own(host, budget, id, key)? {
+                    PropertyRead::Absent => None,
+                    PropertyRead::Present(descriptor) => Some(descriptor),
+                    PropertyRead::Uninitialized => return Ok(Selection::Uninitialized),
+                },
                 Self::Unstored(text) => {
                     budget.charge(host, Resource::Fuel, 1)?;
                     heap.virtual_property(object.kind, text)?

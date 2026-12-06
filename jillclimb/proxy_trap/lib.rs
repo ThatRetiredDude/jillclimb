@@ -33,6 +33,9 @@ impl Read {
     const fn selected(selection: Selection, receiver: Value) -> Self {
         let get = match selection {
             Selection::Absent => Get::Value(Value::Undefined),
+            Selection::Uninitialized => {
+                return Self::Ordinary(CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference)));
+            }
             Selection::Own(desc) => Get::from_descriptor(desc),
             Selection::Proxy(owner) | Selection::Indexed(owner, _) => {
                 return Self::Get(owner, receiver);
@@ -52,7 +55,7 @@ impl Read {
     const fn presence(selection: Selection) -> Self {
         let found = match selection {
             Selection::Absent | Selection::Indexed(_, Index::Invalid) => false,
-            Selection::Own(_) => true,
+            Selection::Own(_) | Selection::Uninitialized => true,
             Selection::Proxy(owner) | Selection::Indexed(owner, Index::At(_)) => {
                 return Self::Has(owner);
             }
