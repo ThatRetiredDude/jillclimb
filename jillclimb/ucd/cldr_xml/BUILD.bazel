@@ -1,0 +1,7 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "cldr_xml",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+)

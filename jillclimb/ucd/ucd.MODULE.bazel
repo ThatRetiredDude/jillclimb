@@ -120,8 +120,10 @@ http_archive(
     build_file_content = """
 exports_files([
     "LICENSE",
+    "common/bcp47/timezone.xml",
     "common/main/en.xml",
     "common/main/root.xml",
+    "common/properties/scriptMetadata.txt",
     "common/supplemental/likelySubtags.xml",
     "common/supplemental/supplementalData.xml",
     "common/supplemental/supplementalMetadata.xml",

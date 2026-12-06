@@ -3,7 +3,10 @@ load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
 host_binary(
     name = "generate",
     src = "generate.rs",
-    deps = ["//jillclimb/language_tag"],
+    deps = [
+        "//jillclimb/language_tag",
+        "//jillclimb/ucd/cldr_xml",
+    ],
 )
 
 genrule(

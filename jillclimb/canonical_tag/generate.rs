@@ -9,6 +9,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+use cldr_xml::{attribute, elements};
 use language_tag::LanguageTag;
 
 const EMPTY: [u8; 8] = [0; 8];
@@ -280,34 +281,4 @@ fn padded<const N: usize>(text: &str) -> [u8; N] {
 fn well_formed_type(text: &str) -> bool {
     text.split('-')
         .all(|s| (3..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-}
-
-// CLDR uses double-quoted attributes. Read only literal start tags and
-// their attributes, never external entities, DTDs, or commented-out rules.
-fn elements(mut xml: &str) -> impl Iterator<Item = (&str, &str)> {
-    std::iter::from_fn(move || {
-        loop {
-            let (_, start) = xml.split_once('<')?;
-            if start.starts_with("!--") {
-                xml = start.split_once("-->").unwrap().1;
-                continue;
-            }
-            let (tag, rest) = start.split_once('>').unwrap();
-            xml = rest;
-            if let Some(parts) = tag.split_once(char::is_whitespace) {
-                return Some(parts);
-            }
-        }
-    })
-}
-
-fn attribute<'a>(mut attrs: &'a str, key: &str) -> Option<&'a str> {
-    while let Some((name, value)) = attrs.split_once("=\"") {
-        let (text, rest) = value.split_once('"').unwrap();
-        if name.trim() == key {
-            return Some(text);
-        }
-        attrs = rest;
-    }
-    None
 }
