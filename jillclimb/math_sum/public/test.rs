@@ -152,6 +152,17 @@ fn negative_rounding_boundary() {
     );
 }
 
+/// An exact negative sum at the subnormal boundary needs no rounding,
+/// whether supplied as one normal term or two subnormal terms.
+#[test]
+fn negative_smallest_normal() {
+    check(
+        "const normal = -2.2250738585072014e-308, tiny = Number.MIN_VALUE;
+         Math.sumPrecise([normal]) === normal &&
+         Math.sumPrecise([normal + tiny, -tiny]) === normal",
+    );
+}
+
 /// Literals, strings, `BigInt` values and exact sums round the same halfway
 /// integer. A distant unit breaks the tie in either direction.
 #[test]
