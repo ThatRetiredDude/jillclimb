@@ -11,7 +11,7 @@ use cursor::{AsyncBody, Cursor};
 use frames::Stack;
 use heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
-use jobs::{JobHost, Jobs, Reactions, Resumption};
+use jobs::{JobHost, Jobs, Reactions, Resumption, Settlement};
 use policy::Fault;
 use programs::{ProgramHost, Programs};
 use suspension::{SuspensionHost, Suspensions};
@@ -125,22 +125,32 @@ where
                 (cursor.destination.take(), value)
             }
         };
+        let output = view.context.callbacks();
         let mut batch = self.heap.batch();
         let mut functions = promise_objects::Functions::new(host, view.budget, &mut batch)?;
         // Link the two slots inside the batch before either can run.
         let owner = functions.reaction(ObjectKind::Await {
+            source,
             peer: source,
             rejected: false,
+            linked: true,
+            output,
         })?;
         let reject = functions.reaction(ObjectKind::Await {
+            source,
             peer: owner,
             rejected: true,
+            linked: true,
+            output: None,
         })?;
         batch.set_kind(
             owner,
             ObjectKind::Await {
+                source,
                 peer: reject,
                 rejected: false,
+                linked: true,
+                output,
             },
         )?;
         let reactions = Reactions {
@@ -159,20 +169,52 @@ where
         handler: ObjectId,
         sent: Value,
     ) -> Result<Flow, Fault<H::Error>> {
-        let ObjectKind::Await { peer, rejected } = self.heap.kind(handler)? else {
+        let ObjectKind::Await { peer, rejected, .. } = self.heap.kind(handler)? else {
             return Err(Fault::InvalidState);
         };
-        if self.heap.kind(peer)?
-            != (ObjectKind::Await {
-                peer: handler,
-                rejected: !rejected,
-            })
+        let (owner, reject) = if rejected {
+            (peer, handler)
+        } else {
+            (handler, peer)
+        };
+        let ObjectKind::Await {
+            source,
+            peer: other,
+            rejected: false,
+            linked: true,
+            output,
+        } = self.heap.kind(owner)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        if reject != other
+            || self.heap.kind(reject)?
+                != (ObjectKind::Await {
+                    source,
+                    peer: owner,
+                    rejected: true,
+                    linked: true,
+                    output: None,
+                })
         {
             return Err(Fault::InvalidState);
         }
-        let owner = if rejected { peer } else { handler };
+        let ObjectKind::Promise(promise) = self.heap.kind(source)? else {
+            return Err(Fault::InvalidState);
+        };
+        let matches = match promise.result() {
+            Some(Settlement::Fulfilled(value)) => !rejected && sent.same_value(value),
+            Some(Settlement::Rejected(value)) => rejected && sent.same_value(value),
+            None => false,
+        };
+        if !matches {
+            return Err(Fault::InvalidState);
+        }
         pin!(self.suspensions.resume(self.host, stack, owner)).await?;
         let view = stack.top()?;
+        if view.context.callbacks() != output {
+            return Err(Fault::InvalidState);
+        }
         for id in [handler, peer] {
             self.heap
                 .transition(self.host, view.budget, id, |_| Ok(ObjectKind::Ordinary))?;

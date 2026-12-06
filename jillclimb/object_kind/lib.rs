@@ -5,7 +5,7 @@
 use buffers::BufferId;
 use collection::{CollectionId, CollectionIterator};
 use intrinsic::Builtin;
-use jobs::{Function, Promise, Requests};
+use jobs::{Callbacks, Function, Promise, Requests};
 use typed_array::{DataView, TypedArray};
 use value::{BigIntId, ObjectId, StringId, SymbolId};
 
@@ -141,10 +141,15 @@ pub enum ObjectKind {
     },
     RawJson,
     Error,
-    /// Await handlers form a private pair until the Promise job runs.
+    /// Await handlers form a private pair. The fulfilled handler owns
+    /// the parked frame and any output capability. Restoration links
+    /// the pair to exactly one reaction on its source Promise.
     Await {
+        source: ObjectId,
         peer: ObjectId,
         rejected: bool,
+        linked: bool,
+        output: Option<Callbacks>,
     },
     Generator(GeneratorState),
     AsyncGenerator(AsyncGenerator),

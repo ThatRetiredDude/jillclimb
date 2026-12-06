@@ -42,6 +42,26 @@ pub enum Activation {
     Native(Native),
 }
 
+impl Activation {
+    /// The pending output of an awaited function or builtin. Async
+    /// generator requests hold their capabilities in the request queue.
+    pub const fn callbacks(&self) -> Option<Callbacks> {
+        match self {
+            Self::Guest(cursor) => {
+                if let Some(body) = cursor.async_body {
+                    return Some(body.callbacks);
+                }
+            }
+            Self::Native(native) => {
+                if let Some(Resume::Method(Method::ArrayAsync(state))) = &native.resume {
+                    return Some(state.capability().callbacks);
+                }
+            }
+        }
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Native {
     target: Option<Invocation>,
@@ -87,6 +107,19 @@ impl Native {
         }
     }
 
+    /// Only the completed generator's native return frame can drain
+    /// requests without a callee or a consumer.
+    pub const fn draining(&self) -> Option<ObjectId> {
+        if let Some(Resume::Async(AfterAsync::Returned(owner))) = self.resume
+            && self.target.is_none()
+            && self.destination.is_none()
+        {
+            Some(owner)
+        } else {
+            None
+        }
+    }
+
     /// An internal await frame has no consumer register of its own.
     /// A native builtin that returns a promise may take its destination
     /// and expose the promise only at its first successful suspension.
@@ -97,10 +130,7 @@ impl Native {
             };
             return Ok((target.destination.take(), state.take_output()));
         }
-        if !matches!(self.resume, Some(Resume::Async(AfterAsync::Returned(_))))
-            || self.target.is_some()
-            || self.destination.is_some()
-        {
+        if self.draining().is_none() {
             return Err(Fault::InvalidState);
         }
         Ok((None, Value::Undefined))
@@ -912,9 +942,9 @@ where
                 stack.top()?.context,
                 Activation::Native(Native {
                     target: None,
-                    resume: Some(Resume::Method(Method::Promise(_))),
+                    resume: Some(Resume::Method(Method::Promise(next))),
                     ..
-                })
+                }) if next.is_internal_handler()
             )
         {
             return Ok(Flow::Error(ErrorKind::Type));

@@ -27,6 +27,10 @@ pub struct Resume {
 }
 
 impl Resume {
+    pub const fn capability(&self) -> Capability {
+        self.cap
+    }
+
     /// Return the promise once, at the first suspension or at completion
     /// if no await parked the frame.
     pub const fn take_output(&mut self) -> Value {

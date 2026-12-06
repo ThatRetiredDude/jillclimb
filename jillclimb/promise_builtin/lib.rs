@@ -28,6 +28,13 @@ pub type Step = CallStep<Resume>;
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Next);
 
+impl Resume {
+    /// Await reactions have no user-supplied result capability.
+    pub const fn is_internal_handler(&self) -> bool {
+        matches!(self.0, Next::Handler(None))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Forward,
