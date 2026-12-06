@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -62,7 +62,7 @@ impl Action<'_> {
                 if raw.insert(pid(p)?, profile).is_some() {
                     return Err("duplicate profile PID".into());
                 }
-            } else if !matches!(name, "action.tsv" | "programs.sha256") {
+            } else if !matches!(name, "action.tsv" | "programs.sha256" | "child.path") {
                 return Err(format!("unexpected output {name}").into());
             }
         }
@@ -72,6 +72,13 @@ impl Action<'_> {
                 .any(|p| *p != parent && !children.contains_key(p))
         {
             return Err("missing parent profile or unregistered child".into());
+        }
+        let declaration = dir.join("child.path");
+        if declaration.try_exists()? || !children.is_empty() {
+            let path = fs::read_to_string(declaration)?;
+            if children.is_empty() || children.values().any(|record| *record != path) {
+                return Err("missing or inconsistent child receipts".into());
+            }
         }
         Ok(Profiles {
             parent,
@@ -170,6 +177,23 @@ pub struct Measurement {
     pub hits: u128,
 }
 
+/// The parent finishes writing the declaration before starting the test.
+pub fn declare_child(dir: &Path, path: &str) -> io::Result<()> {
+    writeln!(File::create_new(dir.join("child.path"))?, "{path}")
+}
+
+/// A child may be killed at any point. Publish the entire receipt atomically
+/// and fail on PID reuse. Read the program name from that same receipt.
+pub fn register_child(dir: &Path, pid: u32) -> io::Result<String> {
+    let record = dir.join(format!("{pid}.child"));
+    fs::hard_link(dir.join("child.path"), &record)?;
+    let mut name = fs::read_to_string(record)?;
+    if name.pop() != Some('\n') || name.is_empty() {
+        return Err(io::Error::other("incomplete program declaration"));
+    }
+    Ok(name)
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut result = String::new();
@@ -205,12 +229,16 @@ fn checksums(dir: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn sha256(dir: &Path, names: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
-    let sums = Command::new("sha256sum")
-        .current_dir(dir)
-        .arg("--")
-        .args(names)
-        .output()?;
-    if !sums.status.success() {
+    // The uninstrumented envelope tests also run on macOS.
+    let mut checksum = if std::env::consts::OS == "macos" {
+        let mut command = Command::new("shasum");
+        command.args(["-a", "256"]);
+        command
+    } else {
+        Command::new("sha256sum")
+    };
+    let sums = checksum.current_dir(dir).arg("--").args(names).output()?;
+    if !sums.status.success() || !sums.stderr.is_empty() {
         return Err("could not hash action outputs".into());
     }
     Ok(sums.stdout)

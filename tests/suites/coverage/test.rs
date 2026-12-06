@@ -6,7 +6,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use coverage::{Action, Result};
+use coverage::{Action, Result, declare_child, register_child, sha256};
 
 const ID: &str = "abababababababababababababababababababab";
 
@@ -60,7 +60,12 @@ fn sealed_action() -> Result<()> {
     let dir = directory("sealed")?;
     let name = dir.join(format!("7-{ID}.profraw"));
     fs::write(&name, image())?;
-    fs::write(dir.join("8.child"), "fixture/child\n")?;
+    declare_child(&dir, "fixture/child")?;
+    assert_eq!(register_child(&dir, 8)?, "fixture/child");
+    assert_eq!(
+        register_child(&dir, 8).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
     action().seal(&dir, 7, 0)?;
     let profiles = action().open(&dir)?;
     assert_eq!(profiles.parent, 7);
@@ -152,6 +157,32 @@ fn single_image() -> Result<()> {
         fs::write(dir.join(format!("7-{ID}.profraw")), bad)?;
         action().seal(&dir, 7, 0)?;
         action().open(&dir)?.raw[&7].verify(ID).unwrap_err();
+    }
+    Ok(())
+}
+
+/// Both host platforms must use SHA-256 and preserve the exact filename.
+#[test]
+fn digest_format() -> Result<()> {
+    let dir = directory("hash")?;
+    fs::write(dir.join("file"), b"abc")?;
+    assert_eq!(
+        sha256(&dir, ["file"])?,
+        b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  file\n"
+    );
+    Ok(())
+}
+
+/// A partial or foreign marker cannot stand in for the parent's declared child.
+#[test]
+fn atomic_child_identity() -> Result<()> {
+    for (index, path) in ["", "wrong\n"].into_iter().enumerate() {
+        let dir = directory(&format!("identity{index}"))?;
+        fs::write(dir.join(format!("7-{ID}.profraw")), image())?;
+        declare_child(&dir, "expected")?;
+        fs::write(dir.join("8.child"), path)?;
+        action().seal(&dir, 7, 0)?;
+        assert!(action().open(&dir).is_err());
     }
     Ok(())
 }

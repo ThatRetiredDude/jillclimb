@@ -1,5 +1,65 @@
-//! Audit sealed Linux test actions against Bazel's configured objects before
-//! merging profiles. Run only against a trusted, quiescent Bazel output tree.
+//! # Rust source coverage
+//!
+//! Use a clean 64-bit Linux checkout with the README's locked setup. Reserve
+//! several GiB of disk space for the unfiltered exports. Run the following
+//! from the checkout root. Keep the tree and Bazel outputs unchanged until
+//! auditing finishes. The first build saves **uninstrumented** reporting tools.
+//! The opt-in test build keeps the core-only transition and validation actions.
+//!
+//! ```sh
+//! set -eu
+//! evidence=$(mktemp -d)
+//! echo "Writing coverage evidence to $evidence"
+//! test -z "$(git status --porcelain)"
+//! git rev-parse HEAD HEAD^{tree} > "$evidence/revision"
+//! git ls-files -- '*.rs' > "$evidence/tracked.txt"
+//! run=$(cat /proc/sys/kernel/random/uuid)
+//! echo "$run" > "$evidence/run.txt"
+//! bazel build //build/coverage:collect //build/coverage_report
+//! cp bazel-bin/build/coverage/collect bazel-bin/build/coverage_report/coverage_report "$evidence/"
+//! bazel query 'labels(crate_root, labels(lib, kind("_boundary", //...)))' > "$evidence/roots.txt"
+//! objects='kind("^(rust_test|rust_binary|_boundary) rule$", //...)'
+//! bazel query "$objects" > "$evidence/targets.txt"
+//! bazel cquery --config=source_coverage --output=starlark \
+//!   --starlark:file=build/coverage/inventory.star "$objects" > "$evidence/objects.tsv"
+//! bazel build --config=source_coverage //build/toolchains:coverage_tools
+//! cp bazel-bin/build/toolchains/coverage_tools.versions "$evidence/"
+//! bazel test --nocache_test_results --config=source_coverage --invocation_id="$run" \
+//!   --test_env=JILLCLIMB_COVERAGE_RUN="$run" --build_event_json_file="$evidence/events.json" //...
+//! "$evidence/collect" "$evidence"
+//! git rev-parse HEAD HEAD^{tree} | cmp - "$evidence/revision"
+//! test -z "$(git status --porcelain)"
+//! "$evidence/coverage_report" "$PWD" "$evidence" > "$evidence/lines.tsv"
+//! ```
+//!
+//! Only use trusted builds. Preserve the Bazel transcript, events, test
+//! outputs and original configured artifacts alongside the evidence. The
+//! collector checks every Rust test action against its configured binary,
+//! shard, invocation ID and sealed output files. Tests launching a first-party
+//! program supply its runfile via `EMBEDDER` or name the corresponding variable
+//! in `JILLCLIMB_TEST_PROGRAM`. Each launch uses a separate PID and profile
+//! inside the action directory. The seal checks consistency. It cannot prove
+//! the authenticity of a producer or prevent replacement of the whole output.
+//!
+//! Before reporting a result, independently reconcile the effective options,
+//! Bazel graph, events, test logs, file digests and all process launches.
+//! A child killed before entering the launcher leaves no receipt. For each
+//! action compare the executed spawn/output sites in the parent's LLVM profile
+//! with the child markers and raw files. Inspect nested launches too. Reject
+//! missing interpreter processes and any unexplained differences. Document
+//! killed synthetic peers only after checking that they cannot reach the
+//! interpreter. `MISSING_HOST_ONLY` counts registered children lacking profiles.
+//! External lint runners must still pass. They do not emit Rust profiles.
+//!
+//! `members.tsv` and `objects.sha256` identify the executable and archive inputs.
+//! Compare `coverage.json`, `archive.json`, the LCOV exports and `lines.tsv`
+//! against all first-party source roots. Report generic instantiations, physical
+//! lines outside the maps, wholly unmapped sources and missing branch metrics.
+//! The reporter measures the union of mapped lines per source. Its exit codes
+//! are 0 for a measured ratio strictly above 99%, 1 below or equal, 2 for
+//! unmapped libraries and 3 for rejected input. A passing observed ratio still
+//! requires an independent denominator audit. Run the uninstrumented build,
+//! test and strict conformance profiles separately at the same revision.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -357,6 +417,7 @@ fn main() -> Result<()> {
     let prof = collection.merge()?;
     let lcov = ["export", "--format=lcov"];
     collection.export(&objects, None, &lcov, "archive.lcov")?;
+    collection.export(&objects, None, &["export", "--format=text"], "archive.json")?;
     executables.extend(objects);
     collection.export(&executables, None, &lcov, "empty.lcov")?;
     collection.export(&executables, Some(&prof), &lcov, "coverage.lcov")?;
