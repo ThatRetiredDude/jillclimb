@@ -1,0 +1,390 @@
+//! Realm-local ownership of `ArrayBuffer` storage. Views share a buffer
+//! identity and obtain a fresh witness and byte slice for each access.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::mem::{size_of_val, swap};
+
+use policy::{Budget, Fault, Host, Reservation, Resource};
+use typed_array::{Buffer, Transfer};
+
+/// Storage for one agent. Neither service can provide externally shared
+/// mutable memory. Slots own independent, stable, initialized byte blocks.
+pub trait BufferHost: Host {
+    type BufferBytes: AsRef<[u8]> + AsMut<[u8]>;
+    type BufferSlots: AsRef<[BufferSlot<Self::BufferBytes>]>
+        + AsMut<[BufferSlot<Self::BufferBytes>]>;
+
+    fn buffer_slots(
+        &self,
+        count: usize,
+    ) -> impl Future<Output = Result<Self::BufferSlots, Self::Error>>;
+    fn buffer_bytes(
+        &self,
+        count: usize,
+    ) -> impl Future<Output = Result<Self::BufferBytes, Self::Error>>;
+}
+
+pub struct Buffers<H: BufferHost> {
+    slots: Option<H::BufferSlots>,
+    count: usize,
+    capacity: usize,
+}
+
+impl<H: BufferHost> Buffers<H> {
+    pub const fn new() -> Self {
+        Self {
+            slots: None,
+            count: 0,
+            capacity: 0,
+        }
+    }
+
+    /// Stage a new identity and a zeroed block, charging peak usage across
+    /// both host requests. Dropping the result aborts the creation.
+    pub async fn prepare<'a>(
+        &'a mut self,
+        host: &'a H,
+        budget: &'a mut Budget,
+        shape: Buffer,
+    ) -> Result<Prepared<'a, H>, Fault<H::Error>> {
+        let id = BufferId(u32::try_from(self.count).map_err(|_| Fault::Overflow)?);
+        let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
+        let growth = if self.count == self.capacity {
+            let capacity = self
+                .count
+                .checked_add(1)
+                .and_then(usize::checked_next_power_of_two)
+                .ok_or(Fault::Overflow)?;
+            memory.charge(host, Resource::Fuel, capacity)?;
+            let mut slots = memory
+                .extend_storage(host, capacity, || host.buffer_slots(capacity))
+                .await?;
+            for slot in slots.as_mut() {
+                memory.check(host)?;
+                *slot = BufferSlot::default();
+            }
+            Some((capacity, slots))
+        } else {
+            None
+        };
+        let mut entry = Self::allocate(host, &mut memory, shape).await?;
+        copy_and_zero(host, &mut memory, &[], entry.bytes_mut()?)?;
+        Ok(Prepared {
+            buffers: self,
+            host,
+            memory,
+            id,
+            entry,
+            growth,
+        })
+    }
+
+    /// Apply a checked resize or growth. Failure leaves the original block
+    /// visible to every alias. Bytes lost through shrinkage never reappear.
+    pub async fn resize(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: BufferId,
+        shape: Buffer,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.check(host)?;
+        let original = self.get(id)?.0;
+        let next = if original.is_shared() {
+            original.grown(shape.byte_length())
+        } else {
+            original.resized(shape.byte_length())
+        };
+        if next != Ok(shape) {
+            return Err(Fault::InvalidState);
+        }
+        if shape == original {
+            return Ok(());
+        }
+        let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
+        let mut entry = Self::allocate(host, &mut memory, shape).await?;
+        let old = self.entry_mut(id)?;
+        copy_and_zero(host, &mut memory, old.bytes()?, entry.bytes_mut()?)?;
+        memory.check(host)?;
+        memory.release(Resource::MemoryBytes, original.byte_length())?;
+        *old = entry;
+        memory.keep();
+        Ok(())
+    }
+
+    pub fn detach(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: BufferId,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.check(host)?;
+        self.entry_mut(id)?.detach(budget, 0)
+    }
+
+    pub fn get(&self, id: BufferId) -> Result<(Buffer, &[u8]), Fault<H::Error>> {
+        let index = id.slot(self.count)?;
+        let slots = self.slots.as_ref().ok_or(Fault::InvalidState)?.as_ref();
+        let entry = slots
+            .get(index)
+            .ok_or(Fault::Capacity)?
+            .0
+            .as_ref()
+            .ok_or(Fault::InvalidState)?;
+        Ok((entry.shape, entry.bytes()?))
+    }
+
+    pub fn get_mut(&mut self, id: BufferId) -> Result<(Buffer, &mut [u8]), Fault<H::Error>> {
+        let entry = self.entry_mut(id)?;
+        Ok((entry.shape, entry.bytes_mut()?))
+    }
+
+    fn entry_mut(&mut self, id: BufferId) -> Result<&mut Entry<H::BufferBytes>, Fault<H::Error>> {
+        let index = id.slot(self.count)?;
+        let slots = self.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
+        slots
+            .get_mut(index)
+            .ok_or(Fault::Capacity)?
+            .0
+            .as_mut()
+            .ok_or(Fault::InvalidState)
+    }
+
+    async fn allocate(
+        host: &H,
+        memory: &mut Reservation<'_>,
+        shape: Buffer,
+    ) -> Result<Entry<H::BufferBytes>, Fault<H::Error>> {
+        let length = shape.byte_length();
+        memory.charge(host, Resource::Fuel, length)?;
+        let data = if length == 0 {
+            None
+        } else {
+            Some(
+                memory
+                    .extend_storage(host, length, || host.buffer_bytes(length))
+                    .await?,
+            )
+        };
+        Ok(Entry { shape, data })
+    }
+}
+
+impl<H: BufferHost> Default for Buffers<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct BufferId(u32);
+
+impl BufferId {
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+
+    fn slot<E>(self, count: usize) -> Result<usize, Fault<E>> {
+        let index = usize::try_from(self.0).map_err(|_| Fault::Overflow)?;
+        if index >= count {
+            return Err(Fault::InvalidState);
+        }
+        Ok(index)
+    }
+}
+
+/// Complete any heap writes using an unpublished batch. Commit the batch
+/// immediately after the buffer commits, with no intervening guest call.
+#[must_use]
+pub struct Prepared<'a, H: BufferHost> {
+    buffers: &'a mut Buffers<H>,
+    host: &'a H,
+    id: BufferId,
+    entry: Entry<H::BufferBytes>,
+    growth: Option<(usize, H::BufferSlots)>,
+    memory: Reservation<'a>,
+}
+
+impl<H: BufferHost> Prepared<'_, H> {
+    pub const fn id(&self) -> BufferId {
+        self.id
+    }
+
+    pub fn budget(&mut self) -> &mut Budget {
+        &mut self.memory
+    }
+
+    pub fn initialize(
+        mut self,
+        write: impl FnOnce(&Buffers<H>, &mut [u8], &mut Budget) -> Result<(), Fault<H::Error>>,
+    ) -> Result<Self, Fault<H::Error>> {
+        write(self.buffers, self.entry.bytes_mut()?, &mut self.memory)?;
+        Ok(self)
+    }
+
+    pub fn commit(self) -> Result<BufferId, Fault<H::Error>> {
+        self.publish(None)
+    }
+
+    /// Copy the original bytes, zero any extension, then publish the new
+    /// identity and detach the old one as one transaction.
+    pub fn commit_transfer(
+        mut self,
+        source: BufferId,
+        mode: Transfer,
+    ) -> Result<BufferId, Fault<H::Error>> {
+        let (original, bytes) = self.buffers.get(source)?;
+        let length = self.entry.shape.byte_length();
+        if original.transferred(Some(length), mode) != Ok(self.entry.shape) {
+            return Err(Fault::InvalidState);
+        }
+        self.memory.charge(self.host, Resource::Fuel, length)?;
+        copy_and_zero(self.host, &mut self.memory, bytes, self.entry.bytes_mut()?)?;
+        self.publish(Some(source))
+    }
+
+    fn publish(mut self, detach: Option<BufferId>) -> Result<BufferId, Fault<H::Error>> {
+        let count = self.buffers.count.checked_add(1).ok_or(Fault::Overflow)?;
+        let old = match &mut self.buffers.slots {
+            Some(slots) => slots.as_mut(),
+            None => &mut [],
+        };
+        if old.len() != self.buffers.capacity {
+            return Err(Fault::Capacity);
+        }
+        if let Some((capacity, mut replacement)) = self.growth {
+            let slots = replacement.as_mut();
+            if slots.len() != capacity {
+                return Err(Fault::Capacity);
+            }
+            let next = slots.get_mut(..count).ok_or(Fault::Capacity)?;
+            // Entries own host buffers. Relocate them without cloning and
+            // undo a partial move if cancellation or validation fails.
+            let mut moved = 0_usize;
+            let result = (|| {
+                for (before, after) in old.iter_mut().zip(next.iter_mut()) {
+                    self.memory.check(self.host)?;
+                    moved = moved.checked_add(1).ok_or(Fault::Overflow)?;
+                    swap(before, after);
+                }
+                self.memory.check(self.host)?;
+                self.entry
+                    .install(&mut self.memory, next, detach, size_of_val(old))
+            })();
+            if let Err(error) = result {
+                for (before, after) in old.iter_mut().zip(next).take(moved) {
+                    swap(before, after);
+                }
+                return Err(error);
+            }
+            self.buffers.slots = Some(replacement);
+            self.buffers.capacity = capacity;
+        } else {
+            let next = old.get_mut(..count).ok_or(Fault::Capacity)?;
+            self.memory.check(self.host)?;
+            self.entry.install(&mut self.memory, next, detach, 0)?;
+        }
+        self.buffers.count = count;
+        self.memory.keep();
+        Ok(self.id)
+    }
+}
+
+/// Initialize host storage using `Default`. Slots cannot be cloned.
+pub struct BufferSlot<B>(Option<Entry<B>>);
+
+impl<B> Default for BufferSlot<B> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+struct Entry<B> {
+    shape: Buffer,
+    data: Option<B>,
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> Entry<B> {
+    fn bytes<E>(&self) -> Result<&[u8], Fault<E>> {
+        let bytes = match &self.data {
+            Some(data) => data.as_ref(),
+            None => &[],
+        };
+        if bytes.len() != self.shape.byte_length() {
+            return Err(Fault::Capacity);
+        }
+        Ok(bytes)
+    }
+
+    fn bytes_mut<E>(&mut self) -> Result<&mut [u8], Fault<E>> {
+        let bytes = match &mut self.data {
+            Some(data) => data.as_mut(),
+            None => &mut [],
+        };
+        if bytes.len() != self.shape.byte_length() {
+            return Err(Fault::Capacity);
+        }
+        Ok(bytes)
+    }
+
+    fn install<E>(
+        self,
+        budget: &mut Budget,
+        slots: &mut [BufferSlot<B>],
+        detach: Option<BufferId>,
+        old_table_bytes: usize,
+    ) -> Result<(), Fault<E>> {
+        let (vacant, previous) = slots.split_last_mut().ok_or(Fault::Capacity)?;
+        if let Some(id) = detach {
+            let index = id.slot(previous.len())?;
+            let old = previous
+                .get_mut(index)
+                .ok_or(Fault::Capacity)?
+                .0
+                .as_mut()
+                .ok_or(Fault::InvalidState)?;
+            old.detach(budget, old_table_bytes)?;
+        } else {
+            budget.release(Resource::MemoryBytes, old_table_bytes)?;
+        }
+        vacant.0 = Some(self);
+        Ok(())
+    }
+
+    fn detach<E>(&mut self, budget: &mut Budget, old_table_bytes: usize) -> Result<(), Fault<E>> {
+        let detached = self.shape.detached().map_err(|_| Fault::InvalidState)?;
+        let bytes = old_table_bytes
+            .checked_add(self.shape.byte_length())
+            .ok_or(Fault::Overflow)?;
+        budget.release(Resource::MemoryBytes, bytes)?;
+        self.shape = detached;
+        self.data = None;
+        Ok(())
+    }
+}
+
+// Work is charged before allocation. Check cancellation during large copies.
+fn copy_and_zero<H>(
+    host: &H,
+    budget: &mut Budget,
+    source: &[u8],
+    target: &mut [u8],
+) -> Result<(), Fault<H::Error>>
+where
+    H: Host,
+{
+    let mut input = source.iter();
+    for chunk in target.chunks_mut(1024) {
+        budget.check(host)?;
+        for byte in chunk {
+            *byte = input.next().copied().unwrap_or(0);
+        }
+    }
+    Ok(())
+}
