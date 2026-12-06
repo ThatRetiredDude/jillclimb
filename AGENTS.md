@@ -99,8 +99,18 @@
   storage and check cancellation before exposing any guest return or throw.
   Retire a realm if an interrupted evaluation may have mutated guest state.
   Hosts can discard it and resume a previously authorized checkpoint.
+- Replace a strict synchronous caller in tail position on the metered frame
+  stack. Preserve its original return destination and move the arguments
+  before overwriting its registers. Keep any pending handler, cleanup or
+  constructor work live. Meter the search for a tail position and derive
+  handler bounds from verified instructions on import and restore.
+- Reuse a departing caller's scope only after successful frame transfer
+  and proof that its records are private. Restrict that proof to a fresh
+  call, instructions that cannot expose its scope and unshared bindings
+  owned by that scope. A new instruction must invalidate the proof by
+  default. Keep the full buffer charged and never import the proof.
 - Store suspended callers and resumable built-ins on the metered frame stack.
-  Keep each caller at its pending instruction until a normal return. Unwind
+  Keep each pending instruction until its call returns normally. Unwind
   guest exceptions across frames, never host faults. Retain verified code in
   the realm when closures escape the original evaluation. A continuation
   that owns temporary storage must release it even when its future is dropped
