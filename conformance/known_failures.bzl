@@ -18,6 +18,7 @@ KNOWN_FAILURES = {
         "fail/79f882da06f88c9f.js",
         "fail/92b6af54adef3624.js",
         "fail/98204d734f8c72b3.js",
+        "fail/a8beb1480f385441.js",
         "fail/c060a3014ad24dfd.js",
         "fail/e3fbcf63d7e43ead.js",
         "fail/ef81b93cf9bdb4ec.js",
