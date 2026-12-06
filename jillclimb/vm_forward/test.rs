@@ -283,3 +283,69 @@ fn deep_bound_chain() {
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
 }
+
+/// The argument list is read before new.target.prototype. Replacing that
+/// property in the getter cannot change the prototype of this instance.
+#[test]
+fn construct_reads_prototype_once() {
+    check(
+        r#"
+        let order = 0;
+        function C(a, b) {
+            if (new.target !== alternate || a !== first || b !== alternate) throw 1;
+            order = order * 10 + 5;
+        }
+        const alternate = C.bind(null);
+        const first = {};
+        Reflect.defineProperty(alternate, "prototype", {
+            configurable: true,
+            get() {
+                if (this !== alternate) throw 2;
+                order = order * 10 + 4;
+                Reflect.defineProperty(this, "prototype", {value: {}});
+                return first;
+            }
+        });
+        const args = {
+            get length() { order = 1; return 2; },
+            get 0() { order = order * 10 + 2; return first; },
+            get 1() { order = order * 10 + 3; return alternate; }
+        };
+        const instance = Reflect.construct(C, args, alternate);
+        if (Reflect.getPrototypeOf(instance) !== first || alternate.prototype === first) throw 3;
+        order;
+        "#,
+        Value::Number(12345.0),
+    );
+}
+
+/// An inherited getter can construct a second instance, throw the same
+/// object to the caller, or return a primitive to select the realm default.
+#[test]
+fn construct_getter_completion() {
+    check(
+        r#"
+        const marker = {};
+        let entered = 0;
+        let reads = 0;
+        function C(value) { entered++; this.value = value; }
+        const alternate = C.bind(null);
+        Reflect.setPrototypeOf(alternate, {
+            get prototype() {
+                if (this !== alternate) throw 1;
+                reads++;
+                if (reads === 1) throw marker;
+                if (reads === 2) return Reflect.construct(C, [12], alternate);
+                return 7;
+            }
+        });
+        try { Reflect.construct(C, [], alternate); throw 2; }
+        catch (e) { if (e !== marker || entered !== 0) throw 3; }
+        const outer = Reflect.construct(C, [34], alternate);
+        const inner = Reflect.getPrototypeOf(outer);
+        if (reads !== 3 || entered !== 2 || Reflect.getPrototypeOf(inner) !== Object.prototype) throw 4;
+        inner.value * 100 + outer.value;
+        "#,
+        Value::Number(1234.0),
+    );
+}

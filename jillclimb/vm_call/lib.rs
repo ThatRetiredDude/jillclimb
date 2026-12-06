@@ -15,7 +15,7 @@ use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
 use extension::ExtensionHost;
 use frames::{Arguments, FrameHost, Stack};
-use functions::{Closure, Invocation};
+use functions::{Closure, Construction, Invocation};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, FunctionMethod, GeneratorMethod, Intrinsic};
 use jobs::{JobHost, Jobs};
@@ -77,6 +77,7 @@ pub enum Resume {
     },
     Forward(vm_forward::Resume),
     Number(number_builtin::Resume),
+    Prototype,
     BigInt(bigint_builtin::Resume),
     Collection(collection_builtin::Resume),
     Operand(operand::Resume),
@@ -306,43 +307,93 @@ where
                 return advance(host, stack, step.map_resume(Resume::Forward));
             }
         };
-        if let ObjectKind::Function {
+        if matches!(kind, ObjectKind::Function { .. }) {
+            let construction = if let Some(new) = target.new_target {
+                match to_object::prototype(
+                    host,
+                    stack.budget(),
+                    self.heap,
+                    new,
+                    Intrinsic::ObjectPrototype,
+                )? {
+                    to_object::Prototype::Ready(prototype) => Some(Construction::Base {
+                        target: new,
+                        prototype,
+                    }),
+                    to_object::Prototype::Getter(callee) => {
+                        let frame = Activation::Native(Native::new(Some(target)));
+                        pin!(stack.push(host, frame, 0, args)).await?;
+                        return advance(
+                            host,
+                            stack,
+                            CallStep::Call {
+                                callee,
+                                receiver: Value::Object(new),
+                                args: call::Arguments::None,
+                                resume: Resume::Prototype,
+                            },
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            return pin!(self.guest(stack, target, args, construction)).await;
+        }
+        pin!(self.native(stack, kind, target, args)).await
+    }
+
+    async fn guest(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        target: Invocation,
+        args: Arguments<'_>,
+        new_target: Option<Construction>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        let ObjectKind::Function {
             program,
             function,
             environment,
-        } = kind
-        {
-            let code = CodeId(program);
-            let function = FunctionId(function);
-            let meta = self
-                .programs
-                .get(code)
-                .ok_or(Fault::InvalidState)?
-                .function(function)
-                .ok_or(Fault::InvalidState)?;
-            let environment = self.environments.environment(environment)?;
-            let closure = Closure {
-                code,
-                function,
-                environment,
-            };
-            let Some(context) = pin!(closure.enter(
-                host,
-                stack.budget(),
-                self.heap,
-                self.environments,
-                meta,
-                target
-            ))
-            .await?
-            else {
-                return Ok(Flow::Error(ErrorKind::Type));
-            };
-            let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
-            pin!(stack.push(host, Activation::Guest(context), registers, args)).await?;
-            return Ok(Flow::Run);
-        }
-        pin!(self.native(stack, kind, target, args)).await
+        } = self.heap.kind(target.callee)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let target = Invocation {
+            callee: target.callee,
+            receiver: target.receiver,
+            new_target,
+            destination: target.destination,
+        };
+        let code = CodeId(program);
+        let function = FunctionId(function);
+        let meta = self
+            .programs
+            .get(code)
+            .ok_or(Fault::InvalidState)?
+            .function(function)
+            .ok_or(Fault::InvalidState)?;
+        let environment = self.environments.environment(environment)?;
+        let closure = Closure {
+            code,
+            function,
+            environment,
+        };
+        let Some(context) = pin!(closure.enter(
+            host,
+            stack.budget(),
+            self.heap,
+            self.environments,
+            meta,
+            target
+        ))
+        .await?
+        else {
+            return Ok(Flow::Error(ErrorKind::Type));
+        };
+        let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
+        pin!(stack.push(host, Activation::Guest(context), registers, args)).await?;
+        Ok(Flow::Run)
     }
 
     async fn native(
@@ -569,6 +620,30 @@ where
                     )
                 );
             }
+            Resume::Prototype => match result {
+                Err(reason) => output = Ok(CallStep::Complete(BuiltinStep::Throw(reason))),
+                Ok(value) => {
+                    let mut target = native.target.ok_or(Fault::InvalidState)?;
+                    let construction = Construction::Base {
+                        target: target.new_target.ok_or(Fault::InvalidState)?,
+                        prototype: to_object::prototype_value(
+                            self.heap,
+                            value,
+                            Intrinsic::ObjectPrototype,
+                        )?,
+                    };
+                    // The forwarding frame retains the original destination.
+                    native.resume = Some(Resume::Forward(vm_forward::Resume::Forwarded));
+                    target.destination = None;
+                    return pin!(self.guest(
+                        stack,
+                        target,
+                        Arguments::Forward { skip: 0 },
+                        Some(construction)
+                    ))
+                    .await;
+                }
+            },
             Resume::Forward(next) => {
                 let target = native.target.ok_or(Fault::InvalidState)?;
                 invoke!(

@@ -32,6 +32,7 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/programs",
         "//jillclimb/promise_builtin",
+        "//jillclimb/to_object",
         "//jillclimb/value",
         "//jillclimb/view_builtin",
         "//jillclimb/vm_dynamic",

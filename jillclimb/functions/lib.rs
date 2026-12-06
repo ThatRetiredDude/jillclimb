@@ -12,7 +12,7 @@ use intrinsic::Intrinsic;
 use policy::{Budget, Fault};
 use programs::CodeId;
 use property::{Descriptor, Kind};
-use to_object::{get_prototype_from_constructor, to_object};
+use to_object::to_object;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 // Function object, length and name properties, their keys and the empty name.
@@ -150,7 +150,7 @@ impl Closure {
         heap: &mut Heap<H>,
         scopes: &mut Environments<H>,
         meta: Function,
-        call: Invocation,
+        call: Invocation<Construction>,
     ) -> Result<Option<Cursor>, Fault<H::Error>>
     where
         H: HeapHost + EnvironmentHost,
@@ -171,25 +171,26 @@ impl Closure {
             // Lexical this and new.target resolve through the captured scope.
             scopes.nest_checked(host, budget, self.environment)?
         } else {
-            let receiver = if let Some(target) = call.new_target {
-                let prototype = get_prototype_from_constructor(
-                    host,
-                    budget,
-                    heap,
-                    target,
-                    Intrinsic::ObjectPrototype,
-                )?;
-                pin!(heap.reserve(host, budget, 1, 0)).await?;
-                let instance =
-                    heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
-                construct = Some(instance);
-                Value::Object(instance)
-            } else if meta.strict {
-                call.receiver
-            } else if let Some(object) = pin!(to_object(host, budget, heap, call.receiver)).await? {
-                Value::Object(object)
-            } else {
-                Value::Object(heap.intrinsic(Intrinsic::Global)?)
+            let (receiver, new_target) = match call.new_target {
+                Some(Construction::Base { target, prototype }) => {
+                    pin!(heap.reserve(host, budget, 1, 0)).await?;
+                    let instance =
+                        heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
+                    construct = Some(instance);
+                    (Value::Object(instance), Some(target))
+                }
+                None => {
+                    let value = if meta.strict {
+                        call.receiver
+                    } else if let Some(object) =
+                        pin!(to_object(host, budget, heap, call.receiver)).await?
+                    {
+                        Value::Object(object)
+                    } else {
+                        Value::Object(heap.intrinsic(Intrinsic::Global)?)
+                    };
+                    (value, None)
+                }
             };
             scopes.nest_callee(
                 host,
@@ -197,7 +198,7 @@ impl Closure {
                 self.environment,
                 call.callee,
                 receiver,
-                call.new_target,
+                new_target,
             )?
         };
         Ok(Some(Cursor {
@@ -217,11 +218,21 @@ impl Closure {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Invocation {
+pub struct Invocation<N = ObjectId> {
     pub callee: ObjectId,
     pub receiver: Value,
-    pub new_target: Option<ObjectId>,
+    pub new_target: Option<N>,
     pub destination: Option<Register>,
+}
+
+/// A base constructor enters only after its new target's prototype lookup
+/// has completed. The lookup may itself have called guest code.
+#[derive(Clone, Copy, Debug)]
+pub enum Construction {
+    Base {
+        target: ObjectId,
+        prototype: ObjectId,
+    },
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

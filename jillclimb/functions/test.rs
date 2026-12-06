@@ -3,7 +3,7 @@
 
 use bytecode::{Function, FunctionId, FunctionKind, Register, Target};
 use environment::{EnvironmentId, Environments};
-use functions::{Closure, Invocation, rest};
+use functions::{Closure, Construction, Invocation, rest};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::Intrinsic;
@@ -64,7 +64,7 @@ fn data(
     value
 }
 
-fn call(callee: ObjectId, receiver: Value) -> Invocation {
+fn call(callee: ObjectId, receiver: Value) -> Invocation<Construction> {
     Invocation {
         callee,
         receiver,
@@ -96,7 +96,10 @@ fn constructor_objects() {
         Value::Object(f)
     );
     let invocation = Invocation {
-        new_target: Some(f),
+        new_target: Some(Construction::Base {
+            target: f,
+            prototype: proto,
+        }),
         ..call(f, Value::Null)
     };
     let cursor = ready(CLOSURE.enter(
@@ -152,7 +155,10 @@ fn constructor_objects() {
     assert_eq!(inherited.new_target, binding.new_target);
     assert_eq!(lexical.returned(Value::Null), Value::Null);
     let invalid = Invocation {
-        new_target: Some(g),
+        new_target: Some(Construction::Base {
+            target: g,
+            prototype: proto,
+        }),
         ..call(g, Value::Null)
     };
     assert!(
@@ -274,7 +280,10 @@ fn base_class() {
         .unwrap()
         .is_none()
     );
-    invocation.new_target = Some(constructor);
+    invocation.new_target = Some(Construction::Base {
+        target: constructor,
+        prototype,
+    });
     let cursor = ready(CLOSURE.enter(
         &Local,
         &mut budget,
@@ -327,7 +336,10 @@ fn generator_prototypes() {
         .unwrap()
         .unwrap();
         assert!(cursor.generator.is_none());
-        invocation.new_target = Some(f);
+        invocation.new_target = Some(Construction::Base {
+            target: f,
+            prototype: proto,
+        });
         assert!(
             ready(CLOSURE.enter(
                 &Local,
@@ -375,7 +387,10 @@ fn initializer() {
         .unwrap();
     assert_eq!(binding.this, receiver);
     assert_eq!(binding.new_target, None);
-    invocation.new_target = Some(f);
+    invocation.new_target = Some(Construction::Base {
+        target: f,
+        prototype: f,
+    });
     assert!(
         ready(CLOSURE.enter(
             &Local,
