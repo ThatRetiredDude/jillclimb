@@ -6,6 +6,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use heap::{HeapHost, HeapSlot};
+use jobs::{JobHost, JobSlot};
 use policy::Host;
 
 pub struct Local;
@@ -27,6 +28,14 @@ impl HeapHost for Local {
     }
 
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
+        slots(count)
+    }
+}
+
+impl JobHost for Local {
+    type JobBuffer = Vec<JobSlot>;
+
+    async fn job_buffer(&self, count: usize) -> Result<Self::JobBuffer, Self::Error> {
         slots(count)
     }
 }
