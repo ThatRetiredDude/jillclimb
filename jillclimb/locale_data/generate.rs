@@ -52,19 +52,15 @@ fn calendars(attrs: &str) -> Vec<&'static str> {
     // calendar types must be available to the date formatter.
     let mut result = Vec::new();
     for name in attribute(attrs, "ordering").unwrap().split_whitespace() {
-        let value = if name == "gregorian" {
-            Some(Calendar::Gregorian)
-        } else {
-            Calendar::parse(&name.encode_utf16().collect::<Vec<_>>())
-        };
-        if let Some(calendar) = value
+        let code = if name == "gregorian" { "gregory" } else { name };
+        if let Some(calendar) = Calendar::parse(&code.encode_utf16().collect::<Vec<_>>())
             && !result.contains(&calendar.name())
         {
             result.push(calendar.name());
         }
     }
     if result.is_empty() {
-        result.push(Calendar::Gregorian.name());
+        result.push("gregory");
     }
     result
 }

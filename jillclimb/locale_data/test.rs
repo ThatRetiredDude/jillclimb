@@ -2,6 +2,7 @@
 #![cfg(test)]
 
 use canonical_tag::Error;
+use date_style::Calendar;
 use language_tag::LanguageTag;
 use locale_data::{Week, direction, hour_cycles};
 
@@ -97,11 +98,35 @@ fn interrupted() {
 /// region without a preference list the specification supplies Gregorian.
 #[test]
 fn calendar_availability() {
-    for text in ["ja-JP", "en", "fa-IR", "th-TH", "zzzzz-ZZ"] {
+    for (text, preferences) in [
+        ("ja-JP", &["gregory", "japanese"][..]),
+        ("en", &["gregory"]),
+        (
+            "fa-IR",
+            &[
+                "persian",
+                "gregory",
+                "islamic",
+                "islamic-civil",
+                "islamic-tbla",
+            ],
+        ),
+        ("th-TH", &["buddhist", "gregory"]),
+        ("en-u-rg-twzzzz", &["gregory", "roc", "chinese"]),
+        ("zzzzz-ZZ", &["gregory"]),
+    ] {
         let raw: Vec<_> = text.encode_utf16().collect();
+        let mut expected = Vec::new();
+        for &name in preferences {
+            let code: Vec<_> = name.encode_utf16().collect();
+            if Calendar::parse(&code).is_some() {
+                expected.push(name);
+            }
+        }
+        assert!(expected.contains(&"gregory"));
         assert_eq!(
             locale_data::calendars(parse(&raw), || Ok::<_, ()>(())).unwrap(),
-            ["gregory"]
+            expected
         );
     }
 }

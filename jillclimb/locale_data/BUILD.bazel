@@ -39,6 +39,7 @@ host_test(
     deps = [
         ":locale_data",
         "//jillclimb/canonical_tag",
+        "//jillclimb/date_style",
         "//jillclimb/language_tag",
     ],
 )
