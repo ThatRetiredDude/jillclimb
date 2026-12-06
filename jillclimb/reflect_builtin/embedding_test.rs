@@ -94,3 +94,62 @@ fn frame_bounds() {
         assert!(matches!(run(limited.execute(&program)),Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))));
     }).unwrap().join().unwrap();
 }
+
+/// Both constructors must be eligible before the argument list is read.
+/// A valid alternate target supplies the prototype and new.target.
+#[test]
+fn forwarded_construction() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let execute = |source: &str| {
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        run(realm.execute(&program))
+    };
+    execute(
+        "
+        let order=0;
+        let list={
+            get length(){order=order*10+1; return 1},
+            get 0(){order=order*10+2; return 42}
+        };
+        let arrow=()=>0;
+        function C(n){order=order*10+3; this.n=n; this.target=new.target}
+        function D(){throw 99}
+    ",
+    )
+    .unwrap();
+    for source in [
+        "Reflect.construct(arrow, list)",
+        "Reflect.construct(C, list, arrow)",
+        "Reflect.construct(C, list, undefined)",
+        "Reflect.apply({}, null, list)",
+    ] {
+        let Err(ExecutionError::Exception(thrown)) = execute(source) else {
+            panic!("expected exception for {source}");
+        };
+        assert_eq!(realm.error_kind(thrown).unwrap(), Some(ErrorKind::Type));
+    }
+    assert_eq!(execute("order").unwrap(), Value::Number(0.0));
+    assert_eq!(
+        execute(
+            "
+        let instance=Reflect.construct(C,list,D);
+        order===123 && instance.n===42 && instance.target===D &&
+          Reflect.getPrototypeOf(instance)===D.prototype
+    "
+        )
+        .unwrap(),
+        Value::Boolean(true)
+    );
+    assert_eq!(
+        execute("Reflect.apply(Boolean,null,list)").unwrap(),
+        Value::Boolean(true)
+    );
+    assert_eq!(execute("order").unwrap(), Value::Number(12_312.0));
+    // Symbol has [[Construct]], even though constructing it throws.
+    let Err(ExecutionError::Exception(thrown)) = execute("Reflect.construct(Symbol, list)") else {
+        panic!("expected a Symbol construction error");
+    };
+    assert_eq!(realm.error_kind(thrown).unwrap(), Some(ErrorKind::Type));
+    assert_eq!(execute("order").unwrap(), Value::Number(1_231_212.0));
+}
