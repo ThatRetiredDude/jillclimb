@@ -8,7 +8,7 @@ use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
 use operand::{Resume, begin_binary, begin_unary, resume};
-use policy::{Budget, Policy};
+use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Partial;
 use value::{PropertyKey, Value};
 
@@ -303,4 +303,85 @@ fn unary_and_instance() {
     assert_eq!(receiver, handler);
     assert_eq!(args.as_ref(), &[object]);
     assert_eq!(done(r.resume(resume, Ok(one))), boolean(true));
+}
+
+/// Numeric names can find virtual indices and inherited properties.
+/// Neither a hit nor a miss consumes a permanent string slot.
+#[test]
+fn transient_property_names() {
+    let mut r = Realm::new();
+    let text = r.heap.intern_str(&Local, &mut r.budget, "abcdef").unwrap();
+    let parent = r
+        .heap
+        .create_object(&Local, &mut r.budget, ObjectKind::String(text), None)
+        .unwrap();
+    let child = r
+        .heap
+        .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, Some(parent))
+        .unwrap();
+    let name = r
+        .heap
+        .intern_str(&Local, &mut r.budget, "9007199254740993")
+        .unwrap();
+    assert!(
+        r.heap
+            .define(
+                &Local,
+                &mut r.budget,
+                parent,
+                PropertyKey::String(name),
+                Partial::value(Value::Undefined)
+            )
+            .unwrap()
+    );
+    let slots = r.heap.slot_count().unwrap();
+    for (key, expected) in [
+        (Value::Number(-0.0), true),
+        (r.integer("0"), true),
+        (r.integer("5"), true),
+        (r.integer("9007199254740993"), true),
+        (r.integer("-9007199254740993"), false),
+        (Value::Number(9_007_199_254_740_992.0), false),
+        (Value::Undefined, false),
+    ] {
+        assert_eq!(
+            done(r.binary(BinaryOp::In, key, Value::Object(child))),
+            boolean(expected)
+        );
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+    }
+}
+
+/// Exhaustion after formatting an integer key rolls back the temporary
+/// spelling. Replays at every fuel cutoff leave the same heap contents.
+#[test]
+fn membership_cutoffs() {
+    let mut r = Realm::new();
+    let key = r.integer("-9007199254740993");
+    let input = r.object(WellKnownSymbol::ToPrimitive);
+    let slots = r.heap.slot_count().unwrap();
+    let start = r.budget.used(Resource::Fuel);
+    assert_eq!(done(r.binary(BinaryOp::In, key, input)), boolean(false));
+    let needed = r.budget.used(Resource::Fuel) - start;
+    assert!(needed > 1);
+    for fuel in 0..=needed {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let mut budget = Budget::new(&policy);
+        let step = ready(begin_binary(
+            &Local,
+            &mut budget,
+            &mut r.heap,
+            &mut r.integers,
+            BinaryOp::In,
+            key,
+            input,
+        ));
+        if fuel < needed {
+            assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+        } else {
+            assert_eq!(done(step.unwrap()), boolean(false));
+        }
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+    }
 }

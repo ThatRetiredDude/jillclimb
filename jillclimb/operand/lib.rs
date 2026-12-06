@@ -14,7 +14,7 @@ use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use policy::{Budget, Fault};
 use primitive::Hint;
-use value::Value;
+use value::{BigIntId, ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -31,6 +31,7 @@ enum Continuation {
 #[derive(Clone, Copy, Debug)]
 enum Target {
     String,
+    In(ObjectId),
     Unary(UnaryOp),
     Left(BinaryOp, Value),
     Right(BinaryOp, Value),
@@ -40,7 +41,7 @@ impl Target {
     const fn hint(self) -> Option<Hint> {
         match self {
             Self::Unary(UnaryOp::Typeof | UnaryOp::Not | UnaryOp::Void) => None,
-            Self::String | Self::Left(BinaryOp::In, _) => Some(Hint::String),
+            Self::String | Self::In(_) => Some(Hint::String),
             Self::Left(BinaryOp::Add | BinaryOp::Equal | BinaryOp::NotEqual, _)
             | Self::Right(BinaryOp::Add | BinaryOp::Equal | BinaryOp::NotEqual, _) => {
                 Some(Hint::Default)
@@ -106,10 +107,14 @@ where
         let step = instanceof::operator(host, budget, heap, left, right)?;
         return Ok(step.map_resume(|resume| Resume(Continuation::Instance(resume))));
     }
-    if op == BinaryOp::In && !matches!(right, Value::Object(_)) {
-        return Ok(CallStep::Complete(TYPE_ERROR));
-    }
-    let target = Target::Left(op, right);
+    let target = if op == BinaryOp::In {
+        let Value::Object(object) = right else {
+            return Ok(CallStep::Complete(TYPE_ERROR));
+        };
+        Target::In(object)
+    } else {
+        Target::Left(op, right)
+    };
     pin!(advance(host, budget, heap, integers, target, left)).await
 }
 
@@ -182,13 +187,21 @@ where
                     pin!(expressions::unary(host, budget, heap, op, value)).await?
                 }
             }
-            Target::Left(op @ BinaryOp::In, right) => {
-                if let Value::BigInt(id) = value {
+            Target::In(object) => {
+                if let Value::BigInt(id) = value
+                    && id != BigIntId::new(0)
+                {
+                    // Arbitrary integer names require scratch space. The
+                    // result never retains the key, even on a successful lookup.
                     let n = integers.get(id)?;
-                    let text = pin!(bigint_format::format(host, budget, heap, n, 10)).await?;
-                    value = Value::String(text);
+                    let size = bigint_format::capacity(n, 10)?;
+                    pin!(heap.reserve(host, budget, 1, size)).await?;
+                    let mut scratch = heap.batch();
+                    let id = bigint_format::format_in(host, budget, &mut scratch, n, 10)?;
+                    expressions::has_property(host, budget, &scratch, object, Value::String(id))?
+                } else {
+                    expressions::has_property(host, budget, heap, object, value)?
                 }
-                pin!(expressions::binary(host, budget, heap, op, value, right)).await?
             }
             Target::Left(op, right) => {
                 // Numeric operators convert the left operand completely before

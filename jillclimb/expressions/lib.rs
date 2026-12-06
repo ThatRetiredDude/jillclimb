@@ -6,10 +6,10 @@ use core::pin::pin;
 
 use bytecode::{BinaryOp, UnaryOp};
 use call::{BuiltinStep, ErrorKind};
-use coerce::{Text, ascii_string, compare_strings, to_boolean, to_number, to_property_key};
+use coerce::{Text, ascii_string, compare_strings, to_boolean, to_number};
 use heap::{Heap, HeapHost};
 use policy::{Budget, Fault, Resource};
-use value::Value;
+use value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -80,9 +80,7 @@ where
             // Routed through the resumable operand driver.
             return Err(Fault::Unsupported);
         }
-        let key = pin!(to_property_key(host, budget, heap, left)).await?;
-        let present = heap.lookup(host, budget, object, key)?.is_some();
-        return Ok(BuiltinStep::Return(Value::Boolean(present)));
+        return has_property(host, budget, heap, object, left);
     }
     if let Some(result) = operators::direct_equality(op, left, right) {
         return Ok(BuiltinStep::Return(Value::Boolean(result)));
@@ -124,6 +122,36 @@ where
     let right = to_number(host, budget, heap, right)?.ok_or(Fault::InvalidState)?;
     let result = operators::binary(op, Value::Number(left), Value::Number(right))?;
     Ok(BuiltinStep::Return(result))
+}
+
+/// Membership tests observe inherited and virtual properties without
+/// invoking accessors or interning the spelling of an absent name.
+pub fn has_property<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    object: ObjectId,
+    name: Value,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let found = match name {
+        Value::String(id) => heap.lookup(host, budget, object, PropertyKey::String(id))?,
+        Value::Symbol(id) => heap.lookup(host, budget, object, PropertyKey::Symbol(id))?,
+        Value::Object(_) => return Err(Fault::Unsupported),
+        Value::Undefined
+        | Value::Null
+        | Value::Boolean(_)
+        | Value::Number(_)
+        | Value::BigInt(_) => {
+            let text = Text::new(name)?.ok_or(Fault::InvalidState)?;
+            heap.lookup_units(host, budget, object, text.units(heap.strings()?)?)?
+        }
+    };
+    budget.check(host)?;
+    Ok(BuiltinStep::Return(Value::Boolean(found.is_some())))
 }
 
 async fn concatenate<H>(
