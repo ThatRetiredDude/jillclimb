@@ -6,7 +6,7 @@ use core::cmp::Ordering;
 use core::error::Error;
 use core::fmt;
 
-use number_style::{Notation, Options, Precision, Range, RoundingMode, Style, TrailingZero};
+use number_style::{Notation, Options, Precision, Range, Style, TrailingZero};
 
 /// A nonzero String converted to a finite Intl mathematical value has at
 /// most 309 integer digits. Percent adds two, and fixed formatting needs
@@ -177,7 +177,7 @@ impl<'a> Magnitude<'a> {
                 0 if tail.is_none() => Ordering::Equal,
                 _ => Ordering::Greater,
             };
-            if increase(options.mode, negative, halfway, odd) {
+            if options.mode.increase(negative, halfway, odd) {
                 correction = correction.saturating_add(increment);
             }
         }
@@ -281,19 +281,4 @@ fn exponent_for(notation: Notation, magnitude: i32) -> i32 {
 fn ascii(total: i32) -> Result<u8, Invalid> {
     let digit = u8::try_from(total.rem_euclid(10)).map_err(|_| Invalid)?;
     Ok(b'0'.saturating_add(digit))
-}
-
-const fn increase(mode: RoundingMode, negative: bool, halfway: Ordering, odd: bool) -> bool {
-    let tie = match mode {
-        RoundingMode::Ceil => return !negative,
-        RoundingMode::Floor => return negative,
-        RoundingMode::Expand => return true,
-        RoundingMode::Trunc => return false,
-        RoundingMode::HalfCeil => !negative,
-        RoundingMode::HalfFloor => negative,
-        RoundingMode::HalfExpand => true,
-        RoundingMode::HalfTrunc => false,
-        RoundingMode::HalfEven => odd,
-    };
-    halfway.is_gt() || (halfway.is_eq() && tie)
 }

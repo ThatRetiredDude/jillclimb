@@ -4,7 +4,10 @@ interpreter_library(
     name = "number_style",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
-    deps = ["//jillclimb/number_unit"],
+    deps = [
+        "//jillclimb/number_unit",
+        "//jillclimb/rounding",
+    ],
 )
 
 host_test(

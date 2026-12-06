@@ -7,6 +7,8 @@ use core::fmt;
 
 use number_unit::{Currency, Unit};
 
+pub use rounding::RoundingMode;
+
 /// Defaults for a standard decimal formatter. Style/notation-dependent
 /// defaults must be resolved before installing custom options.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -204,20 +206,6 @@ pub enum Sign {
     Always,
     ExceptZero,
     Negative,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum RoundingMode {
-    Ceil,
-    Floor,
-    Expand,
-    Trunc,
-    HalfCeil,
-    HalfFloor,
-    #[default]
-    HalfExpand,
-    HalfTrunc,
-    HalfEven,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
