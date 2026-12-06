@@ -1,0 +1,194 @@
+//! Canonical realm-local integer identities. Index zero is always 0n.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::cmp::Ordering;
+use core::future::Future;
+use core::iter;
+use core::mem::size_of_val;
+
+use bigint::{BigInt, Error};
+use policy::{Budget, Fault, Host, Resource};
+use value::BigIntId;
+
+/// Storage for signed integer tables and temporary arithmetic limbs.
+pub trait BigIntHost: Host {
+    type BigIntBuffer: AsRef<[u32]> + AsMut<[u32]>;
+
+    fn bigint_buffer(
+        &self,
+        words: usize,
+    ) -> impl Future<Output = Result<Self::BigIntBuffer, Self::Error>>;
+}
+
+/// An append-only table. Each nonzero integer has one packed end offset
+/// followed, after the offset table, by its little-endian magnitude. A
+/// single allocation owns both parts. Offsets address at most 2³¹−1 limbs.
+pub struct BigInts<H: BigIntHost> {
+    words: Option<H::BigIntBuffer>,
+    last: u32,
+    used: usize,
+}
+
+impl<H: BigIntHost> BigInts<H> {
+    pub const fn new() -> Self {
+        Self {
+            words: None,
+            last: 0,
+            used: 0,
+        }
+    }
+
+    pub const fn contains(&self, id: BigIntId) -> bool {
+        id.index() <= self.last
+    }
+
+    pub fn get(&self, id: BigIntId) -> Result<BigInt<'_>, Fault<H::Error>> {
+        if id.index() == 0 {
+            return Ok(BigInt::ZERO);
+        }
+        let index = usize::try_from(id.index()).map_err(|_| Fault::Overflow)?;
+        let Parts { ends, limbs } = self.parts()?;
+        let (&last, prior) = ends
+            .get(..index)
+            .and_then(|entries| entries.split_last())
+            .ok_or(Fault::InvalidState)?;
+        let start = offset(prior.last().copied().unwrap_or(0))?;
+        let end = offset(last)?;
+        let magnitude = limbs.get(start..end).ok_or(Fault::InvalidState)?;
+        if magnitude.is_empty() {
+            return Err(Fault::InvalidState);
+        }
+        BigInt::new(last & 1 != 0, magnitude).ok_or(Fault::InvalidState)
+    }
+
+    /// Reserve a temporary output buffer. Only a completed, canonical
+    /// result can become visible. Failures also release temporary storage.
+    pub async fn create(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        capacity: usize,
+        write: impl for<'a> FnOnce(
+            &Self,
+            &'a mut [u32],
+            &mut Budget,
+        ) -> Result<BigInt<'a>, Error<Fault<H::Error>>>,
+    ) -> Result<BigIntId, Error<Fault<H::Error>>> {
+        let (mut scratch, mut guard) = budget
+            .storage(host, capacity, || host.bigint_buffer(capacity))
+            .await
+            .map_err(Error::Interrupted)?;
+        let value = write(self, scratch.as_mut(), &mut guard)?;
+        self.intern(host, &mut guard, value)
+            .await
+            .map_err(Error::Interrupted)
+    }
+
+    pub async fn intern(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        value: BigInt<'_>,
+    ) -> Result<BigIntId, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        if value.limbs().is_empty() {
+            return Ok(BigIntId::new(0));
+        }
+        if let Some(id) = self.find(self.last, value, &mut || {
+            budget.charge(host, Resource::Fuel, 1)
+        })? {
+            return Ok(id);
+        }
+
+        let last = self.last.checked_add(1).ok_or(Fault::Overflow)?;
+        let used = self
+            .used
+            .checked_add(value.limbs().len())
+            .ok_or(Fault::Overflow)?;
+        let word = encode(used, value.negative())?;
+        let size = usize::try_from(last)
+            .map_err(|_| Fault::Overflow)?
+            .checked_add(used)
+            .ok_or(Fault::Overflow)?;
+        let (mut replacement, mut guard) = budget
+            .storage(host, size, || host.bigint_buffer(size))
+            .await?;
+        let Parts { ends, limbs } = self.parts()?;
+        let old_bytes = size_of_val(ends)
+            .checked_add(size_of_val(limbs))
+            .ok_or(Fault::Overflow)?;
+        let mut target = replacement.as_mut().iter_mut();
+        for source in ends
+            .iter()
+            .chain(iter::once(&word))
+            .chain(limbs)
+            .chain(value.limbs())
+        {
+            guard.charge(host, Resource::Fuel, 1)?;
+            *target.next().ok_or(Fault::Capacity)? = *source;
+        }
+        guard.check(host)?;
+        guard.release(Resource::MemoryBytes, old_bytes)?;
+        self.words = Some(replacement);
+        self.last = last;
+        self.used = used;
+        guard.keep();
+        Ok(BigIntId::new(last))
+    }
+
+    fn find<E>(
+        &self,
+        last: u32,
+        value: BigInt<'_>,
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<BigIntId>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
+        for index in 1..=last {
+            let id = BigIntId::new(index);
+            match self.get(id)?.compare(value, tick) {
+                Ok(Ordering::Equal) => return Ok(Some(id)),
+                Ok(Ordering::Less | Ordering::Greater) => {}
+                Err(Error::Interrupted(cause)) => return Err(cause),
+                Err(_) => return Err(Fault::InvalidState.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    fn parts(&self) -> Result<Parts<'_>, Fault<H::Error>> {
+        let count = usize::try_from(self.last).map_err(|_| Fault::Overflow)?;
+        let words: &[u32] = if let Some(buf) = &self.words {
+            buf.as_ref()
+        } else {
+            &[]
+        };
+        let (ends, limbs) = words.split_at_checked(count).ok_or(Fault::Capacity)?;
+        if limbs.len() != self.used {
+            return Err(Fault::Capacity);
+        }
+        Ok(Parts { ends, limbs })
+    }
+}
+
+impl<H: BigIntHost> Default for BigInts<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct Parts<'a> {
+    ends: &'a [u32],
+    limbs: &'a [u32],
+}
+
+fn encode<E>(end: usize, negative: bool) -> Result<u32, Fault<E>> {
+    let offset = u32::try_from(end).map_err(|_| Fault::Overflow)?;
+    Ok(offset.checked_mul(2).ok_or(Fault::Overflow)? | u32::from(negative))
+}
+
+fn offset<E>(word: u32) -> Result<usize, Fault<E>> {
+    usize::try_from(word >> 1).map_err(|_| Fault::Overflow)
+}
