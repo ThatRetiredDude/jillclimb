@@ -3,7 +3,7 @@
 
 use call::{BuiltinStep, Call, CallStep};
 use function_builtin::{Bind, BoundCall, bind, resume_bind};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, FunctionMethod, Intrinsic};
 use policy::{Budget, Fault, Limit, Policy, Resource};
@@ -335,4 +335,104 @@ fn bounded_dispatch() {
         plan.fill(&Local, &mut Budget::new(&policy), &heap, &mut values, &[]),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
+}
+
+/// Proxy binding resolves the prototype and the own length descriptor
+/// before reading length or name. Absence must skip the length Get.
+#[test]
+fn intercepted_metadata() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
+    let inner = heap.intrinsic(Intrinsic::FunctionPrototype).unwrap();
+    let kind = ObjectKind::Proxy {
+        kind: ProxyKind::Function,
+        slots: Some(ProxySlots {
+            target: inner,
+            handler: inner,
+        }),
+    };
+    let target = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+    let call = invocation(target, &[Value::Null, Value::Boolean(true)]);
+    let parent = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    let length = Value::String(
+        heap.find(&Local, &mut budget, &b"length".map(u16::from))
+            .unwrap()
+            .unwrap(),
+    );
+    let name = Value::String(
+        heap.find(&Local, &mut budget, &b"name".map(u16::from))
+            .unwrap()
+            .unwrap(),
+    );
+    let original = |heap: &Heap<Local>, step: CallStep<Bind>, intrinsic, args: &[Value]| {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args: actual,
+            resume,
+        } = step
+        else {
+            panic!("missing internal call")
+        };
+        assert_eq!(callee, heap.intrinsic(intrinsic).unwrap());
+        assert_eq!(receiver, Value::Undefined);
+        assert_eq!(actual.as_ref(), args);
+        resume
+    };
+    for present in [false, true] {
+        let step = ready(bind(&Local, &mut budget, &mut heap, call)).unwrap();
+        let mut resume = |heap: &mut Heap<Local>, next, outcome| {
+            ready(resume_bind(&Local, &mut budget, heap, call, next, outcome)).unwrap()
+        };
+        let next = original(
+            &heap,
+            step,
+            Intrinsic::ReflectGetPrototypeOf,
+            &[call.receiver],
+        );
+        let step = resume(&mut heap, next, Ok(Value::Object(parent)));
+        let next = original(
+            &heap,
+            step,
+            Intrinsic::ReflectGetOwnPropertyDescriptor,
+            &[call.receiver, length],
+        );
+        let desc = if present {
+            Value::Object(parent)
+        } else {
+            Value::Undefined
+        };
+        let mut step = resume(&mut heap, next, Ok(desc));
+        if present {
+            let next = original(
+                &heap,
+                step,
+                Intrinsic::ReflectGet,
+                &[call.receiver, length, call.receiver],
+            );
+            step = resume(&mut heap, next, Ok(Value::Number(5.8)));
+        }
+        let next = original(
+            &heap,
+            step,
+            Intrinsic::ReflectGet,
+            &[call.receiver, name, call.receiver],
+        );
+        let count = heap.slot_count().unwrap();
+        let thrown = resume(&mut heap, next, Err(call.receiver));
+        assert!(matches!(thrown,CallStep::Complete(BuiltinStep::Throw(id)) if id==call.receiver));
+        assert_eq!(heap.slot_count().unwrap(), count);
+        let step = resume(&mut heap, next, Ok(name));
+        let bound = result(step);
+        assert_eq!(heap.prototype(bound).unwrap(), Some(parent));
+        assert_eq!(
+            field(&heap, &mut budget, bound, "length"),
+            Value::Number(if present { 4.0 } else { 0.0 })
+        );
+        let Value::String(id) = field(&heap, &mut budget, bound, "name") else {
+            panic!("missing name")
+        };
+        assert_eq!(heap.string(id).unwrap(), b"bound name".map(u16::from));
+    }
 }

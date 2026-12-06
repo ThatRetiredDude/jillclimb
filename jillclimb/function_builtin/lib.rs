@@ -7,6 +7,7 @@ use core::pin::pin;
 use access::Get;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
+use intrinsic::ReflectMethod;
 use policy::{Budget, Fault, Resource};
 use property::Partial;
 use value::{ObjectId, PropertyKey, Value};
@@ -18,8 +19,7 @@ const PREFIX: &[u8; 6] = b"bound ";
 #[derive(Clone, Copy, Debug)]
 pub struct Bind {
     target: ObjectId,
-    prototype: Option<ObjectId>,
-    length: Option<f64>,
+    next: Stage,
 }
 
 impl Bind {
@@ -35,23 +35,60 @@ impl Bind {
         H: HeapHost,
     {
         let args = call.args.get(1..).unwrap_or_default();
-        let length = if let Some(length) = self.length {
-            length
-        } else {
-            let count = u32::try_from(args.len()).map_err(|_| Fault::Overflow)?;
-            let length = if let Value::Number(n) = input
-                && n > 0.0
-            {
-                (math::trunc(n) - f64::from(count)).max(0.0)
-            } else {
-                0.0
+        let length_key = b"length".map(u16::from);
+        let name_key = b"name".map(u16::from);
+        let (prototype, length) = loop {
+            heap.check_value(input)?;
+            let key: &[u16] = match self.next {
+                Stage::Prototype => {
+                    let parent = if let Value::Object(parent) = input {
+                        Some(parent)
+                    } else if matches!(input, Value::Null) {
+                        None
+                    } else {
+                        return Err(Fault::InvalidState);
+                    };
+                    self.next = Stage::HasLength(parent);
+                    // All built-in functions have an initial length property.
+                    let key = heap
+                        .find(host, budget, &length_key)?
+                        .ok_or(Fault::InvalidState)?;
+                    return proxy_trap::reflect(
+                        heap,
+                        ReflectMethod::GetOwnPropertyDescriptor,
+                        Arguments::Two([call.receiver, Value::String(key)]),
+                        self,
+                    );
+                }
+                Stage::HasLength(parent) => {
+                    self.next = Stage::Length(parent);
+                    if matches!(input, Value::Undefined) {
+                        continue;
+                    }
+                    if !matches!(input, Value::Object(_)) {
+                        return Err(Fault::InvalidState);
+                    }
+                    &length_key
+                }
+                Stage::Length(parent) => {
+                    let count = u32::try_from(args.len()).map_err(|_| Fault::Overflow)?;
+                    let length = if let Value::Number(n) = input
+                        && n > 0.0
+                    {
+                        (math::trunc(n) - f64::from(count)).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    self.next = Stage::Name { parent, length };
+                    &name_key
+                }
+                Stage::Name { parent, length } => break (parent, length),
             };
-            self.length = Some(length);
-            match access::named(host, budget, heap, self.target, &b"name".map(u16::from))? {
-                Get::Getter(callee) => return Ok(self.getter(callee)),
-                Get::Value(name) => input = name,
-            }
-            length
+            let step = pin!(proxy_trap::read_named(host, budget, heap, self.target, key)).await?;
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(step.map_resume(|()| self));
+            };
+            input = value;
         };
         let (name, size) = if let Value::String(id) = input {
             (Some(id), heap.string(id)?.len())
@@ -66,14 +103,8 @@ impl Bind {
             .ok_or(Fault::Overflow)?;
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
-        let object = batch.create_bound_function(
-            host,
-            budget,
-            self.target,
-            self.prototype,
-            call.arg(0),
-            args,
-        )?;
+        let object =
+            batch.create_bound_function(host, budget, self.target, prototype, call.arg(0), args)?;
         let name = batch.create_string(host, budget, width, |strings, output, budget| {
             let (prefix, suffix) = output.split_first_chunk_mut::<6>().ok_or(Fault::Capacity)?;
             *prefix = PREFIX.map(u16::from);
@@ -108,15 +139,17 @@ impl Bind {
             object,
         ))))
     }
+}
 
-    const fn getter(self, callee: ObjectId) -> CallStep<Self> {
-        CallStep::Call {
-            callee,
-            receiver: Value::Object(self.target),
-            args: Arguments::None,
-            resume: self,
-        }
-    }
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    Prototype,
+    HasLength(Option<ObjectId>),
+    Length(Option<ObjectId>),
+    Name {
+        parent: Option<ObjectId>,
+        length: f64,
+    },
 }
 
 /// A bound target chain can be applied in two passes using a single
@@ -243,24 +276,38 @@ where
     let Value::Object(target) = call.receiver else {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     };
-    if call.new_target.is_some() || !heap.kind(target)?.is_callable() {
+    let kind = heap.kind(target)?;
+    if call.new_target.is_some() || !kind.is_callable() {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+    }
+    if matches!(kind, ObjectKind::Proxy { .. }) {
+        return proxy_trap::reflect(
+            heap,
+            ReflectMethod::GetPrototypeOf,
+            Arguments::One(call.receiver),
+            Bind {
+                target,
+                next: Stage::Prototype,
+            },
+        );
     }
     let pending = Bind {
         target,
-        prototype: heap.prototype(target)?,
-        length: None,
+        next: Stage::Length(heap.prototype(target)?),
     };
-    let mut length = Value::Undefined;
-    if let Some(id) = heap.find(host, budget, &b"length".map(u16::from))? {
-        let key = PropertyKey::String(id);
-        if heap.own(host, budget, target, key)?.is_some() {
-            match access::get(host, budget, heap, target, key)? {
-                Get::Getter(callee) => return Ok(pending.getter(callee)),
-                Get::Value(value) => length = value,
-            }
+    let desc = heap.own_units(host, budget, target, &b"length".map(u16::from))?;
+    let length = match desc.map(Get::from_descriptor) {
+        Some(Get::Getter(callee)) => {
+            return Ok(CallStep::Call {
+                callee,
+                receiver: call.receiver,
+                args: Arguments::None,
+                resume: pending,
+            });
         }
-    }
+        Some(Get::Value(value)) => value,
+        None => Value::Undefined,
+    };
     pin!(pending.advance(host, budget, heap, call, length)).await
 }
 
