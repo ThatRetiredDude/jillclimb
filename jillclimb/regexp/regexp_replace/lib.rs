@@ -16,9 +16,28 @@ use regexp_index::{Modes, advance};
 use regexp_instance::{LastIndex, PatternSource, fault};
 use regexp_match::{Match, Matcher, Outcome};
 use substitution::{Piece, Template};
-use value::{ObjectId, StringId, Value};
+use value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+
+/// A completed native substitution or a sequence waiting for guest calls.
+pub enum Plan {
+    Done(BuiltinStep),
+    Matches(Sequence),
+}
+
+/// Capture the original pattern before guest code can recompile it. The
+/// first callback publishes the final index with its arguments.
+#[derive(Clone, Copy, Debug)]
+pub struct Sequence {
+    pub source: StringId,
+    pub flags: StringId,
+    pub first: usize,
+    pub unicode: bool,
+    pub count: usize,
+    pub arguments: usize,
+    pub update: Option<(ObjectId, PropertyKey, u32)>,
+}
 
 struct Instance {
     id: ObjectId,
@@ -36,7 +55,7 @@ impl Instance {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         args: &Arguments,
-    ) -> Result<BuiltinStep, Fault<H::Error>>
+    ) -> Result<Plan, Fault<H::Error>>
     where
         H: HeapHost + MatchHost,
     {
@@ -60,7 +79,7 @@ impl Instance {
                 drop(slots);
                 drop(live);
                 budget.check(host)?;
-                return Ok(TYPE_ERROR);
+                return Ok(Plan::Done(TYPE_ERROR));
             }
             let mut named = false;
             for i in 1..=pattern.captures() {
@@ -88,11 +107,32 @@ impl Instance {
                     Progress::Done(size) => break size,
                 }
             };
-            if size.matched || !args.stored {
+            if size.matches != 0 && args.template.is_none() {
+                let captures = usize::try_from(pattern.captures()).map_err(|_| Fault::Overflow)?;
+                let arguments = captures
+                    .checked_add(if named { 4 } else { 3 })
+                    .ok_or(Fault::Overflow)?;
+                let next = u32::try_from(size.next).map_err(|_| Fault::Overflow)?;
+                let sequence = Sequence {
+                    source,
+                    flags,
+                    first,
+                    unicode: modes.unicode,
+                    count: size.matches,
+                    arguments,
+                    update: update.then_some((id, last.key, next)),
+                };
+                drop(stack);
+                drop(slots);
+                drop(live);
+                budget.check(host)?;
+                return Ok(Plan::Matches(sequence));
+            }
+            if size.matches != 0 || !args.stored {
                 pin!(heap.reserve(host, &mut live, 1, size.len)).await?;
             }
             let mut batch = heap.batch();
-            let result = if size.matched {
+            let result = if size.matches != 0 {
                 let frames: &mut [MatchFrame] = stack.as_mut().map_or(&mut [], AsMut::as_mut);
                 batch.create_string(host, &mut live, size.len, |strings, output, budget| {
                     let mut pass = replacement.start(strings)?;
@@ -115,7 +155,7 @@ impl Instance {
         } else {
             batch.commit();
         }
-        Ok(BuiltinStep::Return(Value::String(result)))
+        Ok(Plan::Done(BuiltinStep::Return(Value::String(result))))
     }
 }
 
@@ -130,16 +170,16 @@ impl Arguments {
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
-        call: Call<'_>,
+        subject: Value,
+        replacement: Value,
     ) -> Result<Option<Self>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let Some(input) = Text::new(call.arg(0))? else {
+        let Some(input) = Text::new(subject)? else {
             return Ok(None);
         };
         budget.charge(host, Resource::Fuel, 1)?;
-        let replacement = call.arg(1);
         let template = if let Value::Object(function) = replacement
             && heap.kind(function)?.is_callable()
         {
@@ -150,7 +190,7 @@ impl Arguments {
             };
             Some(text)
         };
-        let stored = matches!(call.arg(0), Value::String(_));
+        let stored = matches!(subject, Value::String(_));
         Ok(Some(Self {
             input,
             stored,
@@ -224,9 +264,9 @@ impl Pass<'_> {
                 }
                 Outcome::Matched(m) => m,
             };
-            self.result.matched = true;
+            self.result.matches = self.result.matches.checked_add(1).ok_or(Fault::Overflow)?;
             let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
-            if whole.start >= self.end {
+            if self.template.is_some() && whole.start >= self.end {
                 self.emit(host, budget, &mut output, &matched, &whole)?;
                 self.end = whole.end;
             }
@@ -258,9 +298,7 @@ impl Pass<'_> {
     where
         H: Host,
     {
-        // TODO(anp) Collect all matches first when the VM can resume guest
-        // replacer calls. Only a successful match needs a callable replacer.
-        let template = self.template.ok_or(Fault::Unsupported)?;
+        let template = self.template.ok_or(Fault::InvalidState)?;
         let pattern = self.replacement.pattern;
         let count = usize::try_from(pattern.captures()).map_err(|_| Fault::Overflow)?;
         let mut scan = Template::new(count, self.replacement.named);
@@ -289,7 +327,7 @@ impl Pass<'_> {
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Size {
-    matched: bool,
+    matches: usize,
     len: usize,
     next: usize,
 }
@@ -370,31 +408,77 @@ where
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     }
-    let Some(args) = Arguments::new(host, budget, heap, call)? else {
+    let Some(args) = Arguments::new(host, budget, heap, call.arg(0), call.arg(1))? else {
         return Ok(TYPE_ERROR);
     };
     let Some(observed) = regexp_get::native_flags(host, budget, heap, id)? else {
         return Ok(TYPE_ERROR);
     };
     let modes = Modes::scan(host, budget, observed.units(heap)?)?;
-    let ObjectKind::RegExp { source, flags } = heap.kind(id)? else {
+    if !matches!(heap.kind(id)?, ObjectKind::RegExp { .. }) {
         if modes.global && !pin!(regexp_instance::reset(host, budget, heap, id)).await? {
             return Ok(TYPE_ERROR);
         }
         regexp_exec::native_exec(host, budget, heap, id)?;
         return Ok(TYPE_ERROR);
+    }
+    match pin!(native(host, budget, heap, id, &args, modes)).await? {
+        Some(Plan::Done(step)) => Ok(step),
+        Some(Plan::Matches(_)) | None => Err(Fault::Unsupported),
+    }
+}
+
+/// Use already converted operands and observable flags exactly once. A
+/// custom exec or observable lastIndex conversion requires guest steps.
+pub async fn with_modes<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+    subject: Value,
+    replacement: Value,
+    modes: Modes,
+) -> Result<Option<Plan>, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
+    let Some(args) = Arguments::new(host, budget, heap, subject, replacement)? else {
+        return Ok(Some(Plan::Done(TYPE_ERROR)));
+    };
+    pin!(native(host, budget, heap, id, &args, modes)).await
+}
+
+async fn native<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+    args: &Arguments,
+    modes: Modes,
+) -> Result<Option<Plan>, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
+    let ObjectKind::RegExp { source, flags } = heap.kind(id)? else {
+        return Ok(None);
     };
     let last = LastIndex::get(host, budget, heap, id)?;
     if modes.global && !last.writable {
-        return Ok(TYPE_ERROR);
+        return Ok(Some(Plan::Done(TYPE_ERROR)));
     }
-    regexp_exec::native_exec(host, budget, heap, id)?;
+    match regexp_exec::native_exec(host, budget, heap, id) {
+        Ok(()) => {}
+        Err(Fault::Unsupported) => return Ok(None),
+        Err(error) => return Err(error),
+    }
     let first = if modes.global {
         0
+    } else if matches!(last.value, Value::Object(_)) {
+        return Ok(None);
     } else if let Some(length) = last.length(host, budget, heap)? {
         length
     } else {
-        return Ok(TYPE_ERROR);
+        return Ok(Some(Plan::Done(TYPE_ERROR)));
     };
     let instance = Instance {
         id,
@@ -404,5 +488,7 @@ where
         first,
         modes,
     };
-    pin!(instance.replace(host, budget, heap, &args)).await
+    Ok(Some(
+        pin!(instance.replace(host, budget, heap, args)).await?,
+    ))
 }

@@ -330,3 +330,47 @@ fn small_native_stack() {
         .unwrap();
     worker.join().unwrap();
 }
+
+/// Discovering callable replacements freezes the native match sequence.
+/// No index update, result array or temporary string is yet visible.
+#[test]
+fn callback_plan() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::new(&policy);
+        let id = r.regexp("(?<one>1)|2", "g");
+        r.define(id, "lastIndex", Partial::value(Value::Number(23.0)));
+        let callee = r
+            .heap
+            .create_object(
+                &Local,
+                &mut r.budget,
+                ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Exec)),
+                None,
+            )
+            .unwrap();
+        let flags = regexp_index::Modes {
+            global: true,
+            ..Default::default()
+        };
+        let slots = r.heap.slot_count().unwrap();
+        let Some(regexp_replace::Plan::Matches(sequence)) = ready(regexp_replace::with_modes(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            id,
+            Value::Number(121.0),
+            Value::Object(callee),
+            flags,
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(sequence.count, 3);
+        assert_eq!(sequence.arguments, 5);
+        assert_eq!(sequence.first, 0);
+        let (owner, _, index) = sequence.update.unwrap();
+        assert_eq!((owner, index), (id, 0));
+        assert_eq!(r.index(id), Value::Number(23.0));
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+    }
+}
