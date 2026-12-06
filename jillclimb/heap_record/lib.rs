@@ -14,6 +14,7 @@ use value::{ObjectId, PropertyKey, StringId, SymbolId, Value};
 /// Indices in a record remain untrusted until the heap checks all references.
 pub enum Record {
     Root(Option<u32>),
+    BoundArgument(Value),
     String {
         end: u32,
     },
@@ -44,6 +45,10 @@ impl Record {
             Self::Root(id) => {
                 out.u8(0)?;
                 write_index(out, id)
+            }
+            Self::BoundArgument(value) => {
+                out.u8(7)?;
+                out.value(value)
             }
             Self::String { end } => {
                 out.u8(1)?;
@@ -113,6 +118,7 @@ impl Record {
     {
         match input.u8()? {
             0 => Ok(Self::Root(read_index(input)?)),
+            7 => Ok(Self::BoundArgument(input.value()?)),
             1 => Ok(Self::String { end: input.u32()? }),
             2 => Ok(Self::Symbol(read_index(input)?.map(StringId::new))),
             3 => Ok(Self::RegisteredSymbol(StringId::new(input.u32()?))),
@@ -217,6 +223,11 @@ where
             out.u32(length)?;
             out.flag(writable)
         }
+        ObjectKind::BoundFunction { target, count } => {
+            out.u8(13)?;
+            out.u32(target.index())?;
+            out.u32(count)
+        }
         ObjectKind::Boolean(b) => {
             out.u8(4)?;
             out.flag(b)
@@ -316,6 +327,10 @@ where
         3 => ObjectKind::Array {
             length: input.u32()?,
             writable: input.flag()?,
+        },
+        13 => ObjectKind::BoundFunction {
+            target: ObjectId::new(input.u32()?),
+            count: input.u32()?,
         },
         4 => ObjectKind::Boolean(input.flag()?),
         5 => ObjectKind::Number(f64::from_bits(input.u64()?)),

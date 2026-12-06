@@ -32,6 +32,10 @@ pub enum ObjectKind {
         function: u32,
         environment: u32,
     },
+    BoundFunction {
+        target: ObjectId,
+        count: u32,
+    },
     Boolean(bool),
     Number(f64),
     BigInt(BigIntId),
@@ -87,6 +91,7 @@ impl ObjectKind {
             Self::Builtin(_)
                 | Self::HostFunction(_)
                 | Self::Function { .. }
+                | Self::BoundFunction { .. }
                 | Self::PromiseFunction(_)
         )
     }

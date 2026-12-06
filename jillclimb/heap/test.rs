@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 
 use heap::{Heap, HeapHost, HeapSlot, Integrity, ObjectKind};
 use heap_record::Record;
-use intrinsic::{Intrinsic, WellKnownSymbol};
+use intrinsic::{Builtin, FunctionMethod, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -461,6 +461,58 @@ fn validate_segment_iterator() {
     image(1, 1, 3, 0, false);
 }
 
+/// Nested bindings preserve object aliases, the exact receiver and private
+/// argument order across a snapshot. No private slot becomes a guest object.
+#[test]
+fn restored_bound_function() {
+    let host = Provider::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 7, 0)).unwrap();
+    let kind = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call));
+    let target = heap.create_object(&host, &mut budget, kind, None).unwrap();
+    let receiver = Value::Number(-0.0);
+    let args = [Value::Object(target), Value::Null];
+    let first = heap
+        .create_bound_function(&host, &mut budget, target, None, receiver, &args)
+        .unwrap();
+    let outer = heap
+        .create_bound_function(&host, &mut budget, first, None, Value::Object(first), &[])
+        .unwrap();
+    let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+    let (mut input, mut resumed) = Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+    let restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    input.finish().unwrap();
+    assert_eq!(
+        restored.kind(outer).unwrap(),
+        ObjectKind::BoundFunction {
+            target: first,
+            count: 0
+        }
+    );
+    assert_eq!(
+        restored.bound_argument(outer, 0).unwrap(),
+        Value::Object(first)
+    );
+    assert_eq!(
+        restored.kind(first).unwrap(),
+        ObjectKind::BoundFunction { target, count: 2 }
+    );
+    assert!(
+        restored
+            .bound_argument(first, 0)
+            .unwrap()
+            .same_value(receiver)
+    );
+    assert_eq!(restored.bound_argument(first, 1).unwrap(), args[0]);
+    assert_eq!(restored.bound_argument(first, 2).unwrap(), args[1]);
+    assert!(matches!(
+        restored.kind(ObjectId::new(first.index() + 1)),
+        Err(Fault::InvalidState)
+    ));
+}
+
 /// Reject malformed ownership, ranges, registry collisions, aliases to the
 /// wrong kind and cycles even under a fully permissive policy.
 #[test]
@@ -477,7 +529,39 @@ fn hostile_heap_records() {
         key: PropertyKey::String(name),
         descriptor: Some(Descriptor::data(value)),
     };
+    let bound = |target, count| Record::Object {
+        kind: ObjectKind::BoundFunction {
+            target: ObjectId::new(target),
+            count,
+        },
+        prototype: None,
+        extensible: true,
+    };
+    let callable = || Record::Object {
+        kind: ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call)),
+        prototype: None,
+        extensible: true,
+    };
+    let receiver = || Record::BoundArgument(Value::Undefined);
     for records in [
+        vec![receiver()],
+        vec![bound(0, 0), receiver()],
+        vec![bound(2, 0), receiver(), callable()],
+        vec![object(None), bound(0, 0), receiver()],
+        vec![callable(), bound(0, u32::MAX), receiver()],
+        vec![callable(), bound(0, 1), receiver()],
+        vec![callable(), bound(0, 1), receiver(), object(None)],
+        vec![callable(), bound(0, 0), receiver(), receiver()],
+        vec![
+            callable(),
+            bound(0, 0),
+            Record::BoundArgument(Value::Object(ObjectId::new(1))),
+        ],
+        vec![
+            callable(),
+            bound(0, 0),
+            Record::BoundArgument(Value::String(StringId::new(0))),
+        ],
         vec![object(Some(1)), object(Some(0))],
         vec![object(Some(1)), object(Some(2)), object(Some(1))],
         vec![object(Some(3))],

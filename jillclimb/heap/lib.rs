@@ -340,6 +340,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::Symbol(description) => Ok(description),
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
+            | Entry::BoundArgument(_)
             | Entry::Root(_)
             | Entry::Template { .. }
             | Entry::String { .. }
@@ -388,6 +389,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::Symbol(_) => Ok(None),
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
+            | Entry::BoundArgument(_)
             | Entry::Root(_)
             | Entry::Template { .. }
             | Entry::String { .. }
@@ -589,6 +591,64 @@ impl<H: HeapHost> Heap<H> {
             budget,
             Entry::Object(object),
         )?))
+    }
+
+    /// Reserve two slots plus one per argument before binding. The target
+    /// always precedes the new object, so bound target chains are acyclic.
+    pub fn create_bound_function(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        target: ObjectId,
+        prototype: Option<ObjectId>,
+        receiver: Value,
+        args: &[Value],
+    ) -> Result<ObjectId, Fault<H::Error>> {
+        budget.check(host)?;
+        if !self.kind(target)?.is_callable() {
+            return Err(Fault::InvalidState);
+        }
+        let count = encode(args.len())?;
+        let values = core::iter::once(receiver).chain(args.iter().copied());
+        // Check all references against the preexisting heap so a stale
+        // handle cannot become valid by aliasing the new object.
+        for value in values.clone() {
+            budget.charge(host, Resource::Fuel, 1)?;
+            self.check_value(value)?;
+        }
+        let mut batch = self.batch();
+        let id = batch.create_object(
+            host,
+            budget,
+            ObjectKind::BoundFunction { target, count },
+            prototype,
+        )?;
+        for value in values {
+            batch.push(host, budget, Entry::BoundArgument(value))?;
+        }
+        budget.check(host)?;
+        batch.commit();
+        Ok(id)
+    }
+
+    /// Index zero is the receiver. The remaining slots are private
+    /// arguments in call order, never addressable as guest objects.
+    pub fn bound_argument(&self, id: ObjectId, index: u32) -> Result<Value, Fault<H::Error>> {
+        let ObjectKind::BoundFunction { count, .. } = self.kind(id)? else {
+            return Err(Fault::InvalidState);
+        };
+        if index > count {
+            return Err(Fault::InvalidState);
+        }
+        let slot = id
+            .index()
+            .checked_add(1)
+            .and_then(|start| start.checked_add(index))
+            .ok_or(Fault::Overflow)?;
+        let Entry::BoundArgument(value) = self.slot(slot)? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(value)
     }
 
     fn object(&self, id: ObjectId) -> Result<Object, Fault<H::Error>> {
@@ -1259,6 +1319,13 @@ impl<H: HeapHost> Heap<H> {
                     parameter: Some(_), ..
                 }) => return Err(Fault::Unsupported.into()),
                 Entry::Root(root) => Record::Root(root),
+                // TODO(anp) Enable external integers once checked against the restored store.
+                Entry::BoundArgument(value) => {
+                    if matches!(value, Value::BigInt(_)) {
+                        return Err(Fault::Unsupported.into());
+                    }
+                    Record::BoundArgument(value)
+                }
                 Entry::String { end, .. } => Record::String { end },
                 Entry::Symbol(id) => Record::Symbol(id),
                 Entry::RegisteredSymbol(name) => Record::RegisteredSymbol(name),
@@ -1370,6 +1437,7 @@ impl<H: HeapHost> Heap<H> {
             .checked_add(WellKnownSymbol::ALL.len())
             .ok_or(Fault::Overflow)?;
         let mut rooted = false;
+        let mut binding = 0..0;
         for index in 0..slot_count {
             let record = Record::read(input)?;
             if index == 0 && matches!(record, Record::Root(_)) {
@@ -1381,7 +1449,34 @@ impl<H: HeapHost> Heap<H> {
             if matches!(record, Record::Root(_)) != (rooted && index < roots) {
                 return Err(SnapshotError::Invalid);
             }
+            // Bound receiver and arguments immediately follow their owner.
+            // Reject missing, overlapping or stray records in one pass.
+            if matches!(record, Record::BoundArgument(_)) != binding.contains(&index) {
+                return Err(SnapshotError::Invalid);
+            }
+            if let Record::Object {
+                kind: ObjectKind::BoundFunction { count, .. },
+                ..
+            } = record
+            {
+                let end = index
+                    .checked_add(offset(count)?)
+                    .and_then(|n| n.checked_add(2))
+                    .filter(|&n| n <= slot_count)
+                    .ok_or(SnapshotError::Invalid)?;
+                binding = index..end;
+            }
             let entry = match record {
+                Record::BoundArgument(value) => {
+                    if matches!(value, Value::Object(id) if offset(id.index())? >= binding.start)
+                        || matches!(value, Value::BigInt(_))
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    // Captured handles are immutable and predate the binding.
+                    self.check_value(value)?;
+                    Entry::BoundArgument(value)
+                }
                 Record::Root(id) => Entry::Root(id),
                 Record::String { end } => {
                     let start = self.cursor.units;
@@ -1486,6 +1581,7 @@ impl<H: HeapHost> Heap<H> {
                     return Err(SnapshotError::Invalid);
                 }
                 Entry::Root(None)
+                | Entry::BoundArgument(_)
                 | Entry::String { .. }
                 | Entry::Symbol(_)
                 | Entry::RegisteredSymbol(_)
@@ -1620,6 +1716,11 @@ impl<H: HeapHost> Heap<H> {
                 array: Some(id), ..
             } => {
                 self.object(id)?;
+            }
+            ObjectKind::BoundFunction { target, .. } => {
+                if target.index() >= index || !self.kind(target)?.is_callable() {
+                    return Err(SnapshotError::Invalid);
+                }
             }
             ObjectKind::String(id) => {
                 self.string(id)?;
@@ -2370,6 +2471,7 @@ enum Entry {
     #[default]
     Empty,
     Root(Option<u32>),
+    BoundArgument(Value),
     String {
         start: u32,
         end: u32,
