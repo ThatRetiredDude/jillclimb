@@ -8,7 +8,8 @@ use call::ErrorKind;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{
     ArrayMethod, Builtin, CollectionMethod, DateMethod, DisposableMethod, FunctionMethod,
-    Intrinsic, Key, NumberMethod, Role, StringMethod, TypedArrayMethod, WellKnownSymbol,
+    Intrinsic, IteratorField, Key, NumberMethod, Role, StringMethod, TypedArrayMethod,
+    WellKnownSymbol,
 };
 use policy::{Budget, Fault, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
@@ -306,6 +307,11 @@ impl<'a, H: HeapHost> Installer<'a, H> {
         let constructor = PropertyKey::String(heap.intern_str(host, budget, "constructor")?);
         let message = PropertyKey::String(heap.intern_str(host, budget, "message")?);
         let empty = heap.intern_str(host, budget, "")?;
+        // Iterator methods install their own names. Result names must
+        // also exist before the first step can return a proxy.
+        for field in IteratorField::RESULTS {
+            heap.intern(host, budget, field.units())?;
+        }
         Ok(Self {
             host,
             budget,
@@ -612,6 +618,9 @@ impl Capacity {
         let mut c = Self::default();
         c.add(Intrinsic::ALL.len().checked_mul(2)?, 0)?;
         c.add(6, "lengthnameprototypeconstructormessage".len())?;
+        for field in IteratorField::RESULTS {
+            c.add(1, field.units().len())?;
+        }
         // Restricted arguments accessor and two additional generator links.
         c.add(4, "arguments".len())?;
         for &key in WellKnownSymbol::ALL {

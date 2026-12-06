@@ -205,6 +205,32 @@ pub enum Key {
     Symbol(WellKnownSymbol),
 }
 
+/// Iterator protocol keys whose storage must be available even during
+/// synchronous dispatch through an intercepted property read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IteratorField {
+    Next,
+    Return,
+    Throw,
+    Done,
+    Value,
+}
+
+impl IteratorField {
+    pub const METHODS: [Self; 3] = [Self::Next, Self::Return, Self::Throw];
+    pub const RESULTS: [Self; 2] = [Self::Done, Self::Value];
+
+    pub const fn units(self) -> &'static [u16] {
+        match self {
+            Self::Next => &[110, 101, 120, 116],
+            Self::Return => &[114, 101, 116, 117, 114, 110],
+            Self::Throw => &[116, 104, 114, 111, 119],
+            Self::Done => &[100, 111, 110, 101],
+            Self::Value => &[118, 97, 108, 117, 101],
+        }
+    }
+}
+
 intrinsics! {
     0 ObjectPrototype;
     1 FunctionPrototype => ObjectPrototype;

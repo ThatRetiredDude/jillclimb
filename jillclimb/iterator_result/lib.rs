@@ -6,7 +6,7 @@
 use core::pin::pin;
 
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::Intrinsic;
+use intrinsic::{Intrinsic, IteratorField};
 use policy::{Budget, Fault};
 use property::Descriptor;
 use value::{ObjectId, PropertyKey, Value};
@@ -48,8 +48,11 @@ where
     let prototype = heap.intrinsic(Intrinsic::ObjectPrototype)?;
     let mut batch = heap.batch();
     let result = batch.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
-    for (name, data) in [("value", value), ("done", Value::Boolean(done))] {
-        let key = PropertyKey::String(batch.intern_str(host, budget, name)?);
+    for (name, data) in [
+        (IteratorField::Value, value),
+        (IteratorField::Done, Value::Boolean(done)),
+    ] {
+        let key = PropertyKey::String(batch.intern(host, budget, name.units())?);
         if !batch.define(host, budget, result, key, Descriptor::data(data).into())? {
             return Err(Fault::InvalidState);
         }

@@ -11,7 +11,7 @@ use disposal::{Action, List, Mode, ResourceId, Stack};
 use duration::Duration;
 use heap_record::{KeyRole, Record};
 use heap_storage::Storage;
-use intrinsic::{Builtin, Intrinsic, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, IteratorField, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use private_element::Link;
 use property::{Change, Descriptor, Kind, Partial, array_index};
@@ -3357,6 +3357,16 @@ impl<H: HeapHost> Heap<H> {
     where
         R: Reader,
     {
+        let strings = self.strings()?;
+        for field in IteratorField::METHODS
+            .into_iter()
+            .chain(IteratorField::RESULTS)
+        {
+            let placement = strings.find_by::<H::Error, _>(field.units(), |n| input.work(n))?;
+            if !matches!(placement, Placement::Existing(_)) {
+                return Err(SnapshotError::Invalid);
+            }
+        }
         for &symbol in WellKnownSymbol::ALL {
             input.work(1)?;
             self.well_known(symbol)

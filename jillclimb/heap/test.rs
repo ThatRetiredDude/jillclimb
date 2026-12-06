@@ -17,7 +17,7 @@ use heap::{
     JointKind, ObjectKind, ProxyKind, ProxySlots, ZipMode,
 };
 use heap_record::{KeyRole, Record};
-use intrinsic::{Builtin, FunctionMethod, Intrinsic, WellKnownSymbol};
+use intrinsic::{Builtin, FunctionMethod, Intrinsic, IteratorField, WellKnownSymbol};
 use iterator_state::{Cursor, Operation, State};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
@@ -253,6 +253,46 @@ fn restored_originals() {
     }
     heap.check_realm(&mut input).unwrap();
     input.finish().unwrap();
+}
+
+/// Intercepted synchronous reads require these names even if no guest
+/// has used them. A well-formed heap missing a spelling cannot be a realm.
+#[test]
+fn restored_iterator_fields() {
+    let host = Provider::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let source = finish(bootstrap::initialize(&host, &mut budget)).unwrap();
+    for (field, name) in [
+        (IteratorField::Next, "next"),
+        (IteratorField::Return, "return"),
+        (IteratorField::Throw, "throw"),
+        (IteratorField::Done, "done"),
+        (IteratorField::Value, "value"),
+    ] {
+        assert_eq!(field.units(), name.encode_utf16().collect::<Vec<_>>());
+        assert!(
+            source
+                .find(&host, &mut budget, field.units())
+                .unwrap()
+                .is_some()
+        );
+    }
+    let (mut data, checkpoint) = Packet::capture(&host, &budget, &source);
+    let word = b"done".map(|byte| Atom::U16(u16::from(byte)));
+    let index = data
+        .0
+        .make_contiguous()
+        .windows(word.len())
+        .position(|w| w == word)
+        .unwrap();
+    data.0[index] = Atom::U16(u16::from(b'D'));
+    let (mut input, mut resumed) = Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+    let heap = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    assert!(matches!(
+        heap.check_realm(&mut input),
+        Err(SnapshotError::Invalid)
+    ));
 }
 
 /// Ordinary heap paths must never skip traps. Revocation preserves
