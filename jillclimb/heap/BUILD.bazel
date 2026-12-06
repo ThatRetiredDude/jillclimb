@@ -15,6 +15,7 @@ interpreter_library(
         "//jillclimb/segment",
         "//jillclimb/snapshot",
         "//jillclimb/string_unit",
+        "//jillclimb/typed_index",
         "//jillclimb/value",
     ],
 )

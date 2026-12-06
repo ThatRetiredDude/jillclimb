@@ -720,6 +720,7 @@ impl<H: HeapHost> Heap<H> {
         budget.charge(host, Resource::Fuel, 1)?;
         let object = self.object_mut(id)?;
         budget.check(host)?;
+        object.check_ordinary_elements()?;
         object.extensible = false;
         Ok(())
     }
@@ -802,11 +803,35 @@ impl<H: HeapHost> Heap<H> {
         Ok(found)
     }
 
+    /// Read an own string property without interning a missing name.
+    pub fn own_units(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        units: &[u16],
+    ) -> Result<Option<Descriptor>, Fault<H::Error>> {
+        let found = if let Some(key) = self.find(host, budget, units)? {
+            self.own(host, budget, id, PropertyKey::String(key))?
+        } else {
+            budget.charge(host, Resource::Fuel, 1)?;
+            self.virtual_property(self.kind(id)?, units)?
+        };
+        budget.check(host)?;
+        Ok(found)
+    }
+
     fn virtual_property(
         &self,
         kind: ObjectKind,
         units: &[u16],
     ) -> Result<Option<Descriptor>, Fault<H::Error>> {
+        // A canonical numeric name suppresses ordinary lookup, even if
+        // invalid or absent. The caller must consult the current buffer.
+        if matches!(kind, ObjectKind::TypedArray { .. }) && typed_index::classify(units)?.is_some()
+        {
+            return Err(Fault::Unsupported);
+        }
         if let ObjectKind::Array { length, writable } = kind
             && units == LENGTH
         {
@@ -882,6 +907,7 @@ impl<H: HeapHost> Heap<H> {
     ) -> Result<OwnKeys, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         let object = self.object(id)?;
+        object.check_ordinary_elements()?;
         let virtual_length = matches!(
             object.kind,
             ObjectKind::Array { .. } | ObjectKind::String(_)
@@ -972,6 +998,8 @@ impl<H: HeapHost> Heap<H> {
         if let Some(current) = current {
             if let Some(index) = current.index {
                 self.update_property(host, budget, id, index, updated)?;
+            } else {
+                budget.check(host)?;
             }
             return Ok(true);
         }
@@ -1866,6 +1894,11 @@ impl<H: HeapHost> Heap<H> {
         match key {
             PropertyKey::String(id) => {
                 let units = self.string(id)?;
+                if matches!(object.kind, ObjectKind::TypedArray { .. })
+                    && typed_index::classify(units)?.is_some()
+                {
+                    return Err(SnapshotError::Invalid);
+                }
                 if let ObjectKind::Array { length, .. } = object.kind
                     && (units == LENGTH || live && array_index(units).is_some_and(|i| i >= length))
                 {
@@ -2357,9 +2390,9 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         Ok((index, descriptor))
     }
 
-    /// Publish staged values by defining one own property on an ordinary
-    /// object or guest function. These receivers have no exotic definition
-    /// that could mutate the object and then reject the descriptor.
+    /// Publish staged values through a single atomic property definition.
+    /// Array length truncation can delete elements even on refusal, so its
+    /// caller must resolve the conversions and handle partial shrinkage.
     pub fn commit_define(
         self,
         host: &H,
@@ -2368,11 +2401,12 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         key: PropertyKey,
         descriptor: Partial,
     ) -> Result<bool, Fault<H::Error>> {
-        if !matches!(
-            self.heap.kind(id)?,
-            ObjectKind::Ordinary | ObjectKind::Function { .. }
-        ) {
-            return Err(Fault::InvalidState);
+        budget.check(host)?;
+        if matches!(self.heap.kind(id)?, ObjectKind::Array { .. })
+            && let PropertyKey::String(name) = key
+            && self.heap.string(name)? == LENGTH
+        {
+            return Err(Fault::Unsupported);
         }
         // Keep the enclosing batch's write boundary. The last write either
         // succeeds atomically or Drop discards everything staged in this batch.
@@ -2654,6 +2688,17 @@ struct Object {
     last: Option<u32>,
 }
 
+impl Object {
+    /// Enumerating or changing integrity needs the actual buffer witness
+    /// when this object's indexed elements live outside the ordinary heap.
+    const fn check_ordinary_elements<E>(&self) -> Result<(), Fault<E>> {
+        if matches!(self.kind, ObjectKind::TypedArray { .. }) {
+            return Err(Fault::Unsupported);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Property {
     owner: ObjectId,
@@ -2718,6 +2763,7 @@ impl<H: HeapHost> Heap<H> {
     ) -> Result<bool, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         let object = self.object(id)?;
+        object.check_ordinary_elements()?;
         let frozen = level == Integrity::Frozen;
         if object.extensible
             || frozen && matches!(object.kind, ObjectKind::Array { writable: true, .. })
@@ -2757,6 +2803,7 @@ impl<H: HeapHost> Heap<H> {
         let Entry::Object(mut object) = slots.get(start).ok_or(Fault::InvalidState)?.0 else {
             return Err(Fault::InvalidState);
         };
+        object.check_ordinary_elements()?;
         let mut next = object.last;
         while let Some(index) = next {
             budget.charge(host, Resource::Fuel, 2)?;
