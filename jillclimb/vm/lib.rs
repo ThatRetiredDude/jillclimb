@@ -6,6 +6,7 @@ use core::cell::Cell;
 use core::error::Error;
 use core::fmt;
 
+use bootstrap::Pristine;
 use builtin::BuiltinHost;
 use bytecode::{Goal, Program};
 use call::ErrorKind;
@@ -49,6 +50,7 @@ impl<T> Lock<T> for Cell<Option<T>> {
 /// One isolated guest instance. Cumulative execution charges survive calls.
 pub struct Realm<'h, H: Runtime> {
     host: &'h H,
+    template: Option<&'h Pristine<H>>,
     state: H::Lock<Option<State<H>>>,
 }
 
@@ -56,12 +58,21 @@ impl<'h, H: Runtime> Realm<'h, H> {
     pub fn new(host: &'h H, policy: &Policy) -> Self {
         Self {
             host,
+            template: None,
             state: H::Lock::occupied(Some(State {
                 budget: Budget::new(policy),
                 heap: None,
                 environments: Environments::new(),
             })),
         }
+    }
+
+    /// Copy pristine built-ins on first use. Storage, execution charges and
+    /// capabilities belong to this host and realm alone.
+    pub fn from_template(host: &'h H, policy: &Policy, template: &'h Pristine<H>) -> Self {
+        let mut realm = Self::new(host, policy);
+        realm.template = Some(template);
+        realm
     }
 
     /// Inspect UTF-16 code units, including unpaired surrogates. The handle
@@ -112,7 +123,11 @@ impl<'h, H: Runtime> Realm<'h, H> {
         heap: &'a mut Option<Heap<H>>,
     ) -> Result<&'a mut Heap<H>, Fault<H::Error>> {
         if heap.is_none() {
-            *heap = Some(bootstrap::initialize(self.host, budget).await?);
+            *heap = Some(if let Some(template) = self.template {
+                template.instantiate(self.host, budget).await?
+            } else {
+                bootstrap::initialize(self.host, budget).await?
+            });
         }
         heap.as_mut().ok_or(Fault::InvalidState)
     }
