@@ -11,7 +11,8 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use environment::{
-    Assignment, BindingKind, EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments,
+    Assignment, BindingId, BindingKind, EnvironmentHost, EnvironmentId, EnvironmentSlot,
+    Environments,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -507,6 +508,111 @@ fn growth_counts_peak_bytes() {
             assert_eq!(budget.used(Resource::MemoryBytes), 2 * width);
         }
         assert_eq!(env.outer(child), Ok(Some(GLOBAL)));
+    }
+}
+
+fn private_scope(
+    host: &TestHost,
+    budget: &mut Budget,
+) -> (Environments<TestHost>, EnvironmentId, BindingId) {
+    let mut env = Environments::new();
+    done(env.reserve(host, budget, 4)).unwrap();
+    let base = env.nest_checked(host, budget, GLOBAL).unwrap();
+    env.enter_private_call(host, budget, base, None, 5).unwrap();
+    let cell = env
+        .create(host, budget, base, X, BindingKind::Mutable)
+        .unwrap();
+    env.initialize(host, budget, cell, Value::Null).unwrap();
+    (env, base, cell)
+}
+
+/// An older scope's reference into the proposed suffix keeps every
+/// record live. A later heap allocation or a younger parent does too.
+#[test]
+fn retain_exposed_records() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let (mut env, base, cell) = private_scope(&host, &mut budget);
+    let alias = env
+        .create(&host, &mut budget, GLOBAL, Y, BindingKind::Import(cell))
+        .unwrap();
+    let next = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    assert_eq!(
+        env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+        Ok(next)
+    );
+    assert_eq!(env.get(alias), Ok(Some(Value::Null)));
+    for capture in [false, true] {
+        let mut budget = Budget::new(&Policy::default());
+        let (mut env, base, cell) = private_scope(&host, &mut budget);
+        let outer = if capture { GLOBAL } else { base };
+        let next = env.nest_checked(&host, &mut budget, outer).unwrap();
+        let count = if capture { 6 } else { 5 };
+        assert_eq!(
+            env.enter_private_call(&host, &mut budget, next, Some(base), count),
+            Ok(next)
+        );
+        assert_eq!(env.get(cell), Ok(Some(Value::Null)));
+    }
+}
+
+/// Revoked views and cancellation cannot partially retire a scope or
+/// refund memory for a buffer that the realm still owns.
+#[test]
+fn interrupted_retirement() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let (mut env, base, cell) = private_scope(&host, &mut budget);
+        let next = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let reserved = budget.used(Resource::MemoryBytes);
+        let capacity = reserved / size_of::<EnvironmentSlot>();
+        for wrong in [capacity - 1, capacity + 1] {
+            host.exposed.set(Some(wrong));
+            assert_eq!(
+                env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+                Err(Fault::Capacity)
+            );
+            host.exposed.set(None);
+            assert_eq!(env.get(cell), Ok(Some(Value::Null)));
+            assert_eq!(env.outer(next), Ok(Some(GLOBAL)));
+        }
+        host.views.set(Some(1));
+        assert_eq!(
+            env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+            Err(Fault::Cancelled)
+        );
+        assert_eq!(env.get(cell), Ok(Some(Value::Null)));
+        assert_eq!(env.outer(next), Ok(Some(GLOBAL)));
+        assert_eq!(budget.used(Resource::MemoryBytes), reserved);
+    }
+}
+
+/// Each examined record costs fuel. Only a complete check can commit
+/// the incoming scope to the retiring base.
+#[test]
+fn retirement_fuel() {
+    for fuel in [0, 1, 2] {
+        let host = TestHost::default();
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(16));
+        let mut budget = Budget::new(&policy);
+        let (mut env, base, cell) = private_scope(&host, &mut budget);
+        let next = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let reserved = budget.used(Resource::MemoryBytes);
+        let charge = 16 - budget.used(Resource::Fuel) - fuel;
+        budget.charge(&host, Resource::Fuel, charge).unwrap();
+        let result = env.enter_private_call(&host, &mut budget, next, Some(base), 5);
+        if fuel == 2 {
+            assert_eq!(result, Ok(base));
+            assert_eq!(env.get(cell), Err(Fault::InvalidState));
+            assert_eq!(env.outer(next), Err(Fault::InvalidState));
+        } else {
+            assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+            assert_eq!(env.get(cell), Ok(Some(Value::Null)));
+            assert_eq!(env.outer(next), Ok(Some(GLOBAL)));
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), reserved);
     }
 }
 

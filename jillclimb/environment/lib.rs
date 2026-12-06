@@ -29,6 +29,7 @@ pub struct Environments<H: EnvironmentHost> {
     slots: Storage<H::EnvironmentBuffer>,
     len: usize,
     parameters: u32,
+    private_call: Option<PrivateCall>,
 }
 
 impl<H: EnvironmentHost> Environments<H> {
@@ -42,6 +43,7 @@ impl<H: EnvironmentHost> Environments<H> {
             slots: Storage::empty(),
             len: 0,
             parameters: 0,
+            private_call: None,
         }
     }
 
@@ -125,6 +127,80 @@ impl<H: EnvironmentHost> Environments<H> {
         budget.check(host)?;
         self.len = last;
         Ok(())
+    }
+
+    /// Invalidate the fresh-call proof before any instruction that may expose
+    /// a scope or retain a continuation. A snapshot never supplies this proof.
+    pub const fn expose_call(&mut self) {
+        self.private_call = None;
+    }
+
+    /// The VM has installed a new, strict synchronous guest activation.
+    /// Only a direct tail call can retire its predecessor's private records.
+    pub fn enter_private_call(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        mut base: EnvironmentId,
+        previous: Option<EnvironmentId>,
+        heap_slots: u32,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        budget.check(host)?;
+        if usize::try_from(base.index()).ok() != Some(self.len) || base == EnvironmentId::GLOBAL {
+            return Err(Fault::InvalidState);
+        }
+        if let Some(prior) = self.private_call
+            && Some(prior.base) == previous
+            && prior.heap_slots == heap_slots
+        {
+            base = self.retire_call(host, budget, prior.base, base)?;
+        }
+        self.private_call = Some(PrivateCall { base, heap_slots });
+        Ok(base)
+    }
+
+    fn retire_call(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        old: EnvironmentId,
+        new: EnvironmentId,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        let first = self.position(old.index())?;
+        let length = first.checked_add(1).ok_or(Fault::Overflow)?;
+        let suffix = self
+            .slots
+            .write()?
+            .get_mut(first..self.len)
+            .ok_or(Fault::Capacity)?;
+        let (incoming, previous) = suffix.split_last_mut().ok_or(Fault::InvalidState)?;
+        let (retiring, bindings) = previous.split_first_mut().ok_or(Fault::InvalidState)?;
+        let (Record::Scope(caller), Record::Scope(callee)) = (&retiring.0, &incoming.0) else {
+            return Err(Fault::InvalidState);
+        };
+        budget.charge(host, Resource::Fuel, 1)?;
+        let parent = callee.outer.ok_or(Fault::InvalidState)?;
+        if !caller.plain_call()
+            || !callee.plain_call()
+            || callee.head.is_some()
+            || parent.index() >= old.index()
+        {
+            return Ok(new);
+        }
+        for slot in bindings {
+            budget.charge(host, Resource::Fuel, 1)?;
+            // A scope, a private name, a shared or imported cell, or a
+            // declaration on an older scope keeps the entire suffix alive.
+            if !matches!(&slot.0, Record::Binding(binding) if binding.owner == old
+                && binding.kind == BindingKind::Mutable && binding.shared.is_none())
+            {
+                return Ok(new);
+            }
+        }
+        budget.check(host)?;
+        *retiring = *incoming;
+        self.len = length;
+        Ok(old)
     }
 
     pub fn nest_callee(
@@ -1419,6 +1495,14 @@ pub enum Assignment {
 #[derive(Clone, Copy, Default)]
 pub struct EnvironmentSlot(Record);
 
+/// Creating a closure appends a heap object. Even one new heap slot or
+/// an intervening guest entry invalidates reuse of the earlier base.
+#[derive(Clone, Copy)]
+struct PrivateCall {
+    base: EnvironmentId,
+    heap_slots: u32,
+}
+
 #[derive(Clone, Copy, Default)]
 enum Record {
     #[default]
@@ -1440,6 +1524,18 @@ struct Scope {
 }
 
 impl Scope {
+    const fn plain_call(&self) -> bool {
+        matches!(
+            self.kind,
+            ScopeKind::Lexical
+                | ScopeKind::Function(FunctionBinding {
+                    callee: Some(_),
+                    this: Some(_),
+                    new_target: None,
+                })
+        )
+    }
+
     const fn accepts_parameters(self) -> bool {
         matches!(
             self.kind,

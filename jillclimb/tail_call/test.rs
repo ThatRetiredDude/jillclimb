@@ -241,3 +241,75 @@ fn handler_bound_survives_import_and_restore() {
         }
     }
 }
+
+/// Plain mutual calls need constant live storage even with a finite
+/// memory ceiling. Input depth and return values go through the host API.
+#[test]
+fn private_parameters_take_bounded_space() {
+    let source = "'use strict';
+        function f(n, v) { return n ? g(n-1, v+1) : v }
+        const g = (n, v) => n ? f(n-1, v+1) : v;
+        f";
+    let mut policy = Policy::default();
+    policy.set(Resource::Frames, Limit::Finite(2));
+    policy.set(Resource::MemoryBytes, Limit::Finite(2 * 1024 * 1024));
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let measure = |n| {
+        let realm = Realm::new(&Local, &policy);
+        let Value::Object(f) = run(realm.execute(&program)).unwrap() else {
+            panic!("expected a function");
+        };
+        let args = [Value::Number(n), Value::Number(0.0)];
+        assert_eq!(
+            run(realm.call(f, Value::Undefined, &args)).unwrap(),
+            Value::Number(n)
+        );
+        let state = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+        state.budget().used(Resource::MemoryBytes)
+    };
+    assert_eq!(measure(16.0), measure(16_384.0));
+}
+
+/// Escapes through older objects, eval, nested callbacks and a suspended
+/// generator retain the same identities in both snapshot encodings.
+#[test]
+fn exposed_parameters_survive_later_calls() {
+    let source = "'use strict';
+        let box = {}, alias, other, gen;
+        function* delayed(f) { yield 1; return f() }
+        function keep(callback) { other = callback }
+        function plain(n) { if (n) return plain(n-1); return 0 }
+        function f(n) {
+            if (n === 7) { box.f = () => ++n; alias = () => n }
+            if (n === 6) keep(() => n);
+            if (n === 5) { gen = delayed(() => n); gen.next() }
+            if (n) return f(n-1);
+            return plain(128);
+        }
+        const dynamic = n => {
+            if (n === 4) eval('box.g = () => n');
+            if (n) return dynamic(n-1);
+            return f(12);
+        };
+        dynamic(12);
+        (() => box.f() === 8 && alias() === 8 && other() === 6 &&
+            gen.next().value === 5 && box.g() === 4)";
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Frames, Limit::Finite(8));
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &policy);
+        let Value::Object(f) = run(realm.execute(&program)).unwrap() else {
+            panic!("expected a function");
+        };
+        let mut out = Output::new(encoding);
+        let saved = realm.snapshot(&mut out).unwrap();
+        let restored = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+        for current in [&realm, &restored] {
+            assert_eq!(
+                run(current.call(f, Value::Undefined, &[])).unwrap(),
+                Value::Boolean(true)
+            );
+        }
+    }
+}

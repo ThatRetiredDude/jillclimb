@@ -2,10 +2,51 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use bytecode::{CallKind, FunctionKind, Instruction, Program, Register, Target};
+use bytecode::{
+    CallKind, Declaration, Function, FunctionKind, Instruction, Program, Register, Target,
+};
 use cursor::Cursor;
 use handler::Handler;
 use policy::{Budget, Fault, Host, Resource};
+
+pub const fn eligible(function: &Function) -> bool {
+    function.strict
+        && matches!(
+            function.kind,
+            FunctionKind::Normal | FunctionKind::Method | FunctionKind::Arrow
+        )
+}
+
+/// These instructions cannot export the current scope. Name references stay in
+/// private registers. Ordinary calls pass values, and an intervening activation
+/// ends eligibility. In particular, direct eval, closures, parameter mapping,
+/// nested scopes, suspension and new instructions are excluded.
+pub const fn keeps_scope_private(instruction: &Instruction) -> bool {
+    matches!(
+        instruction,
+        Instruction::LoadConstant { .. }
+            | Instruction::Move { .. }
+            | Instruction::Unary { .. }
+            | Instruction::Binary { .. }
+            | Instruction::Jump { .. }
+            | Instruction::Branch { .. }
+            | Instruction::Declare {
+                kind: Declaration::Var,
+                ..
+            }
+            | Instruction::Argument { .. }
+            | Instruction::StoreName { strict: true, .. }
+            | Instruction::EnterBody {
+                parameter_expressions: false
+            }
+            | Instruction::LoadName { .. }
+            | Instruction::ResolveName { .. }
+            | Instruction::GetResolved { .. }
+            | Instruction::WithBase { .. }
+            | Instruction::This { .. }
+            | Instruction::Call { .. }
+    )
+}
 
 /// Require an unchanged return value and no enclosing exception handler.
 /// Pending disposal, finally and iterator close contain other instructions.
@@ -24,11 +65,7 @@ where
         return Ok(false);
     };
     let function = program.function(id).ok_or(Fault::InvalidState)?;
-    if !function.strict
-        || !matches!(
-            function.kind,
-            FunctionKind::Normal | FunctionKind::Method | FunctionKind::Arrow
-        )
+    if !eligible(&function)
         || cursor.construct.is_some()
         || cursor.generator.is_some()
         || cursor.async_body.is_some()

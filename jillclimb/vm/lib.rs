@@ -665,6 +665,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
             budget.charge(host, Resource::Fuel, 1)?;
             let program = current(root, programs, context)?;
             let instruction = program.instruction(context.pc).ok_or(Fault::InvalidState)?;
+            if !tail_call::keeps_scope_private(&instruction) {
+                environments.expose_call();
+            }
             let action = Action::select(instruction, slots, arguments, &program, heap.as_ref())?;
             let step = match action {
                 Action::Direct(step) => step.into(),

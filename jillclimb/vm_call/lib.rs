@@ -13,7 +13,7 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
 use collection::{CollectionHost, Collections};
 use cursor::Cursor;
 use derived::{Derived, Fields};
-use environment::{EnvironmentHost, Environments};
+use environment::{EnvironmentHost, EnvironmentId, Environments};
 use extension::{ExtensionHost, HostResult};
 use frames::{Arguments, FrameHost, Stack};
 use functions::{Closure, Construction, Invocation};
@@ -573,6 +573,12 @@ where
         let host = self.host;
         stack.budget().charge(host, Resource::Fuel, 1)?;
         let kind = self.heap.kind(target.callee)?;
+        if !matches!(kind, ObjectKind::Function { .. })
+            || target.new_target.is_some()
+            || matches!(args, CallArgs::Pending(_))
+        {
+            self.environments.expose_call();
+        }
         if !kind.is_callable() {
             return Ok(Flow::Error(ErrorKind::Type));
         }
@@ -700,7 +706,7 @@ where
             && target.destination.is_none()
         {
             target.destination = caller.destination;
-            return Ok(Entry::Replace);
+            return Ok(Entry::Replace(None));
         }
         if let Activation::Guest(caller) = view.context
             && caller.function.is_some()
@@ -710,7 +716,15 @@ where
             let program = self.programs.borrowed(code)?;
             if tail_call::returns_call(self.host, view.budget, &program, caller, dst)? {
                 target.destination = caller.destination;
-                return Ok(Entry::Replace);
+                let base = if caller.current == caller.base
+                    && caller.variable_scope == caller.base
+                    && caller.depth == 0
+                {
+                    Some(caller.base)
+                } else {
+                    None
+                };
+                return Ok(Entry::Replace(base));
             }
         }
         Ok(Entry::Push)
@@ -725,7 +739,7 @@ where
     ) -> Result<(), Fault<H::Error>> {
         let entry = self.entry(stack, target)?;
         let frame = Activation::Native(Native {
-            tail: matches!(entry, Entry::Replace),
+            tail: matches!(entry, Entry::Replace(_)),
             ..Native::new(Some(*target))
         });
         pin!(entry.enter(self.host, stack, frame, registers, args)).await
@@ -805,11 +819,44 @@ where
             return Ok(Flow::Error(ErrorKind::Type));
         };
         let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
+        let previous = match entry {
+            Entry::Replace(base) => base,
+            Entry::Push => None,
+        };
         pin!(entry.enter(host, stack, Activation::Guest(context), registers, args)).await?;
+        if tail_call::eligible(&meta) && new_target.is_none() {
+            self.private_call(stack, previous)?;
+        } else {
+            self.environments.expose_call();
+        }
         if meta.kind.is_async() && !meta.kind.is_generator() {
             return Ok(Flow::Async(Async::Start));
         }
         Ok(Flow::Run)
+    }
+
+    /// The frame and arguments are live. Relocate only a freshly installed
+    /// base with no saved scope references, before its first instruction.
+    fn private_call(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        previous: Option<EnvironmentId>,
+    ) -> Result<(), Fault<H::Error>> {
+        let view = stack.top()?;
+        let Activation::Guest(cursor) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        let base = self.environments.enter_private_call(
+            self.host,
+            view.budget,
+            cursor.base,
+            previous,
+            self.heap.slot_count()?,
+        )?;
+        cursor.base = base;
+        cursor.current = base;
+        cursor.variable_scope = base;
+        Ok(())
     }
 
     async fn native(
@@ -1454,7 +1501,7 @@ enum Work {
 
 enum Entry {
     Push,
-    Replace,
+    Replace(Option<EnvironmentId>),
 }
 
 impl Entry {
@@ -1471,7 +1518,7 @@ impl Entry {
     {
         match self {
             Self::Push => pin!(stack.push(host, frame, registers, args)).await,
-            Self::Replace => pin!(stack.replace(host, frame, registers, args)).await,
+            Self::Replace(_) => pin!(stack.replace(host, frame, registers, args)).await,
         }
     }
 }
