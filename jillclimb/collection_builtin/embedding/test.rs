@@ -66,18 +66,61 @@ fn iterable_callbacks() {
     assert_eq!(eval(&realm, source), Value::Number(11.0));
 }
 
-/// Copying Set data occurs before opening keys for difference and after
-/// that observable call for union and symmetric difference.
+/// Difference copies before calling keys. Union and symmetric difference
+/// copy after reading next but before invoking it.
 #[test]
 fn set_copy_order() {
     let realm = Realm::new(&Local, &Policy::default());
     let source = "
         function exercise(method) {
-            let a=new Set(); a.add(1);
-            let b={size:0,has(){},keys(){a.add(2);return {next(){return {done:true}}}}};
-            return a[method](b).has(2);
+            let a=new Set([1]), b={size:0,has(){},keys(){
+                a.add(2);
+                return {get next(){
+                    a.add(3);
+                    return ()=>{a.add(4);return { done: true }}
+                }}
+            }};
+            let result=a[method](b);
+            return a.has(4) && Array.from(result).join(',');
         }
-        exercise('union') && exercise('symmetricDifference') && !exercise('difference')
+        exercise('union')==='1,2,3' && exercise('symmetricDifference')==='1,2,3'
+            && exercise('difference')==='1'
+    ";
+    assert_eq!(eval(&realm, source), Value::Boolean(true));
+}
+
+/// Membership callbacks see entries from a copy for difference.
+/// Intersection instead visits newly appended entries and skips deletions.
+#[test]
+fn set_membership_mutation() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let source = "
+        function exercise(method) {
+            let a=new Set([1,2]), seen='';
+            let b={size:2,keys(){throw 'keys'},has(x){
+                seen+=x;
+                if (x===1) {a.delete(2);a.add(3)}
+                return x!==2;
+            }};
+            let result=a[method](b);
+            return seen+'/'+Array.from(result).join(',');
+        }
+        exercise('difference')==='12/2' && exercise('intersection')==='13/1,3'
+    ";
+    assert_eq!(eval(&realm, source), Value::Boolean(true));
+}
+
+/// `GetSetRecord` checks negativity after truncation. A size between -1
+/// and 0 behaves as zero, while -1 triggers a `RangeError`.
+#[test]
+fn set_fractional_size() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let source = "
+        let a=new Set([1]), b={size:-0.5,has(){throw 'has'},keys(){}};
+        let small=a.isSubsetOf(b), rejected=false;
+        b.size=-1;
+        try {a.isSubsetOf(b)} catch(e) {rejected=e instanceof RangeError}
+        small===false && rejected
     ";
     assert_eq!(eval(&realm, source), Value::Boolean(true));
 }
