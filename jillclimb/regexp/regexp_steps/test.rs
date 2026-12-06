@@ -1,0 +1,239 @@
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use call::{BuiltinStep, CallStep, ErrorKind};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Intrinsic, WellKnownSymbol};
+use policy::{Budget, Fault, Limit, Policy, Resource};
+use property::{Descriptor, Kind};
+use regexp_steps::{Op, Resume, begin, resume};
+use value::{ObjectId, PropertyKey, Value};
+
+struct Realm {
+    heap: Heap<Local>,
+    budget: Budget,
+}
+
+impl Realm {
+    fn new() -> Self {
+        let mut budget = Budget::new(&Policy::default());
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 32, 96)).unwrap();
+        Self { heap, budget }
+    }
+
+    fn object(&mut self, parent: Option<ObjectId>) -> ObjectId {
+        self.heap
+            .create_object(&Local, &mut self.budget, ObjectKind::Ordinary, parent)
+            .unwrap()
+    }
+
+    fn define(&mut self, id: ObjectId, key: PropertyKey, kind: Kind) {
+        let desc = Descriptor {
+            kind,
+            configurable: true,
+            enumerable: false,
+        };
+        assert!(
+            self.heap
+                .define(&Local, &mut self.budget, id, key, desc.into())
+                .unwrap()
+        );
+    }
+
+    fn start(&mut self, op: Op) -> CallStep<Resume> {
+        ready(begin(&Local, &mut self.budget, &mut self.heap, op)).unwrap()
+    }
+
+    fn send(&mut self, step: Resume, value: Value) -> CallStep<Resume> {
+        ready(resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            step,
+            Ok(value),
+        ))
+        .unwrap()
+    }
+
+    fn key(&mut self, name: &str) -> PropertyKey {
+        PropertyKey::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, name)
+                .unwrap(),
+        )
+    }
+}
+
+fn called(
+    step: CallStep<Resume>,
+    function: ObjectId,
+    object: ObjectId,
+    expected: &[Value],
+) -> Resume {
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = step
+    else {
+        panic!("{step:?}")
+    };
+    assert_eq!(callee, function);
+    assert_eq!(receiver, Value::Object(object));
+    assert_eq!(args.as_ref(), expected);
+    resume
+}
+
+fn returned(step: CallStep<Resume>) -> Value {
+    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+        panic!("{step:?}")
+    };
+    value
+}
+
+/// Getters use the child as this. `LastLength` explicitly coerces with
+/// a number hint after the getter and clamps the result as `ToLength`.
+#[test]
+fn inherited_access_and_conversion() {
+    let mut r = Realm::new();
+    let fun = r.heap.intrinsic(Intrinsic::String).unwrap();
+    let parent = r.object(None);
+    let id = r.object(Some(parent));
+    let key = r.key("lastIndex");
+    r.define(
+        parent,
+        key,
+        Kind::Accessor {
+            get: Some(fun),
+            set: Some(fun),
+        },
+    );
+    let get = called(r.start(Op::LastLength(id)), fun, id, &[]);
+    let obj = r.object(None);
+    let key = PropertyKey::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    r.define(
+        obj,
+        key,
+        Kind::Data {
+            value: Value::Object(fun),
+            writable: true,
+        },
+    );
+    let hint = Value::String(r.heap.intern_str(&Local, &mut r.budget, "number").unwrap());
+    let convert = called(r.send(get, Value::Object(obj)), fun, obj, &[hint]);
+    for (number, expected) in [
+        (-0.0, 0.0),
+        (2.8, 2.0),
+        (f64::INFINITY, 9_007_199_254_740_991.0),
+        (-1.0, 0.0),
+    ] {
+        assert!(
+            returned(r.send(convert, Value::Number(number))).same_value(Value::Number(expected))
+        );
+    }
+    let set = called(
+        r.start(Op::SetIndex(id, Value::Object(obj))),
+        fun,
+        id,
+        &[Value::Object(obj)],
+    );
+    assert_eq!(returned(r.send(set, Value::Null)), Value::Undefined);
+    for after in [get, convert, set] {
+        let thrown = Value::Object(obj);
+        let step = ready(resume(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            after,
+            Err(thrown),
+        ))
+        .unwrap();
+        assert!(matches!(step,CallStep::Complete(BuiltinStep::Throw(actual)) if actual==thrown));
+        let mut quota = Policy::permissive();
+        quota.set(Resource::Fuel, Limit::Finite(0));
+        let step = ready(resume(
+            &Local,
+            &mut Budget::new(&quota),
+            &mut r.heap,
+            after,
+            Err(thrown),
+        ));
+        assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+    }
+}
+
+/// Index reads preserve raw values. Only the whole-match operation
+/// stringifies element zero, and a symbol cannot be stringified.
+#[test]
+fn captures_and_length() {
+    let mut r = Realm::new();
+    let id = r.object(None);
+    let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::Match).unwrap());
+    for name in ["index", "groups", "0", "9007199254740991"] {
+        let key = r.key(name);
+        r.define(
+            id,
+            key,
+            Kind::Data {
+                value: symbol,
+                writable: true,
+            },
+        );
+    }
+    for op in [
+        Op::GetIndex(id, 0),
+        Op::GetIndex(id, 9_007_199_254_740_991),
+        Op::Index(id),
+        Op::Groups(id),
+    ] {
+        assert_eq!(returned(r.start(op)), symbol);
+    }
+    assert!(matches!(
+        r.start(Op::Whole(id)),
+        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+    ));
+    assert_eq!(returned(r.start(Op::GetIndex(id, 1))), Value::Undefined);
+    let key = r.key("length");
+    r.define(
+        id,
+        key,
+        Kind::Data {
+            value: Value::Number(2.5),
+            writable: true,
+        },
+    );
+    assert_eq!(returned(r.start(Op::GetLength(id))), Value::Number(2.0));
+    let value = Value::Number(-0.0);
+    assert!(returned(r.start(Op::Number(value))).same_value(value));
+    let Value::String(text) = returned(r.start(Op::String(value))) else {
+        panic!()
+    };
+    assert_eq!(r.heap.string(text).unwrap(), &[48]);
+}
+
+/// Setting an absent lastIndex creates an ordinary own data property.
+/// Even an identical value fails if the property is non-writable.
+#[test]
+fn strict_writes() {
+    let mut r = Realm::new();
+    let id = r.object(None);
+    let value = Value::Number(-0.0);
+    assert_eq!(returned(r.start(Op::SetIndex(id, value))), Value::Undefined);
+    assert!(returned(r.start(Op::LastIndex(id))).same_value(value));
+    let key = r.key("lastIndex");
+    r.define(
+        id,
+        key,
+        Kind::Data {
+            value,
+            writable: false,
+        },
+    );
+    assert!(matches!(
+        r.start(Op::SetIndex(id, value)),
+        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+    ));
+}
