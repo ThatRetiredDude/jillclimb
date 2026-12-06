@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "date_parts",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/date",
+        "//jillclimb/date_pattern",
+        "//jillclimb/date_style",
+        "//jillclimb/heap",
+        "//jillclimb/intl_record",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)

@@ -1,0 +1,42 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "date_format_builtin",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/call",
+        "//jillclimb/coerce",
+        "//jillclimb/date",
+        "//jillclimb/date_builtin",
+        "//jillclimb/date_locale",
+        "//jillclimb/date_parts",
+        "//jillclimb/date_style",
+        "//jillclimb/format_object",
+        "//jillclimb/heap",
+        "//jillclimb/intl_record",
+        "//jillclimb/intrinsic",
+        "//jillclimb/locale_list",
+        "//jillclimb/policy",
+        "//jillclimb/to_object",
+        "//jillclimb/utf16",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "date_format_builtin_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":date_format_builtin",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/value",
+    ],
+)
