@@ -12,6 +12,8 @@ use jillclimb::{
     Program, Realm, Resource, Value, compile, module_specifier,
 };
 
+use snapshot_examples::{Encoding, Output};
+
 #[derive(Default)]
 struct Loader {
     requests: RefCell<Vec<Request>>,
@@ -42,6 +44,8 @@ impl ModuleLoader for Loader {
         assert!(request.attribute(attributes.len()).is_none());
         let result = if let Ok(index) = specifier.parse::<u32>() {
             ModuleResolution::Module(ModuleKey(index))
+        } else if specifier == "next" {
+            ModuleResolution::Module(ModuleKey(referrer.0 + 1))
         } else if specifier == "broken" {
             let options = CompileOptions {
                 goal: Goal::Module,
@@ -298,4 +302,112 @@ fn explicit_authority() {
         )))
     ));
     assert_eq!(script(&realm, "2"), Value::Number(2.0));
+}
+
+/// Fresh graphs cannot redirect old aliases. Two restored encodings
+/// preserve an imported cell shared by a closure and a queued callback.
+#[test]
+fn snapshot_aliases() {
+    let sources = registry(&[
+        "import {x, step} from '1'; read=()=>x; next=step;",
+        "export let x=40; export function step(){return ++x;}",
+    ]);
+    let loader = Loader::default();
+    let policy = Policy::default();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &policy);
+        script(&realm, "let read,next;");
+        run(realm.execute_module(ModuleKey(0), &sources, &loader)).unwrap();
+        script(
+            &realm,
+            "let oldRead=read,oldNext=next; Promise.resolve(0).then(oldNext);",
+        );
+        run(realm.execute_module(ModuleKey(0), &sources, &loader)).unwrap();
+        let mut output = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut output).unwrap();
+        assert_eq!(checkpoint.budget().used(Resource::Modules), 4);
+        let mut ceiling = Policy::permissive();
+        ceiling.set(Resource::Modules, Limit::Finite(3));
+        assert!(matches!(
+            run(Realm::restore(
+                &Local,
+                &ceiling,
+                &checkpoint,
+                &mut output.input()
+            )),
+            Err(jillclimb::SnapshotError::Fault(Fault::Exhausted(
+                Resource::Modules
+            )))
+        ));
+        ceiling.set(Resource::Modules, Limit::Finite(4));
+        let restored = run(Realm::restore(
+            &Local,
+            &ceiling,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        for realm in [&realm, &restored] {
+            assert_eq!(script(realm, "oldRead()"), Value::Number(40.0));
+            assert!(run(realm.run_next_job()).unwrap());
+            assert_eq!(script(realm, "oldRead()"), Value::Number(41.0));
+            assert_eq!(script(realm, "oldNext()"), Value::Number(42.0));
+            assert_eq!(script(realm, "read()"), Value::Number(40.0));
+            assert_eq!(script(realm, "next()"), Value::Number(41.0));
+            assert_eq!(script(realm, "oldRead()"), Value::Number(42.0));
+            assert!(matches!(
+                run(realm.execute(&sources[0])),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::ModuleLoader
+                )))
+            ));
+        }
+        let mut before = Output::new(encoding);
+        let mut after = Output::new(encoding);
+        let original = realm.snapshot(&mut before).unwrap();
+        let copy = restored.snapshot(&mut after).unwrap();
+        assert_eq!(before.bytes(), after.bytes());
+        for &resource in Resource::ALL {
+            assert_eq!(
+                original.budget().used(resource),
+                copy.budget().used(resource)
+            );
+        }
+    }
+}
+
+/// Star traversal and execution are iterative. A workload beyond the
+/// default module quota completes under a permissive policy on 128 KiB.
+#[test]
+fn deep_graph() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let input = registry(&[
+                "import { n } from 'next'; if (n !== 42) throw 1;",
+                "export * from 'next';",
+                "export const n=42;",
+            ]);
+            let mut sources = vec![input[0].borrowed().unwrap()];
+            for _ in 0..1024 {
+                sources.push(input[1].borrowed().unwrap());
+            }
+            sources.push(input[2].borrowed().unwrap());
+            let mut policy = Policy::permissive();
+            policy.set(Resource::Modules, Limit::Finite(sources.len() - 1));
+            for denied in [Policy::default(), policy] {
+                let realm = Realm::new(&Local, &denied);
+                assert!(matches!(
+                    run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())),
+                    Err(ModuleError::Execution(ExecutionError::Fault(
+                        Fault::Exhausted(Resource::Modules)
+                    )))
+                ));
+            }
+            let realm = Realm::new(&Local, &Policy::permissive());
+            run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
