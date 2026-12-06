@@ -465,6 +465,28 @@ fn snapshots() {
     );
 }
 
+/// A zip source and its bound next method own different adjacent records.
+/// Restore must retain both receivers and every argument across an empty zip.
+#[test]
+fn bound_sources_survive_restore() {
+    replay(
+        r#"
+        const key='a\uD800z', state={[key]:0};
+        const advance=function(k,d){ return {value:this[k]+=d} }.bind(state,key,3);
+        const empty=Iterator.zip([]);
+        const zip=Iterator.zip([{next:advance},[4,5]]);
+        const next=zip.next.bind(zip);
+        const first=next().value;
+        first[0]===3 && first[1]===4 && state[key]===3;
+    "#,
+        r#"
+        const second=next().value;
+        second[0]===6 && second[1]===5 && state[key]===6 &&
+            empty.next().done && next().done;
+    "#,
+    );
+}
+
 /// A revoked source cannot be looked up again. Its previously captured
 /// next method remains callable with the same receiver and closed-over state.
 #[test]

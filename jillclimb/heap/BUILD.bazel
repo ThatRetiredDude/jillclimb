@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/duration",
         "//jillclimb/for_in",
         "//jillclimb/heap_record",
+        "//jillclimb/heap_sequence",
         "//jillclimb/heap_storage",
         "//jillclimb/intrinsic",
         "//jillclimb/json",

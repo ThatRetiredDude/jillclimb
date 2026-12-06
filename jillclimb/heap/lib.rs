@@ -2965,67 +2965,7 @@ impl<H: HeapHost> Heap<H> {
             Some(check) => check(kind).map_err(SnapshotError::link),
             None => Ok(false),
         };
-        let roots = Intrinsic::ALL
-            .len()
-            .checked_add(WellKnownSymbol::ALL.len())
-            .ok_or(Fault::Overflow)?;
-        let mut rooted = false;
-        let mut binding = 0..0;
-        let mut duration_tail = false;
-        let mut joint_inputs = 0..0;
-        for index in 0..slot_count {
-            let record = Record::read(input)?;
-            if matches!(record, Record::DurationTail(_)) != duration_tail {
-                return Err(SnapshotError::Invalid);
-            }
-            duration_tail = matches!(
-                record,
-                Record::Object {
-                    kind: ObjectKind::Duration(_),
-                    ..
-                }
-            );
-            if index == 0 && matches!(record, Record::Root(_)) {
-                if slot_count < roots {
-                    return Err(SnapshotError::Invalid);
-                }
-                rooted = true;
-            }
-            if matches!(record, Record::Root(_)) != (rooted && index < roots) {
-                return Err(SnapshotError::Invalid);
-            }
-            // Bound receiver and arguments immediately follow their owner.
-            // Reject missing, overlapping or stray records in one pass.
-            if matches!(record, Record::BoundArgument(_)) != binding.contains(&index) {
-                return Err(SnapshotError::Invalid);
-            }
-            if let Record::Object {
-                kind: ObjectKind::BoundFunction { count, .. },
-                ..
-            } = record
-            {
-                let end = index
-                    .checked_add(offset(count)?)
-                    .and_then(|n| n.checked_add(2))
-                    .filter(|&n| n <= slot_count)
-                    .ok_or(SnapshotError::Invalid)?;
-                binding = index..end;
-            }
-            if matches!(record, Record::JointItem(_)) != joint_inputs.contains(&index) {
-                return Err(SnapshotError::Invalid);
-            }
-            if let Record::Object {
-                kind: ObjectKind::JointIterator(joint),
-                ..
-            } = record
-            {
-                let end = index
-                    .checked_add(offset(joint.count)?)
-                    .and_then(|n| n.checked_add(1))
-                    .filter(|&n| n <= slot_count)
-                    .ok_or(SnapshotError::Invalid)?;
-                joint_inputs = index..end;
-            }
+        heap_sequence::read(input, slot_count, |input, record, slot, capture| {
             let entry = match record {
                 Record::Argument(item) => {
                     input.work(1)?;
@@ -3044,12 +2984,13 @@ impl<H: HeapHost> Heap<H> {
                     {
                         return Err(SnapshotError::Invalid);
                     }
-                    let owner = ObjectId::new(encode(joint_inputs.start)?);
+                    let owner = capture.ok_or(SnapshotError::Invalid)?;
                     self.check_joint_item(owner, item, || input.work(1))?;
                     Entry::JointItem(item)
                 }
                 Record::BoundArgument(value) => {
-                    if matches!(value, Value::Object(id) if offset(id.index())? >= binding.start)
+                    let owner = capture.ok_or(SnapshotError::Invalid)?;
+                    if matches!(value, Value::Object(id) if id.index() >= owner.index())
                         || matches!(value, Value::BigInt(id) if !external(ObjectKind::BigInt(id))?)
                     {
                         return Err(SnapshotError::Invalid);
@@ -3060,7 +3001,7 @@ impl<H: HeapHost> Heap<H> {
                 }
                 Record::ClassField(field) => {
                     let link = self.prepare_field(field, || input.work(1))?;
-                    self.cursor.last_field = Some(encode(index)?);
+                    self.cursor.last_field = Some(slot);
                     Entry::ClassField(link)
                 }
                 Record::Private {
@@ -3081,38 +3022,16 @@ impl<H: HeapHost> Heap<H> {
                 Record::RegExpHead(head) => Entry::RegExpHead(head),
                 Record::RegExpTail(tail) => Entry::RegExpTail(tail),
                 Record::DurationTail(fields) => Entry::DurationTail(fields),
-                Record::String { end } => {
-                    let start = self.cursor.units;
-                    let limit = offset(end)?;
-                    if limit > unit_count {
-                        return Err(SnapshotError::Invalid);
-                    }
-                    let storage: &[u16] = self.units.read()?;
-                    let text = storage.get(start..limit).ok_or(SnapshotError::Invalid)?;
-                    let Placement::Vacant(links) = self
-                        .strings()?
-                        .find_by::<H::Error, _>(text, |n| input.work(n))?
-                    else {
-                        return Err(SnapshotError::Invalid);
-                    };
-                    self.cursor.last_string = Some(StringId::new(encode(index)?));
-                    self.cursor.units = limit;
-                    Entry::String {
-                        start: encode(start)?,
-                        end,
-                        index: links,
-                    }
-                }
+                Record::String { end } => self.read_string(input, slot, end, unit_count)?,
                 Record::Template {
                     program,
                     target,
                     cooked,
                 } => {
                     let site = TemplateSite { program, target };
-                    let index = encode(index)?;
                     // Every pair is created by its own batch before registration.
                     if !linked
-                        || cooked.index() >= index
+                        || cooked.index() >= slot
                         || self
                             .cursor
                             .last_template
@@ -3123,7 +3042,7 @@ impl<H: HeapHost> Heap<H> {
                     {
                         return Err(SnapshotError::Invalid);
                     }
-                    let previous = self.cursor.last_template.replace(index);
+                    let previous = self.cursor.last_template.replace(slot);
                     Entry::Template {
                         site,
                         value: cooked,
@@ -3179,7 +3098,7 @@ impl<H: HeapHost> Heap<H> {
                     let object = self.object(owner)?;
                     let links =
                         self.check_property(input, owner, object, key, descriptor.is_some())?;
-                    let previous = self.object_mut(owner)?.last.replace(encode(index)?);
+                    let previous = self.object_mut(owner)?.last.replace(slot);
                     Entry::Property(Property {
                         owner,
                         key,
@@ -3195,17 +3114,48 @@ impl<H: HeapHost> Heap<H> {
                 ..
             }) = entry
             {
-                let list = self
-                    .disposable_list(root)?
-                    .transferred(ObjectId::new(encode(index)?));
+                let list = self.disposable_list(root)?.transferred(ObjectId::new(slot));
                 self.set_kind(root, ObjectKind::DisposableStack(Stack::Original(list)))?;
             }
             self.push(host, budget, entry)?;
-        }
-        if duration_tail || self.cursor.units != unit_count {
+            Ok(())
+        })?;
+        if self.cursor.units != unit_count {
             return Err(SnapshotError::Invalid);
         }
         self.check_slots(input, &external)
+    }
+
+    fn read_string<R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        slot: u32,
+        end: u32,
+        unit_count: usize,
+    ) -> Result<Entry, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let start = self.cursor.units;
+        let limit = offset(end)?;
+        if limit > unit_count {
+            return Err(SnapshotError::Invalid);
+        }
+        let storage: &[u16] = self.units.read()?;
+        let text = storage.get(start..limit).ok_or(SnapshotError::Invalid)?;
+        let Placement::Vacant(links) = self
+            .strings()?
+            .find_by::<H::Error, _>(text, |n| input.work(n))?
+        else {
+            return Err(SnapshotError::Invalid);
+        };
+        self.cursor.last_string = Some(StringId::new(slot));
+        self.cursor.units = limit;
+        Ok(Entry::String {
+            start: encode(start)?,
+            end,
+            index: links,
+        })
     }
 
     /// Values and mutable prototypes can point forward. Resolve them after
