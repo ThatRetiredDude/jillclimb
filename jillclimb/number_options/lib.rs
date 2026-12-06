@@ -8,7 +8,7 @@ use call::{BuiltinStep, CallStep, ErrorKind};
 use coerce::{Text, to_boolean, to_number};
 use heap::{Heap, HeapHost};
 use intl_option::Kind;
-use language_tag::{Keyword, LanguageTag, is_well_formed_type};
+use language_tag::is_well_formed_type;
 use number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, OptionError,
     Options, PluralKind, PluralOptions, Precision, Range, RoundingMode, Sign, Style, TrailingZero,
@@ -839,17 +839,8 @@ where
     H: HeapHost,
 {
     let extension = match selection {
-        locale_request::Step::Ready(None) => None,
-        locale_request::Step::Ready(Some(id)) => {
-            let request = pin!(locale_list::with_english(
-                host,
-                budget,
-                heap,
-                Value::String(id),
-                |budget, tag| { extension(host, budget, tag) }
-            ))
-            .await?;
-            request.map_err(|_| Fault::InvalidState)?
+        locale_request::Step::Ready(selected) => {
+            pin!(locale_list::numbering_system(host, budget, heap, selected)).await?
         }
         locale_request::Step::Invoke(call) => {
             return Ok(Step::Invoke(
@@ -881,22 +872,6 @@ where
     let first = Key::LocaleMatcher;
     let step = pin!(first.read(host, budget, heap, &mut builder.input)).await?;
     pin!(builder.advance(host, budget, heap, Field::Property(first), step)).await
-}
-
-fn extension<H>(
-    host: &H,
-    budget: &mut Budget,
-    tag: Option<&[u16]>,
-) -> Result<Option<System>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let Some(tag) = tag else { return Ok(None) };
-    let mut step = || budget.charge(host, Resource::Fuel, 1);
-    let parsed = LanguageTag::parse(tag, &mut step)?.ok_or(Fault::InvalidState)?;
-    Ok(parsed
-        .keyword(Keyword::NumberingSystem, step)?
-        .and_then(System::parse))
 }
 
 fn fraction_defaults<E>(
