@@ -249,13 +249,7 @@ where
     }
     // The object's reference and key stay below the value's scratch
     // registers. ToPropertyKey may invoke guest code and precedes the value.
-    let rhs = pass.ungroup(rhs)?;
-    let kind = pass.node(rhs)?.kind;
-    if kind.is_function() || kind == Kind::ClassExpression {
-        // TODO(anp) infer anonymous function names from runtime property keys.
-        return Err(Fault::Unsupported);
-    }
-    pass.push(value, Task::Node(rhs))?;
+    pass.push(value, Task::Computed(rhs, key))?;
     property_key(pass, key, name)
 }
 

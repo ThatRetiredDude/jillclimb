@@ -144,3 +144,32 @@ fn nesting() {
         assert!(program.layout().registers >= 2_001);
     }
 }
+
+/// Computed and numeric keys name anonymous definitions, even before a
+/// class static initializer runs. Explicit names and comma expressions
+/// preserve their own naming rules across repeated runs.
+#[test]
+fn computed_definition_names() {
+    let source = String::from(
+        "let k = 4; const s = Symbol('sym');
+         const o = {
+             [k = k + 1]: (function () {}),
+             [s]: class { static seen = this.name },
+             0x1f: (() => 4),
+             ['a']: function kept() {},
+             ['b']: class Named {},
+             ['c']: (1, () => 0),
+             ['__proto__']: () => 9
+         };
+         k === 5 && o[5].name === '5' && o[s].name === '[sym]' &&
+            o[s].seen === '[sym]' && o[31].name === '31' && o.a.name === 'kept' &&
+            o.b.name === 'Named' && o.c.name === '' && o.__proto__.name === '__proto__' &&
+            ({ __proto__: function () {} }).name === ''",
+    );
+    let program = script(&source);
+    drop(source);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
