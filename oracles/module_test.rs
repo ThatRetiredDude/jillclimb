@@ -286,11 +286,16 @@ fn resume(realm: &Realm<'_, Local>, finish: &Program<Vec<u8>>, loaded: usize) ->
     let expected = run_until_idle(realm, finish);
     let mut final_state = Output::new(Encoding::Fixed);
     let end = realm.snapshot(&mut final_state).unwrap();
+    assert_eq!(end.budget().used(Resource::Jobs), 0);
+    assert_eq!(end.budget().used(Resource::Frames), 0);
     for (data, checkpoint) in images {
         assert_eq!(checkpoint.budget().used(Resource::Modules), loaded);
-        if loaded > 0 {
+        for resource in [Resource::Modules, Resource::Jobs, Resource::Frames] {
+            let Some(limit) = checkpoint.budget().used(resource).checked_sub(1) else {
+                continue;
+            };
             let mut restricted = Policy::permissive();
-            restricted.set(Resource::Modules, Limit::Finite(loaded - 1));
+            restricted.set(resource, Limit::Finite(limit));
             assert!(matches!(
                 run(Realm::restore(
                     &Local,
@@ -298,7 +303,7 @@ fn resume(realm: &Realm<'_, Local>, finish: &Program<Vec<u8>>, loaded: usize) ->
                     &checkpoint,
                     &mut data.input()
                 )),
-                Err(SnapshotError::Fault(Fault::Exhausted(Resource::Modules)))
+                Err(SnapshotError::Fault(Fault::Exhausted(exceeded))) if exceeded == resource
             ));
         }
         let restored = run(Realm::restore(
@@ -438,6 +443,60 @@ fn seeded_module_state() {
         ],
     ];
     compare(seed, cases, "state");
+}
+
+/// A suspended generator can read live imports after its registry is gone.
+/// Retain pending abrupt completions, private receivers and method homes.
+#[test]
+fn seeded_module_generators() {
+    let seed = seed();
+    let a = seed % 997;
+    let b = (seed >> 16) % 991;
+    let end = if seed.is_multiple_of(2) {
+        "return"
+    } else {
+        "throw"
+    };
+    let cases = vec![
+        vec![
+            format!(
+                "import {{count}} from './1.mjs';export let n={a};\
+                 const it=count();log+='Y'+it.next().value;\
+                 Promise.resolve().then(()=>{{n+={b};const r=it.next();log+='R'+r.value}});\
+                 globalThis.finish=()=>{{log+='F'+it.next().done}}"
+            ),
+            "export {count} from './2.mjs'".to_owned(),
+            "import {n} from './0.mjs';const meta=import.meta;\
+             export function* count(){yield n;log+=meta===import.meta;return n}"
+                .to_owned(),
+        ],
+        vec![
+            format!(
+                "import {{wrap}} from './1.mjs';const it=wrap({a});\
+                 log+='Y'+it.next().value;log+='Z'+it.{end}({b}).value;\
+                 Promise.resolve().then(()=>{{try{{const r=it.next();log+='R'+r.value}}\
+                 catch(e){{log+='T'+e}}}});globalThis.finish=()=>{{log+='F'+it.next().done}}"
+            ),
+            "import {inner} from './2.mjs';export function* wrap(n){\
+             try{return yield* inner(n)}finally{log+='O'}}"
+                .to_owned(),
+            "export function* inner(n){try{yield n}finally{yield n+1;log+='I'}}".to_owned(),
+        ],
+        vec![
+            format!(
+                "import {{Derived}} from './1.mjs';const d=new Derived();\
+                 const it=d.walk({a});log+='Y'+it.next().value;\
+                 Promise.resolve().then(()=>{{log+='R'+it.next({b}).value}});\
+                 globalThis.finish=()=>{{log+='F'+d.read()}}"
+            ),
+            "import {Base} from './2.mjs';export class Derived extends Base{\
+             #n;*walk(x){this.#n=x;const v=yield x;return this.#n+=super.scale(v)}\
+             read(){return this.#n}}"
+                .to_owned(),
+            "export class Base{scale(x){return x*2}}".to_owned(),
+        ],
+    ];
+    compare(seed, cases, "module_generators");
 }
 
 /// Module environments bind `this` to undefined. Two paths to an export
