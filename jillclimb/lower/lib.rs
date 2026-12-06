@@ -66,6 +66,7 @@ steps! {
     Expression(lower_expr::Step),
     Function(lower_function::Step),
     Literal(lower_literal::Step),
+    Pattern(lower_pattern::Step),
     Reference(lower_ref::Step),
     Statement(lower_stmt::Step),
     Try(lower_try::Step),
@@ -140,6 +141,7 @@ where
             Step::Expression(step) => lower_expr::resume(&mut pass, dst, step)?,
             Step::Function(step) => lower_function::resume(&mut pass, dst, step)?,
             Step::Literal(step) => lower_literal::resume(&mut pass, dst, step)?,
+            Step::Pattern(step) => lower_pattern::resume(&mut pass, dst, step)?,
             Step::Reference(step) => lower_ref::resume(&mut pass, dst, step)?,
             Step::Core(task) => match task {
                 Task::Finish => {
@@ -175,6 +177,7 @@ where
                     visit(&mut pass, dst, node)?;
                 }
                 Task::Patch(branch) => pass.patch(branch, pass.current())?,
+                Task::Pattern(id, mode) => lower_pattern::start(&mut pass, dst, id, mode)?,
                 Task::Abrupt(exit) => lower_try::unwind(&mut pass, dst, exit)?,
                 Task::Emit(instruction) => {
                     pass.emit(instruction)?;

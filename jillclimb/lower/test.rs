@@ -98,6 +98,91 @@ fn append(
     index
 }
 
+/// Pattern declarations exclude computed keys and bind nested names
+/// in order. Defaults and property reads stay in the executable body.
+#[test]
+fn object_binding_prologue() {
+    let source = "const {x: y=1, [key]: {z}, ...tail} = input";
+    let mut nodes = Vec::new();
+    let mut add =
+        |kind, token: &str, children: &[usize]| append(&mut nodes, source, kind, token, children);
+    let key = add(Kind::PropertyName, "x", &[]);
+    let name = add(Kind::BindingIdentifier, "y", &[]);
+    let init = add(Kind::Number, "1", &[]);
+    let target = add(Kind::DefaultValue, "", &[name, init]);
+    let first = add(Kind::Property, "", &[key, target]);
+    let expr = add(Kind::Identifier, "key", &[]);
+    let key = add(Kind::ComputedName, "", &[expr]);
+    let name = add(Kind::BindingIdentifier, "z", &[]);
+    let short = add(Kind::Shorthand, "", &[name]);
+    let nested = add(Kind::ObjectBinding, "", &[short]);
+    let next = add(Kind::Property, "", &[key, nested]);
+    let name = add(Kind::BindingIdentifier, "tail", &[]);
+    let tail = add(Kind::Rest, "", &[name]);
+    let pattern = add(Kind::ObjectBinding, "", &[first, next, tail]);
+    let value = add(Kind::Identifier, "input", &[]);
+    let binding = add(Kind::Binding, "", &[pattern, value]);
+    let declaration = add(Kind::Const, "", &[binding]);
+    add(Kind::Script, "", &[declaration]);
+
+    let mut budget = Budget::new(&Policy::default());
+    let Poll::Ready(Ok(program)) = poll(lower(
+        &Storage::default(),
+        &mut budget,
+        source,
+        CompileOptions::default(),
+        &nodes,
+    )) else {
+        panic!("lowering failed")
+    };
+    let mut events = Vec::new();
+    for index in 0..program.layout().instructions {
+        match program.instruction(Target(index)).unwrap() {
+            Instruction::Declare {
+                name,
+                kind: Declaration::Const,
+            } => {
+                let Some(Constant::String(text)) = program.constant(name) else {
+                    panic!("name")
+                };
+                if program.text(text).unwrap().eq("y".encode_utf16()) {
+                    events.push("y");
+                } else if program.text(text).unwrap().eq("z".encode_utf16()) {
+                    events.push("z");
+                } else {
+                    assert!(program.text(text).unwrap().eq("tail".encode_utf16()));
+                    events.push("tail");
+                }
+            }
+            Instruction::Initialize { .. } => events.push("initialize"),
+            Instruction::GetProperty { .. } => events.push("get"),
+            Instruction::ToPropertyKey { .. } => events.push("convert"),
+            Instruction::CopyDataProperties { dst, src, count } => {
+                assert_eq!(count, 2);
+                assert!(dst.0 > src.0 + count);
+                events.push("copy");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        events,
+        [
+            "y",
+            "z",
+            "tail",
+            "get",
+            "initialize",
+            "convert",
+            "get",
+            "get",
+            "initialize",
+            "copy",
+            "initialize"
+        ]
+    );
+}
+
 /// Nested unary expressions use one register and an explicit host stack.
 #[test]
 fn deep_unary() {

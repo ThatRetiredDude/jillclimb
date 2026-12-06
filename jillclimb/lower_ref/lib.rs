@@ -3,7 +3,7 @@
 #![no_std]
 
 use bytecode::{BinaryOp, CodeHost, Condition, ConstantId, Instruction, Register, Target, UnaryOp};
-use lower_core::{Pass, Slot, Task};
+use lower_core::{Pass, PatternMode, Slot, Task};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -102,7 +102,7 @@ impl Step {
 }
 
 #[derive(Clone, Copy)]
-enum Reference {
+pub enum Reference {
     Name { name: ConstantId, infer: bool },
     Property { object: Register, key: Register },
 }
@@ -115,7 +115,7 @@ impl Reference {
         }
     }
 
-    const fn put(self, value: Register, strict: bool) -> Instruction {
+    pub const fn put(self, value: Register, strict: bool) -> Instruction {
         match self {
             Self::Name { name, .. } => Instruction::StoreName {
                 name,
@@ -155,6 +155,13 @@ where
         let rhs = pass.node(lhs)?.next.ok_or(Fault::InvalidState)?;
         let op = token.strip_suffix('=').ok_or(Fault::InvalidState)?;
         if op.is_empty() {
+            if matches!(
+                pass.node(lhs)?.kind,
+                Kind::ArrayPattern | Kind::ObjectPattern
+            ) {
+                pass.push(dst, Task::Pattern(lhs, PatternMode::Assign))?;
+                return pass.push(dst, Task::Node(rhs));
+            }
             Action::Set(rhs)
         } else if let Some(when) = lower_expr::skip_condition(op) {
             Action::Logical(when, rhs)
@@ -191,15 +198,29 @@ where
         );
     }
     if target.kind == Kind::Member {
-        let base = target.first_child.ok_or(Fault::InvalidState)?;
-        let property = pass.node(base)?.next.ok_or(Fault::InvalidState)?;
-        let key = pass.after(dst)?;
         pass.push(dst, step)?;
-        pass.push(key, Task::Node(property))?;
-        return pass.push(dst, Task::Node(base));
+        return member(pass, dst, target);
     }
-    // TODO(anp) support destructuring assignment and private references.
+    // TODO(anp) support private references.
     Err(Fault::Unsupported)
+}
+
+/// Prepare a property reference in two adjacent registers. The eventual
+/// read or write performs the nullish check and property key conversion.
+pub fn member<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    object: Register,
+    node: Node,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
+    let base = node.first_child.ok_or(Fault::InvalidState)?;
+    let property = pass.node(base)?.next.ok_or(Fault::InvalidState)?;
+    let key = pass.after(object)?;
+    pass.push(key, Task::Node(property))?;
+    pass.push(object, Task::Node(base))
 }
 
 pub fn resume<H, F>(

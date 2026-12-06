@@ -354,10 +354,18 @@ pub enum Task {
     Node(Id),
     FunctionBody(Id, bool),
     Named(Id, ConstantId),
+    Pattern(Id, PatternMode),
     Abrupt(Exit),
     Statements(Id),
     Emit(Instruction),
     Patch(Target),
+}
+
+/// Destructuring either initializes a lexical binding or writes a reference.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum PatternMode {
+    Initialize,
+    Assign,
 }
 
 #[derive(Clone, Copy)]

@@ -5,7 +5,7 @@
 use bytecode::{
     BinaryOp, CodeHost, Condition, Constant, Declaration, Instruction, Register, Target,
 };
-use lower_core::{Exit, Pass, Slot, Task};
+use lower_core::{Exit, Pass, PatternMode, Slot, Task};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -105,26 +105,19 @@ where
             pass.patch(handler, pass.current())?;
             pass.push(dst, Task::Patch(skip))?;
             let first = pass.take(clause)?.first_child.ok_or(Fault::InvalidState)?;
-            let body = if pass.node(first)?.kind == Kind::Block {
-                first
-            } else {
-                let binding = pass.take(first)?;
-                if binding.kind != Kind::BindingIdentifier {
-                    // TODO(anp) share destructuring initialization with lexical declarations.
-                    return Err(Fault::Unsupported);
-                }
-                let name = pass.name(binding)?;
-                pass.emit(Instruction::EnterScope)?;
-                pass.emit(Instruction::Declare {
-                    name,
-                    kind: Declaration::Let,
-                })?;
-                pass.emit(Instruction::Initialize { name, src: dst })?;
-                pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
-                binding.next.ok_or(Fault::InvalidState)?
-            };
-            pass.load(dst, Constant::Undefined)?;
-            pass.push(dst, Task::Node(body))
+            let binding = pass.node(first)?;
+            if binding.kind == Kind::Block {
+                pass.load(dst, Constant::Undefined)?;
+                return pass.push(dst, Task::Node(first));
+            }
+            let body = binding.next.ok_or(Fault::InvalidState)?;
+            pass.emit(Instruction::EnterScope)?;
+            lower_pattern::declare(pass, first, Declaration::Let)?;
+            pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+            pass.push(dst, Task::Node(body))?;
+            let constant = pass.constant(Constant::Undefined)?;
+            pass.push(dst, Task::Emit(Instruction::LoadConstant { dst, constant }))?;
+            pass.push(dst, Task::Pattern(first, PatternMode::Initialize))
         }
         Stage::Finally {
             handler,

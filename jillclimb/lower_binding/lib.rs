@@ -3,7 +3,7 @@
 #![no_std]
 
 use bytecode::{CodeHost, Constant, ConstantId, Declaration, Instruction, Register};
-use lower_core::{Pass, Slot, Task};
+use lower_core::{Pass, PatternMode, Slot, Task};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -199,13 +199,8 @@ where
     while let Some(id) = item {
         pass.charge(1)?;
         let binding = pass.node(id)?;
-        let target = pass.node(binding.first_child.ok_or(Fault::InvalidState)?)?;
-        // TODO(anp) collect BoundNames for destructuring patterns.
-        if target.kind != Kind::BindingIdentifier {
-            return Err(Fault::Unsupported);
-        }
-        let name = pass.name(target)?;
-        pass.emit(Instruction::Declare { name, kind })?;
+        let target = binding.first_child.ok_or(Fault::InvalidState)?;
+        lower_pattern::declare(pass, target, kind)?;
         item = binding.next;
     }
     Ok(())
@@ -223,10 +218,19 @@ where
     F: Slot<Task>,
 {
     let declaration = pass.node(binding.parent.ok_or(Fault::InvalidState)?)?;
-    let target = pass.take(binding.first_child.ok_or(Fault::InvalidState)?)?;
-    if target.kind != Kind::BindingIdentifier {
-        return Err(Fault::Unsupported);
+    let id = binding.first_child.ok_or(Fault::InvalidState)?;
+    if pass.node(id)?.kind != Kind::BindingIdentifier {
+        let init = pass.node(id)?.next.ok_or(Fault::InvalidState)?;
+        let src = pass.after(dst)?;
+        let mode = if declaration.kind == Kind::Var {
+            PatternMode::Assign
+        } else {
+            PatternMode::Initialize
+        };
+        pass.push(src, Task::Pattern(id, mode))?;
+        return pass.push(src, Task::Node(init));
     }
+    let target = pass.take(id)?;
     if declaration.kind == Kind::Var && target.next.is_none() {
         return Ok(());
     }
