@@ -1,0 +1,79 @@
+//! ECMAScript lengths and indices after observable argument coercions.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::cmp::Ordering;
+
+use binary::{from_int64, to_integer_saturating, to_uint32};
+
+/// An array-like length, always representable exactly as a Number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Length(usize);
+
+impl Length {
+    pub const MAX: Self = Self(9_007_199_254_740_991);
+
+    pub const fn new(length: usize) -> Option<Self> {
+        if length <= Self::MAX.0 {
+            Some(Self(length))
+        } else {
+            None
+        }
+    }
+
+    /// Numeric part of `ToLength`. Only negative integers fail the conversion
+    /// to usize on the interpreter's 64-bit targets.
+    pub fn from_number(value: f64) -> Self {
+        let length = usize::try_from(to_integer_saturating(value)).unwrap_or(0);
+        Self(length.min(Self::MAX.0))
+    }
+
+    /// Numeric part of `ToIndex`. An out-of-range integer requires a `RangeError`.
+    pub fn from_index(value: f64) -> Option<Self> {
+        Self::new(usize::try_from(to_integer_saturating(value)).ok()?)
+    }
+
+    pub const fn get(self) -> usize {
+        self.0
+    }
+
+    pub fn number(self) -> f64 {
+        // Both types are 64 bits and the sign bit of a length is always clear.
+        from_int64(i64::from_ne_bytes(self.0.to_ne_bytes()))
+    }
+
+    /// An element position for `at` and `with`. Supply the result of
+    /// `ToIntegerOrInfinity` saturated to i64, including for infinite inputs.
+    pub fn relative_index(self, index: i64) -> Option<usize> {
+        let index = self.absolute(index)?;
+        (index < self.0).then_some(index)
+    }
+
+    /// `ToClampedIndex` on a saturated integer, allowing the end position.
+    pub fn clamped_index(self, index: i64) -> usize {
+        self.absolute(index).unwrap_or(0).min(self.0)
+    }
+
+    /// Starting element for `lastIndexOf`. Negative indices preceding the
+    /// first element and empty receivers yield no elements.
+    pub fn last_index(self, index: i64) -> Option<usize> {
+        Some(self.absolute(index)?.min(self.0.checked_sub(1)?))
+    }
+
+    fn absolute(self, index: i64) -> Option<usize> {
+        let magnitude = usize::try_from(index.unsigned_abs()).ok()?;
+        if index < 0 {
+            self.0.checked_sub(magnitude)
+        } else {
+            Some(magnitude)
+        }
+    }
+}
+
+/// An Array length must equal its unsigned 32-bit conversion under
+/// `SameValueZero`. For `ArraySetLength` the caller must account for both
+/// observable conversions of a non-Number value.
+pub fn array_length(value: f64) -> Option<u32> {
+    let length = to_uint32(value);
+    (value.partial_cmp(&f64::from(length)) == Some(Ordering::Equal)).then_some(length)
+}
