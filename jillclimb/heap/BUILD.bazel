@@ -18,6 +18,7 @@ interpreter_library(
         "//jillclimb/property",
         "//jillclimb/segment",
         "//jillclimb/snapshot",
+        "//jillclimb/string_index",
         "//jillclimb/string_unit",
         "//jillclimb/typed_index",
         "//jillclimb/value",

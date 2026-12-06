@@ -15,6 +15,7 @@ use private_element::Link;
 use property::{Change, Descriptor, Kind, Partial, array_index};
 use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use string_index::{Index, Placement};
 use value::{ObjectId, ParameterId, PrivateId, PropertyKey, StringId, SymbolId, Value};
 
 pub use heap_record::ClassField;
@@ -481,14 +482,18 @@ impl<H: HeapHost> Heap<H> {
         };
         let len = write(strings, tail, budget)?;
         let text = tail.get(..len).ok_or(Fault::Capacity)?;
-        if let Some(id) = strings.find(host, budget, text)? {
-            return Ok(id);
-        }
+        let placement =
+            strings.find_by::<H::Error, _>(text, |n| budget.charge(host, Resource::Fuel, n))?;
+        budget.check(host)?;
+        let index = match placement {
+            Placement::Existing(id) => return Ok(id),
+            Placement::Vacant(index) => index,
+        };
         let end = self.cursor.units.checked_add(len).ok_or(Fault::Overflow)?;
         let entry = Entry::String {
             start: encode(self.cursor.units)?,
             end: encode(end)?,
-            previous: self.cursor.last_string,
+            index,
         };
         let id = StringId::new(self.push(host, budget, entry)?);
         self.cursor.last_string = Some(id);
@@ -1887,22 +1892,18 @@ impl<H: HeapHost> Heap<H> {
                     }
                     let storage: &[u16] = self.units.read()?;
                     let text = storage.get(start..limit).ok_or(SnapshotError::Invalid)?;
-                    if self
+                    let Placement::Vacant(links) = self
                         .strings()?
                         .find_by::<H::Error, _>(text, |n| input.work(n))?
-                        .is_some()
-                    {
+                    else {
                         return Err(SnapshotError::Invalid);
-                    }
-                    let previous = self
-                        .cursor
-                        .last_string
-                        .replace(StringId::new(encode(index)?));
+                    };
+                    self.cursor.last_string = Some(StringId::new(encode(index)?));
                     self.cursor.units = limit;
                     Entry::String {
                         start: encode(start)?,
                         end,
-                        previous,
+                        index: links,
                     }
                 }
                 Record::Symbol(id) => {
@@ -2811,48 +2812,35 @@ impl<'a> Strings<'a> {
         H: Host,
     {
         budget.check(host)?;
-        self.find_by::<H::Error, _>(units, |n| budget.charge(host, Resource::Fuel, n))
+        match self.find_by::<H::Error, _>(units, |n| budget.charge(host, Resource::Fuel, n))? {
+            Placement::Existing(id) => Ok(Some(id)),
+            Placement::Vacant(_) => Ok(None),
+        }
     }
 
     fn find_by<E, F>(
         self,
         units: &[u16],
-        mut work: impl FnMut(usize) -> Result<(), F>,
-    ) -> Result<Option<StringId>, F>
+        work: impl FnMut(usize) -> Result<(), F>,
+    ) -> Result<Placement, F>
     where
         F: From<Fault<E>>,
     {
         if let [unit] = units {
-            return Ok(Some(string_unit::id(*unit)));
+            return Ok(Placement::Existing(string_unit::id(*unit)));
         }
-        let mut next = self.last;
-        while let Some(id) = next {
-            work(1)?;
-            let slot = self
-                .slots
-                .get(offset(id.index())?)
-                .ok_or(Fault::InvalidState)?;
-            let Entry::String { previous, .. } = slot.0 else {
-                return Err(Fault::InvalidState.into());
-            };
-            let current = self.get(id).ok_or(Fault::InvalidState)?;
-            next = previous;
-            if current.len() != units.len() {
-                continue;
-            }
-            let mut equal = true;
-            for (a, b) in current.chunks(256).zip(units.chunks(256)) {
-                work(a.len())?;
-                if a != b {
-                    equal = false;
-                    break;
-                }
-            }
-            if equal {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
+        Index::search(
+            units,
+            self.last,
+            |id| {
+                let slot = self.slots.get(usize::try_from(id.index()).ok()?)?;
+                let Entry::String { index, .. } = &slot.0 else {
+                    return None;
+                };
+                Some((index, self.get(id)?))
+            },
+            work,
+        )
     }
 }
 
@@ -3409,7 +3397,7 @@ enum Entry {
     String {
         start: u32,
         end: u32,
-        previous: Option<StringId>,
+        index: Index,
     },
     Symbol(Option<StringId>),
     RegisteredSymbol(StringId),

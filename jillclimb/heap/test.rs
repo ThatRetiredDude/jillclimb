@@ -2978,3 +2978,38 @@ fn cancel_private_elements() {
         );
     }
 }
+
+/// Restore derives string search links from logical records and rejects
+/// nonadjacent duplicates. All subsequent lookups charge the same work.
+#[test]
+fn restore_string_index() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 1024, 2048)).unwrap();
+        for value in 0..1024u16 {
+            heap.intern(&host, &mut budget, &[0xdfff, value]).unwrap();
+        }
+        let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        input.finish().unwrap();
+        for value in (0..1025u16).rev() {
+            let text = [0xdfff, value];
+            let wanted = heap.find(&host, &mut budget, &text).unwrap();
+            assert_eq!(restored.find(&host, &mut resumed, &text), Ok(wanted));
+        }
+        assert_eq!(budget.used(Resource::Fuel), resumed.used(Resource::Fuel));
+    }
+    check_image(
+        &[
+            Record::String { end: 2 },
+            Record::String { end: 4 },
+            Record::String { end: 6 },
+        ],
+        &[0xdfff, 4, 0xdfff, 1028, 0xdfff, 4],
+        false,
+    );
+}
