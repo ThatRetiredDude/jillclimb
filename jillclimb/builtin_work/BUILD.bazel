@@ -31,6 +31,7 @@ interpreter_library(
         "//jillclimb/string_call",
         "//jillclimb/temporal_compare",
         "//jillclimb/typed_sort",
+        "//jillclimb/typed_transform",
         "//jillclimb/value",
         "//jillclimb/view_access",
         "//jillclimb/vm_forward",

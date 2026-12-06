@@ -84,6 +84,7 @@ pub enum Method {
     Join(ArrayMethod),
     TypedJoin(TypedArrayMethod),
     ListFormat(intrinsic::ListFormatMethod),
+    TypedTransform(typed_transform::Method),
     Sum,
     RegExp(RegExpMethod),
     CompareDurations,
@@ -103,6 +104,7 @@ pub enum Resume {
     JointStep(iterator_joint_step::Resume),
     Join(array_join::Resume),
     ListFormat(list_format_call::Resume),
+    TypedTransform(typed_transform::Resume),
     Sum(math_sum::Resume),
     RegExp(RegExpResume),
     CompareDurations(temporal_compare::Resume),
@@ -330,6 +332,9 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
         }
     }
     if let Builtin::TypedArray(method) = builtin {
+        if let Some(transform) = typed_transform::Method::select(method) {
+            return Some(Method::TypedTransform(transform));
+        }
         if typed_sort::handles(method) {
             return Some(Method::TypedSort(method));
         }
@@ -390,6 +395,11 @@ where
             output,
             Resume::ListFormat,
             list_format_call::begin(host, budget, heap, method, call)
+        ),
+        Method::TypedTransform(method) => invoke!(
+            output,
+            Resume::TypedTransform,
+            method.begin(&mut context.views(budget, heap), call)
         ),
         Method::Sum => invoke!(
             output,
@@ -511,6 +521,11 @@ where
             output,
             Resume::ListFormat,
             list_format_call::resume(host, budget, heap, call, registers, next, result)
+        ),
+        Resume::TypedTransform(next) => invoke!(
+            output,
+            Resume::TypedTransform,
+            next.resume(&mut context.views(budget, heap), call, registers, result)
         ),
         Resume::Sum(next) => {
             let step = math_sum::resume(host, budget, heap, registers, next, result)?;
