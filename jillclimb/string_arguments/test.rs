@@ -2,9 +2,9 @@
 #![cfg(test)]
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
-use intrinsic::{BigIntMethod, Builtin, Intrinsic, StringMethod, WellKnownSymbol};
+use intrinsic::{BigIntMethod, Builtin, Intrinsic, ReflectMethod, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Change, Descriptor, Partial};
 use value::{BigIntId, ObjectId, PropertyKey, Value};
@@ -181,6 +181,106 @@ impl Realm {
 }
 
 struct Effect(Value, &'static str, Result<Value, Value>);
+
+/// An intercepted raw template requests Get for every literal, even
+/// an absent one. Every inherited read uses the original receiver.
+#[test]
+fn intercepted_raw_template() {
+    let mut r = Realm::new();
+    let get = r
+        .heap
+        .create_object(
+            &Local,
+            &mut r.budget,
+            ObjectKind::Builtin(Builtin::Reflect(ReflectMethod::Get)),
+            None,
+        )
+        .unwrap();
+    r.heap
+        .install_intrinsic(Intrinsic::ReflectGet, get)
+        .unwrap();
+    let kind = ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(ProxySlots {
+            target: r.convert,
+            handler: get,
+        }),
+    };
+    let proxy = r
+        .heap
+        .create_object(&Local, &mut r.budget, kind, None)
+        .unwrap();
+    let object = r
+        .heap
+        .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, Some(proxy))
+        .unwrap();
+    let value = Value::Object(object);
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[value, Value::Number(43.)],
+    };
+    let first = r.text(&[95]);
+    let mut step = ready(string_arguments::begin(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        StringMethod::Raw,
+        call,
+    ))
+    .unwrap();
+    let mut window = Vec::new();
+    for (name, result) in [
+        ("raw", value),
+        ("length", Value::Number(2.5)),
+        ("0", first),
+        ("1", Value::Undefined),
+    ] {
+        if let WorkStep::Prepare { slots, resume } = step {
+            assert_eq!(slots, 3);
+            window.resize(slots, Value::Undefined);
+            step = ready(string_arguments::resume(
+                &Local,
+                &mut r.budget,
+                &mut r.heap,
+                call,
+                &mut window,
+                resume,
+                Ok(Value::Undefined),
+            ))
+            .unwrap();
+        }
+        let WorkStep::Run(CallStep::Call {
+            callee,
+            args,
+            resume,
+            ..
+        }) = step
+        else {
+            panic!("{step:?}")
+        };
+        let key = r.heap.intern_str(&Local, &mut r.budget, name).unwrap();
+        assert_eq!(callee, get);
+        assert_eq!(
+            args.as_ref(),
+            [Value::Object(proxy), Value::String(key), value]
+        );
+        step = ready(string_arguments::resume(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            call,
+            &mut window,
+            resume,
+            Ok(result),
+        ))
+        .unwrap();
+    }
+    let WorkStep::Run(CallStep::Complete(BuiltinStep::Return(Value::String(id)))) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(r.heap.string(id).unwrap(), b"_43undefined".map(u16::from));
+}
 
 /// Invalid code points throw before subsequent guest conversions. Valid
 /// supplementary and unpaired surrogate inputs preserve their UTF-16 form.

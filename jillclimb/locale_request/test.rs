@@ -2,9 +2,9 @@
 #![cfg(test)]
 
 use call::{BuiltinStep, CallStep, ErrorKind};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
-use intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, ReflectMethod, StringMethod, WellKnownSymbol};
 use locale_request::{Goal, ListResume, ListStep, Step};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Change, Descriptor, Partial};
@@ -196,6 +196,95 @@ fn selection_and_validation() {
             assert_eq!(r.heap.slot_count().unwrap(), slots);
         }
     }
+}
+
+/// A false Has trap skips Get. A true result requires a fresh read,
+/// including a shadowing data property installed by the trap.
+#[test]
+fn intercepted_presence() {
+    let mut r = Realm::new(&Policy::default());
+    for method in [ReflectMethod::Get, ReflectMethod::Has] {
+        let builtin = Builtin::Reflect(method);
+        let callee = r.object(ObjectKind::Builtin(builtin));
+        r.heap
+            .install_intrinsic(builtin.original().unwrap(), callee)
+            .unwrap();
+    }
+    let proxy = r.object(ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(ProxySlots {
+            target: r.hook,
+            handler: r.hook,
+        }),
+    });
+    let list = r
+        .heap
+        .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, Some(proxy))
+        .unwrap();
+    r.property(list, "length", Some(Value::Number(3.0)));
+    let get = r.heap.intrinsic(Intrinsic::ReflectGet).unwrap();
+    let has = r.heap.intrinsic(Intrinsic::ReflectHas).unwrap();
+    let keys = [r.text("0"), r.text("1"), r.text("2")];
+    let inspect = |step: ListStep, expected, values: &[Value]| {
+        let ListStep::Invoke(CallStep::Call {
+            callee,
+            args,
+            resume,
+            ..
+        }) = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, expected);
+        assert_eq!(args.as_ref(), values);
+        resume
+    };
+    let got = ready(locale_request::list(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        Value::Object(list),
+    ))
+    .unwrap();
+    let ListStep::Length { cursor, length: 3 } = got else {
+        panic!("{got:?}")
+    };
+    let got = ready(locale_request::next(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        cursor,
+    ))
+    .unwrap();
+    let owner = Value::Object(proxy);
+    let resume = inspect(got, has, &[owner, Value::String(keys[0])]);
+    let got = r.reply(resume, Value::Boolean(false));
+    let resume = inspect(got, has, &[owner, Value::String(keys[1])]);
+    let locale = Value::String(r.text("tr"));
+    r.property(list, "1", Some(locale));
+    let got = r.reply(resume, Value::Boolean(true));
+    let ListStep::Item { tag, cursor, .. } = got else {
+        panic!("{got:?}")
+    };
+    assert_eq!(tag, locale);
+    let got = ready(locale_request::next(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        cursor,
+    ))
+    .unwrap();
+    let resume = inspect(got, has, &[owner, Value::String(keys[2])]);
+    let got = r.reply(resume, Value::Boolean(true));
+    let resume = inspect(
+        got,
+        get,
+        &[owner, Value::String(keys[2]), Value::Object(list)],
+    );
+    assert!(matches!(
+        r.reply(resume, Value::Undefined),
+        ListStep::Invoke(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
+    ));
 }
 
 /// Boxed receivers persist across getters. The captured length stays

@@ -6,8 +6,7 @@
 
 use core::pin::pin;
 
-use access::Get;
-use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use call::{BuiltinStep, CallStep, ErrorKind};
 use coerce::Text;
 use heap::{Heap, HeapHost};
 use object_receiver::Receiver;
@@ -137,6 +136,7 @@ pub struct ListResume(After);
 #[derive(Clone, Copy, Debug)]
 enum After {
     Length(Receiver, array_length::Resume),
+    Has(Cursor),
     Get(Cursor),
     Convert(Cursor, primitive::Resume),
 }
@@ -224,11 +224,24 @@ fn length(object: Receiver, step: array_length::Step) -> ListStep {
 
 /// Read the next present entry. Earlier conversions may have inserted,
 /// removed or changed it since the list length was captured.
-pub async fn next<H>(
+pub fn next<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     cursor: Cursor,
+) -> impl Future<Output = Result<ListStep, Fault<H::Error>>>
+where
+    H: HeapHost,
+{
+    scan(host, budget, heap, cursor, None)
+}
+
+async fn scan<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    cursor: Cursor,
+    mut checked: Option<bool>,
 ) -> Result<ListStep, Fault<H::Error>>
 where
     H: HeapHost,
@@ -255,25 +268,39 @@ where
         budget.charge(host, Resource::Fuel, 1)?;
         let mut digits = [0; 20];
         let key = heap::index_units(index, &mut digits).ok_or(Fault::Overflow)?;
-        let got = pin!(object.lookup(host, budget, heap, key)).await?;
+        let present = if let Some(result) = checked.take() {
+            result
+        } else {
+            let step = pin!(object.has(host, budget, heap, key)).await?;
+            let CallStep::Complete(BuiltinStep::Return(Value::Boolean(present))) = step else {
+                let cursor = Cursor(Entries::Indexed {
+                    object,
+                    index,
+                    length,
+                });
+                return Ok(ListStep::Invoke(
+                    step.map_resume(|()| ListResume(After::Has(cursor))),
+                ));
+            };
+            present
+        };
         index = index.checked_add(1).ok_or(Fault::Overflow)?;
+        if !present {
+            continue;
+        }
+        // A Has trap may replace, remove or shadow the property.
+        let step = pin!(object.get(host, budget, heap, key)).await?;
         let cursor = Cursor(Entries::Indexed {
             object,
             index,
             length,
         });
-        match got {
-            None => {}
-            Some(Get::Getter(callee)) => {
-                return Ok(ListStep::Invoke(CallStep::Call {
-                    callee,
-                    receiver: object.value(),
-                    args: Arguments::None,
-                    resume: ListResume(After::Get(cursor)),
-                }));
-            }
-            Some(Get::Value(value)) => return pin!(entry(host, budget, heap, cursor, value)).await,
-        }
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            return Ok(ListStep::Invoke(
+                step.map_resume(|()| ListResume(After::Get(cursor))),
+            ));
+        };
+        return pin!(entry(host, budget, heap, cursor, value)).await;
     }
     Ok(ListStep::End)
 }
@@ -301,6 +328,12 @@ where
         After::Length(object, pending) => {
             let step = pin!(array_length::resume(host, budget, heap, pending, result)).await?;
             Ok(length(object, step))
+        }
+        After::Has(cursor) => {
+            let Value::Boolean(present) = value else {
+                return Err(Fault::InvalidState);
+            };
+            pin!(scan(host, budget, heap, cursor, Some(present))).await
         }
         After::Get(cursor) => pin!(entry(host, budget, heap, cursor, value)).await,
         After::Convert(cursor, pending) => {

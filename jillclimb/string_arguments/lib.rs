@@ -5,8 +5,7 @@
 
 use core::pin::pin;
 
-use access::Get;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
+use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use coerce::{Text, to_number};
 use heap::{Heap, HeapHost};
 use intrinsic::StringMethod;
@@ -61,7 +60,7 @@ impl Parts {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         call: Call<'_>,
-    ) -> Result<Get, Fault<H::Error>>
+    ) -> Result<CallStep<()>, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -82,14 +81,13 @@ impl Parts {
                     .ok_or(Fault::InvalidState)?;
                 let mut digits = [0; 20];
                 let name = heap::index_units(index, &mut digits).ok_or(Fault::Overflow)?;
-                let got = pin!(object.lookup(host, budget, heap, name)).await?;
-                return Ok(got.unwrap_or(Get::Value(Value::Undefined)));
+                return pin!(object.get(host, budget, heap, name)).await;
             }
         } else {
             self.next
         };
         let value = *call.args.get(index).ok_or(Fault::InvalidState)?;
-        Ok(Get::Value(value))
+        Ok(CallStep::Complete(BuiltinStep::Return(value)))
     }
 
     fn number(self, step: CallStep<primitive::Resume>) -> Step {
@@ -121,20 +119,12 @@ impl Parts {
                 value
             } else {
                 let got = pin!(self.operand(host, budget, heap, call)).await?;
-                match got {
-                    Get::Value(value) => value,
-                    Get::Getter(callee) => {
-                        let Output::Raw { object, .. } = self.output else {
-                            return Err(Fault::InvalidState);
-                        };
-                        return Ok(Step::Run(CallStep::Call {
-                            callee,
-                            receiver: object.value(),
-                            args: Arguments::None,
-                            resume: Resume(Pending::Element(self)),
-                        }));
-                    }
-                }
+                let CallStep::Complete(BuiltinStep::Return(value)) = got else {
+                    return Ok(Step::Run(
+                        got.map_resume(|()| Resume(Pending::Element(self))),
+                    ));
+                };
+                value
             };
             // Detect every abrupt conversion before reading the next
             // operand. A primitive's spelling cannot change during a call.
@@ -277,18 +267,11 @@ where
             return Ok(TYPE);
         };
         let name = b"raw".map(u16::from);
-        let Some(got) = pin!(template.lookup(host, budget, heap, &name)).await? else {
-            return Ok(TYPE);
+        let got = pin!(template.get(host, budget, heap, &name)).await?;
+        let CallStep::Complete(BuiltinStep::Return(value)) = got else {
+            return Ok(Step::Run(got.map_resume(|()| Resume(Pending::Raw))));
         };
-        return match got {
-            Get::Value(value) => pin!(literals(host, budget, heap, call, value)).await,
-            Get::Getter(callee) => Ok(Step::Run(CallStep::Call {
-                callee,
-                receiver: template.value(),
-                args: Arguments::None,
-                resume: Resume(Pending::Raw),
-            })),
-        };
+        return pin!(literals(host, budget, heap, call, value)).await;
     }
     let codes = if method == StringMethod::FromCharCode {
         Codes::Units
