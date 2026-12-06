@@ -6,7 +6,7 @@
 use core::pin::pin;
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{Heap, HeapHost, ObjectKind, Strings};
+use heap::{Heap, HeapHost, Strings};
 use json_output::{Children, Content, Frame, Member, Part, Scalar, Walk};
 use json_value::Item;
 use json_work::{Context, Entry, JsonHost, JsonRecord, Work};
@@ -16,10 +16,28 @@ use value::{ObjectId, Value};
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Next);
 
+impl Resume {
+    pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let Next::Open(_, next) = self.0 {
+            next.abandon(budget, heap)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Options(json_options::Resume),
     Member(json_value::Resume),
+    Open(ObjectId, json_children::Resume),
+}
+
+enum Input {
+    Read(Option<(json_value::Resume, Result<Value, Value>)>),
+    Opened(ObjectId, Children),
 }
 
 /// The replacer list, followed by captured property names and one
@@ -31,6 +49,43 @@ struct Plan<'a, H: JsonHost> {
 }
 
 impl<H: JsonHost> Plan<'_, H> {
+    async fn advance(
+        &mut self,
+        context: &Context<'_, H>,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        mut input: Input,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>> {
+        let host = context.host();
+        loop {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let (item, cursor) = match input {
+                Input::Opened(object, cursor) => (Item::Object(object), Some(cursor)),
+                Input::Read(pending) => {
+                    let step = pin!(json_value::process(
+                        context, budget, heap, self.work, &self.walk, pending
+                    ))
+                    .await?;
+                    match step {
+                        json_value::Step::Emit(item) => (item, None),
+                        json_value::Step::Invoke(step) => {
+                            return Ok(step.map_resume(|r| Resume(Next::Member(r))));
+                        }
+                    }
+                }
+            };
+            if let Some(step) = pin!(self.append(host, budget, heap, item, cursor)).await? {
+                return Ok(step);
+            }
+            if !pin!(self.next(host, budget, heap)).await? {
+                return Ok(CallStep::Complete(
+                    pin!(self.output(host, budget, heap)).await?,
+                ));
+            }
+            input = Input::Read(None);
+        }
+    }
+
     fn parts(&self) -> Result<&[JsonRecord], Fault<H::Error>> {
         let options = &self.walk.options;
         self.work
@@ -50,46 +105,22 @@ impl<H: JsonHost> Plan<'_, H> {
         Ok((part, frame))
     }
 
-    async fn open(
-        &mut self,
+    fn cyclic(
+        &self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
         object: ObjectId,
-    ) -> Result<Option<Frame>, Fault<H::Error>> {
-        let parent = self.walk.parent;
-        let mut ancestor = parent;
+    ) -> Result<bool, Fault<H::Error>> {
+        let mut ancestor = self.walk.parent;
         while let Some(position) = ancestor {
             budget.charge(host, Resource::Fuel, 1)?;
             let (_, frame) = self.frame(position)?;
             if frame.object == object {
-                return Ok(None);
+                return Ok(true);
             }
             ancestor = frame.parent;
         }
-        let cursor = if let ObjectKind::Array { length, .. } = heap.kind(object)? {
-            Children::Array {
-                next: 0,
-                end: usize::try_from(length).map_err(|_| Fault::Overflow)?,
-            }
-        } else if let Some(end) = self.walk.options.list {
-            Children::Names {
-                next: self.walk.options.base,
-                end,
-            }
-        } else {
-            let keys = pin!(self.work.names(host, budget, heap, object)).await?;
-            Children::Names {
-                next: keys.start,
-                end: keys.end,
-            }
-        };
-        Ok(Some(Frame {
-            parent,
-            object,
-            cursor,
-            populated: false,
-        }))
+        Ok(false)
     }
 
     async fn append(
@@ -98,7 +129,8 @@ impl<H: JsonHost> Plan<'_, H> {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         item: Item,
-    ) -> Result<Option<BuiltinStep>, Fault<H::Error>> {
+        cursor: Option<Children>,
+    ) -> Result<Option<CallStep<Resume>>, Fault<H::Error>> {
         let key = if let Member::Property(_, key) = self.walk.member {
             Some(key)
         } else {
@@ -106,16 +138,44 @@ impl<H: JsonHost> Plan<'_, H> {
         };
         let content = match item {
             Item::Omit if self.walk.parent.is_none() => {
-                return Ok(Some(BuiltinStep::Return(Value::Undefined)));
+                return Ok(Some(CallStep::Complete(BuiltinStep::Return(
+                    Value::Undefined,
+                ))));
             }
             Item::Omit if key.is_some() => return Ok(None),
             Item::Omit => Content::Scalar(Scalar::Null),
             Item::Scalar(scalar) => Content::Scalar(scalar),
-            Item::Object(id) => {
-                let Some(frame) = pin!(self.open(host, budget, heap, id)).await? else {
-                    return Ok(Some(BuiltinStep::Error(ErrorKind::Type)));
+            Item::Object(object) => {
+                let cursor = if let Some(children) = cursor {
+                    children
+                } else {
+                    if self.cyclic(host, budget, object)? {
+                        return Ok(Some(CallStep::Complete(BuiltinStep::Error(
+                            ErrorKind::Type,
+                        ))));
+                    }
+                    let options = self.walk.options;
+                    let list = options.list.map(|end| options.base..end);
+                    let step = pin!(json_children::begin(
+                        host, budget, heap, self.work, object, list
+                    ))
+                    .await?;
+                    match step {
+                        json_children::Step::Ready(children) => children,
+                        json_children::Step::Invoke(step) => {
+                            if !matches!(step, CallStep::Complete(_)) {
+                                pin!(self.work.save_walk(host, budget, &self.walk)).await?;
+                            }
+                            return Ok(Some(step.map_resume(|r| Resume(Next::Open(object, r)))));
+                        }
+                    }
                 };
-                Content::Open(frame)
+                Content::Open(Frame {
+                    parent: self.walk.parent,
+                    object,
+                    cursor,
+                    populated: false,
+                })
             }
         };
         let (depth, comma) = if let Some(parent) = self.walk.parent {
@@ -143,26 +203,23 @@ impl<H: JsonHost> Plan<'_, H> {
 
     /// Advance through recorded keys, closing finished ancestors until
     /// either another live property read is required or the walk ends.
-    async fn next(&mut self, host: &H, budget: &mut Budget) -> Result<bool, Fault<H::Error>> {
+    async fn next(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+    ) -> Result<bool, Fault<H::Error>> {
         while let Some(position) = self.walk.parent {
             budget.charge(host, Resource::Fuel, 1)?;
             let (mut part, mut frame) = self.frame(position)?;
-            let member = match &mut frame.cursor {
-                Children::Array { next, end } if *next < *end => {
-                    let member = Member::Element(frame.object, *next);
-                    *next = next.checked_add(1).ok_or(Fault::Overflow)?;
-                    Some(member)
-                }
-                Children::Names { next, end } if *next < *end => {
-                    let Entry::Key(key) = self.work.read(*next)? else {
-                        return Err(Fault::InvalidState);
-                    };
-                    *next = next.checked_add(1).ok_or(Fault::Overflow)?;
-                    Some(Member::Property(frame.object, key))
-                }
-                Children::None => return Err(Fault::InvalidState),
-                Children::Array { .. } | Children::Names { .. } => None,
-            };
+            let member = json_children::member(
+                host,
+                budget,
+                heap,
+                self.work,
+                frame.object,
+                &mut frame.cursor,
+            )?;
             if let Some(member) = member {
                 part.content = Content::Open(frame);
                 self.work.set(host, budget, position, Entry::Part(part))?;
@@ -216,8 +273,17 @@ where
     H: JsonHost,
 {
     let host = context.host();
-    let (walk, mut input) = if let Some((Resume(Next::Member(next)), result)) = pending {
-        (work.pop_walk()?, Some((next, result)))
+    let (walk, input) = if let Some((Resume(Next::Open(object, next)), result)) = pending {
+        // Keep the saved walk in place until all descriptor traps finish.
+        let step = pin!(json_children::resume(host, budget, heap, next, result)).await?;
+        match step {
+            json_children::Step::Ready(cursor) => (work.pop_walk()?, Input::Opened(object, cursor)),
+            json_children::Step::Invoke(step) => {
+                return Ok(step.map_resume(|r| Resume(Next::Open(object, r))));
+            }
+        }
+    } else if let Some((Resume(Next::Member(next)), result)) = pending {
+        (work.pop_walk()?, Input::Read(Some((next, result))))
     } else {
         let args = if let Some((Resume(Next::Options(next)), result)) = pending {
             Some((next, result))
@@ -240,36 +306,11 @@ where
                 parent: None,
                 member: Member::Root(call.arg(0)),
             },
-            None,
+            Input::Read(None),
         )
     };
     let mut plan = Plan { work, walk };
-    loop {
-        budget.charge(host, Resource::Fuel, 1)?;
-        let step = pin!(json_value::process(
-            context,
-            budget,
-            heap,
-            plan.work,
-            &plan.walk,
-            input.take()
-        ))
-        .await?;
-        let item = match step {
-            json_value::Step::Emit(item) => item,
-            json_value::Step::Invoke(step) => {
-                return Ok(step.map_resume(|r| Resume(Next::Member(r))));
-            }
-        };
-        if let Some(outcome) = pin!(plan.append(host, budget, heap, item)).await? {
-            return Ok(CallStep::Complete(outcome));
-        }
-        if !pin!(plan.next(host, budget)).await? {
-            return Ok(CallStep::Complete(
-                pin!(plan.output(host, budget, heap)).await?,
-            ));
-        }
-    }
+    pin!(plan.advance(context, budget, heap, input)).await
 }
 
 fn render<H>(

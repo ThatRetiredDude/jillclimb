@@ -163,6 +163,23 @@ impl<'a> Driver<'a> {
         assert_eq!(receiver, this);
     }
 
+    fn request(&self, active: Active, method: Intrinsic) -> Arguments {
+        let CallStep::Call { callee, args, .. } = active.step else {
+            panic!("{active:?}")
+        };
+        assert_eq!(callee, self.heap.intrinsic(method).unwrap());
+        args
+    }
+
+    fn descriptor(&mut self, active: Active, id: ObjectId, key: &str, desc: Value) -> Active {
+        assert_eq!(
+            self.request(active, Intrinsic::ReflectGetOwnPropertyDescriptor)
+                .as_ref(),
+            &[Value::Object(id), Value::String(self.key(key))],
+        );
+        self.reply(active, desc)
+    }
+
     fn conversion(&self, active: Active, wrapper: Value, hint: &str) {
         let CallStep::Call {
             callee,
@@ -746,5 +763,236 @@ fn inherited_proxy_reads() {
             BuiltinStep::Throw(root)
         );
         assert_eq!(d.scope.split().1.end(), 0);
+    }
+}
+
+/// Capture every enumerable key before the first value read, preserving
+/// trap order even for numeric strings. Throws release the pending key list.
+#[test]
+fn proxy_key_order_and_cleanup() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut d = Driver::new(&mut budget);
+        let Value::Object(ordinary) = d.parse("{}", false).returned() else {
+            panic!()
+        };
+        let proxy = d.proxy(ordinary);
+        let target = Value::Object(proxy);
+        let keys = d.parse(r#"["2","gone","1"]"#, false).returned();
+        let desc = d
+            .parse(
+                r#"{"value":null,"enumerable":true,"writable":true,"configurable":true}"#,
+                false,
+            )
+            .returned();
+        for fail in [true, false] {
+            let step = d.start(
+                JsonMethod::Stringify,
+                [target, Value::Undefined, Value::Undefined],
+            );
+            d.intercepted(step, proxy, "toJSON", target);
+            let step = d.reply(step, Value::Undefined);
+            assert_eq!(
+                d.request(step, Intrinsic::ReflectOwnKeys).as_ref(),
+                &[target]
+            );
+            let step = d.reply(step, keys);
+            let step = d.descriptor(step, proxy, "2", desc);
+            assert!(d.heap.has_work());
+            if fail {
+                let thrown = d.try_reply(step, Err(target)).unwrap();
+                assert_eq!(thrown.complete(), BuiltinStep::Throw(target));
+            } else {
+                let step = d.descriptor(step, proxy, "gone", Value::Undefined);
+                let step = d.descriptor(step, proxy, "1", desc);
+                assert!(!d.heap.has_work());
+                d.intercepted(step, proxy, "2", target);
+                let step = d.reply(step, Value::Number(20.0));
+                d.intercepted(step, proxy, "1", target);
+                let step = d.reply(step, Value::Number(10.0));
+                assert_eq!(d.output(step), r#"{"2":20,"1":10}"#);
+            }
+            assert!(!d.heap.has_work());
+            assert_eq!(d.scope.split().1.end(), 0);
+        }
+    }
+}
+
+/// A substituted proxy has no original parse records. Its own writes
+/// go through the internal methods and false results are ignored.
+#[test]
+fn reviver_writes_to_injected_proxy() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut d = Driver::new(&mut budget);
+        let keys = d.parse(r#"["d","w"]"#, false).returned();
+        let desc = d
+            .parse(
+                r#"{"value":null,"enumerable":true,"writable":true,"configurable":true}"#,
+                false,
+            )
+            .returned();
+        let step = d.parse(r#"{"a":0,"b":{"d":1,"w":2}}"#, true);
+        let (root, v, _) = d.visit(step, "a", Some("0"));
+        let Kind::Data {
+            value: Value::Object(b),
+            ..
+        } = d.own(root, "b").unwrap().kind
+        else {
+            panic!()
+        };
+        let proxy = d.proxy(b);
+        let target = Value::Object(proxy);
+        d.set(root, "b", Descriptor::data(target));
+        let step = d.reply(step, v);
+        assert_eq!(
+            d.request(step, Intrinsic::ReflectOwnKeys).as_ref(),
+            &[target]
+        );
+        let step = d.reply(step, keys);
+        let step = d.descriptor(step, proxy, "d", desc);
+        let step = d.descriptor(step, proxy, "w", desc);
+        d.intercepted(step, proxy, "d", target);
+        let step = d.reply(step, Value::Number(1.0));
+        assert_eq!(d.visit(step, "d", None).0, proxy);
+        let step = d.reply(step, Value::Undefined);
+        assert_eq!(
+            d.request(step, Intrinsic::ReflectDeleteProperty).as_ref(),
+            &[target, Value::String(d.key("d"))],
+        );
+        let step = d.reply(step, Value::Boolean(false));
+        d.intercepted(step, proxy, "w", target);
+        let step = d.reply(step, Value::Number(2.0));
+        assert_eq!(d.visit(step, "w", None).0, proxy);
+        let step = d.reply(step, Value::Null);
+        let Arguments::Three([owner, key, Value::Object(attributes)]) =
+            d.request(step, Intrinsic::ReflectDefineProperty)
+        else {
+            panic!()
+        };
+        assert_eq!(owner, target);
+        assert_eq!(key, Value::String(d.key("w")));
+        assert_eq!(d.heap.prototype(attributes).unwrap(), None);
+        for name in ["value", "enumerable", "configurable", "writable"] {
+            let Kind::Data { value, .. } = d.own(attributes, name).unwrap().kind else {
+                panic!("{name}")
+            };
+            let expected = if name == "value" {
+                Value::Null
+            } else {
+                Value::Boolean(true)
+            };
+            assert_eq!(value, expected);
+        }
+        let step = d.reply(step, Value::Boolean(false));
+        assert_eq!(d.visit(step, "b", None).1, target);
+        let step = d.reply(step, target);
+        assert_eq!(d.visit(step, "", None).1, Value::Object(root));
+        assert_eq!(d.reply(step, target).returned(), target);
+        assert!(!d.heap.has_work());
+        assert_eq!(d.scope.split().1.end(), 0);
+    }
+}
+
+/// Proxy arrays read and coerce length once, including in the replacer
+/// position. Revocation during spacing cannot invalidate a captured list.
+#[test]
+fn proxy_length_and_replacer_revocation() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut d = Driver::new(&mut budget);
+        let Value::Object(array) = d.parse("[]", false).returned() else {
+            panic!()
+        };
+        let proxy = d.proxy(array);
+        let value = Value::Object(proxy);
+        let length = d.boxed(ObjectKind::Number(0.0));
+        let step = d.start(
+            JsonMethod::Stringify,
+            [value, Value::Undefined, Value::Undefined],
+        );
+        d.intercepted(step, proxy, "toJSON", value);
+        let step = d.reply(step, Value::Undefined);
+        d.intercepted(step, proxy, "length", value);
+        let step = d.reply(step, length);
+        d.conversion(step, length, "number");
+        let step = d.reply(step, Value::Number(2.9));
+        d.intercepted(step, proxy, "0", value);
+        let step = d.reply(step, Value::Undefined);
+        d.intercepted(step, proxy, "1", value);
+        let step = d.reply(step, Value::Number(1.0));
+        assert_eq!(d.output(step), "[null,1]");
+
+        let root = d.parse(r#"{"y":2,"x":1}"#, false).returned();
+        let args = [root, value, length];
+        let step = d.start(JsonMethod::Stringify, args);
+        d.intercepted(step, proxy, "length", value);
+        let step = d.reply(step, Value::Number(1.0));
+        d.intercepted(step, proxy, "0", value);
+        let x = d.key("x");
+        let step = d.reply(step, Value::String(x));
+        d.conversion(step, length, "number");
+        d.heap
+            .transition(&Local, d.scope.split().0, proxy, |_| {
+                Ok(ObjectKind::Proxy {
+                    kind: ProxyKind::Object,
+                    slots: None,
+                })
+            })
+            .unwrap();
+        let step = d.reply(step, Value::Number(0.0));
+        assert_eq!(d.output(step), r#"{"x":1}"#);
+        assert_eq!(
+            d.start(JsonMethod::Stringify, args).complete(),
+            BuiltinStep::Error(call::ErrorKind::Type)
+        );
+        assert_eq!(d.scope.split().1.end(), 0);
+    }
+}
+
+/// An unpolled continuation and a terminal fault during a descriptor
+/// read must release both the property list and the JSON scratch buffer.
+#[test]
+fn abandoned_proxy_enumeration() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut d = Driver::new(&mut budget);
+        let object = d.heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+        let target = Value::Object(d.proxy(object));
+        let keys = d.parse(r#"["a"]"#, false).returned();
+        let args = [target, Value::Undefined, Value::Undefined];
+        for cancel in [true, false] {
+            let step = d.start(JsonMethod::Stringify, args);
+            let step = d.reply(step, Value::Undefined);
+            let step = d.reply(step, keys);
+            let CallStep::Call { resume: next, .. } = step.step else {
+                panic!()
+            };
+            assert!(d.heap.has_work());
+            let (budget, work) = d.scope.split();
+            if cancel {
+                drop(resume(
+                    &Local,
+                    budget,
+                    &mut d.heap,
+                    work,
+                    next,
+                    arguments(&args),
+                    Ok(Value::Undefined),
+                ));
+            } else if let Limit::Finite(cap) = budget.policy().limit(Resource::Fuel) {
+                let left = cap - budget.used(Resource::Fuel);
+                budget.charge(&Local, Resource::Fuel, left).unwrap();
+                assert!(matches!(
+                    d.try_reply(step, Ok(Value::Undefined)),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                ));
+            } else {
+                let result = d.reply(step, Value::Undefined);
+                assert_eq!(d.output(result), "{}");
+            }
+            assert!(!d.heap.has_work());
+            assert_eq!(d.scope.split().1.end(), 0);
+        }
     }
 }

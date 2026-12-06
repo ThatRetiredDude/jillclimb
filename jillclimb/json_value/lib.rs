@@ -10,7 +10,7 @@ use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use json_output::{Key, Member, Scalar, Walk};
-use json_work::{Context, Entry, JsonHost, Work};
+use json_work::{Context, JsonHost, Work};
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
 use value::{ObjectId, StringId, Value};
@@ -73,7 +73,7 @@ where
             Phase::Read => {
                 let step = pin!(walk.member.read(host, budget, heap)).await?;
                 let CallStep::Complete(BuiltinStep::Return(v)) = step else {
-                    pin!(save(host, budget, work, walk)).await?;
+                    pin!(work.save_walk(host, budget, walk)).await?;
                     return Ok(Step::Invoke(step.map_resume(|()| Resume(Phase::Hook))));
                 };
                 value = v;
@@ -99,7 +99,7 @@ where
                     ))
                     .await?;
                     let CallStep::Complete(BuiltinStep::Return(method)) = step else {
-                        pin!(save(host, budget, work, walk)).await?;
+                        pin!(work.save_walk(host, budget, walk)).await?;
                         return Ok(Step::Invoke(step.map_resume(|()| Resume(next))));
                     };
                     value = method;
@@ -112,7 +112,7 @@ where
                 if let Value::Object(callee) = value
                     && heap.kind(callee)?.is_callable()
                 {
-                    pin!(save(host, budget, work, walk)).await?;
+                    pin!(work.save_walk(host, budget, walk)).await?;
                     let key = pin!(name(host, budget, heap, walk.member)).await?;
                     return Ok(invoke(
                         callee,
@@ -126,7 +126,7 @@ where
             }
             Phase::Replace => {
                 if let Some(callee) = walk.options.replacer {
-                    pin!(save(host, budget, work, walk)).await?;
+                    pin!(work.save_walk(host, budget, walk)).await?;
                     let (holder, key) = pin!(receiver(host, budget, heap, walk.member)).await?;
                     return Ok(invoke(
                         callee,
@@ -147,7 +147,7 @@ where
                 }
             }
             Phase::Convert(hint, input) => {
-                pin!(save(host, budget, work, walk)).await?;
+                pin!(work.save_walk(host, budget, walk)).await?;
                 return pin!(unbox(context, budget, heap, work, hint, input, value)).await;
             }
         };
@@ -198,23 +198,6 @@ const fn invoke(callee: ObjectId, receiver: Value, args: Arguments, next: Phase)
         args,
         resume: Resume(next),
     })
-}
-
-/// Stage the continuation before publishing a name or wrapper to the guest.
-async fn save<H>(
-    host: &H,
-    budget: &mut Budget,
-    work: &mut Work<H>,
-    walk: &Walk,
-) -> Result<(), Fault<H::Error>>
-where
-    H: JsonHost,
-{
-    if !work.callbacks() {
-        return Err(Fault::Unsupported);
-    }
-    pin!(work.push(host, budget, Entry::Walk(*walk))).await?;
-    Ok(())
 }
 
 async fn name<H>(

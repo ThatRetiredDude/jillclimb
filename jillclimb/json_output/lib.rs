@@ -281,4 +281,5 @@ pub enum Children {
     None,
     Array { next: usize, end: usize },
     Names { next: usize, end: usize },
+    Captured(key_list::Array),
 }

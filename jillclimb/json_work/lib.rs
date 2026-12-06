@@ -293,6 +293,20 @@ impl<H: JsonHost> Work<H> {
         Ok(base..self.used)
     }
 
+    /// Stage the continuation before publishing a name or wrapper.
+    pub async fn save_walk(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        walk: &Walk,
+    ) -> Result<(), Fault<H::Error>> {
+        if !self.callbacks() {
+            return Err(Fault::Unsupported);
+        }
+        pin!(self.push(host, budget, Entry::Walk(*walk))).await?;
+        Ok(())
+    }
+
     /// Recover a suspended serializer without releasing its allocation
     /// while the enclosing call is still active.
     pub fn pop_walk(&mut self) -> Result<Walk, Fault<H::Error>> {

@@ -36,6 +36,38 @@ enum Next {
     Stringify(json_stringify::Resume),
 }
 
+impl Next {
+    fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: JsonHost,
+    {
+        match self {
+            Self::Stringify(state) => state.abandon(budget, heap),
+            Self::Revive(state) => state.abandon(budget, heap),
+            Self::Input(..) => Ok(()),
+        }
+    }
+}
+
+/// Until the first poll this owns both the JSON records and any pending
+/// descriptor list. The resumed enumeration then guards its own list.
+struct Pending<'a, H: JsonHost> {
+    guard: Option<json_work::Guard<'a, H>>,
+    heap: &'a mut Heap<H>,
+    resume: Resume,
+}
+
+impl<H: JsonHost> Drop for Pending<'_, H> {
+    fn drop(&mut self) {
+        if let Some(guard) = &mut self.guard {
+            let (budget, _) = guard.split();
+            if self.resume.next.abandon(budget, self.heap).is_err() {
+                budget.invalidate();
+            }
+        }
+    }
+}
+
 /// Reserve the upper bound before beginning the batch. Interned strings and
 /// duplicate property names may share already existing slots.
 #[derive(Default)]
@@ -166,62 +198,73 @@ where
             .await?
         }
     };
-    finish(host, guard, base, step)
+    finish(host, heap, guard, base, step)
 }
 
-pub async fn resume<'a, H, C>(
+pub fn resume<'a, 'b, H, C>(
     context: C,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    work: &mut Work<H>,
+    budget: &'b mut Budget,
+    heap: &'b mut Heap<H>,
+    work: &'b mut Work<H>,
     resume: Resume,
     call: Call<'_>,
     result: Result<Value, Value>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> impl Future<Output = Result<CallStep<Resume>, Fault<H::Error>>>
 where
     H: JsonHost + 'a,
     C: Into<Context<'a, H>>,
 {
-    let context = context.into();
-    let host = context.host();
-    if work.end() != resume.end {
-        return Err(Fault::InvalidState);
-    }
-    let mut guard = work.guard(budget, resume.base)?;
-    let (budget, work) = guard.split();
-    let step = match resume.next {
-        Next::Input(method, next) => {
-            let input = pin!(primitive::resume(host, budget, heap, next, result)).await?;
-            pin!(converted(
+    let pending = if work.end() == resume.end {
+        work.guard(budget, resume.base).map(|guard| Pending {
+            guard: Some(guard),
+            heap,
+            resume,
+        })
+    } else {
+        Err(Fault::InvalidState)
+    };
+    async move {
+        let mut pending = pending?;
+        let context = context.into();
+        let host = context.host();
+        let mut guard = pending.guard.take().ok_or(Fault::InvalidState)?;
+        let heap = &mut *pending.heap;
+        let (budget, work) = guard.split();
+        let step = match pending.resume.next {
+            Next::Input(method, next) => {
+                let input = pin!(primitive::resume(host, budget, heap, next, result)).await?;
+                pin!(converted(
+                    &context,
+                    budget,
+                    heap,
+                    work,
+                    method,
+                    call.arg(1),
+                    input
+                ))
+                .await?
+            }
+            Next::Stringify(next) => pin!(json_stringify::stringify(
                 &context,
                 budget,
                 heap,
                 work,
-                method,
-                call.arg(1),
-                input
+                call,
+                Some((next, result))
             ))
             .await?
-        }
-        Next::Stringify(next) => pin!(json_stringify::stringify(
-            &context,
-            budget,
-            heap,
-            work,
-            call,
-            Some((next, result))
-        ))
-        .await?
-        .map_resume(Next::Stringify),
-        Next::Revive(next) => pin!(json_revive::resume(host, budget, heap, work, next, result))
-            .await?
-            .map_resume(Next::Revive),
-    };
-    finish(host, guard, resume.base, step)
+            .map_resume(Next::Stringify),
+            Next::Revive(next) => pin!(json_revive::resume(host, budget, heap, work, next, result))
+                .await?
+                .map_resume(Next::Revive),
+        };
+        finish(host, heap, guard, pending.resume.base, step)
+    }
 }
 
 fn finish<H>(
     host: &H,
+    heap: &mut Heap<H>,
     mut guard: json_work::Guard<'_, H>,
     base: usize,
     step: CallStep<Next>,
@@ -230,13 +273,19 @@ where
     H: JsonHost,
 {
     let (budget, work) = guard.split();
-    if let CallStep::Complete(outcome) = step {
-        // The host can cancel when its buffer is destroyed.
-        work.truncate(budget, base)?;
-        budget.check(host)?;
-        return Ok(CallStep::Complete(outcome));
+    let next = match step {
+        CallStep::Complete(outcome) => {
+            // The host can cancel when its buffer is destroyed.
+            work.truncate(budget, base)?;
+            budget.check(host)?;
+            return Ok(CallStep::Complete(outcome));
+        }
+        CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => resume,
+    };
+    if let Err(reason) = budget.check(host) {
+        next.abandon(budget, heap)?;
+        return Err(reason);
     }
-    budget.check(host)?;
     let end = work.end();
     guard.suspend();
     Ok(step.map_resume(|next| Resume { base, end, next }))

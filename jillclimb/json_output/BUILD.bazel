@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/json",
+        "//jillclimb/key_list",
         "//jillclimb/number",
         "//jillclimb/policy",
         "//jillclimb/proxy_trap",

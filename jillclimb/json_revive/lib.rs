@@ -8,7 +8,8 @@ use core::pin::pin;
 
 use call::{Arguments, BuiltinStep, CallStep};
 use heap::{Heap, ObjectKind};
-use intrinsic::Intrinsic;
+use intrinsic::{Intrinsic, ReflectMethod};
+use json_output::Member;
 use json_work::{Children, Entry, JsonHost, Key, Visit, Work};
 use policy::{Budget, Fault, Resource};
 use property::Descriptor;
@@ -23,10 +24,20 @@ pub struct Resume {
     frame: usize,
     source: StringId,
     reviver: ObjectId,
-    getter: bool,
+    after: After,
 }
 
 impl Resume {
+    pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: JsonHost,
+    {
+        if let After::Children(next) = self.after {
+            next.abandon(budget, heap)?;
+        }
+        Ok(())
+    }
+
     fn current<H>(&self, work: &Work<H>) -> Result<Visit, Fault<H::Error>>
     where
         H: JsonHost,
@@ -88,6 +99,14 @@ impl Resume {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Get,
+    Reviver,
+    Children(json_children::Resume),
+    Write,
+}
+
 enum Read {
     Get,
     Got(Value),
@@ -131,7 +150,7 @@ where
         frame,
         source,
         reviver,
-        getter: false,
+        after: After::Reviver,
     };
     pin!(advance(host, budget, heap, work, state, Read::Get)).await
 }
@@ -147,46 +166,112 @@ pub async fn resume<H>(
 where
     H: JsonHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
-    let value = match result {
-        Ok(value) => value,
-        Err(reason) => {
-            heap.check_value(reason)?;
-            return Ok(CallStep::Complete(BuiltinStep::Throw(reason)));
+    let read = if let After::Children(next) = state.after {
+        // A suspended enumeration owns a key frame. Forward throws and
+        // cancellations to it before any operation that could fail.
+        let step = pin!(json_children::resume(host, budget, heap, next, result)).await?;
+        match step {
+            json_children::Step::Ready(children) => {
+                let mut visit = state.current(work)?;
+                visit.children = children;
+                work.set(host, budget, state.frame, Entry::Visit(visit))?;
+                Read::Next
+            }
+            json_children::Step::Invoke(step) => {
+                return Ok(step.map_resume(|r| Resume {
+                    after: After::Children(r),
+                    ..state
+                }));
+            }
+        }
+    } else {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let value = match result {
+            Ok(value) => value,
+            Err(reason) => {
+                heap.check_value(reason)?;
+                return Ok(CallStep::Complete(BuiltinStep::Throw(reason)));
+            }
+        };
+        heap.check_value(value)?;
+        if matches!(state.after, After::Get) {
+            Read::Got(value)
+        } else {
+            let visit = state.current(work)?;
+            let Some(parent) = visit.parent else {
+                return Ok(CallStep::Complete(BuiltinStep::Return(value)));
+            };
+            if matches!(state.after, After::Write) {
+                if !matches!(value, Value::Boolean(_)) {
+                    return Err(Fault::InvalidState);
+                }
+            } else if let Some(step) = pin!(write(host, budget, heap, visit, value)).await? {
+                return Ok(step.map_resume(|()| Resume {
+                    after: After::Write,
+                    ..state
+                }));
+            }
+            work.truncate(budget, state.frame)?;
+            state.frame = parent;
+            Read::Next
         }
     };
-    heap.check_value(value)?;
-    let read = if state.getter {
-        Read::Got(value)
-    } else {
-        let visit = state.current(work)?;
-        let Some(parent) = visit.parent else {
-            return Ok(CallStep::Complete(BuiltinStep::Return(value)));
-        };
-        let key = PropertyKey::String(visit.name);
-        // Ignore false from either operation, including if an earlier
-        // callback made this member non-configurable or the holder sealed.
-        if let Value::Undefined = value {
-            heap.delete(host, budget, visit.holder, key)?;
+    pin!(advance(host, budget, heap, work, state, read)).await
+}
+
+/// Both internal methods may return false without throwing,
+/// including a non-configurable member on a sealed holder.
+async fn write<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    visit: Visit,
+    value: Value,
+) -> Result<Option<CallStep<()>>, Fault<H::Error>>
+where
+    H: JsonHost,
+{
+    let key = PropertyKey::String(visit.name);
+    if matches!(
+        heap.kind(visit.holder)?,
+        ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
+    ) {
+        let step = if let Value::Undefined = value {
+            proxy_trap::reflect(
+                heap,
+                ReflectMethod::DeleteProperty,
+                Arguments::Two([Value::Object(visit.holder), Value::String(visit.name)]),
+                (),
+            )?
         } else {
-            if heap.extensible(visit.holder)?
-                && heap.own(host, budget, visit.holder, key)?.is_none()
-            {
-                pin!(heap.reserve(host, budget, 1, 0)).await?;
-            }
-            heap.define(
+            pin!(descriptor_value::request(
                 host,
                 budget,
+                heap,
                 visit.holder,
                 key,
                 Descriptor::data(value).into(),
-            )?;
+                ()
+            ))
+            .await?
+        };
+        return Ok(Some(step));
+    }
+    if let Value::Undefined = value {
+        heap.delete(host, budget, visit.holder, key)?;
+    } else {
+        if heap.extensible(visit.holder)? && heap.own(host, budget, visit.holder, key)?.is_none() {
+            pin!(heap.reserve(host, budget, 1, 0)).await?;
         }
-        work.truncate(budget, state.frame)?;
-        state.frame = parent;
-        Read::Next
-    };
-    pin!(advance(host, budget, heap, work, state, read)).await
+        heap.define(
+            host,
+            budget,
+            visit.holder,
+            key,
+            Descriptor::data(value).into(),
+        )?;
+    }
+    Ok(None)
 }
 
 async fn advance<H>(
@@ -216,7 +301,7 @@ where
                     Value::Object(visit.holder),
                 )?;
                 let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    state.getter = true;
+                    state.after = After::Get;
                     return Ok(step.map_resume(|()| state));
                 };
                 Some(value)
@@ -233,39 +318,38 @@ where
                 }
             }
             if let Value::Object(object) = value {
-                visit.children = if let ObjectKind::Array { length, .. } = heap.kind(object)? {
-                    Children::Array {
-                        next: 0,
-                        end: usize::try_from(length).map_err(|_| Fault::Overflow)?,
+                let step =
+                    pin!(json_children::begin(host, budget, heap, work, object, None)).await?;
+                match step {
+                    json_children::Step::Ready(children) => visit.children = children,
+                    json_children::Step::Invoke(step) => {
+                        work.set(host, budget, state.frame, Entry::Visit(visit))?;
+                        return Ok(step.map_resume(|r| Resume {
+                            after: After::Children(r),
+                            ..state
+                        }));
                     }
-                } else {
-                    let names = pin!(work.names(host, budget, heap, object)).await?;
-                    Children::Names {
-                        next: names.start,
-                        end: names.end,
-                    }
-                };
+                }
             }
         }
-        let name = match &mut visit.children {
-            Children::Array { next, end } if *next < *end => {
-                let index = *next;
-                *next = next.checked_add(1).ok_or(Fault::Overflow)?;
-                Some(pin!(array_like::index_key(host, budget, heap, index)).await?)
-            }
-            Children::Names { next, end } if *next < *end => {
-                let Entry::Key(Key::Name(key)) = work.read(*next)? else {
+        let name = if let Value::Object(object) = visit.value {
+            match json_children::member(host, budget, heap, work, object, &mut visit.children)? {
+                Some(Member::Element(_, index)) => {
+                    Some(pin!(array_like::index_key(host, budget, heap, index)).await?)
+                }
+                Some(Member::Property(_, Key::Name(id))) => Some(id),
+                Some(Member::Root(_) | Member::Property(_, Key::Inline(_))) => {
                     return Err(Fault::InvalidState);
-                };
-                *next = next.checked_add(1).ok_or(Fault::Overflow)?;
-                Some(key)
+                }
+                None => None,
             }
-            Children::Array { .. } | Children::Names { .. } | Children::None => None,
+        } else {
+            None
         };
         work.set(host, budget, state.frame, Entry::Visit(visit))?;
         let Some(name) = name else {
             let context = pin!(context(host, budget, heap, work, state.source, visit)).await?;
-            state.getter = false;
+            state.after = After::Reviver;
             return Ok(CallStep::Call {
                 callee: state.reviver,
                 receiver: Value::Object(visit.holder),
