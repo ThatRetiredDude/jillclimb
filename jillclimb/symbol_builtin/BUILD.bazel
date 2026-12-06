@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
+        "//jillclimb/primitive",
         "//jillclimb/value",
     ],
 )
@@ -20,11 +21,13 @@ host_test(
     src = "test.rs",
     deps = [
         ":symbol_builtin",
+        "//jillclimb/bootstrap",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
+        "//jillclimb/property",
         "//jillclimb/value",
     ],
 )

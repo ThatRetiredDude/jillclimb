@@ -2,13 +2,14 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::SymbolMethod;
+use intrinsic::{Intrinsic, SymbolMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
+use property::Descriptor;
 use symbol_builtin::call;
-use value::{SymbolId, Value};
+use value::{PropertyKey, SymbolId, Value};
 
 struct Fixture {
     heap: Heap<Local>,
@@ -211,5 +212,103 @@ fn repeat_registration() {
     for arg in [Value::String(key), Value::Boolean(true)] {
         assert_eq!(f.symbol(SymbolMethod::For, &[arg]), first);
         assert_eq!(f.budget.used(Resource::MemoryBytes), bytes);
+    }
+}
+
+/// Undefined returned by an object denotes a present description. A
+/// registry lookup must observe registrations made by the coercion hook.
+#[test]
+fn observable_description() {
+    let mut f = Fixture::new();
+    f.heap = ready(bootstrap::initialize(&Local, &mut f.budget)).unwrap();
+    let keyword = f.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap();
+    let function = f.heap.intrinsic(Intrinsic::String).unwrap();
+    ready(f.heap.reserve(&Local, &mut f.budget, 2, 0)).unwrap();
+    let object = f
+        .heap
+        .create_object(&Local, &mut f.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    assert!(
+        f.heap
+            .define(
+                &Local,
+                &mut f.budget,
+                object,
+                PropertyKey::Symbol(keyword),
+                Descriptor::data(Value::Object(function)).into()
+            )
+            .unwrap()
+    );
+    let call = Call {
+        args: &[Value::Object(object)],
+        new_target: None,
+        receiver: Value::Null,
+    };
+    for method in [SymbolMethod::Constructor, SymbolMethod::For] {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = ready(symbol_builtin::begin(
+            &Local,
+            &mut f.budget,
+            &mut f.heap,
+            method,
+            call,
+        ))
+        .unwrap()
+        else {
+            panic!("missing conversion");
+        };
+        assert_eq!(callee, function);
+        assert_eq!(receiver, Value::Object(object));
+        let [Value::String(hint)] = args.as_ref() else {
+            panic!("missing hint");
+        };
+        assert_eq!(f.heap.string(*hint).unwrap(), b"string".map(u16::from));
+        for (result, expected) in [
+            (Err(receiver), BuiltinStep::Throw(receiver)),
+            (Ok(receiver), BuiltinStep::Error(ErrorKind::Type)),
+            (
+                Ok(Value::Symbol(keyword)),
+                BuiltinStep::Error(ErrorKind::Type),
+            ),
+        ] {
+            let CallStep::Complete(outcome) = ready(symbol_builtin::resume(
+                &Local,
+                &mut f.budget,
+                &mut f.heap,
+                resume,
+                result,
+            ))
+            .unwrap() else {
+                panic!("expected abrupt completion");
+            };
+            assert_eq!(outcome, expected);
+        }
+        let registered = if method == SymbolMethod::For {
+            Some(f.symbol(SymbolMethod::For, &[]))
+        } else {
+            None
+        };
+        let step = ready(symbol_builtin::resume(
+            &Local,
+            &mut f.budget,
+            &mut f.heap,
+            resume,
+            Ok(Value::Undefined),
+        ))
+        .unwrap();
+        let CallStep::Complete(BuiltinStep::Return(Value::Symbol(id))) = step else {
+            panic!("missing symbol");
+        };
+        let text = f.heap.symbol(id).unwrap().unwrap();
+        assert_eq!(f.heap.string(text).unwrap(), b"undefined".map(u16::from));
+        if let Some(previous) = registered {
+            assert_eq!(id, previous);
+        } else {
+            assert!(f.heap.symbol_key(id).unwrap().is_none());
+        }
     }
 }
