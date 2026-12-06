@@ -147,6 +147,39 @@ fn identity() {
     );
 }
 
+/// Read-only lookups borrow the table for the lifetime of the result.
+/// They preserve sign and magnitude and reject IDs outside the realm.
+#[test]
+fn read_only_table() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut table = BigInts::new();
+        let zero = table
+            .view()
+            .unwrap()
+            .get::<fmt::Error>(BigIntId::new(0))
+            .unwrap();
+        assert!(zero.limbs().is_empty());
+        let id = finish(table.intern_i128(&host, &mut budget, i128::MIN)).unwrap();
+        let value = table.view().unwrap().get::<fmt::Error>(id).unwrap();
+        assert!(value.negative());
+        assert_eq!(value.limbs(), [0, 0, 0, 0x8000_0000]);
+        for invalid in [2, u32::MAX] {
+            assert_eq!(
+                table
+                    .view()
+                    .unwrap()
+                    .get::<fmt::Error>(BigIntId::new(invalid))
+                    .unwrap_err(),
+                Fault::InvalidState
+            );
+        }
+        assert_eq!(host.calls.get(), 1);
+        assert_eq!(budget.used(Resource::MemoryBytes), 20);
+    }
+}
+
 fn populated(policy: &Policy) -> (TestHost, Budget, BigInts<TestHost>) {
     let host = TestHost::default();
     let mut budget = Budget::new(policy);

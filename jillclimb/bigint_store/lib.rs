@@ -61,19 +61,7 @@ impl<H: BigIntHost> BigInts<H> {
         if id.index() == 0 {
             return Ok(BigInt::ZERO);
         }
-        let index = usize::try_from(id.index()).map_err(|_| Fault::Overflow)?;
-        let Parts { ends, limbs } = self.parts()?;
-        let (&last, prior) = ends
-            .get(..index)
-            .and_then(|entries| entries.split_last())
-            .ok_or(Fault::InvalidState)?;
-        let start = offset(prior.last().copied().unwrap_or(0))?;
-        let end = offset(last)?;
-        let magnitude = limbs.get(start..end).ok_or(Fault::InvalidState)?;
-        if magnitude.is_empty() {
-            return Err(Fault::InvalidState);
-        }
-        BigInt::new(last & 1 != 0, magnitude).ok_or(Fault::InvalidState)
+        self.view()?.get(id)
     }
 
     /// The low 64 bits for typed-array and data-view writes.
@@ -201,7 +189,7 @@ impl<H: BigIntHost> BigInts<H> {
         let (mut replacement, mut guard) = budget
             .storage(host, size, || host.bigint_buffer(size))
             .await?;
-        let Parts { ends, limbs } = self.parts()?;
+        let View { ends, limbs } = self.view()?;
         let old_bytes = size_of_val(ends)
             .checked_add(size_of_val(limbs))
             .ok_or(Fault::Overflow)?;
@@ -343,7 +331,8 @@ impl<H: BigIntHost> BigInts<H> {
         Ok(None)
     }
 
-    fn parts(&self) -> Result<Parts<'_>, Fault<H::Error>> {
+    /// Borrow existing integers without granting storage or interning access.
+    pub fn view(&self) -> Result<View<'_>, Fault<H::Error>> {
         let count = usize::try_from(self.last).map_err(|_| Fault::Overflow)?;
         let words: &[u32] = if let Some(buf) = &self.words {
             buf.as_ref()
@@ -354,7 +343,7 @@ impl<H: BigIntHost> BigInts<H> {
         if limbs.len() != self.used {
             return Err(Fault::Capacity);
         }
-        Ok(Parts { ends, limbs })
+        Ok(View { ends, limbs })
     }
 }
 
@@ -364,9 +353,32 @@ impl<H: BigIntHost> Default for BigInts<H> {
     }
 }
 
-struct Parts<'a> {
+/// Read-only access to a realm's integer table. Each lookup checks its ID,
+/// offsets and canonical magnitude before returning a borrowed integer.
+pub struct View<'a> {
     ends: &'a [u32],
     limbs: &'a [u32],
+}
+
+impl<'a> View<'a> {
+    pub fn get<E>(&self, id: BigIntId) -> Result<BigInt<'a>, Fault<E>> {
+        if id.index() == 0 {
+            return Ok(BigInt::ZERO);
+        }
+        let index = usize::try_from(id.index()).map_err(|_| Fault::Overflow)?;
+        let (&last, prior) = self
+            .ends
+            .get(..index)
+            .and_then(|entries| entries.split_last())
+            .ok_or(Fault::InvalidState)?;
+        let start = offset(prior.last().copied().unwrap_or(0))?;
+        let end = offset(last)?;
+        let magnitude = self.limbs.get(start..end).ok_or(Fault::InvalidState)?;
+        if magnitude.is_empty() {
+            return Err(Fault::InvalidState);
+        }
+        BigInt::new(last & 1 != 0, magnitude).ok_or(Fault::InvalidState)
+    }
 }
 
 fn encode<E>(end: usize, negative: bool) -> Result<u32, Fault<E>> {
