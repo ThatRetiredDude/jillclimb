@@ -9,7 +9,7 @@ use number_round::WIDTH;
 use numbering_system::System;
 use policy::Fault;
 use relative_format::{Relative, Unit};
-use relative_style::{Numeric, Options, Style};
+use relative_style::{Locale, Numeric, Options, Style};
 
 fn unit(name: &str) -> &'static Unit {
     Unit::parse(&name.encode_utf16().collect::<Vec<_>>()).unwrap()
@@ -21,7 +21,8 @@ fn parts(
     options: Options,
 ) -> Vec<(&'static str, String, Option<&'static str>)> {
     let mut digits = [0; WIDTH];
-    let time = Relative::new(value, unit(name), options, &mut digits).unwrap();
+    let time =
+        Relative::new::<Infallible>(value, unit(name), options, &mut digits, |_| Ok(())).unwrap();
     let mut parts = Vec::new();
     time.parts::<Infallible>(|kind, part, unit| {
         let text = match part {
@@ -115,7 +116,16 @@ fn date_fields() {
     }
     assert!(Unit::parse(&[0xd800]).is_none());
     for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
-        assert!(Relative::new(value, unit("day"), Options::default(), &mut [0; WIDTH]).is_err());
+        assert!(
+            Relative::new::<Infallible>(
+                value,
+                unit("day"),
+                Options::default(),
+                &mut [0; WIDTH],
+                |_| Ok(())
+            )
+            .is_err()
+        );
     }
 }
 
@@ -148,7 +158,14 @@ fn digits() {
 #[test]
 fn failed_output() {
     let mut digits = [0; WIDTH];
-    let value = Relative::new(1234.5, unit("year"), Options::default(), &mut digits).unwrap();
+    let value = Relative::new::<Infallible>(
+        1234.5,
+        unit("year"),
+        Options::default(),
+        &mut digits,
+        |_| Ok(()),
+    )
+    .unwrap();
     for stop in 1..=7 {
         let mut calls = 0;
         let result = value.parts::<Infallible>(|_, _, _| {
@@ -162,4 +179,70 @@ fn failed_output() {
         assert_eq!(result, Err(Fault::Capacity));
         assert_eq!(calls, stop);
     }
+}
+
+/// Named offsets, the direction and grammatical number come from the
+/// same locale family as the rounded decimal and its grouping rules.
+#[test]
+fn locale_families() {
+    for (locale, tomorrow, next) in [
+        (Locale::German, "morgen", "in 2 Tagen"),
+        (Locale::English, "tomorrow", "in 2 days"),
+        (Locale::IndianEnglish, "tomorrow", "in 2 days"),
+        (Locale::AmericanEnglish, "tomorrow", "in 2 days"),
+        (Locale::Spanish, "mañana", "dentro de 2 días"),
+        (Locale::Japanese, "明日", "2 日後"),
+        (Locale::Korean, "내일", "2일 후"),
+        (Locale::Portuguese, "amanhã", "em 2 dias"),
+        (Locale::EuropeanPortuguese, "amanhã", "dentro de 2 dias"),
+        (Locale::Chinese, "明天", "2天后"),
+        (Locale::TraditionalChinese, "明天", "2 天後"),
+        (Locale::Taiwan, "明天", "2 天後"),
+    ] {
+        let options = Options {
+            locale,
+            ..Options::default()
+        };
+        let auto = Options {
+            numeric: Numeric::Auto,
+            ..options
+        };
+        assert_eq!(
+            parts(1.0, "days", auto),
+            [("literal", tomorrow.to_owned(), None)]
+        );
+        assert_eq!(text(2.0, "days", options), next);
+        assert_eq!(text(2.0001, "days", auto), next);
+    }
+    for (locale, amount, expected) in [
+        (Locale::Portuguese, -1.25, "há 1,25 dia"),
+        (Locale::EuropeanPortuguese, -1.25, "há 1,25 dias"),
+        (Locale::German, -0.0, "vor 0 Tagen"),
+        (Locale::Spanish, -1.0, "hace 1 día"),
+        (Locale::IndianEnglish, 1_234_567.0, "in 12,34,567 days"),
+    ] {
+        let options = Options {
+            locale,
+            ..Options::default()
+        };
+        assert_eq!(text(amount, "day", options), expected);
+    }
+}
+
+/// A plural computation propagates cancellation without producing output.
+/// Named offsets do not need to round or select a plural.
+#[test]
+fn failed_selection() {
+    let options = Options {
+        locale: Locale::German,
+        numeric: Numeric::Auto,
+        ..Options::default()
+    };
+    let mut digits = [0; WIDTH];
+    let stop = |_| Err(Fault::<Infallible>::Cancelled);
+    Relative::new(2.0, unit("day"), options, &mut digits, stop).unwrap();
+    assert!(matches!(
+        Relative::new(2.0001, unit("day"), options, &mut digits, stop),
+        Err(Fault::Cancelled)
+    ));
 }

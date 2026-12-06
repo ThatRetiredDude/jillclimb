@@ -23,7 +23,7 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/private_element",
         "//jillclimb/property",
-        "//jillclimb/relative_style",
+        "//jillclimb/relative_record",
         "//jillclimb/snapshot",
         "//jillclimb/temporal_record",
         "//jillclimb/typed_array",

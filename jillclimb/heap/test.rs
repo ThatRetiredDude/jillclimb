@@ -1326,41 +1326,78 @@ fn enumeration_storage_faults() {
 #[test]
 fn restored_relative_time_format() {
     use numbering_system::System;
-    use relative_style::{Numeric, Options, Style};
+    use relative_style::{Locale, Numeric, Options, Style};
 
-    let kind = ObjectKind::RelativeTimeFormat(Options {
-        style: Style::Narrow,
-        numeric: Numeric::Auto,
-        system: System::Mathbold,
-        extension: true,
-    });
-    for policy in [Policy::default(), Policy::permissive()] {
-        let host = Provider::default();
-        let mut budget = Budget::new(&policy);
-        let mut heap = Heap::new();
-        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
-        let id = heap.create_object(&host, &mut budget, kind, None).unwrap();
-        let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
-        drop(heap);
-        let mut packet = saved.clone();
-        let (mut input, mut staging) =
-            Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
-        let heap = finish(Heap::read_snapshot(&host, &mut staging, &mut input)).unwrap();
-        input.finish().unwrap();
-        assert_eq!(heap.kind(id).unwrap(), kind);
-        assert_eq!(Packet::capture(&host, &staging, &heap).0.0, saved.0);
-        drop(heap);
-
-        let start = saved.0.iter().position(|a| *a == Atom::U8(79)).unwrap();
-        for (index, byte) in [(1, 3), (2, 2), (3, 2), (4, 0), (4, 9), (5, b'M'), (5, b'?')] {
+    for (locale, prefix) in [
+        (Locale::English, &[79, 2][..]),
+        (Locale::German, &[79, 0x82, 2, 2, b'd', b'e'][..]),
+    ] {
+        let kind = ObjectKind::RelativeTimeFormat(Options {
+            locale,
+            style: Style::Narrow,
+            numeric: Numeric::Auto,
+            system: System::Mathbold,
+            extension: true,
+        });
+        for policy in [Policy::default(), Policy::permissive()] {
+            let host = Provider::default();
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+            let id = heap.create_object(&host, &mut budget, kind, None).unwrap();
+            let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
+            drop(heap);
             let mut packet = saved.clone();
-            packet.0[start + index] = Atom::U8(byte);
             let (mut input, mut staging) =
                 Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
-            let error = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
-            assert!(matches!(error, Err(SnapshotError::Invalid)));
-            assert_eq!(staging.used(Resource::MemoryBytes), 0);
-            assert_eq!(host.live.get(), 0);
+            let heap = finish(Heap::read_snapshot(&host, &mut staging, &mut input)).unwrap();
+            input.finish().unwrap();
+            assert_eq!(heap.kind(id).unwrap(), kind);
+            assert_eq!(Packet::capture(&host, &staging, &heap).0.0, saved.0);
+            drop(heap);
+
+            let start = saved.0.iter().position(|a| *a == Atom::U8(79)).unwrap();
+            let expected = prefix
+                .iter()
+                .copied()
+                .chain([1, 1, 8])
+                .chain("mathbold".bytes())
+                .map(Atom::U8)
+                .collect::<Vec<_>>();
+            assert!(saved.0.range(start..start + expected.len()).eq(&expected));
+            let tail = prefix.len();
+            let mut invalid = vec![
+                (1, 3),
+                (1, 0x83),
+                (1, prefix[1] ^ 0x80),
+                (tail, 2),
+                (tail + 1, 2),
+                (tail + 2, 0),
+                (tail + 2, 9),
+                (tail + 3, b'M'),
+                (tail + 3, b'?'),
+            ];
+            if locale == Locale::German {
+                invalid.extend([(2, 1), (2, 3), (3, 0), (3, 255), (4, b'D'), (4, b'?')]);
+            }
+            for (index, byte) in invalid {
+                let mut packet = saved.clone();
+                packet.0[start + index] = Atom::U8(byte);
+                let (mut input, mut staging) =
+                    Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
+                let error = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
+                if (index, byte) == (2, 3) {
+                    // The named locale carries its own version byte.
+                    assert!(matches!(error, Err(SnapshotError::Version)));
+                } else {
+                    assert!(
+                        matches!(error, Err(SnapshotError::Invalid)),
+                        "{locale:?}, {index}, {byte}"
+                    );
+                }
+                assert_eq!(staging.used(Resource::MemoryBytes), 0);
+                assert_eq!(host.live.get(), 0);
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/list_style",
+        "//jillclimb/number_locale",
         "//jillclimb/numbering_system",
     ],
 )

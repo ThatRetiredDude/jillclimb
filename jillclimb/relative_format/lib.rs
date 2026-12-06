@@ -1,15 +1,16 @@
-//! Partition relative times using the English CLDR fields and the shared
+//! Partition relative times using localized CLDR fields and the shared
 //! default `NumberFormat` and `PluralRules` precision.
 #![no_std]
 #![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 
+use number_data::Table;
 use number_localize::{Localized, Part};
-use number_round::{Invalid, WIDTH};
-use number_style::{Options as Number, PluralKind, Sign};
+use number_round::WIDTH;
+use number_style::{Options as Number, PluralCategory, PluralLocale, PluralSelector, Sign};
 use policy::Fault;
-use relative_style::{Numeric, Options, Style};
+use relative_style::{Locale, Numeric, Options, Style};
 
 const UNITS: &[Unit] = include!("patterns.in");
 
@@ -17,20 +18,17 @@ const UNITS: &[Unit] = include!("patterns.in");
 pub struct Relative<'a>(Body<'a>);
 
 impl<'a> Relative<'a> {
-    pub fn new(
+    pub fn new<E>(
         value: f64,
         unit: &Unit,
         options: Options,
         output: &'a mut [u8; WIDTH],
-    ) -> Result<Self, Invalid> {
+        charge: impl FnOnce(usize) -> Result<(), Fault<E>>,
+    ) -> Result<Self, Fault<E>> {
         if !value.is_finite() {
-            return Err(Invalid);
+            return Err(Fault::InvalidState);
         }
-        let fields = match options.style {
-            Style::Long => &unit.long,
-            Style::Short => &unit.short,
-            Style::Narrow => &unit.narrow,
-        };
+        let fields = unit.fields(options.locale, options.style);
         // Auto matches exact keys before rounding. Both zeros stringify to "0".
         if options.numeric == Numeric::Auto {
             for &(key, literal) in fields.names {
@@ -46,13 +44,19 @@ impl<'a> Relative<'a> {
             &fields.future
         };
         let number = Number {
+            locale: options.locale,
             system: options.system,
             sign: Sign::Never,
             ..Number::default()
         };
         // PartitionRelativeTimePattern rounds the exact mathematical value.
-        let amount = Localized::real(value, number, output)?;
-        let pattern = if amount.category(PluralKind::Cardinal) == "one" {
+        let amount = Localized::real(value, number, output).map_err(|_| Fault::InvalidState)?;
+        let rules = PluralSelector {
+            locale: PluralLocale::lookup(Table::get(options.locale).plural)
+                .ok_or(Fault::InvalidState)?,
+            ..PluralSelector::default()
+        };
+        let pattern = if amount.select(rules, charge)? == PluralCategory::One {
             forms.one
         } else {
             forms.other
@@ -100,9 +104,16 @@ enum Body<'a> {
 
 pub struct Unit {
     name: &'static str,
-    long: Fields,
-    short: Fields,
-    narrow: Fields,
+    de: Widths,
+    en: Widths,
+    en_in: Widths,
+    es: Widths,
+    ja: Widths,
+    ko: Widths,
+    pt: Widths,
+    pt_pt: Widths,
+    zh: Widths,
+    zh_hant: Widths,
 }
 
 impl Unit {
@@ -113,6 +124,32 @@ impl Unit {
             .iter()
             .find(|unit| unit.name.encode_utf16().eq(name.iter().copied()))
     }
+
+    const fn fields(&self, locale: Locale, style: Style) -> &'static Fields {
+        let widths = match locale {
+            Locale::German => &self.de,
+            Locale::English | Locale::AmericanEnglish => &self.en,
+            Locale::IndianEnglish => &self.en_in,
+            Locale::Spanish => &self.es,
+            Locale::Japanese => &self.ja,
+            Locale::Korean => &self.ko,
+            Locale::Portuguese => &self.pt,
+            Locale::EuropeanPortuguese => &self.pt_pt,
+            Locale::Chinese => &self.zh,
+            Locale::TraditionalChinese | Locale::Taiwan => &self.zh_hant,
+        };
+        match style {
+            Style::Long => widths.long,
+            Style::Short => widths.short,
+            Style::Narrow => widths.narrow,
+        }
+    }
+}
+
+struct Widths {
+    long: &'static Fields,
+    short: &'static Fields,
+    narrow: &'static Fields,
 }
 
 struct Fields {

@@ -577,10 +577,7 @@ where
         }
         ObjectKind::RelativeTimeFormat(options) => {
             out.u8(79)?;
-            out.u8(options.style.tag())?;
-            out.flag(options.numeric == relative_style::Numeric::Auto)?;
-            out.flag(options.extension)?;
-            number_record::write_system(out, options.system)
+            relative_record::write(out, options)
         }
         ObjectKind::FormatFunction(formatter) => write_words(out, 25, [formatter.index()]),
         ObjectKind::NumberFormat {
@@ -811,16 +808,7 @@ where
             let style = list_style::Style::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?;
             ObjectKind::ListFormat(list_style::Format::new(kind, style).with_locale(locale))
         }
-        79 => ObjectKind::RelativeTimeFormat(relative_style::Options {
-            style: relative_style::Style::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
-            numeric: if input.flag()? {
-                relative_style::Numeric::Auto
-            } else {
-                relative_style::Numeric::Always
-            },
-            extension: input.flag()?,
-            system: number_record::read_system(input)?,
-        }),
+        79 => ObjectKind::RelativeTimeFormat(relative_record::read(input)?),
         25 => ObjectKind::FormatFunction(ObjectId::new(input.u32()?)),
         26 => ObjectKind::NumberFormat {
             locale: StringId::new(input.u32()?),

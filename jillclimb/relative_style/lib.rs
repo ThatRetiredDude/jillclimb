@@ -1,28 +1,20 @@
-//! Resolved slots for an English `Intl.RelativeTimeFormat`.
+//! Resolved slots for an `Intl.RelativeTimeFormat`.
 #![no_std]
 #![forbid(unsafe_code)]
 
 use numbering_system::System;
 
 pub use list_style::Style;
+pub use number_locale::Locale;
 
 /// The retained extension always identifies the resolved digit system.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Options {
+    pub locale: Locale,
     pub style: Style,
     pub numeric: Numeric,
     pub system: System,
     pub extension: bool,
-}
-
-impl Options {
-    pub const fn locale(self) -> &'static str {
-        if self.extension {
-            self.system.locale()
-        } else {
-            "en"
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

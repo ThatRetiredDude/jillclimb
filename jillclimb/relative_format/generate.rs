@@ -1,77 +1,104 @@
-//! Extract English date fields and resolve the pinned CLDR width aliases.
+//! Inherit LDML date fields in the same locales as the number formatter.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::{env, fs};
+use std::env;
 
-use cldr_xml::{Element, select, without_comments};
+use cldr_xml::{Element, select};
+use locale_source::SOURCES;
 
 const UNITS: [&str; 8] = [
     "second", "minute", "hour", "day", "week", "month", "quarter", "year",
 ];
 
-fn main() {
-    let mut paths = env::args_os().skip(1);
-    let english = without_comments(&fs::read_to_string(paths.next().unwrap()).unwrap());
-    let root = without_comments(&fs::read_to_string(paths.next().unwrap()).unwrap());
-    println!("&[");
-    for name in UNITS {
-        let mut names = BTreeMap::new();
-        let mut parent = String::new();
-        println!("Unit {{ name: {name:?},");
-        for (style, suffix) in [("long", ""), ("short", "-short"), ("narrow", "-narrow")] {
-            let key = format!("{name}{suffix}");
-            let base = find(&root, "field", &key);
-            if parent.is_empty() {
-                literals(base, &mut names);
-            } else {
-                let alias = select(base.body(), "alias").next().unwrap();
-                assert_eq!(alias.attr("source"), Some("locale"));
-                assert_eq!(
-                    alias.attr("path").unwrap(),
-                    format!("../field[@type='{parent}']")
-                );
+/// A shorter width inherits the preceding one through a root alias.
+#[derive(Default)]
+struct Field<'a> {
+    names: BTreeMap<i8, String>,
+    patterns: BTreeMap<(&'a str, &'a str), String>,
+}
+
+impl<'a> Field<'a> {
+    fn overlay(&mut self, field: Element<'a>) {
+        for item in select(field.body(), "relative") {
+            let key = item.attr("type").unwrap();
+            let index: i8 = key.parse().unwrap();
+            assert_eq!(index.to_string(), key);
+            self.names.insert(index, item.text());
+        }
+        for time in select(field.body(), "relativeTime") {
+            let tense = time.attr("type").unwrap();
+            assert!(matches!(tense, "past" | "future"));
+            for item in select(time.body(), "relativeTimePattern") {
+                let count = item.attr("count").unwrap();
+                assert!(matches!(count, "one" | "other"));
+                self.patterns.insert((tense, count), item.text());
             }
-            let field = find(&english, "field", &key);
-            literals(field, &mut names);
-            println!("{style}: Fields {{ names: &[");
-            for (offset, text) in &names {
-                println!("({offset}, {text:?}),");
-            }
-            println!("],");
-            for tense in ["past", "future"] {
-                let time = find(field.body(), "relativeTime", tense);
-                println!("{tense}: Forms {{");
-                for count in ["one", "other"] {
-                    let text = time
-                        .field("relativeTimePattern", "count", Some(count))
-                        .unwrap();
-                    let (before, after) = text.split_once("{0}").unwrap();
-                    assert!(!before.contains(['{', '}']) && !after.contains(['{', '}']));
-                    println!("{count}: Pattern {{before: {before:?}, after: {after:?}}},");
-                }
-                println!("}},");
+        }
+    }
+
+    fn emit(&self, style: &str) {
+        println!("{style}: &Fields {{ names: &[");
+        for (offset, text) in &self.names {
+            println!("({offset}, {text:?}),");
+        }
+        println!("],");
+        for tense in ["past", "future"] {
+            let fallback = &self.patterns[&(tense, "other")];
+            println!("{tense}: Forms {{");
+            for count in ["one", "other"] {
+                let text = self.patterns.get(&(tense, count)).unwrap_or(fallback);
+                let (before, after) = text.split_once("{0}").unwrap();
+                assert!(!before.contains(['{', '}']) && !after.contains(['{', '}']));
+                println!("{count}: Pattern {{ before: {before:?}, after: {after:?} }},");
             }
             println!("}},");
-            parent = key;
+        }
+        println!("}},");
+    }
+}
+
+fn main() {
+    let files = locale_source::load(env::args_os().skip(1));
+    let mut fields = BTreeMap::new();
+    for (source, xml) in &files {
+        for entry in select(xml, "field") {
+            let key = entry.attr("type").unwrap();
+            assert!(fields.insert((source.as_str(), key), entry).is_none());
+        }
+    }
+    println!("&[");
+    for name in UNITS {
+        println!("Unit {{ name: {name:?},");
+        for &(parents, _) in SOURCES {
+            let language = parents[0].to_ascii_lowercase();
+            let mut field = Field::default();
+            let mut previous = String::new();
+            println!("{language}: Widths {{");
+            for (style, suffix) in [("long", ""), ("short", "-short"), ("narrow", "-narrow")] {
+                let key = format!("{name}{suffix}");
+                let root = fields[&("root", key.as_str())];
+                if previous.is_empty() {
+                    field.overlay(root);
+                } else {
+                    let alias = select(root.body(), "alias").next().unwrap();
+                    assert_eq!(alias.attr("source"), Some("locale"));
+                    assert_eq!(
+                        alias.attr("path").unwrap(),
+                        format!("../field[@type='{previous}']")
+                    );
+                }
+                for &parent in parents.iter().rev() {
+                    if let Some(&entry) = fields.get(&(parent, key.as_str())) {
+                        field.overlay(entry);
+                    }
+                }
+                field.emit(style);
+                previous = key;
+            }
+            println!("}},");
         }
         println!("}},");
     }
     println!("]");
-}
-
-fn find<'a>(xml: &'a str, element: &str, key: &str) -> Element<'a> {
-    let mut matches = select(xml, element).filter(|entry| entry.attr("type") == Some(key));
-    let field = matches.next().unwrap();
-    assert!(matches.next().is_none());
-    field
-}
-
-fn literals(field: Element<'_>, names: &mut BTreeMap<i8, String>) {
-    for item in select(field.body(), "relative") {
-        let key = item.attr("type").unwrap();
-        let offset: i8 = key.parse().unwrap();
-        assert_eq!(offset.to_string(), key);
-        names.insert(offset, item.text());
-    }
 }

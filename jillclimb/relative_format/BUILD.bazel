@@ -3,18 +3,17 @@ load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
 host_binary(
     name = "generate",
     src = "generate.rs",
-    deps = ["//jillclimb/ucd/cldr_xml"],
+    deps = [
+        "//jillclimb/number_data/locale_source",
+        "//jillclimb/ucd/cldr_xml",
+    ],
 )
 
 genrule(
     name = "patterns",
-    srcs = [
-        "@cldr//:common/main/en.xml",
-        "@cldr//:common/main/root.xml",
-    ],
+    srcs = ["//jillclimb/number_data:locales"],
     outs = ["patterns.in"],
-    cmd = "$(location :generate) $(location @cldr//:common/main/en.xml) " +
-          "$(location @cldr//:common/main/root.xml) > $@",
+    cmd = "$(location :generate) $(locations //jillclimb/number_data:locales) > $@",
     tools = [":generate"],
 )
 
@@ -24,6 +23,7 @@ interpreter_library(
     compile_data = [":patterns"],
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/number_data",
         "//jillclimb/number_localize",
         "//jillclimb/number_round",
         "//jillclimb/number_style",

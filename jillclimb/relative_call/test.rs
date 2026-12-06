@@ -80,7 +80,7 @@ fn observable_inputs() {
         const text = t.format(amount, unit);
         const r = t.resolvedOptions();
         log === 'abcdefghij' && text === '١٬٢٣٤٫٥ qtrs. ago' &&
-            r.locale === 'en' && r.numberingSystem === 'arab' &&
+            r.locale === 'en-US' && r.numberingSystem === 'arab' &&
             r.style === 'short' && r.numeric === 'auto';
     ";
     let policy = Policy::default();
@@ -107,7 +107,7 @@ fn inherited_options() {
         const t = new Intl.RelativeTimeFormat('en-US-u-nu-thai', 7);
         const names = Intl.RelativeTimeFormat.supportedLocalesOf(['zz', 'eng-us', 'en-US']);
         names.length === 1 && names[0] === 'en-US' &&
-            t.resolvedOptions().locale === 'en-u-nu-thai' &&
+            t.resolvedOptions().locale === 'en-US-u-nu-thai' &&
             t.format(2, 'minutes') === 'in ๒m' && t.format(0, 'second') === 'now';
     ";
     let policy = Policy::default();
@@ -193,7 +193,8 @@ fn snapshot_roundtrip() {
         var f = new Intl.RelativeTimeFormat('en-u-nu-mathbold', {
             style: 'narrow', numeric: 'auto'
         });
-        var aliases = [f, f.format];
+        var g = new Intl.RelativeTimeFormat('de-CH-u-nu-thai', {numeric: 'auto'});
+        var aliases = [f, f.format, g];
     ",
         CompileOptions::default(),
         &policy,
@@ -205,7 +206,10 @@ fn snapshot_roundtrip() {
         f === aliases[0] && f.format === aliases[1] &&
             f.resolvedOptions().locale === 'en-u-nu-mathbold' &&
             aliases[1].call(f, -2, 'years') === '𝟐y ago' &&
-            f.formatToParts(1, 'days')[0].value === 'tomorrow';
+            f.formatToParts(1, 'days')[0].value === 'tomorrow' &&
+            aliases[2] === g && g.resolvedOptions().locale === 'de-u-nu-thai' &&
+            aliases[1].call(g, -2, 'days') === 'vorgestern' &&
+            g.format(2.5, 'days') === 'in ๒,๕ Tagen';
     ",
         CompileOptions::default(),
         &policy,
@@ -378,4 +382,44 @@ fn intercepted_inputs() {
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Static filtering preserves complete canonical requests. Construction
+/// resolves one available prefix and honors only the selected digit keyword.
+#[test]
+fn regional_locales() {
+    let source = r"
+        const F = Intl.RelativeTimeFormat;
+        let order = '';
+        const locales = [{
+            toString() {order += 'a'; return 'pt-pt-u-nu-thai-x-test';}
+        }, {toString() {order += 'b'; return 'ja';}}, 'DE-at', 'JA', 'zz'];
+        const options = { get localeMatcher() {order += 'c'; return 'lookup';} };
+        const list = F.supportedLocalesOf.call(null, locales, options);
+        const formatter = new F(locales, options);
+        const parts = formatter.formatToParts(-1.25, 'days');
+        const override = new F('zh-TW-u-nu-thai', {numberingSystem: 'mathbold'});
+        const unknown = new F('ja-u-nu-thai', {numberingSystem: 'foobar'});
+        order === 'abcabc' && list.join() === 'pt-PT-u-nu-thai-x-test,ja,de-AT' &&
+            formatter.resolvedOptions().locale === 'pt-PT-u-nu-thai' &&
+            formatter.format(-1.25, 'day') === 'há ๑,๒๕ dias' &&
+            parts.length === 5 && parts[2].type === 'decimal' &&
+            parts[2].value === ',' && parts[2].unit === 'day' &&
+            !Object.hasOwn(parts[4], 'unit') &&
+            override.resolvedOptions().locale === 'zh-TW' &&
+            override.format(2, 'days') === '𝟐 天後' &&
+            unknown.resolvedOptions().locale === 'ja-u-nu-thai' &&
+            unknown.format(-2, 'days') === '๒ 日前';
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
 }

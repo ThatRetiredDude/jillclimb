@@ -38,6 +38,7 @@ impl Service {
             Builtin::NumberFormat(NumberFormatMethod::SupportedLocalesOf)
                 | Builtin::ListFormat(ListFormatMethod::SupportedLocalesOf)
                 | Builtin::DurationFormat(DurationFormatMethod::SupportedLocalesOf)
+                | Builtin::RelativeTimeFormat(RelativeTimeFormatMethod::SupportedLocalesOf)
         ) {
             Available::Number
         } else if matches!(
@@ -55,7 +56,6 @@ impl Service {
             Builtin::Intl(IntlMethod::SupportedLocalesOf)
                 | Builtin::DateTimeFormat(DateTimeFormatMethod::SupportedLocalesOf)
                 | Builtin::Collator(CollatorMethod::SupportedLocalesOf)
-                | Builtin::RelativeTimeFormat(RelativeTimeFormatMethod::SupportedLocalesOf)
         ) {
             Available::English
         } else {

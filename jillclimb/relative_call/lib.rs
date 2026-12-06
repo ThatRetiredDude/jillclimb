@@ -13,13 +13,14 @@ use intl_record::{Data, PartField, Size};
 use intl_render::{Output, Pattern};
 use intrinsic::{Intrinsic, RelativeTimeFormatMethod as Method};
 use language_tag::is_well_formed_type;
+use locale_list::Available;
 use locale_request::Goal;
 use number_localize::Part;
 use number_round::WIDTH;
 use numbering_system::System;
 use policy::{Budget, Fault, Resource};
 use relative_format::{Relative, Unit};
-use relative_style::{Numeric, Options, Style};
+use relative_style::{Locale, Numeric, Options, Style};
 use value::{ObjectId, StringId, Value};
 
 const PROTOTYPE: Intrinsic = Intrinsic::RelativeTimeFormatPrototype;
@@ -82,7 +83,6 @@ enum State {
     Create(Settings),
     Resolved(Options),
     Render(Options, Output, f64, &'static Unit),
-    Supported,
     Error(ErrorKind),
     Invoke(CallStep<Resume>),
 }
@@ -112,18 +112,6 @@ where
                 State::Locales(prototype, reply) => pin!(self.locales(prototype, reply)).await?,
                 State::Options(prototype, tag) => pin!(self.options(prototype, tag)).await?,
                 State::Read(input, reply) => pin!(self.collect(input, reply)).await?,
-                State::Supported => {
-                    // TODO(anp) Route observable locale filtering through
-                    // the VM's shared list collector when it is available.
-                    break pin!(locale_list::supported(
-                        self.host,
-                        self.budget,
-                        self.heap,
-                        self.call.arg(0),
-                        self.call.arg(1)
-                    ))
-                    .await?;
-                }
                 State::Create(settings) => {
                     break BuiltinStep::Return(pin!(self.create(settings)).await?);
                 }
@@ -148,7 +136,8 @@ where
         } else if self.call.new_target.is_some() {
             self.state = TYPE;
         } else if method == Method::SupportedLocalesOf {
-            self.state = State::Supported;
+            // Static locale filtering is dispatched through locale_array.
+            return Err(Fault::InvalidState);
         } else if let Value::Object(id) = self.call.receiver
             && let ObjectKind::RelativeTimeFormat(options) = self.heap.kind(id)?
         {
@@ -224,7 +213,7 @@ where
                     self.budget,
                     self.heap,
                     self.call.arg(0),
-                    Goal::English
+                    Goal::Available(Available::Number)
                 ))
                 .await
             }
@@ -261,19 +250,16 @@ where
             self.state = TYPE;
             return Ok(());
         };
-        let nu = pin!(locale_list::numbering_system(
-            self.host,
-            self.budget,
-            self.heap,
-            tag
-        ))
-        .await?;
+        let selected = pin!(locale_list::number(self.host, self.budget, self.heap, tag))
+            .await?
+            .unwrap_or_default();
         let settings = Settings {
             prototype,
             input,
             options: Options {
-                system: nu.unwrap_or_default(),
-                extension: nu.is_some(),
+                locale: selected.locale,
+                system: selected.extension.unwrap_or_default(),
+                extension: selected.extension.is_some(),
                 ..Options::default()
             },
         };
@@ -438,8 +424,18 @@ where
     }
 
     async fn resolved(&mut self, options: Options) -> Result<Value, Fault<H::Error>> {
+        let mut name = [0; Locale::WIDTH];
+        let extension = if options.extension {
+            Some(options.system)
+        } else {
+            None
+        };
+        let locale = options
+            .locale
+            .spell(extension, &mut name)
+            .ok_or(Fault::InvalidState)?;
         let fields = [
-            ("locale", Data::String(options.locale())),
+            ("locale", Data::Units(locale)),
             ("style", Data::String(options.style.name())),
             ("numeric", Data::String(options.numeric.name())),
             ("numberingSystem", Data::String(options.system.name())),
@@ -466,8 +462,9 @@ where
         output: Output,
     ) -> Result<Value, Fault<H::Error>> {
         let mut digits = [0; WIDTH];
-        let relative =
-            Relative::new(amount, unit, options, &mut digits).map_err(|_| Fault::InvalidState)?;
+        let relative = Relative::new(amount, unit, options, &mut digits, |cost| {
+            self.budget.charge(self.host, Resource::Fuel, cost)
+        })?;
         pin!(intl_render::format(
             self.host,
             self.budget,
