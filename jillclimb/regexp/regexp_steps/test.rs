@@ -279,3 +279,71 @@ fn absent_key_is_atomic() {
         assert_eq!(returned(read), Value::Null);
     }
 }
+
+/// Inline text stays temporary. Symbols fail and a nonzero `BigInt` is
+/// formatted only by the protected formatter, also after object coercion.
+#[test]
+fn temporary_text_and_integer_formatter() {
+    let mut r = Realm::new();
+    let before = r.heap.slot_count().unwrap();
+    for raw in [
+        Value::Number(-0.0),
+        Value::Number(12_367.25),
+        Value::Null,
+        Value::Undefined,
+        Value::Boolean(true),
+    ] {
+        let step = r.start(Op::Text(raw));
+        assert!(returned(step).same_value(raw));
+        assert_eq!(r.heap.slot_count().unwrap(), before);
+    }
+    let key = r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap();
+    assert!(matches!(
+        r.start(Op::Text(Value::Symbol(key))),
+        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+    ));
+    let obj = r.object(None);
+    let fun = r.heap.intrinsic(Intrinsic::BigInt).unwrap();
+    r.define(
+        obj,
+        PropertyKey::Symbol(key),
+        Kind::Data {
+            value: Value::Object(fun),
+            writable: true,
+        },
+    );
+    let hint = Value::String(r.heap.intern_str(&Local, &mut r.budget, "string").unwrap());
+    let convert = called(r.start(Op::Text(Value::Object(obj))), fun, obj, &[hint]);
+    let formatter = r.heap.intrinsic(Intrinsic::BigIntToString).unwrap();
+    let raw = Value::BigInt(value::BigIntId::new(17));
+    let direct = r.start(Op::String(raw));
+    let indirect = r.send(convert, raw);
+    let formatted = Value::String(
+        r.heap
+            .intern_str(&Local, &mut r.budget, "9876543210")
+            .unwrap(),
+    );
+    for step in [direct, indirect] {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume: state,
+        } = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, formatter);
+        assert_eq!(receiver, raw);
+        assert!(args.as_ref().is_empty());
+        assert_eq!(returned(r.send(state, formatted)), formatted);
+        let wrong = ready(resume(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            state,
+            Ok(Value::Null),
+        ));
+        assert!(matches!(wrong, Err(Fault::InvalidState)));
+    }
+}

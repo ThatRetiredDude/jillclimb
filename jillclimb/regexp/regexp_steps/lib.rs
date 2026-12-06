@@ -23,6 +23,9 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 #[derive(Clone, Copy, Debug)]
 pub enum Op {
     String(Value),
+    /// Resolve all guest string conversions while leaving inline
+    /// spellings out of the heap until the caller publishes its result.
+    Text(Value),
     Number(Value),
     Flags(ObjectId),
     LastIndex(ObjectId),
@@ -42,7 +45,8 @@ pub struct Resume(After);
 enum After {
     Get(Conversion),
     Flags(regexp_get::Resume),
-    Primitive(Conversion, primitive::Resume),
+    Number(Conversion, primitive::Resume),
+    Text(Conversion, text_primitive::Resume),
     Set,
 }
 
@@ -50,6 +54,7 @@ enum After {
 enum Conversion {
     Raw,
     String,
+    Text,
     Number,
     Length,
 }
@@ -65,12 +70,17 @@ impl Conversion {
     where
         H: HeapHost,
     {
-        let hint = match self {
+        let step = match self {
             Self::Raw => return Ok(CallStep::Complete(BuiltinStep::Return(value))),
-            Self::String => Hint::String,
-            Self::Number | Self::Length => Hint::Number,
+            Self::String | Self::Text => pin!(text_primitive::begin(host, budget, heap, value))
+                .await?
+                .map_resume(|after| Resume(After::Text(self, after))),
+            Self::Number | Self::Length => {
+                pin!(primitive::begin(host, budget, heap, value, Hint::Number))
+                    .await?
+                    .map_resume(|after| Resume(After::Number(self, after)))
+            }
         };
-        let step = pin!(primitive::begin(host, budget, heap, value, hint)).await?;
         pin!(self.finish(host, budget, heap, step)).await
     }
 
@@ -79,15 +89,16 @@ impl Conversion {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        step: CallStep<primitive::Resume>,
+        step: CallStep<Resume>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-            return Ok(step.map_resume(|pending| Resume(After::Primitive(self, pending))));
+            return Ok(step);
         };
         let result = match self {
+            Self::Text => (!matches!(value, Value::Symbol(_))).then_some(value),
             Self::String => pin!(coerce::to_string(host, budget, heap, value))
                 .await?
                 .map(Value::String),
@@ -122,6 +133,9 @@ where
     let (id, name, how) = match op {
         Op::String(value) => {
             return pin!(Conversion::String.begin(host, budget, heap, value)).await;
+        }
+        Op::Text(value) => {
+            return pin!(Conversion::Text.begin(host, budget, heap, value)).await;
         }
         Op::Number(value) => {
             return pin!(Conversion::Number.begin(host, budget, heap, value)).await;
@@ -176,8 +190,16 @@ where
             let step = pin!(regexp_get::resume(host, budget, heap, after, Ok(value))).await?;
             pin!(flags(host, budget, heap, step)).await
         }
-        After::Primitive(how, after) => {
-            let step = pin!(primitive::resume(host, budget, heap, after, Ok(value))).await?;
+        After::Text(how, after) => {
+            let step = pin!(text_primitive::resume(host, budget, heap, after, Ok(value)))
+                .await?
+                .map_resume(|after| Resume(After::Text(how, after)));
+            pin!(how.finish(host, budget, heap, step)).await
+        }
+        After::Number(how, after) => {
+            let step = pin!(primitive::resume(host, budget, heap, after, Ok(value)))
+                .await?
+                .map_resume(|after| Resume(After::Number(how, after)));
             pin!(how.finish(host, budget, heap, step)).await
         }
         After::Set => Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined))),
