@@ -48,7 +48,6 @@ impl Action {
             Instruction::Handler { .. } => Step::Next,
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::RegExp { .. }
-            | Instruction::Arguments { .. }
             | Instruction::CopyDataProperties { .. }
             | Instruction::DefineMethod { .. }
             | Instruction::ForInStart { .. }
@@ -59,6 +58,9 @@ impl Action {
             }
             Instruction::Rest { dst, start } => {
                 return Ok(Self::Heap(HeapAction::Rest(dst, start)));
+            }
+            Instruction::Arguments { dst, mapped } => {
+                return Ok(Self::Heap(HeapAction::Arguments(dst, mapped)));
             }
             Instruction::Argument { dst, index } => {
                 let index = usize::try_from(index).map_err(|_| Fault::Overflow)?;
@@ -212,6 +214,7 @@ pub enum HeapAction {
     NewTarget(Register),
     Closure(Register, FunctionId),
     Rest(Register, u32),
+    Arguments(Register, bool),
     IteratorKey(Register),
     SetPrototype(Value, Value),
     PropertyKey(Register, Value),
@@ -291,6 +294,23 @@ impl HeapAction {
             Self::Rest(dst, start) => {
                 let id = pin!(functions::rest(host, budget, heap, args, start)).await?;
                 Step::Write(dst, Value::Object(id))
+            }
+            Self::Arguments(dst, mapped) => {
+                if bindings.scope != context.base {
+                    return Err(Fault::InvalidState);
+                }
+                let function = context.function.ok_or(Fault::InvalidState)?;
+                let callee = context.callee.ok_or(Fault::InvalidState)?;
+                let object = pin!(arguments::create(
+                    &mut bindings,
+                    program,
+                    function,
+                    callee,
+                    args,
+                    mapped,
+                ))
+                .await?;
+                Step::Write(dst, Value::Object(object))
             }
             Self::IteratorKey(dst) => Step::Write(
                 dst,
