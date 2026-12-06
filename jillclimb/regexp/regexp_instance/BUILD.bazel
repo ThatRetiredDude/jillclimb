@@ -5,7 +5,6 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
-        "//jillclimb/access",
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/heap",
@@ -16,6 +15,7 @@ interpreter_library(
         "//jillclimb/regexp",
         "//jillclimb/regexp/regexp_get",
         "//jillclimb/regexp/regexp_host",
+        "//jillclimb/regexp/regexp_steps",
         "//jillclimb/to_object",
         "//jillclimb/value",
     ],

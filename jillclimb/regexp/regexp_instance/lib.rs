@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::{Text, to_boolean};
 use heap::{Heap, HeapHost, ObjectKind};
@@ -10,8 +12,9 @@ use length::Length;
 use policy::{Budget, Fault, Host, Reservation, Resource};
 use property::{Descriptor, Kind};
 use regexp::{Error, Flags, Pattern};
-use regexp_get::data;
+use regexp_get::{data, immediate};
 use regexp_host::{PatternHost, PatternSlot};
+use regexp_steps::Op;
 use to_object::get_prototype_from_constructor;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -437,39 +440,18 @@ pub async fn reset<H>(
 where
     H: HeapHost,
 {
-    let name = LAST_INDEX.map(u16::from);
-    let key = if let Some(key) = heap.find(host, budget, &name)? {
-        key
-    } else {
-        if !heap.extensible(id)? {
-            return Ok(false);
-        }
-        heap.reserve(host, budget, 2, name.len()).await?;
-        heap.intern(host, budget, &name)?
-    };
-    let key = PropertyKey::String(key);
-    let action = access::prepare_set(
+    let step = pin!(regexp_steps::begin(
         host,
         budget,
         heap,
-        id,
-        key,
-        Value::Number(0.0),
-        Value::Object(id),
-    )?;
-    match action {
-        access::Set::Reject => Ok(false),
-        // TODO(anp) invoke guest setters through the VM.
-        access::Set::Setter(_) => Err(Fault::Unsupported),
-        access::Set::Define {
-            object,
-            descriptor,
-            create,
-        } => {
-            if create {
-                heap.reserve(host, budget, 1, 0).await?;
-            }
-            heap.define(host, budget, object, key, descriptor)
+        Op::SetIndex(id, Value::Number(0.0))
+    ))
+    .await?;
+    match immediate(step)? {
+        BuiltinStep::Return(Value::Undefined) => Ok(true),
+        BuiltinStep::Error(ErrorKind::Type) => Ok(false),
+        BuiltinStep::Return(_) | BuiltinStep::Error(_) | BuiltinStep::Throw(_) => {
+            Err(Fault::InvalidState)
         }
     }
 }
