@@ -1,31 +1,107 @@
+//! Compile once and asynchronously execute verified instructions in isolated realms.
 #![no_std]
 #![forbid(unsafe_code)]
 
 use core::error::Error;
-use core::future::Future;
+use core::fmt;
 
-/// The host chooses how to store each kind of guest data.
-/// Failed or cancelled requests must release any partial reservation.
-pub trait Runtime {
-    type BytecodeBuffer: AsRef<[u8]> + AsMut<[u8]>;
-    type JsObject;
-    type AllocationError: Error;
+use parser::ParseError;
+use policy::Budget;
 
-    /// Provide exclusive storage for at least `bytes` of encoded instructions.
-    /// Both slice views must expose the same storage. A cached program can
-    /// outlive the realm that requested the buffer.
-    fn bytecode_buffer(
-        &self,
-        bytes: usize,
-    ) -> impl Future<Output = Result<Self::BytecodeBuffer, Self::AllocationError>>;
+pub use bytecode::{CodeHost, CompileOptions, Goal, Program};
+pub use lower::{LowerFrame, LowerHost};
+pub use parser::{Kind, Node, ParseFrame, ParseHost, Tree};
+pub use policy::{Fault, Host, Limit, Policy, Resource};
+pub use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
+pub use vm::{ExecutionError, Lock, Realm, Runtime};
 
-    /// Reserve a fresh object slot and return its host-defined handle.
-    /// The host must not reuse a slot while its handle is live.
-    fn allocate_js_object(
-        &self,
-    ) -> impl Future<Output = Result<Self::JsObject, Self::AllocationError>>;
+#[derive(Debug)]
+pub enum CompileError<E> {
+    /// UTF-8 byte offset of a syntax or early error.
+    Syntax {
+        offset: usize,
+    },
+    Fault(Fault<E>),
 }
 
-pub const fn run(_runtime: &impl Runtime, _input: &[u8]) -> &'static str {
-    "hello world"
+impl<E> From<Fault<E>> for CompileError<E> {
+    fn from(error: Fault<E>) -> Self {
+        Self::Fault(error)
+    }
+}
+
+impl<E> From<ParseError<E>> for CompileError<E> {
+    fn from(error: ParseError<E>) -> Self {
+        match error {
+            ParseError::Syntax(offset) => Self::Syntax { offset },
+            ParseError::Fault(error) => Self::Fault(error),
+        }
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for CompileError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax { offset } => write!(f, "JavaScript syntax error at byte {offset}"),
+            Self::Fault(error) => error.fmt(f),
+        }
+    }
+}
+
+impl<E: Error + 'static> Error for CompileError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fault(error) => Some(error),
+            Self::Syntax { .. } => None,
+        }
+    }
+}
+
+/// Compile under fresh per-compilation limits. The result owns its storage
+/// and does not borrow the source, host, or compilation budget.
+pub async fn compile<H>(
+    host: &H,
+    source: &str,
+    options: CompileOptions,
+    policy: &Policy,
+) -> Result<Program<H::BytecodeBuffer>, CompileError<H::Error>>
+where
+    H: ParseHost + LowerHost,
+{
+    let mut budget = Budget::new(policy);
+    let tree = parser::parse(
+        host,
+        &mut budget,
+        source,
+        options.goal == Goal::Module,
+        options.strict,
+    )
+    .await?;
+    let nodes = tree.nodes().ok_or(Fault::Capacity)?;
+    let program = lower::lower(host, &mut budget, source, options, nodes).await?;
+    budget.check(host)?;
+    Ok(program)
+}
+
+/// Parse and check early errors for tools that inspect syntax without execution.
+pub async fn parse<H>(
+    host: &H,
+    source: &str,
+    options: CompileOptions,
+    policy: &Policy,
+) -> Result<Tree<H::ParseNodes>, CompileError<H::Error>>
+where
+    H: ParseHost,
+{
+    let mut budget = Budget::new(policy);
+    let tree = parser::parse(
+        host,
+        &mut budget,
+        source,
+        options.goal == Goal::Module,
+        options.strict,
+    )
+    .await?;
+    budget.check(host)?;
+    Ok(tree)
 }

@@ -1,0 +1,90 @@
+//! An isolated embedding with fallible storage and no external services.
+#![forbid(unsafe_code)]
+
+use std::cell::Cell;
+use std::collections::TryReserveError;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use jillclimb::{
+    CodeHost, Host, LowerFrame, LowerHost, Node, ParseFrame, ParseHost, Runtime, Value,
+};
+
+/// A host for bounded, deterministic tests. Its storage requests complete
+/// immediately and each allocation is owned exclusively by the interpreter.
+pub struct Local;
+
+impl Host for Local {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+impl ParseHost for Local {
+    type ParseNodes = Vec<Node>;
+    type ParseFrames = Vec<ParseFrame>;
+
+    async fn parse_nodes(&self, slots: usize) -> Result<Self::ParseNodes, Self::Error> {
+        storage(slots)
+    }
+
+    async fn parse_frames(&self, slots: usize) -> Result<Self::ParseFrames, Self::Error> {
+        storage(slots)
+    }
+}
+
+impl LowerHost for Local {
+    type LowerFrames = Vec<LowerFrame>;
+
+    async fn lower_frames(&self, slots: usize) -> Result<Self::LowerFrames, Self::Error> {
+        storage(slots)
+    }
+}
+
+impl CodeHost for Local {
+    type BytecodeBuffer = Vec<u8>;
+
+    async fn bytecode_buffer(&self, bytes: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
+        storage(bytes)
+    }
+}
+
+impl Runtime for Local {
+    type Lock<T> = Cell<Option<T>>;
+    type Registers = Vec<Value>;
+
+    async fn registers(&self, slots: usize) -> Result<Self::Registers, Self::Error> {
+        storage(slots)
+    }
+}
+
+/// Drive a computation whose host services promise immediate completion.
+///
+/// # Panics
+/// Panics if the immediate-completion contract is violated.
+pub fn run<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    let mut future = pin!(future);
+    match future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("unexpected suspension with local host"),
+    }
+}
+
+fn storage<T>(length: usize) -> Result<Vec<T>, TryReserveError>
+where
+    T: Default,
+{
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(length)?;
+    slots.resize_with(length, T::default);
+    Ok(slots)
+}

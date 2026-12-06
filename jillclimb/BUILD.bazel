@@ -4,4 +4,12 @@ interpreter_library(
     name = "jillclimb",
     src = "lib.rs",
     visibility = ["//visibility:public"],
+    deps = [
+        "//jillclimb/bytecode",
+        "//jillclimb/lower",
+        "//jillclimb/parser",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+        "//jillclimb/vm",
+    ],
 )

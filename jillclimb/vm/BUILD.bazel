@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "vm",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bytecode",
+        "//jillclimb/operators",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
