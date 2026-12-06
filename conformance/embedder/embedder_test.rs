@@ -30,6 +30,12 @@ fn request(mode: &str, source: &str) -> String {
 }
 
 fn request_parts(mode: &str, parts: &[&str]) -> String {
+    let output = send(&frame(mode, parts));
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn frame(mode: &str, parts: &[&str]) -> Vec<u8> {
     let mut payload = mode.as_bytes().to_vec();
     for part in parts {
         write!(payload, " {}", part.len()).unwrap();
@@ -40,9 +46,7 @@ fn request_parts(mode: &str, parts: &[&str]) -> String {
     }
     let mut bytes = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
     bytes.extend_from_slice(&payload);
-    let output = send(&bytes);
-    assert!(output.status.success());
-    String::from_utf8(output.stdout).unwrap()
+    bytes
 }
 
 /// The standalone host prints the result of executing verified bytecode.
@@ -79,6 +83,23 @@ fn test_phases() {
     assert_eq!(context("script", "1;", "throw 2;"), "unsupported\n");
     assert_ne!(context("script", "throw 1;", "2;"), "ok\n");
     assert_ne!(context("async-script", "1;", "2;"), "ok\n");
+}
+
+/// Reused helper code must execute in each fresh global environment.
+/// A changed script under the same filename must never use the old code.
+#[test]
+fn helper_identity() {
+    let subject = "if (x !== 1) throw 1; x = 9;";
+    let mut requests = Vec::new();
+    for helper in ["let x = 1;", "let x = 1;", "throw 2;", "let x = 1;"] {
+        requests.extend(frame(
+            "script",
+            &[subject, "a.js", "default", "harness/helper.js", helper],
+        ));
+    }
+    let output = send(&requests);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"ok\nok\nunsupported\nok\n");
 }
 
 /// Precedence, operators, literal values and child order are observable.

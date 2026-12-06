@@ -7,9 +7,53 @@ use std::io::{self, BufRead, Read, Write};
 
 use host::{Local, run};
 use jillclimb::{
-    CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Policy, Pristine, Realm,
-    Value, compile, parse,
+    CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, Policy, Pristine,
+    Program, Realm, Resource, Value, compile, parse,
 };
+
+/// Keep only verified code. Every helper still executes in the new realm.
+/// Helper options and compilation policy are fixed throughout a suite.
+struct Helpers {
+    programs: Vec<Program<Vec<u8>>>,
+    remaining: usize,
+}
+
+impl Helpers {
+    fn new(policy: &Policy) -> Self {
+        Self {
+            programs: Vec::new(),
+            remaining: match policy.limit(Resource::MemoryBytes) {
+                Limit::Finite(bytes) => bytes,
+                Limit::Unlimited => usize::MAX,
+            },
+        }
+    }
+
+    fn execute(&mut self, realm: &Realm<'_, Local>, source: &str, policy: &Policy) -> Reply {
+        for program in &self.programs {
+            if program.source_bytes() == Some(source.as_bytes()) {
+                return Reply::execution(realm, run(realm.execute(program)));
+            }
+        }
+        let program = match run(compile(&Local, source, CompileOptions::default(), policy)) {
+            Ok(program) => program,
+            Err(error) => return Reply::compilation(error),
+        };
+        let result = Reply::execution(realm, run(realm.execute(&program)));
+        if let Some(remaining) = self
+            .remaining
+            .checked_sub(program.byte_len())
+            .and_then(|bytes| bytes.checked_sub(size_of_val(&program)))
+        {
+            if let Err(error) = self.programs.try_reserve(1) {
+                return Reply::Terminal(Fault::Host(error));
+            }
+            self.programs.push(program);
+            self.remaining = remaining;
+        }
+        result
+    }
+}
 
 enum Reply {
     Greeting,
@@ -140,6 +184,7 @@ fn main() -> io::Result<()> {
 fn run_cases() -> io::Result<()> {
     let policy = Policy::default();
     let template = run(Pristine::new(&Local, &policy)).map_err(io::Error::other)?;
+    let mut helpers = Helpers::new(&policy);
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut payload = Vec::new();
@@ -157,7 +202,7 @@ fn run_cases() -> io::Result<()> {
         input.read_exact(&mut payload)?;
         ordinal += 1;
         let realm = Realm::from_template(&Local, &policy, &template);
-        let reply = request(&payload, &realm, &policy)?;
+        let reply = request(&payload, &realm, &policy, &mut helpers)?;
         if let Reply::Terminal(error) = &reply {
             eprintln!("request {ordinal}: {error}");
         }
@@ -169,7 +214,12 @@ fn run_cases() -> io::Result<()> {
 
 /// The harness sends a mode followed by decimal byte counts, LF and the
 /// concatenated parts. Source bytes can contain LF or invalid UTF-8.
-fn request(payload: &[u8], realm: &Realm<'_, Local>, policy: &Policy) -> io::Result<Reply> {
+fn request(
+    payload: &[u8],
+    realm: &Realm<'_, Local>,
+    policy: &Policy,
+    helpers: &mut Helpers,
+) -> io::Result<Reply> {
     let mut lines = payload.splitn(2, |byte| *byte == b'\n');
     let header = lines.next().ok_or_else(invalid)?;
     let body = lines.next().ok_or_else(invalid)?;
@@ -200,7 +250,7 @@ fn request(payload: &[u8], realm: &Realm<'_, Local>, policy: &Policy) -> io::Res
                 return Err(invalid());
             }
             let source = str::from_utf8(code).map_err(|_| invalid())?;
-            test262(realm, policy, source, mode, parts)
+            test262(realm, policy, source, mode, parts, helpers)
         }
         _ => Err(invalid()),
     }
@@ -212,6 +262,7 @@ fn test262(
     source: &str,
     mode: &str,
     mut parts: Parts<'_>,
+    helpers: &mut Helpers,
 ) -> io::Result<Reply> {
     let can_block = parts.next()?.ok_or_else(invalid)?;
     if !matches!(can_block, b"default" | b"true" | b"false") {
@@ -247,7 +298,7 @@ fn test262(
     while let Some((path, bytes)) = files.file()? {
         if path.starts_with("harness/") {
             let helper = str::from_utf8(bytes).map_err(|_| invalid())?;
-            match script(realm, policy, helper) {
+            match helpers.execute(realm, helper, policy) {
                 Reply::Ok => {}
                 terminal @ Reply::Terminal(_) => return Ok(terminal),
                 _ => return Ok(Reply::Unsupported),
