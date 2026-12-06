@@ -7,6 +7,7 @@ use core::cmp::Ordering;
 use core::pin::pin;
 
 use array_copy::{Mode, Range};
+use array_write::Action;
 use binary::to_integer_saturating;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
@@ -30,7 +31,7 @@ enum Phase {
     Bound(Bounds, primitive::Resume),
     Species(Plan, array_species::Resume),
     Copy(Edit, array_copy::Resume),
-    Setter(Edit),
+    Write(Edit, array_write::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -167,12 +168,8 @@ impl Bounds {
             let Ok(count) = u32::try_from(count.get()) else {
                 return Ok(Step::Complete(BuiltinStep::Error(ErrorKind::Range)));
             };
-            pin!(heap.reserve(host, budget, 2, 0)).await?;
-            let mut batch = heap.batch();
             let (source, result) =
-                array_species::boxed_in(host, budget, &mut batch, receiver, count)?;
-            budget.check(host)?;
-            batch.commit();
+                pin!(array_species::boxed(host, budget, heap, receiver, count)).await?;
             (
                 source,
                 CallStep::Complete(BuiltinStep::Return(Value::Object(result))),
@@ -284,7 +281,7 @@ impl Edit {
                         self.next = Task::Done;
                         (self.result, Mode::Dense)
                     } else {
-                        self.next = Task::Trim;
+                        self.next = Task::Trim(length);
                         let mode = match to.cmp(&from) {
                             Ordering::Less => Mode::MoveForward,
                             Ordering::Greater => Mode::MoveBackward,
@@ -301,13 +298,25 @@ impl Edit {
                         mode,
                     }
                 }
-                Task::Trim => {
-                    for index in (updated.get()..length).rev() {
-                        if !array_write::delete(host, budget, heap, source, index)? {
-                            return Ok(TYPE_ERROR);
-                        }
+                Task::Trim(end) => {
+                    if end <= updated.get() {
+                        self.next = Task::Insert(0);
+                        continue;
                     }
-                    self.next = Task::Insert(0);
+                    let index = end.checked_sub(1).ok_or(Fault::InvalidState)?;
+                    self.next = Task::Trim(index);
+                    let write = pin!(array_write::begin(
+                        host,
+                        budget,
+                        heap,
+                        source,
+                        index,
+                        Action::Delete
+                    ))
+                    .await?;
+                    if let Some(step) = write {
+                        return Ok(step.map_resume(|r| Resume(Phase::Write(self, r))));
+                    }
                     continue;
                 }
                 Task::Insert(index) => {
@@ -317,25 +326,15 @@ impl Edit {
                     };
                     let to = start.checked_add(index).ok_or(Fault::Overflow)?;
                     self.next = Task::Insert(index.checked_add(1).ok_or(Fault::Overflow)?);
-                    if copy {
-                        if !pin!(array_write::define(
-                            host,
-                            budget,
-                            heap,
-                            self.result,
-                            to,
-                            value
-                        ))
-                        .await?
-                        {
-                            return Ok(TYPE_ERROR);
-                        }
+                    let (target, action) = if copy {
+                        (self.result, Action::Define(value))
                     } else {
-                        let write =
-                            pin!(array_write::set(host, budget, heap, source, to, value)).await?;
-                        if let Some(step) = write.step(source, value, Resume(Phase::Setter(self))) {
-                            return Ok(step);
-                        }
+                        (source, Action::Set(value))
+                    };
+                    let write =
+                        pin!(array_write::begin(host, budget, heap, target, to, action)).await?;
+                    if let Some(step) = write {
+                        return Ok(step.map_resume(|r| Resume(Phase::Write(self, r))));
                     }
                     continue;
                 }
@@ -347,14 +346,10 @@ impl Edit {
                         self.next = Task::Done;
                         (source, updated)
                     };
-                    let write =
-                        pin!(array_write::set_length(host, budget, heap, target, len)).await?;
-                    if let Some(step) = write.step(
-                        target,
-                        Value::Number(len.number()),
-                        Resume(Phase::Setter(self)),
-                    ) {
-                        return Ok(step);
+                    if let Some(step) =
+                        pin!(array_write::length(host, budget, heap, target, len)).await?
+                    {
+                        return Ok(step.map_resume(|r| Resume(Phase::Write(self, r))));
                     }
                     continue;
                 }
@@ -376,7 +371,7 @@ enum Task {
     First,
     ResultLength,
     Tail,
-    Trim,
+    Trim(usize),
     Insert(usize),
     SourceLength,
     Done,
@@ -437,7 +432,12 @@ where
             }
             edit
         }
-        Phase::Setter(edit) => edit,
+        Phase::Write(edit, next) => {
+            if !next.accepted(value)? {
+                return Ok(TYPE_ERROR);
+            }
+            edit
+        }
     };
     pin!(edit.run(host, budget, heap, call)).await
 }

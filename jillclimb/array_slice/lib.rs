@@ -10,6 +10,7 @@ use binary::to_integer_saturating;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use length::Length;
+use object_receiver::Receiver;
 use policy::{Budget, Fault};
 use primitive::Hint;
 use value::{ObjectId, Value};
@@ -23,16 +24,16 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Length(ObjectId, array_length::Resume),
+    Length(Value, array_length::Resume),
     Bound(Bounds, primitive::Resume),
     Species(Slice, array_species::Resume),
     Copy(array_copy::Resume),
-    Setter(ObjectId),
+    Setter(ObjectId, array_write::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Bounds {
-    source: ObjectId,
+    receiver: Value,
     length: Length,
     start: Option<usize>,
 }
@@ -68,19 +69,41 @@ impl Bounds {
             step = pin!(primitive::begin(host, budget, heap, end, Hint::Number)).await?;
         };
         let count = Length::new(end.saturating_sub(start)).ok_or(Fault::Overflow)?;
+        let (source, step) = if let Value::Object(source) = self.receiver {
+            let step = pin!(array_species::begin(
+                host,
+                budget,
+                heap,
+                source,
+                count.get()
+            ))
+            .await?;
+            (source, step)
+        } else if count.get() == 0 {
+            let result = pin!(array_species::array_create(host, budget, heap, 0, None)).await?;
+            return Ok(Step::Complete(result));
+        } else {
+            let Ok(length) = u32::try_from(count.get()) else {
+                return Ok(Step::Complete(BuiltinStep::Error(ErrorKind::Range)));
+            };
+            let (source, target) = pin!(array_species::boxed(
+                host,
+                budget,
+                heap,
+                self.receiver,
+                length
+            ))
+            .await?;
+            (
+                source,
+                CallStep::Complete(BuiltinStep::Return(Value::Object(target))),
+            )
+        };
         let slice = Slice {
-            source: self.source,
+            source,
             start,
             count,
         };
-        let step = pin!(array_species::begin(
-            host,
-            budget,
-            heap,
-            self.source,
-            count.get()
-        ))
-        .await?;
         pin!(slice.constructed(host, budget, heap, step)).await
     }
 }
@@ -137,13 +160,8 @@ where
     }
     let target = range.target;
     let count = Length::new(range.count).ok_or(Fault::InvalidState)?;
-    let write = pin!(array_write::set_length(host, budget, heap, target, count)).await?;
-    if let Some(step) = write.step(
-        target,
-        Value::Number(count.number()),
-        Resume(Phase::Setter(target)),
-    ) {
-        return Ok(step);
+    if let Some(step) = pin!(array_write::length(host, budget, heap, target, count)).await? {
+        return Ok(step.map_resume(|r| Resume(Phase::Setter(target, r))));
     }
     Ok(Step::Complete(BuiltinStep::Return(Value::Object(target))))
 }
@@ -157,11 +175,11 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    let Some(object) = pin!(to_object::to_object(host, budget, heap, call.receiver)).await? else {
+    let Some(mut receiver) = Receiver::new(call.receiver) else {
         return Ok(TYPE_ERROR);
     };
-    let step = pin!(array_length::begin(host, budget, heap, object)).await?;
-    pin!(bounds(host, budget, heap, object, call, step)).await
+    let step = pin!(array_length::of(host, budget, heap, &mut receiver)).await?;
+    pin!(bounds(host, budget, heap, receiver.value(), call, step)).await
 }
 
 pub async fn resume<H>(
@@ -192,7 +210,12 @@ where
             let pending = pin!(copy.resume(host, budget, heap, value)).await?;
             pin!(copied(host, budget, heap, copy.range(), pending)).await
         }
-        Phase::Setter(target) => Ok(Step::Complete(BuiltinStep::Return(Value::Object(target)))),
+        Phase::Setter(target, write) => {
+            if !write.accepted(value)? {
+                return Ok(TYPE_ERROR);
+            }
+            Ok(Step::Complete(BuiltinStep::Return(Value::Object(target))))
+        }
     }
 }
 
@@ -200,7 +223,7 @@ async fn bounds<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    source: ObjectId,
+    receiver: Value,
     call: Call<'_>,
     step: array_length::Step,
 ) -> Result<Step, Fault<H::Error>>
@@ -210,11 +233,11 @@ where
     let length = match step {
         array_length::Step::Length(n) => n,
         array_length::Step::Invoke(next) => {
-            return Ok(next.map_resume(|r| Resume(Phase::Length(source, r))));
+            return Ok(next.map_resume(|r| Resume(Phase::Length(receiver, r))));
         }
     };
     let bounds = Bounds {
-        source,
+        receiver,
         length,
         start: None,
     };

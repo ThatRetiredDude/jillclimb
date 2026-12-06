@@ -5,10 +5,10 @@
 
 use core::pin::pin;
 
-use access::Get;
 use array_copy::{Mode, Range};
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{Heap, HeapHost, ObjectKind};
+use array_write::Action;
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use heap::{Heap, HeapHost};
 use intrinsic::WellKnownSymbol;
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -27,7 +27,8 @@ enum Phase {
     Spread(Target, ObjectId),
     Length(Target, ObjectId, array_length::Resume),
     Copy(Target, array_copy::Resume),
-    Setter(ObjectId),
+    Append(Target, array_write::Resume),
+    Setter(ObjectId, array_write::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,15 +39,6 @@ struct Target {
 }
 
 impl Target {
-    const fn getter(self, source: ObjectId, callee: ObjectId) -> Step {
-        Step::Call {
-            callee,
-            receiver: Value::Object(source),
-            args: Arguments::None,
-            resume: Resume(Phase::Spread(self, source)),
-        }
-    }
-
     async fn run<H>(
         mut self,
         host: &H,
@@ -68,14 +60,22 @@ impl Target {
                     self.argument = self.argument.checked_add(1).ok_or(Fault::Overflow)?;
                     Item::Check(value)
                 }
-                Item::Check(Value::Object(source)) => match flag(host, budget, heap, source)? {
-                    Get::Value(flag) => Item::Spread(source, flag),
-                    Get::Getter(callee) => return Ok(self.getter(source, callee)),
-                },
+                Item::Check(Value::Object(source)) => {
+                    let step = flag(host, budget, heap, source)?;
+                    let CallStep::Complete(BuiltinStep::Return(flag)) = step else {
+                        return Ok(step.map_resume(|()| Resume(Phase::Spread(self, source))));
+                    };
+                    Item::Spread(source, flag)
+                }
                 Item::Check(value) => Item::Append(value),
                 Item::Spread(source, flag) => {
                     let spread = if matches!(flag, Value::Undefined) {
-                        matches!(heap.kind(source)?, ObjectKind::Array { .. })
+                        let Some(spread) =
+                            array_like::is_array(host, budget, heap, Value::Object(source))?
+                        else {
+                            return Ok(TYPE_ERROR);
+                        };
+                        spread
                     } else {
                         coerce::to_boolean(heap, flag)?
                     };
@@ -112,39 +112,30 @@ impl Target {
                     Item::Next
                 }
                 Item::Append(value) => {
-                    if self.index >= Length::MAX.get()
-                        || !pin!(array_write::define(
-                            host,
-                            budget,
-                            heap,
-                            self.object,
-                            self.index,
-                            value
-                        ))
-                        .await?
-                    {
+                    if self.index >= Length::MAX.get() {
                         return Ok(TYPE_ERROR);
                     }
+                    let write = pin!(array_write::begin(
+                        host,
+                        budget,
+                        heap,
+                        self.object,
+                        self.index,
+                        Action::Define(value)
+                    ))
+                    .await?;
                     self.index = self.index.checked_add(1).ok_or(Fault::Overflow)?;
+                    if let Some(step) = write {
+                        return Ok(step.map_resume(|r| Resume(Phase::Append(self, r))));
+                    }
                     Item::Next
                 }
             }
         }
         let length = Length::new(self.index).ok_or(Fault::InvalidState)?;
-        let write = pin!(array_write::set_length(
-            host,
-            budget,
-            heap,
-            self.object,
-            length
-        ))
-        .await?;
-        if let Some(step) = write.step(
-            self.object,
-            Value::Number(length.number()),
-            Resume(Phase::Setter(self.object)),
-        ) {
-            return Ok(step);
+        let write = pin!(array_write::length(host, budget, heap, self.object, length)).await?;
+        if let Some(step) = write {
+            return Ok(step.map_resume(|r| Resume(Phase::Setter(self.object, r))));
         }
         Ok(Step::Complete(BuiltinStep::Return(Value::Object(
             self.object,
@@ -184,12 +175,12 @@ fn flag<H>(
     budget: &mut Budget,
     heap: &Heap<H>,
     source: ObjectId,
-) -> Result<Get, Fault<H::Error>>
+) -> Result<CallStep<()>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::IsConcatSpreadable)?);
-    access::get(host, budget, heap, source, key)
+    proxy_trap::read_key(host, budget, heap, source, key, Value::Object(source))
 }
 
 /// The receiver, unlike primitive arguments, is boxed. Until a getter
@@ -213,18 +204,20 @@ where
         index: 0,
         argument: 0,
     };
-    let item = match flag(host, budget, &batch, source)? {
-        Get::Getter(callee) => {
+    let step = flag(host, budget, &batch, source)?;
+    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+        if !matches!(step, CallStep::Complete(_)) {
             budget.check(host)?;
             batch.commit();
-            return Ok(target.getter(source, callee));
         }
-        Get::Value(flag) if coerce::to_boolean(&batch, flag)? => Item::Spread(source, flag),
-        Get::Value(_) => {
-            array_like::create_index(host, budget, &mut batch, object, 0, Value::Object(source))?;
-            target.index = 1;
-            Item::Next
-        }
+        return Ok(step.map_resume(|()| Resume(Phase::Spread(target, source))));
+    };
+    let item = if coerce::to_boolean(&batch, value)? {
+        Item::Spread(source, value)
+    } else {
+        array_like::create_index(host, budget, &mut batch, object, 0, Value::Object(source))?;
+        target.index = 1;
+        Item::Next
     };
     budget.check(host)?;
     batch.commit();
@@ -261,7 +254,16 @@ where
             }
             (target, Item::Next)
         }
-        Phase::Setter(target) => {
+        Phase::Append(target, write) => {
+            if !write.accepted(value)? {
+                return Ok(TYPE_ERROR);
+            }
+            (target, Item::Next)
+        }
+        Phase::Setter(target, write) => {
+            if !write.accepted(value)? {
+                return Ok(TYPE_ERROR);
+            }
             return Ok(Step::Complete(BuiltinStep::Return(Value::Object(target))));
         }
     };

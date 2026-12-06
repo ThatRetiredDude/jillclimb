@@ -54,6 +54,25 @@ where
     Ok(BuiltinStep::Return(Value::Object(array)))
 }
 
+/// Publish a primitive receiver and its intrinsic result together.
+pub async fn boxed<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    value: Value,
+    length: u32,
+) -> Result<(ObjectId, ObjectId), Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    pin!(heap.reserve(host, budget, 2, 0)).await?;
+    let mut batch = heap.batch();
+    let pair = boxed_in(host, budget, &mut batch, value, length)?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(pair)
+}
+
 /// A primitive receiver cannot select a species. Stage its wrapper and
 /// intrinsic result in two slots of the caller's unpublished batch.
 pub fn boxed_in<H>(

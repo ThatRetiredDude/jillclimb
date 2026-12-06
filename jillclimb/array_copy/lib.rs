@@ -4,6 +4,7 @@
 
 use core::pin::pin;
 
+use array_write::Action;
 use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use length::Length;
@@ -39,12 +40,7 @@ impl Range {
                 return Err(Fault::InvalidState);
             }
         }
-        let cursor = Resume {
-            range: self,
-            index: 0,
-            read: None,
-        };
-        pin!(cursor.run(host, budget, heap, None)).await
+        pin!(self.run(host, budget, heap, 0, None)).await
     }
 
     fn indices(self, index: usize) -> Option<(usize, usize)> {
@@ -62,6 +58,80 @@ impl Range {
         };
         Some((self.from.checked_add(read)?, self.to.checked_add(write)?))
     }
+
+    async fn run<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        mut index: usize,
+        mut returned: Option<(array_read::Resume, Value)>,
+    ) -> Result<Option<CallStep<Resume>>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        while index < self.count {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let (from, to) = self.indices(index).ok_or(Fault::Overflow)?;
+            let step = if let Some((next, value)) = returned.take() {
+                pin!(next.resume(host, budget, heap, self.source, from, value)).await?
+            } else {
+                let mode = match self.mode {
+                    Mode::Dense | Mode::DenseReverse => array_read::Mode::Dense,
+                    Mode::Sparse | Mode::MoveForward | Mode::MoveBackward => {
+                        array_read::Mode::Sparse
+                    }
+                };
+                pin!(array_read::begin(
+                    host,
+                    budget,
+                    heap,
+                    self.source,
+                    from,
+                    mode
+                ))
+                .await?
+            };
+            let value = match step {
+                array_read::Step::Absent => None,
+                array_read::Step::Value(value) => Some(value),
+                array_read::Step::Invoke(step) => {
+                    return Ok(Some(step.map_resume(|r| Resume {
+                        range: self,
+                        index,
+                        request: Request::Read(r),
+                    })));
+                }
+            };
+            index = index.checked_add(1).ok_or(Fault::Overflow)?;
+            let action = match (self.mode, value) {
+                (Mode::MoveForward | Mode::MoveBackward, Some(value)) => Action::Set(value),
+                (Mode::MoveForward | Mode::MoveBackward, None) => Action::Delete,
+                (Mode::Sparse, None) => continue,
+                (Mode::Sparse | Mode::Dense | Mode::DenseReverse, Some(value)) => {
+                    Action::Define(value)
+                }
+                (Mode::Dense | Mode::DenseReverse, None) => return Err(Fault::InvalidState),
+            };
+            if let Some(step) = pin!(array_write::begin(
+                host,
+                budget,
+                heap,
+                self.target,
+                to,
+                action
+            ))
+            .await?
+            {
+                return Ok(Some(step.map_resume(|r| Resume {
+                    range: self,
+                    index,
+                    request: Request::Write(r),
+                })));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Copies create own data properties. Moves apply strict Set or Delete.
@@ -77,12 +147,13 @@ pub enum Mode {
     MoveBackward,
 }
 
-/// A getter resumes at its original index. A setter resumes at the next.
+/// Reads resume at their original index. After a successful write the next
+/// iteration reads the live source again.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     range: Range,
     index: usize,
-    read: Option<array_read::Resume>,
+    request: Request,
 }
 
 impl Resume {
@@ -102,95 +173,23 @@ impl Resume {
     {
         budget.check(host)?;
         heap.check_value(value)?;
-        let returned = self.read.map(|r| (r, value));
-        pin!(self.run(host, budget, heap, returned)).await
-    }
-
-    async fn run<H>(
-        mut self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        mut returned: Option<(array_read::Resume, Value)>,
-    ) -> Result<Option<CallStep<Self>>, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let range = self.range;
-        while self.index < range.count {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let (from, to) = range.indices(self.index).ok_or(Fault::Overflow)?;
-            let step = if let Some((next, value)) = returned.take() {
-                pin!(next.resume(host, budget, heap, range.source, from, value)).await?
-            } else {
-                let mode = match range.mode {
-                    Mode::Dense | Mode::DenseReverse => array_read::Mode::Dense,
-                    Mode::Sparse | Mode::MoveForward | Mode::MoveBackward => {
-                        array_read::Mode::Sparse
-                    }
-                };
-                pin!(array_read::begin(
-                    host,
-                    budget,
-                    heap,
-                    range.source,
-                    from,
-                    mode
-                ))
-                .await?
-            };
-            let value = match step {
-                array_read::Step::Absent => None,
-                array_read::Step::Value(value) => Some(value),
-                array_read::Step::Invoke(step) => {
-                    return Ok(Some(step.map_resume(|r| Self {
-                        read: Some(r),
-                        ..self
-                    })));
+        let returned = match self.request {
+            Request::Read(read) => Some((read, value)),
+            Request::Write(write) => {
+                if !write.accepted(value)? {
+                    return Ok(Some(CallStep::Complete(BuiltinStep::Error(
+                        ErrorKind::Type,
+                    ))));
                 }
-            };
-            self.index = self.index.checked_add(1).ok_or(Fault::Overflow)?;
-            let ok = match range.mode {
-                Mode::MoveForward | Mode::MoveBackward => {
-                    if let Some(value) = value {
-                        let result = pin!(array_write::set(
-                            host,
-                            budget,
-                            heap,
-                            range.target,
-                            to,
-                            value
-                        ))
-                        .await?;
-                        self.read = None;
-                        if let Some(step) = result.step(range.target, value, self) {
-                            return Ok(Some(step));
-                        }
-                        true
-                    } else {
-                        array_write::delete(host, budget, heap, range.target, to)?
-                    }
-                }
-                Mode::Sparse if value.is_none() => true,
-                Mode::Sparse | Mode::Dense | Mode::DenseReverse => {
-                    let value = value.unwrap_or(Value::Undefined);
-                    pin!(array_write::define(
-                        host,
-                        budget,
-                        heap,
-                        range.target,
-                        to,
-                        value
-                    ))
-                    .await?
-                }
-            };
-            if !ok {
-                return Ok(Some(CallStep::Complete(BuiltinStep::Error(
-                    ErrorKind::Type,
-                ))));
+                None
             }
-        }
-        Ok(None)
+        };
+        pin!(self.range.run(host, budget, heap, self.index, returned)).await
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Request {
+    Read(array_read::Resume),
+    Write(array_write::Resume),
 }

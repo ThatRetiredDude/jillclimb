@@ -260,3 +260,77 @@ fn changed_chain_after_has() {
         }
     }
 }
+
+/// A proxy move resumes once per accepted write. Failure to delete the
+/// next absent element is a strict rejection and stops the traversal.
+#[test]
+fn interrupted_move() {
+    use call::{BuiltinStep, ErrorKind};
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut heap, mut budget, source, proxy) = fixture(&policy);
+        assert!(
+            heap.set_prototype(&Local, &mut budget, source, None)
+                .unwrap()
+        );
+        assert!(
+            ready(array_write::define(
+                &Local,
+                &mut budget,
+                &mut heap,
+                source,
+                2,
+                Value::Null
+            ))
+            .unwrap()
+        );
+        let range = Range {
+            source,
+            target: proxy,
+            from: 0,
+            to: 1,
+            count: 3,
+            mode: array_copy::Mode::MoveBackward,
+        };
+        let Some(CallStep::Call {
+            callee,
+            args,
+            resume,
+            ..
+        }) = ready(range.begin(&Local, &mut budget, &mut heap)).unwrap()
+        else {
+            panic!("protected set")
+        };
+        assert_eq!(callee, heap.intrinsic(Intrinsic::ReflectSet).unwrap());
+        assert_eq!(
+            args.as_ref(),
+            [
+                Value::Object(proxy),
+                Value::Number(3.0),
+                Value::Null,
+                Value::Object(proxy)
+            ]
+        );
+        let next =
+            ready(resume.resume(&Local, &mut budget, &mut heap, Value::Boolean(true))).unwrap();
+        let Some(CallStep::Call {
+            callee,
+            args,
+            resume,
+            ..
+        }) = next
+        else {
+            panic!("protected delete")
+        };
+        assert_eq!(
+            callee,
+            heap.intrinsic(Intrinsic::ReflectDeleteProperty).unwrap()
+        );
+        assert_eq!(args.as_ref(), [Value::Object(proxy), Value::Number(2.0)]);
+        let rejected =
+            ready(resume.resume(&Local, &mut budget, &mut heap, Value::Boolean(false))).unwrap();
+        assert!(matches!(
+            rejected,
+            Some(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
+        ));
+    }
+}
