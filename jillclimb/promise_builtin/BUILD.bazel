@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/bootstrap",
         "//jillclimb/call",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",

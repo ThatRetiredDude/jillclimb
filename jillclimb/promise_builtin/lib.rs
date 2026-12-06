@@ -53,6 +53,7 @@ enum Next {
         original: Option<Settlement>,
     },
     Prototype {
+        target: ObjectId,
         executor: ObjectId,
     },
     Constructor(Chain),
@@ -225,7 +226,7 @@ where
             return Ok(Action::Get(
                 Value::Object(target),
                 Key::Prototype,
-                Next::Prototype { executor },
+                Next::Prototype { target, executor },
             ));
         }
         let first = call.arg(0);
@@ -575,11 +576,17 @@ where
                     Purpose::Settle(Settlement::Fulfilled(Value::Object(promise)), original),
                 )
             }
-            Next::Prototype { executor } => {
-                let prototype = if let Value::Object(id) = value {
-                    id
-                } else {
-                    self.heap.intrinsic(Intrinsic::PromisePrototype)?
+            Next::Prototype { target, executor } => {
+                let Some(prototype) = constructor_prototype::finish(
+                    self.host,
+                    self.budget,
+                    self.heap,
+                    target,
+                    value,
+                    Intrinsic::PromisePrototype,
+                )?
+                else {
+                    return Ok(Action::TYPE_ERROR);
                 };
                 Ok(Action::Create(Create::Construct {
                     prototype,

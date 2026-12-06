@@ -734,3 +734,76 @@ fn intercepted_then_claims_before_reentry() {
     assert_eq!(i.result(promise), Some(Settlement::Rejected(receiver)));
     assert!(i.next().is_none());
 }
+
+/// Revocation during a prototype lookup only prevents the
+/// realm fallback for a non-object prototype.
+#[test]
+fn revoked_during_prototype_lookup() {
+    let mut i = Instance::new();
+    let ctor = i.ctor;
+    ready(i.heap.reserve(&Local, &mut i.budget, 2, 0)).unwrap();
+    let target = i
+        .heap
+        .create_bound_function(&Local, &mut i.budget, ctor, None, Value::Undefined, &[])
+        .unwrap();
+    for value in [Value::Null, Value::Object(ctor)] {
+        ready(i.heap.reserve(&Local, &mut i.budget, 2, 0)).unwrap();
+        let kind = ObjectKind::Proxy {
+            kind: heap::ProxyKind::Constructor,
+            slots: Some(heap::ProxySlots {
+                target,
+                handler: ctor,
+            }),
+        };
+        let proxy = i
+            .heap
+            .create_object(&Local, &mut i.budget, kind, None)
+            .unwrap();
+        let revoker = i
+            .heap
+            .create_object(
+                &Local,
+                &mut i.budget,
+                ObjectKind::ProxyRevoker(Some(proxy)),
+                None,
+            )
+            .unwrap();
+        let args = [Value::Object(ctor)];
+        let input = Call {
+            receiver: Value::Undefined,
+            new_target: Some(proxy),
+            args: &args,
+        };
+        let step = ready(call(
+            &Local,
+            &mut i.budget,
+            &mut i.heap,
+            &mut i.jobs,
+            PromiseMethod::Constructor,
+            input,
+            builtin_constructor,
+        ))
+        .unwrap();
+        let Step::Call { resume, callee, .. } = step else {
+            panic!("missing prototype lookup")
+        };
+        assert_eq!(callee, i.heap.intrinsic(Intrinsic::ReflectGet).unwrap());
+        i.heap.revoke_proxy(&Local, &mut i.budget, revoker).unwrap();
+        let before = i.heap.slot_count().unwrap();
+        let result = i.resume(resume, Ok(value));
+        if value == Value::Null {
+            assert!(matches!(
+                result,
+                Step::Complete(BuiltinStep::Error(ErrorKind::Type))
+            ));
+            assert_eq!(i.heap.slot_count().unwrap(), before);
+        } else {
+            let Step::Call { callee, resume, .. } = result else {
+                panic!("missing executor")
+            };
+            assert_eq!(callee, ctor);
+            let promise = returned_object(i.resume(resume, Ok(Value::Undefined)));
+            assert_eq!(i.heap.prototype(promise).unwrap(), Some(ctor));
+        }
+    }
+}
