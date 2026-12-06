@@ -731,3 +731,23 @@ fn atomic_resolver_requires_wake() {
         }
     }
 }
+
+/// Inline wait metadata must fit the existing object payload. Deadlines
+/// include the Unix epoch and retain signed order up to the overflow marker.
+#[test]
+fn ordered_deadlines_fit_the_heap_slot() {
+    assert!(size_of::<Promise>() <= 48);
+    assert_eq!(size_of::<Option<Deadline>>(), size_of::<i64>());
+    let edge = 8_640_000_000_000_000;
+    let mut previous = None;
+    for millis in [-edge + 1, -1, 0, 1, edge, i64::MAX] {
+        let at = Deadline::from_millis(millis).unwrap();
+        assert_eq!(at.as_millis(), millis);
+        assert!(previous.is_none_or(|prev| prev < at));
+        previous = Some(at);
+    }
+    assert_eq!(previous, Some(Deadline::BEYOND_CLOCK));
+    for millis in [i64::MIN, -edge, edge + 1, i64::MAX - 1] {
+        assert!(Deadline::from_millis(millis).is_none());
+    }
+}

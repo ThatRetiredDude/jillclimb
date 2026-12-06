@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use core::future::Future;
+use core::num::NonZeroU64;
 use core::pin::pin;
 
 use date::Time;
@@ -100,12 +101,9 @@ impl<H: JobHost> Jobs<H> {
             promise: promise.pair.promise,
             reactions,
         };
-        let list = match &mut promise.state {
-            State::Pending { reactions, .. } => Some(reactions),
-            State::Settled(_) => None,
-        };
+        let (list, handled) = promise.state.reactions();
         self.insert(host, budget, Queued { job, realm }, list)?;
-        promise.handled = true;
+        *handled = true;
         Ok(())
     }
 
@@ -189,6 +187,7 @@ impl<H: JobHost> Jobs<H> {
         promise.state = State::Pending {
             reactions,
             phase: Phase::Adopting,
+            handled: promise.handled(),
         };
         Ok(())
     }
@@ -431,7 +430,10 @@ impl<H: JobHost> SettlementPlan<'_, H> {
             quota.check(host)?;
             self.jobs.ready.append(slots, reactions)?;
         }
-        self.promise.state = State::Settled(self.result);
+        self.promise.state = State::Settled {
+            result: self.result,
+            handled: self.promise.handled(),
+        };
         quota.keep();
         Ok(self.promise)
     }
@@ -441,7 +443,6 @@ impl<H: JobHost> SettlementPlan<'_, H> {
 pub struct Promise {
     pair: Resolver,
     state: State,
-    handled: bool,
 }
 
 impl Promise {
@@ -453,40 +454,23 @@ impl Promise {
         let state = State::Pending {
             reactions: List::EMPTY,
             phase: Phase::Open,
+            handled: false,
         };
-        (
-            Self {
-                pair,
-                state,
-                handled: false,
-            },
-            pair,
-        )
+        (Self { pair, state }, pair)
     }
 
     /// Record an atomic wait on a fresh intrinsic promise. Both
     /// stores publish in order, with the buffer first and the resolver last.
     pub const fn waiting(id: ObjectId, waiter: Waiter) -> Option<Self> {
-        if !waiter.byte_offset.is_multiple_of(4)
-            || waiter.buffer.index() >= id.index()
-            || waiter.resolve.index() <= id.index()
-        {
+        let Some(state) = State::waiting(id, waiter, false) else {
             return None;
-        }
-        let (mut promise, _) = Self::new(id);
-        promise.state = State::Pending {
-            reactions: List::EMPTY,
-            phase: Phase::Waiting(waiter),
         };
-        Some(promise)
+        let (_, pair) = Self::new(id);
+        Some(Self { pair, state })
     }
 
     pub const fn waiter(self) -> Option<Waiter> {
-        if let State::Pending {
-            phase: Phase::Waiting(waiter),
-            ..
-        } = self.state
-        {
+        if let State::Waiting { waiter, .. } = self.state {
             Some(waiter)
         } else {
             None
@@ -496,10 +480,12 @@ impl Promise {
     /// Enable just the resolving pair that immediately follows removal of
     /// this atomic waiter. Even a restored alias cannot resolve it earlier.
     pub fn wake<E>(&mut self, budget: &mut Budget, pair: Resolver) -> Result<(), Fault<E>> {
-        let State::Pending { phase, .. } = &mut self.state else {
-            return Err(Fault::InvalidState);
-        };
-        let Phase::Waiting(waiter) = phase else {
+        let State::Waiting {
+            waiter,
+            reactions,
+            handled,
+        } = self.state
+        else {
             return Err(Fault::InvalidState);
         };
         if self.pair != pair {
@@ -508,7 +494,11 @@ impl Promise {
         if waiter.deadline.is_some() {
             budget.release(Resource::Jobs, 1)?;
         }
-        *phase = Phase::Open;
+        self.state = State::Pending {
+            phase: Phase::Open,
+            reactions,
+            handled,
+        };
         Ok(())
     }
 
@@ -516,10 +506,14 @@ impl Promise {
     /// can fulfill it here, so a thenable can never bypass assimilation.
     pub const fn completed(id: ObjectId, result: Result<(), Value>) -> Self {
         let (mut promise, _) = Self::new(id);
-        promise.state = State::Settled(match result {
+        let result = match result {
             Ok(()) => Settlement::Fulfilled(Value::Undefined),
             Err(reason) => Settlement::Rejected(reason),
-        });
+        };
+        promise.state = State::Settled {
+            result,
+            handled: false,
+        };
         promise
     }
 
@@ -552,27 +546,36 @@ impl Promise {
 
     pub const fn result(self) -> Option<Settlement> {
         match self.state {
-            State::Pending { .. } => None,
-            State::Settled(result) => Some(result),
+            State::Pending { .. } | State::Waiting { .. } => None,
+            State::Settled { result, .. } => Some(result),
         }
     }
 
     pub const fn dormant(self) -> Records {
         match self.state {
-            State::Pending { reactions, .. } => Records(reactions),
-            State::Settled(_) => Records(List::EMPTY),
+            State::Pending { reactions, .. } | State::Waiting { reactions, .. } => {
+                Records(reactions)
+            }
+            State::Settled { .. } => Records(List::EMPTY),
         }
     }
 
     pub const fn handled(self) -> bool {
-        self.handled
+        match self.state {
+            State::Pending { handled, .. }
+            | State::Waiting { handled, .. }
+            | State::Settled { handled, .. } => handled,
+        }
     }
 
     /// Mark an original, unused resolver pair as the exclusive output
     /// of one suspended operation. Job restore reopens it after all
     /// possible owners have been checked, before linking dormant jobs.
     pub fn reserve_result(&mut self, pair: Resolver) -> bool {
-        let State::Pending { phase, reactions } = &mut self.state else {
+        let State::Pending {
+            phase, reactions, ..
+        } = &mut self.state
+        else {
             return false;
         };
         if *phase != Phase::Open || self.pair != pair || pair.round != 0 || reactions.count != 0 {
@@ -593,7 +596,7 @@ impl Promise {
         W: Writer,
     {
         self.pair.write_snapshot(out)?;
-        out.flag(self.handled)?;
+        out.flag(self.handled())?;
         match self.state {
             State::Pending {
                 phase: Phase::Open, ..
@@ -602,10 +605,7 @@ impl Promise {
                 phase: Phase::Adopting,
                 ..
             } => out.u8(1),
-            State::Pending {
-                phase: Phase::Waiting(waiter),
-                ..
-            } => {
+            State::Waiting { waiter, .. } => {
                 if let Some(deadline) = waiter.deadline {
                     out.u8(6)?;
                     out.u64(deadline.as_millis().cast_unsigned())?;
@@ -624,11 +624,17 @@ impl Promise {
                 phase: Phase::Unlinked | Phase::Reserved,
                 ..
             } => Err(SnapshotError::Invalid),
-            State::Settled(Settlement::Fulfilled(value)) => {
+            State::Settled {
+                result: Settlement::Fulfilled(value),
+                ..
+            } => {
                 out.u8(2)?;
                 out.value(value)
             }
-            State::Settled(Settlement::Rejected(value)) => {
+            State::Settled {
+                result: Settlement::Rejected(value),
+                ..
+            } => {
                 out.u8(3)?;
                 out.value(value)
             }
@@ -650,19 +656,27 @@ impl Promise {
             0 => State::Pending {
                 reactions: List::EMPTY,
                 phase: Phase::Open,
+                handled,
             },
             1 if pair.round != 0 => State::Pending {
                 reactions: List::EMPTY,
                 phase: Phase::Unlinked,
+                handled,
             },
             2 => {
                 let value = input.value()?;
                 if value == Value::Object(pair.promise) {
                     return Err(SnapshotError::Invalid);
                 }
-                State::Settled(Settlement::Fulfilled(value))
+                State::Settled {
+                    result: Settlement::Fulfilled(value),
+                    handled,
+                }
             }
-            3 => State::Settled(Settlement::Rejected(input.value()?)),
+            3 => State::Settled {
+                result: Settlement::Rejected(input.value()?),
+                handled,
+            },
             tag @ (5 | 6) if pair.round == 0 => {
                 let deadline = if tag == 6 {
                     let millis = input.u64()?.cast_signed();
@@ -676,17 +690,11 @@ impl Promise {
                     byte_offset: input.size()?,
                     resolve: ObjectId::new(input.u32()?),
                 };
-                Self::waiting(pair.promise, waiter)
-                    .ok_or(SnapshotError::Invalid)?
-                    .state
+                State::waiting(pair.promise, waiter, handled).ok_or(SnapshotError::Invalid)?
             }
             _ => return Err(SnapshotError::Invalid),
         };
-        Ok(Self {
-            pair,
-            state,
-            handled,
-        })
+        Ok(Self { pair, state })
     }
 
     /// Every promised adoption must have been linked and no getter may
@@ -698,11 +706,16 @@ impl Promise {
         }
         self.pair.promise == id
             && match self.state {
-                State::Settled(_) => true,
-                State::Pending { reactions, phase } => {
-                    matches!(phase, Phase::Open | Phase::Adopting | Phase::Waiting(_))
-                        && self.handled == (reactions.count != 0)
+                State::Settled { .. } => true,
+                State::Pending {
+                    phase: Phase::Open | Phase::Adopting,
+                    reactions,
+                    handled,
                 }
+                | State::Waiting {
+                    reactions, handled, ..
+                } => handled == (reactions.count != 0),
+                State::Pending { .. } => false,
             }
     }
 
@@ -714,22 +727,64 @@ impl Promise {
             State::Pending {
                 reactions,
                 phase: Phase::Claimed,
+                ..
             } => Some(reactions),
-            State::Pending { .. } | State::Settled(_) => None,
+            State::Pending { .. } | State::Waiting { .. } | State::Settled { .. } => None,
         }
     }
 }
 
+/// Only an explicit wake can open an atomic wait. Keeping its data
+/// alongside the handled flag avoids enlarging every heap slot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
-    Pending { reactions: List, phase: Phase },
-    Settled(Settlement),
+    Pending {
+        reactions: List,
+        phase: Phase,
+        handled: bool,
+    },
+    Waiting {
+        reactions: List,
+        waiter: Waiter,
+        handled: bool,
+    },
+    Settled {
+        result: Settlement,
+        handled: bool,
+    },
+}
+
+impl State {
+    const fn waiting(id: ObjectId, waiter: Waiter, handled: bool) -> Option<Self> {
+        if !waiter.byte_offset.is_multiple_of(4)
+            || waiter.buffer.index() >= id.index()
+            || waiter.resolve.index() <= id.index()
+        {
+            return None;
+        }
+        Some(Self::Waiting {
+            reactions: List::EMPTY,
+            waiter,
+            handled,
+        })
+    }
+
+    const fn reactions(&mut self) -> (Option<&mut List>, &mut bool) {
+        match self {
+            Self::Pending {
+                reactions, handled, ..
+            }
+            | Self::Waiting {
+                reactions, handled, ..
+            } => (Some(reactions), handled),
+            Self::Settled { handled, .. } => (None, handled),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
     Open,
-    Waiting(Waiter),
     Claimed,
     Adopting,
     /// Awaiting exactly one thenable job in a provisional snapshot.
@@ -751,22 +806,27 @@ pub struct Waiter {
 /// UTC milliseconds when a timeout can first fire. A deadline beyond
 /// the clock's range is still a finite job that notification can cancel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct Deadline(i64);
+pub struct Deadline(NonZeroU64);
 
 impl Deadline {
-    pub const BEYOND_CLOCK: Self = Self(i64::MAX);
+    pub const BEYOND_CLOCK: Self = Self(NonZeroU64::MAX);
+    const SIGN_BIT: u64 = 1 << 63;
 
     pub fn from_millis(millis: i64) -> Option<Self> {
-        if millis != Self::BEYOND_CLOCK.0 {
+        if millis != i64::MAX {
             Time::from_millis(millis)?;
             // A queued delay is at least one millisecond beyond a valid start.
             Time::from_millis(millis.checked_sub(1)?)?;
         }
-        Some(Self(millis))
+        // Bias by the least signed value to preserve chronological order.
+        // The clock excludes i64::MIN, leaving zero for indefinite waits.
+        Some(Self(NonZeroU64::new(
+            millis.cast_unsigned() ^ Self::SIGN_BIT,
+        )?))
     }
 
     pub const fn as_millis(self) -> i64 {
-        self.0
+        (self.0.get() ^ Self::SIGN_BIT).cast_signed()
     }
 }
 
@@ -1122,7 +1182,7 @@ impl<H: JobHost> Restore<'_, H> {
         reactions: Reactions,
         realm: Option<RealmId>,
     ) -> Result<(), SnapshotError<H::Error, C>> {
-        if !source.handled
+        if !source.handled()
             || self.jobs.free.is_none()
             || source.result().is_some() != realm.is_some()
         {
@@ -1132,10 +1192,7 @@ impl<H: JobHost> Restore<'_, H> {
             promise: source.pair.promise,
             reactions,
         };
-        let list = match &mut source.state {
-            State::Pending { reactions, .. } => Some(reactions),
-            State::Settled(_) => None,
-        };
+        let (list, _) = source.state.reactions();
         self.jobs.link(
             self.host,
             self.budget,

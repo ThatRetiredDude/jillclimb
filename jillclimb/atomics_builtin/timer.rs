@@ -282,3 +282,51 @@ fn suspended_clock_poll() {
         }
     }
 }
+
+/// After restore, deadlines on either side of the Unix epoch still
+/// fire in chronological order. A late handler joins the ready queue.
+#[test]
+fn timers_cross_the_epoch() {
+    let setup = script(
+        "var a=new Int32Array(new SharedArrayBuffer(4)), order='';
+        Atomics.waitAsync(a,0,0,3).value.then(v=>{order+=v==='timed-out'?'C':'?';});
+        var epoch=Atomics.waitAsync(a,0,0,2).value;
+        Atomics.waitAsync(a,0,0,1).value.then(v=>{order+=v==='timed-out'?'A':'?';});",
+    );
+    let attach = script("epoch.then(v=>{order+=v==='timed-out'?'B':'?';});");
+    let check = script("order==='ABC' && Atomics.notify(a,0)===0");
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Jobs, Limit::Finite(3));
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let host = Clock::default();
+            host.now.set(-2);
+            let live = Realm::new(&host, &policy);
+            run(live.execute(&setup)).unwrap();
+            let mut stream = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut stream).unwrap();
+            let restored = run(Realm::restore(
+                &host,
+                &policy,
+                &checkpoint,
+                &mut stream.input(),
+            ))
+            .unwrap();
+            for realm in [&live, &restored] {
+                host.now.set(-2);
+                for at in [-1, 0, 1] {
+                    assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::PendingAt(at));
+                    host.now.set(at);
+                    assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
+                    if at == 0 {
+                        run(realm.execute(&attach)).unwrap();
+                    }
+                }
+                for _ in 0..3 {
+                    assert!(run(realm.run_next_job()).unwrap());
+                }
+                assert!(!run(realm.run_next_job()).unwrap());
+                assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+            }
+        }
+    }
+}
