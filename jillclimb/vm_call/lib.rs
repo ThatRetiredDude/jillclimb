@@ -70,6 +70,7 @@ pub enum Resume {
     Promise(promise_builtin::Resume),
     Copy(copy_properties::Resume),
     Builtin(builtin::Resume),
+    Json(json_builtin::Resume),
     Work {
         next: builtin_work::Resume,
         prepared: bool,
@@ -235,6 +236,7 @@ where
     pub integers: &'a mut BigInts<H>,
     pub buffers: &'a mut Buffers<H>,
     pub collections: &'a mut Collections<H>,
+    pub json: &'a mut json_builtin::Work<H>,
 }
 
 impl<H> Calls<'_, H>
@@ -487,6 +489,13 @@ where
         {
             let done = pin!(self.buffer(view.budget, method, call)).await?;
             output = Ok(CallStep::Complete(done));
+        } else if let ObjectKind::Builtin(Builtin::Json(method)) = kind {
+            builtin::check_call(host, view.budget, self.heap, call)?;
+            invoke!(
+                output,
+                Resume::Json,
+                json_builtin::begin(host, view.budget, self.heap, self.json, method, call)
+            );
         } else if let ObjectKind::Builtin(builtin) = kind {
             invoke!(
                 output,
@@ -546,6 +555,25 @@ where
                     output,
                     Resume::Builtin,
                     builtin::resume(host, view.budget, self.heap, next, call, result)
+                );
+            }
+            Resume::Json(next) => {
+                let call = native.call(view.arguments)?;
+                builtin::check_call(host, view.budget, self.heap, call)?;
+                let (Ok(value) | Err(value)) = result;
+                self.heap.check_value(value)?;
+                invoke!(
+                    output,
+                    Resume::Json,
+                    json_builtin::resume(
+                        host,
+                        view.budget,
+                        self.heap,
+                        self.json,
+                        next,
+                        call,
+                        result
+                    )
                 );
             }
             Resume::Forward(next) => {
@@ -647,12 +675,7 @@ where
             let Activation::Native(native) = view.context else {
                 return Err(Fault::InvalidState);
             };
-            let target = native.target.ok_or(Fault::InvalidState)?;
-            let call = Call {
-                receiver: target.receiver,
-                new_target: target.new_target,
-                args: view.arguments,
-            };
+            let call = native.call(view.arguments)?;
             view.budget.charge(host, Resource::Fuel, 1)?;
             let context = builtin_work::Context {
                 host,

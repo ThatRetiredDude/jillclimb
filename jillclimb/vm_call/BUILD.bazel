@@ -26,6 +26,7 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
+        "//jillclimb/json_builtin",
         "//jillclimb/number_builtin",
         "//jillclimb/operand",
         "//jillclimb/policy",

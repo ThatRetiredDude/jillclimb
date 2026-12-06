@@ -23,6 +23,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/job_snapshot",
         "//jillclimb/jobs",
+        "//jillclimb/json_builtin",
         "//jillclimb/lexical",
         "//jillclimb/module_graph",
         "//jillclimb/modules",

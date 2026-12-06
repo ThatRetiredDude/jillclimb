@@ -490,6 +490,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
         dirty: &mut bool,
     ) -> Result<Value, ExecutionError<H::Error>> {
         let host = self.host;
+        let root = if let Entry::Script(program) = entry {
+            Some(program)
+        } else {
+            None
+        };
+        let memory = root.map_or(0, Program::byte_len);
+        let mut code = state.budget.reserve(host, Resource::MemoryBytes, memory)?;
+        let mut json = json_builtin::WorkScope::new(&mut code);
+        let (budget, work) = json.split();
         let mut stores = Stores {
             heap: &mut state.heap,
             environments: &mut state.environments,
@@ -498,15 +507,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
             integers: &mut state.integers,
             buffers: &mut state.buffers,
             collections: &mut state.collections,
+            json: work,
         };
-        let root = if let Entry::Script(program) = entry {
-            Some(program)
-        } else {
-            None
-        };
-        let memory = root.map_or(0, Program::byte_len);
-        let mut code = state.budget.reserve(host, Resource::MemoryBytes, memory)?;
-        let mut stack = Stack::new(&mut code);
+        let mut stack = Stack::new(budget);
         let mut flow = pin!(entry.start(host, &mut stack, &mut stores, dirty)).await?;
         loop {
             stack.budget().check(host)?;
@@ -946,6 +949,7 @@ struct Stores<'a, H: Runtime> {
     integers: &'a mut BigInts<H>,
     buffers: &'a mut Buffers<H>,
     collections: &'a mut Collections<H>,
+    json: &'a mut json_builtin::Work<H>,
 }
 
 impl<H: Runtime> Stores<'_, H> {
@@ -996,6 +1000,7 @@ impl<H: Runtime> Stores<'_, H> {
             integers: self.integers,
             buffers: self.buffers,
             collections: self.collections,
+            json: self.json,
         })
     }
 }

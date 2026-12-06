@@ -1,0 +1,150 @@
+//! Observe JSON guest effects through compilation and asynchronous execution.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::thread;
+
+use host::{Local, run};
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
+
+fn evaluate(source: &str) -> Value {
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    run(Realm::new(&Local, &policy).execute(&program)).unwrap()
+}
+
+/// Revivers see the last source for duplicate names and the holder's live
+/// values. Source text is omitted when the value no longer matches.
+#[test]
+fn live_reviver() {
+    assert_eq!(
+        evaluate(
+            r#"
+            let order = 0;
+            const text = {toString: function() {
+                order = 1;
+                return '{"x":1,"y":2,"x":1e2}';
+            }};
+            const obj = JSON.parse(text, function(k, v, ctx) {
+                if (k === 'x') {
+                    order = order * 10 + 2;
+                    if (v !== 100 || ctx.source !== '1e2') throw 1;
+                    this.y = 3;
+                    return JSON.parse(JSON.stringify([v]))[0];
+                }
+                if (ctx.source !== undefined) throw 2;
+                if (k === 'y') {
+                    order = order * 10 + 3;
+                    if (v !== 3) throw 3;
+                    return undefined;
+                }
+                order = order * 10 + 4;
+                return v;
+            });
+            order === 1234 && obj.x === 100 && !('y' in obj);
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// A toJSON method precedes the replacer, which receives the original
+/// holder even after an inner callable replacer has used the same workspace.
+#[test]
+fn nested_serialization() {
+    assert_eq!(
+        evaluate(
+            r#"
+            let order = 0;
+            const value = {toJSON: function(k) {
+                if (k !== 'a' || this !== value) throw 1;
+                order = order * 10 + 2;
+                return 7;
+            }};
+            const root = {a: value};
+            const text = JSON.stringify(root, function(k, v) {
+                if (k === '') {
+                    if (this[''] !== root) throw 2;
+                    order = 1;
+                    return v;
+                }
+                if (this !== root || this.a !== value) throw 3;
+                order = order * 10 + 3;
+                return JSON.rawJSON(JSON.stringify(v, function(k, n) {
+                    order = order * 10 + 4;
+                    return n + 1;
+                }));
+            });
+            text === '{"a":8}' && order === 1234;
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// Throws crossing both native continuations preserve their identity and
+/// release the records retained by the outer call before the next call.
+#[test]
+fn throw_and_retry() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const sentinel = {};
+            try {
+                JSON.stringify([0], function(k,v) {
+                    if (k === '0') JSON.parse('1', function() { throw sentinel; });
+                    return v;
+                });
+                throw 99;
+            } catch (e) {
+                if (e !== sentinel) throw 98;
+            }
+            JSON.stringify(JSON.parse('[1]'), function(k,v) {return v;}) === '[1]';
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// Nested JSON calls exhaust a finite frame quota outside guest catch.
+/// The same program runs on a small native stack with that quota disabled.
+#[test]
+fn frame_budget() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let policy = Policy::permissive();
+            let source = String::from(
+                r#"
+                function next(k, n) {
+                    if (n > 0) JSON.stringify(n - 1, next);
+                    return n;
+                }
+                let text;
+                try { text = JSON.stringify(600, next); }
+                catch (e) { text = 'caught'; }
+                text === '600';
+            "#,
+            );
+            let program =
+                run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
+            drop(source);
+            let trusted = Realm::new(&Local, &policy);
+            assert_eq!(
+                run(trusted.execute(&program)).unwrap(),
+                Value::Boolean(true)
+            );
+            let mut restricted = Policy::permissive();
+            restricted.set(Resource::Frames, Limit::Finite(8));
+            let limited = Realm::new(&Local, &restricted);
+            assert!(matches!(
+                run(limited.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
