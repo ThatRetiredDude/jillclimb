@@ -306,6 +306,30 @@ fn unicode_regressions() {
     assert_eq!(whole(r"(?<=([\q{ab}]))\1", "v", "ab"), None);
 }
 
+/// Unicode sets fold both property operands before complementing. Long s
+/// and Kelvin sign have ASCII canonical equivalents.
+#[test]
+fn folded_ascii_property() {
+    for input in ["ſ", "K"] {
+        assert_eq!(whole(r"^\p{ASCII}$", "iv", input), Some(0..1));
+        assert_eq!(whole(r"^\P{ASCII}$", "iv", input), None);
+        assert_eq!(whole(r"^\P{ASCII}$", "iu", input), Some(0..1));
+    }
+    assert_eq!(whole(r"^\p{ASCII}+$", "iv", "ſK"), Some(0..2));
+}
+
+/// Lookbehind preserves the spelling of strings in a Unicode set.
+/// Required empty matches leave the cursor and capture width unchanged.
+#[test]
+fn repeated_backward_strings() {
+    assert_eq!(whole(r"(?<=^[\q{ab}])$", "v", "ab"), Some(2..2));
+    assert_eq!(whole(r"(?<=^[\q{ab}])$", "v", "ba"), None);
+    assert_eq!(
+        exec(r"(?<=^.([\q{a|}]{2,4}))$", "v", "1", 0),
+        Some(vec![Some(1..1), Some(1..1)])
+    );
+}
+
 /// Refusing any charged step, including a charge after resumption, must
 /// propagate the original failure. The exact work boundary permits success.
 #[test]
