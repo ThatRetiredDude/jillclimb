@@ -101,6 +101,32 @@ fn all_stops() {
     assert_eq!(nodes, pair());
 }
 
+/// Neither a repeated binding nor a var projection survives a failed name pass.
+#[test]
+fn cancelled_block_functions() {
+    let mut tree = pair();
+    for index in [0, 3] {
+        tree[index].parent = Id::new(index + 2);
+        tree[index + 1] = Node::default();
+        tree[index + 2].kind = Kind::FunctionDeclaration;
+        tree[index + 2].first_child = Id::new(index);
+    }
+    for source in [r"a \u0069", r"a \u0061"] {
+        let host = CancelAfter(Cell::new(usize::MAX));
+        let mut budget = Budget::new(&Policy::permissive());
+        let mut nodes = tree;
+        parse_scope::check(&host, &mut budget, source, &mut nodes).unwrap();
+        assert_ne!(nodes, tree);
+        for polls in 0..usize::MAX - host.0.get() {
+            let host = CancelAfter(Cell::new(polls));
+            let mut nodes = tree;
+            let result = parse_scope::check(&host, &mut budget, source, &mut nodes);
+            assert_eq!(result, Err(ParseError::Fault(Fault::Cancelled)));
+            assert_eq!(nodes, tree);
+        }
+    }
+}
+
 /// A broken parent link must not cycle even with unlimited work.
 #[test]
 fn cycle() {

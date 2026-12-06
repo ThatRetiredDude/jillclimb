@@ -7,7 +7,7 @@ use core::fmt;
 
 use lexer::{Goal, Lexer, Token};
 use policy::Fault;
-use syntax::{Id, Kind, Node, Span};
+use syntax::{Id, Kind, Legacy, Node, Span};
 
 /// One grammar step sees the existing forest and may append one root. The
 /// driver reserves space after the step, with no borrow of either host buffer.
@@ -169,7 +169,11 @@ impl<'s, 'n> Reader<'s, 'n> {
             span: range,
             token: range,
             strict: self.context.strict,
-            legacy: token.legacy,
+            legacy: if token.legacy {
+                Legacy::StrictError
+            } else {
+                Legacy::None
+            },
             subtree_start: offset(self.nodes.len())?,
             ..Node::default()
         })

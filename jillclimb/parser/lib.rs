@@ -11,7 +11,7 @@ use policy::{Budget, Fault, Host, Reservation, Resource};
 pub use parse_context::EvalScope;
 pub use parse_core::ParseError;
 pub use parse_regexp::{PatternHost, PatternSlot};
-pub use syntax::{Id, Kind, Node, Span};
+pub use syntax::{Id, Kind, Legacy, Node, Span};
 
 pub trait ParseHost: PatternHost {
     type ParseNodes: AsRef<[Node]> + AsMut<[Node]>;
@@ -296,7 +296,7 @@ where
             let body = nodes.get(previous).ok_or(Error::InvalidState)?;
             strict = body.kind == Kind::Block && body.strict;
         }
-        if strict && node.legacy {
+        if strict && node.legacy == Legacy::StrictError {
             let offset = usize::try_from(node.token.start).map_err(|_| Error::Overflow)?;
             return Err(ParseError::Syntax(offset));
         }

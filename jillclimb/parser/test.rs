@@ -679,6 +679,65 @@ fn script_declarations() {
     );
 }
 
+/// Annex B can copy a sloppy block function to the variable environment only
+/// if a var there would be valid and would not replace a formal parameter.
+#[test]
+fn block_function_bindings() {
+    use parser::Legacy::{BodyVar, GlobalVar, None, RepeatedFunction};
+
+    let host = Storage::default();
+    for (source, expected) in [
+        ("function f() {}", &[None][..]),
+        ("{function f() {'use strict'}}", &[GlobalVar]),
+        ("{function f() {}} let f", &[None]),
+        ("'use strict'; {function f() {}}", &[None]),
+        ("{let f; {function f() {}}}", &[None]),
+        ("{let f;} {function f() {}}", &[GlobalVar]),
+        ("{function f() {} {function f() {}}}", &[GlobalVar, None]),
+        (
+            "{function f() {} function f() {}}",
+            &[None, RepeatedFunction],
+        ),
+        ("{label: function f() {}}", &[None]),
+        ("try {} catch(f) {{function f() {}}}", &[GlobalVar]),
+        ("try {} catch({f}) {{function f() {}}}", &[None]),
+        ("for(let f of xs) {function f() {}}", &[None]),
+        (
+            "switch(x){case 0: function f(){} default: function g(){}}",
+            &[GlobalVar, GlobalVar],
+        ),
+        (
+            "if(x) function f(){} else function f(){}",
+            &[GlobalVar, GlobalVar],
+        ),
+        ("function outer(){if(x) function f(){}}", &[BodyVar, None]),
+        ("function outer(){function f(){}}", &[None, None]),
+        (
+            "function outer(){var f; {function f(){}}}",
+            &[BodyVar, None],
+        ),
+        (r"function outer({f}){{function \u0066(){}}}", &[None, None]),
+        ("let f; () => {{function f(){}}}", &[BodyVar]),
+    ] {
+        let tree = run(parse(
+            &host,
+            &mut Budget::new(&Policy::default()),
+            source,
+            false,
+            false,
+        ))
+        .unwrap_or_else(|error| panic!("{source}: {error}"));
+        let functions: Vec<_> = tree
+            .nodes()
+            .unwrap()
+            .iter()
+            .filter(|node| node.kind == Kind::FunctionDeclaration)
+            .map(|node| node.legacy)
+            .collect();
+        assert_eq!(functions, expected, "{source}");
+    }
+}
+
 /// Local exports may refer to hoisted vars or imports. Re-exports do
 /// not require local bindings and module functions are lexical.
 #[test]

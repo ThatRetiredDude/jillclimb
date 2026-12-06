@@ -16,12 +16,25 @@ pub struct Node {
     pub first_child: Option<Id>,
     pub next: Option<Id>,
     pub strict: bool,
-    pub legacy: bool,
+    pub legacy: Legacy,
     pub trailing_comma: bool,
     /// Index of the first node in this contiguous subtree.
     pub subtree_start: u32,
     /// Temporary name table entry for static semantics. Cleared before lowering.
     pub scratch: Option<Id>,
+}
+
+/// Legacy token restrictions and Annex B block function semantics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Legacy {
+    #[default]
+    None,
+    StrictError,
+    /// Eligible for an additional binding, subject to runtime environment checks.
+    GlobalVar,
+    BodyVar,
+    /// Use the lexical binding already created for an earlier block function.
+    RepeatedFunction,
 }
 
 /// One-based internally to keep optional syntax links four bytes wide.

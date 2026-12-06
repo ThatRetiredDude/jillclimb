@@ -6,7 +6,7 @@
 use lexer::identifier_chars;
 use parse_core::ParseError;
 use policy::{Budget, Fault, Host, Resource};
-use syntax::{Id, Kind, Node};
+use syntax::{Id, Kind, Legacy, Node};
 
 struct Scopes<'a, H> {
     host: &'a H,
@@ -21,11 +21,12 @@ impl<'a, H: Host> Scopes<'a, H> {
             Id::new(self.nodes.len().checked_sub(1).ok_or_else(invalid)?).ok_or_else(invalid)?;
         let module = self.node(root)?.kind == Kind::Module;
         let mut deferred = false;
-        // Var conflicts and private references both depend on declarations
+        // Var conflicts, Annex B and private references depend on declarations
         // anywhere in the enclosing scope, including those later in the source.
         for i in 0..self.nodes.len() {
             let id = Id::new(i).ok_or_else(invalid)?;
             let kind = self.node(id)?.kind;
+            deferred |= kind == Kind::FunctionDeclaration;
             if !matches!(kind, Kind::BindingIdentifier | Kind::PrivateIdentifier) {
                 continue;
             }
@@ -47,6 +48,8 @@ impl<'a, H: Host> Scopes<'a, H> {
                     && self.private_declaration(id, node)?.is_none()
                 {
                     self.check_private(node)?;
+                } else if node.kind == Kind::FunctionDeclaration {
+                    self.block_function(id, node)?;
                 }
             }
         }
@@ -234,7 +237,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         while let Some(id) = parent {
             let node = self.node(id)?;
             if node.kind == Kind::ClassBody
-                && matches!(self.entry(id, name, None)?, Entry::Occupied(_))
+                && matches!(self.entry(id, name, None)?, Entry::Occupied(..))
             {
                 return Ok(());
             }
@@ -261,10 +264,13 @@ impl<'a, H: Host> Scopes<'a, H> {
         };
         match self.entry(scope, name, complement)? {
             Entry::Vacant(slot) => self.store(slot, id),
-            Entry::Occupied(other) => {
+            Entry::Occupied(slot, other) => {
                 if kind == other {
                     if kind == Binding::LegacyFunction {
-                        return Ok(());
+                        // Replacing any one of these functions by a var
+                        // would conflict with another lexical declaration.
+                        self.annotate(node.parent.ok_or_else(invalid)?, Legacy::RepeatedFunction)?;
+                        return self.store(slot, id);
                     }
                     if let Binding::Parameter(list) = kind
                         && self.allows_duplicates(scope, list)?
@@ -309,11 +315,15 @@ impl<'a, H: Host> Scopes<'a, H> {
         loop {
             let container = self.node(scope)?.kind;
             match self.entry(scope, name, None)? {
-                Entry::Occupied(Binding::Lexical | Binding::Unique | Binding::LegacyFunction) => {
+                Entry::Occupied(
+                    _,
+                    Binding::Lexical | Binding::Unique | Binding::LegacyFunction,
+                ) => {
                     return Err(syntax(node));
                 }
-                Entry::Occupied(Binding::Parameter(_) | Binding::SimpleCatch | Binding::Var) => {}
-                Entry::Occupied(Binding::Accessor { .. }) => return Err(invalid()),
+                Entry::Occupied(_, Binding::Parameter(_) | Binding::SimpleCatch | Binding::Var) => {
+                }
+                Entry::Occupied(_, Binding::Accessor { .. }) => return Err(invalid()),
                 Entry::Vacant(slot) => {
                     // Only a module's vars need storage, to resolve its exports.
                     if container == Kind::Module {
@@ -326,6 +336,50 @@ impl<'a, H: Host> Scopes<'a, H> {
             }
             scope = self.scope(scope)?;
         }
+    }
+
+    /// Annex B.3.2 tests whether replacing this direct declaration by a var
+    /// would be free of early errors. B.3.3 supplies a block for an if clause.
+    fn block_function(&mut self, id: Id, node: Node) -> Result<(), ParseError<H::Error>> {
+        let parent = self.node(node.parent.ok_or_else(invalid)?)?;
+        if parent.strict
+            || node.legacy == Legacy::RepeatedFunction
+            || !matches!(
+                parent.kind,
+                Kind::Block | Kind::Case | Kind::Default | Kind::If
+            )
+        {
+            return Ok(());
+        }
+        let mut scope = self.scope(id)?;
+        if parent.kind == Kind::Block && is_body(self.node(scope)?.kind) {
+            return Ok(());
+        }
+        let binding = node.first_child.ok_or_else(invalid)?;
+        let key = self.node(binding)?;
+        let name = self.name(key)?;
+        loop {
+            if let Entry::Occupied(slot, kind) = self.entry(scope, name, None)?
+                && kind != Binding::SimpleCatch
+                && self.node(slot)?.scratch != Some(binding)
+            {
+                // This also excludes formal parameters (§10.2.11).
+                return Ok(());
+            }
+            let container = self.node(scope)?.kind;
+            if container == Kind::Script {
+                return self.annotate(id, Legacy::GlobalVar);
+            }
+            if container.is_function() {
+                return self.annotate(id, Legacy::BodyVar);
+            }
+            scope = self.scope(scope)?;
+        }
+    }
+
+    fn annotate(&mut self, id: Id, legacy: Legacy) -> Result<(), ParseError<H::Error>> {
+        self.nodes.get_mut(id.index()).ok_or_else(invalid)?.legacy = legacy;
+        Ok(())
     }
 
     fn check_export(&mut self, root: Id, export: Node) -> Result<(), ParseError<H::Error>> {
@@ -388,7 +442,7 @@ impl<'a, H: Host> Scopes<'a, H> {
                     scope == bound
                 };
                 if same_scope && Some(kind) != complement {
-                    return Ok(Entry::Occupied(kind));
+                    return Ok(Entry::Occupied(index, kind));
                 }
             }
             slot = slot.checked_add(1).ok_or_else(invalid)?;
@@ -446,7 +500,7 @@ enum Binding {
 
 enum Entry {
     Vacant(Id),
-    Occupied(Binding),
+    Occupied(Id, Binding),
 }
 
 /// Name equality uses the decoded `IdentifierName` without normalization.
@@ -470,6 +524,9 @@ where
     .check();
     for node in nodes {
         node.scratch = None;
+        if result.is_err() && node.kind == Kind::FunctionDeclaration {
+            node.legacy = Legacy::None;
+        }
     }
     result
 }
