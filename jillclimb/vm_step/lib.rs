@@ -338,11 +338,10 @@ impl<'a> Action<'a> {
             options,
         } = instruction
         {
-            return Ok(Self::Heap(HeapAction::Import(
+            (
                 dst,
-                read(slots, specifier)?,
-                read(slots, options)?,
-            )));
+                Expression::Import(read(slots, specifier)?, read(slots, options)?),
+            )
         } else if let Instruction::ToString { dst, src } = instruction {
             (dst, Expression::String(read(slots, src)?))
         } else {
@@ -685,7 +684,6 @@ pub enum HeapAction<'a> {
     Declare,
     Binding(Binding<'a>),
     Property(Property),
-    Import(Register, Value, Value),
     Expression(Register, Expression),
     Literal(Register, Literal),
     This(Register),
@@ -768,12 +766,6 @@ impl HeapAction<'_> {
                     return pin!(op.run(host, budget, heap, integers, buffers)).await;
                 }
                 Step::Error(ErrorKind::Type)
-            }
-            Self::Import(dst, specifier, options) => {
-                return pin!(import(
-                    host, budget, heap, integers, dst, specifier, options
-                ))
-                .await;
             }
             Self::Expression(dst, op) => {
                 return pin!(op.run(host, budget, heap, integers, dst)).await;
@@ -903,10 +895,11 @@ impl Literal {
     }
 }
 
-/// Operators and template substitutions may request guest coercions.
+/// These expressions can request guest coercions after reading their operands.
 pub enum Expression {
     Unary(UnaryOp, Value),
     Binary(BinaryOp, Value, Value),
+    Import(Value, Value),
     String(Value),
 }
 
@@ -931,6 +924,12 @@ impl Expression {
                     host, budget, heap, integers, op, left, right
                 ))
                 .await?
+            }
+            Self::Import(specifier, options) => {
+                return pin!(import(
+                    host, budget, heap, integers, dst, specifier, options
+                ))
+                .await;
             }
             Self::String(value) => {
                 pin!(operand::begin_string(host, budget, heap, integers, value)).await?
@@ -1078,7 +1077,7 @@ fn invoke<E>(
     Ok(Step::Call(target, input))
 }
 
-/// Keep dynamic import's callback state out of the shared expression frame.
+/// Map the import continuation in its own polling frame.
 async fn import<H>(
     host: &H,
     budget: &mut Budget,
