@@ -6,7 +6,7 @@ use call::{BuiltinStep, CallStep, ErrorKind, WorkStep};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{ArrayMethod, Builtin};
-use iterator_list::{Progress, Resume, begin};
+use iterator_list::{Progress, Resume, begin, strings};
 use iterator_record::Record;
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Descriptor;
@@ -165,4 +165,85 @@ fn grow_and_retain() {
         .unwrap();
     assert!(matches!(done, Progress::Done));
     assert_eq!(registers, items);
+}
+
+/// The first non-string closes the iterator before another growth request.
+/// Its type error wins over a throw or a non-object result from return.
+#[test]
+fn string_list_close() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    ready(heap.reserve(&Local, &mut budget, 32, 64)).unwrap();
+    let object = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let kind = ObjectKind::Builtin(Builtin::Array(ArrayMethod::Next));
+    let step = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+    let close = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+    let empty = Value::String(heap.intern_str(&Local, &mut budget, "").unwrap());
+    data(&mut heap, &mut budget, object, "next", Value::Object(step));
+    data(&mut heap, &mut budget, object, "value", empty);
+    let first = Record::direct(&Local, &mut budget, &heap, object).unwrap();
+    let resume = next(
+        strings(&Local, &mut budget, &heap, first).unwrap(),
+        object,
+        step,
+    );
+    let result = Ok(Value::Object(object));
+    let progress = resume
+        .resume(&Local, &mut budget, &heap, &mut [], result)
+        .unwrap();
+    let Progress::Step(WorkStep::Prepare { slots: 1, resume }) = progress else {
+        panic!("{progress:?}");
+    };
+    let mut registers = [Value::Undefined];
+    let progress = resume
+        .resume(
+            &Local,
+            &mut budget,
+            &heap,
+            &mut registers,
+            Ok(Value::Undefined),
+        )
+        .unwrap();
+    let resume = next(progress, object, step);
+    data(
+        &mut heap,
+        &mut budget,
+        object,
+        "return",
+        Value::Object(close),
+    );
+    data(
+        &mut heap,
+        &mut budget,
+        object,
+        "value",
+        Value::Object(object),
+    );
+    let abrupt = resume
+        .resume(&Local, &mut budget, &heap, &mut registers, Err(Value::Null))
+        .unwrap();
+    assert!(matches!(
+        abrupt,
+        Progress::Step(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(
+            Value::Null
+        ))))
+    ));
+    let progress = resume
+        .resume(&Local, &mut budget, &heap, &mut registers, result)
+        .unwrap();
+    let resume = next(progress, object, close);
+    for result in [result, Err(Value::Null), Ok(Value::Null)] {
+        let progress = resume
+            .resume(&Local, &mut budget, &heap, &mut registers, result)
+            .unwrap();
+        assert!(matches!(
+            progress,
+            Progress::Step(WorkStep::Run(CallStep::Complete(BuiltinStep::Error(
+                ErrorKind::Type
+            ))))
+        ));
+        assert_eq!(registers, [empty]);
+    }
 }

@@ -1,4 +1,5 @@
-//! ECMA-262 `IteratorToList` using a metered native frame's registers.
+//! ECMA-262 `IteratorToList` and ECMA-402 `StringListFromIterable` using
+//! a metered native frame's registers.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -18,10 +19,10 @@ pub enum Progress {
     Step(WorkStep<Resume>),
 }
 
-/// Between guest calls, the only retained values are the iterator record,
-/// a pending protocol operation and the register count.
+/// Retain the collection policy across guest calls and frame growth.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
+    elements: Elements,
     count: usize,
     stage: Stage,
 }
@@ -71,20 +72,34 @@ impl Resume {
         match self.stage {
             Stage::Read(record, next) => {
                 let item = next.resume(host, budget, heap, result)?;
-                advance(host, budget, heap, self.count, record, item)
+                advance(host, budget, heap, self.elements, self.count, record, item)
             }
             Stage::Append(record, value) => {
                 if !matches!(result, Ok(Value::Undefined)) {
                     return Err(Fault::InvalidState);
                 }
                 let item = record.step(host, budget, heap)?;
-                let next = advance(host, budget, heap, self.count, Some(record), item)?;
+                let next = advance(
+                    host,
+                    budget,
+                    heap,
+                    self.elements,
+                    self.count,
+                    Some(record),
+                    item,
+                )?;
                 budget.check(host)?;
                 *registers.last_mut().ok_or(Fault::Capacity)? = value;
                 Ok(next)
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Elements {
+    All,
+    Strings,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -127,13 +142,28 @@ pub fn begin<H>(
 where
     H: HeapHost,
 {
-    advance(host, budget, heap, 0, None, first)
+    advance(host, budget, heap, Elements::All, 0, None, first)
+}
+
+/// Collect only strings. The caller handles an undefined iterable before
+/// acquiring the iterator. A non-string result closes it without coercion.
+pub fn strings<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    first: Item,
+) -> Result<Progress, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    advance(host, budget, heap, Elements::Strings, 0, None, first)
 }
 
 fn advance<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
+    elements: Elements,
     count: usize,
     mut record: Option<Record>,
     mut item: Item,
@@ -154,8 +184,14 @@ where
             Item::Value(value) => {
                 heap.check_value(value)?;
                 let iterator = record.ok_or(Fault::InvalidState)?;
+                if matches!(elements, Elements::Strings) && !matches!(value, Value::String(_)) {
+                    item =
+                        iterator.close(host, budget, heap, BuiltinStep::Error(ErrorKind::Type))?;
+                    continue;
+                }
                 let slots = count.checked_add(1).ok_or(Fault::Overflow)?;
                 let resume = Resume {
+                    elements,
                     count: slots,
                     stage: Stage::Append(iterator, value),
                 };
@@ -170,6 +206,7 @@ where
             // IteratorStepValue propagates its own failures directly.
             Item::Step(step) => {
                 let step = step.map_resume(|next| Resume {
+                    elements,
                     count,
                     stage: Stage::Read(record, next),
                 });
