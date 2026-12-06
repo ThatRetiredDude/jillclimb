@@ -104,3 +104,29 @@ fn fuel_boundary() {
         }
     }
 }
+
+/// Default English decimal grouping preserves the leading sign and every
+/// significant digit, even well beyond the Number precision limit.
+#[test]
+fn locale_groups() {
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    for (value, expected) in [
+        (BigInt::ZERO, "0"),
+        (BigInt::new(true, &[123]).unwrap(), "-123"),
+        (BigInt::new(false, &[1234]).unwrap(), "1,234"),
+        (BigInt::new(true, &[12345]).unwrap(), "-12,345"),
+        (BigInt::new(false, &[123_456]).unwrap(), "123,456"),
+        (
+            BigInt::new(true, &[0, 0, 1]).unwrap(),
+            "-18,446,744,073,709,551,616",
+        ),
+    ] {
+        let id = finish(bigint_format::english(&host, &mut budget, &mut heap, value)).unwrap();
+        assert_eq!(
+            String::from_utf16(heap.string(id).unwrap()).unwrap(),
+            expected
+        );
+    }
+}

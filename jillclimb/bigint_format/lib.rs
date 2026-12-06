@@ -7,6 +7,85 @@ use heap::{Heap, HeapHost};
 use policy::{Budget, Fault, Resource};
 use value::StringId;
 
+#[derive(Clone, Copy)]
+enum Style {
+    Radix(u8),
+    English,
+}
+
+impl Style {
+    const fn radix(self) -> u8 {
+        match self {
+            Self::Radix(radix) => radix,
+            Self::English => 10,
+        }
+    }
+
+    fn separators(self, len: usize, negative: bool) -> usize {
+        match self {
+            Self::Radix(_) => 0,
+            Self::English => len
+                .saturating_sub(usize::from(negative))
+                .div_ceil(3)
+                .saturating_sub(1),
+        }
+    }
+
+    async fn intern<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        value: BigInt<'_>,
+    ) -> Result<StringId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let radix = self.radix();
+        let len = match bigint_convert::format_capacity(value, radix) {
+            Ok(len) => len,
+            Err(Error::SizeOverflow) => return Err(Fault::Overflow),
+            Err(_) => return Err(Fault::InvalidState),
+        };
+        let capacity = len
+            .checked_add(self.separators(len, value.negative()))
+            .ok_or(Fault::Overflow)?;
+        heap.reserve(host, budget, 1, capacity).await?;
+        heap.create_string(host, budget, capacity, |_, output, budget| {
+            let mut tick = || budget.charge(host, Resource::Fuel, 1);
+            let len = match bigint_convert::format(value, radix, output, &mut tick) {
+                Ok(text) => text.len(),
+                Err(Error::Interrupted(cause)) => return Err(cause),
+                Err(Error::SizeOverflow) => return Err(Fault::Overflow),
+                Err(Error::Capacity) => return Err(Fault::Capacity),
+                Err(_) => return Err(Fault::InvalidState),
+            };
+            let groups = self.separators(len, value.negative());
+            let end = len.checked_add(groups).ok_or(Fault::Overflow)?;
+            let mut src = len;
+            let mut dest = end;
+            // Move complete triples from the back. The leading digits and
+            // any minus sign stay at their original positions.
+            for _ in 0..groups {
+                tick()?;
+                src = src.checked_sub(3).ok_or(Fault::InvalidState)?;
+                dest = dest.checked_sub(4).ok_or(Fault::InvalidState)?;
+                let &[a, b, c] = output
+                    .get(src..)
+                    .and_then(<[_]>::first_chunk)
+                    .ok_or(Fault::Capacity)?;
+                let group = output
+                    .get_mut(dest..)
+                    .and_then(<[_]>::first_chunk_mut)
+                    .ok_or(Fault::Capacity)?;
+                *group = [u16::from(b','), a, b, c];
+            }
+            Ok(end)
+        })
+    }
+}
+
 /// Shared by `ToString` and `BigInt.prototype.toString`. The caller checks
 /// the guest radix before narrowing it to a byte.
 pub async fn format<H>(
@@ -19,21 +98,18 @@ pub async fn format<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
-    let capacity = match bigint_convert::format_capacity(value, radix) {
-        Ok(len) => len,
-        Err(Error::SizeOverflow) => return Err(Fault::Overflow),
-        Err(_) => return Err(Fault::InvalidState),
-    };
-    heap.reserve(host, budget, 1, capacity).await?;
-    heap.create_string(host, budget, capacity, |_, output, budget| {
-        let mut tick = || budget.charge(host, Resource::Fuel, 1);
-        match bigint_convert::format(value, radix, output, &mut tick) {
-            Ok(text) => Ok(text.len()),
-            Err(Error::Interrupted(cause)) => Err(cause),
-            Err(Error::SizeOverflow) => Err(Fault::Overflow),
-            Err(Error::Capacity) => Err(Fault::Capacity),
-            Err(_) => Err(Fault::InvalidState),
-        }
-    })
+    Style::Radix(radix).intern(host, budget, heap, value).await
+}
+
+/// Format an integer with the English default locale and no options.
+pub async fn english<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    value: BigInt<'_>,
+) -> Result<StringId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Style::English.intern(host, budget, heap, value).await
 }
