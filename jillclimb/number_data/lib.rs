@@ -69,6 +69,27 @@ impl Table {
         let scales = if long { self.long } else { self.short };
         scales.iter().rev().find(|scale| scale.first <= magnitude)
     }
+
+    /// Select a label for the rounded coefficient without changing its scale.
+    /// Directed rounding can place it below the first row with this power.
+    pub fn compact_label(
+        &self,
+        power: i32,
+        magnitude: i32,
+        long: bool,
+    ) -> Option<&'static Compact> {
+        let scales = if long { self.long } else { self.short };
+        let mut selected = None;
+        for row in scales.iter().rev() {
+            if row.power == power {
+                selected = Some(row);
+                if row.first <= magnitude {
+                    break;
+                }
+            }
+        }
+        selected
+    }
 }
 
 pub struct Compact {

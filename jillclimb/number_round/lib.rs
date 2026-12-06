@@ -100,7 +100,7 @@ where
         if options.style == Style::Percent && self.digits != [D::from(b'0')] {
             scaled.exponent = scaled.exponent.saturating_add(2);
         }
-        let (mut power, mut magnitude) = scale_for(options, scaled.exponent);
+        let mut power = exponent_for(options, scaled.exponent);
         let mut base = scaled;
         base.exponent = scaled.exponent.saturating_sub(power);
         if options.notation != Notation::Standard {
@@ -108,7 +108,7 @@ where
             // require a larger power, e.g. 999.9 rounded to "1K".
             let probe = base.precision(false, options, output, &mut tick)?;
             if !probe.is_zero() && probe.exponent != base.exponent {
-                (power, magnitude) = scale_for(options, scaled.exponent.saturating_add(1));
+                power = exponent_for(options, scaled.exponent.saturating_add(1));
                 base.exponent = scaled.exponent.saturating_sub(power);
             }
         }
@@ -133,7 +133,6 @@ where
             digits,
             exponent: span.exponent,
             power,
-            magnitude,
             fraction: u16::try_from(fraction).map_err(|_| Fault::Overflow)?,
         })
     }
@@ -333,8 +332,6 @@ pub struct Rounded<'a, D = u8> {
     pub digits: &'a [D],
     pub exponent: i32,
     pub power: i32,
-    /// First magnitude of the selected compact row. Otherwise equal to power.
-    pub magnitude: i32,
     pub fraction: u16,
 }
 
@@ -376,29 +373,35 @@ pub fn integer_capacity<E>(digits: usize) -> Result<usize, Fault<E>> {
     Ok(width)
 }
 
-/// Use the same compact pattern when choosing the rounding exponent and
-/// emitting its label. CLDR currency symbols and codes have short scales.
+/// Look up the scale for the absolute value used by `ComputeExponent`.
 pub fn compact(options: Options, magnitude: i32) -> Option<&'static Compact> {
+    Table::get(options.locale).compact(magnitude, compact_width(options)?)
+}
+
+/// Equal rounded numbers must select the same pattern, even across a
+/// signed carry. Spanish starts the billion scale at ten billion.
+pub fn compact_label(options: Options, power: i32, exponent: i32) -> Option<&'static Compact> {
+    let magnitude = exponent.saturating_add(power);
+    Table::get(options.locale).compact_label(power, magnitude, compact_width(options)?)
+}
+
+// CLDR currency symbols and codes use the short compact patterns.
+fn compact_width(options: Options) -> Option<bool> {
     let Notation::Compact(display) = options.notation else {
         return None;
     };
     let long = display == CompactDisplay::Long
         && !matches!(options.style, Style::Currency { display, .. } if display != CurrencyDisplay::Name);
-    Table::get(options.locale).compact(magnitude, long)
+    Some(long)
 }
 
-// Keep the row key through rounding. Spanish switches to a billion
-// exponent at ten billion. Looking up the exponent alone loses the label.
-fn scale_for(options: Options, magnitude: i32) -> (i32, i32) {
-    let power = match options.notation {
+fn exponent_for(options: Options, magnitude: i32) -> i32 {
+    match options.notation {
         Notation::Standard => 0,
         Notation::Scientific => magnitude,
         Notation::Engineering => magnitude.div_euclid(3).saturating_mul(3),
-        Notation::Compact(_) => {
-            return compact(options, magnitude).map_or((0, 0), |row| (row.power, row.first));
-        }
-    };
-    (power, power)
+        Notation::Compact(_) => compact(options, magnitude).map_or(0, |row| row.power),
+    }
 }
 
 fn ascii(total: i32) -> Result<u8, Invalid> {

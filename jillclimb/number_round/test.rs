@@ -42,7 +42,6 @@ fn signed_halfway() {
                     digits: expected,
                     exponent: -1,
                     power: 0,
-                    magnitude: 0,
                     fraction: 2
                 }
             );
@@ -113,7 +112,6 @@ fn notation_carry() {
                 digits: b"1",
                 exponent: 0,
                 power: 3,
-                magnitude: 3,
                 fraction: 2
             }
         );
