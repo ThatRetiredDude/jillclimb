@@ -452,6 +452,30 @@ fn uncatchable_eval_quotas() {
     }
 }
 
+/// Parsing numeric literals during eval and Function creation must leave
+/// room for callers and preserve rounding and short-circuit evaluation.
+#[test]
+fn dynamic_literals_on_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            for policy in [Policy::default(), Policy::permissive()] {
+                for (source, expected) in [
+                    ("Function('return (false && absent || (1,2,42))')()", 42.0),
+                    ("eval('true ? +1.00000000000000012 : 2')", 1.0_f64.next_up()),
+                ] {
+                    let realm = Realm::new(&Local, &policy);
+                    let program = code(source);
+                    let result = run(std::pin::pin!(realm.execute(&program))).unwrap();
+                    assert_eq!(result, Value::Number(expected));
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Nested eval and guest calls share a bounded native stack regardless
 /// of guest depth, including when voluntary quotas are disabled.
 #[test]

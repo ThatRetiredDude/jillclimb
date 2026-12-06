@@ -27,8 +27,37 @@ where
     F: Slot<Task> + Slot<Step>,
 {
     let token = pass.token(node)?;
+    if matches!(node.kind, Kind::Unary | Kind::Binary | Kind::Conditional) {
+        return operator(pass, dst, node, token);
+    }
+    if matches!(
+        node.kind,
+        Kind::Number
+            | Kind::BigInt
+            | Kind::RegExp
+            | Kind::Identifier
+            | Kind::String
+            | Kind::TemplatePart
+            | Kind::PropertyName
+            | Kind::Null
+            | Kind::Boolean
+    ) {
+        return primary(pass, dst, node, token);
+    }
+    control(pass, dst, node)
+}
+
+fn control<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    node: Node,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step>,
+{
     let first = || node.first_child.ok_or(Fault::InvalidState);
-    if node.kind == Kind::Group {
+    if matches!(node.kind, Kind::Group | Kind::ComputedName) {
         return pass.push(dst, Task::Node(first()?));
     }
     if node.kind == Kind::Sequence {
@@ -83,6 +112,20 @@ where
             pass.load(dst, Constant::Undefined)
         };
     }
+    // TODO(anp) lower additional syntax as its runtime operations land.
+    Err(Fault::Unsupported)
+}
+
+fn primary<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    node: Node,
+    token: &str,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
     if node.kind == Kind::Number {
         let value = if pass.sizing() {
             0.0
@@ -126,9 +169,6 @@ where
         pass.emit(Instruction::LoadConstant { dst, constant })?;
         return Ok(());
     }
-    if node.kind == Kind::ComputedName {
-        return pass.push(dst, Task::Node(first()?));
-    }
     if node.kind == Kind::Null {
         return pass.load(dst, Constant::Null);
     }
@@ -139,6 +179,20 @@ where
             _ => Err(Fault::InvalidState),
         };
     }
+    Err(Fault::InvalidState)
+}
+
+fn operator<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    node: Node,
+    token: &str,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step>,
+{
+    let first = || node.first_child.ok_or(Fault::InvalidState);
     if node.kind == Kind::Unary {
         let mut operand = first()?;
         if token == "typeof" {
@@ -203,8 +257,7 @@ where
         pass.push(dst, Step::Consequent(yes, no))?;
         return pass.push(dst, Task::Node(test));
     }
-    // TODO(anp) lower additional syntax as its runtime operations land.
-    Err(Fault::Unsupported)
+    Err(Fault::InvalidState)
 }
 
 pub fn resume<H, F>(
