@@ -1,0 +1,152 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::collections::TryReserveError;
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use bytecode::{Builder, CodeHost, CompileOptions, Instruction, Layout, Program, Register, Target};
+use handler::Handler;
+use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+
+const FIRST: Register = Register(0);
+const SECOND: Register = Register(1);
+const ACTIVE: Storage = Storage { cancelled: false };
+
+struct Storage {
+    cancelled: bool,
+}
+
+impl Host for Storage {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+}
+
+impl CodeHost for Storage {
+    type BytecodeBuffer = Vec<u8>;
+
+    async fn bytecode_buffer(&self, bytes: usize) -> Result<Vec<u8>, Self::Error> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(bytes)?;
+        buffer.resize(bytes, 0);
+        Ok(buffer)
+    }
+}
+
+fn nested() -> Program<Vec<u8>> {
+    let layout = Layout {
+        instructions: 7,
+        registers: 2,
+        constants: 0,
+    };
+    let mut budget = Budget::new(&Policy::default());
+    let future = Builder::new(&ACTIVE, &mut budget, "", CompileOptions::default(), layout);
+    let Poll::Ready(Ok((mut builder, mut memory))) =
+        pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("expected immediate code storage");
+    };
+    for instruction in [
+        Instruction::Handler {
+            target: Target(6),
+            dst: FIRST,
+            scopes: 0,
+        },
+        Instruction::EnterScope,
+        Instruction::Handler {
+            target: Target(4),
+            dst: SECOND,
+            scopes: 1,
+        },
+        Instruction::Throw { src: FIRST },
+        Instruction::Throw { src: SECOND },
+        Instruction::LeaveScope,
+        Instruction::Return { src: FIRST },
+    ] {
+        builder.emit(instruction).unwrap();
+    }
+    builder.finish(&ACTIVE, &mut memory).unwrap()
+}
+
+/// A rethrow at catch entry belongs to the outer region.
+/// An instruction outside this frame cannot provide a handler.
+#[test]
+fn nearest_region() {
+    let program = nested();
+    let mut budget = Budget::new(&Policy::default());
+    let mut find = |start, end, at| {
+        Handler::find(
+            &ACTIVE,
+            &mut budget,
+            &program,
+            Target(start)..Target(end),
+            Target(at),
+        )
+    };
+    assert_eq!(
+        find(0, 7, 3).unwrap(),
+        Some(Handler {
+            target: Target(4),
+            dst: SECOND,
+            scopes: 1
+        })
+    );
+    assert_eq!(
+        find(0, 7, 4).unwrap(),
+        Some(Handler {
+            target: Target(6),
+            dst: FIRST,
+            scopes: 0
+        })
+    );
+    assert_eq!(find(0, 7, 6).unwrap(), None);
+    assert_eq!(find(1, 7, 4).unwrap(), None);
+    for (start, end, at) in [(1, 7, 0), (0, 7, 7), (0, 4, 3), (0, 8, 3)] {
+        assert!(matches!(find(start, end, at), Err(Fault::InvalidState)));
+    }
+}
+
+/// Looking past an expired region charges every inspected instruction.
+/// Exhaustion is terminal even when a valid guest handler exists.
+#[test]
+fn fuel() {
+    let program = nested();
+    let mut policy = Policy::permissive();
+    for fuel in [0, 3, 4] {
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let mut budget = Budget::new(&policy);
+        let result = Handler::find(
+            &ACTIVE,
+            &mut budget,
+            &program,
+            Target(0)..Target(7),
+            Target(4),
+        );
+        if fuel == 4 {
+            assert_eq!(result.unwrap().unwrap().target, Target(6));
+        } else {
+            assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+        }
+        assert_eq!(budget.used(Resource::Fuel), fuel);
+    }
+}
+
+/// Cancellation also terminates a lookup with no instructions to examine.
+#[test]
+fn cancelled_at_entry() {
+    let program = nested();
+    let mut budget = Budget::new(&Policy::permissive());
+    let host = Storage { cancelled: true };
+    let result = Handler::find(
+        &host,
+        &mut budget,
+        &program,
+        Target(0)..Target(7),
+        Target(0),
+    );
+    assert!(matches!(result, Err(Fault::Cancelled)));
+}
