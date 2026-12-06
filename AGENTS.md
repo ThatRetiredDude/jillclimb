@@ -81,7 +81,12 @@
   loader out of retained code and snapshots. Charge one live module per
   retained module program and verify this count against the checkpoint.
   Link scratch covers the supplied registry. Only reachable programs are
-  admitted, instantiated and executed.
+  admitted, instantiated and executed. Per-instance `import.meta` begins
+  as an empty extensible object with null prototype and no host authority.
+  Namespace objects retain live links to direct module bindings. Reserve
+  each identity once before filling cyclic namespace references. Preserve
+  UTF-16 key order, including integer names, and distinguish membership
+  from reading uninitialized exports.
 - A realm's lock transfers exclusive ownership for one top-level operation.
   Re-entry while occupied by an evaluation returns Busy. Release temporary
   storage and check cancellation before exposing any guest return or throw.

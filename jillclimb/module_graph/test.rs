@@ -411,3 +411,125 @@ fn deep_graph() {
         .join()
         .unwrap();
 }
+
+/// Namespace identities survive cycles and indirect imports. Imported
+/// namespace names are immutable and do not leak into the global scope.
+#[test]
+fn namespace_cycles() {
+    let modules = registry(&[
+        "import * as a from '1'; import {self as b} from '1'; import * as c from '2';
+         if (a.self !== a || a.other !== c || c.a !== a || b !== a) throw 1;
+         if (Object.getPrototypeOf(a) !== null || Object.isExtensible(a)) throw 2;
+         if (a[Symbol.toStringTag] !== 'Module') throw 3;
+         let keys=Reflect.ownKeys(a);
+         if (keys.length !== 3 || keys[0] !== 'other' || keys[1] !== 'self' ||
+             keys[2] !== Symbol.toStringTag) throw 4;
+         let failed=false; try { a=b; } catch(e) { failed=true; }
+         if (!failed) throw 5;
+         saved=a;",
+        "export * as self from '1'; export * as other from '2';",
+        "import * as aa from '1'; export {aa as a};",
+    ]);
+    let realm = Realm::new(&Local, &Policy::default());
+    let loader = Loader::default();
+    script(&realm, "let saved;");
+    run(realm.execute_module(ModuleKey(0), &modules, &loader)).unwrap();
+    script(&realm, "let prior=saved;");
+    run(realm.execute_module(ModuleKey(0), &modules, &loader)).unwrap();
+    assert_eq!(
+        script(
+            &realm,
+            "saved!==prior && prior.other.a===prior && typeof a==='undefined'"
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// Star exports hide default and ambiguous names. Two paths to the
+/// same namespace resolve to a single key and the same object.
+#[test]
+fn namespace_stars() {
+    let modules = registry(&[
+        "import * as ns from '1'; import * as target from '4';
+         if (ns.same !== target || 'clash' in ns || 'default' in ns) throw 1;
+         if (Object.keys(ns).length !== 1 || Reflect.ownKeys(target).length !== 1) throw 2;",
+        "export * from '2'; export * from '3';",
+        "export * as same from '4'; export * as clash from '4'; export * as default from '4';",
+        "import * as t from '4'; export {t as same}; export * as clash from '3';",
+        "",
+    ]);
+    let realm = Realm::new(&Local, &Policy::default());
+    run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
+}
+
+/// Namespaces and direct imports of an indirect binding must track
+/// subsequent mutation through the original closure. Default expressions
+/// capture a value and assignment to a namespace never writes the cell.
+#[test]
+fn live_namespaces() {
+    let modules = registry(&[
+        "import initial, {x, inc} from '2'; import {bag} from '1';
+         import * as direct from '2'; import * as reexport from '1';
+         if (bag !== direct || reexport.bag !== direct || direct.x !== x) throw 1;
+         if (inc()!==41 || reexport.x!==41 || direct.x!==41 || x!==41 || initial!==40) throw 2;
+         if (Reflect.set(bag,'x',41) || Reflect.set(bag,'no',1)) throw 3;
+         if (!Reflect.defineProperty(bag,'x',{ value: 41 })) throw 4;
+         if (Reflect.defineProperty(bag,'x',{ value: 42 }) ||
+             Reflect.defineProperty(bag,'x',{ writable: false })) throw 5;
+         let d=Object.getOwnPropertyDescriptor(bag,'x');
+         if (!d.writable || !d.enumerable || d.configurable || d.value !== 41) throw 6;
+         saved=bag; update=inc; read=()=>x;",
+        "export * as bag from '2'; export * from '2';",
+        "export let x=40; export function inc(){return ++x} export default x;",
+    ]);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        script(&realm, "let saved, update, read;");
+        run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
+        assert_eq!(
+            script(&realm, "update(); saved.x+read()"),
+            Value::Number(84.0)
+        );
+        assert_eq!(script(&realm, "saved.x=-1; saved.x"), Value::Number(42.0));
+    }
+}
+
+/// Membership and key-only iteration do not read uninitialized exports.
+/// Function and var bindings are available before their statements execute.
+#[test]
+fn namespace_tdz() {
+    let modules = registry(
+        &["import * as ns from '0'; import {later as alias} from '0';
+         if (!('later' in ns) || !('later' in Object.create(ns))) throw 1;
+         if (Reflect.ownKeys(ns).length!==4 || ns.before!==undefined || ns.f()!==42) throw 2;
+         try { ns.later; throw 3; } catch(e) { if (!(e instanceof ReferenceError)) throw e; }
+         try { alias; throw 4; } catch(e) { if (!(e instanceof ReferenceError)) throw e; }
+         try { Object.keys(ns); throw 5; } catch(e) { if (!(e instanceof ReferenceError)) throw e; }
+         try { ns.later=2; throw 6; } catch(e) { if (!(e instanceof TypeError)) throw e; }
+         try { alias=2; throw 7; } catch(e) { if (!(e instanceof TypeError)) throw e; }
+         export var before=1;
+         export function f(){return 42}
+         export const later=41;
+         if (ns.before+ns.later!==42 || alias!==41) throw 8;"],
+    );
+    let realm = Realm::new(&Local, &Policy::default());
+    run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
+}
+
+/// Arbitrary exported names sort by UTF-16 including integer, empty,
+/// prototype-like and supplementary keys from direct and star exports.
+#[test]
+fn namespace_order() {
+    let modules = registry(&[
+        r#"import * as ns from '1';
+         let k=Object.keys(ns);
+         if (k.length!==6 || k[0]!=='' || k[1]!=='10' || k[2]!=='2' ||
+             k[3]!=='__proto__' || k[4]!=='\u{10000}' || k[5]!=='\ue000') throw 1;
+         if (ns.__proto__!==42 || ns[2]!==42 || ns['']!==42) throw 2;"#,
+        "export * from '2'; export {value as '2', value as '10'} from '3';",
+        r#"const value=42; export {value as '\ue000', value as '__proto__', value as '', value as '\u{10000}'};"#,
+        "export let value=42;",
+    ]);
+    let realm = Realm::new(&Local, &Policy::default());
+    run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
+}

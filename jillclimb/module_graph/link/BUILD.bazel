@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "link",
+    src = "lib.rs",
+    visibility = ["//jillclimb/module_graph:__pkg__"],
+    deps = [
+        "//jillclimb/bytecode",
+        "//jillclimb/environment",
+        "//jillclimb/heap",
+        "//jillclimb/lexical",
+        "//jillclimb/module_graph/resolver",
+        "//jillclimb/module_graph/table",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)

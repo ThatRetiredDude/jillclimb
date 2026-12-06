@@ -9,5 +9,6 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/modules",
         "//jillclimb/policy",
+        "//jillclimb/value",
     ],
 )

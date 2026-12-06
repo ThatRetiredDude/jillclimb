@@ -9,6 +9,7 @@ use bytecode::{Constant, ConstantId, ModuleEntry, ModuleEntryId, Program};
 use call::ErrorKind;
 use modules::Instance;
 use policy::{Budget, Fault, Host, Resource};
+use value::ObjectId;
 
 /// An index into the immutable program list supplied for one evaluation.
 /// Different keys denote different modules even when they share source text.
@@ -137,6 +138,17 @@ impl<'a, H: Host, B: AsRef<[u8]>> Table<'a, H, B> {
         self.row(at)?.target.ok_or(Fault::InvalidState)
     }
 
+    /// An explicit exported name from a local, indirect or namespace entry.
+    pub fn exported(&self, at: Position) -> Result<Option<Name>, Fault<H::Error>> {
+        if let ModuleEntry::Export { exported, .. }
+        | ModuleEntry::ExportFrom { exported, .. }
+        | ModuleEntry::ExportNamespace { exported } = self.entry(at)?
+        {
+            return Ok(Some(at.name(exported)));
+        }
+        Ok(None)
+    }
+
     pub fn attributes(&self, at: Position) -> Result<&[ModuleSlot], Fault<H::Error>> {
         let start = self.offset(at)?.checked_add(1).ok_or(Fault::Overflow)?;
         let count = self.row(at)?.attributes;
@@ -201,6 +213,8 @@ pub struct Node {
     pub request: Option<ModuleKey>,
     pub seen: usize,
     pub instance: Option<Instance>,
+    pub namespace: Option<ObjectId>,
+    pub pending_namespace: Option<ModuleKey>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -211,6 +225,7 @@ pub struct Row {
     pub binding: Option<Binding>,
     pub seen: usize,
     pub previous: Option<Position>,
+    pub next_name: Option<Position>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

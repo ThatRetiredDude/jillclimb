@@ -3,13 +3,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::cmp::Ordering;
+
 use bytecode::ModuleEntry;
 use call::ErrorKind;
 use policy::{Budget, Fault, Host, Resource};
 use table::{Binding, LinkError, ModuleKey, Name, Position, Table};
 
 #[derive(Default)]
-struct Search {
+pub struct Search {
     epoch: usize,
 }
 
@@ -19,13 +21,56 @@ impl Search {
         Ok(self.epoch)
     }
 
+    /// Collect one module's explicit and star-propagated names in decreasing
+    /// UTF-16 order. Resolve each name separately to discard ambiguity.
+    /// Only one list is live at a time, even for circular namespace exports.
+    pub fn names<H, B>(
+        &mut self,
+        table: &mut Table<'_, H, B>,
+        budget: &mut Budget,
+        root: ModuleKey,
+    ) -> Result<Option<Position>, Fault<H::Error>>
+    where
+        H: Host,
+        B: AsRef<[u8]>,
+    {
+        let scan = self.advance()?;
+        let mut names = None;
+        let node = table.node_mut(root)?;
+        node.seen = scan;
+        node.previous = None;
+        let mut next = Some(root);
+        while let Some(key) = next {
+            budget.charge(table.host, Resource::Fuel, 1)?;
+            next = table.node(key)?.previous;
+            for index in 0..table.node(key)?.entries {
+                budget.charge(table.host, Resource::Fuel, 1)?;
+                let at = Position { key, index };
+                if let Some(name) = table.exported(at)? {
+                    if key == root || !table.units(name)?.eq("default".encode_utf16()) {
+                        insert_name(table, budget, &mut names, at, name)?;
+                    }
+                } else if let ModuleEntry::ExportStar = table.entry(at)? {
+                    let target = table.target(at)?;
+                    let child = table.node_mut(target)?;
+                    if child.seen != scan {
+                        child.seen = scan;
+                        child.previous = next;
+                        next = Some(target);
+                    }
+                }
+            }
+        }
+        Ok(names)
+    }
+
     /// An explicit export cuts off all stars. Following the remaining
     /// edges can reach zero, one or multiple distinct terminal bindings.
     /// Stars preserve the name, so one pending slot per module suffices
     /// until an explicit re-export redirects to a possibly different name.
     /// Each such redirection is fixed by its declaration and visited once
     /// per resolution, even in a cycle that renames on every edge.
-    fn resolve<H, B>(
+    pub fn resolve<H, B>(
         &mut self,
         table: &mut Table<'_, H, B>,
         budget: &mut Budget,
@@ -105,7 +150,7 @@ impl Search {
     }
 }
 
-enum Resolution {
+pub enum Resolution {
     Missing,
     Binding(Binding),
     Ambiguous,
@@ -122,14 +167,13 @@ pub fn validate<H, B>(
     table: &mut Table<'_, H, B>,
     budget: &mut Budget,
     first: ModuleKey,
-) -> Result<(), LinkError<H::Error>>
+) -> Result<Search, LinkError<H::Error>>
 where
     H: Host,
     B: AsRef<[u8]>,
 {
     let mut search = Search::default();
     let mut next = Some(first);
-    let mut namespace = false;
     while let Some(key) = next {
         budget.charge(table.host, Resource::Fuel, 1)?;
         next = table.node(key)?.next;
@@ -138,7 +182,8 @@ where
             let at = Position { key, index };
             let entry = table.entry(at)?;
             if let ModuleEntry::ImportNamespace { .. } = entry {
-                namespace = true;
+                let target = table.target(at)?;
+                table.row_mut(at)?.binding = Some(Binding::Namespace(target));
             }
             if let ModuleEntry::Import { imported, .. } | ModuleEntry::ExportFrom { imported, .. } =
                 entry
@@ -149,16 +194,43 @@ where
                     return Err(LinkError::Guest(ErrorKind::Syntax));
                 };
                 if matches!(entry, ModuleEntry::Import { .. }) {
-                    namespace |= matches!(binding, Binding::Namespace(_));
                     table.row_mut(at)?.binding = Some(binding);
                 }
             }
         }
     }
-    // TODO(anp) Construct a live namespace when the heap supports module
-    // namespace exotic objects. An ordinary copy would lose live bindings.
-    if namespace {
-        return Err(Fault::Unsupported.into());
+    Ok(search)
+}
+
+fn insert_name<H, B>(
+    table: &mut Table<'_, H, B>,
+    budget: &mut Budget,
+    first: &mut Option<Position>,
+    position: Position,
+    name: Name,
+) -> Result<(), Fault<H::Error>>
+where
+    H: Host,
+    B: AsRef<[u8]>,
+{
+    let mut previous = None;
+    let mut next = *first;
+    while let Some(at) = next {
+        let other = table.exported(at)?.ok_or(Fault::InvalidState)?;
+        match table.compare(budget, name, other)? {
+            Ordering::Equal => return Ok(()),
+            Ordering::Greater => break,
+            Ordering::Less => {
+                previous = Some(at);
+                next = table.row(at)?.next_name;
+            }
+        }
+    }
+    table.row_mut(position)?.next_name = next;
+    if let Some(prior) = previous {
+        table.row_mut(prior)?.next_name = Some(position);
+    } else {
+        *first = Some(position);
     }
     Ok(())
 }
@@ -177,13 +249,10 @@ where
         budget.charge(table.host, Resource::Fuel, 1)?;
         let at = Position { key, index };
         let entry = table.entry(at)?;
-        let (ModuleEntry::Export { exported, .. }
-        | ModuleEntry::ExportFrom { exported, .. }
-        | ModuleEntry::ExportNamespace { exported }) = entry
-        else {
+        let Some(exported) = table.exported(at)? else {
             continue;
         };
-        if table.compare(budget, name, at.name(exported))?.is_eq() {
+        if table.compare(budget, name, exported)?.is_eq() {
             if let ModuleEntry::Export { local, .. } = entry {
                 return Ok(Some(local_export(table, budget, at.name(local))?));
             }

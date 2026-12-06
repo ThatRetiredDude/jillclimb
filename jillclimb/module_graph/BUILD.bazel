@@ -8,7 +8,7 @@ interpreter_library(
         "//jillclimb/bytecode",
         "//jillclimb/environment",
         "//jillclimb/heap",
-        "//jillclimb/lexical",
+        "//jillclimb/module_graph/link",
         "//jillclimb/module_graph/requests",
         "//jillclimb/module_graph/resolver",
         "//jillclimb/module_graph/table",

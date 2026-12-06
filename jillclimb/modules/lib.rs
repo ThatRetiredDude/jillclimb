@@ -102,6 +102,10 @@ impl Instance {
         Ok(Self { code, scope })
     }
 
+    pub const fn code(self) -> CodeId {
+        self.code
+    }
+
     pub const fn scope(self) -> EnvironmentId {
         self.scope
     }

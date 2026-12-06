@@ -5,14 +5,13 @@
 
 use core::pin::pin;
 
-use bytecode::{Goal, ModuleEntry, Program};
-use environment::{BindingKind, EnvironmentHost, Environments};
+use bytecode::{Goal, Program};
+use environment::{EnvironmentHost, Environments};
 use heap::{Heap, HeapHost};
-use lexical::intern_name;
 use modules::Instance;
 use policy::{Budget, Fault, Host, Reservation, Resource};
 use programs::{ProgramHost, Programs};
-use table::{Binding, Position, Table};
+use table::Table;
 
 pub use requests::{ModuleLoader, ModuleRequest, ModuleResolution, module_specifier};
 pub use table::{LinkError, ModuleKey, ModuleSlot};
@@ -22,6 +21,7 @@ pub struct Plan<'a, B, S> {
     sources: &'a [Program<B>],
     slots: S,
     first: ModuleKey,
+    search: resolver::Search,
 }
 
 impl<'a, B, S> Plan<'a, B, S>
@@ -58,13 +58,14 @@ where
         };
         table.initialize(&mut memory)?;
         let first = pin!(requests::load(&mut table, &mut memory, root, loader)).await?;
-        resolver::validate(&mut table, &mut memory, first)?;
+        let search = resolver::validate(&mut table, &mut memory, first)?;
         memory.check(host)?;
         Ok((
             Self {
                 sources,
                 slots,
                 first,
+                search,
             },
             memory,
         ))
@@ -105,7 +106,15 @@ where
             node.instance = Some(module);
             next = node.next;
         }
-        pin!(imports(&table, &mut memory, heap, env, self.first)).await?;
+        pin!(link::attach(
+            &mut table,
+            &mut memory,
+            heap,
+            env,
+            self.first,
+            self.search
+        ))
+        .await?;
         // Borrowed programs have no further use. Only the postorder and
         // the realm's own code copies remain live during evaluation.
         let bytes = core::mem::size_of_val(table.slots);
@@ -161,55 +170,4 @@ where
         drop(self);
         budget.release(Resource::MemoryBytes, bytes)
     }
-}
-
-async fn imports<H, B>(
-    table: &Table<'_, H, B>,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    env: &mut Environments<H>,
-    first: ModuleKey,
-) -> Result<(), Fault<H::Error>>
-where
-    H: HeapHost + EnvironmentHost,
-    B: AsRef<[u8]>,
-{
-    let host = table.host;
-    let mut next = Some(first);
-    while let Some(key) = next {
-        budget.charge(host, Resource::Fuel, 1)?;
-        let node = table.node(key)?;
-        let scope = node.instance.ok_or(Fault::InvalidState)?.scope();
-        next = node.next;
-        for index in 0..node.entries {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let at = Position { key, index };
-            let ModuleEntry::Import { local, .. } = table.entry(at)? else {
-                continue;
-            };
-            let Some(Binding::Local(remote)) = table.row(at)?.binding else {
-                return Err(Fault::InvalidState);
-            };
-            let destination = table
-                .node(remote.key)?
-                .instance
-                .ok_or(Fault::InvalidState)?
-                .scope();
-            let name = pin!(intern_name(
-                host,
-                budget,
-                heap,
-                table.program(remote.key)?,
-                remote.id
-            ))
-            .await?;
-            let binding = env
-                .own(host, budget, destination, name)?
-                .ok_or(Fault::InvalidState)?;
-            let name = pin!(intern_name(host, budget, heap, table.program(key)?, local)).await?;
-            pin!(env.reserve(host, budget, 1)).await?;
-            env.create(host, budget, scope, name, BindingKind::Import(binding))?;
-        }
-    }
-    Ok(())
 }
