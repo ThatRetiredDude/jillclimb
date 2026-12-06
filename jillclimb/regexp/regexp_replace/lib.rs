@@ -13,7 +13,7 @@ use policy::{Budget, Fault, Host, Resource};
 use regexp::Pattern;
 use regexp_exec::{MatchFrame, MatchHost};
 use regexp_index::{Modes, advance};
-use regexp_instance::{LastIndex, PatternSource, fault, get_flags};
+use regexp_instance::{LastIndex, PatternSource, fault};
 use regexp_match::{Match, Matcher, Outcome};
 use substitution::{Piece, Template};
 use value::{ObjectId, StringId, Value};
@@ -373,15 +373,10 @@ where
     let Some(args) = Arguments::new(host, budget, heap, call)? else {
         return Ok(TYPE_ERROR);
     };
-    let step = pin!(get_flags(host, budget, heap, id)).await?;
-    budget.charge(host, Resource::Fuel, 1)?;
-    let BuiltinStep::Return(value) = step else {
-        return Ok(step);
-    };
-    let Some(observed) = Text::new(value)? else {
+    let Some(observed) = regexp_get::native_flags(host, budget, heap, id)? else {
         return Ok(TYPE_ERROR);
     };
-    let modes = Modes::scan(host, budget, observed.units(heap.strings()?)?)?;
+    let modes = Modes::scan(host, budget, observed.units(heap)?)?;
     let ObjectKind::RegExp { source, flags } = heap.kind(id)? else {
         if modes.global && !pin!(regexp_instance::reset(host, budget, heap, id)).await? {
             return Ok(TYPE_ERROR);

@@ -6,7 +6,7 @@ use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, RegExpMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use property::{Change, Descriptor, Partial};
+use property::{Change, Descriptor, Kind, Partial};
 use regexp_instance::LastIndex;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -243,7 +243,34 @@ fn atomic_exhaustion() {
     for mut policy in [Policy::default(), Policy::permissive()] {
         let build = |policy: &Policy| {
             let mut realm = Realm::new(policy);
-            let id = realm.regexp("(a)", "g");
+            let id = realm.regexp("(a)", "ig");
+            // The intrinsic getter assembles "gi", which is absent from
+            // the original heap. A failed replacement must leave it absent.
+            let getter = realm
+                .heap
+                .create_object(
+                    &Local,
+                    &mut realm.budget,
+                    ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Flags)),
+                    None,
+                )
+                .unwrap();
+            realm.define(
+                id,
+                "flags",
+                Descriptor {
+                    configurable: true,
+                    enumerable: false,
+                    kind: Kind::Accessor {
+                        get: Some(getter),
+                        set: None,
+                    },
+                }
+                .into(),
+            );
+            for flag in ["global", "ignoreCase"] {
+                realm.define(id, flag, Descriptor::data(Value::Boolean(true)).into());
+            }
             realm.define(id, "lastIndex", Partial::value(Value::Number(7.0)));
             let input = Value::String(realm.string("aa"));
             let template = Value::String(realm.string("$1!"));
@@ -258,8 +285,13 @@ fn atomic_exhaustion() {
             policy.set(Resource::Fuel, Limit::Finite(limit));
             let (mut r, id, input, template) = build(&policy);
             let bytes = r.budget.used(Resource::MemoryBytes);
+            let slots = r.heap.slot_count().unwrap();
             let result = r.replace(id, input, template);
             assert_eq!(r.budget.used(Resource::MemoryBytes), bytes);
+            assert_eq!(
+                r.heap.slot_count().unwrap(),
+                slots + u32::from(limit == cost)
+            );
             if limit == cost {
                 assert_eq!(r.text(result.unwrap()), [97, 33, 97, 33]);
                 assert_eq!(r.index(id), Value::Number(0.0));
