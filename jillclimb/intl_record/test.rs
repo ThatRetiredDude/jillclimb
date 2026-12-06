@@ -1,0 +1,113 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intl_record::{Data, Parts, Size, Source, record};
+use policy::{Budget, Fault, Policy};
+use property::Kind;
+use value::{ObjectId, PropertyKey, Value};
+
+fn get(heap: &Heap<Local>, budget: &mut Budget, object: ObjectId, name: &str) -> Option<Value> {
+    let name = heap
+        .find(&Local, budget, &name.encode_utf16().collect::<Vec<_>>())
+        .unwrap()?;
+    let field = heap
+        .own(&Local, budget, object, PropertyKey::String(name))
+        .unwrap()?;
+    assert!(field.enumerable && field.configurable);
+    let Kind::Data {
+        value,
+        writable: true,
+    } = field.kind
+    else {
+        panic!("expected writable data");
+    };
+    Some(value)
+}
+
+fn units(heap: &Heap<Local>, value: Value) -> &[u16] {
+    let Value::String(id) = value else {
+        panic!("expected a string");
+    };
+    heap.string(id).unwrap()
+}
+
+/// Optional range sources are omitted, and each part is a fresh mutable
+/// object with the original UTF-16 text in array insertion order.
+#[test]
+fn parts() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let parts = [
+        ("literal", Data::String("🦆"), None),
+        ("year", Data::Units(&[0xd800]), Some(Source::End)),
+    ];
+    let mut size = Size::array();
+    for (kind, text, source) in parts {
+        size.part::<()>(kind, text, source).unwrap();
+    }
+    ready(heap.reserve(&Local, &mut budget, size.slots, size.units)).unwrap();
+    let mut batch = heap.batch();
+    let list = Parts::new(&Local, &mut budget, &mut batch).unwrap();
+    for (kind, text, source) in parts {
+        list.push(&Local, &mut budget, &mut batch, kind, text, source)
+            .unwrap();
+    }
+    batch.commit();
+    let Value::Object(list) = list.value() else {
+        panic!("expected array");
+    };
+    assert_eq!(
+        heap.kind(list).unwrap(),
+        ObjectKind::Array {
+            length: 2,
+            writable: true
+        }
+    );
+    let Some(Value::Object(first)) = get(&heap, &mut budget, list, "0") else {
+        panic!("missing part");
+    };
+    let Some(Value::Object(last)) = get(&heap, &mut budget, list, "1") else {
+        panic!("missing part");
+    };
+    assert_ne!(first, last);
+    assert_eq!(get(&heap, &mut budget, first, "source"), None);
+    assert_eq!(
+        units(&heap, get(&heap, &mut budget, first, "value").unwrap()),
+        [0xd83e, 0xdd86]
+    );
+    assert_eq!(
+        units(&heap, get(&heap, &mut budget, last, "value").unwrap()),
+        [0xd800]
+    );
+    assert_eq!(
+        units(&heap, get(&heap, &mut budget, last, "source").unwrap()),
+        b"endRange".map(u16::from)
+    );
+}
+
+/// Overflow preserves the measurement and a bad foreign reference aborts
+/// record creation without leaking staged keys into the realm.
+#[test]
+fn failed_record() {
+    let fields = [("unused-key-123", Value::Object(ObjectId::new(u32::MAX)))];
+    let mut size = Size {
+        slots: 0,
+        units: usize::MAX,
+    };
+    let old = size;
+    assert!(matches!(size.record::<(), _>(fields), Err(Fault::Overflow)));
+    assert_eq!(size, old);
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let mut size = Size::default();
+    size.record::<(), _>(fields).unwrap();
+    ready(heap.reserve(&Local, &mut budget, size.slots, size.units)).unwrap();
+    record(&Local, &mut budget, &mut heap.batch(), fields).unwrap_err();
+    assert!(
+        heap.find(&Local, &mut budget, &b"unused-key-123".map(u16::from))
+            .unwrap()
+            .is_none()
+    );
+}
