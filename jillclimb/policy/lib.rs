@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use core::convert::Infallible;
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};
 use core::future::{Future, poll_fn, ready};
@@ -205,11 +206,7 @@ impl Budget {
     where
         H: Host,
     {
-        self.status()?;
-        if host.cancelled() {
-            return Err(self.stop(Stop::Cancelled));
-        }
-        Ok(())
+        self.poll(host).map_err(Stop::fault)
     }
 
     /// Charge before doing work or reserving storage. A failed charge is atomic.
@@ -222,7 +219,16 @@ impl Budget {
     where
         H: Host,
     {
-        let next = self.check_charge(host, resource, amount)?;
+        self.spend(host, resource, amount).map_err(Stop::fault)
+    }
+
+    /// Charge synchronous work without carrying storage or service errors
+    /// through the caller's stack. Even a zero charge polls cancellation.
+    pub fn spend<H>(&mut self, host: &H, resource: Resource, amount: usize) -> Result<(), Stop>
+    where
+        H: Host,
+    {
+        let next = self.projected(host, resource, amount)?;
         self.used.set(resource, next);
         Ok(())
     }
@@ -238,9 +244,7 @@ impl Budget {
     where
         H: Host,
     {
-        self.check(host)?;
-        self.after_charge(resource, amount)
-            .map_err(|stop| self.stop(stop))
+        self.projected(host, resource, amount).map_err(Stop::fault)
     }
 
     /// Plan replacement of a buffer whose current storage is already charged.
@@ -372,6 +376,29 @@ impl Budget {
             return Err(Fault::Capacity);
         }
         Ok((buffer, guard))
+    }
+
+    fn poll<H>(&mut self, host: &H) -> Result<(), Stop>
+    where
+        H: Host,
+    {
+        if let Some(stop) = self.stopped {
+            return Err(stop);
+        }
+        if host.cancelled() {
+            self.stopped = Some(Stop::Cancelled);
+            return Err(Stop::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn projected<H>(&mut self, host: &H, resource: Resource, amount: usize) -> Result<usize, Stop>
+    where
+        H: Host,
+    {
+        self.poll(host)?;
+        self.after_charge(resource, amount)
+            .map_err(|stop| *self.stopped.get_or_insert(stop))
     }
 
     fn after_charge(&self, resource: Resource, amount: usize) -> Result<usize, Stop> {
@@ -531,8 +558,9 @@ impl Drop for Reservation<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Stop {
+/// Terminal budget failures. No host operation can produce a payload here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stop {
     Cancelled,
     Exhausted(Resource),
     Overflow,
@@ -540,7 +568,8 @@ enum Stop {
 }
 
 impl Stop {
-    const fn fault<E>(self) -> Fault<E> {
+    /// Preserve the exact terminal cause at a host-facing boundary.
+    pub const fn fault<E>(self) -> Fault<E> {
         match self {
             Self::Cancelled => Fault::Cancelled,
             Self::Exhausted(resource) => Fault::Exhausted(resource),
@@ -549,6 +578,14 @@ impl Stop {
         }
     }
 }
+
+impl Display for Stop {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.fault::<Infallible>(), f)
+    }
+}
+
+impl Error for Stop {}
 
 /// Interpreter failures bypass guest exception handling.
 #[derive(Debug, Eq, PartialEq)]

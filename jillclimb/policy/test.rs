@@ -9,7 +9,7 @@ use std::pin::pin;
 use std::str::ParseBoolError;
 use std::task::{Context, Poll, Waker};
 
-use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use policy::{Budget, Fault, Host, Limit, Policy, Resource, Stop};
 
 struct TestHost(bool);
 
@@ -624,4 +624,62 @@ fn bounded_staging_future() {
         assert_eq!(guard.used(Resource::HostOperations), 0);
     }
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
+}
+
+/// Synchronous charges and reservations share the first failure. Releasing
+/// scratch refunds storage and leaves work already performed charged.
+#[test]
+fn synchronous_work_uses_the_same_meter() {
+    let host = TestHost(false);
+    let cancelled = TestHost(true);
+    let work = Resource::VerifyWork;
+    let scratch = Resource::MemoryBytes;
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for limit in [0, 3] {
+            policy.set(work, Limit::Finite(limit));
+            let mut budget = Budget::new(&policy);
+            {
+                let mut guard = budget.reserve(&host, scratch, 5).unwrap();
+                assert_eq!(guard.check_charge(&host, work, limit), Ok(limit));
+                assert_eq!(guard.used(work), 0);
+                assert_eq!(guard.spend(&host, work, limit), Ok(()));
+                assert_eq!(guard.spend(&host, work, 0), Ok(()));
+                assert_eq!(guard.spend(&host, work, 1), Err(Stop::Exhausted(work)));
+                assert_eq!(guard.check(&cancelled), Err(Fault::Exhausted(work)));
+            }
+            assert_eq!(budget.used(work), limit);
+            assert_eq!(budget.used(scratch), 0);
+            assert_eq!(budget.charge(&host, work, 0), Err(Fault::Exhausted(work)));
+        }
+        let mut budget = Budget::new(&policy);
+        assert_eq!(budget.spend(&cancelled, work, 0), Err(Stop::Cancelled));
+        assert_eq!(budget.check_charge(&host, work, 1), Err(Fault::Cancelled));
+        assert_eq!(budget.used(work), 0);
+    }
+}
+
+/// Unlimited work retains representation checks. Converting a small terminal
+/// cause preserves its variant and message without host or guest data.
+#[test]
+fn synchronous_failures_are_small_and_lossless() {
+    let host = TestHost(false);
+    let mut budget = Budget::new(&Policy::permissive());
+    let fuel = Resource::Fuel;
+    assert_eq!(budget.spend(&host, fuel, usize::MAX), Ok(()));
+    assert_eq!(budget.spend(&host, fuel, 1), Err(Stop::Overflow));
+    assert_eq!(budget.used(fuel), usize::MAX);
+    let mut invalid = Budget::new(&Policy::permissive());
+    invalid.invalidate();
+    assert_eq!(invalid.spend(&host, fuel, 0), Err(Stop::InvalidState));
+    assert!(size_of::<Stop>() <= 4);
+    for (stop, fault) in [
+        (Stop::Cancelled, Fault::<Infallible>::Cancelled),
+        (Stop::Exhausted(fuel), Fault::Exhausted(fuel)),
+        (Stop::Overflow, Fault::Overflow),
+        (Stop::InvalidState, Fault::InvalidState),
+    ] {
+        assert_eq!(stop.fault(), fault);
+        assert_eq!(stop.to_string(), fault.to_string());
+        assert!(stop.source().is_none());
+    }
 }
