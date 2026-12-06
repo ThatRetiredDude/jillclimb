@@ -136,3 +136,36 @@ fn nested_conversions() {
         .join()
         .unwrap();
 }
+
+/// Promise jobs can suspend through several native families, propagating
+/// either a value or the original thrown object to the next reaction.
+#[test]
+fn nested_method_jobs() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let pristine = run(Pristine::new(&Local, &policy)).unwrap();
+        let source = "
+            var log = ''; var ok = false; var reason = {};
+            var inner = {valueOf: function () { log += 'B'; if (fail) throw reason; return 42; }};
+            var outer = {valueOf: function () {
+                log += 'N';
+                return JSON.parse('2', function (k,v) { log += 'J'; return BigInt(inner); });
+            }};
+            Promise.resolve(0).then(function () { log += 'P'; return Number(outer); })
+                .then(function (n) { ok = !fail && n === 42; },
+                      function (e) { ok = fail && e === reason; });
+            log === ''";
+        let options = CompileOptions::default();
+        let start = run(compile(&Local, source, options, &policy)).unwrap();
+        let check = run(compile(&Local, "ok && log === 'PNJB'", options, &policy)).unwrap();
+        for flag in ["var fail = true;", "var fail = false;"] {
+            let toggle = run(compile(&Local, flag, options, &policy)).unwrap();
+            let realm = Realm::from_template(&Local, &policy, &pristine);
+            run(realm.execute(&toggle)).unwrap();
+            assert_eq!(run(realm.execute(&start)).unwrap(), Value::Boolean(true));
+            assert!(run(realm.run_next_job()).unwrap());
+            assert!(run(realm.run_next_job()).unwrap());
+            assert!(!run(realm.run_next_job()).unwrap());
+            assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+        }
+    }
+}
