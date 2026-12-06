@@ -40,11 +40,10 @@ impl Chains {
         let Link::Head(group) = first.link else {
             return Ok(());
         };
-        if group.callback.index() >= first.id.index()
-            || !heap.kind(group.callback).is_ok_and(ObjectKind::is_callable)
-        {
+        if group.callback.index() >= first.id.index() {
             return Err(SnapshotError::Invalid);
         }
+        require_callable(heap, group.callback)?;
         let mut id = group.last;
         loop {
             input.work(1)?;
@@ -204,43 +203,41 @@ where
                     check_value(heap, value, &valid_bigint)?;
                 }
             } else if let Some(ObjectKind::PromiseFunction(function)) = kind {
-                let valid = match function {
+                match function {
                     Function::Resolve(resolver) | Function::Reject(resolver) => {
-                        resolver.issued(source(heap, resolver.promise())?)
+                        if !resolver.issued(source(heap, resolver.promise())?) {
+                            return Err(SnapshotError::Invalid);
+                        }
                     }
                     Function::Element(e) => {
                         chains.visit(input, heap, e)?;
+                        if e.id != id {
+                            return Err(SnapshotError::Invalid);
+                        }
                         if let Some(Ok(value) | Err(value)) = e.result {
                             check_value(heap, value, &valid_bigint)?;
                         }
-                        e.id == id
                     }
-                    Function::RejectElement(primary) => {
-                        chains.pair(heap, id, primary)?;
-                        true
-                    }
+                    Function::RejectElement(primary) => chains.pair(heap, id, primary)?,
                     Function::Finally { ctor, callback, .. } => {
-                        heap.kind(ctor).is_ok_and(ObjectKind::is_callable)
-                            && is_constructor(input, heap, ctor)?
-                            && heap.kind(callback).is_ok_and(ObjectKind::is_callable)
+                        require_callable(heap, ctor)?;
+                        if !is_constructor(input, heap, ctor)? {
+                            return Err(SnapshotError::Invalid);
+                        }
+                        require_callable(heap, callback)?;
                     }
                     Function::Thunk(Settlement::Fulfilled(value) | Settlement::Rejected(value)) => {
                         check_value(heap, value, &valid_bigint)?;
-                        true
                     }
                     Function::Executor { id: owner, capture } => {
-                        id == owner
-                            && match capture {
-                                Capture::Empty | Capture::Invalid => true,
-                                Capture::Ready(pair) => {
-                                    heap.kind(pair.resolve).is_ok_and(ObjectKind::is_callable)
-                                        && heap.kind(pair.reject).is_ok_and(ObjectKind::is_callable)
-                                }
-                            }
+                        if id != owner {
+                            return Err(SnapshotError::Invalid);
+                        }
+                        if let Capture::Ready(pair) = capture {
+                            require_callable(heap, pair.resolve)?;
+                            require_callable(heap, pair.reject)?;
+                        }
                     }
-                };
-                if !valid {
-                    return Err(SnapshotError::Invalid);
                 }
             }
         }
@@ -348,10 +345,15 @@ where
     R: Reader,
 {
     let id = ObjectId::new(input.u32()?);
-    if !heap.kind(id).is_ok_and(ObjectKind::is_callable) {
-        return Err(SnapshotError::Invalid);
-    }
+    require_callable(heap, id)?;
     Ok(id)
+}
+
+fn require_callable<H, C>(heap: &Heap<H>, id: ObjectId) -> Result<(), SnapshotError<H::Error, C>>
+where
+    H: HeapHost,
+{
+    SnapshotError::require_link(heap.kind(id).map(ObjectKind::is_callable))
 }
 
 fn source<H, C>(heap: &Heap<H>, id: ObjectId) -> Result<Promise, SnapshotError<H::Error, C>>
@@ -368,7 +370,8 @@ fn element<H, E>(heap: &Heap<H>, id: ObjectId) -> Result<Element, SnapshotError<
 where
     H: HeapHost,
 {
-    if let Ok(ObjectKind::PromiseFunction(Function::Element(item))) = heap.kind(id)
+    if let ObjectKind::PromiseFunction(Function::Element(item)) =
+        heap.kind(id).map_err(SnapshotError::link)?
         && item.id == id
     {
         return Ok(item);
