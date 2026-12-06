@@ -72,6 +72,12 @@ pub enum Record {
         key: PropertyKey,
         descriptor: Option<Descriptor>,
     },
+    /// A cell always follows its original property. Tag 11 also
+    /// reconstructs a live mapping; tag 6 retains only the binding.
+    Parameter {
+        cell: Parameter,
+        attached: bool,
+    },
     ClassField(ClassField),
     ForIn(Option<ObjectId>),
     ForInKey {
@@ -131,6 +137,14 @@ impl Record {
                 out.u8(25)?;
                 out.u32(owner.index())?;
                 cell.write(out)
+            }
+            Self::Parameter { cell, attached } => {
+                write_words(
+                    out,
+                    if attached { 11 } else { 6 },
+                    [cell.property, cell.scope],
+                )?;
+                out.value(cell.value)
             }
             Self::BoundArgument(value) => {
                 out.u8(7)?;
@@ -263,6 +277,10 @@ impl Record {
                 NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
             )),
             0 => Ok(Self::Root(read_index(input)?)),
+            tag @ (6 | 11) => Ok(Self::Parameter {
+                cell: Parameter::read(input)?,
+                attached: tag == 11,
+            }),
             7 => Ok(Self::BoundArgument(input.value()?)),
             104 => Ok(Self::RegExpHead(regexp_record::Head::read(input)?)),
             105 => Ok(Self::RegExpTail(regexp_record::Tail::read(input)?)),
@@ -338,6 +356,28 @@ pub struct JointItem {
     pub key: Option<PropertyKey>,
     pub padding: Value,
     pub done: bool,
+}
+
+/// The original scope and index survive detachment and deletion.
+#[derive(Clone, Copy)]
+pub struct Parameter {
+    pub property: u32,
+    pub scope: u32,
+    pub value: Value,
+}
+
+impl Parameter {
+    fn read<H, R>(input: &mut Decoder<'_, H, R>) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        Ok(Self {
+            property: input.u32()?,
+            scope: input.u32()?,
+            value: input.value()?,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -646,6 +686,10 @@ where
             out.size(index)
         }
         ObjectKind::RawJson => out.u8(21),
+        ObjectKind::Arguments { mapped } => {
+            out.u8(22)?;
+            out.flag(mapped)
+        }
         ObjectKind::ArrayBuffer(id) => write_words(out, 31, [id.index()]),
         ObjectKind::TypedArray { buffer, view } => {
             write_words(out, 32, [buffer.index()])?;
@@ -676,7 +720,6 @@ where
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
         ObjectKind::ModuleNamespace { .. }
-        | ObjectKind::Arguments { .. }
         | ObjectKind::AsyncGenerator(_)
         | ObjectKind::Await { .. } => Err(Fault::Unsupported.into()),
     }
@@ -794,6 +837,9 @@ where
             index: input.size()?,
         },
         21 => ObjectKind::RawJson,
+        22 => ObjectKind::Arguments {
+            mapped: input.flag()?,
+        },
         31 => ObjectKind::ArrayBuffer(BufferId::new(input.u32()?)),
         32 => ObjectKind::TypedArray {
             buffer: ObjectId::new(input.u32()?),

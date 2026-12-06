@@ -654,7 +654,9 @@ fn mapped_parameters_and_capture() {
     );
     env.map_arguments(&READY, &mut budget, params, |meter, id| {
         assert_eq!(id, name);
-        batch.map_parameter(&READY, meter, args, index).map(Some)
+        batch
+            .map_parameter(&READY, meter, args, index, params.index())
+            .map(Some)
     })
     .unwrap();
     batch.commit();

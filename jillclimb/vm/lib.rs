@@ -1006,8 +1006,10 @@ impl<H: Runtime> State<H> {
                     let heap = heap.ok_or(Fault::InvalidState)?;
                     Ok(heap.global_scope(realm)? == scope.get())
                 }
-                // TODO(anp) Accept mapped cells after linking to restored arguments.
-                SnapshotLink::Parameter { .. } => Ok(false),
+                SnapshotLink::Parameter { id, .. } => {
+                    heap.ok_or(Fault::InvalidState)?.parameter(id)?;
+                    Ok(true)
+                }
                 SnapshotLink::PrivateName(id) => {
                     let text = heap.ok_or(Fault::InvalidState)?.string(id)?;
                     Ok(text.len() > 1 && text.first() == Some(&u16::from(b'#')))
@@ -1053,6 +1055,7 @@ impl<H: Runtime> State<H> {
                 valid_value,
                 |id| Ok(heap.symbol_key(id)?.is_none()),
             )?;
+            arguments::check_snapshot(input, heap, &self.environments, programs)?;
             template::check_snapshot(input, heap, programs)?;
             let mut unclaimed = input.expected(Resource::Frames);
             for index in 0..heap.slot_count()? {

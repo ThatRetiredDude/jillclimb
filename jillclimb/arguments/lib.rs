@@ -4,13 +4,17 @@
 
 use core::pin::pin;
 
-use bytecode::{Constant, Declaration, Function, FunctionId, FunctionKind, Instruction, Program};
-use environment::EnvironmentHost;
+use bytecode::{
+    Constant, Declaration, Function, FunctionId, FunctionKind, Instruction, Program, Target,
+};
+use environment::{EnvironmentHost, Environments};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, WellKnownSymbol};
 use lexical::Bindings;
-use policy::{Budget, Fault, Host, Resource};
+use policy::{Budget, Fault, Resource};
+use programs::{CodeId, ProgramHost, Programs};
 use property::{Descriptor, Kind};
+use snapshot::{Decoder, Reader, SnapshotError};
 use value::{ObjectId, PropertyKey, Value};
 
 /// Create arguments in the function's own parameter environment. A mapped
@@ -82,10 +86,14 @@ where
     if mapped {
         // Link one mutable binding per distinct name. Both stores roll back
         // together. After the environment commits there are no host calls.
+        let scope = bindings.scope;
         bindings
             .env
-            .map_arguments(host, bindings.budget, bindings.scope, |budget, name| {
-                let Some(index) = formal(host, budget, program, meta, batch.string(name)?)? else {
+            .map_arguments(host, bindings.budget, scope, |budget, name| {
+                let Some(index) = formal(program, meta, batch.string(name)?, || {
+                    budget.charge(host, Resource::Fuel, 1)
+                })?
+                else {
                     return Ok(None);
                 };
                 if index >= count {
@@ -94,13 +102,83 @@ where
                 let key = batch
                     .find_index(host, budget, index)?
                     .ok_or(Fault::InvalidState)?;
-                Ok(Some(batch.map_parameter(host, budget, object, key)?))
+                Ok(Some(batch.map_parameter(
+                    host,
+                    budget,
+                    object,
+                    key,
+                    scope.index(),
+                )?))
             })?;
     } else {
         bindings.budget.check(host)?;
     }
     batch.commit();
     Ok(object)
+}
+
+/// Resolve aliases against the verified prologue of the original invocation.
+/// All links already name distinct cells, so equal counts also exclude orphans.
+pub fn check_snapshot<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    heap: &Heap<H>,
+    environments: &Environments<H>,
+    programs: &Programs<H>,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost + EnvironmentHost + ProgramHost,
+    R: Reader,
+{
+    if environments.parameter_count() != heap.parameter_count() {
+        return Err(SnapshotError::Invalid);
+    }
+    environments.check_parameters(input, |input, binding, owner| {
+        let site = heap
+            .parameter_site(binding.id)
+            .map_err(SnapshotError::link)?;
+        if site.scope != binding.scope.index()
+            || binding.callee.index() >= site.owner.index()
+            || heap.realm_of(binding.callee).map_err(SnapshotError::link)?
+                != heap.realm_of(site.owner).map_err(SnapshotError::link)?
+            || owner.is_some_and(|id| id != site.owner)
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        let ObjectKind::Function {
+            program, function, ..
+        } = heap.kind(binding.callee).map_err(SnapshotError::link)?
+        else {
+            return Err(SnapshotError::Invalid);
+        };
+        let code = programs
+            .borrowed(CodeId(program))
+            .map_err(SnapshotError::link)?;
+        let function = FunctionId(function);
+        let meta = code.function(function).ok_or(SnapshotError::Invalid)?;
+        if owner.is_none() {
+            // Verifying bytecode guarantees at most one arguments instruction
+            // in a function and the required declarations before a mapped one.
+            let bounds = code.bounds(Some(function)).ok_or(SnapshotError::Invalid)?;
+            let mut mapped = false;
+            for pc in bounds.start.0..bounds.end.0 {
+                input.work(1)?;
+                if let Some(Instruction::Arguments { mapped: active, .. }) =
+                    code.instruction(Target(pc))
+                {
+                    mapped = active;
+                    break;
+                }
+            }
+            if !mapped {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        let name = heap.string(binding.name).map_err(SnapshotError::link)?;
+        if formal(&code, meta, name, || input.work(1))? != Some(site.index) {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(site.owner)
+    })
 }
 
 fn attributes<H>(
@@ -152,30 +230,29 @@ where
 
 /// The last occurrence shadows earlier occurrences even if the caller
 /// omitted the corresponding argument. Compare decoded names across pool IDs.
-fn formal<H, B>(
-    host: &H,
-    budget: &mut Budget,
+fn formal<B, E, F>(
     program: &Program<B>,
     function: Function,
     name: &[u16],
-) -> Result<Option<u32>, Fault<H::Error>>
+    mut work: impl FnMut() -> Result<(), F>,
+) -> Result<Option<u32>, F>
 where
-    H: Host,
     B: AsRef<[u8]>,
+    F: From<Fault<E>>,
 {
     let mut pc = function.entry;
     for index in (0..function.length).rev() {
-        budget.charge(host, Resource::Fuel, 1)?;
+        work()?;
         let Some(Instruction::Declare {
             name: key,
             kind: Declaration::Var,
         }) = program.instruction(pc)
         else {
-            return Err(Fault::InvalidState);
+            return Err(Fault::InvalidState.into());
         };
         pc.0 = pc.0.checked_add(1).ok_or(Fault::Overflow)?;
         let Some(Constant::String(text)) = program.constant(key) else {
-            return Err(Fault::InvalidState);
+            return Err(Fault::InvalidState.into());
         };
         let units = program.text(text).ok_or(Fault::InvalidState)?;
         if units.len() != name.len() {
@@ -183,7 +260,7 @@ where
         }
         let mut equal = true;
         for (a, &b) in units.zip(name) {
-            budget.charge(host, Resource::Fuel, 1)?;
+            work()?;
             if a != b {
                 equal = false;
                 break;

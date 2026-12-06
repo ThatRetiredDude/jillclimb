@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/activation_snapshot",
+        "//jillclimb/arguments",
         "//jillclimb/bigint_store",
         "//jillclimb/bootstrap",
         "//jillclimb/buffer_snapshot",

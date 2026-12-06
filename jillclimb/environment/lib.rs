@@ -1017,6 +1017,58 @@ impl<H: EnvironmentHost> Environments<H> {
         Ok(())
     }
 
+    /// Check mapped bindings together so a function invocation can own
+    /// indices of only one arguments object. The argument values and the
+    /// visible 'arguments' binding may have changed independently.
+    pub fn check_parameters<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        mut check: impl FnMut(
+            &mut Decoder<'_, H, R>,
+            ParameterBinding,
+            Option<ObjectId>,
+        ) -> Result<ObjectId, SnapshotError<H::Error, R::Error>>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        if self.parameters == 0 {
+            return Ok(());
+        }
+        let slots = self.slots.read()?;
+        for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
+            input.work(1)?;
+            let Record::Scope(Scope {
+                kind:
+                    ScopeKind::Function(FunctionBinding {
+                        callee: Some(callee),
+                        ..
+                    }),
+                mut head,
+                ..
+            }) = slot.0
+            else {
+                continue;
+            };
+            let mut owner = None;
+            while let Some(id) = head {
+                input.work(1)?;
+                let b = self.binding(id).map_err(SnapshotError::link)?;
+                head = b.previous;
+                if let Some(Shared::Parameter(id)) = b.shared {
+                    let link = ParameterBinding {
+                        id,
+                        callee,
+                        scope: b.owner,
+                        name: b.name,
+                    };
+                    owner = Some(check(input, link, owner)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Restore scopes without external function or parameter links.
     pub fn read_snapshot<R>(
         host: &H,
@@ -1500,6 +1552,14 @@ impl FunctionBinding {
     pub const fn receiver(self) -> Option<Value> {
         self.this
     }
+}
+
+/// One validated function binding whose storage lives in the heap.
+pub struct ParameterBinding {
+    pub id: ParameterId,
+    pub callee: ObjectId,
+    pub scope: EnvironmentId,
+    pub name: StringId,
 }
 
 /// External links for which the realm must check the target's kind.

@@ -204,7 +204,7 @@ impl Mapped {
             .unwrap()
         );
         let cell = heap
-            .map_parameter(&host, &mut budget, object, name)
+            .map_parameter(&host, &mut budget, object, name, 1)
             .unwrap();
         Self {
             host,
@@ -4997,7 +4997,8 @@ fn reject_invalid_parameter_writes() {
         panic!("expected index")
     };
     assert_eq!(
-        m.heap.map_parameter(&m.host, &mut m.budget, m.object, name),
+        m.heap
+            .map_parameter(&m.host, &mut m.budget, m.object, name, 1),
         Err(Fault::InvalidState)
     );
     assert!(ParameterId::new(0).is_none());
