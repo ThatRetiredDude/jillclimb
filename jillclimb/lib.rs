@@ -37,7 +37,8 @@ pub use jillclimb_parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, Patte
 pub use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};
 pub use jillclimb_programs::{ProgramHost, ProgramSlot};
 pub use jillclimb_snapshot::{
-    Atom, Checkpoint, Reader as SnapshotReader, SnapshotError, Writer as SnapshotWriter,
+    Atom, Checkpoint, Reader as SnapshotReader, SnapshotError, SnapshotRecordError,
+    Writer as SnapshotWriter,
 };
 pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionHost};
 pub use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};

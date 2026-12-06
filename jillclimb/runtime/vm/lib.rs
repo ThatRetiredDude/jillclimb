@@ -29,7 +29,9 @@ use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
 use jillclimb_realm_lease::{Changes, ReadLease, WriteLease};
 use jillclimb_regexp_host::PatternHost;
-use jillclimb_snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+};
 use jillclimb_suspension::{SuspensionHost, Suspensions};
 use jillclimb_value::{BigIntId, ObjectId, RealmId, StringId, Value};
 use jillclimb_vm_call::{Activation, Async, CallArgs, Calls, Flow, Generator};
@@ -925,12 +927,12 @@ impl<H: Runtime> State<H> {
         }
         pin!(self.restore_heap(host, &mut input)).await?;
         if secondary != self.heap.as_ref().is_some_and(Heap::has_secondary) {
-            return Err(SnapshotError::Invalid);
+            return Err(SnapshotRecordError::RealmFlag.into());
         }
         pin!(self.restore_links(host, &mut input)).await?;
         for &resource in Resource::ALL {
             if self.budget.used(resource) != checkpoint.budget().used(resource) {
-                return Err(SnapshotError::Invalid);
+                return Err(SnapshotRecordError::Usage(resource).into());
             }
         }
         input.finish()?;

@@ -9,7 +9,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+};
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 const VERSION: u32 = 1;
@@ -155,7 +157,13 @@ fn authority_stays_outside_the_stream() {
     state.charge(&host, Resource::MemoryBytes, 1).unwrap();
     assert_eq!(
         input.require_memory(&state, 16),
-        Err(SnapshotError::Invalid)
+        Err(SnapshotError::Record(SnapshotRecordError::Usage(
+            Resource::MemoryBytes
+        )))
+    );
+    assert_eq!(
+        input.require_memory(&state, usize::MAX),
+        Err(SnapshotError::Record(SnapshotRecordError::Size))
     );
     input.finish().unwrap();
     assert_eq!(state.policy(), &policy);
@@ -233,12 +241,19 @@ fn rejects_malformed() {
     for probe in 0..3 {
         let mut data = tape.clone();
         let (mut input, _) = Decoder::new(&host, &mut data, &checkpoint, &policy, VERSION).unwrap();
-        let error = match probe {
-            0 => input.value().unwrap_err(),
-            1 => input.flag().unwrap_err(),
-            _ => input.u64().unwrap_err(),
+        let (error, expected) = match probe {
+            0 => (input.value().unwrap_err(), SnapshotRecordError::ValueTag),
+            1 => (input.flag().unwrap_err(), SnapshotRecordError::Flag),
+            _ => (input.u64().unwrap_err(), SnapshotRecordError::FieldType),
         };
-        assert_eq!(error, SnapshotError::Invalid);
+        assert_eq!(error, SnapshotError::Record(expected));
+        assert_eq!(
+            error
+                .source()
+                .unwrap()
+                .downcast_ref::<SnapshotRecordError>(),
+            Some(&expected)
+        );
     }
     let mut short = tape.clone();
     short.0.pop_back();
@@ -253,6 +268,22 @@ fn rejects_malformed() {
     let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
     input.u8().unwrap();
     assert_eq!(input.finish(), Err(SnapshotError::Trailing));
+}
+
+/// Messages do not interpolate guest-controlled codec or host text.
+/// Embedders can still inspect the original concrete cause.
+#[test]
+fn private_error_sources() {
+    let codec: SnapshotError<Infallible, _> =
+        SnapshotError::Codec(std::io::Error::other("private text"));
+    assert_eq!(codec.to_string(), "snapshot codec failure");
+    assert!(codec.source().unwrap().is::<std::io::Error>());
+    let host: SnapshotError<_, Infallible> =
+        SnapshotError::Fault(Fault::Host(std::io::Error::other("private text")));
+    assert_eq!(host.to_string(), "host failure");
+    let fault = host.source().unwrap();
+    assert!(fault.is::<Fault<std::io::Error>>());
+    assert!(fault.source().unwrap().is::<std::io::Error>());
 }
 
 /// Unaccounted frames and host calls block export. Codec errors keep their

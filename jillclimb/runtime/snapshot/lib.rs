@@ -270,9 +270,9 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         let total = budget
             .used(Resource::MemoryBytes)
             .checked_add(additional)
-            .ok_or(SnapshotError::Invalid)?;
+            .ok_or(SnapshotRecordError::Size)?;
         if total > self.expected(Resource::MemoryBytes) {
-            return Err(SnapshotError::Invalid);
+            return Err(SnapshotRecordError::Usage(Resource::MemoryBytes).into());
         }
         Ok(())
     }
@@ -301,28 +301,28 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
 
     pub fn u8(&mut self) -> Result<u8, SnapshotError<H::Error, R::Error>> {
         let Atom::U8(n) = self.read()? else {
-            return Err(SnapshotError::Invalid);
+            return Err(SnapshotRecordError::FieldType.into());
         };
         Ok(n)
     }
 
     pub fn u16(&mut self) -> Result<u16, SnapshotError<H::Error, R::Error>> {
         let Atom::U16(n) = self.read()? else {
-            return Err(SnapshotError::Invalid);
+            return Err(SnapshotRecordError::FieldType.into());
         };
         Ok(n)
     }
 
     pub fn u32(&mut self) -> Result<u32, SnapshotError<H::Error, R::Error>> {
         let Atom::U32(n) = self.read()? else {
-            return Err(SnapshotError::Invalid);
+            return Err(SnapshotRecordError::FieldType.into());
         };
         Ok(n)
     }
 
     pub fn u64(&mut self) -> Result<u64, SnapshotError<H::Error, R::Error>> {
         let Atom::U64(n) = self.read()? else {
-            return Err(SnapshotError::Invalid);
+            return Err(SnapshotRecordError::FieldType.into());
         };
         Ok(n)
     }
@@ -331,12 +331,12 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(SnapshotError::Invalid),
+            _ => Err(SnapshotRecordError::Flag.into()),
         }
     }
 
     pub fn size(&mut self) -> Result<usize, SnapshotError<H::Error, R::Error>> {
-        usize::try_from(self.u64()?).map_err(|_| SnapshotError::Invalid)
+        usize::try_from(self.u64()?).map_err(|_| SnapshotRecordError::Size.into())
     }
 
     /// Handles returned here are unresolved. Check their bounds and slot
@@ -352,7 +352,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             6 => Ok(Value::Object(ObjectId::new(self.u32()?))),
             7 => Ok(Value::Symbol(SymbolId::new(self.u32()?))),
             8 => Ok(Value::BigInt(BigIntId::new(self.u32()?))),
-            _ => Err(SnapshotError::Invalid),
+            _ => Err(SnapshotRecordError::ValueTag.into()),
         }
     }
 }
@@ -365,6 +365,7 @@ pub enum SnapshotError<E, C> {
     Trailing,
     Invalid,
     Unbound,
+    Record(SnapshotRecordError),
     Fault(Fault<E>),
     Codec(C),
 }
@@ -383,10 +384,16 @@ impl<E, C> SnapshotError<E, C> {
     /// Invalid links in an image are input errors. Storage and policy
     /// failures while checking those links retain their original types.
     pub fn link(fault: Fault<E>) -> Self {
-        if matches!(fault, Fault::InvalidState) {
-            Self::Invalid
-        } else {
-            Self::Fault(fault)
+        match fault {
+            Fault::InvalidState => Self::Invalid,
+            Fault::Host(_)
+            | Fault::Bytecode(_)
+            | Fault::MissingCapability(_)
+            | Fault::Cancelled
+            | Fault::Exhausted(_)
+            | Fault::Capacity
+            | Fault::Overflow
+            | Fault::Unsupported => Self::Fault(fault),
         }
     }
 }
@@ -397,7 +404,13 @@ impl<E, C> From<Fault<E>> for SnapshotError<E, C> {
     }
 }
 
-impl<E: fmt::Display, C: fmt::Display> fmt::Display for SnapshotError<E, C> {
+impl<E, C> From<SnapshotRecordError> for SnapshotError<E, C> {
+    fn from(error: SnapshotRecordError) -> Self {
+        Self::Record(error)
+    }
+}
+
+impl<E, C> fmt::Display for SnapshotError<E, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Busy => f.write_str("instance is busy"),
@@ -406,8 +419,9 @@ impl<E: fmt::Display, C: fmt::Display> fmt::Display for SnapshotError<E, C> {
             Self::Trailing => f.write_str("trailing snapshot data"),
             Self::Invalid => f.write_str("invalid snapshot data"),
             Self::Unbound => f.write_str("unbound snapshot capability"),
+            Self::Record(record) => record.fmt(f),
             Self::Fault(fault) => fault.fmt(f),
-            Self::Codec(codec) => codec.fmt(f),
+            Self::Codec(_) => f.write_str("snapshot codec failure"),
         }
     }
 }
@@ -417,6 +431,7 @@ impl<E: Error + 'static, C: Error + 'static> Error for SnapshotError<E, C> {
         match self {
             Self::Codec(e) => Some(e),
             Self::Fault(e) => Some(e),
+            Self::Record(e) => Some(e),
             Self::Busy
             | Self::Version
             | Self::Incomplete
@@ -426,6 +441,36 @@ impl<E: Error + 'static, C: Error + 'static> Error for SnapshotError<E, C> {
         }
     }
 }
+
+/// A well-framed codec field can still violate the schema or the
+/// trusted checkpoint. These errors contain no guest data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotRecordError {
+    FieldType,
+    Flag,
+    ValueTag,
+    Size,
+    Usage(Resource),
+    RealmFlag,
+}
+
+impl fmt::Display for SnapshotRecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FieldType => f.write_str("unexpected snapshot field type"),
+            Self::Flag => f.write_str("invalid snapshot flag"),
+            Self::ValueTag => f.write_str("invalid snapshot value tag"),
+            Self::Size => f.write_str("unrepresentable snapshot size"),
+            Self::Usage(resource) => write!(
+                f,
+                "snapshot usage disagrees with checkpoint for {resource:?}"
+            ),
+            Self::RealmFlag => f.write_str("snapshot realm flag disagrees with global tables"),
+        }
+    }
+}
+
+impl Error for SnapshotRecordError {}
 
 fn inherit<H>(host: &H, old: &Budget, ceiling: &Policy) -> Result<Budget, Fault<H::Error>>
 where

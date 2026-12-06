@@ -3,14 +3,16 @@
 #![forbid(unsafe_code)]
 
 use std::collections::TryReserveError;
+use std::error::Error;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostResult, Limit, Policy, Realm, RealmSetup, Resource, SnapshotError,
-    SnapshotReader, SnapshotWriter, Timeout, Value, compile,
+    Atom, Budget, Capability, Checkpoint, CompileOptions, ExecutionError, ExtensionHost,
+    ExtensionId, Fault, Host, HostBinding, HostCall, HostResult, Limit, Policy, Realm, RealmSetup,
+    Resource, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter, Timeout, Value,
+    compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -522,6 +524,13 @@ fn malformed_realm_links() {
         ));
         if at == 0 {
             assert!(matches!(result, Err(SnapshotError::Version)));
+        } else if at == 1 {
+            let expected = if value == Atom::U8(0) {
+                SnapshotRecordError::RealmFlag
+            } else {
+                SnapshotRecordError::Flag
+            };
+            assert!(matches!(result, Err(SnapshotError::Record(error)) if error == expected));
         } else {
             assert!(
                 matches!(result, Err(SnapshotError::Invalid)),
@@ -919,5 +928,58 @@ fn generator_resumer_can_change_after_restore() {
             assert_eq!(eval(&restored, finish).unwrap(), Value::Boolean(true));
         }
         assert_eq!(eval(&live, finish).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// A saved charge mismatch and a tighter host ceiling fail separately.
+/// Neither publishes a realm or prevents retry with the original checkpoint.
+#[test]
+fn inconsistent_accounting_and_exhaustion_have_distinct_causes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let live = host.start(&policy);
+        eval(&live, "let keep=42").unwrap();
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut output = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut output).unwrap();
+            let saved = checkpoint.budget();
+            let mut inflated = Budget::new(saved.policy());
+            for &resource in Resource::ALL {
+                inflated
+                    .charge(&host, resource, saved.used(resource))
+                    .unwrap();
+            }
+            inflated.charge(&host, Resource::MemoryBytes, 1).unwrap();
+            let bad = Checkpoint::from_trusted_parts(&host, &inflated, checkpoint.bytes()).unwrap();
+            let Err(error) = run(Realm::restore(&host, &policy, &bad, &mut output.input())) else {
+                panic!("mismatched memory charge published a realm");
+            };
+            let cause = SnapshotRecordError::Usage(Resource::MemoryBytes);
+            assert!(matches!(error, SnapshotError::Record(record) if record == cause));
+            assert_eq!(error.source().unwrap().downcast_ref(), Some(&cause));
+
+            let mut tight = policy.clone();
+            tight.set(Resource::SnapshotBytes, Limit::Finite(0));
+            assert!(matches!(
+                run(Realm::restore(
+                    &host,
+                    &tight,
+                    &checkpoint,
+                    &mut output.input()
+                )),
+                Err(SnapshotError::Fault(Fault::Exhausted(
+                    Resource::SnapshotBytes
+                )))
+            ));
+            let retry = run(Realm::restore(
+                &host,
+                &policy,
+                &checkpoint,
+                &mut output.input(),
+            ))
+            .unwrap();
+            assert_eq!(eval(&retry, "keep").unwrap(), Value::Number(42.0));
+            assert_eq!(eval(&live, "keep").unwrap(), Value::Number(42.0));
+        }
     }
 }
