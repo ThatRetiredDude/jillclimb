@@ -61,6 +61,10 @@
   buffers during replacement. Keep guards until storage is dropped, or
   transfer the charge with `keep` and release it when storage is freed.
   Never replace a budget through a guard.
+- Add each new runtime storage purpose to the test host inventory and
+  exercise it through the public API in `//jillclimb/policy/integration:storage`.
+  Each observed request, including growth, must support interruption and safe
+  cleanup under both policy presets. Exercise loader storage separately.
 - Make the interpreter generic over an embedder-supplied runtime trait. Use
   associated types for locks and other host services. Top-level evaluation
   and host extension points must support async/await. Suspend without blocking

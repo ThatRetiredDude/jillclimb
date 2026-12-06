@@ -1,0 +1,531 @@
+//! Replay host storage requests from real public API operations. Each
+//! request and growth is tested in isolation using the same workload.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::{Cell, RefCell};
+use std::future::{Future, poll_fn};
+use std::io;
+use std::pin::pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+
+use host::{Local, run};
+use jillclimb::{
+    CacheError, CompileError, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy,
+    Pristine, Program, Realm, SnapshotError, Value, compile, export_cache, import_cache,
+};
+use snapshot_examples::{Encoding, Output};
+
+macro_rules! storage {
+    ($buffer:ident, $request:ident, $element:ty) => {
+        type $buffer = Buffer<$element>;
+        async fn $request(&self, count: usize) -> io::Result<Self::$buffer> {
+            self.request(stringify!($request), count).await
+        }
+    };
+}
+
+const MODES: [Mode; 10] = [
+    Mode::Refuse,
+    Mode::Short,
+    Mode::Long,
+    Mode::Disjoint,
+    Mode::Resume,
+    Mode::Drop,
+    Mode::CancelPending,
+    Mode::CancelReady,
+    Mode::CancelRead,
+    Mode::CancelWrite,
+];
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    #[default]
+    Exact,
+    Refuse,
+    Short,
+    Long,
+    Disjoint,
+    Resume,
+    Drop,
+    CancelPending,
+    CancelReady,
+    CancelRead,
+    CancelWrite,
+}
+
+#[derive(Default)]
+struct Probe {
+    live: Rc<Cell<usize>>,
+    cancelled: Rc<Cell<bool>>,
+    trace: RefCell<Vec<(&'static str, usize)>>,
+    target: usize,
+    mode: Mode,
+}
+
+impl Probe {
+    fn new(target: usize, mode: Mode) -> Self {
+        Self {
+            target,
+            mode,
+            ..Self::default()
+        }
+    }
+
+    async fn request<T>(&self, name: &'static str, count: usize) -> io::Result<Buffer<T>>
+    where
+        T: Default,
+    {
+        assert!(!self.cancelled.get(), "host called after cancellation");
+        let index = self.trace.borrow().len();
+        self.trace.borrow_mut().push((name, count));
+        let mode = if index == self.target {
+            self.mode
+        } else {
+            Mode::Exact
+        };
+        if mode == Mode::Refuse {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        let exposed = match mode {
+            Mode::Short => count.checked_sub(1).unwrap_or(1),
+            Mode::Long => count + 1,
+            _ => count,
+        };
+        let data = host::storage(exposed).map_err(io::Error::other)?;
+        let other = if mode == Mode::Disjoint {
+            host::storage(exposed.max(1)).map_err(io::Error::other)?
+        } else {
+            Vec::new()
+        };
+        self.live.set(self.live.get() + 1);
+        let buffer = Buffer {
+            live: Rc::clone(&self.live),
+            cancelled: Rc::clone(&self.cancelled),
+            mode,
+            data,
+            other,
+        };
+        if matches!(mode, Mode::Resume | Mode::Drop | Mode::CancelPending) {
+            let mut first = true;
+            poll_fn(|cx| {
+                assert!(!self.cancelled.get(), "host poll after cancellation");
+                if first {
+                    first = false;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        }
+        if mode == Mode::CancelReady {
+            self.cancelled.set(true);
+        }
+        Ok(buffer)
+    }
+
+    fn drive<F>(&self, future: F, suspended: impl FnOnce()) -> Option<F::Output>
+    where
+        F: Future,
+    {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut pinned = pin!(future);
+        let initial = pinned.as_mut().poll(&mut cx);
+        if !matches!(self.mode, Mode::Resume | Mode::Drop | Mode::CancelPending) {
+            let Poll::Ready(output) = initial else {
+                panic!("unexpected pending")
+            };
+            return Some(output);
+        }
+        assert!(initial.is_pending());
+        suspended();
+        if self.mode == Mode::Drop {
+            return None;
+        }
+        if self.mode == Mode::CancelPending {
+            self.cancelled.set(true);
+        }
+        let Poll::Ready(output) = pinned.as_mut().poll(&mut cx) else {
+            panic!("stuck pending")
+        };
+        Some(output)
+    }
+
+    fn verify(&self, result: Trial, baseline: &[(&str, usize)]) {
+        let ok = match (&result, self.mode) {
+            (Some(Err(Fault::Host(error))), Mode::Refuse) => {
+                error.kind() == io::ErrorKind::OutOfMemory
+            }
+            (None, Mode::Drop)
+            | (Some(Ok(())), Mode::Resume)
+            | (Some(Err(Fault::Capacity)), Mode::Short | Mode::Long | Mode::Disjoint)
+            | (
+                Some(Err(Fault::Cancelled)),
+                Mode::CancelPending | Mode::CancelReady | Mode::CancelRead | Mode::CancelWrite,
+            ) => true,
+            _ => false,
+        };
+        assert!(
+            ok,
+            "{:?} {:?} at {} returned {:?}",
+            baseline[self.target], self.mode, self.target, result
+        );
+        let length = if self.mode == Mode::Resume {
+            baseline.len()
+        } else {
+            self.target + 1
+        };
+        assert_eq!(self.trace.borrow().as_slice(), &baseline[..length]);
+    }
+}
+
+struct Buffer<T> {
+    live: Rc<Cell<usize>>,
+    cancelled: Rc<Cell<bool>>,
+    data: Vec<T>,
+    other: Vec<T>,
+    mode: Mode,
+}
+
+impl<T> Drop for Buffer<T> {
+    fn drop(&mut self) {
+        self.live.set(self.live.get() - 1);
+    }
+}
+
+impl<T> AsRef<[T]> for Buffer<T> {
+    fn as_ref(&self) -> &[T] {
+        if self.mode == Mode::CancelRead {
+            self.cancelled.set(true);
+        }
+        &self.data
+    }
+}
+
+impl<T> AsMut<[T]> for Buffer<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        if self.mode == Mode::CancelWrite {
+            self.cancelled.set(true);
+        }
+        if self.mode == Mode::Disjoint {
+            &mut self.other
+        } else {
+            &mut self.data
+        }
+    }
+}
+
+impl Host for Probe {
+    type Error = io::Error;
+
+    fn allow_string_compilation(&self) -> bool {
+        true
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+host::implement_storage!(Probe => storage);
+impl ExtensionHost for Probe {}
+
+type Trial = Option<Result<(), Fault<io::Error>>>;
+
+fn exercise(preset: &str, label: &str, purposes: &[&str], trial: impl Fn(&Probe) -> Trial) {
+    let probe = Probe::default();
+    trial(&probe).unwrap().unwrap();
+    assert_eq!(probe.live.get(), 0);
+    let trace = probe.trace.into_inner();
+    for &required in purposes {
+        assert!(
+            trace.iter().any(|(name, _)| *name == required),
+            "{label} missed {required} in {trace:?}"
+        );
+    }
+    for target in 0..trace.len() {
+        for mode in MODES {
+            let mut probe = Probe::new(target, mode);
+            let result = trial(&probe);
+            probe.verify(result, &trace);
+            assert_eq!(probe.live.get(), 0);
+            probe.cancelled.set(false);
+            probe.mode = Mode::Exact;
+            probe.trace.get_mut().clear();
+            trial(&probe).unwrap().unwrap();
+            assert_eq!(probe.live.get(), 0);
+            assert_eq!(probe.trace.into_inner(), trace);
+        }
+    }
+    if let Some(dir) = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
+        let path = std::path::Path::new(&dir).join(format!("{preset}-{label}.txt"));
+        std::fs::write(
+            path,
+            format!(
+                "{} requests, {} trials and retries\n{trace:?}\n",
+                trace.len(),
+                trace.len() * MODES.len()
+            ),
+        )
+        .unwrap();
+    }
+}
+
+fn presets() -> [(&'static str, Policy); 2] {
+    [
+        ("default", Policy::default()),
+        ("permissive", Policy::permissive()),
+    ]
+}
+
+/// Both compilation and cache import release every partial program,
+/// syntax tree and control-flow verification table after interruption.
+#[test]
+fn code_storage() {
+    let options = CompileOptions::default();
+    let source = "function test(v) { while(v>1) { let next=v-1; v=next; } return /a+/.test('a') && v===1; } test(3)";
+    for (preset, policy) in presets() {
+        let code = run(compile(&Local, source, options, &policy)).unwrap();
+        let template = run(Pristine::new(&Local, &policy)).unwrap();
+        let verify = |program: &Program<Buffer<u8>>| {
+            assert_eq!(program.byte_len(), code.byte_len());
+            let realm = Realm::from_template(&Local, &policy, &template);
+            assert_eq!(run(realm.execute(program)).unwrap(), Value::Boolean(true));
+        };
+        exercise(
+            preset,
+            "compile",
+            &[
+                "parse_frames",
+                "parse_nodes",
+                "regexp_pattern",
+                "lower_frames",
+                "bytecode_buffer",
+                "verification_slots",
+            ],
+            |host| {
+                host.drive(compile(host, source, options, &policy), || {})
+                    .map(|r| match r {
+                        Ok(program) => {
+                            verify(&program);
+                            Ok(())
+                        }
+                        Err(CompileError::Fault(error)) => Err(error),
+                        Err(error) => panic!("{error:?}"),
+                    })
+            },
+        );
+        exercise(
+            preset,
+            "cache",
+            &["bytecode_buffer", "verification_slots"],
+            |host| {
+                let mut input = export_cache(&code);
+                host.drive(
+                    import_cache(host, source, options, &policy, &mut input),
+                    || {},
+                )
+                .map(|r| match r {
+                    Ok(program) => {
+                        verify(&program);
+                        Ok(())
+                    }
+                    Err(CacheError::Fault(error)) => Err(error),
+                    Err(error) => panic!("{error:?}"),
+                })
+            },
+        );
+    }
+}
+
+/// Creation and a reusable pristine template have the same obligations
+/// for storage failure and cancellation as a realm evaluation.
+#[test]
+fn initial_storage() {
+    for (preset, policy) in presets() {
+        exercise(
+            preset,
+            "pristine",
+            &["heap_slots", "string_units"],
+            |host| {
+                host.drive(Pristine::new(host, &policy), || {})
+                    .map(|r| r.map(drop))
+            },
+        );
+    }
+}
+
+/// A suspended request holds exclusive access to the realm. Storage
+/// faults and cancellation escape guest handlers under either preset.
+#[test]
+fn execution_storage() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "scopes",
+            "function f(x=11){ let a=[]; for(let i=0;i<3;i++){a[i]=()=>i+x;} return a[1]()+a[2](); } f()===25",
+            &[
+                "frames",
+                "registers",
+                "environment_buffer",
+                "program_buffer",
+                "bytecode_buffer",
+                "heap_slots",
+                "string_units",
+            ],
+        ),
+        (
+            "buffers",
+            "let buf=new ArrayBuffer(16); let view=new DataView(buf);
+          view.setBigInt64(0,-123456789123n); view.getBigInt64(0)===-123456789123n",
+            &["buffer_slots", "buffer_bytes", "bigint_buffer"],
+        ),
+        (
+            "collections",
+            "let m=new Map(); for(let j=0;j<10;j++){ m.set(j,2*j); } m.get(9)===18 && m.size===10",
+            &["collection_buffer"],
+        ),
+        (
+            "dynamic",
+            "try { eval('let n=21; n*2')===42 } catch(e) { false }",
+            &[
+                "source_buffer",
+                "parse_nodes",
+                "parse_frames",
+                "lower_frames",
+                "bytecode_buffer",
+            ],
+        ),
+        (
+            "regexp",
+            "try { /(a+|bb)c+/.test('abbc') } catch(e) { false }",
+            &["regexp_pattern", "regexp_match"],
+        ),
+        (
+            "json",
+            "JSON.stringify(JSON.parse('[0,1,2]'))==='[0,1,2]'",
+            &["json_buffer"],
+        ),
+        (
+            "generators",
+            "function* make(){ yield 21; return 21; } let g=make(); g.next().value+g.next().value===42",
+            &["suspensions"],
+        ),
+    ];
+    for (preset, policy) in presets() {
+        let owner = Probe::default();
+        let template = run(Pristine::new(&owner, &policy)).unwrap();
+        for &(label, source, purposes) in cases {
+            let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            exercise(preset, label, purposes, |host| {
+                let realm = Realm::from_template(host, &policy, &template);
+                let queued = || {
+                    assert!(matches!(
+                        run(realm.run_next_job()),
+                        Err(ExecutionError::Busy)
+                    ))
+                };
+                host.drive(realm.execute(&code), queued).map(|r| match r {
+                    Ok(value) => {
+                        assert_eq!(value, Value::Boolean(true), "{label}");
+                        Ok(())
+                    }
+                    Err(ExecutionError::Fault(error)) => Err(error),
+                    Err(err) => panic!("{label}: {err:?}"),
+                })
+            });
+        }
+        drop(template);
+        assert_eq!(owner.live.get(), 0);
+    }
+}
+
+/// Guest jobs incur their own host storage requests after evaluation.
+/// Interrupting either phase must release its reservations.
+#[test]
+fn queued_storage() {
+    let setup = "let done; Promise.resolve(3).then(n => { done=new ArrayBuffer(n); });";
+    for (preset, policy) in presets() {
+        let options = CompileOptions::default();
+        let code = run(compile(&Local, setup, options, &policy)).unwrap();
+        let check = run(compile(&Local, "done.byteLength", options, &policy)).unwrap();
+        let owner = Probe::default();
+        let template = run(Pristine::new(&owner, &policy)).unwrap();
+        exercise(preset, "jobs", &["job_buffer", "buffer_bytes"], |host| {
+            let realm = Realm::from_template(host, &policy, &template);
+            let future = async {
+                pin!(realm.execute(&code)).await?;
+                assert!(pin!(realm.run_next_job()).await?);
+                assert!(!pin!(realm.run_next_job()).await?);
+                pin!(realm.execute(&check)).await
+            };
+            let busy = || {
+                assert!(matches!(
+                    run(realm.run_next_job()),
+                    Err(ExecutionError::Busy)
+                ))
+            };
+            host.drive(future, busy).map(|r| match r {
+                Ok(value) => {
+                    assert_eq!(value, Value::Number(3.0));
+                    Ok(())
+                }
+                Err(ExecutionError::Fault(error)) => Err(error),
+                Err(error) => panic!("{error:?}"),
+            })
+        });
+    }
+}
+
+/// Restore privately stages every decoded store before publication.
+/// A failed or abandoned restore leaves the original checkpoint reusable.
+#[test]
+fn restore_storage() {
+    let source = "
+        let m=new Map(); let buf=new ArrayBuffer(16);
+        let a={t:/a+/, n:9999999999n}; m.set(a,buf);
+        Promise.resolve(a).then(function(x){ x.n += 1n; });";
+    for (preset, policy) in presets() {
+        let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        let owner = Probe::default();
+        let realm = Realm::new(&owner, &policy);
+        run(realm.execute(&code)).unwrap();
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut out = Output::new(encoding);
+            let cp = realm.snapshot(&mut out).unwrap();
+            exercise(
+                preset,
+                match encoding {
+                    Encoding::Fixed => "fixed",
+                    Encoding::Varint => "varint",
+                },
+                &[
+                    "program_buffer",
+                    "bytecode_buffer",
+                    "bigint_buffer",
+                    "buffer_bytes",
+                    "collection_buffer",
+                    "heap_slots",
+                    "environment_buffer",
+                    "job_buffer",
+                ],
+                |host| {
+                    let mut input = out.input();
+                    let result = host.drive(Realm::restore(host, &policy, &cp, &mut input), || {});
+                    result.map(|r| match r {
+                        Ok(restored) => {
+                            let mut replay = Output::new(encoding);
+                            restored.snapshot(&mut replay).unwrap();
+                            assert_eq!(out.bytes(), replay.bytes());
+                            Ok(())
+                        }
+                        Err(SnapshotError::Fault(error)) => Err(error),
+                        Err(err) => panic!("site {} {:?} {err:?}", host.target, host.mode),
+                    })
+                },
+            );
+        }
+    }
+}
