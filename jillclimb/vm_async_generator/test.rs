@@ -304,3 +304,53 @@ fn nested_delegates() {
         .join()
         .unwrap();
 }
+
+/// The sync iterator adapter, async generator and native array factory
+/// each resume from their own jobs while retaining callback arguments.
+#[test]
+fn array_factory_with_delegation() {
+    let realm = Realm::new(&Local, &Policy::default());
+    execute(
+        &realm,
+        "
+        async function* g(){yield* [Promise.resolve(3),4]}
+        let value=0;
+        Array.fromAsync(g(),async x=> x+await 1)
+            .then(a=>value=a.length===2 && a[0]*10+a[1])",
+    );
+    drain(&realm);
+    assert_eq!(execute(&realm, "value"), Value::Number(45.0));
+}
+
+/// Early exit waits for the generator's finalizer before advancing the
+/// consumer. A dynamic constructor reads the same global trace.
+#[test]
+fn for_await_close() {
+    let realm = Realm::new(&Local, &Policy::default());
+    execute(
+        &realm,
+        "
+        let trace=0;
+        let constructor=(async function*(){}).constructor;
+        let g=constructor('try{yield 1}finally{trace=trace*10+await 2}');
+        async function consume(){
+          for await (let x of g()){
+            trace=x;
+            break;
+          }
+          trace=trace*10+3;
+        }
+        consume()",
+    );
+    drain(&realm);
+    assert_eq!(execute(&realm, "trace"), Value::Number(123.0));
+}
+
+fn drain(realm: &Realm<'_, Local>) {
+    for _ in 0..64 {
+        if !run(realm.run_next_job()).unwrap() {
+            return;
+        }
+    }
+    panic!("jobs failed to drain")
+}
