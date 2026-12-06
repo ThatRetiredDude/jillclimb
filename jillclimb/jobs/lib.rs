@@ -513,11 +513,20 @@ pub enum Settlement {
     Rejected(Value),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Function {
     Resolve(Resolver),
     Reject(Resolver),
-    Executor { id: ObjectId, capture: Capture },
+    Executor {
+        id: ObjectId,
+        capture: Capture,
+    },
+    Finally {
+        ctor: ObjectId,
+        callback: ObjectId,
+        rejected: bool,
+    },
+    Thunk(Settlement),
 }
 
 impl Function {
@@ -537,6 +546,24 @@ impl Function {
             Self::Reject(pair) => {
                 out.u8(1)?;
                 pair.write_snapshot(out)
+            }
+            Self::Finally {
+                ctor,
+                callback,
+                rejected,
+            } => {
+                out.u8(3)?;
+                out.u32(ctor.index())?;
+                out.u32(callback.index())?;
+                out.flag(rejected)
+            }
+            Self::Thunk(Settlement::Fulfilled(value)) => {
+                out.u8(4)?;
+                out.value(value)
+            }
+            Self::Thunk(Settlement::Rejected(value)) => {
+                out.u8(5)?;
+                out.value(value)
             }
             Self::Executor { id, capture } => {
                 out.u8(2)?;
@@ -577,6 +604,13 @@ impl Function {
                 };
                 Ok(Self::Executor { id, capture })
             }
+            3 => Ok(Self::Finally {
+                ctor: ObjectId::new(input.u32()?),
+                callback: ObjectId::new(input.u32()?),
+                rejected: input.flag()?,
+            }),
+            4 => Ok(Self::Thunk(Settlement::Fulfilled(input.value()?))),
+            5 => Ok(Self::Thunk(Settlement::Rejected(input.value()?))),
             _ => Err(SnapshotError::Invalid),
         }
     }

@@ -20,6 +20,7 @@ host_test(
         ":job_snapshot",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
         "//jillclimb/jobs",
         "//jillclimb/policy",
         "//jillclimb/snapshot",

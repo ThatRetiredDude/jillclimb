@@ -237,3 +237,73 @@ fn then_calls_custom_species() {
     assert_eq!(eval(&realm, "seen"), Value::Number(-18.0));
     assert!(!run(realm.run_next_job()).unwrap());
 }
+
+/// Successful cleanup preserves the original result and object identity.
+/// Throwing cleanup or a rejected cleanup promise overrides that result.
+#[test]
+fn finally_preserves_or_overrides_the_original() {
+    for (method, callback, expected) in [
+        ("resolve", "return 4;", 11),
+        ("reject", "return Promise.resolve(9);", 12),
+        ("resolve", "return Promise.reject(other);", 13),
+        ("reject", "throw other;", 13),
+    ] {
+        let realm = Realm::new(&Local, &Policy::default());
+        let src = format!(
+            r#"
+            let seen=0;
+            let original={{}}, other={{}};
+            Promise.{method}(original)
+                .finally(() => {{seen=10; {callback}}})
+                .then(n => {{if (n===original) seen+=1;}},
+                      e => {{if (e===original) seen+=2; if (e===other) seen+=3;}});
+            seen;
+        "#
+        );
+        assert_eq!(eval(&realm, &src), Value::Number(0.0));
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(&realm, "seen"), Value::Number(10.0));
+        for _ in 0..8 {
+            if !run(realm.run_next_job()).unwrap() {
+                break;
+            }
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(&realm, "seen"), Value::Number(f64::from(expected)));
+    }
+}
+
+/// Generic finally looks up then dynamically. A callable receives no
+/// arguments and the completion thunk has an empty name and arity zero.
+#[test]
+fn finally_on_a_guest_receiver() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        const obj={};
+        obj.cleanup=Promise.prototype.finally;
+        const item={};
+        obj.then=function(f,r) { return this===obj && f===item && r===item; };
+        const plain=obj.cleanup(item);
+        const done=Promise.resolve(0);
+        Promise.resolve=null;
+        done.then=function(thunk, missing) {
+            if (thunk.name !== "" || thunk.length !== 0 || missing !== undefined) throw 1;
+            try {thunk(7);} catch(e) {return e===item;}
+            return false;
+        };
+        obj.then=function(f,r) {
+            if (this!==obj || f===r || f.length!==1 || r.name!=="") throw 2;
+            return r(item);
+        };
+        const ok=obj.cleanup(function(...args) {
+            if (args.length!==0) throw 3;
+            return done;
+        });
+        plain && ok;
+    "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+    assert!(!run(realm.run_next_job()).unwrap());
+}

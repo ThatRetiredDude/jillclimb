@@ -37,30 +37,60 @@ enum Next {
         executor: ObjectId,
         purpose: Purpose,
     },
-    Settled(ObjectId),
+    Settled(Delivery),
+    Finally {
+        ctor: ObjectId,
+        original: Settlement,
+    },
     Executor {
         pair: Resolver,
-        returns: Value,
+        returns: Delivery,
     },
     Handler(Option<Callbacks>),
     CheckIdentity {
         ctor: ObjectId,
         promise: ObjectId,
+        original: Option<Settlement>,
     },
     Prototype {
         executor: ObjectId,
     },
-    Constructor(Then),
-    Species(Then),
+    Constructor(Chain),
+    Species(Chain),
     Then {
         pair: Resolver,
         target: ObjectId,
-        returns: Value,
+        returns: Delivery,
     },
     InvokeThen {
         receiver: Value,
-        handler: Value,
+        first: Value,
+        second: Option<Value>,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Delivery {
+    Undefined,
+    Promise(ObjectId, Option<Settlement>),
+}
+
+impl Delivery {
+    const fn finish(self) -> Action {
+        match self {
+            Self::Undefined => Action::returned(Value::Undefined),
+            Self::Promise(p, None) => Action::returned(Value::Object(p)),
+            Self::Promise(promise, Some(original)) => {
+                Action::Create(Create::Thunk { promise, original })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Chain {
+    Then(Then),
+    Finally { source: ObjectId, handler: Value },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,7 +104,7 @@ struct Then {
 enum Purpose {
     Then(Then),
     WithResolvers,
-    Settle(Settlement),
+    Settle(Settlement, Option<Settlement>),
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +116,15 @@ enum Create {
     Intrinsic(Purpose),
     Custom(ObjectId, Purpose),
     Captured(Capability, Purpose),
+    Finally {
+        source: ObjectId,
+        ctor: ObjectId,
+        callback: ObjectId,
+    },
+    Thunk {
+        promise: ObjectId,
+        original: Settlement,
+    },
 }
 
 impl Create {
@@ -93,11 +132,12 @@ impl Create {
     const fn storage(self) -> (usize, usize) {
         match self {
             Self::Construct { .. } | Self::Intrinsic(Purpose::Then(_)) => (10, 10),
-            Self::Intrinsic(Purpose::Settle(_)) => (1, 0),
+            Self::Intrinsic(Purpose::Settle(..)) => (1, 0),
             Self::Intrinsic(Purpose::WithResolvers) => (17, 30),
-            Self::Custom(..) => (6, 10),
+            Self::Custom(..) | Self::Thunk { .. } => (6, 10),
+            Self::Finally { .. } => (9, 10),
             Self::Captured(_, Purpose::WithResolvers) => (7, 20),
-            Self::Captured(_, Purpose::Then(_) | Purpose::Settle(_)) => (0, 0),
+            Self::Captured(_, Purpose::Then(_) | Purpose::Settle(..)) => (0, 0),
         }
     }
 }
@@ -107,7 +147,7 @@ enum Action {
     Get(ObjectId, Key, Next),
     InvokeThen(Value, Value),
     Create(Create),
-    Adopt(Resolver, ObjectId, ObjectId, Value),
+    Adopt(Resolver, ObjectId, ObjectId, Delivery),
     RejectTypeError(Next),
 }
 
@@ -120,6 +160,18 @@ impl Action {
 
     const fn thrown(reason: Value) -> Self {
         Self::Yield(Step::Complete(BuiltinStep::Throw(reason)))
+    }
+
+    const fn then(source: ObjectId, first: Value, second: Option<Value>) -> Self {
+        Self::Get(
+            source,
+            Key::Then,
+            Next::InvokeThen {
+                receiver: Value::Object(source),
+                first,
+                second,
+            },
+        )
     }
 
     const fn call(callee: ObjectId, receiver: Value, args: Arguments, next: Next) -> Self {
@@ -176,7 +228,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         match method {
             PromiseMethod::Constructor => Ok(Action::TYPE_ERROR),
             PromiseMethod::Species => Ok(Action::returned(call.receiver)),
-            PromiseMethod::Resolve => self.promise_resolve(receiver, first),
+            PromiseMethod::Resolve => self.promise_resolve(receiver, first, None),
             PromiseMethod::Try => {
                 let next = Next::Try(receiver);
                 let Some(callee) = self.callable(first)? else {
@@ -191,7 +243,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                 }))
             }
             PromiseMethod::Reject => {
-                self.capability(receiver, Purpose::Settle(Settlement::Rejected(first)))
+                self.capability(receiver, Purpose::Settle(Settlement::Rejected(first), None))
             }
             PromiseMethod::WithResolvers => self.capability(receiver, Purpose::WithResolvers),
             PromiseMethod::Then => {
@@ -206,16 +258,23 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                 Ok(Action::Get(
                     receiver,
                     Key::Constructor,
-                    Next::Constructor(then),
+                    Next::Constructor(Chain::Then(then)),
                 ))
             }
             PromiseMethod::Catch => Ok(catch()),
-            // TODO(anp) add continuations for combinators and finally.
+            PromiseMethod::Finally => Ok(Action::Get(
+                receiver,
+                Key::Constructor,
+                Next::Constructor(Chain::Finally {
+                    source: receiver,
+                    handler: first,
+                }),
+            )),
+            // TODO(anp) add continuations for combinators.
             PromiseMethod::All
             | PromiseMethod::AllSettled
             | PromiseMethod::Any
-            | PromiseMethod::Race
-            | PromiseMethod::Finally => Err(Fault::Unsupported),
+            | PromiseMethod::Race => Err(Fault::Unsupported),
         }
     }
 
@@ -235,17 +294,53 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         Ok(promise)
     }
 
-    fn promise_resolve(&self, ctor: ObjectId, value: Value) -> Result<Action, Fault<H::Error>> {
+    fn promise_resolve(
+        &self,
+        ctor: ObjectId,
+        value: Value,
+        original: Option<Settlement>,
+    ) -> Result<Action, Fault<H::Error>> {
         if let Value::Object(promise) = value
             && matches!(self.heap.kind(promise)?, ObjectKind::Promise(_))
         {
             return Ok(Action::Get(
                 promise,
                 Key::Constructor,
-                Next::CheckIdentity { ctor, promise },
+                Next::CheckIdentity {
+                    ctor,
+                    promise,
+                    original,
+                },
             ));
         }
-        self.capability(ctor, Purpose::Settle(Settlement::Fulfilled(value)))
+        self.capability(
+            ctor,
+            Purpose::Settle(Settlement::Fulfilled(value), original),
+        )
+    }
+
+    fn chain(&self, ctor: ObjectId, chain: Chain) -> Result<Action, Fault<H::Error>> {
+        match chain {
+            Chain::Then(then) => self.capability(ctor, Purpose::Then(then)),
+            Chain::Finally { source, handler } => {
+                let kind = self.heap.kind(ctor)?;
+                // TODO(anp) Query guest constructor metadata through the VM.
+                if matches!(kind, ObjectKind::Function { .. }) {
+                    return Err(Fault::Unsupported);
+                }
+                if !matches!(kind,ObjectKind::Builtin(b) if b.is_constructor()) {
+                    return Ok(Action::TYPE_ERROR);
+                }
+                let Some(callback) = self.callable(handler)? else {
+                    return Ok(Action::then(source, handler, Some(handler)));
+                };
+                Ok(Action::Create(Create::Finally {
+                    source,
+                    ctor,
+                    callback,
+                }))
+            }
+        }
     }
 
     fn capability(&self, ctor: ObjectId, purpose: Purpose) -> Result<Action, Fault<H::Error>> {
@@ -267,11 +362,11 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         &mut self,
         pair: Resolver,
         outcome: Settlement,
-        returns: Value,
+        returns: Delivery,
     ) -> Result<Action, Fault<H::Error>> {
         let mut promise = self.promise(pair.promise())?;
         if !promise.claim(pair) {
-            return Ok(Action::returned(returns));
+            return Ok(returns.finish());
         }
         if let Settlement::Fulfilled(Value::Object(target)) = outcome {
             if target == pair.promise() {
@@ -304,7 +399,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         mut promise: Promise,
         pair: Resolver,
         outcome: Settlement,
-        returns: Value,
+        returns: Delivery,
     ) -> Result<Action, Fault<H::Error>> {
         self.heap
             .transition(self.host, self.budget, pair.promise(), |budget| {
@@ -312,7 +407,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                     .settle(self.host, budget, &mut promise, pair, outcome)?;
                 Ok(ObjectKind::Promise(promise))
             })?;
-        Ok(Action::returned(returns))
+        Ok(returns.finish())
     }
 
     fn read(&mut self, object: ObjectId, key: Key, next: Next) -> Result<Action, Fault<H::Error>> {
@@ -376,7 +471,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                     }
                     Next::Handler(capability) => forward(capability, Settlement::Rejected(reason)),
                     Next::Try(ctor) => {
-                        self.capability(ctor, Purpose::Settle(Settlement::Rejected(reason)))
+                        self.capability(ctor, Purpose::Settle(Settlement::Rejected(reason), None))
                     }
                     Next::Then { pair, returns, .. } => self.settle(
                         self.resolving(pair)?,
@@ -387,6 +482,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                     Next::Forward
                     | Next::Capability { .. }
                     | Next::Settled(_)
+                    | Next::Finally { .. }
                     | Next::CheckIdentity { .. }
                     | Next::Prototype { .. }
                     | Next::Constructor(_)
@@ -397,8 +493,8 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         };
         match next {
             Next::Forward => Ok(Action::returned(value)),
-            Next::Try(ctor) => self.promise_resolve(ctor, value),
-            Next::Settled(id) => Ok(Action::returned(Value::Object(id))),
+            Next::Try(ctor) => self.promise_resolve(ctor, value, None),
+            Next::Finally { ctor, original } => self.promise_resolve(ctor, value, Some(original)),
             Next::Capability { executor, purpose } => {
                 let Value::Object(promise) = value else {
                     return Err(Fault::InvalidState);
@@ -416,7 +512,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                     purpose,
                 )))
             }
-            Next::Executor { returns, .. } => Ok(Action::returned(returns)),
+            Next::Executor { returns, .. } | Next::Settled(returns) => Ok(returns.finish()),
             Next::Handler(capability) => forward(capability, Settlement::Fulfilled(value)),
             Next::Then {
                 pair,
@@ -433,12 +529,18 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                     returns,
                 )
             }
-            Next::CheckIdentity { ctor, promise } => {
-                let original = Value::Object(promise);
+            Next::CheckIdentity {
+                ctor,
+                promise,
+                original,
+            } => {
                 if value == Value::Object(ctor) {
-                    return Ok(Action::returned(original));
+                    return Ok(Delivery::Promise(promise, original).finish());
                 }
-                self.capability(ctor, Purpose::Settle(Settlement::Fulfilled(original)))
+                self.capability(
+                    ctor,
+                    Purpose::Settle(Settlement::Fulfilled(Value::Object(promise)), original),
+                )
             }
             Next::Prototype { executor } => {
                 let prototype = if let Value::Object(id) = value {
@@ -458,10 +560,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                 if value != Value::Undefined {
                     return Ok(Action::TYPE_ERROR);
                 }
-                self.capability(
-                    self.heap.intrinsic(Intrinsic::Promise)?,
-                    Purpose::Then(then),
-                )
+                self.chain(self.heap.intrinsic(Intrinsic::Promise)?, then)
             }
             Next::Species(then) => {
                 let ctor = if let Value::Object(ctor) = value {
@@ -471,18 +570,22 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                 } else {
                     return Ok(Action::TYPE_ERROR);
                 };
-                self.capability(ctor, Purpose::Then(then))
+                self.chain(ctor, then)
             }
-            Next::InvokeThen { receiver, handler } => {
+            Next::InvokeThen {
+                receiver,
+                first,
+                second,
+            } => {
                 let Some(then) = self.callable(value)? else {
                     return Ok(Action::TYPE_ERROR);
                 };
-                Ok(Action::call(
-                    then,
-                    receiver,
-                    Arguments::Two([Value::Undefined, handler]),
-                    Next::Forward,
-                ))
+                let args = if let Some(second) = second {
+                    Arguments::Two([first, second])
+                } else {
+                    Arguments::One(first)
+                };
+                Ok(Action::call(then, receiver, args, Next::Forward))
             }
         }
     }
@@ -500,7 +603,11 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                         Ok(Action::Get(
                             target,
                             Key::Then,
-                            Next::InvokeThen { receiver, handler },
+                            Next::InvokeThen {
+                                receiver,
+                                first: Value::Undefined,
+                                second: Some(handler),
+                            },
                         ))
                     } else {
                         Ok(Action::TYPE_ERROR)
@@ -516,7 +623,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                                 .adopt(self.host, budget, &mut promise, pair, target, then)?;
                             Ok(ObjectKind::Promise(promise))
                         })?;
-                    Ok(Action::returned(returns))
+                    Ok(returns.finish())
                 }
                 Action::RejectTypeError(next) => {
                     let error = pin!(guest_error(
@@ -546,16 +653,37 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
     fn publish(&mut self, work: Create) -> Result<Action, Fault<H::Error>> {
         let mut batch = self.heap.batch();
         let (cap, purpose) = match work {
-            Create::Intrinsic(Purpose::Settle(result)) => {
+            Create::Intrinsic(Purpose::Settle(result, original)) => {
                 let prototype = batch.intrinsic(Intrinsic::PromisePrototype)?;
                 let pair = new_promise(self.host, self.budget, &mut batch, prototype)?;
                 batch.commit();
-                return self.resolve(pair, result, Value::Object(pair.promise()));
+                return self.resolve(pair, result, Delivery::Promise(pair.promise(), original));
             }
             Create::Intrinsic(purpose) => {
                 (new_capability(self.host, self.budget, &mut batch)?, purpose)
             }
             Create::Captured(cap, purpose) => (cap, purpose),
+            Create::Finally {
+                source,
+                ctor,
+                callback,
+            } => {
+                let [fulfilled, rejected] =
+                    Functions::new(self.host, self.budget, &mut batch)?.finally(ctor, callback)?;
+                self.budget.check(self.host)?;
+                batch.commit();
+                return Ok(Action::then(
+                    source,
+                    Value::Object(fulfilled),
+                    Some(Value::Object(rejected)),
+                ));
+            }
+            Create::Thunk { promise, original } => {
+                let thunk = Functions::new(self.host, self.budget, &mut batch)?.thunk(original)?;
+                self.budget.check(self.host)?;
+                batch.commit();
+                return Ok(Action::then(promise, Value::Object(thunk), None));
+            }
             Create::Custom(ctor, purpose) => {
                 let executor = Functions::new(self.host, self.budget, &mut batch)?.executor()?;
                 self.budget.check(self.host)?;
@@ -583,16 +711,16 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                     arguments(callbacks),
                     Next::Executor {
                         pair,
-                        returns: Value::Object(pair.promise()),
+                        returns: Delivery::Promise(pair.promise(), None),
                     },
                 ));
             }
         };
         match purpose {
-            Purpose::Settle(result) => Ok(settlement_call(
+            Purpose::Settle(result, original) => Ok(settlement_call(
                 cap.callbacks,
                 result,
-                Next::Settled(cap.promise),
+                Next::Settled(Delivery::Promise(cap.promise, original)),
             )),
             Purpose::Then(then) => {
                 let reactions = Reactions {
@@ -666,12 +794,33 @@ where
         jobs,
     };
     let action = match function {
-        Function::Resolve(pair) => {
-            context.resolve(pair, Settlement::Fulfilled(call.arg(0)), Value::Undefined)?
-        }
+        Function::Resolve(pair) => context.resolve(
+            pair,
+            Settlement::Fulfilled(call.arg(0)),
+            Delivery::Undefined,
+        )?,
         Function::Reject(pair) => {
-            context.resolve(pair, Settlement::Rejected(call.arg(0)), Value::Undefined)?
+            context.resolve(pair, Settlement::Rejected(call.arg(0)), Delivery::Undefined)?
         }
+        Function::Finally {
+            ctor,
+            callback,
+            rejected,
+        } => {
+            let original = if rejected {
+                Settlement::Rejected(call.arg(0))
+            } else {
+                Settlement::Fulfilled(call.arg(0))
+            };
+            Action::call(
+                callback,
+                Value::Undefined,
+                Arguments::None,
+                Next::Finally { ctor, original },
+            )
+        }
+        Function::Thunk(Settlement::Fulfilled(value)) => Action::returned(value),
+        Function::Thunk(Settlement::Rejected(reason)) => Action::thrown(reason),
         Function::Executor { id, .. } => {
             if capture(
                 host,
@@ -753,7 +902,7 @@ where
                 arguments(pair),
                 Next::Executor {
                     pair: resolver,
-                    returns: Value::Undefined,
+                    returns: Delivery::Undefined,
                 },
             )
         }

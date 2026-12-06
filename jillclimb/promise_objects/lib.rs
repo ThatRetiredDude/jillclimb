@@ -5,7 +5,7 @@
 
 use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
-use jobs::{Callbacks, Capture, Function, JobHost, Jobs, Promise, Reactions, Resolver};
+use jobs::{Callbacks, Capture, Function, JobHost, Jobs, Promise, Reactions, Resolver, Settlement};
 use policy::{Budget, Fault};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, StringId, Value};
@@ -73,6 +73,27 @@ impl<'a, H: HeapHost> Functions<'a, H> {
         Ok(id)
     }
 
+    /// Make both cleanup callbacks for a dynamic call to `then`.
+    pub fn finally(
+        &mut self,
+        ctor: ObjectId,
+        callback: ObjectId,
+    ) -> Result<[ObjectId; 2], Fault<H::Error>> {
+        let mut make = |rejected| {
+            self.function(Function::Finally {
+                ctor,
+                callback,
+                rejected,
+            })
+        };
+        Ok([make(false)?, make(true)?])
+    }
+
+    /// A zero-argument callback reinstates the original completion.
+    pub fn thunk(&mut self, outcome: Settlement) -> Result<ObjectId, Fault<H::Error>> {
+        self.function(Function::Thunk(outcome))
+    }
+
     fn function(&mut self, kind: Function) -> Result<ObjectId, Fault<H::Error>> {
         let id = self.heap.create_object(
             self.host,
@@ -80,7 +101,8 @@ impl<'a, H: HeapHost> Functions<'a, H> {
             ObjectKind::PromiseFunction(kind),
             Some(self.prototype),
         )?;
-        self.metadata(id, 1)?;
+        let length = u8::from(!matches!(kind, Function::Thunk(_)));
+        self.metadata(id, length)?;
         Ok(id)
     }
 

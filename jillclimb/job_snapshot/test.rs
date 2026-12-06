@@ -11,6 +11,7 @@ use std::task::{Context, Poll, Waker};
 
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use heap_test_host::{Local, ready};
+use intrinsic::{Builtin, PromiseMethod};
 use job_snapshot::{read_snapshot, write_snapshot};
 use jobs::{Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -22,6 +23,7 @@ const B: ObjectId = ObjectId::new(1);
 const RESOLVE: ObjectId = ObjectId::new(2);
 const REJECT: ObjectId = ObjectId::new(3);
 const THENABLE: ObjectId = ObjectId::new(4);
+const CTOR: ObjectId = ObjectId::new(5);
 
 #[derive(Default)]
 struct Store {
@@ -105,7 +107,7 @@ impl Instance {
     fn empty(host: &Store, policy: &Policy) -> Self {
         let mut budget = Budget::new(policy);
         let mut heap = Heap::new();
-        ready(heap.reserve(host, &mut budget, 5, 0)).unwrap();
+        ready(heap.reserve(host, &mut budget, 6, 0)).unwrap();
         for id in [A, B, RESOLVE, REJECT, THENABLE] {
             assert_eq!(
                 heap.create_object(host, &mut budget, ObjectKind::Ordinary, None)
@@ -113,6 +115,16 @@ impl Instance {
                 id
             );
         }
+        assert_eq!(
+            heap.create_object(
+                host,
+                &mut budget,
+                ObjectKind::Builtin(Builtin::Promise(PromiseMethod::Constructor)),
+                None
+            )
+            .unwrap(),
+            CTOR
+        );
         Self {
             heap,
             budget,
@@ -448,6 +460,51 @@ fn capability_executor_references() {
                 Instance::restore(&host, bad, &checkpoint, &policy),
                 Err(SnapshotError::Invalid)
             ));
+        }
+    }
+}
+
+/// Cleanup callbacks and their captured return or throw values survive
+/// restoration. Constructors, callable handles and values must be valid.
+#[test]
+fn cleanup_captures() {
+    let host = Store::default();
+    let policy = Policy::default();
+    let mut instance = Instance::example(&host, &policy);
+    for function in [
+        Function::Finally {
+            ctor: CTOR,
+            callback: REJECT,
+            rejected: false,
+        },
+        Function::Finally {
+            ctor: CTOR,
+            callback: REJECT,
+            rejected: true,
+        },
+        Function::Thunk(Settlement::Fulfilled(Value::Object(A))),
+        Function::Thunk(Settlement::Rejected(Value::Object(B))),
+    ] {
+        let kind = ObjectKind::PromiseFunction(function);
+        instance.heap.set_kind(RESOLVE, kind).unwrap();
+        let (checkpoint, tape) = instance.write(&host);
+        let restored = Instance::restore(&host, tape.clone(), &checkpoint, &policy).unwrap();
+        assert_eq!(restored.heap.kind(RESOLVE).unwrap(), kind);
+        let mut bad = tape.clone();
+        bad.0[13] = Atom::U32(u32::MAX);
+        assert!(matches!(
+            Instance::restore(&host, bad, &checkpoint, &policy),
+            Err(SnapshotError::Invalid)
+        ));
+        if matches!(function, Function::Finally { .. }) {
+            for n in [12, 13] {
+                let mut bad = tape.clone();
+                bad.0[n] = Atom::U32(THENABLE.index());
+                assert!(matches!(
+                    Instance::restore(&host, bad, &checkpoint, &policy),
+                    Err(SnapshotError::Invalid)
+                ));
+            }
         }
     }
 }

@@ -121,6 +121,15 @@ where
                     Function::Resolve(resolver) | Function::Reject(resolver) => {
                         resolver.issued(source(heap, resolver.promise())?)
                     }
+                    Function::Finally { ctor, callback, .. } => {
+                        // TODO(anp) Validate guest constructors against retained programs.
+                        matches!(heap.kind(ctor), Ok(ObjectKind::Builtin(b)) if b.is_constructor())
+                            && heap.kind(callback).is_ok_and(ObjectKind::is_callable)
+                    }
+                    Function::Thunk(Settlement::Fulfilled(value) | Settlement::Rejected(value)) => {
+                        heap.check_value(value).is_ok()
+                            && !matches!(value, Value::BigInt(id) if !valid_bigint(id))
+                    }
                     Function::Executor { id: owner, capture } => {
                         id == owner
                             && match capture {
