@@ -6,7 +6,8 @@
 
 use core::pin::pin;
 
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
+use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
+use constructor_prototype::Step as Prototype;
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_option::{Kind, Options, Step};
 use intrinsic::{Intrinsic, ListFormatMethod};
@@ -16,7 +17,6 @@ use list_format::Output;
 use list_style::{Format, Style, Type};
 use locale_request::Goal;
 use policy::{Budget, Fault, Resource};
-use to_object::Prototype;
 use value::{ObjectId, Value};
 
 const TYPE: WorkStep<Resume> =
@@ -30,7 +30,7 @@ pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Prototype,
+    Prototype(ObjectId),
     Locales(ObjectId, locale_request::Resume),
     Option(Configure, intl_option::Resume),
     Collect(Display, iterator_list::Resume),
@@ -170,14 +170,15 @@ where
         let Some(target) = call.new_target else {
             return Ok(TYPE);
         };
-        return match to_object::prototype(host, budget, heap, target, DEFAULT)? {
+        let step = pin!(constructor_prototype::begin(
+            host, budget, heap, target, DEFAULT
+        ))
+        .await?;
+        return match step {
             Prototype::Ready(proto) => pin!(construct(host, budget, heap, call, proto, None)).await,
-            Prototype::Getter(callee) => Ok(WorkStep::Run(CallStep::Call {
-                callee,
-                receiver: Value::Object(target),
-                args: Arguments::None,
-                resume: Resume(Next::Prototype),
-            })),
+            Prototype::Invoke(next) => Ok(WorkStep::Run(
+                next.map_resume(|()| Resume(Next::Prototype(target))),
+            )),
         };
     }
     if call.new_target.is_some() {
@@ -230,11 +231,15 @@ where
         return Err(Fault::Capacity);
     }
     match next.0 {
-        Next::Prototype => {
+        Next::Prototype(target) => {
             if result.is_err() {
                 return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(value))));
             }
-            let proto = to_object::prototype_value(heap, value, DEFAULT)?;
+            let Some(proto) =
+                constructor_prototype::finish(host, budget, heap, target, value, DEFAULT)?
+            else {
+                return Ok(TYPE);
+            };
             pin!(construct(host, budget, heap, call, proto, None)).await
         }
         Next::Locales(proto, pending) => {

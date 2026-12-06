@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/call",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/heap",
         "//jillclimb/intl_option",
         "//jillclimb/intrinsic",
@@ -16,7 +17,6 @@ interpreter_library(
         "//jillclimb/locale_list",
         "//jillclimb/locale_request",
         "//jillclimb/policy",
-        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )
