@@ -94,12 +94,18 @@ where
     }
     // Each suspended operation represents a distinct node in the tree.
     let slots = nodes.len();
-    let (mut frames, mut memory) = budget
+    let (mut storage, mut memory) = budget
         .storage(host, slots, || host.lower_frames(slots))
         .await?;
+    // Keep one checked view across both passes and the intervening host call.
+    let frames = storage.as_mut();
+    memory.check(host)?;
+    if frames.len() != slots {
+        return Err(Fault::Capacity);
+    }
 
     let (layout, sections) = run(
-        Pass::new(host, &mut memory, source, children, frames.as_mut(), None),
+        Pass::new(host, &mut memory, source, children, frames, None),
         root,
     )?;
     let (mut builder, mut code) =
@@ -110,7 +116,7 @@ where
             &mut code,
             source,
             children,
-            frames.as_mut(),
+            frames,
             Some(&mut builder),
         ),
         root,

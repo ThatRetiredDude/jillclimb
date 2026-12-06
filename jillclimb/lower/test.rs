@@ -15,6 +15,7 @@ use syntax::{Id, Kind, Node, Span};
 #[derive(Default)]
 struct Storage {
     pause: Option<Request>,
+    later_frame_count: Option<usize>,
     cancelled: Cell<bool>,
 }
 
@@ -52,16 +53,44 @@ impl CodeHost for Storage {
 }
 
 impl LowerHost for Storage {
-    type LowerFrames = Vec<LowerFrame>;
+    type LowerFrames = Frames;
 
     async fn lower_frames(&self, slots: usize) -> Result<Self::LowerFrames, Self::Error> {
         if self.pause == Some(Request::Frames) {
             pending::<()>().await;
         }
         let mut frames = Vec::new();
-        frames.try_reserve_exact(slots)?;
+        let later = self.later_frame_count.unwrap_or(slots);
+        frames.try_reserve_exact(slots.max(later))?;
         frames.resize(slots, LowerFrame::default());
-        Ok(frames)
+        Ok(Frames {
+            slots: frames,
+            later,
+            first: true,
+        })
+    }
+}
+
+struct Frames {
+    slots: Vec<LowerFrame>,
+    later: usize,
+    first: bool,
+}
+
+impl AsRef<[LowerFrame]> for Frames {
+    fn as_ref(&self) -> &[LowerFrame] {
+        &self.slots
+    }
+}
+
+impl AsMut<[LowerFrame]> for Frames {
+    fn as_mut(&mut self) -> &mut [LowerFrame] {
+        if self.first {
+            self.first = false;
+        } else {
+            self.slots.resize(self.later, LowerFrame::default());
+        }
+        &mut self.slots
     }
 }
 
@@ -189,6 +218,38 @@ fn pending_allocations() {
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
             }
+        }
+    }
+}
+
+/// A host that changes the scratch length after reservation cannot lend
+/// extra slots or truncate the worklist. Failure permits a clean retry.
+#[test]
+fn changed_frame_view() {
+    let options = CompileOptions::default();
+    let nodes = [Node {
+        kind: Kind::Script,
+        ..Node::default()
+    }];
+    for policy in [Policy::default(), Policy::permissive()] {
+        for count in [0, 2] {
+            let mut host = Storage {
+                later_frame_count: Some(count),
+                ..Storage::default()
+            };
+            let mut budget = Budget::new(&policy);
+            assert!(matches!(
+                poll(lower(&host, &mut budget, "", options, &nodes)),
+                Poll::Ready(Err(Fault::Capacity))
+            ));
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            host.later_frame_count = None;
+            let Poll::Ready(Ok(program)) = poll(lower(&host, &mut budget, "", options, &nodes))
+            else {
+                panic!("retry failed")
+            };
+            assert_eq!(budget.used(Resource::MemoryBytes), program.byte_len());
         }
     }
 }
