@@ -9,10 +9,12 @@ use bytecode::{Declaration, Goal, ModuleEntry, ModuleEntryId, Program};
 use cursor::Cursor;
 use environment::{BindingKind, EnvironmentHost, EnvironmentId, Environments};
 use functions::Closure;
-use heap::{Heap, HeapHost};
+use heap::{Heap, HeapHost, ObjectKind};
+use intrinsic::Intrinsic;
 use lexical::intern_name;
 use policy::{Budget, Capability, Fault, Host, Resource};
 use programs::{CodeId, ProgramHost, Programs};
+use snapshot::{Decoder, Reader, SnapshotError};
 use value::Value;
 
 /// All references belong to one realm. The shared program stores none of them.
@@ -113,6 +115,61 @@ impl Instance {
             ..Cursor::script()
         }
     }
+}
+
+/// The default `HostGetImportMetaProperties` and `HostFinalizeImportMeta`
+/// supply no properties or authority. Nested calls share this identity.
+pub async fn import_meta<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    programs: &mut Programs<H>,
+    code: CodeId,
+) -> Result<Value, Fault<H::Error>>
+where
+    H: HeapHost + ProgramHost,
+{
+    let slot = programs.import_meta(code)?;
+    budget.check(host)?;
+    if let Some(id) = *slot {
+        return Ok(Value::Object(id));
+    }
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
+    let object = heap.create_object(host, budget, ObjectKind::Ordinary, None)?;
+    *slot = Some(object);
+    Ok(Value::Object(object))
+}
+
+/// The guest can change the object's original null prototype, properties
+/// and extensibility. Its ordinary kind and creation after bootstrap persist.
+pub fn check_meta<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    programs: &Programs<H>,
+    heap: Option<&Heap<H>>,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost + ProgramHost,
+    R: Reader,
+{
+    let mut roots = None;
+    programs.check_meta(input, |input, meta| {
+        let heap = heap.ok_or(SnapshotError::Invalid)?;
+        let last = if let Some(last) = roots {
+            last
+        } else {
+            let mut last = 0;
+            for &name in Intrinsic::ALL {
+                input.work(1)?;
+                last = last.max(heap.intrinsic(name)?.index());
+            }
+            roots = Some(last);
+            last
+        };
+        if meta.index() <= last || !matches!(heap.kind(meta), Ok(ObjectKind::Ordinary)) {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(())
+    })
 }
 
 /// Absence of an explicit loader denies all module requests, including

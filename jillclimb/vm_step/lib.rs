@@ -32,6 +32,7 @@ pub enum Action<'a> {
     Direct(Step<Infallible>),
     Park,
     Await(Value),
+    ImportMeta(Register),
     Enter,
     EnterBody(bool),
     Leave,
@@ -65,7 +66,7 @@ impl<'a> Action<'a> {
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::AsyncFromSync { .. }
             | Instruction::EnterWith { .. }
-            | Instruction::ImportMeta { .. } => return Err(Fault::Unsupported),
+            => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
                 return Self::closure(slots, dst, function, None);
             }
@@ -224,6 +225,7 @@ impl<'a> Action<'a> {
                 return enumeration(slots, cursor, value, start);
             }
             Instruction::CloneScope => Self::Clone,
+            Instruction::ImportMeta { dst } => Self::ImportMeta(dst),
             Instruction::This { dst } => Self::Heap(HeapAction::This(dst)),
             Instruction::NewTarget { dst } => Self::Heap(HeapAction::NewTarget(dst)),
             Instruction::IteratorKey { .. }

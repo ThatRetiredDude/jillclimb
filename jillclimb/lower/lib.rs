@@ -269,6 +269,10 @@ where
         pass.emit(Instruction::This { dst })?;
         return Ok(());
     }
+    if node.kind == Kind::ImportMeta {
+        pass.emit(Instruction::ImportMeta { dst })?;
+        return Ok(());
+    }
     if node.kind == Kind::NewTarget {
         pass.emit(Instruction::NewTarget { dst })?;
         return Ok(());

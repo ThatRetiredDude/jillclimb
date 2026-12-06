@@ -10,6 +10,7 @@ use core::pin::pin;
 use bytecode::{CodeHost, FunctionId, Goal, Program};
 use policy::{Budget, Fault, Host, Reservation, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use value::ObjectId;
 
 /// Return exclusively owned, initialized slots. Both slice views must expose
 /// the same stable storage. A pending request must release storage on drop.
@@ -47,8 +48,35 @@ impl<H: ProgramHost> Programs<H> {
             .as_ref()?
             .as_ref()
             .get(usize::try_from(id.0).ok()?)?
-            .0
+            .code
             .as_ref()
+    }
+
+    /// Borrow the identity cache of one retained module. A reusable
+    /// compiled program never contains realm-local object references.
+    pub fn import_meta(&mut self, id: CodeId) -> Result<&mut Option<ObjectId>, Fault<H::Error>> {
+        if id.0 >= self.count {
+            return Err(Fault::InvalidState);
+        }
+        let index = usize::try_from(id.0).map_err(|_| Fault::Overflow)?;
+        let slot = self
+            .slots
+            .as_mut()
+            .ok_or(Fault::InvalidState)?
+            .as_mut()
+            .get_mut(index)
+            .ok_or(Fault::Capacity)?;
+        if slot
+            .code
+            .as_ref()
+            .ok_or(Fault::InvalidState)?
+            .options()
+            .goal
+            != Goal::Module
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(&mut slot.meta)
     }
 
     /// Check an external closure reference against this realm's code table.
@@ -111,7 +139,10 @@ impl<H: ProgramHost> Programs<H> {
             let storage = self.slots.as_mut().ok_or(Fault::InvalidState)?;
             let target = storage.as_mut().get_mut(index).ok_or(Fault::Capacity)?;
             budget.charge(host, Resource::Fuel, 1)?;
-            target.0 = Some(code);
+            *target = ProgramSlot {
+                code: Some(code),
+                meta: None,
+            };
             self.count = count;
             return Ok(id);
         }
@@ -129,7 +160,7 @@ impl<H: ProgramHost> Programs<H> {
         let (last, spare) = tail.split_first_mut().ok_or(Fault::Capacity)?;
         for slot in spare {
             memory.check(host)?;
-            slot.0 = None;
+            *slot = ProgramSlot::default();
         }
         if let Some(previous) = &mut self.slots {
             Transfer {
@@ -141,12 +172,54 @@ impl<H: ProgramHost> Programs<H> {
         } else {
             memory.check(host)?;
         }
-        last.0 = Some(code);
+        *last = ProgramSlot {
+            code: Some(code),
+            meta: None,
+        };
         self.slots = Some(slots);
         self.capacity = capacity;
         self.count = count;
         memory.keep();
         Ok(id)
+    }
+
+    fn occupied(&self) -> Result<&[ProgramSlot<H::BytecodeBuffer>], Fault<H::Error>> {
+        let slots: &[_] = self.slots.as_ref().map_or(&[], AsRef::as_ref);
+        let count = usize::try_from(self.count).map_err(|_| Fault::Overflow)?;
+        slots.get(..count).ok_or(Fault::Capacity)
+    }
+
+    /// `import.meta` objects belong to distinct modules. Check the deferred
+    /// heap links before publishing any code or mutable realm state.
+    pub fn check_meta<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        mut check: impl FnMut(
+            &mut Decoder<'_, H, R>,
+            ObjectId,
+        ) -> Result<(), SnapshotError<H::Error, R::Error>>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        if input.expected(Resource::Modules) == 0 {
+            return Ok(());
+        }
+        let mut slots = self.occupied()?;
+        while let Some((last, prior)) = slots.split_last() {
+            input.work(1)?;
+            if let Some(meta) = last.meta {
+                check(input, meta)?;
+                for earlier in prior {
+                    input.work(1)?;
+                    if earlier.meta == Some(meta) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
+            }
+            slots = prior;
+        }
+        Ok(())
     }
 
     /// Save in ID order, including capacity so subsequent growth has the
@@ -160,9 +233,15 @@ impl<H: ProgramHost> Programs<H> {
     {
         encoder.u32(self.count)?;
         encoder.u32(u32::try_from(self.capacity).map_err(|_| Fault::Overflow)?)?;
-        for index in 0..self.count {
-            let program = self.get(CodeId(index)).ok_or(Fault::InvalidState)?;
+        for slot in self.occupied()? {
+            let program = slot.code.as_ref().ok_or(Fault::InvalidState)?;
             program.write_snapshot(encoder)?;
+            if program.options().goal == Goal::Module {
+                encoder.flag(slot.meta.is_some())?;
+                if let Some(meta) = slot.meta {
+                    encoder.u32(meta.index())?;
+                }
+            }
         }
         Ok(())
     }
@@ -211,16 +290,23 @@ impl<H: ProgramHost> Programs<H> {
         let (occupied, spare) = buffer.split_at_mut_checked(size).ok_or(Fault::Capacity)?;
         for slot in spare {
             memory.check(host)?;
-            slot.0 = None;
+            *slot = ProgramSlot::default();
         }
         for slot in occupied {
             let (code, guard) = pin!(Program::read_snapshot(host, &mut memory, decoder)).await?;
+            let mut meta = None;
             if code.options().goal == Goal::Module {
                 expected = expected.checked_sub(1).ok_or(SnapshotError::Invalid)?;
+                if decoder.flag()? {
+                    meta = Some(ObjectId::new(decoder.u32()?));
+                }
             }
             guard.keep();
             memory.reclaim_storage(code.byte_len())?;
-            slot.0 = Some(code);
+            *slot = ProgramSlot {
+                code: Some(code),
+                meta,
+            };
         }
         if expected != 0 {
             return Err(SnapshotError::Invalid);
@@ -288,10 +374,10 @@ impl<H: ProgramHost> Pending<H> {
         }
         let bytes = size_of_val(buffer);
         let slot = buffer.get_mut(index).ok_or(Fault::Capacity)?;
-        let program = slot.0.as_ref().ok_or(Fault::InvalidState)?;
+        let program = slot.code.as_ref().ok_or(Fault::InvalidState)?;
         memory.charge(host, Resource::Fuel, 1)?;
         memory.reclaim_storage(program.byte_len())?;
-        let code = slot.0.take().ok_or(Fault::InvalidState)?;
+        let code = slot.code.take().ok_or(Fault::InvalidState)?;
         table.count = id.0;
         if table.count == 0 {
             drop(table.slots.take());
@@ -318,11 +404,17 @@ pub struct CodeId(pub u32);
 
 /// The owned program is private so the host can initialize empty slots
 /// without being able to construct an executable from unverified data.
-pub struct ProgramSlot<B>(Option<Program<B>>);
+pub struct ProgramSlot<B> {
+    code: Option<Program<B>>,
+    meta: Option<ObjectId>,
+}
 
 impl<B> Default for ProgramSlot<B> {
     fn default() -> Self {
-        Self(None)
+        Self {
+            code: None,
+            meta: None,
+        }
     }
 }
 
@@ -344,7 +436,7 @@ impl<B> Transfer<'_, B> {
         let bytes = mem::size_of_val(self.source);
         for (old, new) in self.source.iter_mut().zip(self.target.iter_mut()) {
             budget.check(host)?;
-            if old.0.is_none() {
+            if old.code.is_none() {
                 return Err(Fault::InvalidState);
             }
             self.moved = self.moved.checked_add(1).ok_or(Fault::Overflow)?;

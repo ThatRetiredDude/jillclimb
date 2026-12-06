@@ -4,9 +4,11 @@
 
 use host::{Local, run};
 use jillclimb::{
-    Capability, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, Policy, Program,
-    Realm, Resource, Value, compile,
+    Atom, Capability, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, Policy,
+    Program, Realm, Resource, SnapshotError, SnapshotReader, SnapshotWriter, Value, compile,
 };
+
+use snapshot_examples::{Encoding, Output};
 
 fn program(source: &str, goal: Goal) -> Program<Vec<u8>> {
     let options = CompileOptions {
@@ -115,4 +117,123 @@ fn bounded_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// `import.meta` has no ambient properties, is extensible and shares identity
+/// with later calls to closures from the same module instance.
+#[test]
+fn import_meta() {
+    let source = "
+        export function current() { return import.meta; }
+        if (first === import.meta || current() !== import.meta) throw 1;
+        if (Object.getPrototypeOf(import.meta) !== null) throw 2;
+        if (!Object.isExtensible(import.meta)) throw 3;
+        if (Reflect.ownKeys(import.meta).length !== 0) throw 4;
+        first=import.meta; getMeta=current; import.meta.answer = 42;
+    ";
+    let module = program(source, Goal::Module);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        script(&realm, "let first, getMeta;");
+        run(realm.execute(&module)).unwrap();
+        script(&realm, "let old=getMeta; first.answer=21;");
+        run(realm.execute(&module)).unwrap();
+        assert_eq!(
+            script(&realm, "old().answer + getMeta().answer"),
+            Value::Number(63.0)
+        );
+    }
+}
+
+/// Metadata may first materialize in a captured function after restore.
+/// Subsequent snapshots retain guest-chosen prototypes and alias identity.
+#[test]
+fn metadata_snapshot() {
+    let module = program("access=()=>import.meta;", Goal::Module);
+    let policy = Policy::default();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &policy);
+        script(&realm, "let access, saved;");
+        run(realm.execute(&module)).unwrap();
+        let mut output = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut output).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        for instance in [&realm, &restored] {
+            script(
+                instance,
+                "saved=access(); Object.setPrototypeOf(saved,{ inherited: 41 }); saved.own=1;",
+            );
+            let mut output = Output::new(encoding);
+            let checkpoint = instance.snapshot(&mut output).unwrap();
+            let again = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut output.input(),
+            ))
+            .unwrap();
+            for current in [instance, &again] {
+                assert_eq!(
+                    script(
+                        current,
+                        "saved===access() && access().inherited+access().own"
+                    ),
+                    Value::Number(42.0)
+                );
+            }
+        }
+    }
+}
+
+/// A restored module cannot adopt another module's metadata, a bootstrap
+/// object, a callable or a reference outside the heap.
+#[test]
+fn invalid_metadata() {
+    let module = program("access=()=>import.meta; first=import.meta;", Goal::Module);
+    let policy = Policy::permissive();
+    let realm = Realm::new(&Local, &policy);
+    script(&realm, "let access, first;");
+    run(realm.execute(&module)).unwrap();
+    let index = |s| {
+        let Value::Object(id) = script(&realm, s) else {
+            panic!("expected object")
+        };
+        id.index()
+    };
+    let previous = index("first");
+    run(realm.execute(&module)).unwrap();
+    let current = index("first");
+    let invalid = [previous, index("globalThis"), index("access"), u32::MAX];
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let mut output = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut output).unwrap();
+        for target in invalid {
+            let mut input = output.input();
+            let mut broken = Output::new(encoding);
+            let mut replaced = false;
+            while let Some(mut atom) = input.read().unwrap() {
+                if !replaced && atom == Atom::U32(current) {
+                    atom = Atom::U32(target);
+                    replaced = true;
+                }
+                broken.write(atom).unwrap();
+            }
+            assert!(replaced);
+            assert!(matches!(
+                run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &checkpoint,
+                    &mut broken.input()
+                )),
+                Err(SnapshotError::Invalid)
+            ));
+        }
+    }
 }

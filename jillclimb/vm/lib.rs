@@ -37,7 +37,7 @@ use vm_dynamic::DynamicHost;
 use vm_flow::{Step, write};
 use vm_step::Action;
 
-const SNAPSHOT_VERSION: u32 = 5;
+const SNAPSHOT_VERSION: u32 = 8;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
@@ -617,6 +617,16 @@ impl<'h, H: Runtime> Realm<'h, H> {
             let action = Action::select(instruction, slots, arguments, &program, heap.as_ref())?;
             let step = match action {
                 Action::Direct(step) => step.into(),
+                Action::ImportMeta(dst) => {
+                    let (Some(code), Some(heap)) = (context.code, heap.as_mut()) else {
+                        return Err(Fault::InvalidState);
+                    };
+                    *dirty = true;
+                    match pin!(modules::import_meta(host, budget, heap, programs, code)).await {
+                        Ok(value) => Step::Write(dst, value),
+                        Err(error) => return Err(error),
+                    }
+                }
                 Action::Park => return Ok(Flow::Generator(Generator::Park)),
                 Action::Await(value) => {
                     if context.async_body.is_none() {
@@ -887,6 +897,7 @@ impl<H: Runtime> State<H> {
             return Err(SnapshotError::Invalid);
         }
         let heap = self.heap.as_ref();
+        modules::check_meta(&mut input, programs, heap)?;
         let valid_value = |value| match value {
             Value::Undefined | Value::Null | Value::Boolean(_) | Value::Number(_) => true,
             Value::Object(_) | Value::String(_) | Value::Symbol(_) => {
