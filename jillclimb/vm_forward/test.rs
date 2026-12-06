@@ -349,3 +349,104 @@ fn construct_getter_completion() {
         Value::Number(1234.0),
     );
 }
+
+/// Spread captures the callee before the arguments, caches next once,
+/// preserves the receiver and stops reading values when done is true.
+#[test]
+fn spread_order() {
+    check(
+        r#"
+        let n = 0;
+        const o = {
+            get f() {
+                n = 1;
+                return function(a,b,c) {
+                    if (this !== o || a !== 2 || b !== 3 || c !== 4) throw 1;
+                    return n;
+                };
+            }
+        };
+        const it = {};
+        it[Symbol.iterator] = function() {
+            n = n * 10 + 3;
+            let i = 0;
+            return {
+                get next() {
+                    n = n * 10 + 4;
+                    return function() {
+                        n = n * 10 + 5;
+                        if (i++) return {done: true, get value() { throw 2; }};
+                        return {get value() { n = n * 10 + 6; return 3; }};
+                    };
+                }
+            };
+        };
+        (o.f)((n = n * 10 + 2, 2), ...it, (n = n * 10 + 7, 4));
+        "#,
+        Value::Number(12_345_657.0),
+    );
+}
+
+/// Nested spread calls retain separate lists. Construction, forwarding
+/// and empty spreads preserve new.target and the arguments' identities.
+#[test]
+fn spread_invocations() {
+    check(
+        r#"
+        function pair(a,b) { return [a,b]; }
+        function C(a,b,c,d) {
+            if (new.target !== C) throw 1;
+            this.sum = a + b * 10 + c * 100 + d * 1000;
+        }
+        new C(1, ...pair(...[2],3), ...[], 4).sum;
+        "#,
+        Value::Number(4321.0),
+    );
+    check(
+        r#"
+        function f(x) { "use strict"; return this === x; }
+        const receiver = {};
+        f.call(...[receiver], ...[receiver]);
+        "#,
+        Value::Boolean(true),
+    );
+    check("function f(x) { return x; } f(...[]);", Value::Undefined);
+}
+
+/// Nullish optional calls skip iteration. Invalid callees still evaluate
+/// arguments, and iterator failure precedes a non-callable error.
+#[test]
+fn spread_abrupt() {
+    check(
+        r#"
+        const bad = {};
+        let n = 0;
+        bad[Symbol.iterator] = function() { ++n; throw bad; };
+        const missing = null;
+        missing?.(...bad);
+        try { missing(...bad, ++n); } catch (e) { if (e !== bad) throw 1; }
+        try { new missing(...bad); } catch (e) { if (e !== bad) throw 2; }
+        const f = x => { throw x; };
+        try { f(...[bad]); } catch (e) { if (e === bad) ++n; }
+        n;
+        "#,
+        Value::Number(3.0),
+    );
+}
+
+/// Repeated staging, invocation and unwinding stay on the metered guest
+/// stack even when hundreds of spread calls are live at once.
+#[test]
+fn deep_spread() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            check(
+                "const a = []; function f(n) { return n ? 1 + f(n-1,...a) : 0; } f(320);",
+                Value::Number(320.0),
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

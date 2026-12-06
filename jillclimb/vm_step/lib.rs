@@ -16,7 +16,7 @@ use call::ErrorKind;
 use cursor::Cursor;
 use environment::EnvironmentHost;
 use functions::Invocation;
-use heap::{Heap, HeapHost};
+use heap::{ArgumentList, Heap, HeapHost};
 use intrinsic::{Intrinsic, WellKnownSymbol};
 use lexical::Bindings;
 use method::Definition;
@@ -67,9 +67,6 @@ impl<'a> Action<'a> {
             | Instruction::GetPrivate { .. }
             | Instruction::HasPrivate { .. }
             | Instruction::ImportMeta { .. }
-            | Instruction::StartList { .. }
-            | Instruction::AppendList { .. }
-            | Instruction::CallList { .. }
             | Instruction::Await { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
                 return Self::closure(slots, dst, function, None);
@@ -185,6 +182,11 @@ impl<'a> Action<'a> {
                 value,
                 strict,
             } => Self::reference(slots, reference, Resolved::Store(value, strict)),
+            Instruction::StartList { list }
+            | Instruction::AppendList { list, .. }
+            | Instruction::CallList { list, .. } => {
+                return Self::list(instruction, slots, heap, list);
+            }
             Instruction::ForInStart {
                 dst: cursor,
                 object: value,
@@ -222,7 +224,13 @@ impl<'a> Action<'a> {
             }
             | Instruction::Construct { dst, callee, count } => {
                 let construct = matches!(instruction, Instruction::Construct { .. });
-                Self::Direct(invoke(slots, dst, callee, count, construct)?)
+                Self::Direct(invoke(
+                    slots,
+                    dst,
+                    callee,
+                    Operands::Window(count),
+                    construct,
+                )?)
             }
             Instruction::Move { dst, src } => Self::Direct(Step::Write(dst, read(slots, src)?)),
             Instruction::Jump { target } => Self::Direct(Step::Jump(target)),
@@ -319,6 +327,37 @@ impl<'a> Action<'a> {
         Ok(Self::Heap(action))
     }
 
+    fn list<H>(
+        instruction: Instruction,
+        slots: &[Value],
+        heap: Option<&Heap<H>>,
+        cursor: bytecode::Cursor,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let slot = private_cursor(slots, cursor)?;
+        if let Instruction::StartList { .. } = instruction {
+            return Ok(Self::Heap(HeapAction::List(slot, None)));
+        }
+        let list = heap
+            .ok_or(Fault::InvalidState)?
+            .argument_list(read(slots, slot)?)?;
+        if let Instruction::AppendList { value, .. } = instruction {
+            let item = Some((list, read(slots, value)?));
+            return Ok(Self::Heap(HeapAction::List(slot, item)));
+        }
+        let Instruction::CallList {
+            dst, callee, kind, ..
+        } = instruction
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let construct = kind == bytecode::CallKind::Construct;
+        let step = invoke(slots, dst, callee, Operands::List(list), construct)?;
+        Ok(Self::Direct(step))
+    }
+
     fn closure<E>(
         slots: &[Value],
         dst: Register,
@@ -411,6 +450,7 @@ pub enum HeapAction<'a> {
     Copy(Value, Value, &'a [Value]),
     ForInStart(Register, Value),
     ForInNext(Register, Value),
+    List(Register, Option<(ArgumentList, Value)>),
     Symbol(Register, WellKnownSymbol),
     DisposeResult(Register, Result<(), Value>),
     SuppressedError(Register, Value, Value),
@@ -494,6 +534,14 @@ impl HeapAction<'_> {
             Self::ForInNext(dst, cursor) => {
                 let key = pin!(enumerate::next(host, budget, heap, cursor)).await?;
                 Step::Write(dst, key)
+            }
+            Self::List(dst, item) => {
+                if let Some((_, Value::BigInt(id))) = item {
+                    integers.get(id)?;
+                }
+                pin!(heap.reserve(host, budget, 1, 0)).await?;
+                let list = heap.extend_list(host, budget, item)?;
+                Step::Write(dst, list.token())
             }
             Self::Symbol(dst, key) => Step::Write(dst, Value::Symbol(heap.well_known(key)?)),
             Self::DisposeResult(dst, result) => {
@@ -617,6 +665,12 @@ impl Expression {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Operands {
+    Window(u32),
+    List(ArgumentList),
+}
+
 fn taken<H>(
     slots: &[Value],
     test: Register,
@@ -655,14 +709,18 @@ const fn property_key<E>(value: Value) -> Result<PropertyKey, Fault<E>> {
 
 // Stack::top slices the frame to the exact verified register count,
 // excluding arguments, other frames and excess host capacity.
+fn private_cursor<E>(slots: &[Value], cursor: bytecode::Cursor) -> Result<Register, Fault<E>> {
+    let width = u32::try_from(slots.len()).map_err(|_| Fault::Overflow)?;
+    cursor.register(width).ok_or(Fault::InvalidState)
+}
+
 fn enumeration<E>(
     slots: &[Value],
     cursor: bytecode::Cursor,
     value: Register,
     start: bool,
 ) -> Result<Action<'_>, Fault<E>> {
-    let width = u32::try_from(slots.len()).map_err(|_| Fault::Overflow)?;
-    let cursor = cursor.register(width).ok_or(Fault::InvalidState)?;
+    let cursor = private_cursor(slots, cursor)?;
     let operation = if start {
         HeapAction::ForInStart(cursor, read(slots, value)?)
     } else {
@@ -693,7 +751,7 @@ fn invoke<E>(
     slots: &[Value],
     dst: Register,
     callee: Register,
-    count: u32,
+    args: Operands,
     construct: bool,
 ) -> Result<Step<Infallible>, Fault<E>> {
     let Value::Object(id) = read(slots, callee)? else {
@@ -710,12 +768,18 @@ fn invoke<E>(
         first = first.checked_add(1).ok_or(Fault::Overflow)?;
         receiver
     };
-    let count = usize::try_from(count).map_err(|_| Fault::Overflow)?;
+    let input = match args {
+        Operands::Window(count) => Input::Registers {
+            first,
+            count: usize::try_from(count).map_err(|_| Fault::Overflow)?,
+        },
+        Operands::List(list) => Input::List(list),
+    };
     let target = Invocation {
         callee: id,
         receiver,
         new_target: construct.then_some(id),
         destination: Some(dst),
     };
-    Ok(Step::Call(target, Input::Registers { first, count }))
+    Ok(Step::Call(target, input))
 }

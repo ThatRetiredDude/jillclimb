@@ -191,14 +191,19 @@ fn collected(
     count: usize,
 ) -> CallStep<Resume> {
     if let CallStep::Complete(BuiltinStep::Return(_)) = step {
-        CallStep::Forward {
-            callee: target.callee,
-            receiver: target.receiver,
-            new_target: target.new_target,
-            args: Source::Registers { first: 0, count },
-            resume: Resume::Forwarded,
-        }
+        staged(target, count)
     } else {
         step.map_resume(Resume::Element)
+    }
+}
+
+/// Forward an argument list staged in the current native frame.
+pub const fn staged(target: Invocation, count: usize) -> CallStep<Resume> {
+    CallStep::Forward {
+        callee: target.callee,
+        receiver: target.receiver,
+        new_target: target.new_target,
+        args: Source::Registers { first: 0, count },
+        resume: Resume::Forwarded,
     }
 }

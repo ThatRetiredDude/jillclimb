@@ -16,7 +16,7 @@ use environment::{EnvironmentHost, Environments};
 use extension::ExtensionHost;
 use frames::{Arguments, FrameHost, Stack};
 use functions::{Closure, Construction, Invocation};
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{ArgumentList, Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, FunctionMethod, GeneratorMethod, Intrinsic};
 use jobs::{JobHost, Jobs};
 use policy::{Budget, Fault, Resource};
@@ -88,10 +88,11 @@ pub enum Resume {
     Dynamic(vm_dynamic::Resume),
 }
 
-/// A checked register window or inputs owned by a native continuation.
+/// Call operands from a guest window, a private list or native continuation.
 #[derive(Clone, Copy, Debug)]
 pub enum Input {
     Registers { first: usize, count: usize },
+    List(ArgumentList),
     Native(Source),
 }
 
@@ -310,6 +311,16 @@ where
         }
         let args = match args {
             CallArgs::Ready(args) => args,
+            CallArgs::List(list) => {
+                let count = self.heap.argument_count(list)?;
+                let frame = Activation::Native(Native::new(Some(target)));
+                pin!(stack.push(host, frame, count, Arguments::Values(&[]))).await?;
+                let view = stack.top()?;
+                self.heap
+                    .copy_arguments(host, view.budget, list, view.registers)?;
+                let step = vm_forward::staged(target, count);
+                return advance(host, stack, step.map_resume(Resume::Forward));
+            }
             CallArgs::ArrayLike(object) => {
                 let frame = Activation::Native(Native::new(Some(target)));
                 pin!(stack.push(host, frame, 0, Arguments::Values(&[]))).await?;
@@ -814,15 +825,17 @@ enum Work {
     Resume(builtin_work::Resume, Result<Value, Value>),
 }
 
-/// Ready values or an array-like input whose getters require guest execution.
+/// A private list is already evaluated. Array-like inputs can still call getters.
 pub enum CallArgs<'a> {
     Ready(Arguments<'a>),
+    List(ArgumentList),
     ArrayLike(ObjectId),
 }
 
 impl<'a> From<&'a Input> for CallArgs<'a> {
     fn from(input: &'a Input) -> Self {
         let args = match input {
+            Input::List(list) => return Self::List(*list),
             Input::Registers { first, count }
             | Input::Native(Source::Registers { first, count }) => Arguments::Registers {
                 first: *first,
