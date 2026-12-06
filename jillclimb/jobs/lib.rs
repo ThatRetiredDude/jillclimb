@@ -40,6 +40,14 @@ impl<H: JobHost> Jobs<H> {
         self.ready.count
     }
 
+    pub fn capacity(&self) -> usize {
+        self.slots.as_ref().map_or(0, |s| s.as_ref().len())
+    }
+
+    pub const fn ready_jobs(&self) -> Records {
+        Records(self.ready)
+    }
+
     /// Ensure space for a reaction or a thenable. No promise borrow is needed
     /// during suspension. Both buffers count against peak memory during growth.
     pub async fn reserve(&mut self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>> {
@@ -47,7 +55,7 @@ impl<H: JobHost> Jobs<H> {
         if self.free.is_some() {
             return Ok(());
         }
-        let old = self.slots.as_ref().map_or(0, |s| s.as_ref().len());
+        let old = self.capacity();
         let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
         let required = old.checked_add(1).ok_or(Fault::Overflow)?;
         let count = budget.growth::<JobSlot, H::Error>(old, required, bound)?;
@@ -65,15 +73,7 @@ impl<H: JobHost> Jobs<H> {
                 *out = *slot;
             }
         }
-        let mut free = None;
-        for (index, slot) in slots.iter_mut().enumerate().skip(old).rev() {
-            memory.check(host)?;
-            *slot = JobSlot {
-                job: None,
-                next: free,
-            };
-            free = Some(u32::try_from(index).map_err(|_| Fault::Overflow)?);
-        }
+        let free = initialize_free(host, &mut memory, slots, old)?;
         memory.release(Resource::MemoryBytes, old_bytes)?;
         self.slots = Some(buffer);
         self.free = free;
@@ -113,9 +113,10 @@ impl<H: JobHost> Jobs<H> {
     ) -> Result<(), Fault<H::Error>> {
         let reactions = promise.claimed(pair).ok_or(Fault::InvalidState)?;
         let count = usize::try_from(reactions.count).map_err(|_| Fault::Overflow)?;
-        let quota = budget.reserve(host, Resource::Jobs, count)?;
+        let mut quota = budget.reserve(host, Resource::Jobs, count)?;
         if count != 0 {
             let slots = self.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
+            quota.check(host)?;
             self.ready.append(slots, reactions)?;
         }
         promise.state = State::Settled(result);
@@ -163,12 +164,7 @@ impl<H: JobHost> Jobs<H> {
 
     /// Inspect a job while preparing any required host storage.
     pub fn peek(&self) -> Result<Option<Job>, Fault<H::Error>> {
-        if self.ready.count == 0 {
-            return Ok(None);
-        }
-        let slots = self.slots.as_ref().ok_or(Fault::InvalidState)?.as_ref();
-        let slot = slots.get(index(self.ready.first)?).ok_or(Fault::Capacity)?;
-        Ok(Some(slot.job.ok_or(Fault::InvalidState)?))
+        self.ready_jobs().next(self)
     }
 
     /// Remove one job before invoking guest code. A callback may enqueue more
@@ -184,6 +180,7 @@ impl<H: JobHost> Jobs<H> {
         let slot = slots.get_mut(index(head)?).ok_or(Fault::Capacity)?;
         let job = slot.job.ok_or(Fault::InvalidState)?;
         let rest = self.ready.rest(slot.next).ok_or(Fault::InvalidState)?;
+        budget.check(host)?;
         budget.release(Resource::Jobs, 1)?;
         self.ready = rest;
         *slot = JobSlot {
@@ -194,7 +191,78 @@ impl<H: JobHost> Jobs<H> {
         Ok(Some(job))
     }
 
+    /// Rebuild private links only from logical records. Retain both
+    /// reservations until all heap references and counts have been checked.
+    pub async fn read_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        decode: impl FnOnce(
+            &mut Decoder<'_, H, R>,
+            u32,
+            &mut Restore<'_, H>,
+        ) -> Result<(), SnapshotError<H::Error, R::Error>>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let capacity = input.size()?;
+        let ready = input.u32()?;
+        let count = index(ready)?;
+        if u32::try_from(capacity).is_err() || count > capacity {
+            return Err(SnapshotError::Invalid);
+        }
+        // Even the smallest ready record contains a tag, owner and three flags.
+        input.require_remaining(count.checked_mul(8).ok_or(SnapshotError::Invalid)?)?;
+        input.require_memory(
+            budget,
+            capacity
+                .checked_mul(size_of::<JobSlot>())
+                .ok_or(SnapshotError::Invalid)?,
+        )?;
+        input.work(capacity)?;
+        let mut quota = budget.reserve(host, Resource::Jobs, count)?;
+        let mut memory = quota.reserve(host, Resource::MemoryBytes, 0)?;
+        let mut jobs = Self::new();
+        if capacity != 0 {
+            let mut slots = memory
+                .extend_storage(host, capacity, || host.job_buffer(capacity))
+                .await?;
+            jobs.free = initialize_free(host, &mut memory, slots.as_mut(), 0)?;
+            jobs.slots = Some(slots);
+        }
+        decode(
+            input,
+            ready,
+            &mut Restore {
+                host,
+                budget: &mut memory,
+                jobs: &mut jobs,
+            },
+        )?;
+        if jobs.ready() != ready {
+            return Err(SnapshotError::Invalid);
+        }
+        memory.check(host)?;
+        memory.keep();
+        quota.keep();
+        Ok(jobs)
+    }
+
     fn insert(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        job: Job,
+        dormant: Option<&mut List>,
+    ) -> Result<(), Fault<H::Error>> {
+        let mut quota = budget.reserve(host, Resource::Jobs, usize::from(dormant.is_none()))?;
+        self.link(host, &mut quota, job, dormant)?;
+        quota.keep();
+        Ok(())
+    }
+
+    fn link(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -209,7 +277,7 @@ impl<H: JobHost> Jobs<H> {
             return Err(Fault::InvalidState);
         }
         let next = free.next;
-        let quota = budget.reserve(host, Resource::Jobs, usize::from(dormant.is_none()))?;
+        budget.check(host)?;
         let list = dormant.unwrap_or(&mut self.ready);
         list.append(
             slots,
@@ -224,7 +292,6 @@ impl<H: JobHost> Jobs<H> {
             next: None,
         };
         self.free = next;
-        quota.keep();
         Ok(())
     }
 }
@@ -293,6 +360,13 @@ impl Promise {
         match self.state {
             State::Pending { .. } => None,
             State::Settled(result) => Some(result),
+        }
+    }
+
+    pub const fn dormant(self) -> Records {
+        match self.state {
+            State::Pending { reactions, .. } => Records(reactions),
+            State::Settled(_) => Records(List::EMPTY),
         }
     }
 
@@ -378,7 +452,11 @@ impl Promise {
 
     /// Every promised adoption must have been linked and no getter may
     /// still be active at a checkpoint.
-    pub fn valid_idle(self, id: ObjectId) -> bool {
+    pub fn valid_idle(self, id: ObjectId, slot_count: u32) -> bool {
+        // Every completed adoption issued two heap objects in this append-only heap.
+        if self.pair.round > slot_count {
+            return false;
+        }
         self.pair.promise == id
             && match self.state {
                 State::Settled(_) => true,
@@ -542,6 +620,87 @@ pub struct Callbacks {
     pub reject: ObjectId,
 }
 
+/// Traverse a list in order while its queue and heap remain stationary.
+pub struct Records(List);
+
+impl Records {
+    pub const fn count(&self) -> u32 {
+        self.0.count
+    }
+
+    pub fn next<H>(&mut self, jobs: &Jobs<H>) -> Result<Option<Job>, Fault<H::Error>>
+    where
+        H: JobHost,
+    {
+        if self.0.count == 0 {
+            return Ok(None);
+        }
+        let slots = jobs.slots.as_ref().ok_or(Fault::InvalidState)?.as_ref();
+        let slot = slots.get(index(self.0.first)?).ok_or(Fault::Capacity)?;
+        let job = slot.job.ok_or(Fault::InvalidState)?;
+        self.0 = self.0.rest(slot.next).ok_or(Fault::InvalidState)?;
+        Ok(Some(job))
+    }
+}
+
+/// Provisional queue with capacity and queued-job reservations already held.
+/// Only a successful, complete restore can turn this into a running queue.
+pub struct Restore<'a, H: JobHost> {
+    host: &'a H,
+    budget: &'a mut Budget,
+    jobs: &'a mut Jobs<H>,
+}
+
+impl<H: JobHost> Restore<'_, H> {
+    pub fn reaction<C>(
+        &mut self,
+        source: &mut Promise,
+        reactions: Reactions,
+        ready: bool,
+    ) -> Result<(), SnapshotError<H::Error, C>> {
+        if !source.handled || self.jobs.free.is_none() || source.result().is_some() != ready {
+            return Err(SnapshotError::Invalid);
+        }
+        let job = Job::Reaction {
+            promise: source.pair.promise,
+            reactions,
+        };
+        let list = match &mut source.state {
+            State::Pending { reactions, .. } => Some(reactions),
+            State::Settled(_) => None,
+        };
+        self.jobs.link(self.host, self.budget, job, list)?;
+        Ok(())
+    }
+
+    pub fn thenable<C>(
+        &mut self,
+        source: &mut Promise,
+        thenable: ObjectId,
+        then: ObjectId,
+    ) -> Result<(), SnapshotError<H::Error, C>> {
+        let State::Pending { phase, .. } = &mut source.state else {
+            return Err(SnapshotError::Invalid);
+        };
+        if *phase != Phase::Unlinked || source.pair.promise == thenable || self.jobs.free.is_none()
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        self.jobs.link(
+            self.host,
+            self.budget,
+            Job::Thenable {
+                resolver: source.pair,
+                thenable,
+                then,
+            },
+            None,
+        )?;
+        *phase = Phase::Adopting;
+        Ok(())
+    }
+}
+
 /// Opaque, flat storage for a pending reaction, ready job, or free link.
 #[derive(Clone, Copy, Default)]
 pub struct JobSlot {
@@ -590,6 +749,27 @@ impl List {
             count,
         })
     }
+}
+
+fn initialize_free<H>(
+    host: &H,
+    budget: &mut Budget,
+    slots: &mut [JobSlot],
+    old: usize,
+) -> Result<Option<u32>, Fault<H::Error>>
+where
+    H: Host,
+{
+    let mut free = None;
+    for (index, slot) in slots.iter_mut().enumerate().skip(old).rev() {
+        budget.check(host)?;
+        *slot = JobSlot {
+            job: None,
+            next: free,
+        };
+        free = Some(u32::try_from(index).map_err(|_| Fault::Overflow)?);
+    }
+    Ok(free)
 }
 
 fn index<E>(slot: u32) -> Result<usize, Fault<E>> {

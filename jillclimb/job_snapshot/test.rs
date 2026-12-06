@@ -1,0 +1,412 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::future::pending;
+use std::io;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use heap_test_host::{Local, ready};
+use job_snapshot::{read_snapshot, write_snapshot};
+use jobs::{Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
+use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use value::{ObjectId, Value};
+
+const A: ObjectId = ObjectId::new(0);
+const B: ObjectId = ObjectId::new(1);
+const RESOLVE: ObjectId = ObjectId::new(2);
+const REJECT: ObjectId = ObjectId::new(3);
+const THENABLE: ObjectId = ObjectId::new(4);
+
+#[derive(Default)]
+struct Store {
+    mode: Cell<Mode>,
+    cancel: Cell<bool>,
+}
+
+impl Host for Store {
+    type Error = io::Error;
+
+    fn cancelled(&self) -> bool {
+        self.cancel.get()
+    }
+}
+
+impl HeapHost for Store {
+    type HeapSlots = Vec<HeapSlot>;
+    type StringUnits = Vec<u16>;
+
+    async fn heap_slots(&self, n: usize) -> io::Result<Vec<HeapSlot>> {
+        Local.heap_slots(n).await.map_err(io::Error::other)
+    }
+
+    async fn string_units(&self, n: usize) -> io::Result<Vec<u16>> {
+        Local.string_units(n).await.map_err(io::Error::other)
+    }
+}
+
+impl JobHost for Store {
+    type JobBuffer = Vec<JobSlot>;
+
+    async fn job_buffer(&self, n: usize) -> io::Result<Vec<JobSlot>> {
+        let slots = match self.mode.get() {
+            Mode::Exact => n,
+            Mode::Short => n - 1,
+            Mode::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
+            Mode::Pending => pending().await,
+        };
+        Local.job_buffer(slots).await.map_err(io::Error::other)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+enum Mode {
+    #[default]
+    Exact,
+    Short,
+    Refuse,
+    Pending,
+}
+
+#[derive(Default, Clone, Debug, Eq, PartialEq)]
+struct Tape(VecDeque<Atom>);
+
+impl Writer for Tape {
+    type Error = Infallible;
+
+    fn write(&mut self, atom: Atom) -> Result<(), Self::Error> {
+        self.0.push_back(atom);
+        Ok(())
+    }
+}
+
+impl Reader for Tape {
+    type Error = Infallible;
+
+    fn read(&mut self) -> Result<Option<Atom>, Self::Error> {
+        Ok(self.0.pop_front())
+    }
+}
+
+struct Instance {
+    heap: Heap<Store>,
+    jobs: Jobs<Store>,
+    budget: Budget,
+}
+
+impl Instance {
+    // Supply precisely the object identities present in the enclosing heap
+    // section. The four Promise-specific records use the production codecs.
+    fn empty(host: &Store, policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(host, &mut budget, 5, 0)).unwrap();
+        for id in [A, B, RESOLVE, REJECT, THENABLE] {
+            assert_eq!(
+                heap.create_object(host, &mut budget, ObjectKind::Ordinary, None)
+                    .unwrap(),
+                id
+            );
+        }
+        Self {
+            heap,
+            budget,
+            jobs: Jobs::new(),
+        }
+    }
+
+    fn example(host: &Store, policy: &Policy) -> Self {
+        let mut this = Self::empty(host, policy);
+        let (mut a, first) = Promise::new(A);
+        let (mut b, second) = Promise::new(B);
+        let pair = Callbacks {
+            resolve: RESOLVE,
+            reject: REJECT,
+        };
+        this.heap
+            .set_kind(
+                RESOLVE,
+                ObjectKind::PromiseFunction(Function::Resolve(first)),
+            )
+            .unwrap();
+        this.heap
+            .set_kind(
+                REJECT,
+                ObjectKind::PromiseFunction(Function::Reject(second)),
+            )
+            .unwrap();
+        for (id, handler) in [(A, RESOLVE), (B, RESOLVE), (A, REJECT)] {
+            let source = if id == A { &mut a } else { &mut b };
+            let reactions = Reactions {
+                fulfilled: Some(handler),
+                rejected: None,
+                capability: Some(pair),
+            };
+            ready(this.jobs.reserve(host, &mut this.budget)).unwrap();
+            this.jobs
+                .then(host, &mut this.budget, source, reactions)
+                .unwrap();
+        }
+        assert!(b.claim(second));
+        this.jobs
+            .settle(
+                host,
+                &mut this.budget,
+                &mut b,
+                second,
+                Settlement::Rejected(Value::Object(THENABLE)),
+            )
+            .unwrap();
+        assert!(a.claim(first));
+        ready(this.jobs.reserve(host, &mut this.budget)).unwrap();
+        this.jobs
+            .adopt(host, &mut this.budget, &mut a, first, THENABLE, REJECT)
+            .unwrap();
+        this.heap.set_kind(A, ObjectKind::Promise(a)).unwrap();
+        this.heap.set_kind(B, ObjectKind::Promise(b)).unwrap();
+        this
+    }
+
+    fn write(&self, host: &Store) -> (Checkpoint, Tape) {
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(host, &mut tape, &self.budget, 1).unwrap();
+        for id in [A, B, RESOLVE, REJECT] {
+            match self.heap.kind(id).unwrap() {
+                ObjectKind::Promise(p) => p.write_snapshot(&mut out).unwrap(),
+                ObjectKind::PromiseFunction(f) => f.write_snapshot(&mut out).unwrap(),
+                _ => panic!("wrong slot type"),
+            }
+        }
+        write_snapshot(&mut out, &self.heap, &self.jobs).unwrap();
+        (out.finish().unwrap(), tape)
+    }
+
+    fn restore(
+        host: &Store,
+        mut tape: Tape,
+        checkpoint: &Checkpoint,
+        limits: &Policy,
+    ) -> Result<Self, SnapshotError<io::Error, Infallible>> {
+        let (mut input, mut budget) = Decoder::new(host, &mut tape, checkpoint, limits, 1)?;
+        let mut instance = Self::empty(host, &Policy::default());
+        let bytes = instance.budget.used(Resource::MemoryBytes);
+        budget.charge(host, Resource::MemoryBytes, bytes)?;
+        instance.budget = budget;
+        for id in [A, B] {
+            instance
+                .heap
+                .set_kind(id, ObjectKind::Promise(Promise::read_snapshot(&mut input)?))?;
+        }
+        for id in [RESOLVE, REJECT] {
+            instance.heap.set_kind(
+                id,
+                ObjectKind::PromiseFunction(Function::read_snapshot(&mut input)?),
+            )?;
+        }
+        let result = {
+            let mut request = pin!(read_snapshot(
+                host,
+                &mut instance.budget,
+                &mut input,
+                &mut instance.heap,
+                |_| false
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            match request.as_mut().poll(&mut cx) {
+                Poll::Ready(value) => value,
+                Poll::Pending => {
+                    host.cancel.set(true);
+                    let Poll::Ready(result) = request.as_mut().poll(&mut cx) else {
+                        panic!("cancelled restore did not complete")
+                    };
+                    result
+                }
+            }
+        };
+        assert_eq!(instance.budget.used(Resource::HostOperations), 0);
+        if result.is_err() {
+            assert_eq!(instance.budget.used(Resource::MemoryBytes), bytes);
+            assert_eq!(instance.budget.used(Resource::Jobs), 0);
+        }
+        instance.jobs = result?;
+        input.finish()?;
+        Ok(instance)
+    }
+
+    fn settle(&mut self, host: &Store) -> Vec<Job> {
+        let ObjectKind::Promise(mut a) = self.heap.kind(A).unwrap() else {
+            panic!("missing promise")
+        };
+        let ObjectKind::PromiseFunction(Function::Resolve(stale)) =
+            self.heap.kind(RESOLVE).unwrap()
+        else {
+            panic!("missing resolver")
+        };
+        assert!(!a.claim(stale));
+        let mut trace = Vec::new();
+        while let Some(job) = self.jobs.pop(host, &mut self.budget).unwrap() {
+            trace.push(job);
+            if let Job::Thenable {
+                resolver, thenable, ..
+            } = job
+            {
+                assert_eq!(thenable, THENABLE);
+                assert!(a.start_thenable(resolver));
+                assert!(!a.claim(stale));
+                assert!(a.claim(resolver));
+                self.jobs
+                    .settle(
+                        host,
+                        &mut self.budget,
+                        &mut a,
+                        resolver,
+                        Settlement::Fulfilled(Value::Number(-0.0)),
+                    )
+                    .unwrap();
+                self.heap.set_kind(A, ObjectKind::Promise(a)).unwrap();
+            }
+        }
+        trace
+    }
+}
+
+/// A thenable and an earlier ready reaction keep their FIFO order, and
+/// dormant reactions run in registration order when the fresh pair settles.
+#[test]
+fn restored_jobs_and_budgets_match_uninterrupted() {
+    let host = Store::default();
+    let mut original = Instance::example(&host, &Policy::default());
+    let (checkpoint, tape) = original.write(&host);
+    let mut restored =
+        Instance::restore(&host, tape.clone(), &checkpoint, &Policy::default()).unwrap();
+    assert_eq!(tape, restored.write(&host).1);
+    let trace = original.settle(&host);
+    assert_eq!(trace.len(), 4);
+    assert_eq!(trace, restored.settle(&host));
+    for &resource in Resource::ALL {
+        assert_eq!(
+            original.budget.used(resource),
+            restored.budget.used(resource)
+        );
+    }
+    let (checkpoint, tape) = restored.write(&host);
+    let again = Instance::restore(&host, tape, &checkpoint, &Policy::default()).unwrap();
+    assert_eq!(again.jobs.capacity(), original.jobs.capacity());
+    let ObjectKind::Promise(a) = again.heap.kind(A).unwrap() else {
+        panic!("missing promise")
+    };
+    let Some(Settlement::Fulfilled(Value::Number(value))) = a.result() else {
+        panic!("lost result")
+    };
+    assert_eq!(value.to_bits(), (-0.0f64).to_bits());
+    let ObjectKind::Promise(b) = again.heap.kind(B).unwrap() else {
+        panic!("missing promise")
+    };
+    assert_eq!(
+        b.result(),
+        Some(Settlement::Rejected(Value::Object(THENABLE)))
+    );
+}
+
+/// Corrupt owners, future or unissued callbacks, incompatible queue
+/// states, bad references and forged capacities fail in both presets.
+#[test]
+fn malformed_snapshots() {
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (checkpoint, tape) = Instance::example(&host, &policy).write(&host);
+        for (slot, replacement) in [
+            (1, Atom::U32(B.index())),
+            (2, Atom::U32(0)),
+            (2, Atom::U32(u32::MAX)),
+            (4, Atom::U8(0)),
+            (7, Atom::U8(0)),
+            (9, Atom::U8(8)),
+            (10, Atom::U32(99)),
+            (11, Atom::U8(255)),
+            (12, Atom::U32(THENABLE.index())),
+            (13, Atom::U32(1)),
+            (16, Atom::U32(1)),
+            (17, Atom::U64(5)),
+            (17, Atom::U64(u64::MAX)),
+            (18, Atom::U32(5)),
+            (20, Atom::U32(A.index())),
+            (22, Atom::U32(B.index())),
+            (28, Atom::U32(B.index())),
+            (29, Atom::U32(A.index())),
+            (30, Atom::U32(THENABLE.index())),
+            (31, Atom::U32(0)),
+        ] {
+            let mut broken = tape.clone();
+            assert_ne!(broken.0[slot], replacement);
+            broken.0[slot] = replacement;
+            assert!(
+                matches!(
+                    Instance::restore(&host, broken, &checkpoint, &policy),
+                    Err(SnapshotError::Invalid)
+                ),
+                "invalid field {slot}"
+            );
+        }
+        for end in 0..tape.0.len() {
+            let mut prefix = tape.clone();
+            prefix.0.truncate(end);
+            assert!(Instance::restore(&host, prefix, &checkpoint, &policy).is_err());
+        }
+        Instance::restore(&host, tape, &checkpoint, &policy).unwrap();
+    }
+}
+
+/// Restore charges queued jobs against the stricter embedder policy.
+#[test]
+fn stricter_queue_limit() {
+    let host = Store::default();
+    let mut policy = Policy::permissive();
+    let (checkpoint, tape) = Instance::example(&host, &policy).write(&host);
+    for n in [0, 1] {
+        policy.set(Resource::Jobs, Limit::Finite(n));
+        assert!(matches!(
+            Instance::restore(&host, tape.clone(), &checkpoint, &policy),
+            Err(SnapshotError::Fault(Fault::Exhausted(Resource::Jobs)))
+        ));
+    }
+    policy.set(Resource::Jobs, Limit::Finite(2));
+    let mut restored = Instance::restore(&host, tape, &checkpoint, &policy).unwrap();
+    assert_eq!(restored.budget.used(Resource::Jobs), 2);
+    assert_eq!(restored.settle(&host).len(), 4);
+}
+
+/// Host refusal, invalid capacity and suspended cancellation cannot
+/// publish a queue or leave either partial reservation charged.
+#[test]
+fn failed_and_cancelled_restore() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let (checkpoint, tape) = Instance::example(&host, &policy).write(&host);
+        for mode in [Mode::Refuse, Mode::Short, Mode::Pending] {
+            host.mode.set(mode);
+            let result = Instance::restore(&host, tape.clone(), &checkpoint, &policy);
+            match mode {
+                Mode::Short => {
+                    assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))))
+                }
+                Mode::Refuse => assert!(
+                    matches!(result,Err(SnapshotError::Fault(Fault::Host(e))) if e.kind()==io::ErrorKind::OutOfMemory)
+                ),
+                Mode::Pending => assert!(matches!(
+                    result,
+                    Err(SnapshotError::Fault(Fault::Cancelled))
+                )),
+                Mode::Exact => unreachable!(),
+            }
+            host.cancel.set(false);
+        }
+        host.mode.set(Mode::Exact);
+        Instance::restore(&host, tape, &checkpoint, &policy).unwrap();
+    }
+}

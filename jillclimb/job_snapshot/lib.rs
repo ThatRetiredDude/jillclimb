@@ -1,0 +1,240 @@
+//! Promise records span heap slots and per-realm job storage. The header
+//! preserves capacity for reproducible growth and accounting. Ordered
+//! records contain only guest handles. Private links are rebuilt locally.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use heap::{Heap, HeapHost, ObjectKind};
+use jobs::{Callbacks, Function, Job, JobHost, Jobs, Promise, Reactions, Restore, Settlement};
+use policy::{Budget, Host};
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use value::{BigIntId, ObjectId, Value};
+
+pub fn write_snapshot<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    heap: &Heap<H>,
+    jobs: &Jobs<H>,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: HeapHost + JobHost,
+    W: Writer,
+{
+    out.size(jobs.capacity())?;
+    let mut ready = jobs.ready_jobs();
+    out.u32(ready.count())?;
+    while let Some(job) = ready.next(jobs)? {
+        match job {
+            Job::Reaction { promise, reactions } => {
+                out.u8(0)?;
+                out.u32(promise.index())?;
+                write_reactions(out, reactions)?;
+            }
+            Job::Thenable {
+                resolver,
+                thenable,
+                then,
+            } => {
+                out.u8(1)?;
+                out.u32(resolver.promise().index())?;
+                out.u32(thenable.index())?;
+                out.u32(then.index())?;
+            }
+        }
+    }
+    let slot_count = heap.slot_count()?;
+    for slot in 0..slot_count {
+        out.work(1)?;
+        let Some(ObjectKind::Promise(promise)) = heap.object_at(slot)? else {
+            continue;
+        };
+        if !promise.valid_idle(ObjectId::new(slot), slot_count) {
+            return Err(SnapshotError::Invalid);
+        }
+        let mut dormant = promise.dormant();
+        if dormant.count() == 0 {
+            continue;
+        }
+        out.u32(dormant.count())?;
+        while let Some(job) = dormant.next(jobs)? {
+            let Job::Reaction { promise, reactions } = job else {
+                return Err(SnapshotError::Invalid);
+            };
+            if promise.index() != slot {
+                return Err(SnapshotError::Invalid);
+            }
+            write_reactions(out, reactions)?;
+        }
+    }
+    Ok(())
+}
+
+/// Link the freshly decoded, unpublished heap. If any section fails the
+/// caller discards that heap. A callback may reference only a callable
+/// guest object, never a host binding taken from the stream.
+pub async fn read_snapshot<H, R>(
+    host: &H,
+    budget: &mut Budget,
+    input: &mut Decoder<'_, H, R>,
+    heap: &mut Heap<H>,
+    valid_bigint: impl Fn(BigIntId) -> bool,
+) -> Result<Jobs<H>, SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost + JobHost,
+    R: Reader,
+{
+    Jobs::read_snapshot(host, budget, input, |input, ready, jobs| {
+        for _ in 0..ready {
+            read_ready(input, heap, jobs)?;
+        }
+        let slot_count = heap.slot_count()?;
+        for slot in 0..slot_count {
+            input.work(1)?;
+            let id = ObjectId::new(slot);
+            let kind = heap.object_at(slot)?;
+            if let Some(ObjectKind::Promise(mut promise)) = kind {
+                if promise.result().is_none() && promise.handled() {
+                    let count = input.u32()?;
+                    let min_bytes = usize::try_from(count)
+                        .ok()
+                        .and_then(|n| n.checked_mul(3))
+                        .ok_or(SnapshotError::Invalid)?;
+                    input.require_remaining(min_bytes)?;
+                    for _ in 0..count {
+                        jobs.reaction(&mut promise, read_reactions(input, heap)?, false)?;
+                    }
+                    heap.set_kind(id, ObjectKind::Promise(promise))?;
+                }
+                if !promise.valid_idle(id, slot_count) {
+                    return Err(SnapshotError::Invalid);
+                }
+                if let Some(Settlement::Fulfilled(value) | Settlement::Rejected(value)) =
+                    promise.result()
+                    && (heap.check_value(value).is_err()
+                        || matches!(value,Value::BigInt(id) if !valid_bigint(id)))
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+            } else if let Some(ObjectKind::PromiseFunction(function)) = kind {
+                let (Function::Resolve(resolver) | Function::Reject(resolver)) = function;
+                if !resolver.issued(source(heap, resolver.promise())?) {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn write_reactions<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    reactions: Reactions,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    for handler in [reactions.fulfilled, reactions.rejected] {
+        out.flag(handler.is_some())?;
+        if let Some(id) = handler {
+            out.u32(id.index())?
+        }
+    }
+    out.flag(reactions.capability.is_some())?;
+    if let Some(callbacks) = reactions.capability {
+        out.u32(callbacks.resolve.index())?;
+        out.u32(callbacks.reject.index())?;
+    }
+    Ok(())
+}
+
+fn read_ready<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    heap: &mut Heap<H>,
+    jobs: &mut Restore<'_, H>,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost + JobHost,
+    R: Reader,
+{
+    let tag = input.u8()?;
+    let id = ObjectId::new(input.u32()?);
+    let mut promise = source(heap, id)?;
+    match tag {
+        0 => jobs.reaction(&mut promise, read_reactions(input, heap)?, true),
+        1 => {
+            let thenable = ObjectId::new(input.u32()?);
+            if heap.kind(thenable).is_err() {
+                return Err(SnapshotError::Invalid);
+            }
+            let then = read_callable(input, heap)?;
+            jobs.thenable(&mut promise, thenable, then)?;
+            heap.set_kind(id, ObjectKind::Promise(promise))?;
+            Ok(())
+        }
+        _ => Err(SnapshotError::Invalid),
+    }
+}
+
+fn read_reactions<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    heap: &Heap<H>,
+) -> Result<Reactions, SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost,
+    R: Reader,
+{
+    let fulfilled = if input.flag()? {
+        Some(read_callable(input, heap)?)
+    } else {
+        None
+    };
+    let rejected = if input.flag()? {
+        Some(read_callable(input, heap)?)
+    } else {
+        None
+    };
+    let capability = if input.flag()? {
+        Some(Callbacks {
+            resolve: read_callable(input, heap)?,
+            reject: read_callable(input, heap)?,
+        })
+    } else {
+        None
+    };
+    // Reactions without a result capability are internal resumptions.
+    // Both outcomes need a handler because neither can be forwarded.
+    if capability.is_none() && (fulfilled.is_none() || rejected.is_none()) {
+        return Err(SnapshotError::Invalid);
+    }
+    Ok(Reactions {
+        fulfilled,
+        rejected,
+        capability,
+    })
+}
+
+fn read_callable<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    heap: &Heap<H>,
+) -> Result<ObjectId, SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost,
+    R: Reader,
+{
+    let id = ObjectId::new(input.u32()?);
+    if !heap.kind(id).is_ok_and(ObjectKind::is_callable) {
+        return Err(SnapshotError::Invalid);
+    }
+    Ok(id)
+}
+
+fn source<H, C>(heap: &Heap<H>, id: ObjectId) -> Result<Promise, SnapshotError<H::Error, C>>
+where
+    H: HeapHost,
+{
+    let Ok(ObjectKind::Promise(promise)) = heap.kind(id) else {
+        return Err(SnapshotError::Invalid);
+    };
+    Ok(promise)
+}
