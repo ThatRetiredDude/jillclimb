@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
 use std::future::{Future, pending};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use host::{Local, implement_storage, run};
@@ -19,25 +19,25 @@ const EDGE: i64 = 8_640_000_000_000_000;
 
 #[derive(Default)]
 struct Clock {
-    now: Cell<i64>,
-    reads: Cell<usize>,
-    blocked: Cell<bool>,
-    cancelled: Cell<bool>,
+    now: AtomicI64,
+    reads: AtomicUsize,
+    blocked: AtomicBool,
+    cancelled: AtomicBool,
 }
 
 impl Host for Clock {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        self.reads.set(self.reads.get() + 1);
-        if self.blocked.get() {
+        self.reads.fetch_add(1, Relaxed);
+        if self.blocked.load(Relaxed) {
             pending::<()>().await;
         }
-        Ok(Some(self.now.get()))
+        Ok(Some(self.now.load(Relaxed)))
     }
 }
 
@@ -76,27 +76,27 @@ fn deadlines_and_notifications() {
         let host = Clock::default();
         let realm = Realm::new(&host, &policy);
         let start = EDGE - 100;
-        host.now.set(start);
+        host.now.store(start, Relaxed);
         assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Idle);
         assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
-        assert_eq!(host.reads.get(), 3);
+        assert_eq!(host.reads.load(Relaxed), 3);
         for now in [start, start, start - 1] {
-            host.now.set(now);
+            host.now.store(now, Relaxed);
             assert_eq!(
                 run(realm.poll_timeout()).unwrap(),
                 Timeout::PendingAt(start + 1)
             );
             assert!(!run(realm.run_next_job()).unwrap());
         }
-        host.now.set(start + 1);
+        host.now.store(start + 1, Relaxed);
         assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
         assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
         assert_eq!(
             run(realm.poll_timeout()).unwrap(),
             Timeout::PendingAt(start + 6)
         );
-        let reads = host.reads.get();
-        host.now.set(EDGE);
+        let reads = host.reads.load(Relaxed);
+        host.now.store(EDGE, Relaxed);
         assert!(run(realm.run_next_job()).unwrap());
         assert_eq!(run(realm.execute(&notify)).unwrap(), Value::Boolean(true));
         assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Idle);
@@ -105,7 +105,7 @@ fn deadlines_and_notifications() {
         }
         assert!(!run(realm.run_next_job()).unwrap());
         assert_eq!(run(realm.execute(&result)).unwrap(), Value::Boolean(true));
-        assert_eq!(host.reads.get(), reads);
+        assert_eq!(host.reads.load(Relaxed), reads);
     }
 }
 
@@ -124,7 +124,7 @@ fn round_trip_and_rebind() {
         policy.set(Resource::Jobs, Limit::Finite(1));
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let host = Clock::default();
-            host.now.set(-5);
+            host.now.store(-5, Relaxed);
             let live = Realm::new(&host, &policy);
             run(live.execute(&setup)).unwrap();
             let mut stream = Output::new(encoding);
@@ -167,11 +167,11 @@ fn round_trip_and_rebind() {
                 &mut stream.input(),
             ))
             .unwrap();
-            assert_eq!(second.reads.get(), 0);
+            assert_eq!(second.reads.load(Relaxed), 0);
             for (realm, clock) in [(&live, &host), (&restored, &second)] {
-                clock.now.set(-3);
+                clock.now.store(-3, Relaxed);
                 assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::PendingAt(-2));
-                clock.now.set(-2);
+                clock.now.store(-2, Relaxed);
                 assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
                 assert!(run(realm.run_next_job()).unwrap());
                 assert!(!run(realm.run_next_job()).unwrap());
@@ -206,13 +206,13 @@ fn outside_clock_range() {
             run(Realm::new(&host, &policy).execute(&setup)),
             Err(ExecutionError::Fault(Fault::Exhausted(Resource::Jobs)))
         ));
-        assert_eq!(host.reads.get(), 0);
+        assert_eq!(host.reads.load(Relaxed), 0);
         policy.set(Resource::Jobs, Limit::Finite(1));
         for start in [-EDGE, EDGE] {
-            host.now.set(start);
+            host.now.store(start, Relaxed);
             let realm = Realm::new(&host, &policy);
             assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
-            host.now.set(EDGE);
+            host.now.store(EDGE, Relaxed);
             assert_eq!(
                 run(realm.poll_timeout()).unwrap(),
                 Timeout::PendingAt(i64::MAX)
@@ -239,8 +239,8 @@ fn suspended_clock_poll() {
             let host = Clock::default();
             let realm = Realm::new(&host, &policy);
             run(realm.execute(&setup)).unwrap();
-            host.now.set(1);
-            host.blocked.set(true);
+            host.now.store(1, Relaxed);
+            host.blocked.store(true, Relaxed);
             let mut stream = Output::new(Encoding::Varint);
             {
                 let mut sample = pin!(realm.poll_timeout());
@@ -254,16 +254,16 @@ fn suspended_clock_poll() {
                     Err(SnapshotError::Busy)
                 ));
                 if cancel {
-                    host.cancelled.set(true);
+                    host.cancelled.store(true, Relaxed);
                     assert!(matches!(
                         sample.as_mut().poll(&mut cx),
                         Poll::Ready(Err(ExecutionError::Fault(Fault::Cancelled)))
                     ));
                 }
             }
-            host.blocked.set(false);
+            host.blocked.store(false, Relaxed);
             if cancel {
-                host.cancelled.set(false);
+                host.cancelled.store(false, Relaxed);
                 assert!(matches!(
                     run(realm.poll_timeout()),
                     Err(ExecutionError::Fault(Fault::Cancelled))
@@ -299,7 +299,7 @@ fn timers_cross_the_epoch() {
         policy.set(Resource::Jobs, Limit::Finite(3));
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let host = Clock::default();
-            host.now.set(-2);
+            host.now.store(-2, Relaxed);
             let live = Realm::new(&host, &policy);
             run(live.execute(&setup)).unwrap();
             let mut stream = Output::new(encoding);
@@ -312,10 +312,10 @@ fn timers_cross_the_epoch() {
             ))
             .unwrap();
             for realm in [&live, &restored] {
-                host.now.set(-2);
+                host.now.store(-2, Relaxed);
                 for at in [-1, 0, 1] {
                     assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::PendingAt(at));
-                    host.now.set(at);
+                    host.now.store(at, Relaxed);
                     assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
                     if at == 0 {
                         run(realm.execute(&attach)).unwrap();

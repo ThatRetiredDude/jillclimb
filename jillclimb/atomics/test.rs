@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use atomics::{Array, Mode, Modify};
 use bigint_store::{BigIntHost, BigInts};
@@ -18,12 +17,12 @@ use value::{BigIntId, ObjectId, Value};
 use view_access::Views;
 
 #[derive(Default)]
-struct TestHost(Rc<Cell<Option<Injection>>>);
+struct TestHost(Arc<Mutex<Option<Injection>>>);
 
 impl Host for TestHost {
     type Error = <Local as Host>::Error;
     fn cancelled(&self) -> bool {
-        matches!(self.0.get(), Some(Injection::Cancelled))
+        matches!(*self.0.lock().unwrap(), Some(Injection::Cancelled))
     }
 }
 
@@ -59,11 +58,11 @@ impl BufferHost for TestHost {
     }
 
     async fn buffer_bytes(&self, count: usize) -> Result<Block, Self::Error> {
-        Ok(Block(Local.buffer_bytes(count).await?, Rc::clone(&self.0)))
+        Ok(Block(Local.buffer_bytes(count).await?, Arc::clone(&self.0)))
     }
 }
 
-struct Block(Vec<u8>, Rc<Cell<Option<Injection>>>);
+struct Block(Vec<u8>, Arc<Mutex<Option<Injection>>>);
 
 impl AsRef<[u8]> for Block {
     fn as_ref(&self) -> &[u8] {
@@ -73,9 +72,10 @@ impl AsRef<[u8]> for Block {
 
 impl AsMut<[u8]> for Block {
     fn as_mut(&mut self) -> &mut [u8] {
-        match self.1.get() {
+        let mut action = self.1.lock().unwrap();
+        match *action {
             Some(Injection::Short) => return &mut [],
-            Some(Injection::CancelOnWrite) => self.1.set(Some(Injection::Cancelled)),
+            Some(Injection::CancelOnWrite) => *action = Some(Injection::Cancelled),
             None | Some(Injection::Cancelled) => {}
         }
         &mut self.0
@@ -433,7 +433,7 @@ fn interrupted_destination() {
                         .unwrap();
                     v.buffers.get_mut(id).unwrap().1.fill(255);
                     let before = v.budget.used(Resource::MemoryBytes);
-                    v.host.0.set(Some(injection));
+                    *v.host.0.lock().unwrap() = Some(injection);
                     let result = match operation {
                         0 => ready(slot.store(v, Value::String(string))),
                         1 => ready(slot.store(v, Value::Boolean(true))),

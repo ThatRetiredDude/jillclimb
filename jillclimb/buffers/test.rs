@@ -3,13 +3,13 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::poll_fn;
 use std::mem::size_of_val;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use binary::ElementType;
@@ -22,11 +22,11 @@ const SLOT: usize = size_of::<BufferSlot<Storage<u8>>>();
 
 #[derive(Default)]
 struct TestHost {
-    live: Rc<Cell<usize>>,
-    action: Cell<Option<(Service, Action)>>,
-    target_count: Cell<Option<usize>>,
-    shorten: Rc<Cell<bool>>,
-    cancel_after: Cell<Option<usize>>,
+    live: Arc<AtomicUsize>,
+    action: Mutex<Option<(Service, Action)>>,
+    target_count: Mutex<Option<usize>>,
+    shorten: Arc<AtomicBool>,
+    cancel_after: Mutex<Option<usize>>,
 }
 
 impl TestHost {
@@ -37,9 +37,10 @@ impl TestHost {
         init: impl FnMut() -> T,
     ) -> Result<Storage<T>, Refused> {
         let count = poll_fn(|_| {
-            if let Some((target, action)) = self.action.get()
+            let action = *self.action.lock().unwrap();
+            if let Some((target, action)) = action
                 && target == service
-                && self.target_count.get().is_none_or(|n| count == n)
+                && self.target_count.lock().unwrap().is_none_or(|n| count == n)
             {
                 match action {
                     Action::Wait => Poll::Pending,
@@ -55,16 +56,16 @@ impl TestHost {
         let mut data = Vec::new();
         data.try_reserve_exact(count).map_err(|_| Refused)?;
         data.resize_with(count, init);
-        self.live.set(self.live.get() + size_of::<T>() * count);
+        self.live.fetch_add(size_of::<T>() * count, Relaxed);
         Ok(Storage {
             data,
-            shorten: (service == Service::Slots).then(|| Rc::clone(&self.shorten)),
-            live: Rc::clone(&self.live),
+            shorten: (service == Service::Slots).then(|| Arc::clone(&self.shorten)),
+            live: Arc::clone(&self.live),
         })
     }
 
     fn check(&self, budget: &Budget, bytes: usize) {
-        assert_eq!(self.live.get(), bytes);
+        assert_eq!(self.live.load(Relaxed), bytes);
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
@@ -74,11 +75,12 @@ impl Host for TestHost {
     type Error = Refused;
 
     fn cancelled(&self) -> bool {
-        if let Some(count) = self.cancel_after.get() {
+        let mut cancel_after = self.cancel_after.lock().unwrap();
+        if let Some(count) = *cancel_after {
             if count == 0 {
                 return true;
             }
-            self.cancel_after.set(Some(count - 1));
+            *cancel_after = Some(count - 1);
         }
         false
     }
@@ -100,13 +102,13 @@ impl BufferHost for TestHost {
 
 struct Storage<T> {
     data: Vec<T>,
-    shorten: Option<Rc<Cell<bool>>>,
-    live: Rc<Cell<usize>>,
+    shorten: Option<Arc<AtomicBool>>,
+    live: Arc<AtomicUsize>,
 }
 
 impl<T> Storage<T> {
     fn exposed(&self) -> usize {
-        self.data.len() - usize::from(self.shorten.as_ref().is_some_and(|v| v.get()))
+        self.data.len() - usize::from(self.shorten.as_ref().is_some_and(|v| v.load(Relaxed)))
     }
 }
 
@@ -126,7 +128,7 @@ impl<T> AsMut<[T]> for Storage<T> {
 impl<T> Drop for Storage<T> {
     fn drop(&mut self) {
         self.live
-            .set(self.live.get() - self.data.len() * size_of::<T>());
+            .fetch_sub(self.data.len() * size_of::<T>(), Relaxed);
     }
 }
 
@@ -219,7 +221,7 @@ fn resize_and_transfer() {
     buffers.detach(&host, &mut budget, new_id).unwrap();
     host.check(&budget, 2 * SLOT);
     drop(buffers);
-    assert_eq!(host.live.get(), 0);
+    assert_eq!(host.live.load(Relaxed), 0);
 }
 
 /// Either service may refuse or expose too few or too many slots. Failed
@@ -238,7 +240,7 @@ fn rejected_requests() {
                     .commit()
                     .unwrap();
                 buffers.get_mut(original).unwrap().1.fill(42);
-                host.action.set(Some((service, action)));
+                *host.action.lock().unwrap() = Some((service, action));
                 let error = if matches!(action, Action::Reject) {
                     Fault::Host(Refused)
                 } else {
@@ -260,7 +262,7 @@ fn rejected_requests() {
                 host.check(&budget, SLOT + 2);
                 assert_eq!(buffers.get(original).unwrap().1, [42; 2]);
                 assert_eq!(buffers.get(BufferId::new(1)), Err(Fault::InvalidState));
-                host.action.set(None);
+                *host.action.lock().unwrap() = None;
                 let id = finish(buffers.prepare(&host, &mut budget, shape))
                     .unwrap()
                     .commit()
@@ -284,7 +286,7 @@ fn suspended_requests() {
             let mut buffers = Buffers::new();
             let shape = Buffer::new(4, None).unwrap();
             let mut cx = Context::from_waker(Waker::noop());
-            host.action.set(Some((service, Action::Wait)));
+            *host.action.lock().unwrap() = Some((service, Action::Wait));
             {
                 let mut task = pin!(buffers.prepare(&host, &mut budget, shape));
                 assert!(task.as_mut().poll(&mut cx).is_pending());
@@ -293,7 +295,7 @@ fn suspended_requests() {
             {
                 let mut task = pin!(buffers.prepare(&host, &mut budget, shape));
                 assert!(task.as_mut().poll(&mut cx).is_pending());
-                host.cancel_after.set(Some(0));
+                *host.cancel_after.lock().unwrap() = Some(0);
                 assert!(matches!(
                     task.poll(&mut cx),
                     Poll::Ready(Err(Fault::Cancelled))
@@ -326,7 +328,7 @@ fn interrupted_relocation() {
         assert_eq!(id.index(), u32::from(index));
     }
     let prepared = finish(buffers.prepare(&host, &mut budget, shape)).unwrap();
-    host.cancel_after.set(Some(5));
+    *host.cancel_after.lock().unwrap() = Some(5);
     assert_eq!(
         prepared.commit_transfer(BufferId::new(2), Transfer::Fixed),
         Err(Fault::Cancelled)
@@ -400,10 +402,10 @@ fn cancellation_at_every_transfer_boundary() {
                 let before = 4 * SLOT + usize::from(count) * OLD;
                 host.check(&budget, before);
                 let expected_id = BufferId::new(u32::from(count));
-                host.cancel_after.set(Some(checkpoint));
+                *host.cancel_after.lock().unwrap() = Some(checkpoint);
                 let operation = finish(buffers.prepare(&host, &mut budget, target))
                     .and_then(|staged| staged.commit_transfer(source, Transfer::Preserve));
-                host.cancel_after.set(None);
+                *host.cancel_after.lock().unwrap() = None;
                 match operation {
                     Err(error) => {
                         assert_eq!(error, Fault::Cancelled);
@@ -437,7 +439,7 @@ fn cancellation_at_every_transfer_boundary() {
                     }
                 }
                 drop(buffers);
-                assert_eq!(host.live.get(), 0);
+                assert_eq!(host.live.load(Relaxed), 0);
                 if succeeded {
                     println!(
                         "Transfer with {count} occupied slots passed {checkpoint} cancellation sites"
@@ -468,13 +470,13 @@ fn repeated_suspension() {
                     println!("Prepare future {} bytes", size_of_val(&*task));
                     assert!(size_of_val(&*task) <= 8192);
                     for (service, live) in [(Service::Slots, 0), (Service::Bytes, SLOT)] {
-                        host.action.set(Some((service, Action::Wait)));
+                        *host.action.lock().unwrap() = Some((service, Action::Wait));
                         for _ in 0..3 {
                             assert!(task.as_mut().poll(&mut cx).is_pending());
-                            assert_eq!(host.live.get(), live);
+                            assert_eq!(host.live.load(Relaxed), live);
                         }
                     }
-                    host.action.set(None);
+                    *host.action.lock().unwrap() = None;
                     let Poll::Ready(result) = task.poll(&mut cx) else {
                         panic!("still pending")
                     };
@@ -700,8 +702,8 @@ fn restore_host_failures() {
                 let mut data = tape.clone();
                 let (mut input, mut live) =
                     Decoder::new(&other, &mut data, &saved, &policy, 1).unwrap();
-                other.action.set(Some((service, action)));
-                other.target_count.set(Some(count));
+                *other.action.lock().unwrap() = Some((service, action));
+                *other.target_count.lock().unwrap() = Some(count);
                 {
                     let mut task = pin!(Buffers::read_snapshot(&other, &mut live, &mut input));
                     let mut cx = Context::from_waker(Waker::noop());
@@ -710,7 +712,7 @@ fn restore_host_failures() {
                         Action::Short | Action::Long => Fault::Capacity,
                         Action::Wait => {
                             assert!(task.as_mut().poll(&mut cx).is_pending());
-                            other.cancel_after.set(Some(0));
+                            *other.cancel_after.lock().unwrap() = Some(0);
                             Fault::Cancelled
                         }
                     };
@@ -746,7 +748,7 @@ fn forged_capacities_are_rejected_before_reservation() {
     let saved = out.finish().unwrap();
     for (service, field) in [(Service::Slots, 1), (Service::Bytes, 3)] {
         let other = TestHost::default();
-        other.action.set(Some((service, Action::Reject)));
+        *other.action.lock().unwrap() = Some((service, Action::Reject));
         let mut data = tape.clone();
         data.0[field] = Atom::U64(2);
         let (mut input, mut live) = Decoder::new(&other, &mut data, &saved, &policy, 1).unwrap();
@@ -783,7 +785,7 @@ fn staged_writes() {
                 Ok(())
             };
             for action in [Action::Reject, Action::Short, Action::Long, Action::Wait] {
-                host.action.set(Some((Service::Bytes, action)));
+                *host.action.lock().unwrap() = Some((Service::Bytes, action));
                 {
                     let mut f = pin!(store.update(&host, &mut budget, id, write));
                     let result = f.as_mut().poll(&mut Context::from_waker(Waker::noop()));
@@ -800,8 +802,8 @@ fn staged_writes() {
                 host.check(&budget, SLOT + 4);
                 assert_eq!(store.get(id).unwrap().1, [1, 2, 3, 4]);
             }
-            host.action.set(None);
-            host.cancel_after.set(Some(cutoff));
+            *host.action.lock().unwrap() = None;
+            *host.cancel_after.lock().unwrap() = Some(cutoff);
             let result = finish(store.update(&host, &mut budget, id, write));
             let expected = match result {
                 Ok(()) => [1, 1, 2, 3],
@@ -930,7 +932,7 @@ fn later_slot_capacity() {
         }
         let id = BufferId::new(0);
         buffers.get_mut(id).unwrap().1[0] = 17;
-        host.shorten.set(true);
+        host.shorten.store(true, Relaxed);
         assert_eq!(buffers.get(id), Err(Fault::Capacity));
         assert_eq!(buffers.get_mut(id), Err(Fault::Capacity));
         assert_eq!(buffers.detach(&host, &mut budget, id), Err(Fault::Capacity));
@@ -940,7 +942,7 @@ fn later_slot_capacity() {
             Err(Fault::Capacity)
         );
         host.check(&budget, 4 * SLOT + 3);
-        host.shorten.set(false);
+        host.shorten.store(false, Relaxed);
         assert_eq!(buffers.get(id).unwrap().1, [17]);
         let staged = finish(buffers.prepare(&host, &mut budget, shape)).unwrap();
         let new = staged.commit_transfer(id, Transfer::Fixed).unwrap();

@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::future::pending;
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
@@ -22,10 +22,10 @@ const TINY: Layout = layout(1, 0, 1);
 #[derive(Default)]
 struct Storage {
     mode: Mode,
-    cancelled: Cell<bool>,
-    token: Rc<()>,
-    requests: Cell<usize>,
-    visible: Rc<Cell<Option<usize>>>,
+    cancelled: AtomicBool,
+    token: Arc<()>,
+    requests: AtomicUsize,
+    visible: Arc<Mutex<Option<usize>>>,
 }
 
 impl Storage {
@@ -47,7 +47,7 @@ impl Storage {
     }
 
     fn assert_released(&self, budget: &Budget) {
-        assert_eq!(Rc::strong_count(&self.token), 1);
+        assert_eq!(Arc::strong_count(&self.token), 1);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
@@ -57,7 +57,7 @@ impl Host for Storage {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -87,7 +87,7 @@ impl CodeHost for Storage {
     }
 
     async fn bytecode_buffer(&self, bytes: usize) -> Result<Buffer, Self::Error> {
-        self.requests.set(self.requests.get() + 1);
+        self.requests.fetch_add(1, Relaxed);
         if self.mode == Mode::Refuse {
             return Err(io::ErrorKind::QuotaExceeded.into());
         }
@@ -96,10 +96,10 @@ impl CodeHost for Storage {
         let buffer = Buffer {
             // Reserve one extra byte so a later view can grow in place.
             bytes: vec![0xff; end + 1],
-            visible: Rc::clone(&self.visible),
+            visible: Arc::clone(&self.visible),
             read_start: usize::from(self.mode == Mode::ShortRead || self.mode == Mode::Offset),
             write_trim: usize::from(self.mode == Mode::ShortWrite || self.mode == Mode::Offset),
-            _token: Rc::clone(&self.token),
+            _token: Arc::clone(&self.token),
         };
         if self.mode == Mode::Suspend {
             pending::<()>().await;
@@ -124,13 +124,13 @@ struct Buffer {
     bytes: Vec<u8>,
     read_start: usize,
     write_trim: usize,
-    _token: Rc<()>,
-    visible: Rc<Cell<Option<usize>>>,
+    _token: Arc<()>,
+    visible: Arc<Mutex<Option<usize>>>,
 }
 
 impl Buffer {
     fn end(&self) -> usize {
-        self.visible.get().unwrap_or(self.bytes.len() - 1)
+        self.visible.lock().unwrap().unwrap_or(self.bytes.len() - 1)
     }
 }
 
@@ -290,7 +290,7 @@ fn layout_preflight() {
         let mut budget = Budget::new(&Policy::default());
         assert!(ready(host.builder(&mut budget, layout)).is_err());
     }
-    assert_eq!(host.requests.get(), 0);
+    assert_eq!(host.requests.load(Relaxed), 0);
 }
 
 /// Both views of the host buffer are checked. Refusal preserves the host error.
@@ -372,9 +372,9 @@ fn interrupted_storage() {
                 let mut request = pin!(host.builder(&mut budget, TINY));
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(request.as_mut().poll(&mut cx).is_pending());
-                assert_eq!(Rc::strong_count(&host.token), 2);
+                assert_eq!(Arc::strong_count(&host.token), 2);
                 if resume {
-                    host.cancelled.set(true);
+                    host.cancelled.store(true, Relaxed);
                     assert!(matches!(
                         request.poll(&mut cx),
                         Poll::Ready(Err(Fault::Cancelled))
@@ -898,14 +898,14 @@ fn changed_image_extent() {
                     layout,
                 ))
                 .unwrap();
-                host.visible.set(Some(end));
+                *host.visible.lock().unwrap() = Some(end);
                 assert!(matches!(
                     code.constant(Constant::Number(81.0)),
                     Err(Fault::Capacity)
                 ));
                 assert!(matches!(code.emit(RETURN), Err(Fault::Capacity)));
                 assert_eq!(code.current(), Target(0));
-                host.visible.set(None);
+                *host.visible.lock().unwrap() = None;
                 let id = code.constant(Constant::Number(42.0)).unwrap();
                 let load = Instruction::LoadConstant {
                     dst: Register(0),
@@ -914,14 +914,14 @@ fn changed_image_extent() {
                 code.emit(load).unwrap();
                 code.emit(RETURN).unwrap();
                 if invalidate_finish {
-                    host.visible.set(Some(end));
+                    *host.visible.lock().unwrap() = Some(end);
                     assert!(matches!(
                         ready(code.finish(&host, &mut guard)),
                         Err(Fault::Capacity)
                     ));
                 } else {
                     let program = ready(code.finish(&host, &mut guard)).unwrap();
-                    host.visible.set(Some(end));
+                    *host.visible.lock().unwrap() = Some(end);
                     assert!(program.source().is_none());
                     assert!(program.constant(id).is_none());
                     assert!(program.instruction(Target(0)).is_none());
@@ -932,13 +932,13 @@ fn changed_image_extent() {
                         Err(Fault::Capacity)
                     ));
                     target.assert_released(&other);
-                    host.visible.set(None);
+                    *host.visible.lock().unwrap() = None;
                     let body = program.borrowed().unwrap();
                     assert_eq!(body.source(), Some(source));
                     assert_eq!(body.constant(id), Some(Constant::Number(42.0)));
                     assert_eq!(body.instruction(Target(0)), Some(load));
                 }
-                host.visible.set(None);
+                *host.visible.lock().unwrap() = None;
                 drop(guard);
                 host.assert_released(&budget);
             }

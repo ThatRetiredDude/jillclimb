@@ -2,12 +2,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::convert::Infallible;
 use std::future::poll_fn;
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
@@ -27,9 +27,9 @@ const BLOCK: [Instruction; 3] = [ENTER, LEAVE, RET];
 
 #[derive(Default)]
 struct Storage {
-    cancelled: Rc<Cell<bool>>,
-    requests: Cell<usize>,
-    mode: Cell<Mode>,
+    cancelled: Arc<AtomicBool>,
+    requests: AtomicUsize,
+    mode: Mutex<Mode>,
 }
 
 impl Storage {
@@ -121,8 +121,8 @@ impl Storage {
     where
         T: Default,
     {
-        self.requests.set(self.requests.get() + 1);
-        let mode = self.mode.get();
+        self.requests.fetch_add(1, Relaxed);
+        let mode = *self.mode.lock().unwrap();
         let len = match mode {
             Mode::Short => count - 1,
             Mode::Long | Mode::Offset => count + 1,
@@ -135,11 +135,11 @@ impl Storage {
         let slots = Slots {
             rows,
             mode,
-            cancelled: Rc::clone(&self.cancelled),
+            cancelled: Arc::clone(&self.cancelled),
         };
         if mode == Mode::Pause {
             poll_fn(|_| {
-                if self.mode.get() == Mode::Pause {
+                if *self.mode.lock().unwrap() == Mode::Pause {
                     Poll::Pending
                 } else {
                     Poll::Ready(())
@@ -151,7 +151,7 @@ impl Storage {
     }
 
     fn released(&self, budget: &Budget) {
-        assert_eq!(Rc::strong_count(&self.cancelled), 1);
+        assert_eq!(Arc::strong_count(&self.cancelled), 1);
         assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
@@ -160,7 +160,7 @@ impl Storage {
 impl Host for Storage {
     type Error = io::Error;
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -203,7 +203,7 @@ enum Mode {
 struct Slots<T> {
     rows: Vec<T>,
     mode: Mode,
-    cancelled: Rc<Cell<bool>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl<T> AsRef<[T]> for Slots<T> {
@@ -222,7 +222,7 @@ impl<T> AsMut<[T]> for Slots<T> {
 impl<T> Drop for Slots<T> {
     fn drop(&mut self) {
         if self.mode == Mode::CancelOnDrop {
-            self.cancelled.set(true);
+            self.cancelled.store(true, Relaxed);
         }
     }
 }
@@ -403,7 +403,7 @@ fn refused_storage() {
         let host = Storage::default();
         for mode in [Mode::Short, Mode::Long, Mode::Offset, Mode::Refuse] {
             let mut budget = Budget::new(&policy);
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             let result = ready(host.assemble(&mut budget, &BLOCK, None));
             if mode == Mode::Refuse {
                 assert!(
@@ -413,7 +413,7 @@ fn refused_storage() {
                 assert!(matches!(result, Err(Fault::Capacity)));
             }
             host.released(&budget);
-            host.mode.set(Mode::Normal);
+            *host.mode.lock().unwrap() = Mode::Normal;
             let program = ready(host.assemble(&mut budget, &BLOCK, None)).unwrap();
             assert_eq!(program.verify_work(), 10);
             assert_eq!(budget.used(Resource::VerifyWork), 17);
@@ -429,36 +429,36 @@ fn suspended_storage() {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
         let mut cx = Context::from_waker(Waker::noop());
-        host.mode.set(Mode::Pause);
+        *host.mode.lock().unwrap() = Mode::Pause;
         {
             let mut request = pin!(host.assemble(&mut budget, &BLOCK, None));
             assert!(request.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(Rc::strong_count(&host.cancelled), 2);
+            assert_eq!(Arc::strong_count(&host.cancelled), 2);
         }
         host.released(&budget);
         {
             let mut request = pin!(host.assemble(&mut budget, &BLOCK, None));
             assert!(request.as_mut().poll(&mut cx).is_pending());
-            host.mode.set(Mode::Normal);
+            *host.mode.lock().unwrap() = Mode::Normal;
             assert!(matches!(request.poll(&mut cx), Poll::Ready(Ok(_))));
         }
         assert_eq!(budget.used(Resource::VerifyWork), 17);
         let mut budget = Budget::new(&policy);
-        host.mode.set(Mode::Pause);
+        *host.mode.lock().unwrap() = Mode::Pause;
         {
             let mut request = pin!(host.assemble(&mut budget, &BLOCK, None));
             assert!(request.as_mut().poll(&mut cx).is_pending());
-            host.cancelled.set(true);
+            host.cancelled.store(true, Relaxed);
             assert!(matches!(
                 request.poll(&mut cx),
                 Poll::Ready(Err(Fault::Cancelled))
             ));
         }
         host.released(&budget);
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
         let mut budget = Budget::new(&policy);
-        host.mode.set(Mode::CancelOnDrop);
+        *host.mode.lock().unwrap() = Mode::CancelOnDrop;
         assert!(matches!(
             ready(host.assemble(&mut budget, &BLOCK, None)),
             Err(Fault::Cancelled)
@@ -474,9 +474,9 @@ fn scope_quotas() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
         ready(host.assemble(&mut Budget::new(&policy), &[jump(0)], None)).unwrap();
-        assert_eq!(host.requests.get(), 0);
+        assert_eq!(host.requests.load(Relaxed), 0);
         let program = ready(host.assemble(&mut Budget::new(&policy), &BLOCK, None)).unwrap();
-        assert_eq!(host.requests.get(), 1);
+        assert_eq!(host.requests.load(Relaxed), 1);
         let peak = program.byte_len() + BLOCK.len() * size_of::<VerificationSlot>();
         for (resource, maximum) in [
             (Resource::VerifyWork, program.verify_work()),
@@ -546,7 +546,7 @@ fn restore_worklist() {
         let mut input = Input(stream.0.iter());
         let (mut decoder, mut budget) =
             Decoder::new(&host, &mut input, &checkpoint, &policy, 1).unwrap();
-        host.mode.set(Mode::Pause);
+        *host.mode.lock().unwrap() = Mode::Pause;
         {
             let pending = pin!(Program::read_snapshot(&host, &mut budget, &mut decoder));
             assert!(
@@ -556,7 +556,7 @@ fn restore_worklist() {
             );
         }
         host.released(&budget);
-        host.mode.set(Mode::Normal);
+        *host.mode.lock().unwrap() = Mode::Normal;
     }
 }
 
@@ -572,7 +572,7 @@ fn shared_patterns() {
             let code = ready(host.literals(&mut budget, 0xd800, copies)).unwrap();
             let cost = code.verify_work();
             costs.push(cost);
-            assert_eq!(host.requests.get(), copies as usize);
+            assert_eq!(host.requests.load(Relaxed), copies as usize);
             assert_eq!(budget.used(Resource::VerifyWork), cost);
             let mut narrower = policy.clone();
             narrower.set(Resource::VerifyWork, Limit::Finite(cost - 1));
@@ -594,19 +594,19 @@ fn pattern_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
-        host.mode.set(Mode::Offset);
+        *host.mode.lock().unwrap() = Mode::Offset;
         assert!(matches!(
             ready(host.literals(&mut budget, 0xd800, 1)),
             Err(Fault::Capacity)
         ));
         host.released(&budget);
-        host.mode.set(Mode::CancelOnDrop);
+        *host.mode.lock().unwrap() = Mode::CancelOnDrop;
         assert!(matches!(
             ready(host.literals(&mut budget, u16::from(b'['), 1)),
             Err(Fault::Cancelled)
         ));
         host.released(&budget);
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
     }
 }
@@ -770,7 +770,7 @@ fn metered_resume_depths() {
             Mode::Offset,
             Mode::CancelOnDrop,
         ] {
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             let mut reader = Input(stream.0.iter());
             let (mut input, mut budget) =
                 Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
@@ -784,13 +784,13 @@ fn metered_resume_depths() {
                     result,
                     Err(SnapshotError::Fault(Fault::Cancelled))
                 ));
-                host.cancelled.set(false);
+                host.cancelled.store(false, Relaxed);
             } else {
                 assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))));
             }
             host.released(&budget);
         }
-        host.mode.set(Mode::Pause);
+        *host.mode.lock().unwrap() = Mode::Pause;
         let mut reader = Input(stream.0.iter());
         let (mut input, mut budget) =
             Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
@@ -802,7 +802,7 @@ fn metered_resume_depths() {
             );
         }
         host.released(&budget);
-        host.mode.set(Mode::Normal);
+        *host.mode.lock().unwrap() = Mode::Normal;
         assert_eq!(
             ready(program.snapshot_depth(&host, &mut budget, &mut input, Target(1))).unwrap(),
             1

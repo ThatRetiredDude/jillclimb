@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::fmt;
 use std::future::pending;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use bigint::BigInt;
@@ -17,7 +17,7 @@ use value::StringId;
 struct Provider {
     refuse: bool,
     request: Request,
-    cancelled: Cell<bool>,
+    cancelled: AtomicBool,
 }
 
 #[derive(Default)]
@@ -32,7 +32,7 @@ impl Host for Provider {
     type Error = fmt::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -302,7 +302,7 @@ fn cancel_decimal() {
                 |_, _| Ok(())
             ));
             assert!(pending.as_mut().poll(&mut cx).is_pending());
-            host.cancelled.set(true);
+            host.cancelled.store(true, Relaxed);
             assert_eq!(
                 pending.as_mut().poll(&mut cx),
                 Poll::Ready(Err(Fault::Cancelled))
@@ -310,7 +310,7 @@ fn cancel_decimal() {
         }
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert_eq!(budget.used(Resource::HostOperations), 0);
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert_eq!(budget.check(&host), Err(Fault::Cancelled));
     }
 }

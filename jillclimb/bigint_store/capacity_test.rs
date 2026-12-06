@@ -2,10 +2,10 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::pin::pin;
+use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
 use bigint::{BigInt, Error};
@@ -22,7 +22,7 @@ enum Change {
 }
 
 #[derive(Default)]
-struct Services(Cell<Option<(Change, isize)>>);
+struct Services(Mutex<Option<(Change, isize)>>);
 
 impl Host for Services {
     type Error = Infallible;
@@ -39,7 +39,7 @@ impl BigIntHost for Services {
         Ok(Buffer {
             words: vec![0; count + 1],
             count,
-            change: self.0.take(),
+            change: self.0.lock().unwrap().take(),
             writes: 0,
         })
     }
@@ -110,15 +110,15 @@ fn temporary_views() {
         let digits = b"0000000000000123".map(u16::from);
         for delta in [-1, 1] {
             let change = Some((Change::Write, delta));
-            host.0.set(change);
+            *host.0.lock().unwrap() = change;
             let result = ready(store.create(&host, &mut budget, 2, |_, _, _| Ok(BigInt::ZERO)));
             assert_eq!(result, Err(Error::Interrupted(Fault::Capacity)));
-            host.0.set(change);
+            *host.0.lock().unwrap() = change;
             assert_eq!(
                 ready(from_string(&host, &mut budget, &mut store, &[0xd800])),
                 Err(Fault::Capacity)
             );
-            host.0.set(change);
+            *host.0.lock().unwrap() = change;
             assert_eq!(
                 ready(truncate_string(
                     &host,
@@ -130,7 +130,7 @@ fn temporary_views() {
                 )),
                 Err(Fault::Capacity)
             );
-            host.0.set(change);
+            *host.0.lock().unwrap() = change;
             let zero = BigIntId::new(0);
             assert_eq!(
                 ready(compare(
@@ -169,7 +169,7 @@ fn retained_views() {
         let checkpoint = out.finish().unwrap();
         for change in [Change::Write, Change::Read] {
             for delta in [-1, 1] {
-                host.0.set(Some((change, delta)));
+                *host.0.lock().unwrap() = Some((change, delta));
                 assert_eq!(
                     ready(store.intern64(&host, &mut budget, 8, false)),
                     Err(Fault::Capacity)
@@ -178,7 +178,7 @@ fn retained_views() {
                 assert!(!store.contains(BigIntId::new(2)));
                 assert_eq!(budget.used(Resource::MemoryBytes), used);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
-                host.0.set(Some((change, delta)));
+                *host.0.lock().unwrap() = Some((change, delta));
                 let mut copy = stream.clone();
                 let (mut input, mut target) =
                     Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
