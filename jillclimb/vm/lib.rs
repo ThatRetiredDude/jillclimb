@@ -187,7 +187,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         id: StringId,
         read: impl FnOnce(&[u16]) -> T,
     ) -> Result<T, ExecutionError<H::Error>> {
-        let lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let Some(lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
         let state = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
         Ok(read(heap.string(id)?))
@@ -247,7 +249,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         id: BigIntId,
         read: impl FnOnce(bool, &[u32]) -> T,
     ) -> Result<T, ExecutionError<H::Error>> {
-        let lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let Some(lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
         let state = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
         let integer = state.integers.get(id)?;
         Ok(read(integer.negative(), integer.limbs()))
@@ -279,7 +283,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// Classify an intrinsic error object by its internal slot and direct
     /// prototype. Guest-controlled names and accessors are never read.
     pub fn error_kind(&self, value: Value) -> Result<Option<ErrorKind>, ExecutionError<H::Error>> {
-        let lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let Some(lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
         let state = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
         let Value::Object(id) = value else {
             return Ok(None);
