@@ -5,7 +5,7 @@
 use core::cmp::Ordering;
 
 use bigint::{Arithmetic, BigInt, Error};
-use bigint_bits::{Bitwise, Width};
+use bigint_bits::{Bitwise, Shift, Width};
 use bigint_store::{BigIntHost, BigInts};
 use bytecode::{BinaryOp, UnaryOp};
 use call::{BuiltinStep, ErrorKind};
@@ -21,10 +21,42 @@ pub enum Operand<'a> {
     String(&'a [u16]),
 }
 
+/// A primitive conversion used as an intermediate need not enter the realm.
+#[derive(Clone, Copy)]
+pub enum Integer<'a> {
+    Stored(BigIntId),
+    Borrowed(BigInt<'a>),
+}
+
+impl Integer<'_> {
+    fn get<'a, H>(&'a self, store: &'a BigInts<H>) -> Result<BigInt<'a>, Fault<H::Error>>
+    where
+        H: BigIntHost,
+    {
+        match self {
+            Self::Stored(id) => store.get(*id),
+            Self::Borrowed(value) => Ok(*value),
+        }
+    }
+}
+
+impl From<BigIntId> for Integer<'_> {
+    fn from(id: BigIntId) -> Self {
+        Self::Stored(id)
+    }
+}
+
+impl<'a> From<BigInt<'a>> for Integer<'a> {
+    fn from(value: BigInt<'a>) -> Self {
+        Self::Borrowed(value)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Operation {
     Arithmetic(Arithmetic),
     Bitwise(Bitwise),
+    Shift(Shift),
 }
 
 impl Operation {
@@ -32,6 +64,7 @@ impl Operation {
         match self {
             Self::Arithmetic(op) => op.capacity(left, right),
             Self::Bitwise(op) => op.capacity(left, right),
+            Self::Shift(op) => op.capacity(left, right),
         }
     }
 
@@ -45,6 +78,7 @@ impl Operation {
         match self {
             Self::Arithmetic(op) => op.apply(left, right, dest, tick),
             Self::Bitwise(op) => op.apply(left, right, dest, tick),
+            Self::Shift(op) => op.apply(left, right, dest, tick),
         }
     }
 }
@@ -62,9 +96,7 @@ where
 {
     budget.check(host)?;
     let size = limbs.len();
-    if size > bigint_store::MAX_LIMBS {
-        return Err(Fault::Overflow);
-    }
+    store.check_size(size)?;
     if size == 0 {
         if limbs.next().is_some() {
             return Err(Fault::InvalidState);
@@ -101,16 +133,13 @@ where
     H: BigIntHost,
 {
     let size = bigint_convert::parse_capacity(units.len());
-    let result = store
-        .create(host, budget, size, |_, dest, meter| {
-            bigint_convert::parse(units, dest, &mut || meter.charge(host, Resource::Fuel, 1))
-        })
-        .await;
-    match result {
-        Ok(id) => Ok(Some(id)),
-        Err(Error::InvalidSyntax) => Ok(None),
-        Err(error) => Err(fault(error)),
-    }
+    let (mut scratch, mut guard) = budget
+        .storage(host, size, || host.bigint_buffer(size))
+        .await?;
+    let Some(value) = parse(host, &mut guard, units, scratch.as_mut())? else {
+        return Ok(None);
+    };
+    Ok(Some(store.intern(host, &mut guard, value).await?))
 }
 
 /// Explicit conversion by the `BigInt` function. A non-integral Number
@@ -155,11 +184,11 @@ where
     .map_err(fault)
 }
 
-pub async fn truncate<H>(
+pub async fn truncate<'a, H>(
     host: &H,
     budget: &mut Budget,
     store: &mut BigInts<H>,
-    id: BigIntId,
+    input: impl Into<Integer<'a>>,
     bits: usize,
     signed: bool,
 ) -> Result<BigIntId, Fault<H::Error>>
@@ -172,22 +201,65 @@ where
         Width::Unsigned(bits)
     };
     budget.check(host)?;
-    let size = width.capacity(store.get(id)?);
+    let input = input.into();
+    let value = input.get(store)?;
+    let size = width.capacity(value);
     // Only unsigned conversion of a negative integer can extend its
     // magnitude. In this case every extra word is significant.
-    if size > bigint_store::MAX_LIMBS {
-        return Err(Fault::Overflow);
+    if size > value.limbs().len() {
+        store.check_size(size)?;
     }
     store
         .create(host, budget, size, |store, dest, meter| {
             width.apply(
-                store.get(id).map_err(Error::Interrupted)?,
+                input.get(store).map_err(Error::Interrupted)?,
                 dest,
                 &mut || meter.charge(host, Resource::Fuel, 1),
             )
         })
         .await
         .map_err(fault)
+}
+
+/// The intermediate integer belongs only to scratch. A failed width
+/// conversion cannot publish even the untruncated value.
+pub async fn truncate_string<H>(
+    host: &H,
+    budget: &mut Budget,
+    store: &mut BigInts<H>,
+    units: &[u16],
+    bits: usize,
+    signed: bool,
+) -> Result<Option<BigIntId>, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    let size = bigint_convert::parse_capacity(units.len());
+    let (mut scratch, mut guard) = budget
+        .storage(host, size, || host.bigint_buffer(size))
+        .await?;
+    let Some(value) = parse(host, &mut guard, units, scratch.as_mut())? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        truncate(host, &mut guard, store, value, bits, signed).await?,
+    ))
+}
+
+fn parse<'a, H>(
+    host: &H,
+    budget: &mut Budget,
+    units: &[u16],
+    dest: &'a mut [u32],
+) -> Result<Option<BigInt<'a>>, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    match bigint_convert::parse(units, dest, &mut || budget.charge(host, Resource::Fuel, 1)) {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::InvalidSyntax) => Ok(None),
+        Err(error) => Err(fault(error)),
+    }
 }
 
 /// No new guest value is retained for a comparison. NaN and non-integer
@@ -214,12 +286,11 @@ where
             let (mut scratch, mut guard) = budget
                 .storage(host, size, || host.bigint_buffer(size))
                 .await?;
+            let Some(rhs) = parse(host, &mut guard, units, scratch.as_mut())? else {
+                return Ok(None);
+            };
             let mut tick = || guard.charge(host, Resource::Fuel, 1);
-            match bigint_convert::parse(units, scratch.as_mut(), &mut tick) {
-                Ok(rhs) => Ok(Some(lhs.compare(rhs, &mut tick).map_err(fault)?)),
-                Err(Error::InvalidSyntax) => Ok(None),
-                Err(error) => Err(fault(error)),
-            }
+            Ok(Some(lhs.compare(rhs, &mut tick).map_err(fault)?))
         }
     }
 }
@@ -294,8 +365,10 @@ where
         BinaryOp::BitOr => Operation::Bitwise(Bitwise::Or),
         BinaryOp::BitXor => Operation::Bitwise(Bitwise::Xor),
         BinaryOp::UnsignedRightShift => return Ok(BuiltinStep::Error(ErrorKind::Type)),
-        // TODO(anp) Add signed shifts and exponentiation.
-        BinaryOp::LeftShift | BinaryOp::RightShift | BinaryOp::Exponentiate => {
+        BinaryOp::LeftShift => Operation::Shift(Shift::Left),
+        BinaryOp::RightShift => Operation::Shift(Shift::Right),
+        // TODO(anp) Add exponentiation.
+        BinaryOp::Exponentiate => {
             return Err(Fault::Unsupported);
         }
         // The caller handles operations involving comparison or objects.
@@ -318,6 +391,9 @@ where
         }
         Err(error) => return Err(planning_fault(error)),
     };
+    if matches!(op, Operation::Shift(_)) {
+        store.check_size(size)?;
+    }
     let id = store
         .create(host, budget, size, |store, dest, meter| {
             op.apply(

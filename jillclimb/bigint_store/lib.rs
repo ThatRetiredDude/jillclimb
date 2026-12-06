@@ -12,7 +12,7 @@ use policy::{Budget, Fault, Host, Resource};
 use value::BigIntId;
 
 /// Maximum total number of retained limbs addressable by packed end offsets.
-pub const MAX_LIMBS: usize = 0x7fff_ffff;
+const MAX_LIMBS: usize = 0x7fff_ffff;
 
 /// Storage for signed integer tables and temporary arithmetic limbs.
 pub trait BigIntHost: Host {
@@ -44,6 +44,15 @@ impl<H: BigIntHost> BigInts<H> {
 
     pub const fn contains(&self, id: BigIntId) -> bool {
         id.index() <= self.last
+    }
+
+    /// Reject a necessarily unrepresentable result before reserving scratch.
+    /// Smaller results may reuse an existing ID even when the table is full.
+    pub const fn check_size(&self, minimum: usize) -> Result<(), Fault<H::Error>> {
+        if minimum > self.used && minimum > MAX_LIMBS.saturating_sub(self.used) {
+            return Err(Fault::Overflow);
+        }
+        Ok(())
     }
 
     pub fn get(&self, id: BigIntId) -> Result<BigInt<'_>, Fault<H::Error>> {

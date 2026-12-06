@@ -122,6 +122,150 @@ impl Width {
     }
 }
 
+/// A negative right operand reverses the shift direction. Shift counts
+/// are arbitrary-precision integers and are never masked modulo 32.
+#[derive(Clone, Copy, Debug)]
+pub enum Shift {
+    Left,
+    Right,
+}
+
+impl Shift {
+    pub fn capacity(self, value: BigInt<'_>, amount: BigInt<'_>) -> Result<usize, Error> {
+        Ok(self.plan(value, amount)?.size)
+    }
+
+    pub fn apply<'a, E>(
+        self,
+        value: BigInt<'_>,
+        amount: BigInt<'_>,
+        buffer: &'a mut [u32],
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<BigInt<'a>, Error<E>> {
+        tick().map_err(Error::Interrupted)?;
+        let plan = self.plan(value, amount)?;
+        let buffer = buffer.get_mut(..plan.size).ok_or(Error::Capacity)?;
+        if plan.size == 0 {
+            return Ok(BigInt::ZERO);
+        }
+        if plan.left {
+            plan.up(value, buffer, tick)?;
+        } else if plan.words >= value.limbs().len() {
+            return BigInt::NEG_ONE.copy_into(buffer, tick);
+        } else {
+            plan.down(value, buffer, tick)?;
+        }
+        BigInt::finish(value.negative(), buffer, tick)
+    }
+
+    fn plan<E>(self, value: BigInt<'_>, amount: BigInt<'_>) -> Result<ShiftPlan, Error<E>> {
+        let left = matches!(self, Self::Left) != amount.negative();
+        let bits = amount.limbs().first().copied().unwrap_or(0) & 31;
+        // At most three limbs can describe a count whose whole-word
+        // portion fits a 64-bit size. A larger distance exceeds any slice.
+        let words = if amount.limbs().len() > 3 {
+            usize::MAX
+        } else {
+            let mut count = 0_u128;
+            for &word in amount.limbs().iter().rev() {
+                count = (count << 32) | u128::from(word);
+            }
+            usize::try_from(count >> 5).unwrap_or(usize::MAX)
+        };
+        let len = value.limbs().len();
+        let size = if len == 0 {
+            0
+        } else if left {
+            let high = value.limbs().last().ok_or(Error::Capacity)?;
+            let extra = bits > high.leading_zeros();
+            len.checked_add(words)
+                .and_then(|size| size.checked_add(usize::from(extra)))
+                .ok_or(Error::SizeOverflow)?
+        } else if words >= len {
+            usize::from(value.negative())
+        } else {
+            // Rounding a negative integer down can carry into one more
+            // word when the shift has no fractional word portion.
+            let extra = value.negative() && words != 0 && bits == 0;
+            len.saturating_sub(words)
+                .checked_add(usize::from(extra))
+                .ok_or(Error::SizeOverflow)?
+        };
+        Ok(ShiftPlan {
+            left,
+            words,
+            bits,
+            size,
+        })
+    }
+}
+
+struct ShiftPlan {
+    left: bool,
+    words: usize,
+    bits: u32,
+    size: usize,
+}
+
+impl ShiftPlan {
+    fn up<E>(
+        &self,
+        value: BigInt<'_>,
+        buffer: &mut [u32],
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), Error<E>> {
+        let (prefix, output) = buffer
+            .split_at_mut_checked(self.words)
+            .ok_or(Error::Capacity)?;
+        for word in prefix {
+            tick().map_err(Error::Interrupted)?;
+            *word = 0;
+        }
+        let mut input = value.limbs().iter();
+        let mut carry = 0;
+        for dest in output {
+            tick().map_err(Error::Interrupted)?;
+            let word = input.next().copied().unwrap_or(0);
+            *dest = word.unbounded_shl(self.bits) | carry;
+            carry = word.unbounded_shr(32_u32.saturating_sub(self.bits));
+        }
+        Ok(())
+    }
+
+    fn down<E>(
+        &self,
+        value: BigInt<'_>,
+        buffer: &mut [u32],
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), Error<E>> {
+        let (dropped, kept) = value
+            .limbs()
+            .split_at_checked(self.words)
+            .ok_or(Error::Capacity)?;
+        let mut input = kept.iter();
+        let mut word = input.next().copied().ok_or(Error::Capacity)?;
+        let mut carry = false;
+        if value.negative() {
+            // A nonzero discarded part rounds a negative result toward
+            // minus infinity, increasing its truncated magnitude by one.
+            carry = word.trailing_zeros() < self.bits;
+            for &lost in dropped {
+                tick().map_err(Error::Interrupted)?;
+                carry |= lost != 0;
+            }
+        }
+        for dest in buffer {
+            tick().map_err(Error::Interrupted)?;
+            let high = input.next().copied().unwrap_or(0);
+            let digit = word.unbounded_shr(self.bits)
+                | high.unbounded_shl(32_u32.saturating_sub(self.bits));
+            (*dest, carry) = digit.carrying_add(0, carry);
+            word = high;
+        }
+        Ok(())
+    }
+}
+
 // Negation in two's complement, low words first. The same transform
 // translates a magnitude to signed digits and signed digits to a magnitude.
 struct Complement {

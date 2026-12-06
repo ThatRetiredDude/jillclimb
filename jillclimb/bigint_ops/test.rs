@@ -27,6 +27,10 @@ impl Host for Runtime {
 impl BigIntHost for Runtime {
     type BigIntBuffer = Vec<u32>;
     async fn bigint_buffer(&self, count: usize) -> Result<Vec<u32>, fmt::Error> {
+        // Refuse unexpected large requests in the representation-boundary tests.
+        if count > 1024 {
+            return Err(fmt::Error);
+        }
         let mut v = Vec::new();
         v.try_reserve_exact(count).map_err(|_| fmt::Error)?;
         v.resize(count, u32::MAX);
@@ -252,4 +256,82 @@ fn constant_canonicality() {
     );
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
     assert!(!table.contains(BigIntId::new(1)));
+}
+
+/// Borrowed input never enters the table. Unsigned extension and shifts
+/// that cannot fit beside existing values fail before allocating scratch.
+#[test]
+fn borrowed_width_and_representation() {
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut store = BigInts::new();
+    let input = bigint::BigInt::new(false, &[0x1ff]).unwrap();
+    let id = finish(truncate(&Runtime, &mut budget, &mut store, input, 8, true)).unwrap();
+    assert_eq!(id.index(), 1);
+    assert_eq!(store.bits64(id).unwrap(), u64::MAX);
+    assert_eq!(budget.used(Resource::MemoryBytes), 8);
+    assert_eq!(
+        finish(truncate(
+            &Runtime,
+            &mut budget,
+            &mut store,
+            id,
+            0x7fff_ffff * 32,
+            false
+        )),
+        Err(Fault::Overflow)
+    );
+    let count = finish(store.intern64(&Runtime, &mut budget, 0x7fff_fffe * 32, false)).unwrap();
+    assert_eq!(
+        finish(binary(
+            &Runtime,
+            &mut budget,
+            &mut store,
+            BinaryOp::LeftShift,
+            id,
+            count
+        )),
+        Err(Fault::Overflow)
+    );
+    let step = finish(binary(
+        &Runtime,
+        &mut budget,
+        &mut store,
+        BinaryOp::RightShift,
+        id,
+        count,
+    ))
+    .unwrap();
+    assert_eq!(returned(step), id);
+}
+
+/// Narrowing string input stores only the final integer. Even malformed
+/// strings must be parsed when the requested width is zero.
+#[test]
+fn temporary_string() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut store = BigInts::new();
+    assert_eq!(
+        finish(bigint_ops::truncate_string(
+            &Runtime,
+            &mut budget,
+            &mut store,
+            &[0xd800],
+            0,
+            true
+        )),
+        Ok(None)
+    );
+    let id = finish(bigint_ops::truncate_string(
+        &Runtime,
+        &mut budget,
+        &mut store,
+        &[53, 49, 49],
+        8,
+        true,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(id.index(), 1);
+    assert_eq!(store.bits64(id).unwrap(), u64::MAX);
+    assert_eq!(budget.used(Resource::MemoryBytes), 8);
 }

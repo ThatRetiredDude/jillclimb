@@ -4,7 +4,7 @@
 use std::convert::Infallible;
 
 use bigint::{BigInt, Error};
-use bigint_bits::{Bitwise, Width};
+use bigint_bits::{Bitwise, Shift, Width};
 
 fn integer(value: i128, scratch: &mut [u32; 4]) -> BigInt<'_> {
     let mut magnitude = value.unsigned_abs();
@@ -125,5 +125,70 @@ fn unsigned_negative() {
         op.apply(BigInt::NEG_ONE, &mut buf, &mut || Err(7))
             .unwrap_err(),
         Error::Interrupted(7)
+    );
+}
+
+/// Positive and negative distances agree with native signed shifts
+/// across word boundaries. Negative right shifts round down.
+#[test]
+fn shift_directions() {
+    let mut tick = || Ok::<_, Infallible>(());
+    for value in [i64::MIN, i64::MAX, -1, 0, 1, -0x1_0000_0001, 0x8000_0000] {
+        let mut left = [0; 4];
+        let value = i128::from(value);
+        let input = integer(value, &mut left);
+        for count in -64_i32..=64 {
+            let mut right = [0; 4];
+            let amount = integer(i128::from(count), &mut right);
+            for (op, distance) in [(Shift::Left, count), (Shift::Right, -count)] {
+                let expected = if distance >= 0 {
+                    value << distance
+                } else {
+                    value >> -distance
+                };
+                let mut buf = vec![17; op.capacity(input, amount).unwrap()];
+                check(
+                    op.apply(input, amount, &mut buf, &mut tick).unwrap(),
+                    expected,
+                );
+            }
+        }
+    }
+}
+
+/// A very large right shift becomes zero or minus one; a very large
+/// left shift of a nonzero value exceeds representation bounds.
+#[test]
+fn shifts_beyond_machine_count() {
+    let mut tick = || Ok::<_, Infallible>(());
+    let amount = BigInt::new(false, &[0, 0, 0, 1]).unwrap();
+    let mut buf = [17; 1];
+    for (op, count) in [(Shift::Right, amount), (Shift::Left, amount.negated())] {
+        check(
+            op.apply(BigInt::NEG_ONE, count, &mut buf, &mut tick)
+                .unwrap(),
+            -1,
+        );
+        check(
+            op.apply(BigInt::ONE, count, &mut buf, &mut tick).unwrap(),
+            0,
+        );
+        check(
+            op.apply(BigInt::ZERO, count.negated(), &mut buf, &mut tick)
+                .unwrap(),
+            0,
+        );
+        assert_eq!(
+            op.capacity(BigInt::ONE, count.negated()),
+            Err(Error::SizeOverflow)
+        );
+    }
+    let negative = BigInt::new(true, &[1, u32::MAX]).unwrap();
+    let count = BigInt::new(false, &[32]).unwrap();
+    check(
+        Shift::Right
+            .apply(negative, count, &mut [17; 2], &mut tick)
+            .unwrap(),
+        -(1 << 32),
     );
 }
