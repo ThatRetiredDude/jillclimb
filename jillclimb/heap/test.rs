@@ -757,6 +757,96 @@ fn regexp_history_images() {
     check_image(&records, &units, false);
 }
 
+/// History, lastIndex, iterator completion and new result identities change
+/// together. Refusing the final destination or cancelling its host view
+/// must leave the entire serialized heap intact.
+#[test]
+fn regexp_history_publication() {
+    use intrinsic::RegExpMethod;
+    use regexp_record::{History, Subject};
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 10;
+        finish(heap.reserve(&host, &mut budget, slots, 16)).unwrap();
+        heap.initialize_roots(&host, &mut budget).unwrap();
+        let kind = ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor));
+        let ctor = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        heap.install_intrinsic(Intrinsic::RegExp, ctor).unwrap();
+        heap.initialize_regexp(&host, &mut budget).unwrap();
+        let regexp = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let key = PropertyKey::String(heap.intern_str(&host, &mut budget, "lastIndex").unwrap());
+        assert!(
+            heap.define(
+                &host,
+                &mut budget,
+                regexp,
+                key,
+                Descriptor::data(Value::Number(0.0)).into()
+            )
+            .unwrap()
+        );
+        let input = heap.intern(&host, &mut budget, &[0xd83d, 0xdc1b]).unwrap();
+        let kind = ObjectKind::RegExpStringIterator {
+            regexp,
+            input,
+            global: false,
+            unicode: true,
+            done: false,
+        };
+        let iter = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let before = Packet::capture(&host, &budget, &heap).0;
+        let history = History::matched::<()>(Subject::String(input), 1, |_| Some(0..2)).unwrap();
+        let write = Some((regexp, key, Value::Number(2.0)));
+
+        for target in [regexp, ObjectId::new(ctor.index() + 1), iter] {
+            let mut batch = heap.batch();
+            let pending = batch
+                .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+                .unwrap();
+            host.cancel_on_write.set(target == iter);
+            let mut attempt = Budget::new(&policy);
+            let result =
+                batch.commit_regexp(&host, &mut attempt, Some(&history), write, Some(target));
+            if target == iter {
+                assert_eq!(result, Err(Fault::Cancelled));
+                host.cancelled.set(false);
+                assert_eq!(attempt.check(&host), Err(Fault::Cancelled));
+            } else {
+                assert_eq!(result, Err(Fault::InvalidState));
+            }
+            assert_eq!(heap.kind(pending), Err(Fault::InvalidState));
+            assert_eq!(Packet::capture(&host, &budget, &heap).0.0, before.0);
+        }
+
+        let mut batch = heap.batch();
+        let pending = batch
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        batch
+            .commit_regexp(&host, &mut budget, Some(&history), write, Some(iter))
+            .unwrap();
+        assert_eq!(heap.kind(pending).unwrap(), ObjectKind::Ordinary);
+        assert_eq!(heap.regexp_history().unwrap(), history);
+        let d = heap.own(&host, &mut budget, regexp, key).unwrap().unwrap();
+        assert!(matches!(
+            d.kind,
+            Kind::Data {
+                value: Value::Number(2.0),
+                ..
+            }
+        ));
+        assert!(matches!(
+            heap.kind(iter).unwrap(),
+            ObjectKind::RegExpStringIterator { done: true, .. }
+        ));
+    }
+}
+
 /// Private argument slots cannot be used as guest values. Each serialized
 /// link and handle must already exist when its node is restored.
 #[test]
