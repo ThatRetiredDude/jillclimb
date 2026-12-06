@@ -243,31 +243,38 @@ fn handler_bound_survives_import_and_restore() {
 }
 
 /// Plain mutual calls need constant live storage even with a finite
-/// memory ceiling. Input depth and return values go through the host API.
+/// memory ceiling. Local writes and updates to older bindings stay distinct.
 #[test]
 fn private_parameters_take_bounded_space() {
     let source = "'use strict';
-        function f(n, v) { return n ? g(n-1, v+1) : v }
-        const g = (n, v) => n ? f(n-1, v+1) : v;
+        let calls = 0;
+        function f(n, v) {
+            var next = n - 1;
+            if (!n) return v + calls;
+            calls = calls + 1;
+            return g(next, v+1)
+        }
+        const g = (n, v) => n ? f(n-1, v+1) : v + calls;
         f";
     let mut policy = Policy::default();
     policy.set(Resource::Frames, Limit::Finite(2));
     policy.set(Resource::MemoryBytes, Limit::Finite(2 * 1024 * 1024));
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let measure = |n| {
+    let measure = |n: u32| {
         let realm = Realm::new(&Local, &policy);
         let Value::Object(f) = run(realm.execute(&program)).unwrap() else {
             panic!("expected a function");
         };
-        let args = [Value::Number(n), Value::Number(0.0)];
+        let args = [Value::Number(f64::from(n)), Value::Number(0.0)];
+        let calls = n.div_ceil(2);
         assert_eq!(
             run(realm.call(f, Value::Undefined, &args)).unwrap(),
-            Value::Number(n)
+            Value::Number(f64::from(n + calls))
         );
         let state = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
         state.budget().used(Resource::MemoryBytes)
     };
-    assert_eq!(measure(16.0), measure(16_384.0));
+    assert_eq!(measure(16), measure(16_385));
 }
 
 /// Escapes through older objects, eval, nested callbacks and a suspended
@@ -276,6 +283,7 @@ fn private_parameters_take_bounded_space() {
 fn exposed_parameters_survive_later_calls() {
     let source = "'use strict';
         let box = {}, alias, other, gen;
+        Object.defineProperty(globalThis, 'capture', { set(x) { box.setter = () => x } });
         function* delayed(f) { yield 1; return f() }
         function keep(callback) { other = callback }
         function plain(n) { if (n) return plain(n-1); return 0 }
@@ -283,6 +291,7 @@ fn exposed_parameters_survive_later_calls() {
             if (n === 7) { box.f = () => ++n; alias = () => n }
             if (n === 6) keep(() => n);
             if (n === 5) { gen = delayed(() => n); gen.next() }
+            if (n === 3) capture = n;
             if (n) return f(n-1);
             return plain(128);
         }
@@ -293,7 +302,7 @@ fn exposed_parameters_survive_later_calls() {
         };
         dynamic(12);
         (() => box.f() === 8 && alias() === 8 && other() === 6 &&
-            gen.next().value === 5 && box.g() === 4)";
+            gen.next().value === 5 && box.g() === 4 && box.setter() === 3)";
     let mut policy = Policy::permissive();
     policy.set(Resource::Frames, Limit::Finite(8));
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();

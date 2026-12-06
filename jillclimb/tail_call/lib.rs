@@ -42,6 +42,7 @@ pub const fn keeps_scope_private(instruction: &Instruction) -> bool {
             | Instruction::LoadName { .. }
             | Instruction::ResolveName { .. }
             | Instruction::GetResolved { .. }
+            | Instruction::PutResolved { strict: true, .. }
             | Instruction::WithBase { .. }
             | Instruction::This { .. }
             | Instruction::Call { .. }
