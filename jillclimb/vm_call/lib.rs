@@ -589,6 +589,12 @@ where
                 Method::Json,
                 json_builtin::begin(context, view.budget, self.heap, self.json, method, call)
             );
+        } else if let ObjectKind::FormatFunction(formatter) = kind {
+            invoke!(
+                output,
+                Method::Builtin,
+                builtin::format(host, view.budget, self.heap, formatter, call)
+            );
         } else if let ObjectKind::Builtin(builtin) = kind {
             invoke!(
                 output,

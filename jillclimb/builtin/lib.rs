@@ -5,13 +5,13 @@
 use core::pin::pin;
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
-use heap::Heap;
+use heap::{Heap, ObjectKind};
 use intrinsic::{
     ArrayMethod, AsyncIteratorMethod, Builtin, FunctionMethod, IteratorMethod, Key, Role,
     WellKnownSymbol,
 };
 use policy::{Budget, Fault, Resource};
-use value::Value;
+use value::{ObjectId, Value};
 
 pub use json_builtin::{JsonHost, JsonRecord};
 pub use regexp_builtin::{MatchFrame, MatchHost};
@@ -272,6 +272,35 @@ where
     }
 }
 
+/// Route a cached Intl format function through the original formatter's brand.
+pub async fn format<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    formatter: ObjectId,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: BuiltinHost,
+{
+    check_call(host, budget, heap, call)?;
+    let kind = heap.kind(formatter)?;
+    let outcome = if matches!(kind, ObjectKind::NumberFormat { .. }) {
+        pin!(number_format_builtin::invoke(
+            host, budget, heap, formatter, call
+        ))
+        .await?
+    } else if matches!(kind, ObjectKind::DateTimeFormat { .. }) {
+        pin!(date_format_builtin::invoke(
+            host, budget, heap, formatter, call
+        ))
+        .await?
+    } else {
+        return Err(Fault::InvalidState);
+    };
+    Ok(CallStep::Complete(outcome))
+}
+
 /// Validate all incoming handles before a built-in can grow the heap.
 pub fn check_call<H>(
     host: &H,
@@ -310,6 +339,15 @@ where
     // IntoFuture temporaries would otherwise reserve stack space for every arm.
     if let Builtin::Intl(method) = builtin {
         return pin!(intl_builtin::call(host, budget, heap, method, call)).await;
+    }
+    if let Builtin::NumberFormat(method) = builtin {
+        return pin!(number_format_builtin::call(
+            host, budget, heap, method, call
+        ))
+        .await;
+    }
+    if let Builtin::DateTimeFormat(method) = builtin {
+        return pin!(date_format_builtin::call(host, budget, heap, method, call)).await;
     }
     if let Builtin::RegExp(method) = builtin {
         return pin!(regexp_builtin::dispatch(host, budget, heap, method, call)).await;
