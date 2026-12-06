@@ -79,16 +79,39 @@ where
             .ok_or(Fault::InvalidState)?;
         frame.charge(host, Resource::Fuel, added)?;
 
+        // Choose a caller capacity that leaves room for at least the
+        // required value window when both buffers must grow together.
+        let saved_capacity = if self.depth > self.saved.capacity {
+            let minimum = if next.end > self.values.capacity {
+                next.end
+                    .checked_mul(size_of::<Value>())
+                    .ok_or(Fault::Overflow)?
+            } else {
+                0
+            };
+            let mut pending = frame.reserve(host, Resource::MemoryBytes, minimum)?;
+            pending.growth::<Frame<C>, _>(self.saved.capacity, self.depth, usize::MAX)?
+        } else {
+            self.saved.capacity
+        };
         let saved_len = self.depth.saturating_sub(1);
         let (mut saved, mut saved_bytes) = self
             .saved
-            .prepare(host, &mut frame, saved_len, self.depth, |n| host.frames(n))
+            .prepare(host, &mut frame, saved_len, saved_capacity, |n| {
+                host.frames(n)
+            })
             .await?;
+        let value_capacity =
+            saved_bytes.growth::<Value, _>(self.values.capacity, next.end, usize::MAX)?;
         let (mut values, mut value_bytes) = self
             .values
-            .prepare(host, &mut saved_bytes, self.active.end, next.end, |n| {
-                host.registers(n)
-            })
+            .prepare(
+                host,
+                &mut saved_bytes,
+                self.active.end,
+                value_capacity,
+                |n| host.registers(n),
+            )
             .await?;
 
         let buffer = values.as_mut().unwrap_or(&mut self.values).slots_mut()?;
@@ -114,15 +137,28 @@ where
             *slots.get_mut(saved_len).ok_or(Fault::Capacity)? = self.active;
         }
 
+        // Refund the two superseded charges atomically. Publication and
+        // buffer replacement cannot suspend or fail from this point on.
+        let old_saved = if saved.is_some() { self.saved.bytes } else { 0 };
+        let old_values = if values.is_some() {
+            self.values.bytes
+        } else {
+            0
+        };
+        let old_bytes = old_saved.checked_add(old_values).ok_or(Fault::Overflow)?;
+        value_bytes.release(Resource::MemoryBytes, old_bytes)?;
+        if let Some(saved) = saved {
+            self.saved = saved;
+        }
+        if let Some(values) = values {
+            self.values = values;
+        }
         value_bytes.keep();
         saved_bytes.keep();
         frame.keep();
         self.active = next;
         self.depth = depth;
-        let saved_release = self.saved.replace(saved);
-        let value_release = self.values.replace(values);
-        self.budget.release(Resource::MemoryBytes, saved_release)?;
-        self.budget.release(Resource::MemoryBytes, value_release)
+        Ok(())
     }
 
     /// Borrow only this frame's registers and read-only arguments.
@@ -290,7 +326,7 @@ impl<B> Storage<B> {
         host: &H,
         budget: &'a mut Budget,
         live: usize,
-        needed: usize,
+        capacity: usize,
         request: impl FnOnce(usize) -> F,
     ) -> Result<(Option<Self>, Reservation<'a>), Fault<H::Error>>
     where
@@ -299,11 +335,9 @@ impl<B> Storage<B> {
         B: AsRef<[T]> + AsMut<[T]>,
         F: Future<Output = Result<B, H::Error>>,
     {
-        if needed <= self.capacity {
+        if capacity == self.capacity {
             return Ok((None, budget.reserve(host, Resource::MemoryBytes, 0)?));
         }
-        // Geometric growth bounds copying over arbitrarily deep calls.
-        let capacity = needed.max(self.capacity.saturating_mul(2));
         budget.charge(host, Resource::Fuel, live)?;
         let (buffer, mut charge) = budget.storage(host, capacity, || request(capacity)).await?;
         let bytes = capacity
@@ -321,15 +355,5 @@ impl<B> Storage<B> {
             *dst = *src;
         }
         Ok((Some(next), charge))
-    }
-
-    fn replace(&mut self, next: Option<Self>) -> usize {
-        if let Some(next) = next {
-            let released = self.bytes;
-            *self = next;
-            released
-        } else {
-            0
-        }
     }
 }

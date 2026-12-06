@@ -333,3 +333,27 @@ fn deep_stack() {
         .join()
         .unwrap();
 }
+
+/// Growing both buffers must fit if their exact simultaneous requirement
+/// fits, even when the usual geometric capacities would exceed the quota.
+#[test]
+fn combined_peak() {
+    let host = TestHost::default();
+    let mut policy = Policy::default();
+    let peak = 9 * size_of::<Value>() + 5 * size_of::<Frame<usize>>();
+    policy.set(Resource::MemoryBytes, Limit::Finite(peak));
+    let mut budget = Budget::new(&policy);
+    let mut stack = Stack::new(&mut budget);
+    for (cursor, count) in [1, 1, 2, 1].into_iter().enumerate() {
+        ready(stack.push(&host, cursor, count, NONE)).unwrap();
+    }
+    assert_eq!(
+        stack.budget().used(Resource::MemoryBytes),
+        5 * size_of::<Value>() + 3 * size_of::<Frame<usize>>()
+    );
+    for cursor in (0..4).rev() {
+        assert_eq!(stack.pop().unwrap(), cursor);
+    }
+    drop(stack);
+    clean(&host, &budget);
+}
