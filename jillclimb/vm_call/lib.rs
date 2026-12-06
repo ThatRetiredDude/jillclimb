@@ -390,30 +390,23 @@ where
         };
         if matches!(kind, ObjectKind::Function { .. }) {
             let construction = if let Some(new) = target.new_target {
-                match to_object::prototype(
+                let step = pin!(constructor_prototype::begin(
                     host,
                     stack.budget(),
                     self.heap,
                     new,
                     Intrinsic::ObjectPrototype,
-                )? {
-                    to_object::Prototype::Ready(prototype) => Some(Construction::Base {
+                ))
+                .await?;
+                match step {
+                    constructor_prototype::Step::Ready(prototype) => Some(Construction::Base {
                         target: new,
                         prototype,
                     }),
-                    to_object::Prototype::Getter(callee) => {
+                    constructor_prototype::Step::Invoke(step) => {
                         let frame = Activation::Native(Native::new(Some(target)));
                         pin!(stack.push(host, frame, 0, args)).await?;
-                        return advance(
-                            host,
-                            stack,
-                            CallStep::Call {
-                                callee,
-                                receiver: Value::Object(new),
-                                args: call::Arguments::None,
-                                resume: Resume::Prototype,
-                            },
-                        );
+                        return advance(host, stack, step.map_resume(|()| Resume::Prototype));
                     }
                 }
             } else {
@@ -766,13 +759,25 @@ where
                 Err(reason) => output = Ok(CallStep::Complete(BuiltinStep::Throw(reason))),
                 Ok(value) => {
                     let mut target = native.target.ok_or(Fault::InvalidState)?;
+                    let new = target.new_target.ok_or(Fault::InvalidState)?;
+                    let Some(prototype) = constructor_prototype::finish(
+                        host,
+                        view.budget,
+                        self.heap,
+                        new,
+                        value,
+                        Intrinsic::ObjectPrototype,
+                    )?
+                    else {
+                        return advance(
+                            host,
+                            stack,
+                            CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)),
+                        );
+                    };
                     let construction = Construction::Base {
-                        target: target.new_target.ok_or(Fault::InvalidState)?,
-                        prototype: to_object::prototype_value(
-                            self.heap,
-                            value,
-                            Intrinsic::ObjectPrototype,
-                        )?,
+                        target: new,
+                        prototype,
                     };
                     // The forwarding frame retains the original destination.
                     native.resume = Some(Resume::Forward(vm_forward::Resume::Forwarded));

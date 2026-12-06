@@ -475,3 +475,38 @@ fn spread_step_errors() {
         check(&source, Value::Boolean(true));
     }
 }
+
+/// Reentrant prototype lookups preserve the original call arguments
+/// and destination across many guest constructors on a small native stack.
+#[test]
+fn deep_prototype_getter() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            check(
+                "
+                let next=0, back=128;
+                const token={};
+                function C(i,t) {
+                    if(i!==back-- || t!==token || new.target!==Alt)throw i;
+                    this.n=i;
+                }
+                const Alt=C.bind(token,99);
+                Reflect.defineProperty(Alt,'prototype',{get(){
+                    if(this!==Alt) throw 2;
+                    return ++next<=128 ? Reflect.construct(C,[next,token],Alt) : token;
+                }});
+                let p=Reflect.construct(C,[0,token],Alt), walked=0;
+                while (p!==token) {
+                    if(p.n!==walked++) throw 1;
+                    p=Reflect.getPrototypeOf(p);
+                }
+                back===-1 && walked===129 && next===129;
+                ",
+                Value::Boolean(true),
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
