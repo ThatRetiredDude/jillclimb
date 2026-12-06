@@ -9,7 +9,7 @@ use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
 use call::{Call, CallStep, WorkStep};
 use heap::Heap;
-use intrinsic::{ArrayMethod, Builtin, MathMethod, RegExpMethod, StringMethod};
+use intrinsic::{ArrayMethod, Builtin, MathMethod, RegExpMethod, StringMethod, TypedArrayMethod};
 use policy::{Budget, Fault};
 use programs::{ProgramHost, Programs};
 use value::{ObjectId, Value};
@@ -79,6 +79,7 @@ pub enum Method {
     From(ArrayMethod),
     Flat,
     Sort(ArrayMethod),
+    TypedSort(TypedArrayMethod),
     String(StringMethod),
     Replace(StringMethod),
 }
@@ -93,6 +94,7 @@ pub enum Resume {
     From(array_from::Resume),
     Flat(array_flat::Resume),
     Sort(array_sort::Resume),
+    TypedSort(typed_sort::Resume),
     String(string_arguments::Resume),
     Replace(string_call::Resume),
 }
@@ -138,6 +140,11 @@ pub const fn resolve(builtin: Builtin) -> Option<Method> {
         ) {
             return Some(Method::String(method));
         }
+    }
+    if let Builtin::TypedArray(method) = builtin
+        && typed_sort::handles(method)
+    {
+        return Some(Method::TypedSort(method));
     }
     None
 }
@@ -211,6 +218,10 @@ where
             Resume::Sort,
             array_sort::begin(host, budget, heap, method, call)
         ),
+        Method::TypedSort(method) => {
+            let step = typed_sort::begin(&mut context.views(budget, heap), method, call)?;
+            return Ok(step.map_resume(Resume::TypedSort));
+        }
         Method::String(method) => invoke!(
             output,
             Resume::String,
@@ -309,6 +320,11 @@ where
                 next,
                 result
             )
+        ),
+        Resume::TypedSort(next) => invoke!(
+            output,
+            Resume::TypedSort,
+            typed_sort::resume(&mut context.views(budget, heap), registers, next, result)
         ),
         Resume::String(next) => invoke!(
             output,

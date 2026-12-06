@@ -23,7 +23,7 @@ use view_access::Views;
 
 enum Action<'a> {
     Name(&'static str),
-    Update(Update),
+    Update(Update<'a>),
     Codec(uint8_builtin::Plan),
     Typed(Creation<'a>),
     Return(Value),

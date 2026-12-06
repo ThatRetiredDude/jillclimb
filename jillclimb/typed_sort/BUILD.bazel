@@ -1,0 +1,34 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "typed_sort",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/array_compare",
+        "//jillclimb/bigint_ops",
+        "//jillclimb/bigint_store",
+        "//jillclimb/buffer_builtin",
+        "//jillclimb/buffers",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/stable_sort",
+        "//jillclimb/typed_create",
+        "//jillclimb/typed_index",
+        "//jillclimb/typed_write",
+        "//jillclimb/value",
+        "//jillclimb/view_access",
+    ],
+)
+
+host_test(
+    name = "script",
+    size = "small",
+    src = "script.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

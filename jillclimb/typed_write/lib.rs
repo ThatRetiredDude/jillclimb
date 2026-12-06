@@ -16,15 +16,28 @@ use typed_create::{Selection, Source};
 use value::Value;
 use view_access::{Indexed, Views};
 
-pub struct Update {
+pub struct Update<'a> {
     target: Indexed,
     start: usize,
     count: usize,
-    source: Source<'static>,
+    source: Source<'a>,
     result: Value,
 }
 
-impl Update {
+impl<'a> Update<'a> {
+    /// Write collected values after the last guest callback. Integer-indexed
+    /// writes outside the current bounds have no effect.
+    pub fn prefix(target: Indexed, values: &'a [Value], result: Value) -> Self {
+        let length = target.view.length(target.backing.shape);
+        Self {
+            target,
+            start: 0,
+            count: length.min(values.len()),
+            source: Source::List(values),
+            result,
+        }
+    }
+
     pub fn prepare<H>(
         state: &mut Views<'_, H>,
         target: Indexed,
