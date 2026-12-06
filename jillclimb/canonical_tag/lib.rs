@@ -6,11 +6,20 @@
 use core::cmp::Ordering;
 use core::fmt;
 
-use language_tag::LanguageTag;
+use language_tag::{Keyword, LanguageField, LanguageTag, is_well_formed_type};
 
 const EMPTY: Subtag = [0; 8];
 const UND: Subtag = *b"und\0\0\0\0\0";
 const HYPHEN: u16 = 0x2d;
+const KEYS: [Keyword; 7] = [
+    Keyword::Calendar,
+    Keyword::Collation,
+    Keyword::FirstDayOfWeek,
+    Keyword::HourCycle,
+    Keyword::CaseFirst,
+    Keyword::Numeric,
+    Keyword::NumberingSystem,
+];
 
 // Every alias maps one (language, script, region, variant set) to another.
 // Separate the three classes of single-field lookup from compound matches.
@@ -59,7 +68,7 @@ impl Likely {
         output: Option<&mut [u16]>,
         step: impl FnMut() -> Result<(), E>,
     ) -> Result<usize, Error<E>> {
-        Output::new(output, step).run(tag, Some(self))
+        Output::new(output, step).run(tag, Change::Likely(self))
     }
 
     fn replace(self, base: [Subtag; 3]) -> [Subtag; 3] {
@@ -80,6 +89,87 @@ impl Likely {
             }
         }
         maximal
+    }
+}
+
+/// Validated options for `UpdateLanguageId` and `MakeLocaleRecord`.
+/// Callers perform coercions and enforce option-specific enumerations.
+#[derive(Default)]
+pub struct Overrides<'a> {
+    base: [Option<&'a [u16]>; 3],
+    variants: Option<&'a [u16]>,
+    keywords: [Option<&'a [u16]>; KEYS.len()],
+}
+
+impl<'a> Overrides<'a> {
+    /// Retain a syntactically valid component. A rejected option leaves
+    /// the previously supplied value unchanged.
+    pub fn language<E>(
+        &mut self,
+        field: LanguageField,
+        text: &'a [u16],
+        step: impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if !field.accepts(text, step)? {
+            return Ok(false);
+        }
+        let [language, script, region] = &mut self.base;
+        let slot = match field {
+            LanguageField::Language => language,
+            LanguageField::Script => script,
+            LanguageField::Region => region,
+            LanguageField::Variants => &mut self.variants,
+        };
+        *slot = Some(text);
+        Ok(true)
+    }
+
+    /// Retain a well-formed type for a keyword supported by `Intl.Locale`.
+    pub fn keyword<E>(
+        &mut self,
+        key: Keyword,
+        text: &'a [u16],
+        step: impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if !is_well_formed_type(text, step)? {
+            return Ok(false);
+        }
+        for (name, slot) in KEYS.into_iter().zip(&mut self.keywords) {
+            if name == key {
+                *slot = Some(text);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Canonicalize before applying overrides and again on the result.
+    /// This avoids retaining an intermediate copy of the canonical input.
+    pub fn apply<E>(
+        &self,
+        tag: LanguageTag<'_>,
+        output: Option<&mut [u16]>,
+        step: impl FnMut() -> Result<(), E>,
+    ) -> Result<usize, Error<E>> {
+        Output::new(output, step).run(tag, Change::Options(self))
+    }
+
+    fn next_keyword(&self, previous: Option<Group<'_>>) -> Option<Group<'a>> {
+        for (name, &value) in KEYS.into_iter().zip(&self.keywords) {
+            let [a, b] = name.name();
+            let key = [a, b, 0, 0, 0, 0, 0, 0];
+            if let Some(body) = value
+                && previous.is_none_or(|prior| prior.key < key)
+            {
+                return Some(Group {
+                    key,
+                    body,
+                    private: false,
+                    position: 0,
+                });
+            }
+        }
+        None
     }
 }
 
@@ -130,10 +220,14 @@ where
         }
     }
 
-    fn run(&mut self, tag: LanguageTag<'_>, likely: Option<Likely>) -> Result<usize, Error<E>> {
+    fn run(&mut self, tag: LanguageTag<'_>, change: Change<'_>) -> Result<usize, Error<E>> {
         self.tick()?;
-        self.language(tag, false, likely)?;
-        self.extensions(tag.extensions())?;
+        self.language(tag, change)?;
+        let options = match change {
+            Change::Options(options) => Some(options),
+            Change::None | Change::Transformed | Change::Likely(_) => None,
+        };
+        self.extensions(tag.extensions(), options)?;
         Ok(self.len)
     }
 
@@ -187,32 +281,49 @@ where
         Ok(())
     }
 
-    fn language(
-        &mut self,
-        tag: LanguageTag<'_>,
-        transformed: bool,
-        likely: Option<Likely>,
-    ) -> Result<(), Error<E>> {
+    fn known_variants(&mut self, text: &[u16]) -> Result<u64, Error<E>> {
+        let mut mask = 0;
+        for raw in subtags(text) {
+            self.tick()?;
+            mask |= variant_mask(part(raw)?);
+        }
+        Ok(mask)
+    }
+
+    fn language(&mut self, tag: LanguageTag<'_>, change: Change<'_>) -> Result<(), Error<E>> {
         let language = part(tag.language())?;
+        let mut variants = tag.variants();
         let mut id = Id {
             base: [
                 if language == UND { EMPTY } else { language },
                 part(tag.script().unwrap_or_default())?,
                 part(tag.region().unwrap_or_default())?,
             ],
-            variants: 0,
+            variants: self.known_variants(variants)?,
         };
-        for raw in subtags(tag.variants()) {
-            self.tick()?;
-            id.variants |= variant_mask(part(raw)?);
-        }
         self.aliases(&mut id)?;
-        if let Some(likely) = likely {
-            self.tick()?;
-            id.base = likely.replace(id.base);
-            // Constructing the resulting Locale canonicalizes the new base.
-            self.aliases(&mut id)?;
+        match change {
+            Change::Likely(likely) => {
+                self.tick()?;
+                id.base = likely.replace(id.base);
+                self.aliases(&mut id)?;
+            }
+            Change::Options(options) => {
+                for (current, new) in id.base.iter_mut().zip(options.base) {
+                    if let Some(value) = new {
+                        let value = part(value)?;
+                        *current = if value == UND { EMPTY } else { value };
+                    }
+                }
+                if let Some(replacement) = options.variants {
+                    variants = replacement;
+                    id.variants = self.known_variants(replacement)?;
+                }
+                self.aliases(&mut id)?;
+            }
+            Change::None | Change::Transformed => {}
         }
+        let transformed = matches!(change, Change::Transformed);
         let [language, mut script, mut region] = id.base;
         self.append(if language == EMPTY { &UND } else { &language })?;
         if script != EMPTY {
@@ -228,7 +339,7 @@ where
             }
             self.append(&region)?;
         }
-        self.sorted_parts(tag.variants(), Some(id.variants))
+        self.sorted_parts(variants, Some(id.variants))
     }
 
     /// Repeated minimum selection preserves a sorted set of arbitrarily
@@ -291,8 +402,14 @@ where
         text: &'a [u16],
         list: List,
         previous: Option<Group<'a>>,
+        options: Option<&Overrides<'a>>,
     ) -> Result<Option<Group<'a>>, Error<E>> {
-        let mut result: Option<Group<'_>> = None;
+        // A supplied keyword wins a tie with the original field.
+        let mut result = if list == List::Unicode {
+            options.and_then(|options| options.next_keyword(previous))
+        } else {
+            None
+        };
         let mut rest = text;
         while let Some((raw, tail)) = split(rest) {
             self.tick()?;
@@ -316,6 +433,23 @@ where
                 result = Some(group);
             }
             rest = next;
+        }
+        // Insert a missing Unicode extension in singleton order. Here a
+        // tie must preserve the original attributes and unrelated fields.
+        if list == List::Extensions
+            && options.is_some_and(|o| o.keywords.iter().any(Option::is_some))
+        {
+            let group = Group {
+                key: *b"u\0\0\0\0\0\0\0",
+                body: &[],
+                private: false,
+                position: 0,
+            };
+            if self.before(list, previous, Some(group))?
+                && self.before(list, Some(group), result)?
+            {
+                result = Some(group);
+            }
         }
         Ok(result)
     }
@@ -350,9 +484,13 @@ where
         }
     }
 
-    fn extensions(&mut self, text: &[u16]) -> Result<(), Error<E>> {
+    fn extensions(
+        &mut self,
+        text: &[u16],
+        options: Option<&Overrides<'_>>,
+    ) -> Result<(), Error<E>> {
         let mut previous = None;
-        while let Some(group) = self.next(text, List::Extensions, previous)? {
+        while let Some(group) = self.next(text, List::Extensions, previous, options)? {
             previous = Some(group);
             let key = group.key;
             self.append(&key)?;
@@ -360,7 +498,7 @@ where
                 [b'u', ..] => {
                     let (attributes, fields) = self.prefix(group.body, |s| s.len() == 2)?;
                     self.sorted_parts(attributes, None)?;
-                    self.fields(fields, List::Unicode)?;
+                    self.fields(fields, List::Unicode, options)?;
                 }
                 [b't', ..] => {
                     let (language, fields) =
@@ -369,9 +507,9 @@ where
                         let tag = LanguageTag::parse(language, &mut self.step)
                             .map_err(Error::Step)?
                             .ok_or(Error::Overflow)?;
-                        self.language(tag, true, None)?;
+                        self.language(tag, Change::Transformed)?;
                     }
-                    self.fields(fields, List::Transformed)?;
+                    self.fields(fields, List::Transformed, None)?;
                 }
                 _ => self.plain(group.body)?,
             }
@@ -379,11 +517,16 @@ where
         Ok(())
     }
 
-    fn fields(&mut self, text: &[u16], list: List) -> Result<(), Error<E>> {
+    fn fields(
+        &mut self,
+        text: &[u16],
+        list: List,
+        options: Option<&Overrides<'_>>,
+    ) -> Result<(), Error<E>> {
         // For duplicate ukeys, retain the first field. Duplicate tkeys
         // remain separate fields; tvalues cannot be empty.
         let mut previous = None;
-        while let Some(group) = self.next(text, list, previous)? {
+        while let Some(group) = self.next(text, list, previous, options)? {
             previous = Some(group);
             let key = group.key;
             self.append(&key)?;
@@ -397,6 +540,14 @@ where
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum Change<'a> {
+    None,
+    Transformed,
+    Likely(Likely),
+    Options(&'a Overrides<'a>),
 }
 
 enum Sink<'a> {
@@ -521,7 +672,7 @@ pub fn canonicalize<E>(
     output: Option<&mut [u16]>,
     step: impl FnMut() -> Result<(), E>,
 ) -> Result<usize, Error<E>> {
-    Output::new(output, step).run(tag, None)
+    Output::new(output, step).run(tag, Change::None)
 }
 
 /// Test a candidate `[[Locale]]` against the canonicalized stream of
@@ -538,7 +689,7 @@ pub fn is_canonical<E>(
         len: 0,
         step,
     };
-    writer.run(tag, None)?;
+    writer.run(tag, Change::None)?;
     Ok(matches!(writer.sink, Sink::Compare(Some([]))))
 }
 

@@ -3,8 +3,8 @@
 
 use std::convert::Infallible;
 
-use canonical_tag::{Error, Likely, canonicalize, is_canonical};
-use language_tag::LanguageTag;
+use canonical_tag::{Error, Likely, Overrides, canonicalize, is_canonical};
+use language_tag::{Keyword, LanguageField, LanguageTag};
 
 const STEP: fn() -> Result<(), Infallible> = || Ok(());
 
@@ -265,4 +265,89 @@ fn verify_canonical() {
             Err(Error::Step(stop))
         );
     }
+}
+
+fn update(source: &str, options: &Overrides<'_>) -> String {
+    let units: Vec<_> = source.encode_utf16().collect();
+    let tag = parse(&units);
+    let count = options.apply(tag, None, STEP).unwrap();
+    let mut result = vec![0; count];
+    assert_eq!(options.apply(tag, Some(&mut result), STEP), Ok(count));
+    assert_eq!(is_canonical(&result, STEP), Ok(true));
+    String::from_utf16(&result).unwrap()
+}
+
+/// Initial canonicalization can contribute subtags outside the overridden
+/// component. The final pass applies aliases to the fully updated base.
+#[test]
+fn language_overrides() {
+    let mut options = Overrides::default();
+    let language = b"ja".map(u16::from);
+    assert!(
+        options
+            .language(LanguageField::Language, &language, STEP)
+            .unwrap()
+    );
+    assert_eq!(update("sh-UK-1990", &options), "ja-Latn-GB-1990");
+    assert_eq!(update("hy-SU", &options), "ja-AM");
+    assert_eq!(update("zh-hakka", &options), "ja");
+    let variants = b"heploc-Fonipa-hepburn".map(u16::from);
+    assert!(
+        options
+            .language(LanguageField::Variants, &variants, STEP)
+            .unwrap()
+    );
+    assert!(
+        !options
+            .language(LanguageField::Variants, &[], STEP)
+            .unwrap()
+    );
+    assert_eq!(
+        update("sh-1990-t-sh", &options),
+        "ja-Latn-alalc97-fonipa-t-sr-latn"
+    );
+    let script = b"QAai".map(u16::from);
+    let region = b"BU".map(u16::from);
+    assert!(
+        options
+            .language(LanguageField::Script, &script, STEP)
+            .unwrap()
+    );
+    assert!(
+        options
+            .language(LanguageField::Region, &region, STEP)
+            .unwrap()
+    );
+    assert_eq!(update("sh", &options), "ja-Zinh-MM-alalc97-fonipa");
+}
+
+/// Replace all copies of a supplied keyword, retain unrelated fields,
+/// and insert a single U extension before trailing extensions or private use.
+#[test]
+fn keyword_overrides() {
+    let mut options = Overrides::default();
+    let calendar = b"islamicC".map(u16::from);
+    let numeric = b"true".map(u16::from);
+    let numbering = b"Latn".map(u16::from);
+    assert!(
+        options
+            .keyword(Keyword::NumberingSystem, &numbering, STEP)
+            .unwrap()
+    );
+    assert!(options.keyword(Keyword::Numeric, &numeric, STEP).unwrap());
+    assert!(options.keyword(Keyword::Calendar, &calendar, STEP).unwrap());
+    assert!(!options.keyword(Keyword::Numeric, &[], STEP).unwrap());
+    assert_eq!(
+        update("en-y-abc-u-attr-hc-h12-x-u-foo", &options),
+        "en-u-attr-ca-islamic-civil-hc-h12-kn-nu-latn-y-abc-x-u-foo"
+    );
+    assert_eq!(
+        update("en-u-kn-false-ca-coptic-kn-ca", &options),
+        "en-u-ca-islamic-civil-kn-nu-latn"
+    );
+    assert_eq!(
+        update("de-y-abc-t-sh-x-u-kn-false", &options),
+        "de-t-sr-latn-u-ca-islamic-civil-kn-nu-latn-y-abc-x-u-kn-false"
+    );
+    assert_eq!(update("en", &options), "en-u-ca-islamic-civil-kn-nu-latn");
 }
