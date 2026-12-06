@@ -18,6 +18,31 @@ struct Stream {
 }
 
 impl Stream {
+    fn unique(&self, pattern: &[Atom]) -> usize {
+        let mut matches = self
+            .atoms
+            .windows(pattern.len())
+            .enumerate()
+            .filter_map(|(at, window)| (window == pattern).then_some(at));
+        let start = matches
+            .next()
+            .unwrap_or_else(|| panic!("missing {pattern:?}"));
+        assert!(matches.next().is_none(), "ambiguous {pattern:?}");
+        start
+    }
+
+    fn reject(&self, policy: &Policy, checkpoint: &jillclimb::Checkpoint, edits: &[(usize, Atom)]) {
+        let mut bad = self.clone();
+        for &(at, atom) in edits {
+            bad.atoms[at] = atom;
+        }
+        let error = run(Realm::restore(&Local, policy, checkpoint, &mut bad)).err();
+        assert!(
+            matches!(error, Some(SnapshotError::Invalid)),
+            "{edits:?}: {error:?}"
+        );
+    }
+
     fn frame(&self, value: Value) -> usize {
         let Value::Object(owner) = value else {
             panic!("expected a generator")
@@ -1014,6 +1039,160 @@ fn await_aliases_and_dormant_self_reference() {
             Check::Script("log==='ab74'"),
         ],
     );
+}
+
+/// Each private pair belongs to one reaction, both while dormant and
+/// when ready. No guest reference, including a typed target, can name it.
+#[test]
+fn await_handlers_are_private_and_paired() {
+    use Atom::{U8, U32};
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let Value::Object(f) = execute(
+            &realm,
+            "
+            let gate=Promise.withResolvers(), log='';
+            let wait=async x=>{await gate.promise; log+=x};
+            wait('a'); wait('b');
+            let f=()=>{log+='c'};
+            let bound=f.bind(null), proxy=new Proxy(f,{});
+            let weak=new WeakRef(f), registry=new FinalizationRegistry(f);
+            gate.promise.then(f); f",
+        ) else {
+            panic!("missing guest handler")
+        };
+        let function = U32(f.index());
+        for ready in [false, true] {
+            if ready {
+                execute(&realm, "gate.resolve(3)");
+            }
+            let mut stream = Stream::default();
+            let checkpoint = realm.snapshot(&mut stream).unwrap();
+            let reactions: Vec<_> = stream
+                .atoms
+                .windows(5)
+                .enumerate()
+                .filter_map(|(at, w)| match w {
+                    [U8(1), U32(a), U8(1), U32(b), U8(0)] if a < b => Some(at),
+                    _ => None,
+                })
+                .collect();
+            let [first, second] = reactions.as_slice() else {
+                panic!("unexpected pairs {reactions:?}")
+            };
+            let owner = stream.atoms[first + 1];
+            let peer = stream.atoms[first + 3];
+            let reject = |edits: &[(usize, Atom)]| stream.reject(&policy, &checkpoint, edits);
+            reject(&[(first + 1, peer), (first + 3, owner)]);
+            reject(&[(second + 3, peer)]);
+            reject(&[(second + 1, owner), (second + 3, peer)]);
+            reject(&[(first + 1, function), (first + 3, function)]);
+            for target in [
+                stream.unique(&[U8(13), function, U32(0)]) + 1,
+                stream.unique(&[U8(82), U8(1), U8(1), function]) + 3,
+                stream.unique(&[U8(53), U8(6), function]) + 2,
+                stream.unique(&[U8(54), function]) + 1,
+                stream.unique(&[U8(1), function, U8(0), U8(1)]) + 1,
+            ] {
+                for hidden in [owner, peer] {
+                    reject(&[(target, hidden)]);
+                }
+            }
+            let resumed = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+            if !ready {
+                execute(&resumed, "gate.resolve(3)");
+            }
+            for _ in 0..3 {
+                assert!(run(resumed.run_next_job()).unwrap());
+            }
+            assert!(!run(resumed.run_next_job()).unwrap());
+            assert_eq!(execute(&resumed, "log==='abc'"), Value::Boolean(true));
+        }
+    }
+}
+
+/// Requests keep their issuance order and own distinct unused promise
+/// results, even across generator queues and a suspended async function.
+#[test]
+fn queued_results_have_one_owner() {
+    use Atom::{U8, U32};
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let Value::Object(marker) = execute(
+            &realm,
+            "
+            let gate=Promise.withResolvers(), x={};
+            async function* make(){yield await gate.promise}
+            let g=make(), h=make();
+            let a=g.next(x), b=h.next(x), c=g.return(x);
+            let d=(async()=>await gate.promise)();
+            a.then(()=>{}); Promise.resolve().then(()=>{}); x",
+        ) else {
+            panic!("missing marker")
+        };
+        let mut results = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            let Value::Object(result) = execute(&realm, name) else {
+                panic!("missing {name}")
+            };
+            results.push(U32(result.index()));
+        }
+        let mut stream = Stream::default();
+        let checkpoint = realm.snapshot(&mut stream).unwrap();
+        assert_eq!(checkpoint.budget().used(Resource::Jobs), 4);
+        let requests: Vec<_> = stream
+            .atoms
+            .windows(5)
+            .enumerate()
+            .filter_map(|(at, w)| {
+                matches!(w, [U8(0|1), U8(6), U32(id), U32(_), U32(_)] if *id == marker.index())
+                    .then_some(at)
+            })
+            .collect();
+        let [a, c, b] = requests.as_slice() else {
+            panic!("unexpected requests {requests:?}")
+        };
+        let reject = |edits: &[(usize, Atom)]| stream.reject(&policy, &checkpoint, edits);
+        reject(&[(a + 2, results[0])]);
+        reject(&[(a + 1, U8(8)), (a + 2, U32(u32::MAX))]);
+        reject(&[(b + 3, stream.atoms[a + 3]), (b + 4, stream.atoms[a + 4])]);
+        reject(&[
+            (a + 3, stream.atoms[c + 3]),
+            (a + 4, stream.atoms[c + 4]),
+            (c + 3, stream.atoms[a + 3]),
+            (c + 4, stream.atoms[a + 4]),
+        ]);
+        for other in [results[1], results[2], results[3]] {
+            let resolve = stream.unique(&[U8(15), U8(0), other, U32(0)]) + 2;
+            let rejected = stream.unique(&[U8(15), U8(1), other, U32(0)]) + 2;
+            reject(&[(resolve, results[0]), (rejected, results[0])]);
+            reject(&[(resolve + 1, U32(1)), (rejected + 1, U32(1))]);
+        }
+        let mut ceiling = policy.clone();
+        ceiling.set(Resource::Jobs, Limit::Finite(3));
+        assert!(matches!(
+            run(Realm::restore(
+                &Local,
+                &ceiling,
+                &checkpoint,
+                &mut stream.clone()
+            )),
+            Err(SnapshotError::Fault(Fault::Exhausted(Resource::Jobs)))
+        ));
+        ceiling.set(Resource::Jobs, Limit::Finite(4));
+        let resumed = run(Realm::restore(&Local, &ceiling, &checkpoint, &mut stream)).unwrap();
+        let program = run(compile(
+            &Local,
+            "try {gate.resolve(1)} catch(e) {}",
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        assert!(matches!(
+            run(resumed.execute(&program)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Jobs)))
+        ));
+    }
 }
 
 /// Waiting next, return and throw requests preserve order and object
