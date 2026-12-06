@@ -81,3 +81,27 @@ fn global_accessors() {
         );
     }
 }
+
+/// A throwing setter ends the inner assignment before the outer write.
+/// Strict accessors receive this realm's global binding object.
+#[test]
+fn abrupt_accessor_does_not_commit_outer_write() {
+    for directive in ["", "'use strict';"] {
+        let source = format!(
+            "{directive}
+            let saved=3, caught=false;
+            Object.defineProperty(globalThis, 'item', {{
+                get() {{ return this === globalThis; }},
+                set(value) {{ throw this === globalThis && value === 7; }}
+            }});
+            try {{ saved = (item = 7); }} catch (e) {{ caught = e; }}
+            caught && item && saved === 3"
+        );
+        let test = program(&source);
+        drop(source);
+        for policy in [Policy::default(), Policy::permissive()] {
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&test)).unwrap(), Value::Boolean(true));
+        }
+    }
+}
