@@ -5,8 +5,8 @@
 use core::pin::pin;
 
 use heap::{Batch, Heap, HeapHost};
+use intl_part::Part;
 use intl_record::{Data, PartField, Parts, Size};
-use number_localize::Part;
 use policy::{Budget, Fault, Resource};
 use value::Value;
 

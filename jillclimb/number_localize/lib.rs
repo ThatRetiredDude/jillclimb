@@ -15,6 +15,8 @@ use number_unit::{UNIT_WIDTH, Unit};
 use numbering_system::System;
 use policy::Fault;
 
+pub use intl_part::Part;
+
 /// No guest storage is borrowed. Both the sizing and emission passes use
 /// the same rounded magnitude and already resolved formatting options.
 pub struct Localized<'a> {
@@ -458,14 +460,6 @@ impl<'a> Localized<'a> {
         }
         Ok(())
     }
-}
-
-/// Locale labels are UTF-8. Numeric fields may contain arbitrarily
-/// many UTF-16 units, including pairs of surrogates.
-#[derive(Clone, Copy, Debug)]
-pub enum Part<'a> {
-    Text(&'a str),
-    Digits(&'a [u16]),
 }
 
 #[derive(Clone, Copy)]

@@ -11,6 +11,8 @@ use policy::{Budget, Fault, Host, Resource};
 use property::Descriptor;
 use value::{ObjectId, PropertyKey, Value};
 
+pub use intl_part::Source;
+
 /// Field values may be established guest values or strings to intern.
 #[derive(Clone, Copy, Debug)]
 pub enum Data<'a> {
@@ -156,23 +158,6 @@ pub enum PartField {
 impl From<Option<Source>> for PartField {
     fn from(source: Option<Source>) -> Self {
         Self::Source(source)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Source {
-    Start,
-    End,
-    Shared,
-}
-
-impl Source {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Start => "startRange",
-            Self::End => "endRange",
-            Self::Shared => "shared",
-        }
     }
 }
 
