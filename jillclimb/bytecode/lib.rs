@@ -90,7 +90,12 @@ macro_rules! instructions {
     };
 }
 
+/// Compatibility version of the typed instruction set and cache metadata.
+/// Bump for incompatible changes, including changes in opcode semantics.
+pub const BYTECODE_VERSION: u32 = 1;
+
 const INSTRUCTION_BYTES: usize = 14;
+const FUNCTION_BYTES: usize = 26;
 const CONSTANT_BYTES: usize = 9;
 
 /// The two slice views must refer to the same exclusively owned, stable bytes.
@@ -128,8 +133,8 @@ impl<B: AsRef<[u8]>> Program<B> {
         self.image.source
     }
 
-    pub const fn text_units(&self) -> u32 {
-        self.image.units
+    pub const fn sections(&self) -> Sections {
+        self.image.sections
     }
 
     pub const fn verify_work(&self) -> usize {
@@ -163,6 +168,25 @@ impl<B: AsRef<[u8]>> Program<B> {
         Constant::decode(self.buffer.as_ref().get(slot)?)
     }
 
+    pub fn function(&self, id: FunctionId) -> Option<Function> {
+        let slot = self.image.function(id)?;
+        Function::decode(self.buffer.as_ref().get(slot)?)
+    }
+
+    /// The top-level body comes first, then one disjoint region per function.
+    pub fn bounds(&self, function: Option<FunctionId>) -> Option<Range<Target>> {
+        let (start, next) = match function {
+            None => (Target(0), 0),
+            Some(id) => (self.function(id)?.entry, id.0.checked_add(1)?),
+        };
+        let end = if next == self.sections().functions {
+            Target(self.layout().instructions)
+        } else {
+            self.function(FunctionId(next))?.entry
+        };
+        Some(start..end)
+    }
+
     pub fn instruction(&self, target: Target) -> Option<Instruction> {
         let slot = self.image.instruction(target)?;
         Instruction::decode(self.buffer.as_ref().get(slot)?)
@@ -190,9 +214,16 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn byte_len(self, source_bytes: usize, text_units: u32) -> Option<usize> {
-        Some(Image::new(source_bytes, self, text_units)?.bytes)
+    pub fn byte_len(self, source_bytes: usize, sections: Sections) -> Option<usize> {
+        Some(Image::new(source_bytes, self, sections)?.bytes)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Sections {
+    pub text_units: u32,
+    pub functions: u32,
+    pub module_entries: u32,
 }
 
 instructions! {
@@ -222,6 +253,19 @@ instructions! {
     22 => Construct { dst: Register, callee: Register, count: u32 },
     // Region ends immediately before target. Only guest throws enter a handler.
     23 => Handler { target: Target, dst: Register, scopes: u32 },
+    24 => Closure { dst: Register, function: FunctionId },
+    25 => Argument { dst: Register, index: u32 },
+    26 => Rest { dst: Register, start: u32 },
+    27 => This { dst: Register },
+    28 => NewTarget { dst: Register },
+    29 => ToPropertyKey { dst: Register, src: Register },
+    30 => SetPrototype { object: Register, value: Register },
+    31 => RegExp { dst: Register, pattern: ConstantId, flags: ConstantId },
+    32 => IteratorKey { dst: Register },
+    33 => RequireObject { src: Register },
+    34 => DeleteProperty { dst: Register, object: Register, key: Register; strict: bool },
+    35 => DeleteName { dst: Register, name: ConstantId },
+    36 => ToString { dst: Register, src: Register },
 }
 
 trait Selector: Sized {
@@ -243,7 +287,7 @@ impl Selector for bool {
     }
 }
 
-operators!(Declaration { Var = 0, Let = 1, Const = 2 });
+operators!(Declaration { Var = 0, Let = 1, Const = 2, FunctionName = 3 });
 operators!(UnaryOp {
     Plus = 0, Minus = 1, Not = 2, BitNot = 3, Void = 4, Typeof = 5,
     ToNumeric = 6, Increment = 7, Decrement = 8,
@@ -266,6 +310,88 @@ pub struct ConstantId(pub u32);
 /// An instruction ordinal, so a jump cannot enter an operand or data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Target(pub u32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FunctionId(pub u32);
+
+/// Static metadata. Captured environments and function objects belong to the realm.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Function {
+    pub kind: FunctionKind,
+    pub strict: bool,
+    pub entry: Target,
+    pub registers: u32,
+    pub length: u32,
+    pub name: Option<ConstantId>,
+    pub source_start: u32,
+    pub source_end: u32,
+}
+
+impl Function {
+    fn encode(self, slot: &mut [u8]) -> Option<()> {
+        let slot = slot.first_chunk_mut::<FUNCTION_BYTES>()?;
+        let (header, payload) = slot.split_first_chunk_mut::<2>()?;
+        let flags = u8::from(self.strict) | (u8::from(self.name.is_some()) << 1);
+        *header = [self.kind.encode(), flags];
+        let words = [
+            self.entry.0,
+            self.registers,
+            self.length,
+            self.name.map_or(0, |id| id.0),
+            self.source_start,
+            self.source_end,
+        ];
+        for (out, word) in payload.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *out = word.to_le_bytes();
+        }
+        Some(())
+    }
+
+    fn decode(slot: &[u8]) -> Option<Self> {
+        let (&[kind, flags], payload) = slot.split_first_chunk::<2>()?;
+        let ([entry, registers, length, name, start, end], []) = payload.as_chunks::<4>() else {
+            return None;
+        };
+        let name = match (flags, u32::from_le_bytes(*name)) {
+            (0 | 1, 0) => None,
+            (2 | 3, index) => Some(ConstantId(index)),
+            _ => return None,
+        };
+        Some(Self {
+            kind: FunctionKind::decode(kind)?,
+            strict: flags & 1 != 0,
+            entry: Target(u32::from_le_bytes(*entry)),
+            registers: u32::from_le_bytes(*registers),
+            length: u32::from_le_bytes(*length),
+            name,
+            source_start: u32::from_le_bytes(*start),
+            source_end: u32::from_le_bytes(*end),
+        })
+    }
+
+    fn valid_span(self, source: &[u8]) -> bool {
+        // Source was copied from a str. Only the two endpoints can split
+        // a UTF-8 sequence; scanning overlapping bodies would be quadratic.
+        let boundary = |pos: u32| {
+            let Ok(offset) = usize::try_from(pos) else {
+                return false;
+            };
+            offset == source.len()
+                || source
+                    .get(offset)
+                    .is_some_and(|byte| !matches!(byte, 0x80..=0xbf))
+        };
+        self.source_start <= self.source_end
+            && boundary(self.source_start)
+            && boundary(self.source_end)
+    }
+}
+
+operators!(FunctionKind {
+    Normal = 0, Method = 1, Arrow = 2, Async = 3, AsyncMethod = 4,
+    AsyncArrow = 5, Generator = 6, GeneratorMethod = 7, AsyncGenerator = 8,
+    AsyncGeneratorMethod = 9,
+});
 
 /// Range in the pool of decoded UTF-16 code units.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -322,6 +448,7 @@ pub struct Builder<B> {
     image: Image,
     buffer: B,
     options: CompileOptions,
+    functions: u32,
     units: u32,
     constants: u32,
     instructions: u32,
@@ -340,7 +467,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
     where
         H: CodeHost<BytecodeBuffer = B>,
     {
-        Self::with_text(host, budget, source, options, layout, 0).await
+        Self::with_sections(host, budget, source, options, layout, Sections::default()).await
     }
 
     pub async fn with_text<'a, H>(
@@ -354,11 +481,33 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
     where
         H: CodeHost<BytecodeBuffer = B>,
     {
+        let sections = Sections {
+            text_units: units,
+            ..Sections::default()
+        };
+        Self::with_sections(host, budget, source, options, layout, sections).await
+    }
+
+    pub async fn with_sections<'a, H>(
+        host: &H,
+        budget: &'a mut Budget,
+        source: &str,
+        options: CompileOptions,
+        layout: Layout,
+        sections: Sections,
+    ) -> Result<(Self, Reservation<'a>), Fault<H::Error>>
+    where
+        H: CodeHost<BytecodeBuffer = B>,
+    {
         budget.check(host)?;
-        if layout.registers == 0 || layout.instructions == 0 {
+        if layout.registers == 0 || sections.functions >= layout.instructions {
             return Err(Fault::InvalidState);
         }
-        let image = Image::new(source.len(), layout, units).ok_or(Fault::Overflow)?;
+        // TODO(anp) verify module declaration rows when linking is available.
+        if sections.module_entries != 0 {
+            return Err(Fault::Unsupported);
+        }
+        let image = Image::new(source.len(), layout, sections).ok_or(Fault::Overflow)?;
         budget.charge(host, Resource::BytecodeBytes, image.bytes)?;
         budget.charge(host, Resource::VerifyWork, image.work)?;
         let (mut buffer, mut budget) = budget
@@ -378,6 +527,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
             image,
             buffer,
             options,
+            functions: 0,
             units: 0,
             constants: 0,
             instructions: 0,
@@ -401,6 +551,14 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         let slot = self.image.constant(id)?;
         value.encode(self.buffer.as_mut().get_mut(slot)?)?;
         self.constants = self.constants.checked_add(1)?;
+        Some(id)
+    }
+
+    pub fn function(&mut self, value: Function) -> Option<FunctionId> {
+        let id = FunctionId(self.functions);
+        let slot = self.image.function(id)?;
+        value.encode(self.buffer.as_mut().get_mut(slot)?)?;
+        self.functions = self.functions.checked_add(1)?;
         Some(id)
     }
 
@@ -441,15 +599,76 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
     {
         budget.check(host)?;
         let layout = self.image.layout;
-        if self.units != self.image.units
+        if self.units != self.image.sections.text_units
+            || self.functions != self.image.sections.functions
             || self.constants != layout.constants
             || self.instructions != layout.instructions
         {
             return Err(Fault::InvalidState);
         }
-        let bytes = self.buffer.as_ref();
+        let mut image = self.image;
+        image.verify(host, budget, self.buffer.as_ref(), self.options)?;
+        Ok(Program {
+            image,
+            buffer: self.buffer,
+            options: self.options,
+        })
+    }
+}
+
+/// Checked section boundaries. The VM never reads pointers from the image.
+#[derive(Clone, Copy)]
+struct Image {
+    layout: Layout,
+    sections: Sections,
+    source: usize,
+    constants: usize,
+    functions: usize,
+    code: usize,
+    bytes: usize,
+    work: usize,
+}
+
+impl Image {
+    fn new(source: usize, layout: Layout, sections: Sections) -> Option<Self> {
+        let constants = usize::try_from(layout.constants).ok()?;
+        let instructions = usize::try_from(layout.instructions).ok()?;
+        let registers = usize::try_from(layout.registers).ok()?;
+        let functions = usize::try_from(sections.functions).ok()?;
+        let text_len = usize::try_from(sections.text_units).ok()?;
+        let pool_end = source.checked_add(text_len.checked_mul(2)?)?;
+        let constants_end = pool_end.checked_add(constants.checked_mul(CONSTANT_BYTES)?)?;
+        let code = constants_end.checked_add(functions.checked_mul(FUNCTION_BYTES)?)?;
+        let bytes = code.checked_add(instructions.checked_mul(INSTRUCTION_BYTES)?)?;
+        let work = registers
+            .checked_add(functions)?
+            .checked_add(text_len)?
+            .checked_add(constants)?
+            .checked_add(instructions)?;
+        Some(Self {
+            layout,
+            source,
+            sections,
+            constants: pool_end,
+            functions: constants_end,
+            code,
+            bytes,
+            work,
+        })
+    }
+
+    fn verify<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        bytes: &[u8],
+        options: CompileOptions,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
         let constants = bytes
-            .get(self.image.constants..self.image.code)
+            .get(self.constants..self.functions)
             .ok_or(Fault::Capacity)?;
         let (constants, []) = constants.as_chunks::<CONSTANT_BYTES>() else {
             return Err(Fault::InvalidState);
@@ -457,77 +676,55 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         for slot in constants {
             budget.check(host)?;
             if let Constant::String(text) = Constant::decode(slot).ok_or(Fault::InvalidState)? {
-                self.image.text(text).ok_or(Fault::InvalidState)?;
+                self.text(text).ok_or(Fault::InvalidState)?;
             }
         }
-        let code = bytes
-            .get(self.image.code..self.image.bytes)
-            .ok_or(Fault::Capacity)?;
+        let code = bytes.get(self.code..self.bytes).ok_or(Fault::Capacity)?;
         let (code, []) = code.as_chunks::<INSTRUCTION_BYTES>() else {
             return Err(Fault::InvalidState);
         };
+
+        let functions = bytes
+            .get(self.functions..self.code)
+            .ok_or(Fault::Capacity)?;
+        let (functions, []) = functions.as_chunks::<FUNCTION_BYTES>() else {
+            return Err(Fault::InvalidState);
+        };
+        let source = bytes.get(..self.source).ok_or(Fault::Capacity)?;
         let mut verifier = Verifier {
-            layout,
+            layout: self.layout,
             constants,
             code,
+            functions: self.sections.functions,
+            region: 0..0,
+            strict: options.strict || options.goal == Goal::Module,
             prologue: true,
         };
-        let mut slots = code.iter().enumerate();
-        while let Some((index, slot)) = slots.next() {
+        let mut registers = self.layout.registers;
+        for slot in functions {
             budget.check(host)?;
-            let instruction = Instruction::decode(slot).ok_or(Fault::InvalidState)?;
-            if !verifier.valid(instruction, index, slots.len() == 0) {
+            let function = Function::decode(slot).ok_or(Fault::InvalidState)?;
+            if !function.valid_span(source)
+                || function.registers == 0
+                || function.name.is_some_and(|id| !verifier.name(id))
+                || ((options.strict || options.goal == Goal::Module) && !function.strict)
+            {
                 return Err(Fault::InvalidState);
             }
+            let work = usize::try_from(function.registers).map_err(|_| Fault::Overflow)?;
+            budget.charge(host, Resource::VerifyWork, work)?;
+            self.work = self.work.checked_add(work).ok_or(Fault::Overflow)?;
+            verifier.region(host, budget, function.entry.0, registers)?;
+            verifier.strict = function.strict;
+            registers = function.registers;
         }
-        budget.check(host)?;
-        Ok(Program {
-            image: self.image,
-            buffer: self.buffer,
-            options: self.options,
-        })
-    }
-}
-
-/// Checked section boundaries. The backing bytes contain only the source,
-/// constants and instructions. The VM never reads pointers from them.
-struct Image {
-    layout: Layout,
-    source: usize,
-    units: u32,
-    constants: usize,
-    code: usize,
-    bytes: usize,
-    work: usize,
-}
-
-impl Image {
-    fn new(source: usize, layout: Layout, units: u32) -> Option<Self> {
-        let constants = usize::try_from(layout.constants).ok()?;
-        let instructions = usize::try_from(layout.instructions).ok()?;
-        let registers = usize::try_from(layout.registers).ok()?;
-        let text_len = usize::try_from(units).ok()?;
-        let pool_end = source.checked_add(text_len.checked_mul(2)?)?;
-        let code = pool_end.checked_add(constants.checked_mul(CONSTANT_BYTES)?)?;
-        let bytes = code.checked_add(instructions.checked_mul(INSTRUCTION_BYTES)?)?;
-        let work = registers
-            .checked_add(text_len)?
-            .checked_add(constants)?
-            .checked_add(instructions)?;
-        Some(Self {
-            layout,
-            source,
-            units,
-            constants: pool_end,
-            code,
-            bytes,
-            work,
-        })
+        verifier.region(host, budget, self.layout.instructions, registers)?;
+        budget.check(host)
     }
 
     fn text(&self, text: Text) -> Option<Range<usize>> {
         let end = text.start.checked_add(text.len)?;
-        if end > self.units {
+        if end > self.sections.text_units {
             return None;
         }
         let offset = |pos| {
@@ -546,6 +743,15 @@ impl Image {
         Some(start..start.checked_add(CONSTANT_BYTES)?)
     }
 
+    fn function(&self, id: FunctionId) -> Option<Range<usize>> {
+        if id.0 >= self.sections.functions {
+            return None;
+        }
+        let offset = usize::try_from(id.0).ok()?.checked_mul(FUNCTION_BYTES)?;
+        let start = self.functions.checked_add(offset)?;
+        Some(start..start.checked_add(FUNCTION_BYTES)?)
+    }
+
     fn instruction(&self, target: Target) -> Option<Range<usize>> {
         if target.0 >= self.layout.instructions {
             return None;
@@ -562,11 +768,47 @@ struct Verifier<'a> {
     layout: Layout,
     constants: &'a [[u8; CONSTANT_BYTES]],
     code: &'a [[u8; INSTRUCTION_BYTES]],
+    functions: u32,
+    region: Range<u32>,
+    strict: bool,
     prologue: bool,
 }
 
 impl Verifier<'_> {
-    fn valid(&mut self, instruction: Instruction, index: usize, last: bool) -> bool {
+    /// Strictly increasing entries partition all instructions, including
+    /// unreachable code. Each partition has an independent register file.
+    fn region<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        end: u32,
+        registers: u32,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let start = self.region.end;
+        if start >= end || end > self.layout.instructions {
+            return Err(Fault::InvalidState);
+        }
+        self.region = start..end;
+        self.layout.registers = registers;
+        self.prologue = true;
+        for index in start..end {
+            budget.check(host)?;
+            let slot = self
+                .code
+                .get(usize::try_from(index).map_err(|_| Fault::Overflow)?)
+                .ok_or(Fault::InvalidState)?;
+            let instruction = Instruction::decode(slot).ok_or(Fault::InvalidState)?;
+            if !self.valid(instruction, index, index.checked_add(1) == Some(end)) {
+                return Err(Fault::InvalidState);
+            }
+        }
+        Ok(())
+    }
+
+    fn valid(&mut self, instruction: Instruction, index: u32, last: bool) -> bool {
         if last
             && !matches!(
                 instruction,
@@ -587,17 +829,37 @@ impl Verifier<'_> {
             Instruction::LoadConstant { dst, constant } => {
                 register(dst) && constant.0 < self.layout.constants
             }
-            Instruction::Unary { dst, src, .. } | Instruction::Move { dst, src } => {
-                register(dst) && register(src)
-            }
+            Instruction::Unary { dst, src, .. }
+            | Instruction::ToString { dst, src }
+            | Instruction::Move { dst, src }
+            | Instruction::ToPropertyKey { dst, src } => register(dst) && register(src),
             Instruction::Binary {
                 dst, left, right, ..
             } => register(dst) && register(left) && register(right),
-            Instruction::Return { src } | Instruction::Throw { src } => register(src),
-            Instruction::NewObject { dst } | Instruction::NewArray { dst } => register(dst),
-            Instruction::GetProperty { dst, object, key } => {
-                register(dst) && register(object) && register(key)
+            Instruction::RequireObject { src }
+            | Instruction::Return { src }
+            | Instruction::Throw { src } => register(src),
+            Instruction::NewObject { dst }
+            | Instruction::NewArray { dst }
+            | Instruction::IteratorKey { dst }
+            | Instruction::This { dst } => register(dst),
+            Instruction::Closure { dst, function } => register(dst) && function.0 < self.functions,
+            Instruction::RegExp {
+                dst,
+                pattern,
+                flags,
+            } => register(dst) && self.name(pattern) && self.name(flags),
+            Instruction::SetPrototype { object, value } => register(object) && register(value),
+            Instruction::Argument { dst, .. }
+            | Instruction::Rest { dst, .. }
+            | Instruction::NewTarget { dst } => self.region.start != 0 && register(dst),
+            Instruction::DeleteName { dst, name } => {
+                !self.strict && register(dst) && self.name(name)
             }
+            Instruction::GetProperty { dst, object, key }
+            | Instruction::DeleteProperty {
+                dst, object, key, ..
+            } => register(dst) && register(object) && register(key),
             Instruction::SetProperty {
                 object, key, value, ..
             }
@@ -620,8 +882,10 @@ impl Verifier<'_> {
             } => {
                 register(dst)
                     && self.branch(target)
-                    && usize::try_from(target.0).is_ok_and(|end| index < end)
-                    && usize::try_from(scopes).is_ok_and(|depth| depth <= index)
+                    && index < target.0
+                    && index
+                        .checked_sub(self.region.start)
+                        .is_some_and(|depth| scopes <= depth)
             }
             Instruction::Jump { target } => self.branch(target),
             Instruction::Branch { test, target, .. } => register(test) && self.branch(target),
@@ -648,6 +912,9 @@ impl Verifier<'_> {
     }
 
     fn branch(&self, target: Target) -> bool {
+        if !self.region.contains(&target.0) {
+            return false;
+        }
         let Ok(i) = usize::try_from(target.0) else {
             return false;
         };

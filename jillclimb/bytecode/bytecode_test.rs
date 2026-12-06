@@ -8,7 +8,8 @@ use std::task::{Context, Poll, Waker};
 
 use bytecode::{
     BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Declaration,
-    Instruction, Layout, Register, Target, Text, UnaryOp,
+    Function, FunctionId, FunctionKind, Instruction, Layout, Register, Sections, Target, Text,
+    UnaryOp,
 };
 use policy::{Budget, Fault, Host, Policy, Resource};
 
@@ -205,7 +206,10 @@ fn text_pool() {
             })
             .is_none()
     );
-    assert_eq!(Some(program.byte_len()), layout.byte_len(source.len(), 2));
+    assert_eq!(
+        Some(program.byte_len()),
+        layout.byte_len(source.len(), program.sections())
+    );
     for (index, instruction) in (0..).zip(instructions) {
         assert_eq!(program.instruction(Target(index)), Some(instruction));
     }
@@ -315,6 +319,137 @@ fn call_windows() {
         let result = code.finish(&Storage, &mut guard);
         if valid {
             assert_eq!(result.unwrap().instruction(Target(0)), Some(instruction));
+        } else {
+            assert!(matches!(result, Err(Fault::InvalidState)));
+        }
+    }
+}
+
+/// A function can use more registers than its caller. Its code, targets and
+/// UTF-8 source span must all stay within independently verified bounds.
+#[test]
+fn function_regions() {
+    let source = "é=>é";
+    let options = CompileOptions::default();
+    let layout = Layout {
+        registers: 1,
+        constants: 0,
+        instructions: 4,
+    };
+    let sections = Sections {
+        functions: 1,
+        ..Sections::default()
+    };
+    let function = Function {
+        kind: FunctionKind::Arrow,
+        strict: false,
+        entry: Target(2),
+        registers: 2,
+        length: 1,
+        name: None,
+        source_start: 0,
+        source_end: 6,
+    };
+    let ret = Instruction::Return { src: Register(0) };
+    let arg = Instruction::Argument {
+        dst: Register(1),
+        index: 0,
+    };
+    let jump = |index| Instruction::Jump {
+        target: Target(index),
+    };
+    for (descriptor, exit, body, valid) in [
+        (function, ret, arg, true),
+        (function, jump(2), arg, false),
+        (function, ret, jump(1), false),
+        (
+            function,
+            Instruction::NewObject { dst: Register(0) },
+            arg,
+            false,
+        ),
+        (
+            Function {
+                entry: Target(0),
+                ..function
+            },
+            ret,
+            arg,
+            false,
+        ),
+        (
+            Function {
+                entry: Target(4),
+                ..function
+            },
+            ret,
+            arg,
+            false,
+        ),
+        (
+            Function {
+                source_start: 1,
+                ..function
+            },
+            ret,
+            arg,
+            false,
+        ),
+        (
+            Function {
+                source_end: 7,
+                ..function
+            },
+            ret,
+            arg,
+            false,
+        ),
+        (
+            Function {
+                name: Some(ConstantId(u32::MAX)),
+                ..function
+            },
+            ret,
+            arg,
+            false,
+        ),
+        (
+            Function {
+                registers: 1,
+                ..function
+            },
+            ret,
+            arg,
+            false,
+        ),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let (mut code, mut guard) = ready(Builder::with_sections(
+            &Storage,
+            &mut budget,
+            source,
+            options,
+            layout,
+            sections,
+        ))
+        .unwrap();
+        let id = code.function(descriptor).unwrap();
+        code.emit(Instruction::Closure {
+            dst: Register(0),
+            function: id,
+        })
+        .unwrap();
+        code.emit(exit).unwrap();
+        code.emit(body).unwrap();
+        code.emit(Instruction::Return { src: Register(1) }).unwrap();
+        let result = code.finish(&Storage, &mut guard);
+        if valid {
+            let program = result.unwrap();
+            assert_eq!(id, FunctionId(0));
+            assert_eq!(program.function(id), Some(function));
+            assert_eq!(program.bounds(None), Some(Target(0)..Target(2)));
+            assert_eq!(program.bounds(Some(id)), Some(Target(2)..Target(4)));
+            assert_eq!(program.verify_work(), guard.used(Resource::VerifyWork));
         } else {
             assert!(matches!(result, Err(Fault::InvalidState)));
         }
