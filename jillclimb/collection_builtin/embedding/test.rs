@@ -357,3 +357,65 @@ fn set_record_order() {
     ",
     );
 }
+
+/// Integer-indexed entry reads take a fresh view after the first getter.
+/// Invalid indices hide inherited properties and negative zero is kept.
+#[test]
+fn typed_entries() {
+    check_intercepted(
+        "
+        let short=new Uint8Array([5]), pair=new Uint16Array([400,500]);
+        let child=Object.create(pair);
+        Object.setPrototypeOf(short,{ 1: 99 });
+        Object.defineProperty(child,'0',{get(){pair[1]=65535;return 9}});
+        let floats=new Float64Array([NaN,-0]);
+        let ints=new BigInt64Array([1n,-2n]);
+        let m=new Map([short,pair,child,floats,ints]);
+        let o=Object.fromEntries([ints,short]);
+        m.has(5) && m.get(5)===undefined && m.get(400)===500
+            && m.get(9)===65535 && Object.is(m.get(NaN),-0)
+            && m.get(1n)===-2n && o[1]===-2n && Object.hasOwn(o,5)
+    ",
+    );
+}
+
+/// Proxy callbacks can construct nested collections on a small native
+/// stack. Guest handlers cannot intercept the configured frame limit.
+#[test]
+fn nested_proxy_entries() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = "
+                let count=0;
+                let entry=new Proxy({}, {get(t,k) {
+                    if(k==='0') return 'x';
+                    count++;
+                    try {return count===80 ? 1 : 1+new Map([entry]).get('x')}
+                    catch(e){return 0}
+                }});
+                try {new Map([entry]).get('x')} catch(e){0}
+            ";
+            let defaults = Policy::default();
+            let program = run(compile(
+                &Local,
+                source,
+                CompileOptions::default(),
+                &defaults,
+            ))
+            .unwrap();
+            for mut policy in [defaults, Policy::permissive()] {
+                let realm = Realm::new(&Local, &policy);
+                assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(80.0));
+                policy.set(Resource::Frames, Limit::Finite(25));
+                let realm = Realm::new(&Local, &policy);
+                assert!(matches!(
+                    run(realm.execute(&program)),
+                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+                ));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
