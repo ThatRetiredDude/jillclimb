@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/heap_sequence:__pkg__",
     ],
     deps = [
+        "//jillclimb/async_record",
         "//jillclimb/buffers",
         "//jillclimb/collator_style",
         "//jillclimb/collection",

@@ -7,29 +7,34 @@ use core::pin::pin;
 use activation_site::{Site, YieldSource, site};
 use bigint_store::{BigIntHost, BigInts};
 use bytecode::{FunctionId, Instruction, Target};
-use cursor::Cursor;
+use cursor::{AsyncBody, Cursor};
 use environment::{EnvironmentHost, Environments, ScopeKind};
-use heap::{GeneratorState, Heap, HeapHost, ObjectKind};
+use heap::{Heap, HeapHost, ObjectKind};
+use jobs::{JobHost, Jobs};
+use parked_owner::Role;
 use policy::{Budget, Fault};
 use programs::{CodeId, ProgramHost, Programs};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use suspension::{Saved, SuspensionHost, Suspensions};
 use value::{ObjectId, Value};
-use vm_call::Activation;
+use vm_call::{Activation, Native};
+
+pub use parked_owner::Coverage;
 
 pub struct Links<'a, H>
 where
-    H: HeapHost + ProgramHost + EnvironmentHost + BigIntHost,
+    H: HeapHost + ProgramHost + EnvironmentHost + BigIntHost + JobHost,
 {
     pub heap: &'a Heap<H>,
     pub programs: &'a Programs<H>,
     pub environments: &'a Environments<H>,
     pub integers: &'a BigInts<H>,
+    pub jobs: &'a Jobs<H>,
 }
 
 impl<H> Links<'_, H>
 where
-    H: HeapHost + ProgramHost + EnvironmentHost + BigIntHost + SuspensionHost<Activation>,
+    H: HeapHost + ProgramHost + EnvironmentHost + BigIntHost + JobHost + SuspensionHost<Activation>,
 {
     pub fn write<W>(
         &self,
@@ -40,14 +45,40 @@ where
         W: Writer,
     {
         frames.write_snapshot(out, |out, saved| {
-            let Activation::Guest(cursor) = saved.context else {
-                return Err(Fault::Unsupported.into());
-            };
-            if cursor.async_body.is_some() {
-                return Err(Fault::Unsupported.into());
+            let role = Role::derive(
+                self.heap,
+                self.programs,
+                self.jobs,
+                saved.owner,
+                &saved.context,
+                saved.registers.len(),
+            )?;
+            match role {
+                Role::Generator => out.u8(0)?,
+                Role::AsyncGenerator => out.u8(1)?,
+                Role::Function => out.u8(2)?,
+                Role::Executing(owner) => {
+                    out.u8(3)?;
+                    out.u32(owner.index())?;
+                }
+                Role::Draining(owner) => {
+                    if !saved.arguments.is_empty() {
+                        return Err(Fault::InvalidState.into());
+                    }
+                    out.u8(4)?;
+                    return out.u32(owner.index());
+                }
+                Role::Array => {
+                    let Activation::Native(native) = &saved.context else {
+                        return Err(Fault::InvalidState.into());
+                    };
+                    out.u8(5)?;
+                    return array_await::write(out, native);
+                }
             }
-            self.sync_site(saved.owner, cursor, saved.registers.len())?;
-            out.u8(0)?;
+            let Activation::Guest(cursor) = saved.context else {
+                return Err(Fault::InvalidState.into());
+            };
             out.u32(cursor.pc.0)?;
             out.u32(cursor.callee.ok_or(Fault::InvalidState)?.index())?;
             out.u32(cursor.base.index())?;
@@ -71,10 +102,22 @@ where
             budget,
             input,
             async |meter, input, owner, registers| {
-                let cursor = self.read_cursor(input, owner)?;
-                self.sync_site(owner, cursor, registers)?;
-                pin!(self.check_scopes(host, meter, input, cursor)).await?;
-                Ok(Activation::Guest(cursor))
+                let (role, context) = self.read_context(input, owner)?;
+                if Role::derive(
+                    self.heap,
+                    self.programs,
+                    self.jobs,
+                    owner,
+                    &context,
+                    registers,
+                )? != role
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+                if let Activation::Guest(cursor) = context {
+                    pin!(self.check_scopes(host, meter, input, cursor)).await?;
+                }
+                Ok(context)
             },
             |input, earlier, saved| self.check_values(input, earlier, saved),
         ))
@@ -85,17 +128,57 @@ where
         }
     }
 
-    fn read_cursor<R>(
+    fn read_context<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
         owner: ObjectId,
-    ) -> Result<Cursor, SnapshotError<H::Error, R::Error>>
+    ) -> Result<(Role, Activation), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
-        if input.u8()? != 0 {
-            return Err(SnapshotError::Invalid);
-        }
+        let (role, generator, async_body) = match input.u8()? {
+            0 => (Role::Generator, Some(owner), None),
+            1 => (Role::AsyncGenerator, Some(owner), None),
+            2 => {
+                let ObjectKind::Await {
+                    output: Some(callbacks),
+                    ..
+                } = self
+                    .heap
+                    .object_at(owner.index())?
+                    .ok_or(SnapshotError::Invalid)?
+                else {
+                    return Err(SnapshotError::Invalid);
+                };
+                (
+                    Role::Function,
+                    None,
+                    Some(AsyncBody {
+                        promise: None,
+                        callbacks,
+                    }),
+                )
+            }
+            3 => {
+                let id = ObjectId::new(input.u32()?);
+                (Role::Executing(id), Some(id), None)
+            }
+            4 => {
+                let id = ObjectId::new(input.u32()?);
+                return Ok((
+                    Role::Draining(id),
+                    Activation::Native(Native::awaiting_return(
+                        self.heap.await_realm(owner).map_err(SnapshotError::link)?,
+                        id,
+                    )),
+                ));
+            }
+            5 => {
+                let native = array_await::read(input, self.heap, self.programs)?;
+                return Ok((Role::Array, Activation::Native(native)));
+            }
+            _ => return Err(SnapshotError::Invalid),
+        };
         let pc = Target(input.u32()?);
         let callee = ObjectId::new(input.u32()?);
         // The callable is the sole source of both code identities. A parked
@@ -106,45 +189,20 @@ where
         else {
             return Err(SnapshotError::Invalid);
         };
-        Ok(Cursor {
+        let cursor = Cursor {
             pc,
             callee: Some(callee),
             code: Some(CodeId(program)),
             function: Some(FunctionId(function)),
-            generator: Some(owner),
+            generator,
+            async_body,
             base: self.environments.environment(input.u32()?)?,
             current: self.environments.environment(input.u32()?)?,
             variable_scope: self.environments.environment(input.u32()?)?,
             depth: input.u32()?,
             ..Cursor::script()
-        })
-    }
-
-    fn sync_site(
-        &self,
-        owner: ObjectId,
-        cursor: Cursor,
-        registers: usize,
-    ) -> Result<Site, Fault<H::Error>> {
-        let ObjectKind::Generator(state) = self.heap.kind(owner)? else {
-            return Err(Fault::InvalidState);
         };
-        let callee = cursor.callee.ok_or(Fault::InvalidState)?;
-        // The callable allocates its generator before returning to the
-        // caller. Its public prototype and eventual resumer can be foreign.
-        if cursor.generator != Some(owner)
-            || cursor.resumer.is_some()
-            || cursor.destination.is_some()
-            || callee.index() >= owner.index()
-            || self.heap.realm_of(callee)? != self.heap.realm_of(owner)?
-        {
-            return Err(Fault::InvalidState);
-        }
-        let here = site(self.heap, self.programs, cursor, registers)?;
-        if here.sync_state() != Some(state) {
-            return Err(Fault::InvalidState);
-        }
-        Ok(here)
+        Ok((role, Activation::Guest(cursor)))
     }
 
     async fn check_scopes<R>(
@@ -175,11 +233,14 @@ where
             .function(FunctionId(function))
             .ok_or(SnapshotError::Invalid)?;
         let scopes = self.environments;
-        let ScopeKind::Function(binding) = scopes.kind(cursor.base)? else {
-            return Err(SnapshotError::Invalid);
+        let base = scopes.kind(cursor.base)?;
+        let matches = if meta.kind.is_arrow() {
+            matches!(base, ScopeKind::Lexical)
+        } else {
+            matches!(base, ScopeKind::Function(binding)
+                if binding.callee == Some(callee) && binding.new_target.is_none())
         };
-        if binding.callee != Some(callee)
-            || binding.new_target.is_some()
+        if !matches
             || scopes
                 .outer(cursor.base)?
                 .ok_or(SnapshotError::Invalid)?
@@ -237,17 +298,48 @@ where
     where
         R: Reader,
     {
-        let Activation::Guest(cursor) = saved.context else {
-            return Err(SnapshotError::Invalid);
-        };
+        let origin = parked_owner::origin(self.heap, &saved.context)?;
         for index in 0..earlier.len() {
             input.work(1)?;
-            if let Activation::Guest(other) = earlier.entry(index)?.context
-                && other.base == cursor.base
+            let prior = earlier.entry(index)?;
+            if parked_owner::generator(&prior.context) == Some(origin)
+                || matches!((&prior.context, &saved.context),
+                    (Activation::Guest(a), Activation::Guest(b)) if a.base == b.base)
             {
                 return Err(SnapshotError::Invalid);
             }
         }
+        for &value in saved.arguments {
+            input.work(1)?;
+            // Original arguments predate their owner. Registers can point
+            // forward, including to the generator itself or a yielded closure.
+            if !heap::predates(value, origin) {
+                return Err(SnapshotError::Invalid);
+            }
+            self.guest(value)?;
+        }
+        let cursor = match &saved.context {
+            Activation::Guest(cursor) => *cursor,
+            Activation::Native(native) => {
+                if native.draining().is_some() {
+                    if !saved.arguments.is_empty() {
+                        return Err(SnapshotError::Invalid);
+                    }
+                } else {
+                    let output = array_await::check(
+                        self.heap,
+                        saved.owner,
+                        native,
+                        saved.arguments,
+                        |value| self.guest(value),
+                    )?;
+                    if saved.context.callbacks() != Some(output) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
+                return Ok(());
+            }
+        };
         if let Site::Yield {
             src: YieldSource::IteratorResult(src),
             ..
@@ -258,27 +350,6 @@ where
                 return Err(SnapshotError::Invalid);
             };
             self.heap.kind(id)?;
-        }
-        for &value in saved.arguments {
-            input.work(1)?;
-            // Original arguments predate their owner. Registers can point
-            // forward, including to the generator itself or a yielded closure.
-            let precedes = match value {
-                Value::Object(id) => id.index() < saved.owner.index(),
-                Value::Symbol(id) => id.index() < saved.owner.index(),
-                Value::String(id) => {
-                    id.index() < saved.owner.index() || string_unit::get(id).is_some()
-                }
-                Value::Undefined
-                | Value::Null
-                | Value::Boolean(_)
-                | Value::Number(_)
-                | Value::BigInt(_) => true,
-            };
-            if !precedes {
-                return Err(SnapshotError::Invalid);
-            }
-            self.guest(value)?;
         }
         let code = self
             .programs
@@ -308,13 +379,4 @@ where
         }
         self.heap.check_value(value)
     }
-}
-
-/// Each parked object owns one frame. Counting these during heap validation
-/// and rejecting duplicate owners also detects missing frames at zero usage.
-pub const fn parked(kind: ObjectKind) -> bool {
-    matches!(
-        kind,
-        ObjectKind::Generator(GeneratorState::SuspendedStart | GeneratorState::SuspendedYield)
-    )
 }

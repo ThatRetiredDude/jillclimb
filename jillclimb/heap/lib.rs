@@ -1599,6 +1599,55 @@ impl<H: HeapHost> Heap<H> {
         Ok(self.object(id)?.kind)
     }
 
+    /// Internal await identities never pass the ordinary object checks.
+    /// Their creating realm can differ from that of the source promise.
+    pub fn await_realm(&self, handler: ObjectId) -> Result<RealmId, Fault<H::Error>> {
+        let object = self.raw_object(handler)?;
+        if !matches!(object.kind, ObjectKind::Await { .. }) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(object.realm)
+    }
+
+    /// Identify an original intrinsic capability issued in heap order.
+    /// Later thenable adoption pairs cannot own a suspended operation.
+    pub fn original_pair(
+        &self,
+        callbacks: jobs::Callbacks,
+    ) -> Result<jobs::Resolver, Fault<H::Error>> {
+        let ObjectKind::PromiseFunction(jobs::Function::Resolve(pair)) =
+            self.kind(callbacks.resolve)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        if pair.promise().index() >= callbacks.resolve.index()
+            || callbacks.resolve.index() >= callbacks.reject.index()
+            || jobs::Promise::new(pair.promise()).1 != pair
+            || self.kind(callbacks.reject)?
+                != ObjectKind::PromiseFunction(jobs::Function::Reject(pair))
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(pair)
+    }
+
+    /// Use the result itself to reject duplicate owners during restore.
+    /// Distinct callback identities alone do not guarantee exclusivity.
+    pub fn reserve_result(
+        &mut self,
+        callbacks: jobs::Callbacks,
+    ) -> Result<ObjectId, Fault<H::Error>> {
+        let pair = self.original_pair(callbacks)?;
+        let id = pair.promise();
+        let ObjectKind::Promise(promise) = &mut self.object_mut(id)?.kind else {
+            return Err(Fault::InvalidState);
+        };
+        if !promise.reserve_result(pair) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(id)
+    }
+
     /// All transfers refer directly to the original list, including a
     /// transfer of a stack that was itself created by `move`.
     pub fn disposable_stack(
@@ -3204,6 +3253,20 @@ impl<H: HeapHost> Heap<H> {
                 }
             };
             if let Entry::Object(Object {
+                kind:
+                    ObjectKind::Await {
+                        output: Some(callbacks),
+                        ..
+                    },
+                ..
+            }) = entry
+            {
+                // Only earlier slots are visible. Job restore reopens the
+                // result after checking every possible request owner.
+                self.reserve_result(callbacks)
+                    .map_err(SnapshotError::link)?;
+            }
+            if let Entry::Object(Object {
                 kind: ObjectKind::DisposableStack(Stack::Moved(root)),
                 ..
             }) = entry
@@ -4106,6 +4169,8 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Collection(_)
             | ObjectKind::CollectionIterator(_)
             | ObjectKind::Generator(_)
+            | ObjectKind::AsyncGenerator(_)
+            | ObjectKind::Await { .. }
             | ObjectKind::PromiseFunction(_)
             | ObjectKind::ArrayBuffer(_)
             | ObjectKind::TypedArray { .. }
@@ -4143,9 +4208,7 @@ impl<H: HeapHost> Heap<H> {
             }
             ObjectKind::HostFunction(Some(_))
             | ObjectKind::HtmlDda(Some(_))
-            | ObjectKind::ModuleNamespace { .. }
-            | ObjectKind::AsyncGenerator(_)
-            | ObjectKind::Await { .. } => {
+            | ObjectKind::ModuleNamespace { .. } => {
                 return Err(SnapshotError::Invalid);
             }
         }
@@ -6431,5 +6494,21 @@ pub fn index_units(mut index: usize, units: &mut [u16; 20]) -> Option<&[u16]> {
         if index == 0 {
             return units.get(start..);
         }
+    }
+}
+
+/// Chronology of an already validated guest value in the append-only heap.
+/// Immediate string units and references to the separate integer store do
+/// not carry a heap allocation index.
+pub fn predates(value: Value, owner: ObjectId) -> bool {
+    match value {
+        Value::Object(id) => id.index() < owner.index(),
+        Value::Symbol(id) => id.index() < owner.index(),
+        Value::String(id) => id.index() < owner.index() || string_unit::get(id).is_some(),
+        Value::Undefined
+        | Value::Null
+        | Value::Boolean(_)
+        | Value::Number(_)
+        | Value::BigInt(_) => true,
     }
 }

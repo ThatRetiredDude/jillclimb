@@ -1,4 +1,4 @@
-//! Resume suspended generators through both public snapshot encodings.
+//! Resume suspended functions and generators through both public snapshot encodings.
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
@@ -26,6 +26,26 @@ impl Stream {
             matches!(window, [Atom::U32(id),Atom::U64(_),Atom::U64(_),Atom::U8(0)] if *id==owner.index())
         }).unwrap()
     }
+    fn frames(&self, kind: u8) -> Vec<usize> {
+        self.atoms
+            .windows(10)
+            .enumerate()
+            .filter_map(|(i, window)| {
+                let [
+                    Atom::U32(_),
+                    Atom::U64(_),
+                    Atom::U64(_),
+                    Atom::U8(tag),
+                    fields @ ..,
+                ] = window
+                else {
+                    return None;
+                };
+                (*tag == kind && fields.iter().all(|a| matches!(a, Atom::U32(_)))).then_some(i)
+            })
+            .collect()
+    }
+
     fn slots(&self, at: usize) -> Vec<usize> {
         let (Atom::U64(args), Atom::U64(regs)) = (self.atoms[at + 1], self.atoms[at + 2]) else {
             panic!("expected a parked window")
@@ -60,6 +80,12 @@ impl SnapshotReader for Stream {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Check<'a> {
+    Script(&'a str),
+    Jobs,
+}
+
 fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
     let program = run(compile(
         &Local,
@@ -73,42 +99,69 @@ fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
 }
 
 fn replay(init: &str, checks: &[&str]) {
+    let steps: Vec<_> = checks.iter().map(|s| Check::Script(s)).collect();
+    replay_steps(init, &steps);
+}
+
+fn replay_steps(init: &str, checks: &[Check<'_>]) {
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let live = Realm::new(&Local, &policy);
             assert_eq!(execute(&live, init), Value::Boolean(true));
-            for &source in checks {
-                let mut out = Output::new(encoding);
-                let checkpoint = live.snapshot(&mut out).unwrap();
-                let restored = run(Realm::restore(
-                    &Local,
-                    &policy,
-                    &checkpoint,
-                    &mut out.input(),
-                ))
-                .unwrap();
-                let mut copy = Output::new(encoding);
-                let again = restored.snapshot(&mut copy).unwrap();
-                assert_eq!(out.bytes(), copy.bytes());
-                for &resource in Resource::ALL {
-                    assert_eq!(
-                        checkpoint.budget().used(resource),
-                        again.budget().used(resource)
-                    );
-                }
-                for realm in [&live, &restored] {
-                    assert_eq!(execute(realm, source), Value::Boolean(true), "{source}");
-                }
-                let mut original = Output::new(encoding);
-                let mut actual = Output::new(encoding);
-                let first = live.snapshot(&mut original).unwrap();
-                let second = restored.snapshot(&mut actual).unwrap();
-                assert_eq!(original.bytes(), actual.bytes());
-                for &resource in Resource::ALL {
-                    assert_eq!(
-                        first.budget().used(resource),
-                        second.budget().used(resource)
-                    );
+            for &check in checks {
+                let mut count = 0;
+                loop {
+                    let mut out = Output::new(encoding);
+                    let checkpoint = live.snapshot(&mut out).unwrap();
+                    let restored = run(Realm::restore(
+                        &Local,
+                        &policy,
+                        &checkpoint,
+                        &mut out.input(),
+                    ))
+                    .unwrap();
+                    let mut copy = Output::new(encoding);
+                    let again = restored.snapshot(&mut copy).unwrap();
+                    assert_eq!(out.bytes(), copy.bytes());
+                    for &resource in Resource::ALL {
+                        assert_eq!(
+                            checkpoint.budget().used(resource),
+                            again.budget().used(resource)
+                        );
+                    }
+                    let more = match check {
+                        Check::Script(source) => {
+                            for realm in [&live, &restored] {
+                                assert_eq!(
+                                    execute(realm, source),
+                                    Value::Boolean(true),
+                                    "{source}"
+                                );
+                            }
+                            false
+                        }
+                        Check::Jobs => {
+                            let ready = run(live.run_next_job()).unwrap();
+                            assert_eq!(run(restored.run_next_job()).unwrap(), ready);
+                            ready
+                        }
+                    };
+                    let mut original = Output::new(encoding);
+                    let mut actual = Output::new(encoding);
+                    let first = live.snapshot(&mut original).unwrap();
+                    let second = restored.snapshot(&mut actual).unwrap();
+                    assert_eq!(original.bytes(), actual.bytes());
+                    for &resource in Resource::ALL {
+                        assert_eq!(
+                            first.budget().used(resource),
+                            second.budget().used(resource)
+                        );
+                    }
+                    if !more {
+                        break;
+                    }
+                    count += 1;
+                    assert!(count < 64, "unexpected job loop");
                 }
             }
         }
@@ -900,6 +953,93 @@ fn argument_aliases_survive_restore() {
              d.args[1]===c.args && d.read()===99999999999999999999n",
             "Object.defineProperty(c.args,'1',{ writable: true }); c.args[1]=false;
              a.read()===later && c.read()===a && d.args[1][1]===false",
+        ],
+    );
+}
+
+/// Neither the heap state nor the frame tag can turn an async generator
+/// into a synchronous one. The retained instruction fixes that role.
+#[test]
+fn forged_generator_role() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        execute(&realm, "let a=(async function*(){yield 42})();");
+        let mut stream = Stream::default();
+        let checkpoint = realm.snapshot(&mut stream).unwrap();
+        let frames = stream.frames(1);
+        assert_eq!(frames.len(), 1);
+        let slot = stream
+            .atoms
+            .windows(2)
+            .rposition(|w| w == [Atom::U8(41), Atom::U8(0)])
+            .unwrap();
+        for (brand, state, role) in [(40, 0, 0), (41, 0, 0), (41, 1, 1), (41, 2, 1), (41, 5, 1)] {
+            let mut bad = stream.clone();
+            bad.atoms[slot] = Atom::U8(brand);
+            bad.atoms[slot + 1] = Atom::U8(state);
+            bad.atoms[frames[0] + 3] = Atom::U8(role);
+            assert!(matches!(
+                run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+                Err(SnapshotError::Invalid)
+            ));
+        }
+        let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+        execute(
+            &restored,
+            "let result=0; a.next().then(v=>{result=v.value})",
+        );
+        assert!(run(restored.run_next_job()).unwrap());
+        assert!(run(restored.run_next_job()).unwrap());
+        assert!(!run(restored.run_next_job()).unwrap());
+        assert_eq!(execute(&restored, "result"), Value::Number(42.0));
+    }
+}
+
+/// Dormant async arrows may await their own result. Other operations
+/// sharing the same source must still resume independently, in order.
+#[test]
+fn await_aliases_and_dormant_self_reference() {
+    replay_steps(
+        "
+        let log='', gate=Promise.withResolvers();
+        const self=(async()=>{await 0; await self; log+='x'})();
+        const first=(async n=>{log+='a'; return n+await gate.promise})(3);
+        const second=(async()=>{try{return await gate.promise}finally{log+='b'}})();
+        first.then(n=>log+=n); second.then(n=>log+=n);
+        log==='a'",
+        &[
+            Check::Jobs,
+            Check::Script("gate.resolve(4); log==='a'"),
+            Check::Jobs,
+            Check::Script("log==='ab74'"),
+        ],
+    );
+}
+
+/// Waiting next, return and throw requests preserve order and object
+/// identity across every idle cut, including return after completion.
+#[test]
+fn executing_and_draining_requests() {
+    replay_steps(
+        "
+        let gate=Promise.withResolvers(), item={}, got='', closed=0;
+        async function* make(n=4) {
+            try { n+=await gate.promise; yield n; }
+            finally { closed++; }
+        }
+        let a=make(), alias=a;
+        a.next().then(x=>{if(!x.done && x.value===7) got+='n'});
+        alias.return(item).then(x=>{if(x.done && x.value===item) got+='r'});
+        a.throw(item).catch(x=>{if(x===item) got+='t'});
+        a.next().then(x=>{if(x.done && x.value===undefined) got+='d'});
+        closed===0",
+        &[
+            Check::Script("gate.resolve(3); a===alias && got===''"),
+            Check::Jobs,
+            Check::Script("got==='nrtd' && closed===1"),
+            Check::Script("a.return(42).then(x=>{if(x.done&&x.value===42) got+='z'}); true"),
+            Check::Jobs,
+            Check::Script("got==='nrtdz' && closed===1"),
         ],
     );
 }

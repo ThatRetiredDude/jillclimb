@@ -4,12 +4,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use heap::{Heap, HeapHost, ObjectKind};
+use await_pair::Handlers;
+use heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};
 use jobs::{
     Callback, Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Restore,
     Settlement,
 };
-use policy::{Budget, Host};
+use policy::{Budget, Fault, Host};
 use promise_elements::{Element, Kind, Link};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{BigIntId, ObjectId, RealmId, Value};
@@ -137,7 +138,14 @@ where
     let slot_count = heap.slot_count()?;
     for slot in 0..slot_count {
         out.work(1)?;
-        let Some(ObjectKind::Promise(promise)) = heap.object_at(slot)? else {
+        let kind = heap.object_at(slot)?;
+        if let Some(ObjectKind::AsyncGenerator(
+            AsyncGenerator::Executing(requests) | AsyncGenerator::Draining(requests),
+        )) = kind
+        {
+            requests.write_snapshot(out, jobs, ObjectId::new(slot))?;
+        }
+        let Some(ObjectKind::Promise(promise)) = kind else {
             continue;
         };
         if !promise.valid_idle(ObjectId::new(slot), slot_count) {
@@ -191,6 +199,7 @@ where
             let id = ObjectId::new(slot);
             let kind = heap.object_at(slot)?;
             if let Some(ObjectKind::Promise(mut promise)) = kind {
+                let reserved = jobs.open_result(&mut promise);
                 if promise.result().is_none() && promise.handled() {
                     let count = input.u32()?;
                     let min_bytes = usize::try_from(count)
@@ -199,8 +208,10 @@ where
                         .ok_or(SnapshotError::Invalid)?;
                     input.require_remaining(min_bytes)?;
                     for _ in 0..count {
-                        jobs.reaction(&mut promise, read_reactions(input, heap)?, None)?;
+                        jobs.reaction(&mut promise, read_reactions(input, heap, id)?, None)?;
                     }
+                    heap.set_kind(id, ObjectKind::Promise(promise))?;
+                } else if reserved {
                     heap.set_kind(id, ObjectKind::Promise(promise))?;
                 }
                 if !promise.valid_idle(id, slot_count) {
@@ -209,8 +220,13 @@ where
                 if let Some(Settlement::Fulfilled(value) | Settlement::Rejected(value)) =
                     promise.result()
                 {
-                    check_value(heap, value, &valid_bigint)?;
+                    check_value(heap, value, &valid_bigint).map_err(SnapshotError::link)?;
                 }
+            } else if let Some(ObjectKind::AsyncGenerator(
+                state @ (AsyncGenerator::Executing(_) | AsyncGenerator::Draining(_)),
+            )) = kind
+            {
+                read_requests(input, heap, jobs, id, state, &valid_bigint)?;
             } else if let Some(ObjectKind::PromiseFunction(function)) = kind {
                 match function {
                     Function::Resolve(resolver) | Function::Reject(resolver) => {
@@ -224,7 +240,7 @@ where
                             return Err(SnapshotError::Invalid);
                         }
                         if let Some(Ok(value) | Err(value)) = e.result {
-                            check_value(heap, value, &valid_bigint)?;
+                            check_value(heap, value, &valid_bigint).map_err(SnapshotError::link)?;
                         }
                     }
                     Function::RejectElement(primary) => chains.pair(heap, id, primary)?,
@@ -236,7 +252,7 @@ where
                         require_callable(heap, callback)?;
                     }
                     Function::Thunk(Settlement::Fulfilled(value) | Settlement::Rejected(value)) => {
-                        check_value(heap, value, &valid_bigint)?;
+                        check_value(heap, value, &valid_bigint).map_err(SnapshotError::link)?;
                     }
                     Function::Executor { id: owner, capture } => {
                         if id != owner {
@@ -248,6 +264,10 @@ where
                         }
                     }
                 }
+            } else if matches!(kind, Some(ObjectKind::Await { linked: false, .. })) {
+                // The source predates both handlers. Its dormant or ready
+                // reaction must have activated the pair before this slot.
+                return Err(SnapshotError::Invalid);
             }
         }
         if chains.found != chains.linked || chains.required_pairs != chains.pairs {
@@ -256,6 +276,40 @@ where
         Ok(())
     })
     .await
+}
+
+fn read_requests<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    heap: &mut Heap<H>,
+    jobs: &mut Restore<'_, H>,
+    id: ObjectId,
+    state: AsyncGenerator,
+    valid_bigint: &impl Fn(BigIntId) -> bool,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost + JobHost,
+    R: Reader,
+{
+    // Every request creates a fresh capability after receiving its
+    // argument. A later request cannot precede an earlier result.
+    let mut previous = id;
+    let requests = jobs.read_requests(input, id, |value, callbacks| {
+        let result = heap.reserve_result(callbacks)?;
+        if previous.index() >= result.index() || !heap::predates(value, result) {
+            return Err(Fault::InvalidState);
+        }
+        previous = callbacks.reject;
+        check_value(heap, value, valid_bigint)
+    })?;
+    let state = match state {
+        AsyncGenerator::Executing(_) => AsyncGenerator::Executing(requests),
+        AsyncGenerator::Draining(_) => AsyncGenerator::Draining(requests),
+        AsyncGenerator::SuspendedStart
+        | AsyncGenerator::SuspendedYield
+        | AsyncGenerator::Completed => return Err(SnapshotError::Invalid),
+    };
+    heap.set_kind(id, ObjectKind::AsyncGenerator(state))?;
+    Ok(())
 }
 
 fn write_reactions<H, W>(
@@ -306,7 +360,7 @@ where
     match tag {
         0 => {
             let result = promise.result().ok_or(SnapshotError::Invalid)?;
-            let reactions = read_reactions(input, heap)?;
+            let reactions = read_reactions(input, heap, id)?;
             let (handler, _) = reactions.selected(result);
             check_capture(input, heap, realm, id, handler)?;
             jobs.reaction(&mut promise, reactions, Some(realm))
@@ -348,19 +402,20 @@ where
 
 fn read_reactions<H, R>(
     input: &mut Decoder<'_, H, R>,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
+    source: ObjectId,
 ) -> Result<Reactions, SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost,
     R: Reader,
 {
     let fulfilled = if input.flag()? {
-        Some(read_callable(input, heap)?)
+        Some(ObjectId::new(input.u32()?))
     } else {
         None
     };
     let rejected = if input.flag()? {
-        Some(read_callable(input, heap)?)
+        Some(ObjectId::new(input.u32()?))
     } else {
         None
     };
@@ -372,16 +427,19 @@ where
     } else {
         None
     };
-    // Reactions without a result capability are internal resumptions.
-    // Both outcomes need a handler because neither can be forwarded.
-    if capability.is_none() && (fulfilled.is_none() || rejected.is_none()) {
-        return Err(SnapshotError::Invalid);
-    }
-    Ok(Reactions {
+    let reactions = Reactions {
         fulfilled,
         rejected,
         capability,
-    })
+    };
+    if capability.is_none() {
+        Handlers::link(heap, source, reactions).map_err(SnapshotError::link)?;
+    } else {
+        for id in [fulfilled, rejected].into_iter().flatten() {
+            require_callable(heap, id)?;
+        }
+    }
+    Ok(reactions)
 }
 
 fn read_callable<H, R>(
@@ -427,19 +485,19 @@ where
     Err(SnapshotError::Invalid)
 }
 
-fn check_value<H, C>(
+fn check_value<H>(
     heap: &Heap<H>,
     value: Value,
     valid_bigint: &impl Fn(BigIntId) -> bool,
-) -> Result<(), SnapshotError<H::Error, C>>
+) -> Result<(), Fault<H::Error>>
 where
     H: HeapHost,
 {
-    heap.check_value(value).map_err(SnapshotError::link)?;
+    heap.check_value(value)?;
     if let Value::BigInt(id) = value
         && !valid_bigint(id)
     {
-        return Err(SnapshotError::Invalid);
+        return Err(Fault::InvalidState);
     }
     Ok(())
 }

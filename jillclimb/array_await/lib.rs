@@ -9,7 +9,7 @@ use call::{BuiltinStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{ArrayMethod, Builtin, Intrinsic};
 use iterator_record::{Await, Record};
-use jobs::{Callbacks, Function, Promise};
+use jobs::Callbacks;
 use length::Length;
 use object_receiver::Receiver;
 use policy::{Fault, Host};
@@ -193,30 +193,18 @@ where
     let cap = next.capability();
     let parked = next.parked().ok_or(Fault::InvalidState)?;
     let Callbacks { resolve, reject } = cap.callbacks;
-    let (_, pair) = Promise::new(cap.promise);
     if callee.index() >= cap.promise.index()
-        || cap.promise.index() >= resolve.index()
-        || resolve.index() >= reject.index()
         || reject.index() >= owner.index()
         || heap.kind(callee)? != ObjectKind::Builtin(Builtin::Array(ArrayMethod::FromAsync))
         || !matches!(heap.kind(cap.promise)?, ObjectKind::Promise(_))
-        || heap.kind(resolve)? != ObjectKind::PromiseFunction(Function::Resolve(pair))
-        || heap.kind(reject)? != ObjectKind::PromiseFunction(Function::Reject(pair))
+        || heap.original_pair(cap.callbacks)?.promise() != cap.promise
     {
         return Err(Fault::InvalidState);
     }
     let mut earlier = |value, cutoff: ObjectId| {
-        let valid = match value {
-            Value::Object(id) => id.index() < cutoff.index() && id != resolve && id != reject,
-            Value::String(id) => id.index() < cutoff.index() || string_unit::get(id).is_some(),
-            Value::Symbol(id) => id.index() < cutoff.index(),
-            Value::Undefined
-            | Value::Null
-            | Value::Number(_)
-            | Value::Boolean(_)
-            | Value::BigInt(_) => true,
-        };
-        if !valid {
+        if !heap::predates(value, cutoff)
+            || matches!(value, Value::Object(id) if id == resolve || id == reject)
+        {
             return Err(Fault::InvalidState);
         }
         guest(value)

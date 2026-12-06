@@ -719,9 +719,8 @@ where
         }
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
-        ObjectKind::ModuleNamespace { .. }
-        | ObjectKind::AsyncGenerator(_)
-        | ObjectKind::Await { .. } => Err(Fault::Unsupported.into()),
+        ObjectKind::ModuleNamespace { .. } => Err(Fault::Unsupported.into()),
+        ObjectKind::AsyncGenerator(_) | ObjectKind::Await { .. } => async_record::write(out, kind),
     }
 }
 
@@ -856,6 +855,7 @@ where
         },
         36 => return CollectionId::read_snapshot(input).map(ObjectKind::Collection),
         37 => return CollectionIterator::read_snapshot(input).map(ObjectKind::CollectionIterator),
+        tag @ (41 | 42) => return async_record::read(input, tag),
         40 => ObjectKind::Generator(generator_state(input.u8()?).ok_or(SnapshotError::Invalid)?),
         _ => return Err(SnapshotError::Invalid),
     };

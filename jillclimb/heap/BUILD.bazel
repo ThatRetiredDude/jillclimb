@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/heap_sequence",
         "//jillclimb/heap_storage",
         "//jillclimb/intrinsic",
+        "//jillclimb/jobs",
         "//jillclimb/json",
         "//jillclimb/length",
         "//jillclimb/namespace",

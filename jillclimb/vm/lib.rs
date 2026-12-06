@@ -151,6 +151,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         environments.write_snapshot(&mut out)?;
         if !suspensions.is_empty() {
             activation_snapshot::Links {
+                jobs,
                 heap: heap.as_ref().ok_or(Fault::InvalidState)?,
                 programs,
                 environments,
@@ -943,6 +944,8 @@ impl<H: Runtime> State<H> {
                                 | ObjectKind::CollectionIterator(_)
                                 | ObjectKind::Proxy { .. }
                                 | ObjectKind::Generator(_)
+                                | ObjectKind::AsyncGenerator(_)
+                                | ObjectKind::Await { .. }
                                 | ObjectKind::Promise(_)
                                 | ObjectKind::PromiseFunction(_)
                                 | ObjectKind::RegExp { .. }
@@ -1057,7 +1060,7 @@ impl<H: Runtime> State<H> {
             )?;
             arguments::check_snapshot(input, heap, &self.environments, programs)?;
             template::check_snapshot(input, heap, programs)?;
-            let mut unclaimed = input.expected(Resource::Frames);
+            let mut owners = activation_snapshot::Coverage::new(input.expected(Resource::Frames));
             for index in 0..heap.slot_count()? {
                 input.work(1)?;
                 if heap.has_secondary()
@@ -1078,8 +1081,8 @@ impl<H: Runtime> State<H> {
                         .map_err(SnapshotError::link)?;
                 }
                 let kind = heap.object_at(index)?;
-                if kind.is_some_and(activation_snapshot::parked) {
-                    unclaimed = unclaimed.checked_sub(1).ok_or(SnapshotError::Invalid)?;
+                if let Some(kind) = kind {
+                    owners = owners.claim(kind).ok_or(SnapshotError::Invalid)?;
                 }
                 if let Some(ObjectKind::RegExp { source, flags, .. }) = kind {
                     pin!(regexp_snapshot::check(
@@ -1146,7 +1149,7 @@ impl<H: Runtime> State<H> {
                     }
                 }
             }
-            if unclaimed != 0 {
+            if !owners.complete() {
                 return Err(SnapshotError::Invalid);
             }
             heap.check_fields(input, |field, ordinal| {
@@ -1161,6 +1164,7 @@ impl<H: Runtime> State<H> {
         }
         if input.expected(Resource::Frames) != 0 {
             let links = activation_snapshot::Links {
+                jobs: &self.jobs,
                 heap: heap.ok_or(SnapshotError::Invalid)?,
                 programs,
                 environments: &self.environments,

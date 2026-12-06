@@ -261,23 +261,8 @@ where
             .jobs
             .first_request(owner, queue)?
             .ok_or(Fault::InvalidState)?;
-        if let Site::Await {
-            generator: true,
-            dst,
-        } = instruction
-        {
-            Ok((dst, None))
-        } else if let Site::Yield {
-            asynchronous: true,
-            dst,
-            returned,
-            ..
-        } = instruction
-            && matches!(request.completion, Resumption::Return(_))
-        {
-            Ok((dst, Some(returned)))
-        } else {
-            Err(Fault::InvalidState)
-        }
+        instruction
+            .generator_await(matches!(request.completion, Resumption::Return(_)))
+            .ok_or(Fault::InvalidState)
     }
 }
