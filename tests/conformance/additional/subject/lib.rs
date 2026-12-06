@@ -215,8 +215,14 @@ impl Session<'_> {
             service: WRITE,
         };
         self.outcome(run(self.realm.install(None, "print", binding)))?;
-        self.script(&format!("print = {PRINTER}(print, {streaming});"))?;
-        Ok(())
+        match self.script(&format!("print = {PRINTER}(print, {streaming});")) {
+            Ok(Observed::Object(_)) => Ok(()),
+            Ok(_) => Err(Error::Setup("missing print wrapper".into())),
+            Err(error @ (Error::Syntax(_) | Error::Throw(_, _))) => {
+                Err(Error::Setup(format!("print setup: {error}")))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn observe(&self, value: Value) -> Result<Observed, Error> {

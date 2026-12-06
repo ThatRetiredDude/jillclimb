@@ -291,3 +291,15 @@ fn reached_fixtures() {
         assert!(matches!(run.result, Err(Error::Setup(_))));
     }
 }
+
+/// A failure in a host-supplied helper must not impersonate a syntax
+/// error or a guest throw in the subsequent upstream script.
+#[test]
+fn failed_prelude() {
+    let engine = Subject::new().unwrap();
+    let run = engine.run(Grants::default(), |realm| {
+        realm.script("const print = 1;")?;
+        realm.install_streaming_print()
+    });
+    assert!(matches!(run.result, Err(Error::Setup(_))), "{run:?}");
+}
