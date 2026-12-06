@@ -354,6 +354,10 @@ intrinsics! {
     145 AsyncGeneratorFunctionPrototype => FunctionPrototype;
     146 AsyncGeneratorPrototype => AsyncIteratorPrototype;
     147 Atomics => ObjectPrototype;
+    148 DisposableStack => FunctionPrototype;
+    149 DisposableStackPrototype => ObjectPrototype;
+    150 AsyncDisposableStack => FunctionPrototype;
+    151 AsyncDisposableStackPrototype => ObjectPrototype;
 }
 
 symbols! {
@@ -1015,6 +1019,28 @@ builtins! {
             4011 Wait(4, "wait");
             4012 WaitAsync(4, "waitAsync");
             4013 Xor(3, "xor");
+        }
+    }
+    Disposable(DisposableMethod) {
+        Global {
+            4100 Constructor(0, "DisposableStack", DisposableStack, DisposableStackPrototype);
+            4110 AsyncConstructor(0, "AsyncDisposableStack", AsyncDisposableStack, AsyncDisposableStackPrototype);
+        }
+        DisposableStackPrototype {
+            4101 Adopt(2, "adopt");
+            4102 Defer(1, "defer");
+            4103 Dispose(0, "dispose");
+            4104 Disposed(0, get "disposed");
+            4105 Move(0, "move");
+            4106 Use(1, "use");
+        }
+        AsyncDisposableStackPrototype {
+            4111 AsyncAdopt(2, "adopt");
+            4112 AsyncDefer(1, "defer");
+            4113 DisposeAsync(0, "disposeAsync");
+            4114 AsyncDisposed(0, get "disposed");
+            4115 AsyncMove(0, "move");
+            4116 AsyncUse(1, "use");
         }
     }
     Collection(CollectionMethod) {

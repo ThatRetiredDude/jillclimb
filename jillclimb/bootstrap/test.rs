@@ -697,3 +697,76 @@ fn atomics_namespace() {
     };
     assert_eq!(heap.string(text).unwrap(), b"Atomics".map(u16::from));
 }
+
+/// Both stack prototypes expose their own disposal method by symbol and
+/// string with shared identity. Each disposed accessor has only a getter.
+#[test]
+fn disposable_stacks() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(initialize(&Local, &mut budget)).unwrap();
+    for (name, constructor, prototype, dispose, symbol) in [
+        (
+            "DisposableStack",
+            Intrinsic::DisposableStack,
+            Intrinsic::DisposableStackPrototype,
+            "dispose",
+            WellKnownSymbol::Dispose,
+        ),
+        (
+            "AsyncDisposableStack",
+            Intrinsic::AsyncDisposableStack,
+            Intrinsic::AsyncDisposableStackPrototype,
+            "disposeAsync",
+            WellKnownSymbol::AsyncDispose,
+        ),
+    ] {
+        let mut lookup = |root, key| own(&heap, &mut budget, root, key);
+        assert_eq!(
+            object(lookup(Intrinsic::Global, Key::String(name))),
+            heap.intrinsic(constructor).unwrap()
+        );
+        let link = lookup(constructor, Key::String("prototype"));
+        assert!(
+            !link.configurable
+                && matches!(
+                    link.kind,
+                    Kind::Data {
+                        writable: false,
+                        ..
+                    }
+                )
+        );
+        assert_eq!(object(link), heap.intrinsic(prototype).unwrap());
+        let alias = lookup(prototype, Key::Symbol(symbol));
+        assert!(alias.configurable && matches!(alias.kind, Kind::Data { writable: true, .. }));
+        assert_eq!(
+            object(alias),
+            object(lookup(prototype, Key::String(dispose)))
+        );
+        let accessor = lookup(prototype, Key::String("disposed"));
+        assert!(accessor.configurable && !accessor.enumerable);
+        assert!(matches!(
+            accessor.kind,
+            Kind::Accessor {
+                get: Some(_),
+                set: None
+            }
+        ));
+        let tag = lookup(prototype, Key::Symbol(WellKnownSymbol::ToStringTag));
+        assert!(tag.configurable && !tag.enumerable);
+        let Kind::Data {
+            value: Value::String(text),
+            writable: false,
+        } = tag.kind
+        else {
+            panic!("expected a read-only tag")
+        };
+        assert!(
+            heap.string(text)
+                .unwrap()
+                .iter()
+                .copied()
+                .eq(name.encode_utf16())
+        );
+    }
+}

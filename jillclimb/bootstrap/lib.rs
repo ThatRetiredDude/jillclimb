@@ -7,8 +7,8 @@ use core::f64::consts;
 use call::ErrorKind;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{
-    ArrayMethod, Builtin, CollectionMethod, DateMethod, FunctionMethod, Intrinsic, Key,
-    NumberMethod, Role, StringMethod, TypedArrayMethod, WellKnownSymbol,
+    ArrayMethod, Builtin, CollectionMethod, DateMethod, DisposableMethod, FunctionMethod,
+    Intrinsic, Key, NumberMethod, Role, StringMethod, TypedArrayMethod, WellKnownSymbol,
 };
 use policy::{Budget, Fault, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
@@ -25,6 +25,11 @@ const GLOBALS: &[(Intrinsic, &str)] = &[
 ];
 
 const TAGS: &[(Intrinsic, &str)] = &[
+    (Intrinsic::DisposableStackPrototype, "DisposableStack"),
+    (
+        Intrinsic::AsyncDisposableStackPrototype,
+        "AsyncDisposableStack",
+    ),
     (Intrinsic::Atomics, "Atomics"),
     (Intrinsic::Intl, "Intl"),
     (Intrinsic::Temporal, "Temporal"),
@@ -136,6 +141,16 @@ const ELEMENT_WIDTHS: &[(Intrinsic, Intrinsic, u8)] = &[
 ];
 
 const ALIASES: &[(Builtin, Intrinsic, Key)] = &[
+    (
+        Builtin::Disposable(DisposableMethod::Dispose),
+        Intrinsic::DisposableStackPrototype,
+        Key::Symbol(WellKnownSymbol::Dispose),
+    ),
+    (
+        Builtin::Disposable(DisposableMethod::DisposeAsync),
+        Intrinsic::AsyncDisposableStackPrototype,
+        Key::Symbol(WellKnownSymbol::AsyncDispose),
+    ),
     (
         Builtin::Collection(CollectionMethod::SetValues),
         Intrinsic::SetPrototype,
