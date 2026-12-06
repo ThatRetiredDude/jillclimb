@@ -532,6 +532,49 @@ fn missing_frame_at_zero_usage() {
     ));
 }
 
+/// A static method collision leaves the captured class binding uninitialized.
+/// A static field collision happens after binding and preserves the usable class.
+#[test]
+fn suspended_class_keys() {
+    replay(
+        "
+        const token = Symbol('');
+        function* make(state) {
+            try {
+                class Inner {
+                    [(state.read = () => Inner, token)] = class { static seen = this.name };
+                    static before = (state.trace += 'A');
+                    static [yield 'method']() {}
+                    static [yield 'field'] = (state.trace += 'B');
+                    [(state.trace += 'K', 'last')]() {}
+                    static { state.trace += 'C' }
+                }
+            } catch (e) { state.trace += e.name }
+        }
+        function collision(state) {
+            return { toString() { state.trace += 'P'; return 'prototype' } };
+        }
+        function uninitialized(state) {
+            try { state.read(); return false }
+            catch (e) { return e instanceof ReferenceError }
+        }
+        const early = {trace: ''}, late = {trace: ''};
+        const a = make(early), b = make(late);
+        a.next().value === 'method' && b.next().value === 'method'
+        ",
+        &[
+            "uninitialized(early) && uninitialized(late) &&
+             a.next(collision(early)).done && b.next('ok').value === 'field'",
+            "early.trace === 'PTypeError' && uninitialized(early) &&
+             uninitialized(late) && b.next(collision(late)).done",
+            "const Saved = late.read(), nested = new Saved()[token];
+             late.trace === 'PKABTypeError' && Saved.before === 'PKA' &&
+             Saved === late.read() && Saved.name === 'Inner' && uninitialized(early) &&
+             nested.seen === '[]' && nested.toString() === 'class { static seen = this.name }'",
+        ],
+    );
+}
+
 /// A derived generator method retains its home, private name and receiver
 /// when both a default parameter and a yielded closure refer to them.
 #[test]
