@@ -1,0 +1,359 @@
+//! Shared operations for grammar productions on the explicit parser stack.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::fmt;
+
+use lexer::{Goal, Lexer, Token};
+use syntax::{Id, Kind, Node, Span};
+
+/// One grammar step sees the existing forest and may append one root. The
+/// driver reserves space after the step, with no borrow of either host buffer.
+pub struct Reader<'s, 'n> {
+    pub context: Context,
+    cursor: &'n mut Cursor<'s>,
+    nodes: &'n mut [Node],
+    pending: Option<Node>,
+}
+
+impl<'s, 'n> Reader<'s, 'n> {
+    pub const fn new(context: Context, cursor: &'n mut Cursor<'s>, nodes: &'n mut [Node]) -> Self {
+        Self {
+            context,
+            cursor,
+            nodes,
+            pending: None,
+        }
+    }
+
+    pub const fn finish(self) -> Option<Node> {
+        self.pending
+    }
+
+    pub fn peek(&mut self) -> Result<Token<'s>, Error> {
+        self.cursor.peek().map(|next| next.token)
+    }
+
+    pub fn lookahead(&mut self) -> Result<Token<'s>, Error> {
+        let next = self.cursor.peek()?;
+        if let Some(after) = self.cursor.after {
+            return Ok(after.token);
+        }
+        let after = Lookahead::new(next.lexer)?;
+        self.cursor.after = Some(after);
+        Ok(after.token)
+    }
+
+    pub fn bump(&mut self) -> Result<Token<'s>, Error> {
+        self.scan(Goal::Div)
+    }
+
+    pub fn scan(&mut self, goal: Goal) -> Result<Token<'s>, Error> {
+        if let Some(next) = self.cursor.next.take() {
+            if goal == Goal::Div || !matches!(next.token.raw, "/" | "/=" | "}") {
+                self.cursor.lexer = next.lexer;
+                self.cursor.next = self.cursor.after.take();
+                return Ok(next.token);
+            }
+            self.cursor.after = None;
+        }
+        Ok(self.cursor.lexer.scan(goal)?)
+    }
+
+    pub fn eat(&mut self, raw: &str) -> Result<bool, Error> {
+        if self.peek()?.raw != raw {
+            return Ok(false);
+        }
+        self.bump()?;
+        Ok(true)
+    }
+
+    pub fn expect(&mut self, raw: &str) -> Result<Token<'s>, Error> {
+        let token = self.bump()?;
+        if token.raw == raw {
+            Ok(token)
+        } else {
+            Err(Error::Syntax(token.start))
+        }
+    }
+
+    /// Call only at the end of a production eligible for automatic insertion.
+    pub fn semicolon(&mut self) -> Result<(), Error> {
+        let next = self.peek()?;
+        if self.eat(";")? || next.newline || next.raw == "}" || next.kind == lexer::Kind::Eof {
+            Ok(())
+        } else {
+            Err(Error::Syntax(next.start))
+        }
+    }
+
+    pub const fn position(&self) -> usize {
+        self.cursor.lexer.position()
+    }
+
+    pub fn text(&self, span: Span) -> Result<&'s str, Error> {
+        span.text(self.cursor.source).ok_or(Error::InvalidState)
+    }
+
+    pub const fn source(&self) -> &'s str {
+        self.cursor.source
+    }
+
+    pub fn mark(&mut self) -> Result<Mark, Error> {
+        let count = self
+            .nodes
+            .len()
+            .checked_add(usize::from(self.pending.is_some()))
+            .ok_or(Error::Overflow)?;
+        Ok(Mark {
+            index: offset(count)?,
+            start: offset(self.peek()?.start)?,
+        })
+    }
+
+    pub fn last(&self) -> Result<Id, Error> {
+        let index = if self.pending.is_some() {
+            self.nodes.len()
+        } else {
+            self.nodes.len().checked_sub(1).ok_or(Error::InvalidState)?
+        };
+        Id::new(index).ok_or(Error::Overflow)
+    }
+
+    pub fn node(&self, id: Id) -> Result<Node, Error> {
+        if id.index() == self.nodes.len() {
+            return self.pending.ok_or(Error::InvalidState);
+        }
+        self.nodes
+            .get(id.index())
+            .copied()
+            .ok_or(Error::InvalidState)
+    }
+
+    fn node_mut(&mut self, id: Id) -> Result<&mut Node, Error> {
+        if id.index() == self.nodes.len() {
+            return self.pending.as_mut().ok_or(Error::InvalidState);
+        }
+        self.nodes.get_mut(id.index()).ok_or(Error::InvalidState)
+    }
+
+    pub fn set_kind(&mut self, id: Id, kind: Kind) -> Result<(), Error> {
+        self.node_mut(id)?.kind = kind;
+        Ok(())
+    }
+
+    pub fn trailing_comma(&mut self, id: Id) -> Result<(), Error> {
+        self.node_mut(id)?.trailing_comma = true;
+        Ok(())
+    }
+
+    pub fn leaf(&mut self, kind: Kind, token: Token<'_>) -> Result<Id, Error> {
+        let range = span(token)?;
+        self.append(Node {
+            kind,
+            span: range,
+            token: range,
+            strict: self.context.strict,
+            legacy: token.legacy,
+            subtree_start: offset(self.nodes.len())?,
+            ..Node::default()
+        })
+    }
+
+    /// The roots since the mark become children. Visit only immediate roots,
+    /// skipping their descendants, so each edge is linked once.
+    pub fn emit(&mut self, kind: Kind, mark: Mark, token: Span) -> Result<Id, Error> {
+        let mut end = self.nodes.len();
+        let parent = Id::new(end).ok_or(Error::Overflow)?;
+        let start = usize::try_from(mark.index).map_err(|_| Error::Overflow)?;
+        if start > end || self.pending.is_some() {
+            return Err(Error::InvalidState);
+        }
+        let mut first_child = None;
+        while end > start {
+            let index = end.checked_sub(1).ok_or(Error::InvalidState)?;
+            let child = self.nodes.get_mut(index).ok_or(Error::InvalidState)?;
+            end = usize::try_from(child.subtree_start).map_err(|_| Error::Overflow)?;
+            if end < start || end > index || child.parent.is_some() {
+                return Err(Error::InvalidState);
+            }
+            child.parent = Some(parent);
+            child.next = first_child;
+            first_child = Some(Id::new(index).ok_or(Error::Overflow)?);
+        }
+        let span = Span {
+            start: mark.start,
+            end: offset(self.position())?.max(mark.start),
+        };
+        self.append(Node {
+            kind,
+            span,
+            token,
+            first_child,
+            strict: self.context.strict,
+            subtree_start: mark.index,
+            ..Node::default()
+        })
+    }
+
+    fn append(&mut self, node: Node) -> Result<Id, Error> {
+        if self.pending.is_some() {
+            return Err(Error::InvalidState);
+        }
+        let id = Id::new(self.nodes.len()).ok_or(Error::Overflow)?;
+        self.pending = Some(node);
+        Ok(id)
+    }
+}
+
+/// Lookahead is shared across frames. Unwinding a deep production in
+/// front of a long token must not rescan the token at each level.
+pub struct Cursor<'s> {
+    source: &'s str,
+    lexer: Lexer<'s>,
+    next: Option<Lookahead<'s>>,
+    after: Option<Lookahead<'s>>,
+}
+
+impl<'s> Cursor<'s> {
+    pub const fn new(source: &'s str, module: bool) -> Self {
+        Self {
+            source,
+            lexer: Lexer::new(source, module),
+            next: None,
+            after: None,
+        }
+    }
+
+    fn peek(&mut self) -> Result<Lookahead<'s>, Error> {
+        if let Some(next) = self.next {
+            return Ok(next);
+        }
+        let next = Lookahead::new(self.lexer)?;
+        self.next = Some(next);
+        Ok(next)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Lookahead<'s> {
+    token: Token<'s>,
+    lexer: Lexer<'s>,
+}
+
+impl<'s> Lookahead<'s> {
+    fn new(mut lexer: Lexer<'s>) -> Result<Self, Error> {
+        Ok(Self {
+            token: lexer.scan(Goal::Div)?,
+            lexer,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    Next,
+    Call(Rule),
+    CallIn(Rule, Context),
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Rule {
+    Program,
+    Block,
+    Body,
+    Statement,
+    Item,
+    Expression { min: u8, allow_in: bool },
+    Object,
+    Array,
+    PropertyName,
+    BindingPattern,
+    Function(Form),
+    Class(Form),
+    Method(FunctionKind),
+    Parameters,
+    ModuleItem,
+    MemberStart { allow_call: bool },
+    MemberTail { start: Mark, allow_call: bool },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Form {
+    Declaration,
+    Expression,
+    Default,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Context {
+    pub strict: bool,
+    pub module: bool,
+    pub function: FunctionKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FunctionKind {
+    #[default]
+    None,
+    Normal,
+    Generator,
+    Async,
+    AsyncGenerator,
+    Arrow,
+    AsyncArrow,
+    StaticBlock,
+    Field,
+    Getter,
+    Setter,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Mark {
+    index: u32,
+    start: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Syntax(usize),
+    Unsupported,
+    Overflow,
+    InvalidState,
+}
+
+impl From<lexer::Error> for Error {
+    fn from(error: lexer::Error) -> Self {
+        match error {
+            lexer::Error::Syntax(offset) => Self::Syntax(offset),
+            lexer::Error::Unsupported(_) => Self::Unsupported,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(offset) => write!(f, "syntax error at byte {offset}"),
+            Self::Unsupported => f.write_str("unsupported syntax"),
+            Self::Overflow => f.write_str("syntax representation overflow"),
+            Self::InvalidState => f.write_str("invalid parser state"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+pub fn span(token: Token<'_>) -> Result<Span, Error> {
+    Ok(Span {
+        start: offset(token.start)?,
+        end: offset(token.end)?,
+    })
+}
+
+fn offset(index: usize) -> Result<u32, Error> {
+    u32::try_from(index).map_err(|_| Error::Overflow)
+}
