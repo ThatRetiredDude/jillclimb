@@ -77,3 +77,13 @@ fn parameter_temporal_dead_zone() {
     };
     assert_eq!(realm.error_kind(error).unwrap(), Some(ErrorKind::Reference));
 }
+
+/// A parameter with no body declaration stays visible through its
+/// original cell, including to closures constructed by later defaults.
+#[test]
+fn writes_reach_parameter_captures() {
+    for prefix in ["", "'use strict';"] {
+        let source = format!("{prefix} function f(a=1, b=()=>a) {{ a++; return b(); }} f()");
+        assert_eq!(value(&source), Value::Number(2.0));
+    }
+}
