@@ -1,0 +1,36 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "proxy_builtin",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/programs",
+        "//jillclimb/property",
+        "//jillclimb/value",
+        "//jillclimb/vm_forward",
+    ],
+)
+
+host_test(
+    name = "proxy_builtin_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":proxy_builtin",
+        "//conformance/host",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/programs",
+        "//jillclimb/property",
+        "//jillclimb/value",
+        "//jillclimb/vm_forward",
+    ],
+)
