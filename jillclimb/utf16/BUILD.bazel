@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "utf16",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+)
+
+host_test(
+    name = "utf16_test",
+    src = "test.rs",
+    deps = [":utf16"],
+)
