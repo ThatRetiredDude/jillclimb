@@ -21,8 +21,11 @@ use utf16::Writer;
 // digits and a signed i32 related year, fields take at most
 // 9+17+4+21+15+4+4+4+6+16 units plus a zone label.
 // Date separators, a connector and time separators take at most 8+5+5.
+// An appended second replaces two colons and four units of minute digits
+// with " (second: " and ")". This needs five more units. The missing
+// minute also leaves room for a trailing literal among the 21 parts.
 const MAX_PARTS: usize = 21;
-const MAX_UNITS: usize = 118
+const MAX_UNITS: usize = 123
     + if zone_label::WIDTH > 26 {
         zone_label::WIDTH
     } else {
@@ -343,6 +346,12 @@ impl Buffer {
             self.number(Part::Minute, c.minute, width)?;
             separator = ":";
         }
+        let appended = f.hour.is_some() && f.minute.is_none() && f.second.is_some();
+        if appended {
+            // Without a minute, a colon would mislabel the second.
+            self.period(c, f, settings.hour_cycle, connector)?;
+            separator = " (second: ";
+        }
         if let Some(width) = f.second {
             self.separator(separator)?;
             self.number(Part::Second, c.second, width)?;
@@ -364,6 +373,19 @@ impl Buffer {
                 }
             }
         }
+        if appended {
+            return self.separator(")");
+        }
+        self.period(c, f, settings.hour_cycle, connector)
+    }
+
+    fn period(
+        &mut self,
+        c: Components,
+        f: Fields,
+        cycle: HourCycle,
+        connector: &str,
+    ) -> fmt::Result {
         if let Some(period) = day_period(c, f) {
             self.separator(
                 if f.hour.is_none()
@@ -377,7 +399,7 @@ impl Buffer {
                 },
             )?;
             self.push(Part::Period, format_args!("{period}"))?;
-        } else if f.hour.is_some() && settings.hour_cycle.is_twelve_hour() {
+        } else if f.hour.is_some() && cycle.is_twelve_hour() {
             self.separator(" ")?;
             let period = if c.hour < 12 { "AM" } else { "PM" };
             self.push(Part::Period, format_args!("{period}"))?;

@@ -300,18 +300,19 @@ impl Fields {
             self.hour = Some(Digits::Two);
             self.day_period = None;
         }
-        // English single-field patterns use unpadded minutes and seconds.
-        // A clock with multiple fields pads both, including the mm:ss pattern.
-        let width = if self.hour.is_some() || (self.minute.is_some() && self.second.is_some()) {
-            Digits::Two
-        } else {
-            Digits::Numeric
-        };
+        // Adjacent clock fields are padded. A minute with fractional
+        // seconds needs the integer second in between.
         if self.minute.is_some() {
-            self.minute = Some(width);
-        }
-        if self.second.is_some() {
-            self.second = Some(width);
+            if self.second.is_some() || self.fraction.is_some() {
+                self.second = Some(Digits::Two);
+            }
+            self.minute = Some(if self.hour.is_some() || self.second.is_some() {
+                Digits::Two
+            } else {
+                Digits::Numeric
+            });
+        } else if self.second.is_some() {
+            self.second = Some(Digits::Numeric);
         }
         match calendar {
             Calendar::Gregory => {}

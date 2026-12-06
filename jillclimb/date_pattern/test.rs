@@ -148,7 +148,16 @@ fn all_component_subsets() {
                     literal = !literal;
                     joined.extend_from_slice(text);
                 }
-                assert!(literal);
+                // A labelled second without a following zone ends with
+                // its own closing parenthesis, after the final field.
+                if has(5) && !has(6) && has(7) && !has(10) {
+                    assert!(!literal);
+                    let (kind, text) = pattern.parts().last().unwrap().unwrap();
+                    assert_eq!(kind, "literal");
+                    assert_eq!(text, [u16::from(b')')]);
+                } else {
+                    assert!(literal);
+                }
                 assert_eq!(joined, pattern.units());
             }
         }

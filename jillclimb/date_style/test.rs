@@ -192,7 +192,11 @@ fn temporal_components() {
                 | (i32::from(fields.minute.is_some()) << 6)
                 | (i32::from(fields.second.is_some()) << 7)
                 | (i32::from(fields.fraction.is_some()) << 8);
-            let expected = if mask == 0 { 238 } else { mask };
+            let mut expected = if mask == 0 { 238 } else { mask };
+            if expected & 64 != 0 && expected & 256 != 0 {
+                // A minute followed by a fraction renders as mm:ss.SSS.
+                expected |= 128;
+            }
             assert_eq!(actual, expected & allowed);
             assert_eq!(fields.era.is_some(), era);
             assert!(fields.zone_name.is_none());
