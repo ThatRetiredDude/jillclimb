@@ -50,7 +50,7 @@ impl Arguments {
     {
         let list = pass.begin_cursor()?;
         let kind = match self.invocation {
-            Invocation::Function | Invocation::Method => CallKind::Call,
+            Invocation::Function | Invocation::Reference => CallKind::Call,
             Invocation::Construct => CallKind::Construct,
             Invocation::Eval { strict: true } => CallKind::StrictEval,
             Invocation::Eval { strict: false } => CallKind::Eval,
@@ -125,7 +125,7 @@ impl Arguments {
 enum Invocation {
     Function,
     Eval { strict: bool },
-    Method,
+    Reference,
     Construct,
 }
 
@@ -284,10 +284,7 @@ where
         Operation::Arguments(mut args) => {
             branch(pass, dst, args.guard.take())?;
             if args.count == 0 {
-                if matches!(
-                    args.invocation,
-                    Invocation::Function | Invocation::Eval { .. }
-                ) {
+                if matches!(args.invocation, Invocation::Function) {
                     pass.load(args.last, Constant::Undefined)?;
                 }
                 if args.tagged {
@@ -322,7 +319,7 @@ where
                     count,
                     strict,
                 },
-                Invocation::Function | Invocation::Method => Instruction::Call {
+                Invocation::Function | Invocation::Reference => Instruction::Call {
                     dst,
                     callee: dst,
                     count,
@@ -393,13 +390,14 @@ where
     let callee = pass.ungroup(first)?;
     let short = if callee == first { short } else { None };
     let reference = pass.node(callee)?;
+    let named = node.kind != Kind::New && reference.kind == Kind::Identifier;
     let (invocation, role, last) = if node.kind == Kind::New {
         (Invocation::Construct, Role::Value, dst)
     } else if property(pass, reference)? {
-        (Invocation::Method, Role::Receiver, pass.after(dst)?)
-    } else {
-        let mut invocation = Invocation::Function;
-        if node.kind == Kind::Call && reference.kind == Kind::Identifier {
+        (Invocation::Reference, Role::Receiver, pass.after(dst)?)
+    } else if named {
+        let mut invocation = Invocation::Reference;
+        if node.kind == Kind::Call {
             let token = pass.token(reference)?;
             pass.charge(token.len())?;
             if lexer::identifier_chars(token).eq("eval".chars()) {
@@ -410,6 +408,8 @@ where
             }
         }
         (invocation, Role::Value, pass.after(dst)?)
+    } else {
+        (Invocation::Function, Role::Value, pass.after(dst)?)
     };
     let args = Arguments {
         invocation,
@@ -420,6 +420,19 @@ where
         count: 0,
     };
     pass.push(dst, Step(Operation::Arguments(args)))?;
+    if named {
+        // Resolve once. A getter or @@unscopables hook can change the
+        // property or its visibility without changing this call's base.
+        pass.take(callee)?;
+        let name = pass.name(reference)?;
+        let reference = pass.resolve(name)?;
+        pass.emit(Instruction::GetResolved { dst, reference })?;
+        pass.emit(Instruction::WithBase {
+            dst: last,
+            reference,
+        })?;
+        return pass.end_reference(reference);
+    }
     pass.push(dst, Step(Operation::Suffix(callee, role, short)))
 }
 

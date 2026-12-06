@@ -88,6 +88,63 @@ fn optional_short_circuits() {
     }
 }
 
+/// All identifier calls capture their binding and receiver once. Nested
+/// arguments can then reuse the private pair before the outer call.
+#[test]
+fn identifier_receivers() {
+    let source = "(f)(g()); f?.(); f`x`; eval(...a); (0,f)(); new f();";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    let mut receivers = Vec::new();
+    for i in 0..code.layout().instructions {
+        if let Some(Instruction::ResolveName { dst: reference, .. }) = code.instruction(Target(i)) {
+            assert_eq!(reference, Cursor(0));
+            let Some(Instruction::GetResolved {
+                dst,
+                reference: read,
+            }) = code.instruction(Target(i + 1))
+            else {
+                panic!("missing callee");
+            };
+            assert_eq!(read, reference);
+            let receiver = Register(dst.0 + 1);
+            assert_eq!(
+                code.instruction(Target(i + 2)),
+                Some(Instruction::WithBase {
+                    dst: receiver,
+                    reference
+                })
+            );
+            receivers.push(receiver.0);
+        }
+    }
+    assert_eq!(receivers, [1, 3, 1, 1, 1]);
+}
+
+/// Ordinary lexical and global references pass undefined even after a
+/// method used the same register window. A global getter is called once.
+#[test]
+fn ordinary_identifier_base() {
+    let source = r#"
+        let n = 0;
+        let fn = function() { 'use strict'; return this; };
+        const o = { fn };
+        Object.defineProperty(globalThis, 'g', { get() { ++n; return fn; } });
+        o.fn() === o && (fn)() === undefined && g?.() === undefined && n === 1;
+    "#;
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for policy in [policy, Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Nested spreads keep disjoint lists. Ordinary and constructor calls
 /// preserve their own argument windows, including any prefix before a spread.
 #[test]
