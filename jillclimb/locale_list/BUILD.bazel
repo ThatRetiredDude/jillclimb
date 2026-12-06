@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "locale_list",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/call",
+        "//jillclimb/coerce",
+        "//jillclimb/heap",
+        "//jillclimb/language_tag",
+        "//jillclimb/length",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/to_object",
+        "//jillclimb/value",
+    ],
+)

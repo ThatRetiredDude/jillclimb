@@ -1,0 +1,405 @@
+//! Direct built-in calls on an isolated, fallible guest heap.
+
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::io;
+
+use call::{BuiltinStep, Call, ErrorKind};
+use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{IntlMethod, Intrinsic, WellKnownSymbol};
+use policy::{Budget, Fault, Host, Policy, Resource};
+use property::Descriptor;
+use value::{ObjectId, PropertyKey, Value};
+
+const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+const RANGE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Range);
+
+#[derive(Default)]
+struct Storage {
+    refuse: Cell<bool>,
+    cancel: Cell<bool>,
+}
+
+impl Host for Storage {
+    type Error = io::Error;
+
+    fn cancelled(&self) -> bool {
+        self.cancel.get()
+    }
+}
+
+impl HeapHost for Storage {
+    type HeapSlots = Vec<HeapSlot>;
+    type StringUnits = Vec<u16>;
+
+    async fn heap_slots(&self, count: usize) -> io::Result<Self::HeapSlots> {
+        Local.heap_slots(count).await.map_err(io::Error::other)
+    }
+
+    async fn string_units(&self, count: usize) -> io::Result<Self::StringUnits> {
+        if self.refuse.get() {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        Local.string_units(count).await.map_err(io::Error::other)
+    }
+}
+
+struct Fixture {
+    host: Storage,
+    budget: Budget,
+    heap: Heap<Storage>,
+}
+
+impl Fixture {
+    fn new(policy: &Policy) -> Self {
+        let host = Storage::default();
+        let mut budget = Budget::new(policy);
+        let mut heap = Heap::new();
+        let roots = [
+            Intrinsic::ObjectPrototype,
+            Intrinsic::ArrayPrototype,
+            Intrinsic::Segmenter,
+            Intrinsic::SegmenterPrototype,
+            Intrinsic::SegmentsPrototype,
+            Intrinsic::SegmentIteratorPrototype,
+        ];
+        let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + roots.len();
+        ready(heap.reserve(&host, &mut budget, slots, 0)).unwrap();
+        heap.initialize_roots(&host, &mut budget).unwrap();
+        for root in roots {
+            let id = heap
+                .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+                .unwrap();
+            heap.install_intrinsic(root, id).unwrap();
+        }
+        Self { host, budget, heap }
+    }
+
+    fn units(&mut self, units: &[u16]) -> Value {
+        ready(
+            self.heap
+                .reserve(&self.host, &mut self.budget, 1, units.len()),
+        )
+        .unwrap();
+        Value::String(
+            self.heap
+                .intern(&self.host, &mut self.budget, units)
+                .unwrap(),
+        )
+    }
+
+    fn text(&mut self, text: &str) -> Value {
+        self.units(&text.encode_utf16().collect::<Vec<_>>())
+    }
+
+    fn object(&mut self, fields: &[(&str, Value)]) -> Value {
+        let units = fields.iter().map(|(key, _)| key.len()).sum();
+        ready(
+            self.heap
+                .reserve(&self.host, &mut self.budget, 1 + fields.len() * 2, units),
+        )
+        .unwrap();
+        let id = self
+            .heap
+            .create_object(&self.host, &mut self.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        for &(name, value) in fields {
+            let key = self
+                .heap
+                .intern_str(&self.host, &mut self.budget, name)
+                .unwrap();
+            assert!(
+                self.heap
+                    .define(
+                        &self.host,
+                        &mut self.budget,
+                        id,
+                        PropertyKey::String(key),
+                        Descriptor::data(value).into()
+                    )
+                    .unwrap()
+            );
+        }
+        Value::Object(id)
+    }
+
+    fn get(&mut self, object: Value, name: &'static str) -> Value {
+        ready(locale_list::get(
+            &self.host,
+            &mut self.budget,
+            &mut self.heap,
+            id(object),
+            name,
+        ))
+        .unwrap()
+    }
+
+    fn construct(&mut self, args: &[Value]) -> BuiltinStep {
+        let target = self.heap.intrinsic(Intrinsic::Segmenter).unwrap();
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: Some(target),
+            args,
+        };
+        ready(intl_builtin::call(
+            &self.host,
+            &mut self.budget,
+            &mut self.heap,
+            IntlMethod::Segmenter,
+            call,
+        ))
+        .unwrap()
+    }
+
+    fn method(
+        &mut self,
+        method: IntlMethod,
+        receiver: Value,
+        args: &[Value],
+    ) -> Result<BuiltinStep, Fault<io::Error>> {
+        let call = Call {
+            receiver,
+            new_target: None,
+            args,
+        };
+        ready(intl_builtin::call(
+            &self.host,
+            &mut self.budget,
+            &mut self.heap,
+            method,
+            call,
+        ))
+    }
+
+    fn invoke(&mut self, method: IntlMethod, receiver: Value, args: &[Value]) -> Value {
+        result(self.method(method, receiver, args).unwrap())
+    }
+
+    fn normalize(&mut self, receiver: Value, form: Value) -> Result<BuiltinStep, Fault<io::Error>> {
+        let call = Call {
+            receiver,
+            new_target: None,
+            args: &[form],
+        };
+        ready(intl_builtin::normalize(
+            &self.host,
+            &mut self.budget,
+            &mut self.heap,
+            call,
+        ))
+    }
+}
+
+fn result(step: BuiltinStep) -> Value {
+    let BuiltinStep::Return(value) = step else {
+        panic!("{step:?}")
+    };
+    value
+}
+
+fn id(value: Value) -> ObjectId {
+    let Value::Object(id) = value else {
+        panic!("{value:?}")
+    };
+    id
+}
+
+/// NFC is the default. Lone surrogates survive normalization, and
+/// nullish receivers and invalid forms have distinct guest errors.
+#[test]
+fn normalize() {
+    let mut js = Fixture::new(&Policy::default());
+    let input = js.units(&[0xd800, 0x41, 0x30a, 0xdc00]);
+    let out = result(js.normalize(input, Value::Undefined).unwrap());
+    assert_eq!(out, js.units(&[0xd800, 0xc5, 0xdc00]));
+    let nfd = js.text("NFD");
+    assert_eq!(result(js.normalize(out, nfd).unwrap()), input);
+    let bad = js.text("nfC");
+    assert_eq!(js.normalize(input, bad).unwrap(), RANGE_ERROR);
+    assert_eq!(js.normalize(Value::Null, bad).unwrap(), TYPE_ERROR);
+    let number = result(
+        js.normalize(Value::Number(-1.25), Value::Undefined)
+            .unwrap(),
+    );
+    assert_eq!(number, js.text("-1.25"));
+}
+
+/// A refusal during expansion preserves the original string, releases
+/// staged storage and never replenishes work already spent.
+#[test]
+fn refused_normalization() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut js = Fixture::new(&policy);
+        let form = js.text("NFKD");
+        let input = js.units(&[0xfdfa; 64]);
+        let memory = js.budget.used(Resource::MemoryBytes);
+        let fuel = js.budget.used(Resource::Fuel);
+        js.host.refuse.set(true);
+        let Fault::Host(error) = js.normalize(input, form).unwrap_err() else {
+            panic!("host refusal")
+        };
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(memory, js.budget.used(Resource::MemoryBytes));
+        assert!(js.budget.used(Resource::Fuel) > fuel);
+        js.host.refuse.set(false);
+        let Value::String(out) = result(js.normalize(input, form).unwrap()) else {
+            panic!("string")
+        };
+        assert_eq!(js.heap.string(out).unwrap().len(), 64 * 18);
+        js.host.cancel.set(true);
+        assert!(matches!(js.normalize(input, form), Err(Fault::Cancelled)));
+    }
+}
+
+/// Validate the entire locale list, including inherited values. The matcher
+/// is read before granularity, and neither option accepts aliases.
+#[test]
+fn construction() {
+    let mut js = Fixture::new(&Policy::default());
+    let en = js.text("en");
+    let bad = js.text("bad_tag");
+    let list = js.object(&[("length", Value::Number(3.0)), ("0", en)]);
+    let proto = js.object(&[("2", bad)]);
+    assert!(
+        js.heap
+            .set_prototype(&js.host, &mut js.budget, id(list), Some(id(proto)))
+            .unwrap()
+    );
+    assert_eq!(js.construct(&[list, Value::Null]), RANGE_ERROR);
+    assert_eq!(js.construct(&[Value::Null]), TYPE_ERROR);
+    assert_eq!(js.construct(&[en, Value::Null]), TYPE_ERROR);
+    let options = js.object(&[("localeMatcher", Value::Boolean(false))]);
+    assert_eq!(js.construct(&[en, options]), RANGE_ERROR);
+    let cap = js.text("Word");
+    let options = js.object(&[("granularity", cap)]);
+    assert_eq!(js.construct(&[en, options]), RANGE_ERROR);
+    let missing = js.text("qaa-Latn-419-u-ca-gregory");
+    let s = result(js.construct(&[missing]));
+    let resolved = js.invoke(IntlMethod::ResolvedOptions, s, &[]);
+    assert_eq!(js.get(resolved, "locale"), en);
+    assert_eq!(js.get(resolved, "granularity"), js.text("grapheme"));
+    for method in [
+        IntlMethod::Segmenter,
+        IntlMethod::Segment,
+        IntlMethod::ResolvedOptions,
+        IntlMethod::Containing,
+        IntlMethod::Iterator,
+        IntlMethod::Next,
+    ] {
+        assert_eq!(js.method(method, Value::Null, &[bad]).unwrap(), TYPE_ERROR);
+    }
+}
+
+/// Containment includes the low surrogate of an astral character. Separate
+/// iterators and repeated containment calls produce distinct ordinary objects.
+#[test]
+fn grapheme_indices() {
+    let mut js = Fixture::new(&Policy::default());
+    let s = result(js.construct(&[]));
+    let text = js.text("𐐀\u{301}x");
+    let segments = js.invoke(IntlMethod::Segment, s, &[text]);
+    let first = js.invoke(IntlMethod::Containing, segments, &[Value::Number(1.9)]);
+    assert_eq!(js.get(first, "input"), text);
+    assert_eq!(js.get(first, "segment"), js.text("𐐀\u{301}"));
+    assert_eq!(js.get(first, "index"), Value::Number(0.0));
+    assert_eq!(js.get(first, "isWordLike"), Value::Undefined);
+    for index in [-1.0, 4.0, f64::INFINITY] {
+        assert_eq!(
+            js.invoke(IntlMethod::Containing, segments, &[Value::Number(index)]),
+            Value::Undefined
+        );
+    }
+    for index in [-0.5, f64::NAN] {
+        let duplicate = js.invoke(IntlMethod::Containing, segments, &[Value::Number(index)]);
+        assert_ne!(first, duplicate);
+        assert_eq!(js.get(duplicate, "index"), Value::Number(0.0));
+    }
+    let a = js.invoke(IntlMethod::Iterator, segments, &[]);
+    let b = js.invoke(IntlMethod::Iterator, segments, &[]);
+    for (iter, index) in [(a, 0.0), (a, 3.0), (b, 0.0)] {
+        let next = js.invoke(IntlMethod::Next, iter, &[]);
+        assert_eq!(js.get(next, "done"), Value::Boolean(false));
+        let value = js.get(next, "value");
+        assert_ne!(value, first);
+        assert_eq!(js.get(value, "index"), Value::Number(index));
+    }
+    let next = js.invoke(IntlMethod::Next, a, &[]);
+    assert_eq!(js.get(next, "done"), Value::Boolean(true));
+    assert_eq!(js.get(next, "value"), Value::Undefined);
+    assert_ne!(js.invoke(IntlMethod::Next, a, &[]), next);
+}
+
+/// A failed iterator result allocation leaves the boundary index intact,
+/// so retry produces the same word with its original input.
+#[test]
+fn refused_next() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut js = Fixture::new(&policy);
+        let word = js.text("word");
+        let options = js.object(&[("granularity", word)]);
+        let s = result(js.construct(&[Value::Undefined, options]));
+        let text = js.text(&format!("{}!", "a".repeat(512)));
+        let segments = js.invoke(IntlMethod::Segment, s, &[text]);
+        let it = js.invoke(IntlMethod::Iterator, segments, &[]);
+        let memory = js.budget.used(Resource::MemoryBytes);
+        js.host.refuse.set(true);
+        assert!(matches!(
+            js.method(IntlMethod::Next, it, &[]),
+            Err(Fault::Host(_))
+        ));
+        assert_eq!(memory, js.budget.used(Resource::MemoryBytes));
+        js.host.refuse.set(false);
+        for (index, word) in [(0.0, true), (512.0, false)] {
+            let next = js.invoke(IntlMethod::Next, it, &[]);
+            let value = js.get(next, "value");
+            assert_eq!(js.get(value, "index"), Value::Number(index));
+            assert_eq!(js.get(value, "input"), text);
+            assert_eq!(js.get(value, "isWordLike"), Value::Boolean(word));
+        }
+    }
+}
+
+/// Late fuel exhaustion during record construction is terminal. It cannot
+/// advance the iterator or publish a partly populated result.
+#[test]
+fn limited_result() {
+    let mut policy = Policy::permissive();
+    let mut boundary = None;
+    for shortfall in [None, Some(0), Some(1)] {
+        if let Some(delta) = shortfall {
+            policy.set(
+                Resource::Fuel,
+                policy::Limit::Finite(boundary.unwrap() - delta),
+            );
+        }
+        let mut js = Fixture::new(&policy);
+        let s = result(js.construct(&[]));
+        let text = js.text("ab");
+        let segments = js.invoke(IntlMethod::Segment, s, &[text]);
+        let it = js.invoke(IntlMethod::Iterator, segments, &[]);
+        let step = js.method(IntlMethod::Next, it, &[]);
+        match shortfall {
+            Some(1) => {
+                assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                assert!(matches!(
+                    js.heap.kind(id(it)).unwrap(),
+                    ObjectKind::SegmentIterator { index: 0, .. }
+                ));
+            }
+            _ => {
+                assert!(matches!(
+                    step.unwrap(),
+                    BuiltinStep::Return(Value::Object(_))
+                ));
+                boundary = Some(js.budget.used(Resource::Fuel));
+                assert!(matches!(
+                    js.heap.kind(id(it)).unwrap(),
+                    ObjectKind::SegmentIterator { index: 1, .. }
+                ));
+            }
+        }
+    }
+}
