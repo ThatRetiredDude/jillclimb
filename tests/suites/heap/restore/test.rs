@@ -7,7 +7,8 @@ use std::{io, thread};
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::Atom::{U8, U32, U64};
 use jillclimb_interpreter::{
-    Atom, CompileOptions, Policy, Realm, SnapshotError, SnapshotReader, Value, compile,
+    Atom, CompileOptions, Policy, Realm, SnapshotError, SnapshotReader, SnapshotRecordError, Value,
+    compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Input, Output};
 
@@ -249,6 +250,11 @@ fn accessor_and_iterator_fields() {
             if refused {
                 assert!(matches!(result, Err(SnapshotError::Codec(error))
                     if error.kind() == io::ErrorKind::Interrupted));
+            } else if skip == setter {
+                assert!(matches!(
+                    result,
+                    Err(SnapshotError::Record(SnapshotRecordError::Flag))
+                ));
             } else {
                 assert!(matches!(result, Err(SnapshotError::Invalid)));
             }

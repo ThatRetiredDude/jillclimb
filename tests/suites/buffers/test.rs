@@ -15,7 +15,9 @@ use std::task::{Context, Poll, Waker};
 use jillclimb_binary::ElementType;
 use jillclimb_buffers::{BufferHost, BufferId, BufferSlot, Buffers, Prepared};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Atom, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+};
 use jillclimb_typed_array::{Buffer, DataView, Transfer, TypedArray};
 
 const SLOT: usize = size_of::<BufferSlot<Storage<u8>>>();
@@ -622,10 +624,16 @@ fn malformed_snapshot_unwinds_every_block() {
         let mut data = tape.clone();
         data.0[field] = corrupt;
         let (mut input, mut live) = Decoder::new(&other, &mut data, &saved, &policy, 1).unwrap();
-        assert!(matches!(
-            finish(Buffers::read_snapshot(&other, &mut live, &mut input)),
-            Err(SnapshotError::Incomplete | SnapshotError::Invalid)
-        ));
+        let expected = match (field, corrupt) {
+            (1, Atom::U64(1000)) | (9, Atom::U64(3)) | (13, _) => SnapshotError::Incomplete,
+            (10, _) => SnapshotError::Record(SnapshotRecordError::Flag),
+            _ => SnapshotError::Invalid,
+        };
+        assert_eq!(
+            finish(Buffers::read_snapshot(&other, &mut live, &mut input)).err(),
+            Some(expected),
+            "field {field} replaced with {corrupt:?}"
+        );
         other.check(&live, 0);
         assert_eq!(live.used(Resource::Fuel), budget.used(Resource::Fuel));
     }
@@ -666,10 +674,12 @@ fn malformed_view() {
         let mut data = tape.clone();
         data.0[field] = corrupt;
         let (mut input, _) = Decoder::new(&host, &mut data, &saved, &policy, 1).unwrap();
-        assert_eq!(
-            TypedArray::read_snapshot(&mut input),
-            Err(SnapshotError::Invalid)
-        );
+        let expected = if field == 3 {
+            SnapshotError::Record(SnapshotRecordError::Flag)
+        } else {
+            SnapshotError::Invalid
+        };
+        assert_eq!(TypedArray::read_snapshot(&mut input), Err(expected));
     }
 }
 
@@ -754,7 +764,9 @@ fn forged_capacities_are_rejected_before_reservation() {
         let (mut input, mut live) = Decoder::new(&other, &mut data, &saved, &policy, 1).unwrap();
         assert!(matches!(
             finish(Buffers::read_snapshot(&other, &mut live, &mut input)),
-            Err(SnapshotError::Invalid)
+            Err(SnapshotError::Record(SnapshotRecordError::Usage(
+                Resource::MemoryBytes
+            )))
         ));
         other.check(&live, 0);
     }

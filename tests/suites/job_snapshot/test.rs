@@ -21,7 +21,9 @@ use jillclimb_jobs::{
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_promise_elements::{Element, Group, Kind, Link};
-use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+};
 use jillclimb_value::{ObjectId, RealmId, Value};
 
 const A: ObjectId = ObjectId::new(0);
@@ -430,13 +432,20 @@ fn malformed_snapshots() {
             let mut broken = tape.clone();
             assert_ne!(broken.0[slot], replacement);
             broken.0[slot] = replacement;
-            assert!(
-                matches!(
-                    Instance::restore(&host, broken, &checkpoint, &policy),
-                    Err(SnapshotError::Invalid)
-                ),
-                "invalid field {slot}"
-            );
+            let error = Instance::restore(&host, broken, &checkpoint, &policy)
+                .err()
+                .unwrap();
+            if (slot, replacement) == (17, Atom::U64(5)) {
+                assert!(matches!(
+                    error,
+                    SnapshotError::Record(SnapshotRecordError::Usage(Resource::MemoryBytes))
+                ));
+            } else {
+                assert!(
+                    matches!(error, SnapshotError::Invalid),
+                    "field {slot} got {error:?}"
+                );
+            }
         }
         for end in 0..tape.0.len() {
             let mut prefix = tape.clone();

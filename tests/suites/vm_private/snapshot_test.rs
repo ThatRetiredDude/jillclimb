@@ -5,7 +5,7 @@
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotReader, SnapshotWriter, Value, compile,
+    SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -75,18 +75,26 @@ fn invalid_links() {
             bad.write(if i == index { replacement } else { *atom })
                 .unwrap();
         }
-        assert!(
-            matches!(
-                run(Realm::restore(
-                    &Local,
-                    &policy,
-                    &checkpoint,
-                    &mut bad.input()
-                )),
-                Err(SnapshotError::Invalid)
-            ),
-            "record atom {index} replaced with {replacement:?}"
-        );
+        let error = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut bad.input(),
+        ))
+        .err()
+        .unwrap();
+        if index == field + 3 {
+            // A method expects an object ID where the field has a value tag.
+            assert!(matches!(
+                error,
+                SnapshotError::Record(SnapshotRecordError::FieldType)
+            ));
+        } else {
+            assert!(
+                matches!(error, SnapshotError::Invalid),
+                "record atom {index} replaced with {replacement:?}"
+            );
+        }
     }
     let copy = run(Realm::restore(
         &Local,

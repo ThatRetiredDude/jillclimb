@@ -13,7 +13,9 @@ use jillclimb_collection::{
     CollectionHost, CollectionId, CollectionIterator, CollectionSlot, Collections, Kind, Mode,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+};
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 #[derive(Default)]
@@ -539,10 +541,20 @@ fn reject_malformed_snapshots() {
         fields.atoms[offset] = bad;
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
-        assert!(matches!(
-            ready(Collections::read_snapshot(&host, &mut resumed, &mut input)),
-            Err(SnapshotError::Invalid)
-        ));
+        let error = ready(Collections::read_snapshot(&host, &mut resumed, &mut input))
+            .err()
+            .unwrap();
+        if offset == 2 {
+            assert!(matches!(
+                error,
+                SnapshotError::Record(SnapshotRecordError::Usage(Resource::MemoryBytes))
+            ));
+        } else {
+            assert!(
+                matches!(error, SnapshotError::Invalid),
+                "field {offset} got {error:?}"
+            );
+        }
         assert_eq!(resumed.used(Resource::MemoryBytes), 0);
         assert_eq!(resumed.used(Resource::HostOperations), 0);
     }

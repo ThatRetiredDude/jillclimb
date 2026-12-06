@@ -8,7 +8,7 @@ use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotReader, SnapshotWriter, Value, compile,
+    SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -252,18 +252,25 @@ fn malformed_links() {
                     .write(if i == index { replacement } else { atom })
                     .unwrap();
             }
-            assert!(
-                matches!(
-                    run(Realm::restore(
-                        &Local,
-                        &policy,
-                        &checkpoint,
-                        &mut corrupt.input()
-                    )),
-                    Err(SnapshotError::Invalid)
-                ),
-                "accepted changed atom {index} {replacement:?}"
-            );
+            let error = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut corrupt.input(),
+            ))
+            .err()
+            .unwrap();
+            if index == at + 5 {
+                assert!(matches!(
+                    error,
+                    SnapshotError::Record(SnapshotRecordError::Flag)
+                ));
+            } else {
+                assert!(
+                    matches!(error, SnapshotError::Invalid),
+                    "atom {index} replaced with {replacement:?}"
+                );
+            }
         }
         run(Realm::restore(
             &Local,

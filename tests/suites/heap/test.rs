@@ -23,7 +23,9 @@ use jillclimb_intrinsic::{Builtin, FunctionMethod, Intrinsic, IteratorField, Wel
 use jillclimb_iterator_state::{BufferKind, Buffered, Cursor, Operation, State};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_property::{Change, Descriptor, Kind, Partial};
-use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+};
 use jillclimb_temporal::{Calendar, Date, Instant, Slots, Temporal, Zone};
 use jillclimb_value::{BigIntId, ObjectId, ParameterId, PropertyKey, StringId, Value};
 
@@ -1635,15 +1637,16 @@ fn restored_relative_time_format() {
                 let (mut input, mut staging) =
                     Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
                 let error = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
-                if (index, byte) == (2, 3) {
+                let expected = if (index, byte) == (2, 3) {
                     // The named locale carries its own version byte.
-                    assert!(matches!(error, Err(SnapshotError::Version)));
+                    SnapshotError::Version
+                } else if (tail..tail + 2).contains(&index) || (index, byte) == (1, 2) {
+                    // Removing the named-locale bit exposes its version as a flag.
+                    SnapshotError::Record(SnapshotRecordError::Flag)
                 } else {
-                    assert!(
-                        matches!(error, Err(SnapshotError::Invalid)),
-                        "{locale:?}, {index}, {byte}"
-                    );
-                }
+                    SnapshotError::Invalid
+                };
+                assert_eq!(error.err(), Some(expected), "{locale:?}, {index}, {byte}");
                 assert_eq!(staging.used(Resource::MemoryBytes), 0);
                 assert_eq!(host.live.load(Relaxed), 0);
             }
@@ -1707,14 +1710,18 @@ fn restored_duration_format() {
                 let (mut input, mut staging) =
                     Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
                 let result = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
-                if index == 1 || (extra > 0 && index == 2 && byte != 1) {
-                    assert!(matches!(result, Err(SnapshotError::Version)));
+                let expected = if index == 1 || (extra > 0 && index == 2 && byte != 1) {
+                    SnapshotError::Version
+                } else if byte == 254
+                    && (index == extra + 7
+                        || (index >= extra + 10 && (index - extra).is_multiple_of(2)))
+                {
+                    // Extension flag followed by ten (style, always) pairs.
+                    SnapshotError::Record(SnapshotRecordError::Flag)
                 } else {
-                    assert!(
-                        matches!(result, Err(SnapshotError::Invalid)),
-                        "field {index}"
-                    );
-                }
+                    SnapshotError::Invalid
+                };
+                assert_eq!(result.err(), Some(expected), "field {index}");
                 assert_eq!(staging.used(Resource::MemoryBytes), 0);
                 assert_eq!(host.live.load(Relaxed), 0);
             }
@@ -1878,10 +1885,15 @@ fn restored_collator() {
             data.0[index] = atom;
             let (mut input, mut staging) =
                 Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
-            assert!(matches!(
-                finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
-                Err(SnapshotError::Invalid)
-            ));
+            let expected = if atom == Atom::U8(2) {
+                SnapshotError::Record(SnapshotRecordError::Flag)
+            } else {
+                SnapshotError::Invalid
+            };
+            assert_eq!(
+                finish(Heap::read_snapshot(&host, &mut staging, &mut input)).err(),
+                Some(expected)
+            );
             assert_eq!(staging.used(Resource::MemoryBytes), 0);
             assert_eq!(host.live.load(Relaxed), 0);
         }
@@ -2359,6 +2371,8 @@ fn list_options(locale: jillclimb_list_style::Locale) {
                         invalid.0[i] = value;
                         let error = if i + 1 == saved.0.len() && matches!(value, Atom::U16(_)) {
                             SnapshotError::Incomplete
+                        } else if matches!(value, Atom::U16(_)) {
+                            SnapshotError::Record(SnapshotRecordError::FieldType)
                         } else {
                             SnapshotError::Invalid
                         };
@@ -2473,29 +2487,32 @@ fn number_options(resolved: jillclimb_number_style::Locale) {
                 saved.0[start + 3],
                 Atom::U8(if name == "en" { 1 } else { 2 })
             );
-            let reject = |mut data: Packet| {
+            let reject = |mut data: Packet, expected| {
                 let (mut input, mut staging) =
                     Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
-                assert!(matches!(
-                    finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
-                    Err(SnapshotError::Invalid
-                        | SnapshotError::Version
-                        | SnapshotError::Incomplete)
-                ));
+                assert_eq!(
+                    finish(Heap::read_snapshot(&host, &mut staging, &mut input)).err(),
+                    Some(expected)
+                );
                 assert_eq!(staging.used(Resource::MemoryBytes), 0);
                 assert_eq!(host.live.load(Relaxed), 0);
             };
             for i in start + 1..saved.0.len() {
                 let mut truncated = saved.clone();
                 truncated.0.truncate(i);
-                reject(truncated);
+                reject(truncated, SnapshotError::Incomplete);
                 let mut invalid = saved.clone();
                 invalid.0[i] = match saved.0[i] {
                     Atom::U8(_) => Atom::U8(u8::MAX),
                     Atom::U16(_) => Atom::U16(u16::MAX),
                     _ => Atom::U32(u32::MAX),
                 };
-                reject(invalid);
+                let expected = match i - start {
+                    2 => SnapshotError::Record(SnapshotRecordError::Flag),
+                    3 => SnapshotError::Version,
+                    _ => SnapshotError::Invalid,
+                };
+                reject(invalid, expected);
             }
             for (i, field) in saved.0.iter().enumerate().skip(start) {
                 let replacement = match field {
@@ -2506,7 +2523,7 @@ fn number_options(resolved: jillclimb_number_style::Locale) {
                 };
                 let mut noncanonical = saved.clone();
                 noncanonical.0[i] = replacement;
-                reject(noncanonical);
+                reject(noncanonical, SnapshotError::Invalid);
             }
         }
     }
@@ -2805,7 +2822,10 @@ fn regexp_iterator_flags() {
             Decoder::new(&host, &mut bad, &checkpoint, &policy, 1).unwrap();
         let live = host.live.load(Relaxed);
         let result = finish(Heap::read_snapshot(&host, &mut resumed, &mut reader));
-        assert!(matches!(result, Err(SnapshotError::Invalid)));
+        assert!(matches!(
+            result,
+            Err(SnapshotError::Record(SnapshotRecordError::Flag))
+        ));
         assert_eq!(resumed.used(Resource::MemoryBytes), 0);
         assert_eq!(host.live.load(Relaxed), live);
     }

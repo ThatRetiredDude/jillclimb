@@ -15,7 +15,9 @@ use jillclimb_environment::{
     Environments,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Atom, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+};
 use jillclimb_value::{ObjectId, StringId, Value};
 
 const GLOBAL: EnvironmentId = EnvironmentId::GLOBAL;
@@ -228,7 +230,12 @@ fn restore_rejects_malformed_and_releases_partial_storage() {
                 |_| true,
                 |_| false,
             ));
-            assert!(matches!(result, Err(SnapshotError::Invalid)));
+            let expected = if pos == 1 {
+                SnapshotError::Record(SnapshotRecordError::Usage(Resource::MemoryBytes))
+            } else {
+                SnapshotError::Invalid
+            };
+            assert_eq!(result.err(), Some(expected), "field {pos}");
             assert_eq!(staged.used(Resource::MemoryBytes), 0);
         }
         for (response, cancel) in [

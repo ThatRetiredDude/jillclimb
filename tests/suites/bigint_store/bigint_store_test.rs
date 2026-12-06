@@ -12,7 +12,9 @@ use std::task::{Context, Poll, Waker};
 use jillclimb_bigint::{Arithmetic, BigInt, Error};
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+};
 use jillclimb_value::BigIntId;
 
 #[derive(Default)]
@@ -384,10 +386,15 @@ fn reject_forged_snapshot() {
         input.0[index] = atom;
         let (mut decoder, mut budget) =
             Decoder::new(&host, &mut input, &checkpoint, &Policy::permissive(), 1).unwrap();
-        assert!(matches!(
-            finish(BigInts::read_snapshot(&host, &mut budget, &mut decoder)),
-            Err(SnapshotError::Invalid)
-        ));
+        let expected = if index == 3 {
+            SnapshotError::Record(SnapshotRecordError::Flag)
+        } else {
+            SnapshotError::Invalid
+        };
+        assert_eq!(
+            finish(BigInts::read_snapshot(&host, &mut budget, &mut decoder)).err(),
+            Some(expected)
+        );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
     // This would fit in the remaining byte stream but exceeds the
@@ -400,7 +407,9 @@ fn reject_forged_snapshot() {
         Decoder::new(&host, &mut input, &checkpoint, &Policy::permissive(), 1).unwrap();
     assert!(matches!(
         finish(BigInts::read_snapshot(&host, &mut budget, &mut decoder)),
-        Err(SnapshotError::Invalid)
+        Err(SnapshotError::Record(SnapshotRecordError::Usage(
+            Resource::MemoryBytes
+        )))
     ));
     assert_eq!(host.calls.load(Relaxed), calls);
 }
