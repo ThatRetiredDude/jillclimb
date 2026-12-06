@@ -1,0 +1,259 @@
+//! Collation through the public compiler, evaluator and snapshot APIs.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::thread;
+
+use host::{Local, run};
+use jillclimb::{
+    CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value,
+    compile,
+};
+use snapshot_examples::{Encoding, Output};
+
+/// Discard the source and compare in two isolated realms. Replacing the
+/// constructor property cannot change the intrinsic used by localeCompare.
+#[test]
+fn isolated_comparators() {
+    let source = String::from(
+        r"
+        const a = Intl.Collator(['fr', 'EN-us-u-kn-kf-upper'], { numeric: true });
+        const b = new Intl.Collator('en-u-kn-kf-upper', {
+            numeric: false, caseFirst: 'lower', ignorePunctuation: true
+        });
+        const cmp = a.compare;
+        const opts = b.resolvedOptions();
+        Intl.Collator = null;
+        cmp === a.compare && cmp !== b.compare && cmp.name === '' && cmp.length === 2 &&
+            cmp('A','a') < 0 && cmp('𝟐','0002') === 0 && cmp('2','10') < 0 &&
+            cmp.call(null, 'e\u0301', 'é') === 0 && cmp() === 0 &&
+            a.resolvedOptions().locale === 'en-u-kf-upper-kn' &&
+            b.compare('2','10') > 0 && b.compare('a', 'A') < 0 && b.compare('i.t','it') === 0 &&
+            opts.locale === 'en' && opts.collation === 'default' &&
+            opts.numeric === false && opts.caseFirst === 'lower' && opts.usage === 'sort' &&
+            'é'.localeCompare('e', 'en', {sensitivity:'base', usage:'search'}) === 0;
+        ",
+    );
+    let code = run(compile(
+        &Local,
+        &source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    drop(source);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Convert the two operands before reading locales or options. Each getter
+/// sees its original receiver and mutations are visible to subsequent reads.
+#[test]
+fn guest_effect_order() {
+    let policy = Policy::default();
+    let source = r"
+        let seen = '';
+        const left = { toString() { seen += 'L'; return '10'; } };
+        const right = { toString() { seen += 'R'; return '2'; } };
+        const tags = {
+            get length() { seen += 'l'; return 1; },
+            get 0() { seen += 't'; return 'en'; }
+        };
+        const settings = Object.create({
+            get usage() { seen += 'u'; this.number = 1; return 'sort'; },
+            get localeMatcher() { seen += 'm'; return 'lookup'; },
+            get collation() { seen += 'c'; return 'standard'; },
+            get numeric() { seen += 'n'; return this.number; },
+            get caseFirst() {
+                seen += 'k';
+                return { toString() { seen += 'f'; return 'upper'; } };
+            },
+            get sensitivity() { seen += 's'; return 'variant'; },
+            get ignorePunctuation() { seen += 'p'; return false; }
+        });
+        String.prototype.localeCompare.call(left, right, tags, settings) > 0 &&
+            seen === 'LRltumcnkfsp' && settings.number === 1;
+    ";
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Numeric ties stay stable when sort calls a bound comparator. An
+/// exception during the first conversion leaves the second untouched.
+#[test]
+fn comparator_callbacks() {
+    let policy = Policy::default();
+    let source = r"
+        const cmp = Intl.Collator('en', { numeric: true }).compare;
+        const sorted = ['10', '𝟐', '02', '1'].sort(cmp);
+        const sentinel = {};
+        let seen = false;
+        let caught;
+        const left = { toString() { throw sentinel; } };
+        const right = { toString() { seen = true; return 'x'; } };
+        try { cmp(left, right); } catch (error) { caught = error; }
+        !seen && caught === sentinel && sorted[0] === '1' &&
+            sorted[1] === '𝟐' && sorted[2] === '02' && sorted[3] === '10';
+    ";
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Primitive option getters observe a single wrapper. The new target
+/// controls the prototype independently of the constructor's internal slots.
+#[test]
+fn options_receiver() {
+    let policy = Policy::default();
+    let source = r"
+        let saved;
+        Object.defineProperty(Number.prototype, 'usage', {
+            get() { saved = this; return 'sort'; }
+        });
+        Object.defineProperty(Number.prototype, 'numeric', {
+            get() { return this === saved; }
+        });
+        function Custom() {}
+        Custom.prototype = Object.create(Intl.Collator.prototype);
+        const c = Reflect.construct(Intl.Collator, ['en', 5], Custom);
+        Object.getPrototypeOf(c) === Custom.prototype &&
+            c.resolvedOptions().numeric && c.compare('9', '10') < 0;
+    ";
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Wrong brands, malformed options and abrupt conversions raise guest
+/// errors. The complete locale list must be checked before any options.
+#[test]
+fn guest_errors() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    for (source, kind) in [
+        ("Intl.Collator.prototype.compare", ErrorKind::Type),
+        ("Intl.Collator.prototype.resolvedOptions()", ErrorKind::Type),
+        ("Intl.Collator(['en','bad_tag'], null)", ErrorKind::Range),
+        ("Intl.Collator('en', null)", ErrorKind::Type),
+        ("Intl.Collator('en',{usage:'Sort'})", ErrorKind::Range),
+        (
+            "Intl.Collator('en',{localeMatcher:'best-fit'})",
+            ErrorKind::Range,
+        ),
+        ("Intl.Collator('en',{collation:'x'})", ErrorKind::Range),
+        ("Intl.Collator('en',{caseFirst:'true'})", ErrorKind::Range),
+        ("Intl.Collator('en',{sensitivity:''})", ErrorKind::Range),
+        (
+            "Intl.Collator().compare(Symbol.iterator, 0)",
+            ErrorKind::Type,
+        ),
+        ("String.prototype.localeCompare.call(null)", ErrorKind::Type),
+        (
+            "''.localeCompare(Symbol.iterator, 'bad_tag')",
+            ErrorKind::Type,
+        ),
+    ] {
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        let outcome = run(realm.execute(&program));
+        let Err(ExecutionError::Exception(error)) = outcome else {
+            panic!("expected {kind:?} for {source}, observed {outcome:?}")
+        };
+        assert_eq!(realm.error_kind(error).unwrap(), Some(kind), "{source}");
+    }
+}
+
+/// Both encodings preserve comparator identity, settings and work charges.
+/// A stricter restore can eliminate all remaining fuel.
+#[test]
+fn restored_comparator() {
+    let policy = Policy::default();
+    let before = run(compile(
+        &Local,
+        r"
+            var c = Intl.Collator('en-u-kn-kf-upper', { ignorePunctuation: true });
+            var cmp = c.compare;
+            var aliases = { collator: c, compare: cmp };
+        ",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let after = run(compile(
+        &Local,
+        r"
+            c === aliases.collator && cmp === c.compare && cmp === aliases.compare &&
+                c.resolvedOptions().locale === 'en-u-kf-upper-kn' &&
+                cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
+        ",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &policy);
+        run(realm.execute(&before)).unwrap();
+        let mut output = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut output).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        for instance in [&realm, &restored] {
+            assert_eq!(run(instance.execute(&after)).unwrap(), Value::Boolean(true));
+        }
+        let a = realm.snapshot(&mut Output::new(encoding)).unwrap();
+        let b = restored.snapshot(&mut Output::new(encoding)).unwrap();
+        assert_eq!(
+            a.budget().used(Resource::Fuel),
+            b.budget().used(Resource::Fuel)
+        );
+        let mut policy = Policy::permissive();
+        policy.set(
+            Resource::Fuel,
+            Limit::Finite(checkpoint.budget().used(Resource::Fuel)),
+        );
+        let restricted = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        assert!(matches!(
+            run(restricted.execute(&after)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+        ));
+    }
+}
+
+/// Nested comparator calls from operand conversion use guest frames.
+/// Increasing guest depth must not cause recursive native dispatch.
+#[test]
+fn native_stack() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let policy = Policy::permissive();
+            let source = r"
+            let n = 64;
+            const cmp = Intl.Collator('en-u-kn').compare;
+            const a = { toString() {
+                if (--n > 0 && cmp(a, 10) >= 0) throw 'order';
+                return '2';
+            }};
+            cmp(a, 10) < 0 && n === 0;
+        ";
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
