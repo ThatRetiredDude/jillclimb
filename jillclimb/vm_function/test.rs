@@ -3,7 +3,9 @@
 
 use bytecode::{FunctionId, FunctionKind, Instruction};
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
 
 fn expect(source: &str) {
     let policy = Policy::default();
@@ -113,4 +115,75 @@ fn abrupt_instance() {
         caught && saved.x===2 && ('empty' in saved) && !('y' in saved) && n===2
     ",
     );
+}
+
+/// An uncreatable own field throws after the initializer's effects.
+/// A replacement constructor result does not inherit the original fields.
+#[test]
+fn field_receiver() {
+    expect(
+        "let seen=0, saved, caught;
+        class C {
+            x=(saved=this, ++seen);
+            y=(Object.preventExtensions(this), ++seen);
+            z=++seen;
+            constructor(p=++seen){}
+        }
+        try { new C } catch (e) { caught=e.name }
+        caught==='TypeError' && seen===2 && saved.x===1 && !('y' in saved)",
+    );
+    expect(
+        "let saved;
+        class C {
+            x=(saved=this, 17);
+            constructor(p=this.x){return {y:p}}
+        }
+        let other=new C;
+        saved.x===17 && other.y===17 && !('x' in other)",
+    );
+}
+
+/// An initializer consumes a guest frame. A quota fault cannot enter a
+/// guest catch, including in an otherwise unrestricted realm.
+#[test]
+fn initializer_frames() {
+    let source = "class C { x=42 } try { new C().x } catch (e) { 1 }";
+    let compiled = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Frames, Limit::Finite(2));
+        let realm = Realm::new(&Local, &policy);
+        assert!(matches!(
+            run(realm.execute(&compiled)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+        ));
+        policy.set(Resource::Frames, Limit::Finite(3));
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&compiled)).unwrap(), Value::Number(42.0));
+    }
+}
+
+/// Recursive construction uses guest frames and preserves each suspended
+/// field's receiver on a bounded native stack.
+#[test]
+fn nested_instances() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            expect(
+                "let n=0;
+             class C { x=++n; next=n<128 ? new C : null; }
+             let c=new C, i=1;
+             while (c!==null) { if(c.x!==i)throw i; i++; c=c.next; }
+             n===128 && i===129",
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
