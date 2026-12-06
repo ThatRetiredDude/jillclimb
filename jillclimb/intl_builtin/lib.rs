@@ -335,20 +335,23 @@ impl ResultObject {
                 true,
             )?),
         };
-        batch.commit();
         if let Self::Next {
             iterator,
             segments,
             data,
         } = self
         {
-            heap.set_kind(
+            batch.commit_kind(
+                host,
+                budget,
                 iterator,
                 ObjectKind::SegmentIterator {
                     segments,
                     index: data.segment.end(),
                 },
             )?;
+        } else {
+            batch.commit();
         }
         Ok(BuiltinStep::Return(value))
     }
