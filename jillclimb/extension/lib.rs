@@ -380,7 +380,7 @@ where
         return Err(Fault::InvalidState);
     }
     let (slots, units) = binding.capacity(name)?;
-    heap.reserve(host, budget, slots, units).await?;
+    pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
     let grant = binding.prepare(host, budget, &mut batch, parent, name)?;
     budget.check(host)?;

@@ -203,9 +203,16 @@ impl<'h, H: Runtime> Realm<'h, H> {
     ) -> Result<ObjectId, ExecutionError<H::Error>> {
         let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
-        let heap = self.heap(&mut state.budget, &mut state.heap).await?;
-        let object =
-            extension::install(self.host, &mut state.budget, heap, parent, name, binding).await?;
+        let heap = pin!(self.heap(&mut state.budget, &mut state.heap)).await?;
+        let object = pin!(extension::install(
+            self.host,
+            &mut state.budget,
+            heap,
+            parent,
+            name,
+            binding,
+        ))
+        .await?;
         lease.dirty = true;
         state.budget.check(self.host)?;
         lease.dirty = false;
