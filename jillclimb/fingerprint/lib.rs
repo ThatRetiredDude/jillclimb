@@ -21,30 +21,59 @@ pub fn normalized(source: &str, nodes: &[Node]) -> Option<u64> {
     let mut digest = DefaultHasher::new();
     for (index, node) in nodes.iter().enumerate() {
         let arity = arity(nodes, index, node)?;
-        if node.kind == Kind::Group {
-            if arity != 1 {
-                return None;
-            }
-            continue;
-        }
-        node.kind.hash(&mut digest);
-        arity.hash(&mut digest);
-        node.strict.hash(&mut digest);
-        let token = node.token.text(source)?;
+        let parent = node.parent.and_then(|id| nodes.get(id.index()));
+        let first = parent
+            .and_then(|node| node.first_child)
+            .is_some_and(|id| id.index() == index);
         match node.kind {
-            Kind::Number => numeric(token)?.to_bits().hash(&mut digest),
-            Kind::String | Kind::PropertyName | Kind::ModuleName => {
-                name(&mut digest, token)?;
+            Kind::Group if arity != 1 => return None,
+            Kind::Sequence if arity < 2 => return None,
+            Kind::Group | Kind::Sequence => {}
+            mut kind => {
+                if first
+                    && matches!(kind, Kind::String | Kind::Number)
+                    && parent.is_some_and(|node| {
+                        matches!(
+                            node.kind,
+                            Kind::Property
+                                | Kind::Method
+                                | Kind::Getter
+                                | Kind::Setter
+                                | Kind::Constructor
+                                | Kind::Field
+                        )
+                    })
+                {
+                    kind = Kind::PropertyName;
+                }
+                (kind, arity, node.strict).hash(&mut digest);
+                atom(&mut digest, kind, node.token.text(source)?)?;
             }
-            Kind::Identifier | Kind::BindingIdentifier | Kind::PrivateIdentifier => {
-                identifier(&mut digest, token);
-            }
-            // In particular retain operator tokens, RegExp patterns and
-            // flags, and the raw spelling of template parts.
-            _ => token.hash(&mut digest),
+        }
+        // Expression , AssignmentExpression is left-associative. Expand
+        // n-ary sequences at each completed operand after the first.
+        if let Some(parent) = parent
+            && parent.kind == Kind::Sequence
+            && !first
+        {
+            (Kind::Sequence, 2_usize, parent.strict).hash(&mut digest);
         }
     }
     Some(digest.finish())
+}
+
+fn atom(digest: &mut DefaultHasher, kind: Kind, token: &str) -> Option<()> {
+    match kind {
+        Kind::Number => numeric(token)?.to_bits().hash(digest),
+        Kind::String | Kind::PropertyName | Kind::ModuleName => name(digest, token)?,
+        Kind::Identifier | Kind::BindingIdentifier | Kind::PrivateIdentifier => {
+            identifier(digest, token);
+        }
+        // Retain operator tokens, RegExp patterns and flags, and the raw
+        // spelling of template parts.
+        _ => token.hash(digest),
+    }
+    Some(())
 }
 
 /// Require children to partition the subtree in order. In particular a
