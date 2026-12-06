@@ -2,6 +2,8 @@
 #![cfg(test)]
 
 use std::convert::Infallible;
+use std::error;
+use std::io;
 
 use regexp_text::{Captures, Context, Cursor, Error, Escape, Flags, Quantifier};
 
@@ -122,4 +124,125 @@ fn metering() {
     assert_eq!(q.quantifier(&mut || Err(42)), Err(Error::Work(42)));
     let (mut q, _) = Cursor::literal(r"/\u{000001}/").unwrap();
     assert_eq!(q.name_character(&mut || Err(42)), Err(Error::Work(42)));
+}
+
+/// Saturation cannot hide descending decimal bounds. Refusal during the
+/// second pass preserves both the typed work error and the original cursor.
+#[test]
+fn saturated_bounds_preserve_order_and_work_errors() {
+    let lower = "18446744073709551617";
+    for (a, b, valid) in [
+        (lower, "100000000000000000000", true),
+        ("100000000000000000000", lower, false),
+        (lower, "00018446744073709551617", true),
+    ] {
+        let literal = format!("/{{{a},{b}}}/");
+        let (mut cursor, _) = Cursor::literal(&literal).unwrap();
+        let result = cursor.quantifier(&mut || Ok::<_, Infallible>(()));
+        if valid {
+            assert_eq!(
+                result,
+                Ok(Some(Quantifier {
+                    min: u64::MAX,
+                    max: Some(u64::MAX),
+                    lazy: false
+                }))
+            );
+            assert!(cursor.done());
+        } else {
+            assert_eq!(result, Err(Error::Syntax));
+        }
+    }
+    let literal = format!("/{{{lower},{lower}}}?/");
+    for stop in 0..3 * lower.len() {
+        let (mut cursor, _) = Cursor::literal(&literal).unwrap();
+        let mut work = 0;
+        let failure = cursor
+            .quantifier(&mut || {
+                if work == stop {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                work += 1;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(failure, Error::Work(_)));
+        let cause = error::Error::source(&failure).unwrap();
+        assert_eq!(
+            cause.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(failure.to_string(), cause.to_string());
+        assert_eq!(
+            cursor.quantifier(&mut || Ok::<_, Infallible>(())),
+            Ok(Some(Quantifier {
+                min: u64::MAX,
+                max: Some(u64::MAX),
+                lazy: true,
+            }))
+        );
+        assert!(cursor.done());
+    }
+}
+
+/// Local diagnostics remain distinguishable without exposing the pattern
+/// or attributing a host cause to a guest syntax error.
+#[test]
+fn local_errors_have_no_host_cause() {
+    for (fault, message) in [
+        (Error::<Infallible>::Syntax, "invalid regular expression"),
+        (Error::Capacity, "insufficient regular expression storage"),
+        (
+            Error::Overflow,
+            "regular expression representation overflow",
+        ),
+        (
+            Error::Unsupported,
+            "unsupported regular expression operation",
+        ),
+        (Error::InvalidState, "invalid regular expression state"),
+    ] {
+        assert_eq!(fault.to_string(), message);
+        assert!(error::Error::source(&fault).is_none());
+    }
+}
+
+/// An incomplete hexadecimal escape can fall back to an identity escape
+/// only in legacy mode. Failed lookahead must leave the following digit.
+#[test]
+fn incomplete_escapes_and_delimiters() {
+    for text in ["", "/", "/gi", "//giu"] {
+        assert!(Cursor::literal(text).is_none());
+    }
+    for ch in ['x', 'u'] {
+        for suffix in ["", "u", "v"] {
+            let literal = format!("/\\{ch}0/{suffix}");
+            let (mut cursor, flags) = Cursor::literal(&literal).unwrap();
+            assert!(cursor.eat(b'\\'));
+            let result = cursor.escape(flags, Context::Atom, Captures::default(), &mut || {
+                Ok::<_, Infallible>(())
+            });
+            if suffix.is_empty() {
+                assert_eq!(result, Ok(Escape::Point(u32::from(ch))));
+                assert!(cursor.eat(b'0') && cursor.done());
+            } else {
+                assert_eq!(result, Err(Error::Syntax));
+            }
+        }
+    }
+    let (mut cursor, flags) = Cursor::literal(r"/\f\v{01x}/").unwrap();
+    for expected in [12, 11] {
+        assert!(cursor.eat(b'\\'));
+        assert_eq!(
+            cursor.escape(flags, Context::Atom, Captures::default(), &mut || Ok::<
+                _,
+                Infallible,
+            >(
+                ()
+            )),
+            Ok(Escape::Point(expected))
+        );
+    }
+    assert_eq!(cursor.quantifier(&mut || Ok::<_, Infallible>(())), Ok(None));
+    assert!(cursor.eat(b'{') && cursor.eat(b'0') && cursor.eat(b'1'));
 }

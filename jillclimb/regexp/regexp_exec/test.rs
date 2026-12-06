@@ -440,3 +440,77 @@ fn replacement_peak() {
         }
     }
 }
+
+/// Clients without a guest stack must decline an overridden exec without
+/// publishing a match. The intrinsic exec still uses the native matcher.
+#[test]
+fn direct_execution_cannot_skip_guest_code() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Realm::with_policy(&policy);
+        let id = f.regexp(".", "g");
+        let input = f.text("ab");
+        let key = PropertyKey::String(f.text("exec"));
+        let callee = f.object(FUNCTION);
+        f.define(id, key, Descriptor::data(Value::Object(callee)).into());
+        let call = Call {
+            receiver: Value::Object(id),
+            args: &[Value::String(input)],
+            new_target: None,
+        };
+        let before = f.heap.regexp_history().unwrap();
+        let slots = f.heap.slot_count().unwrap();
+        let bytes = f.budget.used(Resource::MemoryBytes);
+        assert!(matches!(
+            ready(regexp_exec::exec(
+                &Local,
+                &mut f.budget,
+                &mut f.heap,
+                id,
+                input
+            )),
+            Err(Fault::Unsupported)
+        ));
+        assert!(matches!(
+            ready(regexp_exec::call(
+                &Local,
+                &mut f.budget,
+                &mut f.heap,
+                RegExpMethod::Test,
+                call
+            )),
+            Err(Fault::Unsupported)
+        ));
+        assert_eq!(f.heap.regexp_history().unwrap(), before);
+        assert_eq!(f.heap.slot_count().unwrap(), slots);
+        assert_eq!(f.budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(
+            LastIndex::get(&Local, &mut f.budget, &f.heap, id)
+                .unwrap()
+                .value,
+            Value::Number(0.0)
+        );
+
+        let result = ready(regexp_exec::call(
+            &Local,
+            &mut f.budget,
+            &mut f.heap,
+            RegExpMethod::Exec,
+            call,
+        ))
+        .unwrap();
+        let BuiltinStep::Return(Value::Object(array)) = result else {
+            panic!("expected a native match");
+        };
+        let matched =
+            regexp_instance::read(&Local, &mut f.budget, &f.heap, array, &b"0".map(u16::from))
+                .unwrap();
+        assert_eq!(matched, Value::String(f.text("a")));
+        assert_eq!(
+            LastIndex::get(&Local, &mut f.budget, &f.heap, id)
+                .unwrap()
+                .value,
+            Value::Number(1.0)
+        );
+        assert_ne!(f.heap.regexp_history().unwrap(), before);
+    }
+}
