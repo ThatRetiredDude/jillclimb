@@ -397,6 +397,13 @@ fn difference_options() {
     assert_eq!(difference(utc, offset, Unit::Day, r), None);
     assert_eq!(difference(utc, offset, Unit::Hour, r), Some(zero));
     assert_eq!(difference(utc, gregory, Unit::Hour, r), None);
+    // Equal instants need no calendar window once the options are valid.
+    let huge = Rounding {
+        unit: Unit::Month,
+        increment: 1_000_000_000,
+        ..r
+    };
+    assert_eq!(difference(utc, utc, Unit::Month, huge), Some(zero));
     for increment in [0, 7, 1000, u32::MAX] {
         assert_eq!(
             difference(utc, utc, Unit::Day, Rounding { increment, ..r }),
