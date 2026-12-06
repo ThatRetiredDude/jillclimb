@@ -8,8 +8,8 @@ use std::collections::TryReserveError;
 use host::{Local, run};
 use jillclimb::{
     Atom, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostResult, Policy, Realm, RealmSetup, SnapshotError, SnapshotReader,
-    SnapshotWriter, Value, compile,
+    HostBinding, HostCall, HostResult, Policy, Realm, RealmSetup, Resource, SnapshotError,
+    SnapshotReader, SnapshotWriter, Value, compile,
 };
 use snapshot_examples::{Encoding, Output};
 
@@ -112,6 +112,70 @@ fn eval(
     ))
     .unwrap();
     run(realm.execute(&program))
+}
+
+/// Revocation erases a callback's target after two jobs capture its
+/// realm. A dormant reaction selects a different realm when it settles.
+#[test]
+fn captured_job_realms() {
+    let setup = r"
+        let a = child(), b = child(), log = '';
+        let pending = a.Promise.withResolvers();
+        let pair = Proxy.revocable(b.Object, {});
+        let f = pair.proxy.bind(null);
+        function failure(mark, owner) {
+            return e => { log += Object.getPrototypeOf(e) === owner.TypeError.prototype ? mark : '!' };
+        }
+        a.Promise.resolve().then(f).catch(failure('A', b));
+        a.Promise.resolve({then: f}).catch(failure('B', b));
+        pending.promise.then(f).catch(failure('C', a));
+        pair.revoke();
+        Promise.resolve().then(() => pending.resolve(1));
+        a.Promise.resolve(11).then().then(n => { log += n === 11 ? 'P' : '!' });
+        log === ''
+    ";
+    let finish = |realm: &Realm<'_, Services>| {
+        for _ in 0..9 {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(realm, "log === 'ABPC'").unwrap(), Value::Boolean(true));
+        let mut out = Output::new(Encoding::Fixed);
+        (realm.snapshot(&mut out).unwrap(), out)
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let live = host.start(&policy);
+        assert_eq!(eval(&live, setup).unwrap(), Value::Boolean(true));
+        let images = [Encoding::Fixed, Encoding::Varint].map(|format| {
+            let mut out = Output::new(format);
+            (live.snapshot(&mut out).unwrap(), out)
+        });
+        let (completed, expected) = finish(&live);
+        for (checkpoint, image) in images {
+            let other = Services::default();
+            other.grant.set(true);
+            let restored = run(Realm::restore(
+                &other,
+                &policy,
+                &checkpoint,
+                &mut image.input(),
+            ))
+            .unwrap();
+            let (after, output) = finish(&restored);
+            assert!(
+                output.bytes() == expected.bytes(),
+                "restored jobs changed the final image"
+            );
+            assert_eq!(after.budget().policy(), completed.budget().policy());
+            for &resource in Resource::ALL {
+                assert_eq!(
+                    after.budget().used(resource),
+                    completed.budget().used(resource)
+                );
+            }
+        }
+    }
 }
 
 /// Cross-realm guest references, distinct intrinsic tables and suspended
