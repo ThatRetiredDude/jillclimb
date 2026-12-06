@@ -108,6 +108,73 @@ fn throw_and_retry() {
     );
 }
 
+/// Parsing converts a large primitive integer to a rounded number while
+/// the reviver and raw JSON retain its original, exact decimal digits.
+#[test]
+fn integer_inputs() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const n = -18446744073709551617n;
+            const text = '-18446744073709551617';
+            const source = JSON.parse(n, (k,v,c) => c.source);
+            if (JSON.parse(n) !== JSON.parse(text)) throw 1;
+            if (source !== text) throw 2;
+            const raw = JSON.rawJSON({ toString: () => n });
+            JSON.isRawJSON(raw) && raw.rawJSON === text && JSON.stringify(raw) === text;
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// An unhandled `BigInt` is a type error. A guest `toJSON` hook can return
+/// explicitly constructed raw JSON without losing integer precision.
+#[test]
+fn bigint_hook() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const n = 9007199254740993n;
+            let caught = false;
+            try { JSON.stringify(n); }
+            catch (e) { caught = e instanceof TypeError; }
+            BigInt.prototype.toJSON = function(k) {
+                'use strict';
+                if (k !== 'n' || this !== n) throw 1;
+                return JSON.rawJSON(this);
+            };
+            JSON.stringify({n:n}) === '{"n":9007199254740993}' && caught;
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// Wrapper hooks returning `BigInt` select string or number conversion
+/// according to the position in the serialization algorithm.
+#[test]
+fn wrapper_integer_spellings() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const box = new String('value');
+            box.toString = () => 9007199254740993n;
+            if (JSON.stringify(box) !== '"9007199254740993"') throw 1;
+            const obj = {'9007199254740993':2,other:3};
+            if (JSON.stringify(obj, [box,box], box) !== '{\n9007199254"9007199254740993": 2\n}') throw 2;
+            const number = new Number(0);
+            number.valueOf = () => 9007199254740993n;
+            let typed = false;
+            try { JSON.stringify(null, null, number); }
+            catch (e) { typed = e instanceof TypeError; }
+            typed;
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
 /// Nested JSON calls exhaust a finite frame quota outside guest catch.
 /// The same program runs on a small native stack with that quota disabled.
 #[test]

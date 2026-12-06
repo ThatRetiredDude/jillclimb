@@ -9,7 +9,7 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind, Strings};
 use json_output::{Children, Content, Frame, Member, Part, Scalar, Walk};
 use json_value::Item;
-use json_work::{Entry, JsonHost, JsonRecord, Work};
+use json_work::{Context, Entry, JsonHost, JsonRecord, Work};
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, Value};
 
@@ -205,7 +205,7 @@ impl<H: JsonHost> Plan<'_, H> {
 }
 
 pub async fn stringify<H>(
-    host: &H,
+    context: &Context<'_, H>,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     work: &mut Work<H>,
@@ -215,6 +215,7 @@ pub async fn stringify<H>(
 where
     H: JsonHost,
 {
+    let host = context.host();
     let (walk, mut input) = if let Some((Resume(Next::Member(next)), result)) = pending {
         (work.pop_walk()?, Some((next, result)))
     } else {
@@ -223,7 +224,10 @@ where
         } else {
             None
         };
-        let prepared = pin!(json_options::prepare(host, budget, heap, work, call, args)).await?;
+        let prepared = pin!(json_options::prepare(
+            context, budget, heap, work, call, args
+        ))
+        .await?;
         let options = match prepared {
             json_options::Step::Ready(options) => options,
             json_options::Step::Invoke(step) => {
@@ -243,7 +247,7 @@ where
     loop {
         budget.charge(host, Resource::Fuel, 1)?;
         let step = pin!(json_value::process(
-            host,
+            context,
             budget,
             heap,
             plan.work,

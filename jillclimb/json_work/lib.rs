@@ -9,6 +9,8 @@ use core::num::NonZeroUsize;
 use core::ops::Range;
 use core::pin::pin;
 
+use bigint::BigInt;
+use bigint_store::View;
 use heap::{Heap, HeapHost, ObjectKind};
 use json::{Record, Slot};
 use json_output::{Part, Walk};
@@ -25,6 +27,63 @@ pub trait JsonHost: HeapHost {
         &self,
         count: usize,
     ) -> impl Future<Output = Result<Self::JsonBuffer, Self::Error>>;
+}
+
+/// Host and optional read-only integer table for the current step. A
+/// suspended callback never retains table borrows across guest execution.
+pub struct Context<'a, H> {
+    host: &'a H,
+    integers: Option<View<'a>>,
+}
+
+impl<'a, H: JsonHost> Context<'a, H> {
+    pub const fn new(host: &'a H, integers: View<'a>) -> Self {
+        Self {
+            host,
+            integers: Some(integers),
+        }
+    }
+
+    pub const fn host(&self) -> &'a H {
+        self.host
+    }
+
+    /// Resolve the primitive that cannot be spelled inline.
+    pub fn integer(&self, value: Value) -> Result<Option<BigInt<'a>>, Fault<H::Error>> {
+        if let Value::BigInt(id) = value
+            && id.index() != 0
+        {
+            let table = self.integers.as_ref().ok_or(Fault::Unsupported)?;
+            Ok(Some(table.get(id)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Supply the one primitive spelling that requires realm storage.
+    /// Short values including 0n continue to use inline spellings.
+    pub async fn spelling(
+        &self,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        value: Value,
+    ) -> Result<Value, Fault<H::Error>> {
+        if let Some(integer) = self.integer(value)? {
+            let text = pin!(bigint_format::format(self.host, budget, heap, integer, 10)).await?;
+            Ok(Value::String(text))
+        } else {
+            Ok(value)
+        }
+    }
+}
+
+impl<'a, H> From<&'a H> for Context<'a, H> {
+    fn from(host: &'a H) -> Self {
+        Self {
+            host,
+            integers: None,
+        }
+    }
 }
 
 /// Own the scratch reservation across guest calls. Create one per top-level

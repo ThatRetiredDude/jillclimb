@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/bigint_format",
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/heap",
@@ -35,8 +36,10 @@ host_test(
     src = "test.rs",
     deps = [
         ":json_builtin",
+        "//jillclimb/bigint_store",
         "//jillclimb/call",
         "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/property",

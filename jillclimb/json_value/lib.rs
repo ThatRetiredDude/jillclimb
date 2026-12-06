@@ -10,7 +10,7 @@ use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use json_output::{Key, Member, Scalar, Walk};
-use json_work::{Entry, JsonHost, Work};
+use json_work::{Context, Entry, JsonHost, Work};
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
 use value::{ObjectId, StringId, Value};
@@ -42,7 +42,7 @@ enum Phase {
 }
 
 pub async fn process<H>(
-    host: &H,
+    context: &Context<'_, H>,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     work: &mut Work<H>,
@@ -52,6 +52,7 @@ pub async fn process<H>(
 where
     H: JsonHost,
 {
+    let host = context.host();
     let (mut phase, mut value) = if let Some((resume, result)) = pending {
         match result {
             Ok(v) => {
@@ -156,7 +157,8 @@ where
                 };
                 work.pop_walk()?;
                 if hint == Hint::String {
-                    let Some(text) = Key::new(host, budget, heap, primitive)? else {
+                    let text = pin!(context.spelling(budget, heap, primitive)).await?;
+                    let Some(text) = Key::new(host, budget, heap, text)? else {
                         return Ok(TYPE_ERROR);
                     };
                     return Ok(Step::Emit(Item::Scalar(Scalar::String(text))));

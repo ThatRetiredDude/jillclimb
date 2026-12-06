@@ -9,7 +9,7 @@ use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::Text;
 use heap::{Heap, ObjectKind};
 use json_output::{Gap, Key, Options};
-use json_work::{Entry, JsonHost, Work};
+use json_work::{Context, Entry, JsonHost, Work};
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
 use value::{ObjectId, Value};
@@ -67,7 +67,7 @@ enum Action {
 /// The captured array length and index survive every getter and conversion.
 /// A suspended conversion uses the original arguments from the VM frame.
 pub async fn prepare<H>(
-    host: &H,
+    context: &Context<'_, H>,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     work: &mut Work<H>,
@@ -77,6 +77,7 @@ pub async fn prepare<H>(
 where
     H: JsonHost,
 {
+    let host = context.host();
     let mut list = None;
     let mut replacer = None;
     if let Value::Object(array) = call.arg(1) {
@@ -199,7 +200,11 @@ where
                         next: Next::Primitive(target, next),
                     })));
                 };
-                value = primitive;
+                value = if target.hint() == Hint::String {
+                    pin!(context.spelling(budget, heap, primitive)).await?
+                } else {
+                    primitive
+                };
                 Action::Converted(target)
             }
             Action::Converted(Target::Item(list)) => {

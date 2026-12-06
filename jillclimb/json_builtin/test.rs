@@ -9,6 +9,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+use bigint_store::BigInts;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use intrinsic::{Builtin, Intrinsic, JsonMethod, WellKnownSymbol};
@@ -806,6 +807,102 @@ fn input_spelling_is_temporary() {
             panic!("expected a raw JSON object")
         };
         assert_eq!(stringify(&mut test, &[raw]), [49, 50, 51]);
+    }
+}
+
+/// Interruptions between integer formatting and the first callback must
+/// discard both the decimal digits and the tentative root holder.
+#[test]
+fn integer_input_publication() {
+    let digits: Vec<_> = i128::MIN.to_string().encode_utf16().collect();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut test = Fixture::new(&policy);
+        let mut integers = BigInts::new();
+        let id = ready(integers.intern_i128(&heap_test_host::Local, &mut test.budget, i128::MIN))
+            .unwrap();
+        let args = [Value::BigInt(id), Value::Object(test.callable())];
+        ready(test.heap.reserve(&test.host, &mut test.budget, 32, 256)).unwrap();
+        let mut scope = json_builtin::WorkScope::new(&mut test.budget);
+        let (budget, work) = scope.split();
+        let memory = budget.used(Resource::MemoryBytes);
+        let context = || json_builtin::Context::new(&test.host, integers.view().unwrap());
+        for skip in [0, 1] {
+            for request in [
+                Request::Refuse,
+                Request::Short,
+                Request::Long,
+                Request::Suspend,
+            ] {
+                test.host.skip.set(skip);
+                test.host.request.set(request);
+                {
+                    let future = json_builtin::begin(
+                        context(),
+                        budget,
+                        &mut test.heap,
+                        work,
+                        JsonMethod::Parse,
+                        arguments(&args),
+                    );
+                    let result = pin!(future).poll(&mut Context::from_waker(Waker::noop()));
+                    match request {
+                        Request::Refuse => {
+                            assert!(matches!(result, Poll::Ready(Err(Fault::Host(Refusal)))))
+                        }
+                        Request::Suspend => assert!(result.is_pending()),
+                        _ => assert!(matches!(result, Poll::Ready(Err(Fault::Capacity)))),
+                    }
+                }
+                assert_eq!(work.end(), 0);
+                assert_eq!(budget.used(Resource::MemoryBytes), memory);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+                assert!(
+                    test.heap
+                        .find(&test.host, budget, &digits)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        test.host.request.set(Request::Exact);
+        let result = ready(json_builtin::begin(
+            context(),
+            budget,
+            &mut test.heap,
+            work,
+            JsonMethod::Parse,
+            arguments(&args[..1]),
+        ))
+        .unwrap();
+        assert!(matches!(
+            result,
+            CallStep::Complete(BuiltinStep::Return(Value::Number(_)))
+        ));
+        assert!(
+            test.heap
+                .find(&test.host, budget, &digits)
+                .unwrap()
+                .is_none()
+        );
+        let result = ready(json_builtin::begin(
+            context(),
+            budget,
+            &mut test.heap,
+            work,
+            JsonMethod::RawJson,
+            arguments(&args),
+        ))
+        .unwrap();
+        assert!(matches!(
+            result,
+            CallStep::Complete(BuiltinStep::Return(Value::Object(_)))
+        ));
+        assert!(
+            test.heap
+                .find(&test.host, budget, &digits)
+                .unwrap()
+                .is_some()
+        );
     }
 }
 

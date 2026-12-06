@@ -17,7 +17,9 @@ use primitive::Hint;
 use property::Descriptor;
 use value::{PropertyKey, StringId, Value};
 
-pub use json_work::{JsonHost, JsonRecord, Work, WorkScope};
+pub use json_work::{Context, JsonHost, JsonRecord, Work, WorkScope};
+
+const RAW: &str = "rawJSON";
 
 /// Only the topmost active JSON call can resume using these records.
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +46,14 @@ struct Layout {
 }
 
 impl Layout {
+    const fn raw() -> Self {
+        Self {
+            slots: 3,
+            units: RAW.len(),
+            longest_token: 0,
+        }
+    }
+
     fn add<E>(&mut self, slots: usize, units: usize) -> Result<(), Fault<E>> {
         self.slots = self.slots.checked_add(slots).ok_or(Fault::Overflow)?;
         self.units = self.units.checked_add(units).ok_or(Fault::Overflow)?;
@@ -103,8 +113,8 @@ where
 }
 
 /// Enter a JSON method from a guest frame.
-pub async fn begin<H>(
-    host: &H,
+pub async fn begin<'a, H, C>(
+    context: C,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     work: &mut Work<H>,
@@ -112,8 +122,11 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: JsonHost,
+    H: JsonHost + 'a,
+    C: Into<Context<'a, H>>,
 {
+    let context = context.into();
+    let host = context.host();
     budget.charge(host, Resource::Fuel, 1)?;
     if call.new_target.is_some() {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
@@ -132,7 +145,7 @@ where
             CallStep::Complete(BuiltinStep::Return(Value::Boolean(raw)))
         }
         JsonMethod::Stringify => pin!(json_stringify::stringify(
-            host, budget, heap, work, call, None
+            &context, budget, heap, work, call, None
         ))
         .await?
         .map_resume(Next::Stringify),
@@ -142,7 +155,7 @@ where
             }
             let input = pin!(primitive::begin(host, budget, heap, value, Hint::String)).await?;
             pin!(converted(
-                host,
+                &context,
                 budget,
                 heap,
                 work,
@@ -156,8 +169,8 @@ where
     finish(host, guard, base, step)
 }
 
-pub async fn resume<H>(
-    host: &H,
+pub async fn resume<'a, H, C>(
+    context: C,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     work: &mut Work<H>,
@@ -166,8 +179,11 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: JsonHost,
+    H: JsonHost + 'a,
+    C: Into<Context<'a, H>>,
 {
+    let context = context.into();
+    let host = context.host();
     if work.end() != resume.end {
         return Err(Fault::InvalidState);
     }
@@ -177,7 +193,7 @@ where
         Next::Input(method, next) => {
             let input = pin!(primitive::resume(host, budget, heap, next, result)).await?;
             pin!(converted(
-                host,
+                &context,
                 budget,
                 heap,
                 work,
@@ -188,7 +204,7 @@ where
             .await?
         }
         Next::Stringify(next) => pin!(json_stringify::stringify(
-            host,
+            &context,
             budget,
             heap,
             work,
@@ -227,7 +243,7 @@ where
 }
 
 async fn converted<H>(
-    host: &H,
+    context: &Context<'_, H>,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     work: &mut Work<H>,
@@ -241,18 +257,53 @@ where
     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
         return Ok(step.map_resume(|input| Next::Input(method, input)));
     };
+    let host = context.host();
     budget.charge(host, Resource::Fuel, 1)?;
+    let mut batch = None;
+    let (heap, value) = if let Some(integer) = context.integer(value)? {
+        // A decimal integer parses as a single number. Reserve its text
+        // and the possible raw object or first reviver context together.
+        let capacity = bigint_format::capacity(integer, 10)?;
+        let mut layout = Layout::default();
+        if method == JsonMethod::RawJson {
+            layout = Layout::raw();
+        } else if let Value::Object(id) = reviver
+            && heap.kind(id)?.is_callable()
+        {
+            let (slots, units) = json_revive::capacity(capacity).ok_or(Fault::Overflow)?;
+            layout.add(slots, units)?;
+        }
+        layout.add(1, capacity)?;
+        pin!(heap.reserve(host, budget, layout.slots, layout.units)).await?;
+        let heap = &mut **batch.insert(heap.batch());
+        let text = bigint_format::format_in(host, budget, heap, integer, 10)?;
+        (heap, Value::String(text))
+    } else {
+        (heap, value)
+    };
     let Some(source) = Source::new(value)? else {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     };
     let interned = matches!(value, Value::String(_));
-    if method == JsonMethod::Parse {
-        pin!(parse(host, budget, heap, work, &source, interned, reviver)).await
+    let step = if method == JsonMethod::Parse {
+        pin!(parse(host, budget, heap, work, &source, interned, reviver)).await?
     } else {
-        Ok(CallStep::Complete(
-            pin!(raw(host, budget, heap, &source, interned)).await?,
-        ))
+        CallStep::Complete(pin!(raw(host, budget, heap, &source, interned)).await?)
+    };
+    budget.check(host)?;
+    // Numeric completion can discard the temporary spelling. A reviver
+    // or a raw object retains the exact digits.
+    if let Some(batch) = batch
+        && matches!(
+            step,
+            CallStep::Call { .. }
+                | CallStep::Forward { .. }
+                | CallStep::Complete(BuiltinStep::Return(Value::Object(_)))
+        )
+    {
+        batch.commit();
     }
+    Ok(step)
 }
 
 async fn parse<H>(
@@ -446,12 +497,7 @@ where
     if let Err(error) = json::raw(units, || budget.charge(host, Resource::Fuel, 1)) {
         return parse_error(error);
     }
-    let name = "rawJSON";
-    let mut layout = Layout {
-        slots: 3,
-        units: name.len(),
-        longest_token: 0,
-    };
+    let mut layout = Layout::raw();
     if !interned {
         layout.add(1, units.len())?;
     }
@@ -459,7 +505,7 @@ where
         .await?;
     let mut batch = heap.batch();
     let source = source.intern(host, budget, &mut batch)?;
-    let key = batch.intern_str(host, budget, name)?;
+    let key = batch.intern_str(host, budget, RAW)?;
     let object = batch.create_object(host, budget, ObjectKind::RawJson, None)?;
     let property = Descriptor {
         configurable: false,

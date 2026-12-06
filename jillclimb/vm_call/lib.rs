@@ -556,10 +556,11 @@ where
             output = Ok(CallStep::Complete(done));
         } else if let ObjectKind::Builtin(Builtin::Json(method)) = kind {
             builtin::check_call(host, view.budget, self.heap, call)?;
+            let context = json_builtin::Context::new(host, self.integers.view()?);
             invoke!(
                 output,
                 Resume::Json,
-                json_builtin::begin(host, view.budget, self.heap, self.json, method, call)
+                json_builtin::begin(context, view.budget, self.heap, self.json, method, call)
             );
         } else if let ObjectKind::Builtin(builtin) = kind {
             invoke!(
@@ -627,11 +628,12 @@ where
                 builtin::check_call(host, view.budget, self.heap, call)?;
                 let (Ok(value) | Err(value)) = result;
                 self.heap.check_value(value)?;
+                let context = json_builtin::Context::new(host, self.integers.view()?);
                 invoke!(
                     output,
                     Resume::Json,
                     json_builtin::resume(
-                        host,
+                        context,
                         view.budget,
                         self.heap,
                         self.json,
