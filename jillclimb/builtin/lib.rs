@@ -6,7 +6,10 @@ use core::pin::pin;
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::Heap;
-use intrinsic::{ArrayMethod, Builtin, FunctionMethod, IteratorMethod, Key, Role, WellKnownSymbol};
+use intrinsic::{
+    ArrayMethod, AsyncIteratorMethod, Builtin, FunctionMethod, IteratorMethod, Key, Role,
+    WellKnownSymbol,
+};
 use policy::{Budget, Fault, Resource};
 use value::Value;
 
@@ -45,8 +48,10 @@ enum Next {
     ArrayCallback(array_callback::Resume),
     ArrayIterator(array_iterator::Resume),
     Bind(function_builtin::Bind),
+    Boolean(boolean_builtin::Resume),
     Error(error_builtin::Resume),
     HasInstance(instanceof::Resume),
+    Locale(locale_builtin::Resume),
     Math(math_builtin::Resume),
     Object(object_builtin::Resume),
     Reflect(reflect_builtin::Resume),
@@ -96,6 +101,7 @@ where
     }
     let def = builtin.definition();
     if builtin == Builtin::Iterator(IteratorMethod::Iterator)
+        || builtin == Builtin::AsyncIterator(AsyncIteratorMethod::AsyncIterator)
         || (def.role == Role::Getter && def.key == Key::Symbol(WellKnownSymbol::Species))
     {
         return Ok(CallStep::Complete(BuiltinStep::Return(call.receiver)));
@@ -149,6 +155,18 @@ where
     }
     if let Builtin::String(method) = builtin {
         return invoke!(String, string_call::begin(host, budget, heap, method, call));
+    }
+    if let Builtin::Locale(method) = builtin {
+        return invoke!(
+            Locale,
+            locale_builtin::begin(host, budget, heap, method, call)
+        );
+    }
+    if let Builtin::Boolean(method) = builtin {
+        return invoke!(
+            Boolean,
+            boolean_builtin::begin(host, budget, heap, method, call)
+        );
     }
     if let Builtin::Math(method) = builtin {
         return invoke!(Math, math_builtin::begin(host, budget, heap, method, call));
@@ -223,6 +241,14 @@ where
             String,
             string_call::resume(host, budget, heap, next, call, result)
         ),
+        Next::Boolean(next) => invoke!(
+            Boolean,
+            boolean_builtin::resume(host, budget, heap, next, result)
+        ),
+        Next::Locale(next) => invoke!(
+            Locale,
+            locale_builtin::resume(host, budget, heap, next, result)
+        ),
         Next::Math(next) => invoke!(
             Math,
             math_builtin::resume(host, budget, heap, next, call, result)
@@ -282,9 +308,6 @@ where
     }
     if let Builtin::Json(method) = builtin {
         return pin!(json_builtin::call(host, budget, heap, method, call)).await;
-    }
-    if let Builtin::Boolean(method) = builtin {
-        return pin!(boolean_builtin::call(host, budget, heap, method, call)).await;
     }
     if let Builtin::Number(method) = builtin {
         return pin!(number_builtin::call(host, budget, heap, method, call)).await;

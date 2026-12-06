@@ -19,6 +19,7 @@ interpreter_library(
         "//jillclimb/intl_builtin",
         "//jillclimb/intrinsic",
         "//jillclimb/json_builtin",
+        "//jillclimb/locale_builtin",
         "//jillclimb/math_builtin",
         "//jillclimb/number_builtin",
         "//jillclimb/object_builtin",

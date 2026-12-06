@@ -8,9 +8,9 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
 use heap::ObjectKind;
 use heap_test_host::{Local, ready};
 use intrinsic::{
-    ArrayMethod, BooleanMethod, Builtin, DateMethod, ErrorMethod, FunctionMethod, IntlMethod,
-    Intrinsic, MathMethod, NumberMethod, ObjectMethod, ReflectMethod, RegExpMethod, StringMethod,
-    SymbolMethod, UriMethod,
+    ArrayMethod, AsyncIteratorMethod, BooleanMethod, Builtin, DateMethod, ErrorMethod,
+    FunctionMethod, IntlMethod, Intrinsic, MathMethod, NumberMethod, ObjectMethod, ReflectMethod,
+    RegExpMethod, StringMethod, SymbolMethod, UriMethod,
 };
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Kind, Partial};
@@ -86,7 +86,7 @@ fn captured_json_function() {
     );
 }
 
-/// A species getter returns the actual receiver even when it is a primitive.
+/// Species getters and the async iterator method return even a primitive receiver.
 #[test]
 fn species_receiver() {
     let mut budget = Budget::new(&Policy::default());
@@ -96,11 +96,15 @@ fn species_receiver() {
         new_target: None,
         args: &[],
     };
-    let builtin = Builtin::Array(ArrayMethod::Species);
-    assert_eq!(
-        ready(dispatch(&Local, &mut budget, &mut heap, builtin, call)).unwrap(),
-        BuiltinStep::Return(call.receiver)
-    );
+    for builtin in [
+        Builtin::Array(ArrayMethod::Species),
+        Builtin::AsyncIterator(AsyncIteratorMethod::AsyncIterator),
+    ] {
+        assert_eq!(
+            ready(dispatch(&Local, &mut budget, &mut heap, builtin, call)).unwrap(),
+            BuiltinStep::Return(call.receiver)
+        );
+    }
 }
 
 /// Invalid handles must fail even when an operation ignores an extra argument.
