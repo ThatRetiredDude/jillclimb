@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_text",
+    src = "lib.rs",
+    visibility = ["//jillclimb/regexp:__subpackages__"],
+)
+
+host_test(
+    name = "regexp_text_test",
+    src = "test.rs",
+    deps = [":regexp_text"],
+)
