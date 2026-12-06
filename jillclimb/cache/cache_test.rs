@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::RefCell;
 use std::collections::TryReserveError;
 use std::convert::Infallible;
 use std::error::Error;
 use std::slice::Iter;
+use std::sync::Mutex;
 
 use cache::import_with_budget;
 use host::{Local, run};
@@ -23,7 +23,7 @@ const RETURN: CacheRecord<'static> =
     CacheRecord::Instruction(Instruction::Return { src: Register(0) });
 
 #[derive(Default)]
-struct Services(RefCell<Vec<Capability>>);
+struct Services(Mutex<Vec<Capability>>);
 
 impl Host for Services {
     type Error = TryReserveError;
@@ -33,12 +33,12 @@ impl Host for Services {
     }
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        self.0.borrow_mut().push(Capability::Clock);
+        self.0.lock().unwrap().push(Capability::Clock);
         Ok(Some(17))
     }
 
     async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
-        self.0.borrow_mut().push(Capability::Random);
+        self.0.lock().unwrap().push(Capability::Random);
         Ok(Some(1 << 63))
     }
 }
@@ -165,7 +165,7 @@ fn capabilities_belong_to_the_realm() {
         &mut export_cache(&compiled),
     ))
     .unwrap();
-    assert!(producer.0.borrow().is_empty());
+    assert!(producer.0.lock().unwrap().is_empty());
     for program in [&compiled, &imported] {
         let host = Services::default();
         let granted = Realm::new(&host, &Policy::default());
@@ -174,7 +174,7 @@ fn capabilities_belong_to_the_realm() {
             Err(ExecutionError::Exception(Value::Number(34.5)))
         ));
         assert_eq!(
-            host.0.borrow().as_slice(),
+            host.0.lock().unwrap().as_slice(),
             [Capability::Clock, Capability::Random, Capability::Clock]
         );
         let denied = Realm::new(&Local, &policy);

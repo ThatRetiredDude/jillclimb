@@ -2,13 +2,13 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
@@ -24,11 +24,11 @@ const SOURCE: &str = "{ let x = '🪁'; /abc/; /(🪁)+/du; x; }";
 
 #[derive(Default)]
 struct Storage {
-    action: Cell<Option<(Request, Action)>>,
-    cancelled: Cell<bool>,
-    live: Rc<Cell<usize>>,
-    calls: Cell<usize>,
-    pattern_slots: Cell<usize>,
+    action: Mutex<Option<(Request, Action)>>,
+    cancelled: AtomicBool,
+    live: Arc<AtomicUsize>,
+    calls: AtomicUsize,
+    pattern_slots: AtomicUsize,
 }
 
 impl Storage {
@@ -36,8 +36,8 @@ impl Storage {
     where
         T: Default,
     {
-        self.calls.set(self.calls.get() + 1);
-        let action = self.action.get().filter(|&(k, _)| k == kind);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let action = self.action.lock().unwrap().filter(|&(k, _)| k == kind);
         let count = match action {
             Some((_, Action::Refuse)) => return Err(Injected::Host(kind)),
             Some((_, Action::Short)) => count - 1,
@@ -45,15 +45,15 @@ impl Storage {
             None | Some((_, Action::Pending)) => count,
         };
         let slots = host::storage(count).map_err(|_| Injected::Host(kind))?;
-        self.live.set(self.live.get() + 1);
+        self.live.fetch_add(1, Ordering::Relaxed);
         let buffer = Buffer {
             slots,
-            live: Rc::clone(&self.live),
+            live: Arc::clone(&self.live),
         };
         // A partially fulfilled request must release its allocation even
         // if the importer never receives a completed buffer.
         poll_fn(|_| {
-            if self.action.get() == Some((kind, Action::Pending)) {
+            if *self.action.lock().unwrap() == Some((kind, Action::Pending)) {
                 Poll::Pending
             } else {
                 Poll::Ready(())
@@ -64,7 +64,7 @@ impl Storage {
     }
 
     fn check_cleanup(&self, budget: &Budget) {
-        assert_eq!(self.live.get(), 0);
+        assert_eq!(self.live.load(Ordering::Relaxed), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
@@ -74,7 +74,7 @@ impl Host for Storage {
     type Error = Injected;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Ordering::Relaxed)
     }
 }
 
@@ -83,8 +83,8 @@ impl PatternHost for Storage {
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
         // Only the image remains live after control-flow verification.
-        assert_eq!(self.live.get(), 1);
-        self.pattern_slots.set(count);
+        assert_eq!(self.live.load(Ordering::Relaxed), 1);
+        self.pattern_slots.store(count, Ordering::Relaxed);
         self.request(Request::Pattern, count).await
     }
 }
@@ -107,7 +107,7 @@ impl CodeHost for Storage {
 
 struct Buffer<T> {
     slots: Vec<T>,
-    live: Rc<Cell<usize>>,
+    live: Arc<AtomicUsize>,
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
@@ -124,7 +124,7 @@ impl<T> AsMut<[T]> for Buffer<T> {
 
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
-        self.live.set(self.live.get() - 1);
+        self.live.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -177,7 +177,7 @@ impl<R: CacheReader<Error = Fault<Infallible>>> CacheReader for Reader<'_, R> {
 
     fn next_record(&mut self) -> Result<Option<CacheRecord<'_>>, Self::Error> {
         if self.reads == self.stop {
-            self.host.cancelled.set(self.cancel);
+            self.host.cancelled.store(self.cancel, Ordering::Relaxed);
             return Err(Injected::Codec(self.stop));
         }
         self.reads += 1;
@@ -196,8 +196,8 @@ fn program() -> Program<Vec<u8>> {
 }
 
 fn retry(host: &Storage, budget: &mut Budget, original: &Program<Vec<u8>>) {
-    host.action.set(None);
-    let before = host.calls.get();
+    *host.action.lock().unwrap() = None;
+    let before = host.calls.load(Ordering::Relaxed);
     let imported = run(import_with_budget(
         host,
         budget,
@@ -206,8 +206,8 @@ fn retry(host: &Storage, budget: &mut Budget, original: &Program<Vec<u8>>) {
         &mut export_cache(original),
     ))
     .unwrap();
-    assert_eq!(host.calls.get() - before, 3);
-    assert_eq!(host.live.get(), 1);
+    assert_eq!(host.calls.load(Ordering::Relaxed) - before, 3);
+    assert_eq!(host.live.load(Ordering::Relaxed), 1);
     let bytes = imported.byte_len();
     assert_eq!(bytes, original.byte_len());
     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
@@ -227,7 +227,7 @@ fn storage_failures() {
         for kind in [Request::Code, Request::Verifier, Request::Pattern] {
             for action in [Action::Refuse, Action::Short, Action::Long] {
                 let host = Storage::default();
-                host.action.set(Some((kind, action)));
+                *host.action.lock().unwrap() = Some((kind, action));
                 let mut budget = Budget::new(&policy);
                 let result = run(import_with_budget(
                     &host,
@@ -265,8 +265,8 @@ fn storage_failures() {
     }
 }
 
-/// Dropping a suspended import releases both pending and completed buffers.
-/// A resumed import shares its meter and polls for cancellation.
+/// Import can suspend at any storage request and move to a different thread.
+/// Resume preserves the meter. Cancellation and drop release every buffer.
 #[test]
 fn suspension() {
     let original = program();
@@ -274,7 +274,7 @@ fn suspension() {
         for kind in [Request::Code, Request::Verifier, Request::Pattern] {
             for stop in [Stop::Cancel, Stop::Drop, Stop::Resume] {
                 let host = Storage::default();
-                host.action.set(Some((kind, Action::Pending)));
+                *host.action.lock().unwrap() = Some((kind, Action::Pending));
                 let mut budget = Budget::new(&policy);
                 {
                     let mut reader = export_cache(&original);
@@ -285,12 +285,23 @@ fn suspension() {
                         original.options(),
                         &mut reader
                     ));
+                    thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                let mut ctx = Context::from_waker(Waker::noop());
+                                assert!(pending.as_mut().poll(&mut ctx).is_pending());
+                            })
+                            .join()
+                            .unwrap();
+                    });
                     let mut ctx = Context::from_waker(Waker::noop());
-                    assert!(pending.as_mut().poll(&mut ctx).is_pending());
-                    assert_eq!(host.live.get(), if kind == Request::Code { 1 } else { 2 });
+                    assert_eq!(
+                        host.live.load(Ordering::Relaxed),
+                        if kind == Request::Code { 1 } else { 2 }
+                    );
                     match stop {
                         Stop::Cancel => {
-                            host.cancelled.set(true);
+                            host.cancelled.store(true, Ordering::Relaxed);
                             assert!(matches!(
                                 pending.as_mut().poll(&mut ctx),
                                 Poll::Ready(Err(CacheError::Fault(Fault::Cancelled)))
@@ -298,7 +309,7 @@ fn suspension() {
                         }
                         Stop::Drop => {}
                         Stop::Resume => {
-                            host.action.set(None);
+                            *host.action.lock().unwrap() = None;
                             let Poll::Ready(Ok(imported)) = pending.as_mut().poll(&mut ctx) else {
                                 panic!("import did not complete");
                             };
@@ -318,7 +329,7 @@ fn suspension() {
                 }
                 host.check_cleanup(&budget);
                 if stop == Stop::Cancel {
-                    host.cancelled.set(false);
+                    host.cancelled.store(false, Ordering::Relaxed);
                     assert_eq!(budget.check(&host), Err(Fault::Cancelled));
                 } else {
                     retry(&host, &mut budget, &original);
@@ -360,11 +371,11 @@ fn interrupted_reader() {
                 .err()
                 .unwrap();
                 assert_eq!(reader.reads, stop);
-                assert_eq!(host.calls.get(), usize::from(stop > 1));
+                assert_eq!(host.calls.load(Ordering::Relaxed), usize::from(stop > 1));
                 host.check_cleanup(&budget);
                 if cancel {
                     assert_eq!(error, CacheError::Fault(Fault::Cancelled));
-                    host.cancelled.set(false);
+                    host.cancelled.store(false, Ordering::Relaxed);
                     assert_eq!(budget.check(&host), Err(Fault::Cancelled));
                 } else {
                     let cause = error.source().unwrap().downcast_ref::<Injected>();
@@ -386,7 +397,7 @@ fn verification_peak() {
     let probe = Storage::default();
     retry(&probe, &mut Budget::new(&Policy::default()), &original);
     let flow = count * size_of::<VerificationSlot>();
-    let patterns = probe.pattern_slots.get() * size_of::<PatternSlot>();
+    let patterns = probe.pattern_slots.load(Ordering::Relaxed) * size_of::<PatternSlot>();
     assert!(patterns > flow);
     let peak = original.byte_len() + patterns;
     let work = 1 + SOURCE.len() + original.verify_work();

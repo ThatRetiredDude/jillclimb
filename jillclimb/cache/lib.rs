@@ -23,7 +23,9 @@ const HEADER_BYTES: usize = 38;
 
 /// Decode one record at a time. Reject unknown tags, truncation, out-of-range
 /// fields and invalid encodings in the codec. Return `None` only at EOF.
-pub trait CacheReader {
+/// Import owns the mutable borrow across storage requests and can resume on
+/// another thread. The reader need not support concurrent access.
+pub trait CacheReader: Send {
     type Error;
 
     fn next_record(&mut self) -> Result<Option<CacheRecord<'_>>, Self::Error>;
