@@ -4,10 +4,11 @@
 use std::cell::Cell;
 use std::future::poll_fn;
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use call::{BuiltinStep, Call, ErrorKind};
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{DateMethod, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
@@ -101,16 +102,18 @@ impl Realm {
 struct Clock {
     reads: Cell<usize>,
     millis: Cell<i64>,
-    cancelled: Cell<bool>,
+    cancelled: Rc<Cell<bool>>,
+    on_write: Rc<Cell<bool>>,
     pending: bool,
 }
 
 impl Clock {
-    const fn new(millis: i64) -> Self {
+    fn new(millis: i64) -> Self {
         Self {
             reads: Cell::new(0),
             millis: Cell::new(millis),
-            cancelled: Cell::new(false),
+            cancelled: Rc::default(),
+            on_write: Rc::default(),
             pending: false,
         }
     }
@@ -136,11 +139,15 @@ impl Host for Clock {
 }
 
 impl HeapHost for Clock {
-    type HeapSlots = <Local as HeapHost>::HeapSlots;
+    type HeapSlots = ClockSlots;
     type StringUnits = <Local as HeapHost>::StringUnits;
 
-    fn heap_slots(&self, n: usize) -> impl Future<Output = Result<Self::HeapSlots, Self::Error>> {
-        Local.heap_slots(n)
+    async fn heap_slots(&self, n: usize) -> Result<Self::HeapSlots, Self::Error> {
+        Ok(ClockSlots {
+            slots: Local.heap_slots(n).await?,
+            cancelled: Rc::clone(&self.cancelled),
+            on_write: Rc::clone(&self.on_write),
+        })
     }
 
     fn string_units(
@@ -148,6 +155,56 @@ impl HeapHost for Clock {
         n: usize,
     ) -> impl Future<Output = Result<Self::StringUnits, Self::Error>> {
         Local.string_units(n)
+    }
+}
+
+struct ClockSlots {
+    slots: Vec<HeapSlot>,
+    cancelled: Rc<Cell<bool>>,
+    on_write: Rc<Cell<bool>>,
+}
+
+impl AsRef<[HeapSlot]> for ClockSlots {
+    fn as_ref(&self) -> &[HeapSlot] {
+        &self.slots
+    }
+}
+
+impl AsMut<[HeapSlot]> for ClockSlots {
+    fn as_mut(&mut self) -> &mut [HeapSlot] {
+        if self.on_write.get() {
+            self.cancelled.set(true);
+        }
+        &mut self.slots
+    }
+}
+
+/// Cancellation at the last mutable buffer view cannot overwrite `[[DateValue]]`.
+#[test]
+fn cancelled_setter() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Clock::new(0);
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        let kind = ObjectKind::Date(123.0);
+        let id = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        host.on_write.set(true);
+        assert!(matches!(
+            ready(date_builtin::call(
+                &host,
+                &mut budget,
+                &mut heap,
+                DateMethod::SetTime,
+                Call {
+                    new_target: None,
+                    receiver: Value::Object(id),
+                    args: &[Value::Number(0.0)]
+                }
+            )),
+            Err(Fault::Cancelled)
+        ));
+        assert_eq!(heap.kind(id).unwrap(), kind);
     }
 }
 

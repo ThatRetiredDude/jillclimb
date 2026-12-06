@@ -96,8 +96,7 @@ impl Setter {
             Time::make(year, month, day, hour, minute, second, millisecond)
         };
         let number = result.map_or(f64::NAN, Time::number);
-        budget.check(host)?;
-        heap.set_kind(id, ObjectKind::Date(number))?;
+        heap.transition(host, budget, id, |_| Ok(ObjectKind::Date(number)))?;
         Ok(BuiltinStep::Return(Value::Number(number)))
     }
 }
