@@ -16,6 +16,7 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/primitive",
         "//jillclimb/property",
+        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )

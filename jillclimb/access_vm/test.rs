@@ -474,3 +474,72 @@ fn integer_keys() {
             .is_none()
     );
 }
+
+/// A plain key operation interrupted before publishing the property must
+/// leave no newly interned key in the realm.
+#[test]
+fn interrupted_inline_key() {
+    use access_vm::Action;
+    use bigint_store::BigInts;
+    use policy::{Fault, Limit, Resource};
+
+    let mut dirty = Vec::new();
+    for (action, integer) in [
+        (Action::Define(Value::Null), false),
+        (
+            Action::Set {
+                value: Value::Null,
+                strict: true,
+            },
+            false,
+        ),
+        (Action::Get, true),
+        (Action::Define(Value::Null), true),
+    ] {
+        for fuel in 0..=1024 {
+            let (mut budget, mut heap) = realm();
+            let object = result(ready(new_object(&Local, &mut budget, &mut heap)).unwrap());
+            let mut integers = BigInts::new();
+            let key = if integer {
+                Value::BigInt(
+                    ready(integers.intern64(&Local, &mut budget, 123_456, false)).unwrap(),
+                )
+            } else {
+                Value::Number(123_456.0)
+            };
+            let mut policy = Policy::permissive();
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let step = ready(access_vm::begin(
+                &Local,
+                &mut Budget::new(&policy),
+                &mut heap,
+                &integers,
+                object,
+                key,
+                action,
+            ));
+            match step {
+                Ok(step) => {
+                    assert!(matches!(complete(step), BuiltinStep::Return(_)));
+                    break;
+                }
+                Err(Fault::Exhausted(Resource::Fuel)) => {
+                    if heap
+                        .find_index(&Local, &mut budget, 123_456)
+                        .unwrap()
+                        .is_some()
+                    {
+                        dirty.push((action, key, fuel));
+                        break;
+                    }
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            assert!(fuel < 1024, "no successful operation observed");
+        }
+    }
+    assert!(
+        dirty.is_empty(),
+        "published keys on interruption at {dirty:?}"
+    );
+}

@@ -7,14 +7,15 @@ use core::pin::pin;
 use access::{Get, Set};
 use bigint_store::{BigIntHost, BigInts};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use coerce::{Text, to_property_key};
+use coerce::Text;
 use descriptor_value::normalize_length;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
 use property::Descriptor;
-use value::{PropertyKey, Value};
+use to_object::to_object_in;
+use value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -66,13 +67,16 @@ impl Reference {
     where
         H: HeapHost + BigIntHost,
     {
-        let CallStep::Complete(BuiltinStep::Return(mut key)) = step else {
+        let CallStep::Complete(BuiltinStep::Return(key)) = step else {
             return Ok(step.map_resume(|next| Resume(Phase::Key(self, next))));
         };
         if let Value::BigInt(id) = key {
             let integer = integers.get(id)?;
-            key =
-                Value::String(pin!(bigint_format::format(host, budget, heap, integer, 10)).await?);
+            let capacity = bigint_format::capacity(integer, 10)?;
+            return pin!(self.staged(host, budget, heap, capacity, |budget, heap| {
+                bigint_format::format_in(host, budget, heap, integer, 10)
+            }))
+            .await;
         }
         pin!(self.primitive(host, budget, heap, key)).await
     }
@@ -91,15 +95,21 @@ impl Reference {
         if self.invalid() {
             return Ok(CallStep::Complete(TYPE_ERROR));
         }
-        if matches!(self.action, Action::Get) && !matches!(key, Value::Symbol(_) | Value::String(_))
-        {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let text = Text::new(key)?.ok_or(Fault::InvalidState)?;
-            let name = text.inline().ok_or(Fault::InvalidState)?;
-            let got = pin!(access::named_v(host, budget, heap, self.receiver, name)).await?;
-            return Ok(getter(self.receiver, got));
-        }
-        let key = pin!(to_property_key(host, budget, heap, key)).await?;
+        let key = match key {
+            Value::String(id) => PropertyKey::String(id),
+            Value::Symbol(id) => PropertyKey::Symbol(id),
+            Value::Null
+            | Value::Undefined
+            | Value::Boolean(_)
+            | Value::Number(_)
+            | Value::BigInt(_)
+            | Value::Object(_) => {
+                budget.charge(host, Resource::Fuel, 1)?;
+                let text = Text::new(key)?.ok_or(Fault::InvalidState)?;
+                let name = text.inline().ok_or(Fault::InvalidState)?;
+                return pin!(self.spelling(host, budget, heap, name)).await;
+            }
+        };
         pin!(resolved(
             host,
             budget,
@@ -109,6 +119,107 @@ impl Reference {
             self.action
         ))
         .await
+    }
+
+    async fn spelling<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        name: &[u16],
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if matches!(self.action, Action::Get) {
+            let got = pin!(access::named_v(host, budget, heap, self.receiver, name)).await?;
+            return Ok(getter(self.receiver, got));
+        }
+        if let Some(id) = heap.find(host, budget, name)? {
+            return pin!(resolved(
+                host,
+                budget,
+                heap,
+                self.receiver,
+                PropertyKey::String(id),
+                self.action
+            ))
+            .await;
+        }
+        pin!(self.staged(host, budget, heap, name.len(), |budget, heap| {
+            heap.intern(host, budget, name)
+        }))
+        .await
+    }
+
+    /// Primitive spellings cannot be "length". Stage the name with either
+    /// one final property definition or a temporary wrapper. In all other
+    /// cases only existing values, a guest call or the resolved key escape.
+    async fn staged<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        units: usize,
+        intern: impl FnOnce(&mut Budget, &mut Heap<H>) -> Result<StringId, Fault<H::Error>>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let slots = match self.action {
+            Action::ResolveKey => 1,
+            Action::Get if matches!(self.receiver, Value::Object(_)) => 1,
+            Action::Get | Action::Set { .. } | Action::Define(_) => 2,
+        };
+        pin!(heap.reserve(host, budget, slots, units)).await?;
+        let mut batch = heap.batch();
+        let name = intern(budget, &mut batch)?;
+        let key = PropertyKey::String(name);
+        let (value, strict, decision) = match self.action {
+            Action::ResolveKey => {
+                budget.check(host)?;
+                batch.commit();
+                return Ok(CallStep::Complete(BuiltinStep::Return(Value::String(name))));
+            }
+            Action::Get => {
+                let target = to_object_in(host, budget, &mut batch, self.receiver)?
+                    .ok_or(Fault::InvalidState)?;
+                let got = access::get(host, budget, &batch, target, key)?;
+                budget.check(host)?;
+                return Ok(getter(self.receiver, Some(got)));
+            }
+            Action::Set { value, strict } => {
+                let target = to_object_in(host, budget, &mut batch, self.receiver)?
+                    .ok_or(Fault::InvalidState)?;
+                let decision =
+                    access::prepare_set(host, budget, &batch, target, key, value, self.receiver)?;
+                (value, strict, decision)
+            }
+            Action::Define(value) => {
+                let Value::Object(object) = self.receiver else {
+                    return Err(Fault::InvalidState);
+                };
+                let written = batch.commit_define(
+                    host,
+                    budget,
+                    object,
+                    key,
+                    Descriptor::data(value).into(),
+                )?;
+                return Ok(assigned(written, value, true));
+            }
+        };
+        budget.check(host)?;
+        Ok(match decision {
+            Set::Reject => assigned(false, value, strict),
+            Set::Setter(callee) => setter(callee, self.receiver, value),
+            Set::Define {
+                object, descriptor, ..
+            } => {
+                let written = batch.commit_define(host, budget, object, key, descriptor)?;
+                assigned(written, value, strict)
+            }
+        })
     }
 
     async fn immediate<H>(
@@ -210,6 +321,15 @@ const fn getter(receiver: Value, result: Option<Get>) -> CallStep<Resume> {
     }
 }
 
+const fn setter(callee: ObjectId, receiver: Value, value: Value) -> CallStep<Resume> {
+    CallStep::Call {
+        callee,
+        receiver,
+        args: Arguments::One(value),
+        resume: Resume(Phase::Setter(value)),
+    }
+}
+
 /// Operate on an already-converted key. Getter and setter calls always
 /// receive the original receiver, even when it is a primitive value.
 pub async fn resolved<H>(
@@ -262,14 +382,7 @@ where
     };
     let written = match decision {
         Set::Reject => false,
-        Set::Setter(callee) => {
-            return Ok(CallStep::Call {
-                callee,
-                receiver,
-                args: Arguments::One(value),
-                resume: Resume(Phase::Setter(value)),
-            });
-        }
+        Set::Setter(callee) => return Ok(setter(callee, receiver, value)),
         Set::Define {
             object,
             mut descriptor,
