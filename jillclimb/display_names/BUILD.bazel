@@ -8,9 +8,15 @@ host_binary(
 
 genrule(
     name = "tables",
-    srcs = ["@cldr//:common/main/en.xml"],
+    srcs = [
+        "@cldr//:common/main/ar.xml",
+        "@cldr//:common/main/en.xml",
+        "@cldr//:common/main/es.xml",
+        "@cldr//:common/main/fr.xml",
+        "@cldr//:common/main/root.xml",
+    ],
     outs = ["tables.in"],
-    cmd = "$(location :generate) $(location @cldr//:common/main/en.xml) > $@",
+    cmd = "$(location :generate) $(SRCS) > $@",
     tools = [":generate"],
 )
 

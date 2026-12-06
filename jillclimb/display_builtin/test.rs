@@ -179,6 +179,7 @@ fn render(policy: &Policy, complete: bool) -> (usize, usize) {
     let mut heap = Heap::new();
     ready(heap.reserve(&Local, &mut budget, 3, 32)).unwrap();
     let kind = ObjectKind::DisplayNames(Settings {
+        locale: display_style::Locale::English,
         kind: Kind::Language(LanguageDisplay::Standard),
         style: Style::Short,
         fallback: Fallback::Code,

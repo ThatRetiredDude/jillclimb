@@ -4,13 +4,14 @@
 
 use canonical_tag::Error;
 use display_names::{Name, of};
-use display_style::{Fallback, Kind, LanguageDisplay, Settings, Style};
+use display_style::{Fallback, Kind, LanguageDisplay, Locale, Settings, Style};
 
 const DIALECT: Kind = Kind::Language(LanguageDisplay::Dialect);
 const STANDARD: Kind = Kind::Language(LanguageDisplay::Standard);
 
-fn check(kind: Kind, style: Style, code: &str, value: &str) {
+fn check(locale: Locale, kind: Kind, style: Style, code: &str, value: &str) {
     let settings = Settings {
+        locale,
         kind,
         style,
         fallback: Fallback::Code,
@@ -68,7 +69,7 @@ fn language_names() {
         ),
         (Kind::Script, Style::Long, "hANS", "Simplified Han"),
     ] {
-        check(kind, style, code, text);
+        check(Locale::English, kind, style, code, text);
     }
 }
 
@@ -97,7 +98,7 @@ fn fields() {
             "time zone",
         ),
     ] {
-        check(kind, style, code, text);
+        check(Locale::English, kind, style, code, text);
     }
 }
 
@@ -113,24 +114,33 @@ fn fallback() {
         (Kind::Calendar, "Unknown-CAL", "unknown-cal"),
         (Kind::Currency, "qWx", "QWX"),
     ] {
-        check(kind, Style::Long, raw, code);
         let input: Vec<_> = raw.encode_utf16().collect();
-        let settings = Settings {
-            kind,
-            style: Style::Long,
-            fallback: Fallback::None,
-        };
-        assert_eq!(
-            of::<()>(settings, &input, Some(&mut []), || Ok(())).unwrap(),
-            Name::Undefined
-        );
+        for locale in [
+            Locale::English,
+            Locale::Arabic,
+            Locale::Spanish,
+            Locale::French,
+        ] {
+            check(locale, kind, Style::Long, raw, code);
+            let settings = Settings {
+                locale,
+                kind,
+                style: Style::Long,
+                fallback: Fallback::None,
+            };
+            assert_eq!(
+                of::<()>(settings, &input, Some(&mut []), || Ok(())).unwrap(),
+                Name::Undefined
+            );
+        }
     }
     let mut variants: Vec<_> = (0..96).rev().map(|n| format!("VAR{n:03}")).collect();
     let input = format!("IW-{}", variants.join("-"));
     variants.reverse();
     let expected = format!("he-{}", variants.join("-").to_lowercase());
-    check(DIALECT, Style::Long, &input, &expected);
+    check(Locale::English, DIALECT, Style::Long, &input, &expected);
     check(
+        Locale::English,
         Kind::Calendar,
         Style::Long,
         &input[3..],
@@ -162,6 +172,7 @@ fn invalid() {
         let input: Vec<_> = code.encode_utf16().collect();
         for fallback in [Fallback::Code, Fallback::None] {
             let settings = Settings {
+                locale: Locale::English,
                 kind,
                 style: Style::Long,
                 fallback,
@@ -182,6 +193,7 @@ fn invalid() {
 fn interruption() {
     let raw: Vec<_> = "de-CH-1901".encode_utf16().collect();
     let settings = Settings {
+        locale: Locale::English,
         kind: DIALECT,
         style: Style::Short,
         fallback: Fallback::Code,
@@ -206,5 +218,85 @@ fn interruption() {
                 Err(Error::Step(stop))
             );
         }
+    }
+}
+
+/// A locale's separator, stand-alone names and inherited date field
+/// widths apply to both the counting and the writing pass.
+#[test]
+fn translated_labels() {
+    for (locale, kind, style, code, expected) in [
+        (
+            Locale::Arabic,
+            STANDARD,
+            Style::Long,
+            "en-Latn-GB",
+            "الإنجليزية (اللاتينية، المملكة المتحدة)",
+        ),
+        (
+            Locale::French,
+            DIALECT,
+            Style::Long,
+            "en-Latn-UK",
+            "anglais britannique (latin)",
+        ),
+        (
+            Locale::French,
+            Kind::Script,
+            Style::Long,
+            "Hans",
+            "sinogrammes simplifiés",
+        ),
+        (
+            Locale::Spanish,
+            Kind::Region,
+            Style::Narrow,
+            "419",
+            "Latinoamérica",
+        ),
+        (
+            Locale::Spanish,
+            Kind::Calendar,
+            Style::Long,
+            "gregory",
+            "calendario gregoriano",
+        ),
+        (
+            Locale::Arabic,
+            Kind::DateTimeField,
+            Style::Short,
+            "weekOfYear",
+            "الأسبوع",
+        ),
+        (
+            Locale::French,
+            Kind::DateTimeField,
+            Style::Narrow,
+            "weekOfYear",
+            "sem.",
+        ),
+        (
+            Locale::Arabic,
+            Kind::Currency,
+            Style::Long,
+            "uSd",
+            "دولار أمريكي",
+        ),
+        (
+            Locale::Spanish,
+            Kind::Currency,
+            Style::Short,
+            "usD",
+            "dólar estadounidense",
+        ),
+        (
+            Locale::French,
+            Kind::Currency,
+            Style::Narrow,
+            "Usd",
+            "dollar des États-Unis",
+        ),
+    ] {
+        check(locale, kind, style, code, expected);
     }
 }

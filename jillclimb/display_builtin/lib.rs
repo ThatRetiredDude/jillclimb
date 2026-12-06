@@ -8,7 +8,7 @@ use core::pin::pin;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::Text;
 use display_names::Name;
-use display_style::{Fallback, Kind, LanguageDisplay, Settings, Style};
+use display_style::{Fallback, Kind, LanguageDisplay, Locale, Settings, Style};
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_option::{Options, Step};
 use intl_record::{Data, Size};
@@ -192,6 +192,7 @@ impl<H: HeapHost> Context<'_, H> {
                         return Ok(RANGE);
                     };
                     Field::LanguageDisplay(Settings {
+                        locale: Locale::English,
                         kind,
                         style,
                         fallback,
@@ -275,7 +276,7 @@ impl<H: HeapHost> Context<'_, H> {
             None
         };
         let fields = [
-            ("locale", Data::String("en")),
+            ("locale", Data::String(settings.locale.name())),
             ("style", Data::String(settings.style.name())),
             ("type", Data::String(settings.kind.name())),
             ("fallback", Data::String(settings.fallback.name())),

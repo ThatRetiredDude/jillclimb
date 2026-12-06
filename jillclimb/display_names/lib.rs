@@ -1,15 +1,15 @@
-//! ECMA-402 English display names with canonical code fallback.
+//! ECMA-402 display names with canonical code fallback.
 #![forbid(unsafe_code)]
 #![no_std]
 
 use core::iter::once;
 
 use canonical_tag::{Error, canonicalize};
-use display_style::{Fallback, Kind, LanguageDisplay, Settings, Style};
+use display_style::{Fallback, Kind, LanguageDisplay, Locale, Settings, Style};
 use language_tag::{LanguageField, LanguageTag, is_well_formed_type};
 use number_unit::Currency;
 
-const TABLES: Tables = include!("tables.in");
+const LABELS: &Labels = &include!("tables.in");
 const DASH: u16 = 0x2d;
 
 /// Only well-formed codes without a translation can yield undefined.
@@ -20,6 +20,25 @@ pub enum Name {
     InvalidCode,
 }
 
+struct Labels {
+    en: Tables,
+    ar: Tables,
+    es: Tables,
+    fr: Tables,
+    language_width: usize,
+}
+
+impl Labels {
+    const fn tables(&self, locale: Locale) -> &Tables {
+        match locale {
+            Locale::English => &self.en,
+            Locale::Arabic => &self.ar,
+            Locale::Spanish => &self.es,
+            Locale::French => &self.fr,
+        }
+    }
+}
+
 struct Tables {
     languages: Names,
     regions: Names,
@@ -28,6 +47,8 @@ struct Tables {
     variants: Names,
     calendars: Names,
     fields: Names,
+    currencies: &'static [(&'static str, &'static str)],
+    separator: &'static str,
     language_width: usize,
 }
 
@@ -60,6 +81,7 @@ impl Names {
 }
 
 struct Writer<'a, F> {
+    labels: &'static Tables,
     output: Option<&'a mut [u16]>,
     length: usize,
     step: F,
@@ -95,7 +117,7 @@ where
         let length = canonicalize(tag, None, &mut self.step)?;
         // The table bounds the set of translated identifiers. Arbitrarily
         // long, valid codes still get the full canonical fallback.
-        if length > TABLES.language_width {
+        if length > self.labels.language_width {
             if settings.fallback == Fallback::None {
                 return Ok(Name::Undefined);
             }
@@ -104,7 +126,7 @@ where
             }
             return Ok(Name::Text(length));
         }
-        let mut buffer = [0; TABLES.language_width];
+        let mut buffer = [0; LABELS.language_width];
         let code = buffer.get_mut(..length).ok_or(Error::Capacity)?;
         canonicalize(tag, Some(code), &mut self.step)?;
         let tag = LanguageTag::parse(code, &mut self.step)
@@ -128,9 +150,10 @@ where
         let language = tag.language().iter().copied();
         let mut script = tag.script();
         let mut region = tag.region();
-        let mut label = TABLES.languages.find(style, &language);
+        let labels = self.labels;
+        let mut label = labels.languages.find(style, &language);
         if display == LanguageDisplay::Dialect {
-            // Every compound English name in this release consumes at
+            // Every installed compound name in this release consumes at
             // most one subtag. Script precedes region in LDML lookup.
             for part in [&mut script, &mut region] {
                 if let Some(raw) = *part {
@@ -138,7 +161,7 @@ where
                         .clone()
                         .chain(once(DASH))
                         .chain(raw.iter().copied().map(lower));
-                    if let Some(name) = TABLES.languages.find(style, &key) {
+                    if let Some(name) = labels.languages.find(style, &key) {
                         label = Some(name);
                         *part = None;
                         break;
@@ -153,9 +176,9 @@ where
             .filter(|v| !v.is_empty());
         let parts = script
             .into_iter()
-            .map(|code| (&TABLES.scripts, code))
-            .chain(region.into_iter().map(|code| (&TABLES.regions, code)))
-            .chain(variants.map(|code| (&TABLES.variants, code)));
+            .map(|code| (&labels.scripts, code))
+            .chain(region.into_iter().map(|code| (&labels.regions, code)))
+            .chain(variants.map(|code| (&labels.variants, code)));
         // Discover missing components before writing any part of the name.
         // In particular, a canonical fallback may be shorter than a label.
         for (names, code) in parts.clone() {
@@ -173,7 +196,7 @@ where
             let text = names
                 .find(style, &code.iter().copied().map(lower))
                 .ok_or(Error::Overflow)?;
-            self.append(if first { " (" } else { ", " }.encode_utf16())?;
+            self.append(if first { " (" } else { labels.separator }.encode_utf16())?;
             first = false;
             self.append(text.encode_utf16().map(|unit| match unit {
                 0x28 => 0x5b,
@@ -197,7 +220,9 @@ pub fn of<E>(
     mut step: impl FnMut() -> Result<(), E>,
 ) -> Result<Name, Error<E>> {
     step().map_err(Error::Step)?;
+    let labels = LABELS.tables(settings.locale);
     let mut writer = Writer {
+        labels,
         output,
         length: 0,
         step,
@@ -213,7 +238,7 @@ pub fn of<E>(
             {
                 return Ok(Name::InvalidCode);
             }
-            TABLES.regions.find(style, &key)
+            labels.regions.find(style, &key)
         }
         Kind::Script => {
             if !LanguageField::Script
@@ -222,19 +247,19 @@ pub fn of<E>(
             {
                 return Ok(Name::InvalidCode);
             }
-            TABLES
+            labels
                 .standalone
                 .find(style, &key)
-                .or_else(|| TABLES.scripts.find(style, &key))
+                .or_else(|| labels.scripts.find(style, &key))
         }
         Kind::Calendar => {
             if !is_well_formed_type(input, &mut writer.step).map_err(Error::Step)? {
                 return Ok(Name::InvalidCode);
             }
-            TABLES.calendars.find(style, &key)
+            labels.calendars.find(style, &key)
         }
         Kind::DateTimeField => {
-            let Some(field) = TABLES.fields.find(style, &input.iter().copied()) else {
+            let Some(field) = labels.fields.find(style, &input.iter().copied()) else {
                 return Ok(Name::InvalidCode);
             };
             Some(field)
@@ -244,7 +269,15 @@ pub fn of<E>(
                 return Ok(Name::InvalidCode);
             };
             let code = currency.code().ok_or(Error::Overflow)?;
-            number_data::Currency::get(code).map(|currency| currency.display)
+            if settings.locale == Locale::English {
+                number_data::Currency::get(code).map(|currency| currency.display)
+            } else {
+                let rows = labels.currencies;
+                match rows.binary_search_by_key(&code, |&(currency, _)| currency) {
+                    Ok(index) => rows.get(index).map(|&(_, name)| name),
+                    Err(_) => None,
+                }
+            }
         }
     };
     if let Some(name) = label {

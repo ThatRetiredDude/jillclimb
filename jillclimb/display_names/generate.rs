@@ -1,4 +1,4 @@
-//! Compile English display names from pinned LDML.
+//! Compile display names from pinned LDML.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -9,32 +9,72 @@ use cldr_xml::{select, without_comments};
 type Labels = BTreeMap<String, String>;
 
 fn main() {
-    let path = env::args_os().nth(1).unwrap();
-    let xml = without_comments(&fs::read_to_string(path).unwrap());
-    let display = select(&xml, "localeDisplayNames").next().unwrap();
-    assert_eq!(
-        display.field("localePattern", "alt", None).unwrap(),
-        "{0} ({1})"
+    let mut sources = BTreeMap::new();
+    for path in env::args_os().skip(1) {
+        let xml = without_comments(&fs::read_to_string(path).unwrap());
+        let identity = select(&xml, "identity").next().unwrap();
+        let language = select(identity.body(), "language").next().unwrap();
+        let code = language.attr("type").unwrap().to_owned();
+        assert!(sources.insert(code, xml).is_none());
+    }
+    let root = sources.remove("root").unwrap();
+    assert!(
+        sources
+            .keys()
+            .map(String::as_str)
+            .eq(["ar", "en", "es", "fr"])
     );
-    assert_eq!(
-        display.field("localeSeparator", "alt", None).unwrap(),
-        "{0}, {1}"
-    );
-    println!("Tables {{");
+    println!("Labels {{");
+    let mut width = 0;
+    for (id, xml) in sources {
+        width = width.max(generate(&id, &xml, &root));
+    }
+    println!("language_width: {width},");
+    println!("}}");
+}
+
+fn generate(id: &str, xml: &str, root: &str) -> usize {
+    let display = select(xml, "localeDisplayNames").next().unwrap();
+    let parent = select(root, "localeDisplayNames").next().unwrap();
+    let pattern = |name: &str| {
+        display
+            .field(name, "alt", None)
+            .or_else(|| parent.field(name, "alt", None))
+            .unwrap()
+    };
+    assert_eq!(pattern("localePattern"), "{0} ({1})");
+    let raw = pattern("localeSeparator");
+    let separator = raw
+        .strip_prefix("{0}")
+        .unwrap()
+        .strip_suffix("{1}")
+        .unwrap();
+    assert!(!separator.is_empty() && !separator.contains(['{', '}']));
+    println!("{id}: Tables {{");
+    println!("separator: {separator:?},");
     for (key, section) in [
         ("languages", "language"),
         ("regions", "territory"),
         ("scripts", "script"),
-        ("variants", "variant"),
         ("calendars", "type"),
     ] {
         names(display.body(), key, section);
     }
-    date_fields(select(&xml, "fields").next().unwrap().body());
-    println!("}}");
+    // A language, script, region and every localizable variant bound
+    // the translated ID. Valid IDs cannot repeat a variant.
+    let variants = names(display.body(), "variants", "variant");
+    let width = 8 + 1 + 4 + 1 + 3 + variants.keys().map(|v| 1 + v.len()).sum::<usize>();
+    println!("language_width: {width},");
+    date_fields(
+        select(xml, "fields").next().unwrap().body(),
+        select(root, "fields").next().unwrap().body(),
+    );
+    currencies(id, xml);
+    println!("}},");
+    width
 }
 
-fn names(xml: &str, key: &str, element: &str) {
+fn names(xml: &str, key: &str, element: &str) -> Labels {
     let mut long = Labels::new();
     let mut short = Labels::new();
     let mut standalone = Labels::new();
@@ -68,16 +108,11 @@ fn names(xml: &str, key: &str, element: &str) {
     if element == "script" {
         write("standalone", &standalone, &Labels::new(), &Labels::new());
     }
-    if element == "variant" {
-        // One language, script and region followed by every localizable
-        // variant. Valid language IDs cannot repeat any variant.
-        let width = 8 + 1 + 4 + 1 + 3 + long.keys().map(|v| 1 + v.len()).sum::<usize>();
-        println!("language_width: {width},");
-    }
     write(key, &long, &short, &Labels::new());
+    long
 }
 
-fn date_fields(xml: &str) {
+fn date_fields(xml: &str, root: &str) {
     let fields = [
         ("era", "era"),
         ("year", "year"),
@@ -97,14 +132,51 @@ fn date_fields(xml: &str) {
         for (name, field) in fields {
             let key = format!("{field}{suffix}");
             let mut matches = select(xml, "field").filter(|tag| tag.attr("type") == Some(&key));
-            let item = matches.next().unwrap();
+            let label = matches
+                .next()
+                .and_then(|item| item.field("displayName", "alt", None));
             assert!(matches.next().is_none());
-            let text = item.field("displayName", "alt", None).unwrap();
-            assert!(result.insert(name.to_owned(), text).is_none());
+            if let Some(text) = label {
+                assert!(result.insert(name.to_owned(), text).is_none());
+            } else {
+                // Missing labels inherit an alias to the next wider field.
+                assert!(!suffix.is_empty());
+                let wider = if suffix == "-narrow" { "-short" } else { "" };
+                let parent = select(root, "field")
+                    .find(|tag| tag.attr("type") == Some(&key))
+                    .unwrap();
+                let alias = select(parent.body(), "alias").next().unwrap();
+                assert_eq!(alias.attr("source"), Some("locale"));
+                assert_eq!(
+                    alias.attr("path").unwrap(),
+                    format!("../field[@type='{field}{wider}']")
+                );
+            }
         }
         result
     };
     write("fields", &labels(""), &labels("-short"), &labels("-narrow"));
+}
+
+fn currencies(id: &str, xml: &str) {
+    println!("currencies: &[");
+    // Reuse the English currency labels in number_data.
+    if id != "en" {
+        let entries = select(xml, "currencies").next().unwrap();
+        let mut labels = BTreeMap::new();
+        for item in select(entries.body(), "currency") {
+            if let Some(label) = item.field("displayName", "count", None) {
+                let code = item.attr("type").unwrap();
+                assert!(code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()));
+                assert!(labels.insert(code, label).is_none());
+            }
+        }
+        assert!(!labels.is_empty());
+        for (code, label) in labels {
+            println!("({code:?}, {label:?}),");
+        }
+    }
+    println!("],");
 }
 
 fn write(key: &str, long: &Labels, short: &Labels, narrow: &Labels) {

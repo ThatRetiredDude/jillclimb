@@ -5487,8 +5487,8 @@ fn reject_executing_helper() {
     ));
 }
 
-/// Display names carry one of 42 language, style and fallback combinations.
-/// Every reserved encoding must release the staged heap under either preset.
+/// Display names carry 42 valid settings per locale. Every reserved
+/// encoding must release the staged heap under either preset.
 #[test]
 fn restored_display_names() {
     use display_style::{Fallback, LanguageDisplay, Settings, Style};
@@ -5499,6 +5499,7 @@ fn restored_display_names() {
         let mut heap = Heap::new();
         finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
         let settings = Settings {
+            locale: display_style::Locale::English,
             kind: display_style::Kind::Language(LanguageDisplay::Standard),
             style: Style::Narrow,
             fallback: Fallback::None,
@@ -5515,16 +5516,21 @@ fn restored_display_names() {
             let (mut input, mut staging) =
                 Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
             let result = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
-            if matches!(token, 0..=6 | 8..=14 | 16..=22 | 32..=38 | 40..=46 | 48..=54) {
+            if matches!(token & 63, 0..=6 | 8..=14 | 16..=22 | 32..=38 | 40..=46 | 48..=54) {
                 let restored = result.unwrap();
                 input.finish().unwrap();
                 let ObjectKind::DisplayNames(decoded) = restored.kind(object).unwrap() else {
                     panic!("lost display names")
                 };
                 assert_eq!(decoded.token(), token);
+                let locale = ["en", "ar", "es", "fr"][usize::from(token >> 6)];
+                assert_eq!(decoded.locale.name(), locale);
+                let mut replay = Packet::capture(&host, &staging, &restored).0;
+                assert_eq!(replay.0.pop_back(), Some(Atom::U8(token)));
+                replay.0.push_back(Atom::U8(49));
+                assert_eq!(replay.0, saved.0);
                 if token == 49 {
                     assert_eq!(decoded, settings);
-                    assert_eq!(Packet::capture(&host, &staging, &restored).0.0, saved.0);
                 }
                 accepted += 1;
             } else {
@@ -5533,7 +5539,7 @@ fn restored_display_names() {
             }
             assert_eq!(host.live.get(), 0);
         }
-        assert_eq!(accepted, 42);
+        assert_eq!(accepted, 4 * 42);
     }
 }
 
