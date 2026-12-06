@@ -189,7 +189,7 @@ pub struct Decoder<'a, H, R> {
     reader: &'a mut R,
     meter: Budget,
     remaining: usize,
-    memory: usize,
+    original: &'a Budget,
 }
 
 impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
@@ -198,7 +198,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     pub fn new(
         host: &'a H,
         reader: &'a mut R,
-        checkpoint: &Checkpoint,
+        checkpoint: &'a Checkpoint,
         ceiling: &Policy,
         version: u32,
     ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
@@ -210,7 +210,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             reader,
             meter,
             remaining: checkpoint.bytes,
-            memory: checkpoint.budget.used(Resource::MemoryBytes),
+            original: &checkpoint.budget,
         };
         if stream.u32()? != version {
             return Err(SnapshotError::Version);
@@ -241,6 +241,12 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         Ok(())
     }
 
+    /// Usage recorded by the trusted checkpoint. A restored section must
+    /// charge the destination budget for its actual live records.
+    pub const fn expected(&self, resource: Resource) -> usize {
+        self.original.used(resource)
+    }
+
     /// Bound untrusted retained capacities by the original allocation, even
     /// when the host disables optional quotas. The realm must still reserve
     /// actual storage under the new policy.
@@ -253,7 +259,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             .used(Resource::MemoryBytes)
             .checked_add(additional)
             .ok_or(SnapshotError::Invalid)?;
-        if total > self.memory {
+        if total > self.expected(Resource::MemoryBytes) {
             return Err(SnapshotError::Invalid);
         }
         Ok(())
