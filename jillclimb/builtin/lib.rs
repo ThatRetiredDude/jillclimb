@@ -47,9 +47,7 @@ pub struct Resume(Next);
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Forward,
-    Array(array_builtin::Resume),
-    ArrayCallback(array_callback::Resume),
-    ArrayIterator(array_iterator::Resume),
+    Array(ArrayResume),
     Bind(function_builtin::Bind),
     Boolean(boolean_builtin::Resume),
     Collator(collator_builtin::Resume),
@@ -68,6 +66,72 @@ enum Next {
     String(string_call::Resume),
     Symbol(symbol_builtin::Resume),
     Uri(uri_builtin::Resume),
+}
+
+/// Group array operations so the outer dispatcher polls a single array
+/// future and spends no native stack on inactive array continuations.
+#[derive(Clone, Copy, Debug)]
+enum ArrayResume {
+    Method(array_builtin::Resume),
+    Callback(array_callback::Resume),
+    Iterator(array_iterator::Resume),
+}
+
+impl ArrayResume {
+    async fn begin<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        method: ArrayMethod,
+        call: Call<'_>,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: BuiltinHost,
+    {
+        if array_callback::handles(method) {
+            let step = pin!(array_callback::call(host, budget, heap, method, call)).await?;
+            return Ok(step.map_resume(Self::Callback));
+        }
+        if matches!(
+            method,
+            ArrayMethod::Keys | ArrayMethod::Values | ArrayMethod::Entries | ArrayMethod::Next
+        ) {
+            let step = pin!(array_iterator::begin(host, budget, heap, method, call)).await?;
+            return Ok(step.map_resume(Self::Iterator));
+        }
+        let step = pin!(array_builtin::begin(host, budget, heap, method, call)).await?;
+        Ok(step.map_resume(Self::Method))
+    }
+
+    async fn resume<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        call: Call<'_>,
+        result: Result<Value, Value>,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: BuiltinHost,
+    {
+        match self {
+            Self::Method(next) => {
+                let step = pin!(array_builtin::resume(
+                    host, budget, heap, next, call, result
+                ))
+                .await?;
+                Ok(step.map_resume(Self::Method))
+            }
+            Self::Callback(next) => {
+                let step = pin!(array_callback::resume(host, budget, heap, next, result)).await?;
+                Ok(step.map_resume(Self::Callback))
+            }
+            Self::Iterator(next) => {
+                let step = pin!(array_iterator::resume(host, budget, heap, next, result)).await?;
+                Ok(step.map_resume(Self::Iterator))
+            }
+        }
+    }
 }
 
 /// Single-step adapter for callers without a guest callback stack.
@@ -128,25 +192,7 @@ where
         return Ok(step.map_resume(|next| Resume(Next::HasInstance(next))));
     }
     if let Builtin::Array(method) = builtin {
-        if array_callback::handles(method) {
-            return invoke!(
-                ArrayCallback,
-                array_callback::call(host, budget, heap, method, call)
-            );
-        }
-        if matches!(
-            method,
-            ArrayMethod::Keys | ArrayMethod::Values | ArrayMethod::Entries | ArrayMethod::Next
-        ) {
-            return invoke!(
-                ArrayIterator,
-                array_iterator::begin(host, budget, heap, method, call)
-            );
-        }
-        return invoke!(
-            Array,
-            array_builtin::begin(host, budget, heap, method, call)
-        );
+        return invoke!(Array, ArrayResume::begin(host, budget, heap, method, call));
     }
     if let Builtin::Iterator(method) = builtin {
         return invoke!(
@@ -254,36 +300,35 @@ where
     heap.check_value(value)?;
     let mut output = Err(Fault::InvalidState);
     match resume.0 {
-        Next::Forward => return Ok(CallStep::Complete(match result {
-            Ok(value) => BuiltinStep::Return(value),
-            Err(thrown) => BuiltinStep::Throw(thrown),
-        })),
-        Next::Symbol(next) => invoke!(output, 
+        Next::Forward => {
+            return Ok(CallStep::Complete(match result {
+                Ok(value) => BuiltinStep::Return(value),
+                Err(thrown) => BuiltinStep::Throw(thrown),
+            }));
+        }
+        Next::Symbol(next) => invoke!(
+            output,
             Symbol,
             symbol_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::Disposable(next) => invoke!(output, 
+        Next::Disposable(next) => invoke!(
+            output,
             Disposable,
             disposable_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::Uri(next) => invoke!(output, Uri, uri_builtin::resume(host, budget, heap, next, result)),
-        Next::Array(next) => invoke!(output, 
-            Array,
-            array_builtin::resume(host, budget, heap, next, call, result)
+        Next::Uri(next) => invoke!(
+            output,
+            Uri,
+            uri_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::ArrayCallback(next) => invoke!(output, 
-            ArrayCallback,
-            array_callback::resume(host, budget, heap, next, result)
-        ),
-        Next::ArrayIterator(next) => invoke!(output, 
-            ArrayIterator,
-            array_iterator::resume(host, budget, heap, next, result)
-        ),
-        Next::Bind(next) => invoke!(output, 
+        Next::Array(next) => invoke!(output, Array, next.resume(host, budget, heap, call, result)),
+        Next::Bind(next) => invoke!(
+            output,
             Bind,
             function_builtin::resume_bind(host, budget, heap, call, next, result)
         ),
-        Next::Iterator(next) => invoke!(output, 
+        Next::Iterator(next) => invoke!(
+            output,
             Iterator,
             iterator_builtin::resume(host, budget, heap, next, result)
         ),
@@ -291,51 +336,63 @@ where
             let step = instanceof::resume(host, budget, heap, next, result)?;
             return Ok(step.map_resume(|next| Resume(Next::HasInstance(next))));
         }
-        Next::Date(next) => invoke!(output, 
+        Next::Date(next) => invoke!(
+            output,
             Date,
             date_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::DateTimeFormat(next) => invoke!(output, 
+        Next::DateTimeFormat(next) => invoke!(
+            output,
             DateTimeFormat,
             date_format_call::resume(host, budget, heap, next, call, result)
         ),
-        Next::Collator(next) => invoke!(output, 
+        Next::Collator(next) => invoke!(
+            output,
             Collator,
             collator_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::Error(next) => invoke!(output, 
+        Next::Error(next) => invoke!(
+            output,
             Error,
             error_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::RegExp(next) => invoke!(output, 
+        Next::RegExp(next) => invoke!(
+            output,
             RegExp,
             regexp_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::String(next) => invoke!(output, 
+        Next::String(next) => invoke!(
+            output,
             String,
             string_call::resume(host, budget, heap, next, call, result)
         ),
-        Next::Boolean(next) => invoke!(output, 
+        Next::Boolean(next) => invoke!(
+            output,
             Boolean,
             boolean_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::Intl(next) => invoke!(output, 
+        Next::Intl(next) => invoke!(
+            output,
             Intl,
             intl_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::Locale(next) => invoke!(output, 
+        Next::Locale(next) => invoke!(
+            output,
             Locale,
             locale_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::Math(next) => invoke!(output, 
+        Next::Math(next) => invoke!(
+            output,
             Math,
             math_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::Object(next) => invoke!(output, 
+        Next::Object(next) => invoke!(
+            output,
             Object,
             object_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::Reflect(next) => invoke!(output, 
+        Next::Reflect(next) => invoke!(
+            output,
             Reflect,
             reflect_builtin::resume(host, budget, heap, next, result)
         ),

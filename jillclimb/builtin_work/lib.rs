@@ -10,7 +10,8 @@ use builtin::BuiltinHost;
 use call::{Call, CallStep, WorkStep};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{
-    ArrayMethod, Builtin, DurationMethod, IteratorMethod, MathMethod, RegExpMethod, StringMethod, TypedArrayMethod,
+    ArrayMethod, Builtin, DurationMethod, IteratorMethod, MathMethod, RegExpMethod, StringMethod,
+    TypedArrayMethod,
 };
 use policy::{Budget, Fault};
 use programs::{ProgramHost, Programs};
@@ -20,7 +21,7 @@ use view_access::Views;
 // Poll every asynchronous handler into the same slot. Returning unit
 // avoids a separate WorkStep temporary per arm in unoptimized builds.
 macro_rules! invoke {
-    ($output:ident, $family:expr, $handler:expr) => {
+    ($output:expr, $family:expr, $handler:expr) => {
         pin!(wrap(
             pin!($handler),
             |step| step.map_resume($family),
@@ -101,10 +102,7 @@ pub enum Resume {
     JointStep(iterator_joint_step::Resume),
     Join(array_join::Resume),
     Sum(math_sum::Resume),
-    RegExpMatch(regexp_match_call::Resume),
-    RegExpProtocol(regexp_protocol::Resume),
-    RegExpReplace(regexp_replace_call::Resume),
-    RegExpSplit(regexp_split_call::Resume),
+    RegExp(RegExpResume),
     CompareDurations(temporal_compare::Resume),
     From(array_from::Resume),
     Flat(array_flat::Resume),
@@ -112,6 +110,134 @@ pub enum Resume {
     TypedSort(typed_sort::Resume),
     String(string_arguments::Resume),
     Replace(string_call::Resume),
+}
+
+/// The regular expression protocols share the caller's result slot across
+/// initial dispatch and all returns from guest callbacks.
+#[derive(Clone, Copy, Debug)]
+pub enum RegExpResume {
+    Match(regexp_match_call::Resume),
+    Protocol(regexp_protocol::Resume),
+    Replace(regexp_replace_call::Resume),
+    Split(regexp_split_call::Resume),
+}
+
+impl RegExpResume {
+    async fn begin<H>(
+        context: &Context<'_, H>,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        method: RegExpMethod,
+        call: Call<'_>,
+        output: &mut Result<WorkStep<Resume>, Fault<H::Error>>,
+    ) where
+        H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+    {
+        let host = context.host;
+        match method {
+            RegExpMethod::Match => invoke!(
+                *output,
+                |next| Resume::RegExp(Self::Match(next)),
+                regexp_match_call::begin(host, budget, heap, call)
+            ),
+            RegExpMethod::Replace => invoke!(
+                *output,
+                |next| Resume::RegExp(Self::Replace(next)),
+                regexp_replace_call::begin(host, budget, heap, call)
+            ),
+            RegExpMethod::Split => invoke!(
+                *output,
+                |next| Resume::RegExp(Self::Split(next)),
+                regexp_split_call::begin(host, budget, heap, call, context.constructor_check())
+            ),
+            RegExpMethod::Constructor
+            | RegExpMethod::Escape
+            | RegExpMethod::Species
+            | RegExpMethod::Source
+            | RegExpMethod::Flags
+            | RegExpMethod::HasIndices
+            | RegExpMethod::Global
+            | RegExpMethod::IgnoreCase
+            | RegExpMethod::Multiline
+            | RegExpMethod::DotAll
+            | RegExpMethod::Unicode
+            | RegExpMethod::UnicodeSets
+            | RegExpMethod::Sticky
+            | RegExpMethod::Exec
+            | RegExpMethod::Test
+            | RegExpMethod::ToString
+            | RegExpMethod::Compile => *output = Err(Fault::InvalidState),
+            RegExpMethod::MatchAll | RegExpMethod::Search | RegExpMethod::Next => {
+                pin!(wrap(
+                    pin!(regexp_protocol::begin(
+                        host,
+                        budget,
+                        heap,
+                        method,
+                        call,
+                        context.constructor_check()
+                    )),
+                    protocol,
+                    output
+                ))
+                .await
+            }
+        }
+    }
+
+    async fn resume<H>(
+        self,
+        context: &Context<'_, H>,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        registers: &mut [Value],
+        result: Result<Value, Value>,
+        output: &mut Result<WorkStep<Resume>, Fault<H::Error>>,
+    ) where
+        H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+    {
+        let host = context.host;
+        match self {
+            Self::Match(next) => invoke!(
+                *output,
+                |next| Resume::RegExp(Self::Match(next)),
+                regexp_match_call::resume(host, budget, heap, registers, next, result)
+            ),
+            Self::Replace(next) => invoke!(
+                *output,
+                |next| Resume::RegExp(Self::Replace(next)),
+                regexp_replace_call::resume(host, budget, heap, registers, next, result)
+            ),
+            Self::Split(next) => invoke!(
+                *output,
+                |next| Resume::RegExp(Self::Split(next)),
+                regexp_split_call::resume(
+                    host,
+                    budget,
+                    heap,
+                    registers,
+                    next,
+                    result,
+                    context.constructor_check()
+                )
+            ),
+            Self::Protocol(next) => {
+                pin!(wrap(
+                    pin!(regexp_protocol::resume(
+                        host,
+                        budget,
+                        heap,
+                        next,
+                        result,
+                        context.constructor_check()
+                    )),
+                    protocol,
+                    output
+                ))
+                .await
+            }
+        }
+    }
 }
 
 /// All iterator helpers share the same next and return methods. A joint
@@ -258,35 +384,16 @@ where
             Resume::Sum,
             math_sum::begin(host, budget, heap, call)
         ),
-        Method::RegExp(RegExpMethod::Match) => invoke!(
-            output,
-            Resume::RegExpMatch,
-            regexp_match_call::begin(host, budget, heap, call)
-        ),
-        Method::RegExp(RegExpMethod::Replace) => invoke!(
-            output,
-            Resume::RegExpReplace,
-            regexp_replace_call::begin(host, budget, heap, call)
-        ),
-        Method::RegExp(RegExpMethod::Split) => invoke!(
-            output,
-            Resume::RegExpSplit,
-            regexp_split_call::begin(host, budget, heap, call, context.constructor_check())
-        ),
         Method::RegExp(method) => {
-            pin!(wrap(
-                pin!(regexp_protocol::begin(
-                    host,
-                    budget,
-                    heap,
-                    method,
-                    call,
-                    context.constructor_check()
-                )),
-                protocol,
+            pin!(RegExpResume::begin(
+                &context,
+                budget,
+                heap,
+                method,
+                call,
                 &mut output
             ))
-            .await
+            .await;
         }
         Method::From(method) => {
             let mut factory =
@@ -392,43 +499,8 @@ where
             let step = math_sum::resume(host, budget, heap, registers, next, result)?;
             return Ok(step.map_resume(Resume::Sum));
         }
-        Resume::RegExpMatch(next) => invoke!(
-            output,
-            Resume::RegExpMatch,
-            regexp_match_call::resume(host, budget, heap, registers, next, result)
-        ),
-        Resume::RegExpReplace(next) => invoke!(
-            output,
-            Resume::RegExpReplace,
-            regexp_replace_call::resume(host, budget, heap, registers, next, result)
-        ),
-        Resume::RegExpSplit(next) => invoke!(
-            output,
-            Resume::RegExpSplit,
-            regexp_split_call::resume(
-                host,
-                budget,
-                heap,
-                registers,
-                next,
-                result,
-                context.constructor_check()
-            )
-        ),
-        Resume::RegExpProtocol(next) => {
-            pin!(wrap(
-                pin!(regexp_protocol::resume(
-                    host,
-                    budget,
-                    heap,
-                    next,
-                    result,
-                    context.constructor_check()
-                )),
-                protocol,
-                &mut output
-            ))
-            .await
+        Resume::RegExp(next) => {
+            pin!(next.resume(&context, budget, heap, registers, result, &mut output)).await;
         }
         Resume::From(next) => {
             let mut factory =
@@ -482,7 +554,7 @@ fn factory_result(step: CallStep<array_from::Resume>) -> WorkStep<Resume> {
 }
 
 fn protocol(step: CallStep<regexp_protocol::Resume>) -> WorkStep<Resume> {
-    WorkStep::Run(step.map_resume(Resume::RegExpProtocol))
+    WorkStep::Run(step.map_resume(|next| Resume::RegExp(RegExpResume::Protocol(next))))
 }
 
 async fn wrap<S, E>(
