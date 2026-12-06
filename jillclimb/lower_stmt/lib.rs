@@ -306,7 +306,7 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
             while let Some(id) = item {
                 self.pass.charge(1)?;
                 let stmt = self.pass.node(id)?;
-                if matches!(stmt.kind, Kind::Let | Kind::Const) {
+                if matches!(stmt.kind, Kind::Let | Kind::Const | Kind::ClassDeclaration) {
                     if !scoped {
                         self.scope()?;
                         scoped = true;
@@ -316,7 +316,6 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
                     stmt.kind,
                     Kind::Using
                         | Kind::AwaitUsing
-                        | Kind::ClassDeclaration
                         | Kind::FunctionDeclaration
                         | Kind::GeneratorDeclaration
                         | Kind::AsyncFunctionDeclaration

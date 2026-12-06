@@ -8,8 +8,8 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    CodeHost, CompileOptions, Condition, Constant, ConstantId, Declaration, Instruction, Register,
-    Target,
+    CodeHost, CompileOptions, Condition, Constant, ConstantId, Declaration, FunctionId,
+    FunctionKind, Instruction, Register, Target,
 };
 use lower::{LowerFrame, LowerHost, lower};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -697,4 +697,80 @@ fn reference_assignment() {
             src: value
         }
     );
+}
+
+/// Hoisted declarations and nested defaults use disjoint function regions.
+/// The body gets a fresh copy of overlapping parameters with initializers.
+#[test]
+fn deferred_functions() {
+    let source = "function make(x = 4) {var x; return () => x}";
+    let mut nodes = Vec::new();
+    let mut add =
+        |kind, token: &str, children: &[usize]| append(&mut nodes, source, kind, token, children);
+    let name = add(Kind::BindingIdentifier, "make", &[]);
+    let param = add(Kind::BindingIdentifier, "x", &[]);
+    let value = add(Kind::Number, "4", &[]);
+    let default = add(Kind::DefaultValue, "=", &[param, value]);
+    let list = add(Kind::Parameters, "", &[default]);
+    let target = add(Kind::BindingIdentifier, "x", &[]);
+    let binding = add(Kind::Binding, "", &[target]);
+    let var = add(Kind::Var, "", &[binding]);
+    let empty = add(Kind::Parameters, "", &[]);
+    let capture = add(Kind::Identifier, "x", &[]);
+    let arrow = add(Kind::Arrow, "=>", &[empty, capture]);
+    let ret = add(Kind::Return, "", &[arrow]);
+    let body = add(Kind::Block, "", &[var, ret]);
+    let func = add(Kind::FunctionDeclaration, "", &[name, list, body]);
+    add(Kind::Script, "", &[func]);
+    nodes[func].span = Span {
+        start: 0,
+        end: u32::try_from(source.len()).unwrap(),
+    };
+    nodes[arrow].span = Span {
+        start: u32::try_from(source.find("()").unwrap()).unwrap(),
+        end: nodes[func].span.end - 1,
+    };
+    let Poll::Ready(Ok(program)) = poll(lower(
+        &Storage::default(),
+        &mut Budget::new(&Policy::default()),
+        source,
+        CompileOptions::default(),
+        &nodes,
+    )) else {
+        panic!("lowering failed")
+    };
+    assert_eq!(program.sections().functions, 2);
+    let outer = program.function(FunctionId(0)).unwrap();
+    let inner = program.function(FunctionId(1)).unwrap();
+    assert_eq!(outer.kind, FunctionKind::Normal);
+    assert_eq!(outer.length, 0);
+    assert_eq!(outer.registers, 2);
+    assert_eq!(inner.kind, FunctionKind::Arrow);
+    assert_eq!(inner.registers, 1);
+    assert_eq!(
+        Span {
+            start: inner.source_start,
+            end: inner.source_end
+        }
+        .text(program.source().unwrap()),
+        Some("() => x")
+    );
+    assert!(matches!(
+        program.instruction(Target(1)),
+        Some(Instruction::Closure {
+            function: FunctionId(0),
+            ..
+        })
+    ));
+    assert!((outer.entry.0..inner.entry.0).any(|pc| matches!(
+        program.instruction(Target(pc)),
+        Some(Instruction::Declare {
+            kind: Declaration::BodyVarCopy,
+            ..
+        })
+    )));
+    assert!(matches!(
+        program.instruction(inner.entry),
+        Some(Instruction::LoadName { .. })
+    ));
 }

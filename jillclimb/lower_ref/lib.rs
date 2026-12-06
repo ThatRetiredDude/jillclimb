@@ -27,7 +27,7 @@ impl Step {
         F: Slot<Task>,
     {
         let value = match reference {
-            Reference::Name(_) => dst,
+            Reference::Name { .. } => dst,
             Reference::Property { key, .. } => pass.after(key)?,
         };
         if value != dst {
@@ -61,8 +61,10 @@ impl Step {
                 }
                 pass.push(dst, Task::Emit(reference.put(value, self.strict)))?;
                 let evaluate = match reference {
-                    Reference::Name(name) => Task::Named(rhs, name),
-                    Reference::Property { .. } => Task::Node(rhs),
+                    Reference::Name { name, infer: true } => Task::Named(rhs, name),
+                    Reference::Property { .. } | Reference::Name { infer: false, .. } => {
+                        Task::Node(rhs)
+                    }
                 };
                 pass.push(value, evaluate)
             }
@@ -101,21 +103,21 @@ impl Step {
 
 #[derive(Clone, Copy)]
 enum Reference {
-    Name(ConstantId),
+    Name { name: ConstantId, infer: bool },
     Property { object: Register, key: Register },
 }
 
 impl Reference {
     const fn get(self, dst: Register) -> Instruction {
         match self {
-            Self::Name(name) => Instruction::LoadName { dst, name },
+            Self::Name { name, .. } => Instruction::LoadName { dst, name },
             Self::Property { object, key } => Instruction::GetProperty { dst, object, key },
         }
     }
 
     const fn put(self, value: Register, strict: bool) -> Instruction {
         match self {
-            Self::Name(name) => Instruction::StoreName {
+            Self::Name { name, .. } => Instruction::StoreName {
                 name,
                 src: value,
                 strict,
@@ -178,7 +180,15 @@ where
     let target = pass.take(id)?;
     if target.kind == Kind::Identifier {
         let name = pass.name(target)?;
-        return step.apply(pass, dst, Reference::Name(name));
+        // IsIdentifierRef excludes a parenthesized left-hand side (§8.4.4).
+        return step.apply(
+            pass,
+            dst,
+            Reference::Name {
+                name,
+                infer: id == lhs,
+            },
+        );
     }
     if target.kind == Kind::Member {
         let base = target.first_child.ok_or(Fault::InvalidState)?;

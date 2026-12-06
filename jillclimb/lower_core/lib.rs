@@ -326,7 +326,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 pub enum Task {
     Finish,
     Node(Id),
-    FunctionBody(Id),
+    FunctionBody(Id, bool),
     Named(Id, ConstantId),
     Abrupt(Exit),
     Statements(Id),

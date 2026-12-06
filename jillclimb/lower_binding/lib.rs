@@ -2,48 +2,162 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use bytecode::{CodeHost, Constant, Declaration, Instruction, Register};
+use bytecode::{CodeHost, Constant, ConstantId, Declaration, Instruction, Register};
 use lower_core::{Pass, Slot, Task};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
-/// A scope prologue precedes all executable statements. The VM checks
-/// declarations as a group before publishing any new bindings.
-pub fn scope<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    node: Node,
-) -> Result<(), Fault<H::Error>>
+/// Variable declarations belong to a script or function even when nested in
+/// another statement. A block installs only its immediately scoped names.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Scope {
+    Script,
+    Module,
+    Function { parameter_expressions: bool },
+    Block,
+}
+
+impl Scope {
+    /// The VM checks a contiguous group before publishing any bindings.
+    pub fn start<H, F>(
+        self,
+        pass: &mut Pass<'_, H, F>,
+        dst: Register,
+        node: Node,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task> + Slot<lower_function::Step>,
+    {
+        let Some(first) = node.first_child else {
+            return Ok(());
+        };
+        if matches!(self, Self::Function { .. }) {
+            // The function's parameter initializers have already executed.
+            pass.emit(Instruction::EnterScope)?;
+            pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+        }
+        let mut entered = self != Self::Block;
+        let mut functions = false;
+        let mut item = Some(first);
+        while let Some(id) = item {
+            pass.charge(1)?;
+            let statement = pass.node(id)?;
+            let function = function_declaration(statement.kind);
+            if function
+                || matches!(
+                    statement.kind,
+                    Kind::Let | Kind::Const | Kind::ClassDeclaration
+                )
+            {
+                // TODO(anp) emit module initialization metadata when linkage lands.
+                if self == Self::Module {
+                    return Err(Fault::Unsupported);
+                }
+                if !entered {
+                    pass.emit(Instruction::EnterScope)?;
+                    pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+                    entered = true;
+                }
+                if function {
+                    // TODO(anp) support Annex B additional var bindings in sloppy blocks.
+                    if self == Self::Block
+                        && !node.strict
+                        && statement.kind == Kind::FunctionDeclaration
+                    {
+                        return Err(Fault::Unsupported);
+                    }
+                    let name = declared_name(pass, statement)?;
+                    pass.emit(Instruction::Declare {
+                        name,
+                        kind: self.var_kind(),
+                    })?;
+                    functions = true;
+                } else {
+                    declare(pass, statement)?;
+                }
+            }
+            item = statement.next;
+        }
+        if self != Self::Block {
+            hoist(pass, first, self)?;
+        }
+        if functions {
+            self.functions(pass, dst, first)?;
+        }
+        pass.push(dst, Task::Statements(first))
+    }
+
+    const fn var_kind(self) -> Declaration {
+        match self {
+            Self::Script => Declaration::Var,
+            Self::Block | Self::Module => Declaration::Let,
+            Self::Function {
+                parameter_expressions: false,
+            } => Declaration::BodyVarShared,
+            Self::Function {
+                parameter_expressions: true,
+            } => Declaration::BodyVarCopy,
+        }
+    }
+
+    fn functions<H, F>(
+        self,
+        pass: &mut Pass<'_, H, F>,
+        dst: Register,
+        first: Id,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task> + Slot<lower_function::Step>,
+    {
+        let src = pass.after(dst)?;
+        let mut item = Some(first);
+        while let Some(id) = item {
+            pass.charge(1)?;
+            let statement = pass.node(id)?;
+            if function_declaration(statement.kind) {
+                let name = declared_name(pass, statement)?;
+                lower_function::declaration(pass, src, statement, name)?;
+                let store = if self == Self::Block {
+                    Instruction::Initialize { name, src }
+                } else {
+                    Instruction::StoreName {
+                        name,
+                        src,
+                        strict: statement.strict,
+                    }
+                };
+                pass.emit(store)?;
+            }
+            item = statement.next;
+        }
+        Ok(())
+    }
+}
+
+pub const fn function_declaration(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::FunctionDeclaration
+            | Kind::AsyncFunctionDeclaration
+            | Kind::GeneratorDeclaration
+            | Kind::AsyncGeneratorDeclaration
+    )
+}
+
+/// Class and function declarations keep the binding identifier as their
+/// first child. Their respective initializers will consume that node later.
+fn declared_name<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<ConstantId, Fault<H::Error>>
 where
     H: CodeHost,
     F: Slot<Task>,
 {
-    let Some(first) = node.first_child else {
-        return Ok(());
-    };
-    let mut entered = node.kind != Kind::Block;
-    if entered {
-        hoist(pass, first, node.kind == Kind::Module)?;
+    let identifier = pass.node(node.first_child.ok_or(Fault::InvalidState)?)?;
+    if identifier.kind != Kind::BindingIdentifier {
+        return Err(Fault::InvalidState);
     }
-    let mut item = Some(first);
-    while let Some(id) = item {
-        pass.charge(1)?;
-        let statement = pass.node(id)?;
-        if matches!(statement.kind, Kind::Let | Kind::Const) {
-            // TODO(anp) emit module initialization metadata when linkage lands.
-            if node.kind == Kind::Module {
-                return Err(Fault::Unsupported);
-            }
-            if !entered {
-                pass.emit(Instruction::EnterScope)?;
-                pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
-                entered = true;
-            }
-            declare(pass, statement)?;
-        }
-        item = statement.next;
-    }
-    pass.push(dst, Task::Statements(first))
+    pass.name(identifier)
 }
 
 /// Emit all names of one declaration without evaluating its initializers.
@@ -52,6 +166,14 @@ where
     H: CodeHost,
     F: Slot<Task>,
 {
+    if node.kind == Kind::ClassDeclaration {
+        let name = declared_name(pass, node)?;
+        pass.emit(Instruction::Declare {
+            name,
+            kind: Declaration::Let,
+        })?;
+        return Ok(());
+    }
     let kind = if node.kind == Kind::Var {
         Declaration::Var
     } else if node.kind == Kind::Let {
@@ -61,6 +183,18 @@ where
     } else {
         return Err(Fault::Unsupported);
     };
+    bindings(pass, node, kind)
+}
+
+fn bindings<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    node: Node,
+    kind: Declaration,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
     let mut item = node.first_child;
     while let Some(id) = item {
         pass.charge(1)?;
@@ -119,7 +253,11 @@ where
 
 /// Visit statement containers in source order. Expression subtrees, classes
 /// and function bodies cannot contribute var names to this scope.
-fn hoist<H, F>(pass: &mut Pass<'_, H, F>, first: Id, module: bool) -> Result<(), Fault<H::Error>>
+fn hoist<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    first: Id,
+    scope_kind: Scope,
+) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -130,10 +268,10 @@ where
         pass.charge(1)?;
         let mut item = pass.node(id)?;
         if item.kind == Kind::Var {
-            if module {
+            if scope_kind == Scope::Module {
                 return Err(Fault::Unsupported);
             }
-            declare(pass, item)?;
+            bindings(pass, item, scope_kind.var_kind())?;
         } else if matches!(
             item.kind,
             Kind::Block

@@ -6,7 +6,8 @@ use bytecode::{
     Builder, CodeHost, CompileOptions, Constant, Goal, Instruction, Layout, Program, Register,
     Sections,
 };
-use lower_core::{Pass, Slot, Task};
+use lower_binding::Scope;
+use lower_core::{Exit, Pass, Slot, Task};
 use policy::{Budget, Fault};
 use syntax::{Kind, Node};
 
@@ -63,6 +64,7 @@ impl Default for LowerFrame {
 steps! {
     Core(Task),
     Expression(lower_expr::Step),
+    Function(lower_function::Step),
     Reference(lower_ref::Step),
     Statement(lower_stmt::Step),
     Try(lower_try::Step),
@@ -123,13 +125,19 @@ where
     H: LowerHost,
 {
     pass.push(COMPLETION, Task::Finish)?;
-    lower_binding::scope(&mut pass, COMPLETION, *root)?;
+    let scope = if root.kind == Kind::Module {
+        Scope::Module
+    } else {
+        Scope::Script
+    };
+    scope.start(&mut pass, COMPLETION, *root)?;
     while let Some(LowerFrame { dst, step }) = pass.pop()? {
         match step {
             Step::Member(step) => lower_member::resume(&mut pass, dst, step)?,
             Step::Statement(step) => lower_stmt::resume(&mut pass, dst, step)?,
             Step::Try(step) => lower_try::resume(&mut pass, dst, step)?,
             Step::Expression(step) => lower_expr::resume(&mut pass, dst, step)?,
+            Step::Function(step) => lower_function::resume(&mut pass, dst, step)?,
             Step::Reference(step) => lower_ref::resume(&mut pass, dst, step)?,
             Step::Core(task) => match task {
                 Task::Finish => {
@@ -144,11 +152,23 @@ where
                     }
                     pass.push(dst, Task::Node(id))?;
                 }
-                Task::FunctionBody(id) => {
+                Task::FunctionBody(id, parameter_expressions) => {
                     let body = pass.take(id)?;
-                    lower_binding::scope(&mut pass, dst, body)?;
+                    Scope::Function {
+                        parameter_expressions,
+                    }
+                    .start(&mut pass, dst, body)?;
                 }
-                Task::Node(id) | Task::Named(id, _) => {
+                Task::Named(id, name) => {
+                    let id = pass.ungroup(id)?;
+                    let node = pass.take(id)?;
+                    if function_expression(node.kind) {
+                        lower_function::named(&mut pass, dst, node, name)?;
+                    } else {
+                        visit(&mut pass, dst, node)?;
+                    }
+                }
+                Task::Node(id) => {
                     let node = pass.take(id)?;
                     visit(&mut pass, dst, node)?;
                 }
@@ -172,7 +192,30 @@ where
     H: LowerHost,
 {
     if node.kind == Kind::Block {
-        return lower_binding::scope(pass, dst, node);
+        return Scope::Block.start(pass, dst, node);
+    }
+    if function_expression(node.kind) {
+        return lower_function::start(pass, dst, node);
+    }
+    if lower_binding::function_declaration(node.kind) {
+        // The scope prologue has already instantiated the function.
+        return Ok(());
+    }
+    if node.kind == Kind::Return {
+        pass.push(dst, Task::Abrupt(Exit::Return))?;
+        return if let Some(value) = node.first_child {
+            pass.push(dst, Task::Node(value))
+        } else {
+            pass.load(dst, Constant::Undefined)
+        };
+    }
+    if node.kind == Kind::This {
+        pass.emit(Instruction::This { dst })?;
+        return Ok(());
+    }
+    if node.kind == Kind::NewTarget {
+        pass.emit(Instruction::NewTarget { dst })?;
+        return Ok(());
     }
     if node.kind == Kind::Try {
         return lower_try::start(pass, dst, node);
@@ -223,4 +266,8 @@ where
         return lower_member::start(pass, dst, node);
     }
     lower_expr::start(pass, dst, node)
+}
+
+const fn function_expression(kind: Kind) -> bool {
+    kind.is_function() && !lower_binding::function_declaration(kind)
 }
