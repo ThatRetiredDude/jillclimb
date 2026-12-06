@@ -378,6 +378,42 @@ fn derived_initialization() {
     );
 }
 
+/// ECMA-262 §13.3.7.1 captures the superclass before evaluating arguments.
+/// A change during a spread becomes visible on the next construction.
+#[test]
+fn capture_super_before_spread() {
+    expect(
+        "
+        class A { constructor() { this.v = 1 } }
+        class B { constructor() { this.v = 2 } }
+        class D extends A {
+            constructor() { super(...[Object.setPrototypeOf(D, B)]) }
+        }
+        new D().v === 1 && new D().v === 2
+        ",
+    );
+}
+
+/// The default derived constructor forwards its argument list directly.
+/// An explicit rest and spread must observe the array iterator.
+#[test]
+fn default_forwarding_bypasses_iterator() {
+    expect(
+        "
+        class A { constructor(v) { this.v = v } }
+        class D extends A {}
+        class E extends A { constructor(...args) { super(...args) } }
+        const saved = Array.prototype[Symbol.iterator];
+        Array.prototype[Symbol.iterator] = function() { throw 7 };
+        const d = new D(42);
+        let saw = false;
+        try { new E(42) } catch (e) { saw = e === 7 }
+        Array.prototype[Symbol.iterator] = saved;
+        d.v === 42 && saw
+        ",
+    );
+}
+
 /// A derived constructor can return an object before binding this.
 /// Missing super and primitive returns have distinct completion errors.
 #[test]
