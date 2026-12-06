@@ -10,6 +10,7 @@ use syntax::{Id, Kind};
 fn lookahead() -> Result<(), Error> {
     let mut cursor = Cursor::new("one/*\n*/two three;", false);
     let mut reader = Reader::new(Context::default(), &mut cursor, &mut []);
+    assert_eq!(reader.lookahead2()?.raw, "three");
     assert!(reader.lookahead()?.newline);
     assert_eq!(reader.position(), 0);
     assert_eq!(reader.scan(Goal::RegExp)?.raw, "one");

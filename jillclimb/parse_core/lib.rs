@@ -6,6 +6,7 @@
 use core::fmt;
 
 use lexer::{Goal, Lexer, Token};
+use policy::Fault;
 use syntax::{Id, Kind, Node, Span};
 
 /// One grammar step sees the existing forest and may append one root. The
@@ -45,6 +46,17 @@ impl<'s, 'n> Reader<'s, 'n> {
         Ok(after.token)
     }
 
+    pub fn lookahead2(&mut self) -> Result<Token<'s>, Error> {
+        self.lookahead()?;
+        if let Some(third) = self.cursor.third {
+            return Ok(third.token);
+        }
+        let after = self.cursor.after.ok_or(Error::InvalidState)?;
+        let third = Lookahead::new(after.lexer)?;
+        self.cursor.third = Some(third);
+        Ok(third.token)
+    }
+
     pub fn bump(&mut self) -> Result<Token<'s>, Error> {
         self.scan(Goal::Div)
     }
@@ -54,9 +66,11 @@ impl<'s, 'n> Reader<'s, 'n> {
             if goal == Goal::Div || !matches!(next.token.raw, "/" | "/=" | "}") {
                 self.cursor.lexer = next.lexer;
                 self.cursor.next = self.cursor.after.take();
+                self.cursor.after = self.cursor.third.take();
                 return Ok(next.token);
             }
             self.cursor.after = None;
+            self.cursor.third = None;
         }
         Ok(self.cursor.lexer.scan(goal)?)
     }
@@ -214,6 +228,7 @@ pub struct Cursor<'s> {
     lexer: Lexer<'s>,
     next: Option<Lookahead<'s>>,
     after: Option<Lookahead<'s>>,
+    third: Option<Lookahead<'s>>,
 }
 
 impl<'s> Cursor<'s> {
@@ -223,6 +238,7 @@ impl<'s> Cursor<'s> {
             lexer: Lexer::new(source, module),
             next: None,
             after: None,
+            third: None,
         }
     }
 
@@ -346,6 +362,48 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+/// Syntax failure is distinct from terminal host, policy and implementation faults.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ParseError<E> {
+    Syntax(usize),
+    Fault(Fault<E>),
+}
+
+impl<E> From<Error> for ParseError<E> {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Syntax(offset) => Self::Syntax(offset),
+            Error::Unsupported => Self::Fault(Fault::Unsupported),
+            Error::Overflow => Self::Fault(Fault::Overflow),
+            Error::InvalidState => Self::Fault(Fault::InvalidState),
+        }
+    }
+}
+
+impl<E> From<Fault<E>> for ParseError<E> {
+    fn from(fault: Fault<E>) -> Self {
+        Self::Fault(fault)
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for ParseError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(offset) => Error::Syntax(*offset).fmt(f),
+            Self::Fault(fault) => fault.fmt(f),
+        }
+    }
+}
+
+impl<E: core::error::Error + 'static> core::error::Error for ParseError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Syntax(_) => None,
+            Self::Fault(fault) => Some(fault),
+        }
+    }
+}
 
 pub fn span(token: Token<'_>) -> Result<Span, Error> {
     Ok(Span {
