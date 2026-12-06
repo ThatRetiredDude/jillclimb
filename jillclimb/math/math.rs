@@ -34,7 +34,7 @@ const TWO_OVER_PI: [u64; 19] = [
 
 /// Streaming Math.hypot accumulator. Binary scaling avoids premature
 /// overflow and underflow when squaring large or tiny inputs.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Hypot {
     scale: f64,
     sum: Extended,
@@ -73,7 +73,7 @@ impl Hypot {
 /// An extra significand keeps powers accurate when the exponent magnifies
 /// a rounding error in log(base). Only intermediate, range-reduced values
 /// use this representation.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Extended {
     hi: f64,
     lo: f64,

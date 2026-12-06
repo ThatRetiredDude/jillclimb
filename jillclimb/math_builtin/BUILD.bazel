@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/math",
         "//jillclimb/policy",
+        "//jillclimb/primitive",
         "//jillclimb/value",
     ],
 )
@@ -26,6 +27,7 @@ host_test(
         "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
+        "//jillclimb/property",
         "//jillclimb/value",
     ],
 )

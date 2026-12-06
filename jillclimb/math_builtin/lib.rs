@@ -2,12 +2,28 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use intrinsic::MathMethod;
 use policy::{Budget, Capability, Fault, Resource};
 use value::Value;
 
+/// A pending numeric conversion and the preceding arguments' results.
+/// The invoking frame retains its argument list across guest callbacks.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume {
+    args: Inputs,
+    conversion: primitive::Resume,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Inputs {
+    First(MathMethod),
+    Second(MathMethod, f64),
+    Many(usize, Aggregate),
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Aggregate {
     Maximum(f64),
     Minimum(f64),
@@ -15,137 +31,185 @@ enum Aggregate {
 }
 
 impl Aggregate {
-    fn fold<H>(
-        mut self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        args: &[Value],
-    ) -> Result<BuiltinStep, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        // Continue conversion even when NaN or infinity fixes the result.
-        for &arg in args {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let Some(x) = coerce::to_number(host, budget, heap, arg)? else {
-                return Ok(BuiltinStep::Error(ErrorKind::Type));
-            };
-            match &mut self {
-                Self::Maximum(best) => *best = maximum(*best, x),
-                Self::Minimum(best) => *best = -maximum(-*best, -x),
-                Self::Norm(norm) => norm.add(x),
-            }
+    fn add(&mut self, x: f64) {
+        match self {
+            Self::Maximum(best) => *best = maximum(*best, x),
+            Self::Minimum(best) => *best = -maximum(-*best, -x),
+            Self::Norm(norm) => norm.add(x),
         }
-        let result = match self {
+    }
+
+    fn result(self) -> f64 {
+        match self {
             Self::Maximum(best) | Self::Minimum(best) => best,
             Self::Norm(norm) => norm.result(),
-        };
-        Ok(number(result))
+        }
     }
 }
 
+/// Direct dispatch for callers without guest callback frames.
 pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     method: MathMethod,
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
-    if call.new_target.is_some() {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
-    }
-    let unary: fn(f64) -> f64 = match method {
-        MathMethod::Abs => f64::abs,
-        MathMethod::Acos => math::acos,
-        MathMethod::Acosh => math::acosh,
-        MathMethod::Asin => math::asin,
-        MathMethod::Asinh => math::asinh,
-        MathMethod::Atan => math::atan,
-        MathMethod::Atanh => math::atanh,
-        MathMethod::Cbrt => math::cbrt,
-        MathMethod::Ceil => math::ceil,
-        MathMethod::Clz32 => |x| f64::from(binary::to_uint32(x).leading_zeros()),
-        MathMethod::Cos => math::cos,
-        MathMethod::Cosh => math::cosh,
-        MathMethod::Exp => math::exp,
-        MathMethod::Expm1 => math::expm1,
-        MathMethod::F16round => binary::f16round,
-        MathMethod::Floor => math::floor,
-        MathMethod::Fround => binary::fround,
-        MathMethod::Log => math::log,
-        MathMethod::Log10 => math::log10,
-        MathMethod::Log1p => math::log1p,
-        MathMethod::Log2 => math::log2,
-        MathMethod::Round => math::round,
-        MathMethod::Sign => math::sign,
-        MathMethod::Sin => math::sin,
-        MathMethod::Sinh => math::sinh,
-        MathMethod::Sqrt => math::sqrt,
-        MathMethod::Tan => math::tan,
-        MathMethod::Tanh => math::tanh,
-        MathMethod::Trunc => math::trunc,
-        MathMethod::Atan2 => return pair(host, budget, heap, call, math::atan2),
-        MathMethod::Imul => return pair(host, budget, heap, call, imul),
-        MathMethod::Pow => return pair(host, budget, heap, call, math::pow),
-        MathMethod::Max => {
-            return Aggregate::Maximum(f64::NEG_INFINITY).fold(host, budget, heap, call.args);
-        }
-        MathMethod::Min => {
-            return Aggregate::Minimum(f64::INFINITY).fold(host, budget, heap, call.args);
-        }
-        MathMethod::Hypot => {
-            return Aggregate::Norm(math::Hypot::default()).fold(host, budget, heap, call.args);
-        }
-        MathMethod::Random => {
-            let bits = budget
-                .host_call(host, || host.random_bits())
-                .await?
-                .ok_or(Fault::MissingCapability(Capability::Random))?;
-            // The upper 53 bits are an exactly representable nonnegative
-            // integer. Scaling by 2^-53 cannot round the result to 1.
-            let integer = binary::from_int64((bits >> 11).cast_signed());
-            return Ok(number(integer * (f64::EPSILON * 0.5)));
-        }
-        MathMethod::SumPrecise => {
-            if matches!(call.arg(0), Value::Null | Value::Undefined) {
-                return Ok(BuiltinStep::Error(ErrorKind::Type));
-            }
-            // TODO(anp) Consume and close the iterator via resumable guest calls.
-            return Err(Fault::Unsupported);
-        }
+    let CallStep::Complete(result) = begin(host, budget, heap, method, call).await? else {
+        return Err(Fault::Unsupported);
     };
-    let Some(x) = coerce::to_number(host, budget, heap, call.arg(0))? else {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
-    };
-    Ok(number(unary(x)))
+    Ok(result)
 }
 
-fn pair<H>(
+pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
+    method: MathMethod,
     call: Call<'_>,
-    binary: fn(f64, f64) -> f64,
-) -> Result<BuiltinStep, Fault<H::Error>>
+) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let Some(left) = coerce::to_number(host, budget, heap, call.arg(0))? else {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
+    budget.charge(host, Resource::Fuel, 1)?;
+    if call.new_target.is_some() {
+        return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+    }
+    if method == MathMethod::Random {
+        let bits = budget
+            .host_call(host, || host.random_bits())
+            .await?
+            .ok_or(Fault::MissingCapability(Capability::Random))?;
+        // Scaling the upper 53 bits by 2^-53 cannot round the result to 1.
+        let integer = binary::from_int64((bits >> 11).cast_signed());
+        return Ok(number(integer * (f64::EPSILON * 0.5)));
+    }
+    if method == MathMethod::SumPrecise {
+        if matches!(call.arg(0), Value::Null | Value::Undefined) {
+            return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+        }
+        // TODO(anp) Route this method via a frame with exact sum storage.
+        return Err(Fault::Unsupported);
+    }
+    let args = if method == MathMethod::Max {
+        Inputs::Many(0, Aggregate::Maximum(f64::NEG_INFINITY))
+    } else if method == MathMethod::Min {
+        Inputs::Many(0, Aggregate::Minimum(f64::INFINITY))
+    } else if method == MathMethod::Hypot {
+        Inputs::Many(0, Aggregate::Norm(math::Hypot::default()))
+    } else {
+        Inputs::First(method)
     };
-    let Some(right) = coerce::to_number(host, budget, heap, call.arg(1))? else {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
-    };
-    Ok(number(binary(left, right)))
+    advance(host, budget, heap, args, call, None).await
 }
 
-fn imul(left: f64, right: f64) -> f64 {
-    f64::from(binary::to_int32(left).wrapping_mul(binary::to_int32(right)))
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    call: Call<'_>,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let step = primitive::resume(host, budget, heap, resume.conversion, result).await?;
+    advance(host, budget, heap, resume.args, call, Some(step)).await
+}
+
+async fn advance<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    mut args: Inputs,
+    call: Call<'_>,
+    mut step: Option<CallStep<primitive::Resume>>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    loop {
+        let conversion = if let Some(step) = step.take() {
+            step
+        } else {
+            let value = match args {
+                Inputs::First(_) => call.arg(0),
+                Inputs::Second(..) => call.arg(1),
+                Inputs::Many(index, aggregate) => {
+                    let Some(&arg) = call.args.get(index) else {
+                        return Ok(number(aggregate.result()));
+                    };
+                    // Convert even after NaN or infinity fixes the result.
+                    budget.charge(host, Resource::Fuel, 1)?;
+                    arg
+                }
+            };
+            primitive::begin(host, budget, heap, value, primitive::Hint::Number).await?
+        };
+        let CallStep::Complete(BuiltinStep::Return(value)) = conversion else {
+            return Ok(conversion.map_resume(|conversion| Resume { args, conversion }));
+        };
+        let Some(x) = coerce::to_number(host, budget, heap, value)? else {
+            return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+        };
+        match args {
+            Inputs::First(method @ (MathMethod::Atan2 | MathMethod::Imul | MathMethod::Pow)) => {
+                args = Inputs::Second(method, x);
+            }
+            Inputs::First(method) => return Ok(number(scalar(method, x, 0.0)?)),
+            Inputs::Second(method, left) => return Ok(number(scalar(method, left, x)?)),
+            Inputs::Many(index, mut aggregate) => {
+                aggregate.add(x);
+                args = Inputs::Many(index.checked_add(1).ok_or(Fault::InvalidState)?, aggregate);
+            }
+        }
+    }
+}
+
+fn scalar<E>(method: MathMethod, x: f64, y: f64) -> Result<f64, Fault<E>> {
+    Ok(match method {
+        MathMethod::Abs => f64::abs(x),
+        MathMethod::Acos => math::acos(x),
+        MathMethod::Acosh => math::acosh(x),
+        MathMethod::Asin => math::asin(x),
+        MathMethod::Asinh => math::asinh(x),
+        MathMethod::Atan => math::atan(x),
+        MathMethod::Atanh => math::atanh(x),
+        MathMethod::Cbrt => math::cbrt(x),
+        MathMethod::Ceil => math::ceil(x),
+        MathMethod::Clz32 => f64::from(binary::to_uint32(x).leading_zeros()),
+        MathMethod::Cos => math::cos(x),
+        MathMethod::Cosh => math::cosh(x),
+        MathMethod::Exp => math::exp(x),
+        MathMethod::Expm1 => math::expm1(x),
+        MathMethod::F16round => binary::f16round(x),
+        MathMethod::Floor => math::floor(x),
+        MathMethod::Fround => binary::fround(x),
+        MathMethod::Log => math::log(x),
+        MathMethod::Log10 => math::log10(x),
+        MathMethod::Log1p => math::log1p(x),
+        MathMethod::Log2 => math::log2(x),
+        MathMethod::Round => math::round(x),
+        MathMethod::Sign => math::sign(x),
+        MathMethod::Sin => math::sin(x),
+        MathMethod::Sinh => math::sinh(x),
+        MathMethod::Sqrt => math::sqrt(x),
+        MathMethod::Tan => math::tan(x),
+        MathMethod::Tanh => math::tanh(x),
+        MathMethod::Trunc => math::trunc(x),
+        MathMethod::Atan2 => math::atan2(x, y),
+        MathMethod::Imul => f64::from(binary::to_int32(x).wrapping_mul(binary::to_int32(y))),
+        MathMethod::Pow => math::pow(x, y),
+        MathMethod::Max
+        | MathMethod::Min
+        | MathMethod::Hypot
+        | MathMethod::Random
+        | MathMethod::SumPrecise => return Err(Fault::InvalidState),
+    })
 }
 
 const fn maximum(left: f64, right: f64) -> f64 {
@@ -156,6 +220,10 @@ const fn maximum(left: f64, right: f64) -> f64 {
     }
 }
 
-const fn number(x: f64) -> BuiltinStep {
-    BuiltinStep::Return(Value::Number(if x.is_nan() { f64::NAN } else { x }))
+const fn number(x: f64) -> CallStep<Resume> {
+    CallStep::Complete(BuiltinStep::Return(Value::Number(if x.is_nan() {
+        f64::NAN
+    } else {
+        x
+    })))
 }
