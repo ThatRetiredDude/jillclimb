@@ -7,7 +7,10 @@ use builtin::dispatch;
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::ObjectKind;
 use heap_test_host::{Local, ready};
-use intrinsic::{ArrayMethod, Builtin, IntlMethod, Intrinsic, RegExpMethod, StringMethod};
+use intrinsic::{
+    ArrayMethod, BooleanMethod, Builtin, DateMethod, IntlMethod, Intrinsic, MathMethod,
+    NumberMethod, RegExpMethod, StringMethod, SymbolMethod,
+};
 use policy::{Budget, Fault, Policy};
 use property::{Kind, Partial};
 use value::{ObjectId, PropertyKey, Value};
@@ -183,4 +186,43 @@ fn unicode_methods() {
         heap.string(escaped).unwrap(),
         [0x5c, 0x78, 0x34, 0x31, 0x30a]
     );
+}
+
+/// Scalar operations use their own internal token and preserve guest exceptions.
+#[test]
+fn scalar_methods() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[Value::Number(-2.0)],
+    };
+    for (operation, expected) in [
+        (
+            Builtin::Number(NumberMethod::IsInteger),
+            BuiltinStep::Return(Value::Boolean(true)),
+        ),
+        (
+            Builtin::Math(MathMethod::Abs),
+            BuiltinStep::Return(Value::Number(2.0)),
+        ),
+        (
+            Builtin::Boolean(BooleanMethod::Constructor),
+            BuiltinStep::Return(Value::Boolean(true)),
+        ),
+        (
+            Builtin::Date(DateMethod::GetTime),
+            BuiltinStep::Error(ErrorKind::Type),
+        ),
+        (
+            Builtin::Symbol(SymbolMethod::ValueOf),
+            BuiltinStep::Error(ErrorKind::Type),
+        ),
+    ] {
+        assert_eq!(
+            ready(dispatch(&Local, &mut budget, &mut heap, operation, call)).unwrap(),
+            expected
+        );
+    }
 }

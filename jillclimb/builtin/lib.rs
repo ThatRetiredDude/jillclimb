@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::Heap;
 use intrinsic::{
@@ -52,17 +54,34 @@ where
     {
         return Ok(BuiltinStep::Return(call.receiver));
     }
-    if let Builtin::Json(method) = builtin {
-        return json_builtin::call(host, budget, heap, method, call).await;
-    }
+    // Pin mutually exclusive handler futures in place. In unoptimized builds
+    // IntoFuture temporaries would otherwise reserve stack space for every arm.
     if let Builtin::Intl(method) = builtin {
-        return intl_builtin::call(host, budget, heap, method, call).await;
+        return pin!(intl_builtin::call(host, budget, heap, method, call)).await;
     }
     if builtin == Builtin::String(StringMethod::Normalize) {
-        return intl_builtin::normalize(host, budget, heap, call).await;
+        return pin!(intl_builtin::normalize(host, budget, heap, call)).await;
     }
     if let Builtin::RegExp(method) = builtin {
-        return regexp_builtin::call(host, budget, heap, method, call).await;
+        return pin!(regexp_builtin::call(host, budget, heap, method, call)).await;
+    }
+    if let Builtin::Json(method) = builtin {
+        return pin!(json_builtin::call(host, budget, heap, method, call)).await;
+    }
+    if let Builtin::Boolean(method) = builtin {
+        return pin!(boolean_builtin::call(host, budget, heap, method, call)).await;
+    }
+    if let Builtin::Symbol(method) = builtin {
+        return pin!(symbol_builtin::call(host, budget, heap, method, call)).await;
+    }
+    if let Builtin::Number(method) = builtin {
+        return pin!(number_builtin::call(host, budget, heap, method, call)).await;
+    }
+    if let Builtin::Math(method) = builtin {
+        return pin!(math_builtin::call(host, budget, heap, method, call)).await;
+    }
+    if let Builtin::Date(method) = builtin {
+        return pin!(date_builtin::call(host, budget, heap, method, call)).await;
     }
     // TODO(anp) route additional families as their call handlers become available.
     Err(Fault::Unsupported)
