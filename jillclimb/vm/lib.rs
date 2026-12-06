@@ -37,7 +37,7 @@ use vm_dynamic::DynamicHost;
 use vm_flow::{Step, write};
 use vm_step::Action;
 
-const SNAPSHOT_VERSION: u32 = 11;
+const SNAPSHOT_VERSION: u32 = 12;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
@@ -136,6 +136,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             SNAPSHOT_VERSION,
             suspensions.len(),
         )?;
+        out.flag(heap.as_ref().is_some_and(Heap::has_secondary))?;
         programs.write_snapshot(&mut out)?;
         integers.write_snapshot(&mut out)?;
         buffers.write_snapshot(&mut out)?;
@@ -876,14 +877,28 @@ impl<H: Runtime> State<H> {
     {
         let (mut input, budget) = Decoder::new(host, reader, checkpoint, policy, SNAPSHOT_VERSION)?;
         self.budget = budget;
+        // This flag requests host permission before the first allocation.
+        // Reconcile it with the decoded tables before publishing anything.
+        let secondary = input.flag()?;
+        if secondary {
+            guest_realm::authorize(host, &mut self.budget)?;
+        }
         pin!(self.restore_heap(host, &mut input)).await?;
+        if secondary != self.heap.as_ref().is_some_and(Heap::has_secondary) {
+            return Err(SnapshotError::Invalid);
+        }
         pin!(self.restore_links(host, &mut input)).await?;
         for &resource in Resource::ALL {
             if self.budget.used(resource) != checkpoint.budget().used(resource) {
                 return Err(SnapshotError::Invalid);
             }
         }
-        input.finish()
+        input.finish()?;
+        if secondary {
+            // Host storage and the reader's EOF check may revoke a grant.
+            guest_realm::authorize(host, &mut self.budget)?;
+        }
+        Ok(())
     }
 
     /// Stage the heap and its backing stores in a separate polling frame.
@@ -987,6 +1002,10 @@ impl<H: Runtime> State<H> {
                 vm_forward::is_constructor_with(heap, programs, id, || input.work(1))
             },
             |link| match link {
+                SnapshotLink::Global { realm, scope } => {
+                    let heap = heap.ok_or(Fault::InvalidState)?;
+                    Ok(heap.global_scope(realm)? == scope.get())
+                }
                 // TODO(anp) Accept mapped cells after linking to restored arguments.
                 SnapshotLink::Parameter { .. } => Ok(false),
                 SnapshotLink::PrivateName(id) => {
@@ -1038,6 +1057,19 @@ impl<H: Runtime> State<H> {
             let mut unclaimed = input.expected(Resource::Frames);
             for index in 0..heap.slot_count()? {
                 input.work(1)?;
+                if heap.has_secondary()
+                    && let Some((realm, scope)) = heap.global_at(index)?
+                {
+                    let global = self
+                        .environments
+                        .environment(scope)
+                        .map_err(SnapshotError::link)?;
+                    if !self.environments.is_global(global)?
+                        || self.environments.realm(global)? != realm
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
                 if let Some(binding) = heap.private_at(index)? {
                     vm_private::check_binding(binding, heap, &self.environments, programs)
                         .map_err(SnapshotError::link)?;
@@ -1102,9 +1134,13 @@ impl<H: Runtime> State<H> {
                     {
                         return Err(SnapshotError::Invalid);
                     }
-                    self.environments
+                    let scope = self
+                        .environments
                         .environment(environment)
                         .map_err(SnapshotError::link)?;
+                    if self.environments.realm(scope)? != heap.realm_of(ObjectId::new(index))? {
+                        return Err(SnapshotError::Invalid);
+                    }
                 }
             }
             if unclaimed != 0 {

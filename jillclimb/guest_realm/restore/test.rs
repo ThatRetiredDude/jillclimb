@@ -1,0 +1,229 @@
+//! Public restore of multiple ECMAScript globals in one running instance.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::cell::Cell;
+use std::collections::TryReserveError;
+
+use host::{Local, run};
+use jillclimb::{
+    Atom, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
+    HostBinding, HostCall, HostResult, Policy, Realm, RealmSetup, SnapshotError, SnapshotReader,
+    Value, compile,
+};
+use snapshot_examples::{Encoding, Output};
+
+const CHILD: ExtensionId = ExtensionId::new(10);
+const SIGNAL: ExtensionId = ExtensionId::new(11);
+static SETUP: RealmSetup = RealmSetup::new(
+    None,
+    &[(
+        "signal",
+        HostBinding::Function {
+            arity: 0,
+            service: SIGNAL,
+        },
+    )],
+);
+
+#[derive(Default)]
+struct Services {
+    grant: Cell<bool>,
+    signals: Cell<u32>,
+}
+
+impl Services {
+    fn start(&self, policy: &Policy) -> Realm<'_, Self> {
+        self.grant.set(true);
+        let realm = Realm::new(self, policy);
+        run(realm.install(
+            None,
+            "child",
+            HostBinding::Function {
+                arity: 0,
+                service: CHILD,
+            },
+        ))
+        .unwrap();
+        realm
+    }
+}
+
+impl Host for Services {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    fn allow_secondary_realms(&self) -> bool {
+        self.grant.get()
+    }
+
+    fn allow_string_compilation(&self) -> bool {
+        true
+    }
+}
+
+host::implement_storage!(Services);
+
+impl ExtensionHost for Services {
+    async fn extension(
+        &self,
+        id: ExtensionId,
+        _: HostCall<'_, Self>,
+    ) -> Result<Option<HostResult>, Self::Error> {
+        if id == CHILD {
+            return Ok(Some(HostResult::CreateRealm(&SETUP)));
+        }
+        assert_eq!(id, SIGNAL);
+        self.signals.set(self.signals.get() + 1);
+        Ok(Some(HostResult::Return(Value::Number(42.0))))
+    }
+}
+
+/// Simulate revocation by the final host callback before publication.
+struct RevokeAtEnd<'a, R> {
+    reader: R,
+    grant: &'a Cell<bool>,
+}
+
+impl<R: SnapshotReader> SnapshotReader for RevokeAtEnd<'_, R> {
+    type Error = R::Error;
+
+    fn read(&mut self) -> Result<Option<Atom>, Self::Error> {
+        let value = self.reader.read()?;
+        if value.is_none() {
+            self.grant.set(false);
+        }
+        Ok(value)
+    }
+}
+
+fn eval(
+    realm: &Realm<'_, Services>,
+    source: &str,
+) -> Result<Value, ExecutionError<TryReserveError>> {
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    run(realm.execute(&program))
+}
+
+/// Cross-realm guest references, distinct intrinsic tables and suspended
+/// closures must retain their owners after restore through either codec.
+#[test]
+fn crossed_state() {
+    let setup = r"
+        let a=child(), b=child(), item=new a.String('ab');
+        let aliased=new b.WeakRef(item), contents=new a.Uint8Array(4);
+        let view=new b.DataView(contents.buffer);
+        let key=a.Symbol.for('key');
+        b[key]=item;
+        let fn=a.Function('let n=0; return () => [globalThis, ++n]')();
+        let gen=b.eval('(function*(){ yield 1; return globalThis })()');
+        new a.RegExp('(p)').exec('p');
+        new b.RegExp('(q)').exec('q');
+        view.setUint8(1,27);
+        fn()[1] === 1 && gen.next().value === 1
+    ";
+    let inspect = r"
+        let pair=fn(), last=gen.next();
+        view.setUint8(0,12);
+        pair[0]===a && pair[1]===2 && pair instanceof a.Array &&
+        last.done && last.value===b && last instanceof b.Object &&
+        aliased instanceof b.WeakRef && aliased.deref()===item &&
+        item instanceof a.String && String(item)==='ab' &&
+        key===Symbol.for('key') && b[key]===item &&
+        contents instanceof a.Uint8Array && view instanceof b.DataView &&
+        view.buffer===contents.buffer && view.buffer instanceof a.ArrayBuffer &&
+        contents[0]===12 && contents[1]===27 &&
+        a.RegExp.$1==='p' && b.RegExp.$1==='q'
+    ";
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let live = host.start(&policy);
+        assert_eq!(eval(&live, setup).unwrap(), Value::Boolean(true));
+        for format in [Encoding::Fixed, Encoding::Varint] {
+            let mut out = Output::new(format);
+            let checkpoint = live.snapshot(&mut out).unwrap();
+            let other = Services::default();
+            other.grant.set(true);
+            let restored = run(Realm::restore(
+                &other,
+                &policy,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            assert_eq!(eval(&restored, inspect).unwrap(), Value::Boolean(true));
+        }
+        assert_eq!(eval(&live, inspect).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Restore needs a current secondary grant, including at end of input.
+/// Aliases of a secondary service stay unbound until explicitly rebound.
+#[test]
+fn authority_at_admission_and_publication() {
+    let policy = Policy::permissive();
+    let host = Services::default();
+    let realm = host.start(&policy);
+    let Value::Object(id) = eval(&realm, "let g=child(), alias=g.signal; alias").unwrap() else {
+        panic!("expected child service");
+    };
+    let mut out = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut out).unwrap();
+    let other = Services::default();
+    for grant in [false, true] {
+        other.grant.set(grant);
+        let mut reader = RevokeAtEnd {
+            reader: out.input(),
+            grant: &other.grant,
+        };
+        let error = run(Realm::restore(&other, &policy, &checkpoint, &mut reader));
+        assert!(matches!(
+            error,
+            Err(SnapshotError::Fault(Fault::MissingCapability(
+                Capability::SecondaryRealms
+            )))
+        ));
+        assert!(!other.grant.get());
+    }
+    other.grant.set(true);
+    let denied = run(Realm::restore(
+        &other,
+        &policy,
+        &checkpoint,
+        &mut out.input(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        eval(&denied, "alias()"),
+        Err(ExecutionError::Fault(Fault::MissingCapability(
+            Capability::Extension
+        )))
+    ));
+    let allowed = run(Realm::restore(
+        &other,
+        &policy,
+        &checkpoint,
+        &mut out.input(),
+    ))
+    .unwrap();
+    allowed.bind_function(id, Some(SIGNAL)).unwrap();
+    assert_eq!(
+        eval(
+            &allowed,
+            "alias===g.signal && alias()===42 && g.signal()===42"
+        )
+        .unwrap(),
+        Value::Boolean(true)
+    );
+    assert_eq!(other.signals.get(), 2);
+    assert_eq!(host.signals.get(), 0);
+}

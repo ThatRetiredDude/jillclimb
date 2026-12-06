@@ -1065,7 +1065,7 @@ impl<H: EnvironmentHost> Environments<H> {
             is_constructor,
             move |link| match link {
                 SnapshotLink::Parameter { id, .. } => Ok(valid_parameter(id)),
-                SnapshotLink::PrivateName(_) => Ok(false),
+                SnapshotLink::Global { .. } | SnapshotLink::PrivateName(_) => Ok(false),
             },
             move |parent, id, binding| Ok(valid_callee(parent, id, binding)),
         )
@@ -1111,6 +1111,16 @@ impl<H: EnvironmentHost> Environments<H> {
         let mut largest_parameter = 0;
         for _ in 0..len {
             let tag = input.u8()?;
+            if tag == 16 {
+                let realm = RealmId::new(input.u32()?);
+                if input.flag()? || realm == RealmId::PRIMARY {
+                    return Err(SnapshotError::Invalid);
+                }
+                let scope = env.next_index()?;
+                SnapshotError::require_link(valid_link(SnapshotLink::Global { realm, scope }))?;
+                env.create_global(host, &mut guard, realm)?;
+                continue;
+            }
             let parent = env.environment(input.u32()?).map_err(SnapshotError::link)?;
             if matches!(tag, 0 | 7 | 8 | 10) {
                 let kind = ScopeKind::read(tag, input, &valid_value, &is_constructor)?;
@@ -1495,6 +1505,7 @@ impl FunctionBinding {
 /// External links for which the realm must check the target's kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotLink {
+    Global { realm: RealmId, scope: NonZeroU32 },
     Parameter { id: ParameterId, callee: ObjectId },
     PrivateName(StringId),
 }
@@ -1601,7 +1612,15 @@ impl Scope {
         H: Host,
         W: Writer,
     {
-        let parent = self.outer.ok_or(Fault::InvalidState)?.index();
+        let Some(outer) = self.outer else {
+            if self.realm == RealmId::PRIMARY || !matches!(self.kind, ScopeKind::Lexical) {
+                return Err(Fault::InvalidState.into());
+            }
+            out.u8(16)?;
+            out.u32(self.realm.index())?;
+            return out.flag(false);
+        };
+        let parent = outer.index();
         match self.kind {
             ScopeKind::Lexical | ScopeKind::Class(_) => {
                 out.u8(0)?;

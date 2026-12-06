@@ -1672,7 +1672,7 @@ fn private_scope_restore() {
         let checkpoint = out.finish().unwrap();
         let valid = |link| match link {
             SnapshotLink::PrivateName(id) => [X, Y].contains(&id),
-            SnapshotLink::Parameter { .. } => false,
+            SnapshotLink::Global { .. } | SnapshotLink::Parameter { .. } => false,
         };
         // A failed read of any external link drops provisional bindings
         // and retains its storage error in both policies.

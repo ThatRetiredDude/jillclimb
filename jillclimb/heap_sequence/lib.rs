@@ -36,7 +36,7 @@ where
         .len()
         .checked_add(WellKnownSymbol::ALL.len())
         .ok_or(Fault::Overflow)?;
-    let mut rooted = false;
+    let mut roots_end = 0;
     let mut duration_tail = false;
     let mut capture = None;
     let mut end = 0;
@@ -56,9 +56,9 @@ where
             if slots < roots {
                 return Err(SnapshotError::Invalid);
             }
-            rooted = true;
+            roots_end = roots;
         }
-        if matches!(record, Record::Root(_)) != (rooted && index < roots) {
+        if matches!(record, Record::Root(_)) != (index < roots_end) {
             return Err(SnapshotError::Invalid);
         }
         if index >= end {
@@ -93,6 +93,18 @@ where
                     .ok_or(SnapshotError::Invalid)?;
                 capture = Some(next);
             }
+        }
+        // The primary table owns the shared well-known symbols. Each
+        // subsequent realm marker requires a full table of intrinsic roots.
+        if matches!(record, Record::Realm(_)) {
+            if roots_end == 0 {
+                return Err(SnapshotError::Invalid);
+            }
+            roots_end = index
+                .checked_add(1)
+                .and_then(|start| start.checked_add(Intrinsic::ALL.len()))
+                .filter(|&end| end <= slots)
+                .ok_or(SnapshotError::Invalid)?;
         }
         stage(input, record, slot, owner)?;
     }

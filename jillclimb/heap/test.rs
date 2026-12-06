@@ -742,6 +742,7 @@ fn regexp_history_images() {
         }
         records[Intrinsic::RegExp.index()] = Record::Root(Some(owner));
         records.push(Record::Object {
+            realm: value::RealmId::PRIMARY,
             kind: ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor)),
             prototype: None,
             extensible: true,
@@ -793,6 +794,7 @@ fn regexp_history_images() {
     check_image(&records, &units, false);
     let mut records = image(good);
     records[roots] = Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Ordinary,
         prototype: None,
         extensible: true,
@@ -900,6 +902,7 @@ fn argument_list_images() {
     let head = || Record::Argument(None);
     let append = |previous, value| Record::Argument(Some((previous, value)));
     let object = || Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Ordinary,
         prototype: None,
         extensible: true,
@@ -1004,6 +1007,7 @@ fn argument_list_prefixes() {
 #[test]
 fn validate_disposable_slots() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -1231,6 +1235,7 @@ fn validate_raw_json() {
                 end: units.len().try_into().unwrap(),
             },
             Record::Object {
+                realm: value::RealmId::PRIMARY,
                 kind: ObjectKind::RawJson,
                 prototype: None,
                 extensible,
@@ -1267,6 +1272,7 @@ fn validate_raw_json() {
 #[test]
 fn validate_segment_iterator() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -2023,6 +2029,7 @@ fn number_formatter_links() {
     use numbering_system::System;
 
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -2696,6 +2703,7 @@ fn regexp_last_index() {
 #[test]
 fn regexp_iterator_identities() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -2781,6 +2789,7 @@ fn regexp_iterator_flags() {
 fn joint_iterator_images() {
     let first = ObjectId::new(0);
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -2946,6 +2955,7 @@ fn joint_iterator_publication() {
 #[test]
 fn hostile_heap_records() {
     let object = |prototype: Option<u32>| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Ordinary,
         prototype: prototype.map(ObjectId::new),
         extensible: true,
@@ -2958,6 +2968,7 @@ fn hostile_heap_records() {
         descriptor: Some(Descriptor::data(value)),
     };
     let bound = |target, count| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::BoundFunction {
             target: ObjectId::new(target),
             count,
@@ -2966,6 +2977,7 @@ fn hostile_heap_records() {
         extensible: true,
     };
     let callable = || Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call)),
         prototype: None,
         extensible: true,
@@ -3073,6 +3085,7 @@ fn hostile_heap_records() {
             property(1, Value::Object(ObjectId::new(0))),
         ],
         vec![Record::Object {
+            realm: value::RealmId::PRIMARY,
             kind: ObjectKind::Date(1.5),
             prototype: None,
             extensible: true,
@@ -3089,6 +3102,7 @@ fn missing_bigint_store() {
     for number in [0, 1, u32::MAX] {
         let id = BigIntId::new(number);
         let object = |kind| Record::Object {
+            realm: value::RealmId::PRIMARY,
             kind,
             prototype: None,
             extensible: true,
@@ -5145,6 +5159,7 @@ fn duration_transaction() {
 #[test]
 fn restore_duration() {
     let head = |value| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Duration([value, 0.0, 0.0]),
         prototype: None,
         extensible: true,
@@ -5181,6 +5196,7 @@ fn restore_temporal() {
     ] {
         check_image(
             &[Record::Object {
+                realm: value::RealmId::PRIMARY,
                 kind: ObjectKind::Temporal(Temporal::new(slots).unwrap()),
                 prototype: None,
                 extensible: true,
@@ -5237,6 +5253,7 @@ fn restore_named_zone() {
     let kind = ObjectKind::Temporal(Temporal::new(slots).unwrap());
     check_image(
         &[Record::Object {
+            realm: value::RealmId::PRIMARY,
             kind,
             prototype: None,
             extensible: true,
@@ -5426,6 +5443,7 @@ fn private_snapshot_links() {
     check_image(
         &[
             Record::Object {
+                realm: value::RealmId::PRIMARY,
                 kind: ObjectKind::Ordinary,
                 prototype: None,
                 extensible: true,
@@ -5556,6 +5574,7 @@ fn private_snapshot_links() {
 #[test]
 fn iterator_links() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -5594,6 +5613,7 @@ fn iterator_links() {
 #[test]
 fn iterator_helper_states() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -5743,6 +5763,7 @@ fn iterator_helper_states() {
 #[test]
 fn buffered_iterator_states() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -6177,6 +6198,7 @@ fn atomic_instance_methods() {
 fn restore_property_duplicates() {
     let owner = ObjectId::new(0);
     let mut rows = vec![Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Ordinary,
         prototype: None,
         extensible: true,

@@ -152,6 +152,12 @@
   Never inherit host functions or retain their grants in snapshots. Use
   the active function's realm for global declarations, intrinsics and
   errors. On return restore the caller's context before resuming it.
+- Before restoring additional globals, require fresh permission both before
+  storage requests and after the final read. Verify reciprocal links between
+  intrinsic tables and global scopes, distinct original roots with valid
+  brands and owners, and agreement between closures and captured scopes.
+  Shared symbols and cross-realm guest references retain their identities.
+  A snapshot never authorizes a new service or restores extension grants.
 - Make every resource quota configurable. Use finite defaults and offer a
   permissive preset that disables all optional quotas. Each limit has explicit
   units and scope. Zero is a real limit and unlimited is a separate choice.

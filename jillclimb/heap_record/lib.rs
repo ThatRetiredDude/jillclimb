@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroU32;
+
 use buffers::BufferId;
 use collator_style::{CaseFirst, Locale, Order, Sensitivity, Usage};
 use collection::{CollectionId, CollectionIterator};
@@ -19,7 +21,7 @@ use policy::{Fault, Host};
 use property::Descriptor;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use typed_array::{DataView, TypedArray};
-use value::{BigIntId, ObjectId, PrivateId, PropertyKey, StringId, SymbolId, Value};
+use value::{BigIntId, ObjectId, PrivateId, PropertyKey, RealmId, StringId, SymbolId, Value};
 
 pub use for_in::KeyRole;
 pub use private_element::Member as PrivateMember;
@@ -33,6 +35,7 @@ const NAMED_LIST: u8 = 0x80;
 /// Indices in a record remain untrusted until the heap checks all references.
 pub enum Record {
     Root(Option<u32>),
+    Realm(NonZeroU32),
     BoundArgument(Value),
     RegExpHead(regexp_record::Head),
     RegExpTail(regexp_record::Tail),
@@ -59,6 +62,7 @@ pub enum Record {
         cooked: ObjectId,
     },
     Object {
+        realm: RealmId,
         kind: ObjectKind,
         prototype: Option<ObjectId>,
         extensible: bool,
@@ -118,6 +122,7 @@ impl Record {
                     KeyRole::Visited => 2,
                 })
             }
+            Self::Realm(scope) => write_words(out, 90, [scope.get()]),
             Self::Root(id) => {
                 out.u8(0)?;
                 write_index(out, id)
@@ -195,11 +200,16 @@ impl Record {
                 out.u32(cooked.index())
             }
             Self::Object {
+                realm,
                 kind,
                 prototype,
                 extensible,
             } => {
-                out.u8(4)?;
+                if realm == RealmId::PRIMARY {
+                    out.u8(4)?;
+                } else {
+                    write_words(out, 91, [realm.index()])?;
+                }
                 out.flag(extensible)?;
                 write_index(out, prototype.map(ObjectId::index))?;
                 write_kind(out, kind)
@@ -249,6 +259,9 @@ impl Record {
                     _ => return Err(SnapshotError::Invalid),
                 },
             }),
+            90 => Ok(Self::Realm(
+                NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
+            )),
             0 => Ok(Self::Root(read_index(input)?)),
             7 => Ok(Self::BoundArgument(input.value()?)),
             104 => Ok(Self::RegExpHead(regexp_record::Head::read(input)?)),
@@ -286,7 +299,13 @@ impl Record {
                 target: input.u32()?,
                 cooked: ObjectId::new(input.u32()?),
             }),
-            4 => Ok(Self::Object {
+            tag @ (4 | 91) => Ok(Self::Object {
+                realm: if tag == 4 {
+                    RealmId::PRIMARY
+                } else {
+                    let index = NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
+                    RealmId::new(index.get())
+                },
                 extensible: input.flag()?,
                 prototype: read_index(input)?.map(ObjectId::new),
                 kind: read_kind(input)?,

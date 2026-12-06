@@ -95,6 +95,7 @@ impl<H: HeapHost> Heap<H> {
             work: Work::new(),
             cursor: Cursor {
                 realm: RealmId::PRIMARY,
+                last_global: None,
                 slots: 0,
                 replacements: 0,
                 units: 0,
@@ -385,6 +386,19 @@ impl<H: HeapHost> Heap<H> {
             return Err(Fault::InvalidState);
         };
         Ok(scope.get())
+    }
+
+    pub const fn has_secondary(&self) -> bool {
+        self.cursor.last_global.is_some()
+    }
+
+    /// Link every restored intrinsic table back to its global scope.
+    pub fn global_at(&self, index: u32) -> Result<Option<(RealmId, u32)>, Fault<H::Error>> {
+        if let Entry::Realm(scope) = self.slot(index)? {
+            let realm = RealmId::new(index.checked_add(1).ok_or(Fault::Overflow)?);
+            return Ok(Some((realm, scope.get())));
+        }
+        Ok(None)
     }
 
     pub fn enter_realm(&mut self, realm: RealmId) -> Result<(), Fault<H::Error>> {
@@ -2815,8 +2829,6 @@ impl<H: HeapHost> Heap<H> {
                 },
                 // TODO(anp) Encode live bindings once restore can verify environment owners.
                 Entry::Export { .. }
-                // TODO(anp) Encode secondary realms with their validated global links.
-                | Entry::Realm(_)
                 | Entry::Namespace(_)
                 | Entry::Parameter(_)
                 | Entry::Property(Property {
@@ -2828,6 +2840,7 @@ impl<H: HeapHost> Heap<H> {
                     cooked: value,
                 },
                 Entry::Root(root) => Record::Root(root),
+                Entry::Realm(scope) => Record::Realm(scope),
                 Entry::BoundArgument(value) => Record::BoundArgument(value),
                 Entry::RegExpHead(head) => Record::RegExpHead(head),
                 Entry::RegExpTail(tail) => Record::RegExpTail(tail),
@@ -2838,6 +2851,7 @@ impl<H: HeapHost> Heap<H> {
                 Entry::RegisteredSymbol(name) => Record::RegisteredSymbol(name),
                 Entry::Resource { root, action, .. } => Record::Resource { root, action },
                 Entry::Object(obj) => Record::Object {
+                    realm: obj.realm,
                     kind: obj.kind,
                     prototype: obj.prototype,
                     extensible: obj.extensible,
@@ -3021,6 +3035,13 @@ impl<H: HeapHost> Heap<H> {
                     self.read_for_in_key(input, ForInId(owner), name, role)?
                 }
                 Record::Root(id) => Entry::Root(id),
+                Record::Realm(scope) => {
+                    if !linked || self.cursor.last_global.is_some_and(|prior| prior >= scope) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    self.cursor.last_global = Some(scope);
+                    Entry::Realm(scope)
+                }
                 Record::RegExpHead(head) => Entry::RegExpHead(head),
                 Record::RegExpTail(tail) => Entry::RegExpTail(tail),
                 Record::DurationTail(fields) => Entry::DurationTail(fields),
@@ -3081,11 +3102,17 @@ impl<H: HeapHost> Heap<H> {
                     entry
                 }
                 Record::Object {
+                    realm,
                     kind,
                     prototype,
                     extensible,
                 } => Entry::Object(Object {
-                    realm: RealmId::PRIMARY,
+                    // Owners must already exist; prototypes and guest property
+                    // values may refer forward or across realm boundaries.
+                    realm: {
+                        self.global_scope(realm).map_err(SnapshotError::link)?;
+                        realm
+                    },
                     kind,
                     prototype,
                     extensible,
@@ -3171,10 +3198,15 @@ impl<H: HeapHost> Heap<H> {
         R: Reader,
     {
         let mut installed_end = 0;
+        let mut realm = RealmId::PRIMARY;
         for (index, slot) in self.slots()?.iter().enumerate() {
             input.work(1)?;
             match slot.0 {
-                Entry::Root(Some(id)) => self.check_root(input, index, id)?,
+                Entry::Realm(_) => {
+                    realm = RealmId::new(encode(index.checked_add(1).ok_or(Fault::Overflow)?)?);
+                    self.check_intrinsics(input, realm)?;
+                }
+                Entry::Root(Some(id)) => self.check_root(input, realm, index, id)?,
                 Entry::RegExpHead(_) => {
                     let owner = index.checked_sub(1).ok_or(SnapshotError::Invalid)?;
                     let ctor = ObjectId::new(encode(owner)?);
@@ -3251,7 +3283,6 @@ impl<H: HeapHost> Heap<H> {
                     }
                 },
                 Entry::Empty
-                | Entry::Realm(_)
                 | Entry::Pending(..)
                 | Entry::Parameter(_)
                 | Entry::Export { .. }
@@ -3610,9 +3641,22 @@ impl<H: HeapHost> Heap<H> {
             input.work(1)?;
             self.well_known(symbol).map_err(SnapshotError::link)?;
         }
+        self.check_intrinsics(input, RealmId::PRIMARY)
+    }
+
+    fn check_intrinsics<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        realm: RealmId,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
         for &name in Intrinsic::ALL {
             input.work(1)?;
-            let id = self.intrinsic(name).map_err(SnapshotError::link)?;
+            let id = self
+                .intrinsic_in(realm, name)
+                .map_err(SnapshotError::link)?;
             let kind = self.kind(id)?;
             let valid = if name == Intrinsic::ArrayPrototype {
                 matches!(kind, ObjectKind::Array { .. })
@@ -3639,7 +3683,7 @@ impl<H: HeapHost> Heap<H> {
             let Some(name) = builtin.original() else {
                 continue;
             };
-            if self.kind(self.intrinsic(name)?)? != ObjectKind::Builtin(builtin) {
+            if self.kind(self.intrinsic_in(realm, name)?)? != ObjectKind::Builtin(builtin) {
                 return Err(SnapshotError::Invalid);
             }
         }
@@ -3649,20 +3693,32 @@ impl<H: HeapHost> Heap<H> {
     fn check_root<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
+        realm: RealmId,
         index: usize,
         id: u32,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
-        for slot in self.slots()?.get(..index).ok_or(SnapshotError::Invalid)? {
+        let first = offset(realm.index())?;
+        // Owner equality separates different tables. Within this fixed-size
+        // table every original object and well-known symbol must be distinct.
+        for slot in self
+            .slots()?
+            .get(first..index)
+            .ok_or(SnapshotError::Invalid)?
+        {
             input.work(1)?;
             if matches!(slot.0,Entry::Root(Some(prior)) if prior==id) {
                 return Err(SnapshotError::Invalid);
             }
         }
+        let index = index.checked_sub(first).ok_or(SnapshotError::Invalid)?;
         if let Some(name) = Intrinsic::ALL.get(index) {
             let object = self.object(ObjectId::new(id))?;
+            if object.realm != realm {
+                return Err(SnapshotError::Invalid);
+            }
             if *name == Intrinsic::RegExp {
                 if object.kind
                     != ObjectKind::Builtin(Builtin::RegExp(intrinsic::RegExpMethod::Constructor))
@@ -4825,6 +4881,14 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         scope: NonZeroU32,
     ) -> Result<RealmId, Fault<H::Error>> {
         self.intrinsic(Intrinsic::Global)?;
+        if self
+            .heap
+            .cursor
+            .last_global
+            .is_some_and(|prior| prior >= scope)
+        {
+            return Err(Fault::InvalidState);
+        }
         let index = self.heap.cursor.slots;
         let start = index.checked_add(1).ok_or(Fault::Overflow)?;
         let end = start
@@ -4842,6 +4906,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         roots.fill(HeapSlot(Entry::Root(None)));
         self.heap.cursor.slots = end;
         self.heap.cursor.realm = realm;
+        self.heap.cursor.last_global = Some(scope);
         Ok(realm)
     }
 
@@ -5543,6 +5608,7 @@ impl<H: HeapHost> DerefMut for GlobalBatch<'_, H> {
 #[derive(Clone, Copy)]
 struct Cursor {
     realm: RealmId,
+    last_global: Option<NonZeroU32>,
     slots: usize,
     replacements: usize,
     units: usize,
