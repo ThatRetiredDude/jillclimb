@@ -365,7 +365,7 @@ where
                 }
             }
         };
-        advance(self.host, stack, &CallStep::Complete(done))
+        complete(self.host, stack, done)
     }
 
     const fn views<'s>(&'s mut self, budget: &'s mut Budget) -> view_access::Views<'s, H> {
@@ -401,21 +401,8 @@ where
         }
         let args = match args {
             CallArgs::Ready(args) => args,
-            CallArgs::List(list) => {
-                let count = self.heap.argument_count(list)?;
-                let frame = Activation::Native(Native::new(Some(target)));
-                pin!(stack.push(host, frame, count, Arguments::Values(&[]))).await?;
-                let view = stack.top()?;
-                self.heap
-                    .copy_arguments(host, view.budget, list, view.registers)?;
-                let step = vm_forward::staged(target, count);
-                return advance(host, stack, &step.map_resume(Resume::Forward));
-            }
-            CallArgs::ArrayLike(object) => {
-                let frame = Activation::Native(Native::new(Some(target)));
-                pin!(stack.push(host, frame, 0, Arguments::Values(&[]))).await?;
-                let step = pin!(vm_forward::begin(host, self.heap, stack, target, object)).await?;
-                return advance(host, stack, &step.map_resume(Resume::Forward));
+            CallArgs::Pending(args) => {
+                return pin!(self.stage(stack, target, args)).await;
             }
         };
         if let ObjectKind::Function {
@@ -514,6 +501,35 @@ where
         advance(self.host, stack, &step.map_resume(Resume::Fields))
     }
 
+    /// Stage spread and reflection arguments only after the target checks.
+    /// Ordinary calls never hold these working values on the native stack.
+    async fn stage(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        target: Invocation,
+        args: PendingArgs,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        let count = match args {
+            PendingArgs::List(list) => self.heap.argument_count(list)?,
+            PendingArgs::ArrayLike(_) => 0,
+        };
+        let frame = Activation::Native(Native::new(Some(target)));
+        pin!(stack.push(host, frame, count, Arguments::Values(&[]))).await?;
+        let step = match args {
+            PendingArgs::List(list) => {
+                let view = stack.top()?;
+                self.heap
+                    .copy_arguments(host, view.budget, list, view.registers)?;
+                vm_forward::staged(target, count)
+            }
+            PendingArgs::ArrayLike(object) => {
+                pin!(vm_forward::begin(host, self.heap, stack, target, object)).await?
+            }
+        };
+        advance(host, stack, &step.map_resume(Resume::Forward))
+    }
+
     async fn guest(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
@@ -608,11 +624,7 @@ where
         if matches!(kind, ObjectKind::ProxyRevoker(_)) {
             self.heap
                 .revoke_proxy(host, stack.budget(), target.callee)?;
-            return advance(
-                host,
-                stack,
-                &CallStep::Complete(BuiltinStep::Return(Value::Undefined)),
-            );
+            return complete(host, stack, BuiltinStep::Return(Value::Undefined));
         }
         if let ObjectKind::Builtin(Builtin::Proxy(method)) = kind {
             let view = stack.top()?;
@@ -630,7 +642,7 @@ where
                 call
             ))
             .await?;
-            return advance(host, stack, &CallStep::Complete(done));
+            return complete(host, stack, done);
         }
         pin!(self.dispatch(stack, kind, target)).await
     }
@@ -702,7 +714,7 @@ where
                 call.receiver,
             ))
             .await?;
-            output = Ok(CallStep::Complete(done));
+            return complete(host, stack, done);
         } else if let ObjectKind::Proxy { slots, .. } = kind {
             invoke!(
                 output,
@@ -861,7 +873,7 @@ where
             }
             Resume::Fields(next) => return self.resume_fields(stack, next, result),
             Resume::Prototype => match result {
-                Err(reason) => output = Ok(CallStep::Complete(BuiltinStep::Throw(reason))),
+                Err(reason) => return complete(host, stack, BuiltinStep::Throw(reason)),
                 Ok(value) => {
                     let mut target = native.target.ok_or(Fault::InvalidState)?;
                     let new = target.new_target.ok_or(Fault::InvalidState)?;
@@ -874,11 +886,7 @@ where
                         Intrinsic::ObjectPrototype,
                     )?
                     else {
-                        return advance(
-                            host,
-                            stack,
-                            &CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)),
-                        );
+                        return complete(host, stack, BuiltinStep::Error(ErrorKind::Type));
                     };
                     let construction = Construction::Base {
                         target: new,
@@ -917,7 +925,7 @@ where
             Resume::Name { typeof_name } => {
                 view.budget.charge(host, Resource::Fuel, 1)?;
                 match result {
-                    Err(value) => output = Ok(CallStep::Complete(BuiltinStep::Throw(value))),
+                    Err(value) => return complete(host, stack, BuiltinStep::Throw(value)),
                     Ok(value) if typeof_name => invoke!(
                         output,
                         Resume::Operand,
@@ -930,7 +938,7 @@ where
                             value
                         )
                     ),
-                    Ok(value) => output = Ok(CallStep::Complete(BuiltinStep::Return(value))),
+                    Ok(value) => return complete(host, stack, BuiltinStep::Return(value)),
                 }
             }
             Resume::Operand(next) => invoke!(
@@ -1142,17 +1150,15 @@ enum Work {
     Resume(builtin_work::Resume, Result<Value, Value>),
 }
 
-/// A private list is already evaluated. Array-like inputs can still call getters.
 pub enum CallArgs<'a> {
     Ready(Arguments<'a>),
-    List(ArgumentList),
-    ArrayLike(ObjectId),
+    Pending(PendingArgs),
 }
 
 impl<'a> From<&'a Input> for CallArgs<'a> {
     fn from(input: &'a Input) -> Self {
         let args = match input {
-            Input::List(list) => return Self::List(*list),
+            Input::List(list) => return Self::Pending(PendingArgs::List(*list)),
             Input::Registers { first, count }
             | Input::Native(Source::Registers { first, count }) => Arguments::Registers {
                 first: *first,
@@ -1160,10 +1166,19 @@ impl<'a> From<&'a Input> for CallArgs<'a> {
             },
             Input::Native(Source::Values(args)) => Arguments::Values(args.as_ref()),
             Input::Native(Source::Skip(skip)) => Arguments::Forward { skip: *skip },
-            Input::Native(Source::ArrayLike(object)) => return Self::ArrayLike(*object),
+            Input::Native(Source::ArrayLike(object)) => {
+                return Self::Pending(PendingArgs::ArrayLike(*object));
+            }
         };
         Self::Ready(args)
     }
+}
+
+/// Arguments requiring a forwarding frame. A private list is already
+/// evaluated. Array-like inputs can still call getters.
+pub enum PendingArgs {
+    List(ArgumentList),
+    ArrayLike(ObjectId),
 }
 
 /// An instruction has no callee of its own. Preserve its destination
@@ -1195,17 +1210,8 @@ fn advance<H>(
 where
     H: FrameHost<Activation>,
 {
-    stack.budget().check(host)?;
     let (target, input, resume) = match *step {
-        CallStep::Complete(done) => {
-            let Activation::Native(native) = stack.pop()? else {
-                return Err(Fault::InvalidState);
-            };
-            let destination = native
-                .target
-                .map_or(native.destination, |target| target.destination);
-            return Ok(Flow::completion(destination, done));
-        }
+        CallStep::Complete(done) => return complete(host, stack, done),
         CallStep::Call {
             callee,
             receiver,
@@ -1238,11 +1244,32 @@ where
             resume,
         ),
     };
+    stack.budget().check(host)?;
     let Activation::Native(native) = stack.top()?.context else {
         return Err(Fault::InvalidState);
     };
     native.resume = Some(resume);
     Ok(Flow::Invoke(target, Input::Native(input)))
+}
+
+/// A completed handler has no guest continuation. Consume its result
+/// directly to avoid materializing the full callback state at each return.
+fn complete<H>(
+    host: &H,
+    stack: &mut Stack<'_, H, Activation>,
+    done: BuiltinStep,
+) -> Result<Flow, Fault<H::Error>>
+where
+    H: FrameHost<Activation>,
+{
+    stack.budget().check(host)?;
+    let Activation::Native(native) = stack.pop()? else {
+        return Err(Fault::InvalidState);
+    };
+    let destination = native
+        .target
+        .map_or(native.destination, |target| target.destination);
+    Ok(Flow::completion(destination, done))
 }
 
 fn constructor_check<H>(
