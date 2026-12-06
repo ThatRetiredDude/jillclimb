@@ -15,6 +15,18 @@ pub enum Get {
     Getter(ObjectId),
 }
 
+impl Get {
+    const fn from_descriptor(property: Descriptor) -> Self {
+        match property.kind {
+            Kind::Data { value, .. } => Self::Value(value),
+            Kind::Accessor { get: None, .. } => Self::Value(Value::Undefined),
+            Kind::Accessor {
+                get: Some(getter), ..
+            } => Self::Getter(getter),
+        }
+    }
+}
+
 /// The caller performs the final operation with the original key and
 /// receiver. A definition must use the receiver's internal methods, including
 /// any array length conversion, and propagate the result of the definition.
@@ -41,16 +53,38 @@ pub fn lookup<H>(
 where
     H: HeapHost,
 {
-    let Some(property) = heap.lookup(host, budget, target, key)? else {
-        return Ok(None);
-    };
-    Ok(Some(match property.kind {
-        Kind::Data { value, .. } => Get::Value(value),
-        Kind::Accessor { get: None, .. } => Get::Value(Value::Undefined),
-        Kind::Accessor {
-            get: Some(getter), ..
-        } => Get::Getter(getter),
-    }))
+    Ok(heap
+        .lookup(host, budget, target, key)?
+        .map(Get::from_descriptor))
+}
+
+/// Read an arbitrary string name without allocating a property key.
+pub fn lookup_named<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    name: &[u16],
+) -> Result<Option<Get>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(heap
+        .lookup_units(host, budget, target, name)?
+        .map(Get::from_descriptor))
+}
+
+pub fn named<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    name: &[u16],
+) -> Result<Get, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(lookup_named(host, budget, heap, target, name)?.unwrap_or(Get::Value(Value::Undefined)))
 }
 
 pub fn get<H>(

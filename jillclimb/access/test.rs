@@ -175,3 +175,73 @@ fn blocked_writes_and_exhaustion() {
     ));
     assert!(heap.own(&Local, &mut budget, child, key).unwrap().is_none());
 }
+
+/// An inherited string index or Array length exists before its name is
+/// interned. Once present, an own descriptor shadows that virtual property.
+#[test]
+fn named_virtual_properties() {
+    let (mut heap, mut budget, parent, child, _) = objects();
+    ready(heap.reserve(&Local, &mut budget, 8, 32)).unwrap();
+    let text = heap.intern(&Local, &mut budget, &[0xdc00; 20]).unwrap();
+    let wrapper = heap
+        .create_object(&Local, &mut budget, ObjectKind::String(text), None)
+        .unwrap();
+    let array = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Array {
+                length: 3,
+                writable: true,
+            },
+            Some(wrapper),
+        )
+        .unwrap();
+    assert!(
+        heap.set_prototype(&Local, &mut budget, parent, Some(array))
+            .unwrap()
+    );
+    let length = b"length".map(u16::from);
+    let key = b"10".map(u16::from);
+    let Get::Value(Value::String(unit)) =
+        access::named(&Local, &mut budget, &heap, child, &key).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(heap.string(unit).unwrap(), [0xdc00]);
+    assert_eq!(
+        access::named(&Local, &mut budget, &heap, child, &length).unwrap(),
+        Get::Value(Value::Number(3.0))
+    );
+    assert_eq!(
+        access::named(&Local, &mut budget, &heap, wrapper, &length).unwrap(),
+        Get::Value(Value::Number(20.0))
+    );
+    assert_eq!(
+        access::lookup_named(&Local, &mut budget, &heap, child, &b"010".map(u16::from)).unwrap(),
+        None
+    );
+    assert_eq!(heap.find(&Local, &mut budget, &length).unwrap(), None);
+    assert_eq!(heap.find(&Local, &mut budget, &key).unwrap(), None);
+    let name = PropertyKey::String(heap.intern(&Local, &mut budget, &key).unwrap());
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            child,
+            name,
+            Descriptor::data(Value::Undefined).into()
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        access::lookup_named(&Local, &mut budget, &heap, child, &key).unwrap(),
+        Some(Get::Value(Value::Undefined))
+    );
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    assert!(matches!(
+        access::named(&Local, &mut Budget::new(&policy), &heap, child, &length),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+}

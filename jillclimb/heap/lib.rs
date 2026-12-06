@@ -618,6 +618,66 @@ impl<H: HeapHost> Heap<H> {
         Ok(None)
     }
 
+    /// Read a string property without interning a missing name. Stored
+    /// properties use canonical keys. On a miss only virtual properties
+    /// can exist, including on an inherited Array or String wrapper.
+    pub fn lookup_units(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        units: &[u16],
+    ) -> Result<Option<Descriptor>, Fault<H::Error>> {
+        let mut found = None;
+        if let Some(key) = self.find(host, budget, units)? {
+            found = self.lookup(host, budget, id, PropertyKey::String(key))?;
+        } else {
+            let mut next = Some(id);
+            while let Some(id) = next {
+                budget.charge(host, Resource::Fuel, 1)?;
+                let object = self.object(id)?;
+                found = self.virtual_property(object.kind, units)?;
+                if found.is_some() {
+                    break;
+                }
+                next = object.prototype;
+            }
+        }
+        budget.check(host)?;
+        Ok(found)
+    }
+
+    fn virtual_property(
+        &self,
+        kind: ObjectKind,
+        units: &[u16],
+    ) -> Result<Option<Descriptor>, Fault<H::Error>> {
+        if let ObjectKind::Array { length, writable } = kind
+            && units == LENGTH
+        {
+            return Ok(Some(length_descriptor(length, writable)));
+        }
+        if let ObjectKind::String(id) = kind {
+            let text = self.string(id)?;
+            if units == LENGTH {
+                return Ok(Some(length_descriptor(encode(text.len())?, false)));
+            }
+            if let Some(index) = array_index(units)
+                && let Some(unit) = text.get(offset(index)?)
+            {
+                return Ok(Some(Descriptor {
+                    configurable: false,
+                    enumerable: true,
+                    kind: Kind::Data {
+                        value: Value::String(string_unit::id(*unit)),
+                        writable: false,
+                    },
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn own(
         &self,
         host: &H,
@@ -696,40 +756,11 @@ impl<H: HeapHost> Heap<H> {
         budget.charge(host, Resource::Fuel, 1)?;
         match key {
             PropertyKey::String(id) => {
-                let units = self.string(id)?;
-                if let ObjectKind::Array { length, writable } = object.kind
-                    && units == LENGTH
-                {
+                if let Some(descriptor) = self.virtual_property(object.kind, self.string(id)?)? {
                     return Ok(Some(Located {
                         index: None,
-                        descriptor: length_descriptor(length, writable),
+                        descriptor,
                     }));
-                }
-                if let ObjectKind::String(id) = object.kind {
-                    let text = self.string(id)?;
-                    if units == LENGTH {
-                        return Ok(Some(Located {
-                            index: None,
-                            descriptor: length_descriptor(encode(text.len())?, false),
-                        }));
-                    }
-                    if let Some(index) = array_index(units)
-                        && let Some(unit) = text.get(offset(index)?)
-                    {
-                        let string = string_unit::id(*unit);
-                        let descriptor = Descriptor {
-                            configurable: false,
-                            enumerable: true,
-                            kind: Kind::Data {
-                                value: Value::String(string),
-                                writable: false,
-                            },
-                        };
-                        return Ok(Some(Located {
-                            index: None,
-                            descriptor,
-                        }));
-                    }
                 }
             }
             PropertyKey::Symbol(id) => {
