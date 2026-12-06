@@ -1,0 +1,188 @@
+//! Shared proxy trap lookup and nested native results.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use call::{Arguments, BuiltinStep, CallStep};
+use heap::{ObjectKind, ProxyKind, ProxySlots};
+use heap_test_host::{Local, ready};
+use intrinsic::{Intrinsic, ReflectMethod};
+use policy::{Budget, Fault, Policy};
+use property::{Descriptor, Kind};
+use proxy_trap::{Method, descriptor, lookup, method, reflect};
+use value::{PropertyKey, Value};
+
+/// Own properties precede exotic ancestors. An inherited getter or
+/// intercepted Get still receives the original handler as receiver.
+#[test]
+fn handler_lookup() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 8, 6)).unwrap();
+    let object = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    let exotic = ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(ProxySlots {
+            target: object,
+            handler: object,
+        }),
+    };
+    let proxy = heap
+        .create_object(&Local, &mut budget, exotic, None)
+        .unwrap();
+    let parent = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(proxy))
+        .unwrap();
+    let handler = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(parent))
+        .unwrap();
+    let slots = ProxySlots {
+        target: object,
+        handler,
+    };
+    let key = heap.intern_str(&Local, &mut budget, "apply").unwrap();
+    let original = heap.intrinsic(Intrinsic::ReflectGet).unwrap();
+    let CallStep::Call { callee, args, .. } = ready(lookup(
+        &Local,
+        &mut budget,
+        &mut heap,
+        slots,
+        ReflectMethod::Apply,
+    ))
+    .unwrap() else {
+        panic!("missing internal Get");
+    };
+    assert_eq!(callee, original);
+    assert_eq!(
+        args.as_ref(),
+        [
+            Value::Object(proxy),
+            Value::String(key),
+            Value::Object(handler)
+        ]
+    );
+    let get = Descriptor {
+        configurable: true,
+        enumerable: true,
+        kind: Kind::Accessor {
+            get: Some(original),
+            set: None,
+        },
+    };
+    let key = PropertyKey::String(key);
+    assert!(
+        heap.define(&Local, &mut budget, parent, key, get.into())
+            .unwrap()
+    );
+    let CallStep::Call {
+        callee,
+        args,
+        receiver,
+        ..
+    } = ready(lookup(
+        &Local,
+        &mut budget,
+        &mut heap,
+        slots,
+        ReflectMethod::Apply,
+    ))
+    .unwrap()
+    else {
+        panic!("missing getter");
+    };
+    assert_eq!(callee, original);
+    assert_eq!(receiver, Value::Object(handler));
+    assert!(args.as_ref().is_empty());
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            handler,
+            key,
+            Descriptor::data(Value::Null).into()
+        )
+        .unwrap()
+    );
+    assert!(matches!(
+        ready(lookup(
+            &Local,
+            &mut budget,
+            &mut heap,
+            slots,
+            ReflectMethod::Apply
+        ))
+        .unwrap(),
+        CallStep::Complete(BuiltinStep::Return(Value::Null))
+    ));
+    assert_eq!(method(&heap, Value::Null).unwrap(), Method::Absent);
+    assert_eq!(
+        method(&heap, Value::Object(original)).unwrap(),
+        Method::Trap(original)
+    );
+    assert_eq!(
+        method(&heap, Value::Object(proxy)).unwrap(),
+        Method::Invalid
+    );
+    heap.set_kind(original, ObjectKind::Ordinary).unwrap();
+    assert!(matches!(
+        reflect(&heap, ReflectMethod::Get, Arguments::None, ()),
+        Err(Fault::InvalidState)
+    ));
+}
+
+/// Internal descriptor results can inherit arbitrary guest accessors.
+/// Mixed fields or getters in their own data indicate invalid state.
+#[test]
+fn own_only_descriptor() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let parent = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    let func = heap.intrinsic(Intrinsic::Object).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 32, 96)).unwrap();
+    let accessor = Descriptor {
+        configurable: true,
+        enumerable: false,
+        kind: Kind::Accessor {
+            get: Some(func),
+            set: None,
+        },
+    };
+    for name in ["get", "value"] {
+        let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, name).unwrap());
+        assert!(
+            heap.define(&Local, &mut budget, parent, key, accessor.into())
+                .unwrap()
+        );
+    }
+    for desc in [accessor, Descriptor::data(Value::Number(-0.0))] {
+        let object =
+            descriptor_value::from_descriptor(&Local, &mut budget, &mut heap, desc).unwrap();
+        let value = Value::Object(object);
+        let got = descriptor(&Local, &mut budget, &heap, value)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.configurable, desc.configurable);
+        assert_eq!(got.enumerable, desc.enumerable);
+        let extra = match got.kind {
+            Kind::Accessor {
+                get: Some(id),
+                set: None,
+            } if id == func => "value",
+            Kind::Data {
+                value,
+                writable: true,
+            } if value.same_value(Value::Number(-0.0)) => "get",
+            _ => panic!("unexpected internal descriptor"),
+        };
+        let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, extra).unwrap());
+        for desc in [Descriptor::data(Value::Undefined), accessor] {
+            assert!(
+                heap.define(&Local, &mut budget, object, key, desc.into())
+                    .unwrap()
+            );
+            assert!(matches!(
+                descriptor(&Local, &mut budget, &heap, value),
+                Err(Fault::InvalidState)
+            ));
+        }
+    }
+}

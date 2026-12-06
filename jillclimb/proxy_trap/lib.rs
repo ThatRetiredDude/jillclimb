@@ -1,0 +1,185 @@
+//! Proxy handler lookup and internal calls on the guest frame stack.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use access::{Get, Selection};
+use call::{Arguments, BuiltinStep, CallStep};
+use heap::{Heap, HeapHost, ObjectKind, ProxySlots};
+use intrinsic::{Builtin, ReflectMethod};
+use policy::{Budget, Fault};
+use property::{Descriptor, Kind};
+use value::{ObjectId, Value};
+
+/// The three outcomes of `GetMethod` after reading the handler property.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Method {
+    Absent,
+    Trap(ObjectId),
+    Invalid,
+}
+
+/// Read the trap on the retained handler. A getter can revoke the proxy
+/// while an operation is in progress, so the caller must retain both slots.
+pub async fn lookup<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    slots: ProxySlots,
+    trap: ReflectMethod,
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let name = Builtin::Reflect(trap).definition().name;
+    let mut units = [0; "getOwnPropertyDescriptor".len()];
+    let units = units.get_mut(..name.len()).ok_or(Fault::InvalidState)?;
+    for (dest, byte) in units.iter_mut().zip(name.bytes()) {
+        *dest = u16::from(byte);
+    }
+    let receiver = Value::Object(slots.handler);
+    match access::select_named(host, budget, heap, slots.handler, units)? {
+        Selection::Absent => Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined))),
+        Selection::Own(desc) => match Get::from_descriptor(desc) {
+            Get::Value(value) => Ok(CallStep::Complete(BuiltinStep::Return(value))),
+            Get::Getter(callee) => Ok(CallStep::Call {
+                callee,
+                receiver,
+                args: Arguments::None,
+                resume: (),
+            }),
+        },
+        Selection::Proxy(proxy) => {
+            let name = if let Some(id) = heap.find(host, budget, units)? {
+                id
+            } else {
+                pin!(heap.reserve(host, budget, 1, units.len())).await?;
+                heap.intern(host, budget, units)?
+            };
+            reflect(
+                heap,
+                ReflectMethod::Get,
+                Arguments::Three([Value::Object(proxy), Value::String(name), receiver]),
+                (),
+            )
+        }
+        // None of the trap names is a canonical numeric index.
+        Selection::Indexed(..) => Err(Fault::InvalidState),
+    }
+}
+
+pub fn method<H>(heap: &Heap<H>, value: Value) -> Result<Method, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    heap.check_value(value)?;
+    if matches!(value, Value::Null | Value::Undefined) {
+        Ok(Method::Absent)
+    } else if let Value::Object(id) = value
+        && heap.kind(id)?.is_callable()
+    {
+        Ok(Method::Trap(id))
+    } else {
+        Ok(Method::Invalid)
+    }
+}
+
+/// Request an original internal method even if the public property was
+/// changed. Nested proxies always return to the VM's dispatch loop.
+pub fn reflect<H, R>(
+    heap: &Heap<H>,
+    method: ReflectMethod,
+    args: Arguments,
+    resume: R,
+) -> Result<CallStep<R>, Fault<H::Error>>
+where
+    H: HeapHost,
+    R: Copy,
+{
+    let builtin = Builtin::Reflect(method);
+    let callee = heap.intrinsic(builtin.original().ok_or(Fault::InvalidState)?)?;
+    if heap.kind(callee)? != ObjectKind::Builtin(builtin) {
+        return Err(Fault::InvalidState);
+    }
+    Ok(CallStep::Call {
+        callee,
+        receiver: Value::Undefined,
+        args,
+        resume,
+    })
+}
+
+/// Decode only a fresh result from the original `Reflect.getOwnPropertyDescriptor`.
+/// Inherited properties cannot add fields or cause further guest effects.
+/// Guest-supplied descriptors must go through `ToPropertyDescriptor`.
+pub fn descriptor<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    value: Value,
+) -> Result<Option<Descriptor>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    if matches!(value, Value::Undefined) {
+        return Ok(None);
+    }
+    let Value::Object(id) = value else {
+        return Err(Fault::InvalidState);
+    };
+    if heap.kind(id)? != ObjectKind::Ordinary {
+        return Err(Fault::InvalidState);
+    }
+    let mut own = |name: &[u16]| match heap.own_units(host, budget, id, name)?.map(|d| d.kind) {
+        Some(Kind::Data { value, .. }) => {
+            heap.check_value(value)?;
+            Ok(Some(value))
+        }
+        Some(Kind::Accessor { .. }) => Err(Fault::InvalidState),
+        None => Ok(None),
+    };
+    let Some(Value::Boolean(enumerable)) = own(&b"enumerable".map(u16::from))? else {
+        return Err(Fault::InvalidState);
+    };
+    let Some(Value::Boolean(configurable)) = own(&b"configurable".map(u16::from))? else {
+        return Err(Fault::InvalidState);
+    };
+    let value = own(&b"value".map(u16::from))?;
+    let writable = own(&b"writable".map(u16::from))?;
+    let get = own(&b"get".map(u16::from))?;
+    let set = own(&b"set".map(u16::from))?;
+    let kind = if let (Some(value), Some(Value::Boolean(writable)), None, None) =
+        (value, writable, get, set)
+    {
+        Kind::Data { value, writable }
+    } else if let (None, None, Some(get), Some(set)) = (value, writable, get, set) {
+        Kind::Accessor {
+            get: accessor(heap, get)?,
+            set: accessor(heap, set)?,
+        }
+    } else {
+        return Err(Fault::InvalidState);
+    };
+    budget.check(host)?;
+    Ok(Some(Descriptor {
+        kind,
+        enumerable,
+        configurable,
+    }))
+}
+
+fn accessor<H>(heap: &Heap<H>, value: Value) -> Result<Option<ObjectId>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if matches!(value, Value::Undefined) {
+        return Ok(None);
+    }
+    if let Method::Trap(id) = method(heap, value)? {
+        Ok(Some(id))
+    } else {
+        Err(Fault::InvalidState)
+    }
+}
