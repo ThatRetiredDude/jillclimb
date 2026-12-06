@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb/heap:__pkg__"],
     deps = [
         "//jillclimb/buffers",
+        "//jillclimb/collator_style",
         "//jillclimb/collection",
         "//jillclimb/date",
         "//jillclimb/date_record",

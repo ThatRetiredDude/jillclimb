@@ -10,9 +10,9 @@ use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Kind;
 use value::{ObjectId, PropertyKey, Value};
 
-fn formatters(budget: &mut Budget) -> (Heap<Local>, [ObjectId; 2]) {
+fn formatters(budget: &mut Budget) -> (Heap<Local>, [ObjectId; 3]) {
     let mut heap = ready(bootstrap::initialize(&Local, budget)).unwrap();
-    ready(heap.reserve(&Local, budget, 3, 2)).unwrap();
+    ready(heap.reserve(&Local, budget, 4, 2)).unwrap();
     let locale = heap.intern_str(&Local, budget, "en").unwrap();
     let date = ObjectKind::DateTimeFormat {
         locale,
@@ -24,7 +24,12 @@ fn formatters(budget: &mut Budget) -> (Heap<Local>, [ObjectId; 2]) {
         options: number_style::Options::default(),
         bound: None,
     };
-    let ids = [date, number].map(|kind| heap.create_object(&Local, budget, kind, None).unwrap());
+    let collator = ObjectKind::Collator {
+        options: Default::default(),
+        bound: None,
+    };
+    let ids = [date, number, collator]
+        .map(|kind| heap.create_object(&Local, budget, kind, None).unwrap());
     (heap, ids)
 }
 
@@ -49,7 +54,10 @@ fn identity_and_attributes() {
         );
         let empty = heap.find(&Local, &mut budget, &[]).unwrap().unwrap();
         for (name, expected) in [
-            ("length", Value::Number(1.0)),
+            (
+                "length",
+                Value::Number(if id == ids[2] { 2.0 } else { 1.0 }),
+            ),
             ("name", Value::String(empty)),
         ] {
             let name = heap
@@ -84,7 +92,7 @@ fn identity_and_attributes() {
 fn atomic_install() {
     let policy = Policy::default();
     let mut budget = Budget::new(&policy);
-    let (mut heap, [id, _]) = formatters(&mut budget);
+    let (mut heap, [id, ..]) = formatters(&mut budget);
     let original = heap.kind(id).unwrap();
     ready(heap.reserve(&Local, &mut budget, 6, 10)).unwrap();
     let Limit::Finite(limit) = policy.limit(Resource::Fuel) else {

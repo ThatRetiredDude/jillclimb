@@ -1,4 +1,4 @@
-//! Cached Intl format functions carry an instance-local formatter reference.
+//! Cached Intl format and compare functions reference their owning instance.
 
 #![forbid(unsafe_code)]
 #![no_std]
@@ -9,7 +9,7 @@ use policy::{Budget, Fault};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, Value};
 
-/// Both format getters verify their particular receiver brand first. A
+/// Each getter verifies its particular receiver brand first. A
 /// formatter and its cached callable must point to one another.
 pub async fn bound<H>(
     host: &H,
@@ -22,9 +22,13 @@ where
 {
     budget.check(host)?;
     let mut kind = heap.kind(formatter)?;
-    let (ObjectKind::DateTimeFormat { bound, .. } | ObjectKind::NumberFormat { bound, .. }) =
-        &mut kind
-    else {
+    let (bound, length) = if let ObjectKind::Collator { bound, .. } = &mut kind {
+        (bound, 2.0)
+    } else if let ObjectKind::DateTimeFormat { bound, .. }
+    | ObjectKind::NumberFormat { bound, .. } = &mut kind
+    {
+        (bound, 1.0)
+    } else {
         return Err(Fault::InvalidState);
     };
     if let Some(function) = *bound {
@@ -45,7 +49,7 @@ where
     )?;
     let empty = batch.intern_str(host, budget, "")?;
     for (key, value) in [
-        ("length", Value::Number(1.0)),
+        ("length", Value::Number(length)),
         ("name", Value::String(empty)),
     ] {
         let key = PropertyKey::String(batch.intern_str(host, budget, key)?);

@@ -1230,6 +1230,86 @@ fn restored_named_zone() {
     }
 }
 
+/// Collators derive their locale from the same options that drive comparisons.
+/// Reject invalid selectors and non-mutual cached function links before restore.
+#[test]
+fn restored_collator() {
+    use collator_style::{CaseFirst, Options, Sensitivity, Settings, Usage};
+    let options = Options {
+        settings: Settings {
+            case_first: CaseFirst::Upper,
+            numeric: false,
+            ignore_punctuation: true,
+            usage: Usage::Search,
+            sensitivity: Sensitivity::Case,
+        },
+        retain_case_first: true,
+        retain_numeric: true,
+    };
+    let mut locale = String::new();
+    options.write_locale(&mut locale).unwrap();
+    assert_eq!(locale, "en-u-kf-upper-kn-false");
+    assert_eq!(locale.len(), Options::LOCALE_WIDTH);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 3, 0)).unwrap();
+        let fresh = ObjectKind::Collator {
+            options,
+            bound: None,
+        };
+        let collator = heap.create_object(&host, &mut budget, fresh, None).unwrap();
+        let other = heap.create_object(&host, &mut budget, fresh, None).unwrap();
+        let callable = ObjectKind::FormatFunction(collator);
+        let function = heap
+            .create_object(&host, &mut budget, callable, None)
+            .unwrap();
+        let cached = ObjectKind::Collator {
+            options,
+            bound: Some(function),
+        };
+        heap.set_kind(collator, cached).unwrap();
+        let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+        let mut data = saved.clone();
+        let (mut input, mut restored) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let heap = finish(Heap::read_snapshot(&host, &mut restored, &mut input)).unwrap();
+        input.finish().unwrap();
+        assert_eq!(heap.kind(collator).unwrap(), cached);
+        assert_eq!(heap.kind(function).unwrap(), callable);
+        assert_eq!(heap.kind(other).unwrap(), fresh);
+        assert_eq!(Packet::capture(&host, &restored, &heap).0.0, saved.0);
+        drop(heap);
+
+        let start = saved.0.iter().position(|a| *a == Atom::U8(52)).unwrap();
+        let target = saved.0.iter().position(|a| *a == Atom::U8(25)).unwrap();
+        for (index, atom) in [
+            (start + 2, Atom::U32(other.index())),
+            (start + 3, Atom::U8(2)),
+            (start + 4, Atom::U8(4)),
+            (start + 5, Atom::U8(2)),
+            (start + 6, Atom::U8(2)),
+            (start + 7, Atom::U8(3)),
+            (start + 8, Atom::U8(2)),
+            (start + 9, Atom::U8(2)),
+            (target + 1, Atom::U32(other.index())),
+        ] {
+            let mut data = saved.clone();
+            data.0[index] = atom;
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            assert!(matches!(
+                finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+                Err(SnapshotError::Invalid)
+            ));
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
+    }
+}
+
 /// Formatter slots round-trip through typed options. Reject forged cache
 /// references, locale spellings and fields without retaining any storage.
 #[test]

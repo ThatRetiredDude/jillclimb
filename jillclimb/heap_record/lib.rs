@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use buffers::BufferId;
+use collator_style::{CaseFirst, Sensitivity, Usage};
 use collection::{CollectionId, CollectionIterator};
 use date::Time;
 use disposal::{Action, Stack};
@@ -455,6 +456,18 @@ where
             write_index(out, bound.map(ObjectId::index))?;
             date_record::write(out, options)
         }
+        ObjectKind::Collator { options, bound } => {
+            out.u8(52)?;
+            write_index(out, bound.map(ObjectId::index))?;
+            let settings = options.settings;
+            out.u8(settings.usage.tag())?;
+            out.u8(settings.sensitivity.tag())?;
+            out.flag(settings.ignore_punctuation)?;
+            out.flag(settings.numeric)?;
+            out.u8(settings.case_first.tag())?;
+            out.flag(options.retain_case_first)?;
+            out.flag(options.retain_numeric)
+        }
         ObjectKind::FormatFunction(formatter) => {
             out.u8(25)?;
             out.u32(formatter.index())
@@ -662,6 +675,21 @@ where
             locale: StringId::new(input.u32()?),
             bound: read_index(input)?.map(ObjectId::new),
             options: date_record::read(input)?,
+        },
+        52 => ObjectKind::Collator {
+            bound: read_index(input)?.map(ObjectId::new),
+            options: collator_style::Options {
+                settings: collator_style::Settings {
+                    usage: Usage::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
+                    sensitivity: Sensitivity::from_tag(input.u8()?)
+                        .ok_or(SnapshotError::Invalid)?,
+                    ignore_punctuation: input.flag()?,
+                    numeric: input.flag()?,
+                    case_first: CaseFirst::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
+                },
+                retain_case_first: input.flag()?,
+                retain_numeric: input.flag()?,
+            },
         },
         25 => ObjectKind::FormatFunction(ObjectId::new(input.u32()?)),
         26 => ObjectKind::NumberFormat {

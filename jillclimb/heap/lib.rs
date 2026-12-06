@@ -3252,6 +3252,7 @@ impl<H: HeapHost> Heap<H> {
                 }
                 self.check_bound(index, bound)?;
             }
+            ObjectKind::Collator { bound, .. } => self.check_bound(index, bound)?,
             ObjectKind::FormatFunction(formatter) => self.check_formatter(index, formatter)?,
             ObjectKind::NumberFormat {
                 locale,
@@ -3466,8 +3467,9 @@ impl<H: HeapHost> Heap<H> {
     }
 
     fn check_formatter(&self, index: u32, formatter: ObjectId) -> Result<(), Fault<H::Error>> {
-        let (ObjectKind::DateTimeFormat { bound, .. } | ObjectKind::NumberFormat { bound, .. }) =
-            self.kind(formatter)?
+        let (ObjectKind::DateTimeFormat { bound, .. }
+        | ObjectKind::NumberFormat { bound, .. }
+        | ObjectKind::Collator { bound, .. }) = self.kind(formatter)?
         else {
             return Err(Fault::InvalidState);
         };

@@ -110,6 +110,10 @@ pub enum ObjectKind {
         options: number_style::Options,
         bound: Option<ObjectId>,
     },
+    Collator {
+        options: collator_style::Options,
+        bound: Option<ObjectId>,
+    },
     FormatFunction(ObjectId),
     Segmenter {
         granularity: StringId,
