@@ -364,9 +364,89 @@ fn host_script() {
     assert_eq!(raw("$262.evalScript(7)"), "throw TypeError\n");
     assert_eq!(raw("$262.gc()"), "throw Error\n");
     assert_eq!(
-        raw("try { $262.evalScript('$262.createRealm()') } catch(e) {}"),
+        raw("try { $262.evalScript('$262.agent.getReport()') } catch(e) {}"),
         "unsupported\n"
     );
+}
+
+/// Secondary globals repeat the explicit host API without inheriting
+/// any prelude or state from the realm that created them.
+#[test]
+fn secondary_realms() {
+    let code = "
+        let other = $262.createRealm();
+        if (other.global.$262 !== other || other.global.Object === Object) throw 1;
+        if (other.global.secret !== undefined || typeof other.global.print !== 'function') throw 2;
+        if (typeof other.AbstractModuleSource !== 'function' ||
+            other.AbstractModuleSource === $262.AbstractModuleSource ||
+            'AbstractModuleSource' in other.global) throw 3;
+        if (other.IsHTMLDDA === $262.IsHTMLDDA || other.IsHTMLDDA() !== null) throw 4;
+        let evaluate = other.evalScript;
+        if (evaluate.call($262, 'var secret = 23; this;') !== other.global) throw 5;
+        if (other.global.secret !== 23 || secret !== 7) throw 6;
+        let third = evaluate('$262.createRealm()');
+        if (third.global.secret !== undefined || third.global.Object === other.global.Object) throw 7;
+        if (third.evalScript('globalThis.$262') !== third) throw 8;
+        try { evaluate('/*'); throw 9; } catch (e) {
+            if (e.constructor !== other.global.SyntaxError) throw 10;
+        }
+        for (const key of ['$262', 'print']) {
+            let d = Object.getOwnPropertyDescriptor(other.global, key);
+            if (!d.writable || !d.configurable || d.enumerable) throw 11;
+        }
+        if ($262.evalScript.call(other, 'this') !== globalThis) throw 12;";
+    for mode in ["script", "module"] {
+        assert_eq!(
+            request_parts(
+                mode,
+                &[
+                    code,
+                    "r.js",
+                    "default",
+                    "harness/helper.js",
+                    "var secret = 7"
+                ]
+            ),
+            "ok\n"
+        );
+    }
+}
+
+/// Secondary realms cannot grant agents or leak host bindings into a
+/// subsequent plain script. A denied call survives guest catch blocks.
+#[test]
+fn secondary_authority() {
+    let mut bytes = frame(
+        "script",
+        &[
+            "try { $262.createRealm().evalScript('$262.agent.start()') } catch (e) {}
+             throw new TypeError()",
+            "r.js",
+            "default",
+        ],
+    );
+    bytes.extend(frame(
+        "script",
+        &["if ('$262' in globalThis || 'print' in globalThis) throw 1"],
+    ));
+    let result = send(&bytes);
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"unsupported\nok\n");
+}
+
+/// Print signals from a secondary realm are visible only to this
+/// test. Duplicating a signal across realms is still an error.
+#[test]
+fn print_across_realms() {
+    let done = "$262.createRealm().global.print('Test262:AsyncTestComplete');";
+    let duplicate = format!("{done} print('Test262:AsyncTestComplete')");
+    let mut bytes = Vec::new();
+    for code in [done, &duplicate, ""] {
+        bytes.extend(frame("async-script", &[code, "r.js", "default"]));
+    }
+    let result = send(&bytes);
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"ok\nfailure\nfailure\n");
 }
 
 /// Detachment affects all aliases. An explicit undefined key, a shared
@@ -391,7 +471,7 @@ fn host_detachment() {
 }
 
 /// Completion must be observed once, during the current subject or a
-/// drained reaction. Neither another realm nor a prelude may supply it.
+/// drained reaction. Neither another request nor a prelude may supply it.
 #[test]
 fn async_signal() {
     let done = "print('Test262:AsyncTestComplete');";
