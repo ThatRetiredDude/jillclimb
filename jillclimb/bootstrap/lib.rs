@@ -409,8 +409,8 @@ impl<'a, H: HeapHost> Installer<'a, H> {
                         set: Some(id),
                     },
                 };
-                self.data(def.owner, Key::String("arguments"), restricted)?;
-                restricted.into()
+                self.data(def.owner, def.key, restricted)?;
+                return self.data(def.owner, Key::String("arguments"), restricted);
             }
             Role::Constructor {
                 function,
