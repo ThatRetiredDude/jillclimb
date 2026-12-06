@@ -125,9 +125,9 @@ impl Storage {
         let mode = *self.mode.lock().unwrap();
         let len = match mode {
             Mode::Short => count - 1,
-            Mode::Long | Mode::Offset => count + 1,
+            Mode::Long | Mode::Offset | Mode::Grow => count + 1,
             Mode::Refuse => return Err(io::ErrorKind::PermissionDenied.into()),
-            Mode::Normal | Mode::Pause | Mode::CancelOnDrop => count,
+            Mode::Normal | Mode::Pause | Mode::Shrink | Mode::CancelOnDrop => count,
         };
         let mut rows = Vec::new();
         rows.try_reserve_exact(len).map_err(io::Error::other)?;
@@ -135,6 +135,7 @@ impl Storage {
         let slots = Slots {
             rows,
             mode,
+            admitted: false,
             cancelled: Arc::clone(&self.cancelled),
         };
         if mode == Mode::Pause {
@@ -195,6 +196,8 @@ enum Mode {
     Short,
     Long,
     Offset,
+    Grow,
+    Shrink,
     Refuse,
     Pause,
     CancelOnDrop,
@@ -203,18 +206,29 @@ enum Mode {
 struct Slots<T> {
     rows: Vec<T>,
     mode: Mode,
+    admitted: bool,
     cancelled: Arc<AtomicBool>,
+}
+
+impl<T> Slots<T> {
+    /// Hide one row before or after the admission pair borrows the same range.
+    fn view_end(&self) -> usize {
+        let hide = (self.mode == Mode::Grow && !self.admitted)
+            || (self.mode == Mode::Shrink && self.admitted);
+        self.rows.len() - usize::from(hide)
+    }
 }
 
 impl<T> AsRef<[T]> for Slots<T> {
     fn as_ref(&self) -> &[T] {
-        &self.rows[usize::from(self.mode == Mode::Offset)..]
+        &self.rows[usize::from(self.mode == Mode::Offset)..self.view_end()]
     }
 }
 
 impl<T> AsMut<[T]> for Slots<T> {
     fn as_mut(&mut self) -> &mut [T] {
-        let end = self.rows.len() - usize::from(self.mode == Mode::Offset);
+        let end = self.view_end() - usize::from(self.mode == Mode::Offset);
+        self.admitted = true;
         &mut self.rows[..end]
     }
 }
@@ -395,13 +409,20 @@ fn resumptions() {
     }
 }
 
-/// Invalid capacities, disjoint slice views and typed host refusal release
+/// Invalid, changing and disjoint slice views and typed refusal release
 /// both the program and temporary worklist. An intact budget may retry.
 #[test]
 fn refused_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
-        for mode in [Mode::Short, Mode::Long, Mode::Offset, Mode::Refuse] {
+        for mode in [
+            Mode::Short,
+            Mode::Long,
+            Mode::Offset,
+            Mode::Shrink,
+            Mode::Grow,
+            Mode::Refuse,
+        ] {
             let mut budget = Budget::new(&policy);
             *host.mode.lock().unwrap() = mode;
             let result = ready(host.assemble(&mut budget, &BLOCK, None));
@@ -587,19 +608,26 @@ fn shared_patterns() {
     }
 }
 
-/// Disjoint views are rejected. Releasing scratch after a malformed literal
-/// must still observe and latch host cancellation.
+/// A disjoint or resized pattern buffer fails before parsing. Releasing
+/// scratch after a malformed literal must still latch host cancellation.
 #[test]
 fn pattern_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
-        *host.mode.lock().unwrap() = Mode::Offset;
-        assert!(matches!(
-            ready(host.literals(&mut budget, 0xd800, 1)),
-            Err(Fault::Capacity)
-        ));
-        host.released(&budget);
+        for mode in [Mode::Offset, Mode::Shrink, Mode::Grow] {
+            *host.mode.lock().unwrap() = mode;
+            assert!(matches!(
+                ready(host.literals(&mut budget, 0xd800, 1)),
+                Err(Fault::Capacity)
+            ));
+            host.released(&budget);
+        }
+        *host.mode.lock().unwrap() = Mode::Normal;
+        let program = ready(host.literals(&mut budget, 0xd800, 1)).unwrap();
+        assert_eq!(program.layout().instructions, 3);
+        drop(program);
+        let mut budget = Budget::new(&policy);
         *host.mode.lock().unwrap() = Mode::CancelOnDrop;
         assert!(matches!(
             ready(host.literals(&mut budget, u16::from(b'['), 1)),
