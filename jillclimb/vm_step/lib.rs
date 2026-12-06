@@ -25,6 +25,7 @@ use policy::{Budget, Fault};
 use value::{PropertyKey, Value};
 use vm_flow::{Input, Resume, Step, read};
 use vm_function::FunctionAction;
+use vm_private::Private;
 use vm_reference::{Name, Property, Resolved};
 
 pub enum Action<'a> {
@@ -62,10 +63,6 @@ impl<'a> Action<'a> {
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::AsyncFromSync { .. }
             | Instruction::EnterWith { .. }
-            | Instruction::AddPrivate { .. }
-            | Instruction::SetPrivate { .. }
-            | Instruction::GetPrivate { .. }
-            | Instruction::HasPrivate { .. }
             | Instruction::ImportMeta { .. }
             | Instruction::Await { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
@@ -149,6 +146,34 @@ impl<'a> Action<'a> {
                 Self::Heap(HeapAction::Property(op))
             }
             Instruction::Declare { .. } => Self::Heap(HeapAction::Declare),
+            Instruction::HasPrivate { dst, object, name } => Self::Heap(HeapAction::Private(
+                name,
+                read(slots, object)?,
+                Private::Has(dst),
+            )),
+            Instruction::GetPrivate { dst, object, name } => Self::Heap(HeapAction::Private(
+                name,
+                read(slots, object)?,
+                Private::Get(dst),
+            )),
+            Instruction::SetPrivate {
+                object,
+                name,
+                value,
+            } => Self::Heap(HeapAction::Private(
+                name,
+                read(slots, object)?,
+                Private::Set(read(slots, value)?),
+            )),
+            Instruction::AddPrivate {
+                object,
+                name,
+                value,
+            } => Self::Heap(HeapAction::Private(
+                name,
+                read(slots, object)?,
+                Private::Add(read(slots, value)?),
+            )),
             Instruction::Initialize { name, src } => {
                 Self::Heap(HeapAction::Name(name, Name::Initialize(read(slots, src)?)))
             }
@@ -438,6 +463,7 @@ impl<'a> Action<'a> {
 
 pub enum HeapAction<'a> {
     Declare,
+    Private(ConstantId, Value, Private),
     Name(ConstantId, Name),
     StoreBlockFunction(ConstantId, Value),
     Resolved(bytecode::Cursor, Resolved, &'a [Value]),
@@ -480,6 +506,9 @@ impl HeapAction<'_> {
                 Err(kind) => Step::Error(kind),
             },
             Self::Name(id, op) => return pin!(op.run(&mut bindings, program, id)).await,
+            Self::Private(id, receiver, op) => {
+                pin!(op.run(&mut bindings, program, id, receiver)).await?
+            }
             Self::Resolved(key, op, slots) => {
                 return pin!(op.run(&mut bindings, program, context.function, slots, key)).await;
             }

@@ -230,6 +230,37 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
             .ok_or(Fault::InvalidState)
     }
 
+    /// A private operand can only name an existing declaration. Reading
+    /// it never adds a guest string, property, or environment record.
+    pub fn private_operand<B>(
+        &mut self,
+        program: &Program<B>,
+        name: ConstantId,
+    ) -> Result<PrivateId, Fault<H::Error>>
+    where
+        B: AsRef<[u8]>,
+    {
+        let Some(Constant::String(text)) = program.constant(name) else {
+            return Err(Fault::InvalidState);
+        };
+        let units = program.text(text).ok_or(Fault::InvalidState)?;
+        self.env
+            .resolve_private_by(self.host, self.budget, self.scope, |budget, key| {
+                let candidate = self.heap.string(key)?;
+                if units.len() != candidate.len() {
+                    return Ok(false);
+                }
+                for (a, b) in units.clone().zip(candidate) {
+                    budget.charge(self.host, Resource::Fuel, 1)?;
+                    if a != *b {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?
+            .ok_or(Fault::InvalidState)
+    }
+
     /// Decode a private VM slot. A stale or unrelated scope cannot serve
     /// as a base, even if the numerical identifier is in range.
     pub fn reference(

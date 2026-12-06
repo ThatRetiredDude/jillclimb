@@ -31,6 +31,7 @@ interpreter_library(
         "//jillclimb/value",
         "//jillclimb/vm_flow",
         "//jillclimb/vm_function",
+        "//jillclimb/vm_private",
         "//jillclimb/vm_reference",
     ],
 )

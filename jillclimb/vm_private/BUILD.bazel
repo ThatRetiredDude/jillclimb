@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "vm_private",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bytecode",
+        "//jillclimb/call",
+        "//jillclimb/environment",
+        "//jillclimb/functions",
+        "//jillclimb/heap",
+        "//jillclimb/lexical",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+        "//jillclimb/vm_flow",
+    ],
+)

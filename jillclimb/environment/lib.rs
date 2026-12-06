@@ -353,13 +353,27 @@ impl<H: EnvironmentHost> Environments<H> {
         start: EnvironmentId,
         name: StringId,
     ) -> Result<Option<PrivateId>, Fault<H::Error>> {
+        self.resolve_private_by(host, budget, start, |_, key| Ok(key == name))
+    }
+
+    /// Compare captured names to a verified operand without allocating
+    /// text for it. The caller meters any work in the comparison.
+    pub fn resolve_private_by(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        start: EnvironmentId,
+        mut matches: impl FnMut(&mut Budget, StringId) -> Result<bool, Fault<H::Error>>,
+    ) -> Result<Option<PrivateId>, Fault<H::Error>> {
         let mut next = Some(start);
         while let Some(id) = next {
             budget.charge(host, Resource::Fuel, 1)?;
             let scope = self.scope(id)?;
             if let ScopeKind::Class(head) = scope.kind
-                && let Some(key) =
-                    self.find_private(Some(head), name, || budget.charge(host, Resource::Fuel, 1))?
+                && let Some(key) = self.find_private(Some(head), |name| {
+                    budget.charge(host, Resource::Fuel, 1)?;
+                    matches(budget, name)
+                })?
             {
                 return Ok(Some(key));
             }
@@ -379,14 +393,12 @@ impl<H: EnvironmentHost> Environments<H> {
     fn find_private<E>(
         &self,
         mut next: Option<PrivateId>,
-        name: StringId,
-        mut work: impl FnMut() -> Result<(), E>,
+        mut matches: impl FnMut(StringId) -> Result<bool, E>,
     ) -> Result<Option<PrivateId>, E>
     where
         E: From<Fault<H::Error>>,
     {
         while let Some(id) = next {
-            work()?;
             let Record::Private {
                 name: key,
                 previous,
@@ -395,7 +407,7 @@ impl<H: EnvironmentHost> Environments<H> {
             else {
                 return Err(Fault::InvalidState.into());
             };
-            if *key == name {
+            if matches(*key)? {
                 return Ok(Some(id));
             }
             next = *previous;
@@ -1025,7 +1037,11 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         {
             return Err(Fault::InvalidState.into());
         }
-        if self.env.find_private(self.private, name, work)?.is_some() {
+        let duplicate = self.env.find_private(self.private, |key| {
+            work()?;
+            Ok::<_, E>(key == name)
+        })?;
+        if duplicate.is_some() {
             return Ok(None);
         }
         let (index, len) = self.env.stage(Record::Private {
