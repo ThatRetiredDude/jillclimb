@@ -4019,24 +4019,17 @@ impl<H: HeapHost> Heap<H> {
                     return Err(SnapshotError::Invalid);
                 }
             }
-            ObjectKind::FinalizationRegistry { cleanup, .. } => {
-                if cleanup.index() >= index || !self.kind(cleanup)?.is_callable() {
+            ObjectKind::FinalizationRegistry {
+                cleanup: target, ..
+            }
+            | ObjectKind::BoundFunction { target, .. } => {
+                if target.index() >= index || !self.kind(target)?.is_callable() {
                     return Err(SnapshotError::Invalid);
                 }
             }
             ObjectKind::AsyncFromSync { iterator, next }
             | ObjectKind::WrappedIterator { iterator, next } => {
-                if iterator.index() >= index {
-                    return Err(SnapshotError::Invalid);
-                }
-                self.object(iterator)?;
-                if let Some(next) = next {
-                    if next.index() >= index {
-                        return Err(SnapshotError::Invalid);
-                    }
-                    // A cached non-callable next method is valid until stepped.
-                    self.object(next)?;
-                }
+                return self.check_iterator_links(index, iterator, next);
             }
             ObjectKind::IteratorHelper(state) => {
                 if !state.valid(
@@ -4048,18 +4041,10 @@ impl<H: HeapHost> Heap<H> {
                 }
             }
             ObjectKind::IteratorReject(iterator) => {
-                if iterator.index() >= index {
-                    return Err(SnapshotError::Invalid);
-                }
-                self.object(iterator)?;
+                return self.check_iterator_links(index, iterator, None);
             }
             ObjectKind::JointIterator(joint) => {
                 return self.check_joint_iterator(input, index, joint);
-            }
-            ObjectKind::BoundFunction { target, .. } => {
-                if target.index() >= index || !self.kind(target)?.is_callable() {
-                    return Err(SnapshotError::Invalid);
-                }
             }
             ObjectKind::Proxy { slots, .. } => {
                 // Public properties and ordinary prototype state cannot
@@ -4210,6 +4195,23 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::ModuleNamespace { .. } => {
                 return Err(SnapshotError::Invalid);
             }
+        }
+        Ok(())
+    }
+
+    /// Both captured handles must name earlier objects. A non-callable
+    /// cached next method is valid until the iterator is stepped.
+    fn check_iterator_links<C>(
+        &self,
+        owner: u32,
+        iterator: ObjectId,
+        next: Option<ObjectId>,
+    ) -> Result<(), SnapshotError<H::Error, C>> {
+        for target in core::iter::once(iterator).chain(next) {
+            if target.index() >= owner {
+                return Err(SnapshotError::Invalid);
+            }
+            self.object(target)?;
         }
         Ok(())
     }

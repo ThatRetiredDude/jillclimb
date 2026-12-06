@@ -174,7 +174,7 @@ fn intercepted_failures() {
 }
 
 /// Rebinding a public next property cannot change the captured closure.
-/// Both encodings retain identity and mutable closure state.
+/// Both encodings retain identity, closure state and a non-callable next.
 #[test]
 fn snapshots() {
     let policy = Policy::default();
@@ -188,6 +188,8 @@ fn snapshots() {
                 return {next(){return {value:++n,done:false};}};
             }
             const i=make(), w=Iterator.from(i), alias=w;
+            const broken={next:{}}, blocked=Iterator.from(broken);
+            broken.next=i.next.bind(i);
             i.next=0;
             w.next().value;
         "#,
@@ -206,7 +208,12 @@ fn snapshots() {
             assert_eq!(
                 execute(
                     r,
-                    "alias===w && alias.next().value===2 && w.next().value===3"
+                    r"
+                    let rejected=false;
+                    try { blocked.next() } catch (error) { rejected=error instanceof TypeError }
+                    rejected && alias===w && alias.next().value===2 &&
+                        w.next().value===3 && broken.next().value===4
+                    "
                 ),
                 Value::Boolean(true)
             );
