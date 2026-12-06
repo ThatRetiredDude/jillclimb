@@ -214,6 +214,27 @@ fn calendar_carries() {
     assert_eq!(total(span(0, -3, 0), Unit::Month, from), Some(-3. / 31.));
 }
 
+/// Both plain and UTC totals use the origin's calendar to count whole
+/// months and measure the month that contains the remaining day.
+#[test]
+fn calendar_month_totals() {
+    for (calendar, start, months) in [
+        (Calendar::Coptic, date(2020, 9, 11), 26),
+        (Calendar::Hebrew, date(2018, 7, 21), 68),
+        (Calendar::IslamicTbla, date(2015, 5, 13), 52),
+    ] {
+        let input = span(months, 1, 0);
+        let instant = Zone::UTC.instant(at(start, 0, 0)).unwrap();
+        let expected = f64::from(months * 30 + 1) / 30.;
+        for origin in [
+            Slots::PlainDate(start, calendar),
+            Slots::ZonedDateTime(instant, Zone::UTC, calendar),
+        ] {
+            assert_eq!(total(input, Unit::Month, Some(origin)), Some(expected));
+        }
+    }
+}
+
 /// A long zoned day may leave 24 hours after whole days are removed.
 #[test]
 fn long_day() {
