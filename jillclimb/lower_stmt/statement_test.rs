@@ -124,3 +124,44 @@ fn empty_loop_spends_fuel() {
         }
     }
 }
+
+/// The discriminant is evaluated before the switch's lexical scope exists.
+/// Case tests see every case's bindings, and do not run during fallthrough.
+#[test]
+fn switch_scope_and_effects() {
+    check(&[
+        (
+            "let x=1;switch(x){case 1:let x=2;x;break;}",
+            Value::Number(2.0),
+        ),
+        (
+            "let x=1;try{switch(x){case x:2;break;default:let x;}}catch{3;}",
+            Value::Number(3.0),
+        ),
+        (
+            "let n=0;switch(2){case ++n:break;default:n+=100;case ++n:n*=10;case ++n:n+=3;}n",
+            Value::Number(23.0),
+        ),
+    ]);
+}
+
+/// A continue through nested lexical loops unwinds the inner scopes
+/// before updating the outer counter. Finally runs for each kind of exit.
+#[test]
+fn loop_scopes() {
+    check(&[
+        (
+            "let n=0;A:for(let i=0;i<4;++i) for(let k=0;k<3;++k) { switch(k) {case 1: continue A;default:n++;} } n",
+            Value::Number(4.0),
+        ),
+        (
+            "let n=0;A:for(let i=0;i<4;++i) { try {switch(i) {case 1: continue A;case 2: break A;}n+=10;} finally{n+=i;} } n",
+            Value::Number(13.0),
+        ),
+        ("let i=5;for(const i=2;i;){break;}i", Value::Number(5.0)),
+        (
+            "let i=5;try{for(let i=i;false;);}catch{i+=2;}i",
+            Value::Number(7.0),
+        ),
+    ]);
+}

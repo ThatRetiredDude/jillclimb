@@ -150,3 +150,24 @@ fn template_order() {
     });
     assert!(effects.eq(["call", "convert", "call", "convert"]));
 }
+
+/// Method receivers, substitution conversions and delete results preserve
+/// guest-visible values when the same program runs in independent realms.
+#[test]
+fn member_execution() {
+    let policy = Policy::default();
+    for src in [
+        r"('A\u030A'.normalize)('NFC') === '\u00C5'",
+        r"('A\u030A'?.normalize)('NFC') === '\u00C5'",
+        r"'A\u030A'['normalize']?.('NFC') === '\u00C5'",
+        r"`a${1+2}b${true}\u{dc00}` === 'a3btrue\udc00'",
+        "delete missingName",
+        "let i = 0; null?.[i++]?.(i++); i === 0",
+    ] {
+        let code = run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
+        for _ in 0..2 {
+            let got = run(Realm::new(&Local, &policy).execute(&code));
+            assert!(matches!(got, Ok(Value::Boolean(true))), "{src}: {got:?}");
+        }
+    }
+}
