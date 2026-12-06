@@ -1,0 +1,6 @@
+315	arrow	0	const capture=n=>x=>n+=x; const f=capture(21); const g=f; g(3)===24	f===g && f(7)===31 && g(2)===33
+315,1312	receiver	0	const bag={ base:7 }; bag.make=function(x){'use strict';return ()=>this.base+(++x)}; let keep=bag.make(2),ref=keep; ref()===10	bag.base=17; ref===keep && ref()===21 && keep()===22
+500	constructor	0	function C(x){this.base=x; this.read=()=>this.base+(new.target===C?1:0)}; let c=new C(6); let read=c.read; read()===7	c.base=8; read===c.read && read()===9
+983	derived	0	let read; class B{} class D extends B{ constructor(){ read=()=>this; return {} } }; new D(); true	try{read();false} catch(e){typeof read === "function" && e instanceof ReferenceError}
+791	fields	0	class C { #n=21; next(){return ++this.#n;} };let a=new C(), b=a; b.next()===22	a===b && a.next()===23 && b.next()===24
+1154	method	0	class C { #n=21; #step(x){return this.#n+=x;} next(){return this.#step(2);} }; let a=new C(), b=a; b.next()===23	a===b && a.next()===25 && b.next()===27
