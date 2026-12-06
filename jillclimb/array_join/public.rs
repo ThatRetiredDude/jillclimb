@@ -132,6 +132,33 @@ fn intercepted_wrapper() {
     );
 }
 
+/// A boxed receiver retains changes made by an inherited getter. Sparse
+/// iteration visits an own undefined field and skips the next missing field.
+#[test]
+fn live_wrapper_fields() {
+    check(
+        r#"
+        let box, seen = "";
+        Boolean.prototype.length = 4;
+        Object.defineProperty(Boolean.prototype, "0", { get() {
+            "use strict";
+            box = this;
+            this[1] = undefined;
+            this[3] = "z";
+            return "x";
+        }});
+        const text = Array.prototype.join.call(true, "/");
+        const first = box;
+        Array.prototype.forEach.call(true, function(v, i, receiver) {
+            if (receiver !== box || box === first) throw 1;
+            if (i === 1 && v !== undefined) throw 2;
+            seen += i;
+        });
+        text === "x///z" && seen === "013" && Object.hasOwn(first, "1");
+        "#,
+    );
+}
+
 /// Locale method lookup and invocation pass the original primitive receiver
 /// to an inherited interceptor and the two ECMA-402 arguments to the method.
 #[test]
