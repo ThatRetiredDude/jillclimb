@@ -459,6 +459,61 @@ fn private_names_follow_the_eval_caller() {
     }
 }
 
+/// A foreign async closure retains its caller's live parameter map while
+/// awaiting a shared-memory notification. Restore before and after queuing
+/// the wakeup must preserve both the captured value and a detached index.
+#[test]
+fn borrowed_wait_and_mapped_parameter() {
+    let setup = r#"
+        let g = child(), view = new Int32Array(new SharedArrayBuffer(4));
+        g.wait = g.Atomics.waitAsync(view, 0, 0).value;
+        let make = g.Function("x", "return {args: arguments, read: () => x, task: (async () => [await wait, x])()}");
+        let item = make(3), result;
+        item.task.then(a => { result = a });
+        item.args[0] = 5;
+        item.read() === 5 && result === undefined
+    "#;
+    let wake = "item.args[0] = 7; delete item.args[0]; item.args[0] = 9;
+        Atomics.notify(view, 0) === 1 && item.read() === 7 && result === undefined";
+    let observe = "result[0] === 'ok' && result[1] === 7 &&
+        item.args[0] === 9 && item.read() === 7 &&
+        Object.getPrototypeOf(result) === g.Array.prototype &&
+        Object.getPrototypeOf(item.task) === g.Promise.prototype";
+    let finish = |realm: &Realm<'_, Services>, pending| {
+        if pending {
+            assert_eq!(eval(realm, wake).unwrap(), Value::Boolean(true));
+        }
+        for _ in 0..2 {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(realm, observe).unwrap(), Value::Boolean(true));
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let live = host.start(&policy);
+        assert_eq!(eval(&live, setup).unwrap(), Value::Boolean(true));
+        for pending in [true, false] {
+            if !pending {
+                assert_eq!(eval(&live, wake).unwrap(), Value::Boolean(true));
+            }
+            for format in [Encoding::Fixed, Encoding::Varint] {
+                let mut out = Output::new(format);
+                let checkpoint = live.snapshot(&mut out).unwrap();
+                let copy = run(Realm::restore(
+                    &host,
+                    &policy,
+                    &checkpoint,
+                    &mut out.input(),
+                ))
+                .unwrap();
+                finish(&copy, pending);
+            }
+        }
+        finish(&live, false);
+    }
+}
+
 /// A pending wait can share a foreign buffer, but its intrinsic resolver
 /// belongs to the same realm as its promise, with or without a deadline.
 #[test]
