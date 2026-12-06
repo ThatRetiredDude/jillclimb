@@ -5,43 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 
+use cldr_xml::{Element, select, without_comments};
 use number_unit::{Currency, Unit, available_units};
-
-#[derive(Clone, Copy)]
-struct Element<'a> {
-    attributes: &'a str,
-    body: &'a str,
-}
-
-impl<'a> Element<'a> {
-    fn attr(self, key: &str) -> Option<&'a str> {
-        let prefix = format!(" {key}=\"");
-        let (_, value) = self.attributes.split_once(&prefix)?;
-        Some(value.split_once('"').unwrap().0)
-    }
-
-    fn field(self, name: &str, key: &str, value: Option<&str>) -> Option<String> {
-        let mut matches = elements(self.body, name).filter(|entry| entry.attr(key) == value);
-        let text = matches.next()?.body;
-        assert!(matches.next().is_none());
-        assert!(!text.is_empty() && !text.contains('<'));
-        assert!(!text.replace("&amp;", "").contains('&'));
-        Some(text.replace("&amp;", "&"))
-    }
-}
 
 fn main() {
     let mut args = env::args_os().skip(1);
     let mut read = || {
         let data = fs::read_to_string(args.next().unwrap()).unwrap();
-        let mut result = String::new();
-        let mut rest = data.as_str();
-        while let Some((before, comment)) = rest.split_once("<!--") {
-            result.push_str(before);
-            rest = comment.split_once("-->").unwrap().1;
-        }
-        result.push_str(rest);
-        result
+        without_comments(&data)
     };
     let english = read();
     let root = read();
@@ -54,9 +25,9 @@ fn main() {
 }
 
 fn currencies(english: &str, root: &str, supplemental: &str) {
-    let data = elements(supplemental, "currencyData").next().unwrap().body;
+    let data = select(supplemental, "currencyData").next().unwrap().body();
     let mut digits = BTreeMap::new();
-    for entry in elements(data, "info") {
+    for entry in select(data, "info") {
         let count = entry.attr("digits").unwrap().parse::<u8>().unwrap();
         assert!(count <= 100);
         assert!(
@@ -67,7 +38,7 @@ fn currencies(english: &str, root: &str, supplemental: &str) {
     }
     assert_eq!(digits.remove("DEFAULT"), Some(2));
     let mut active = BTreeSet::new();
-    for entry in elements(data, "currency") {
+    for entry in select(data, "currency") {
         if entry.attr("to").is_none() && entry.attr("tender") != Some("false") {
             active.insert(entry.attr("iso4217").unwrap());
         }
@@ -104,9 +75,9 @@ fn currencies(english: &str, root: &str, supplemental: &str) {
 }
 
 fn currency_map(input: &str) -> BTreeMap<&str, Element<'_>> {
-    let section = elements(input, "currencies").next().unwrap();
+    let section = select(input, "currencies").next().unwrap();
     let mut map = BTreeMap::new();
-    for entry in elements(section.body, "currency") {
+    for entry in select(section.body(), "currency") {
         let code = entry.attr("type").unwrap();
         let currency = Currency::parse(&code.encode_utf16().collect::<Vec<_>>()).unwrap();
         assert_eq!(Some(code), currency.code());
@@ -117,9 +88,9 @@ fn currency_map(input: &str) -> BTreeMap<&str, Element<'_>> {
 
 fn units(english: &str) {
     let mut measures = BTreeMap::<_, BTreeMap<_, _>>::new();
-    for group in elements(english, "unitLength") {
+    for group in select(english, "unitLength") {
         let width = group.attr("type").unwrap();
-        for unit in elements(group.body, "unit") {
+        for unit in select(group.body(), "unit") {
             let Some((_, name)) = unit.attr("type").unwrap().split_once('-') else {
                 continue;
             };
@@ -155,28 +126,4 @@ fn units(english: &str) {
     }
     let width = 2 * longest + " per ".len();
     println!("], width: {width},");
-}
-
-// None of the selected elements nest within another element of the same
-// name in this release. All selected attribute values are double quoted.
-fn elements<'a>(mut xml: &'a str, name: &str) -> impl Iterator<Item = Element<'a>> + use<'a> {
-    let prefix = format!("<{name}");
-    let end = format!("</{name}>");
-    std::iter::from_fn(move || {
-        loop {
-            let (_, rest) = xml.split_once(&prefix)?;
-            xml = rest;
-            if !rest.starts_with([' ', '>', '/']) {
-                continue;
-            }
-            let (attributes, rest) = rest.split_once('>').unwrap();
-            let (body, tail) = if attributes.ends_with('/') {
-                ("", rest)
-            } else {
-                rest.split_once(&end).unwrap()
-            };
-            xml = tail;
-            return Some(Element { attributes, body });
-        }
-    })
 }
