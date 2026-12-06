@@ -1,4 +1,4 @@
-//! Exercise structural control-flow checks through real emission and restore.
+//! Exercise verifier scratch through real emission and restore.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -11,8 +11,9 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Function, FunctionKind, Instruction,
-    Layout, Program, Register, Sections, Target, VerificationSlot,
+    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, Function, FunctionKind,
+    Instruction, Layout, PatternHost, PatternSlot, Program, Register, Sections, Target, Text,
+    VerificationSlot,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -79,32 +80,47 @@ impl Storage {
         Ok(program)
     }
 
-    fn released(&self, budget: &Budget) {
-        assert_eq!(Rc::strong_count(&self.cancelled), 1);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
-        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    async fn literals(
+        &self,
+        budget: &mut Budget,
+        unit: u16,
+        copies: u32,
+    ) -> Result<Program<Vec<u8>>, Fault<io::Error>> {
+        let layout = Layout {
+            registers: 1,
+            constants: 2,
+            instructions: copies + 2,
+        };
+        let (mut code, mut memory) =
+            Builder::with_text(self, budget, "", CompileOptions::default(), layout, 2).await?;
+        code.unit(unit).unwrap();
+        code.unit(u16::from(b'u')).unwrap();
+        let pattern = code
+            .constant(Constant::String(Text { start: 0, len: 1 }))
+            .unwrap();
+        let flags = code
+            .constant(Constant::String(Text { start: 1, len: 1 }))
+            .unwrap();
+        code.emit(RET).unwrap();
+        for _ in 0..copies {
+            code.emit(Instruction::RegExp {
+                dst: R,
+                pattern,
+                flags,
+            })
+            .unwrap();
+        }
+        code.emit(RET).unwrap();
+        let program = code.finish(self, &mut memory).await?;
+        assert_eq!(memory.used(Resource::MemoryBytes), program.byte_len());
+        memory.keep();
+        Ok(program)
     }
-}
 
-impl Host for Storage {
-    type Error = io::Error;
-    fn cancelled(&self) -> bool {
-        self.cancelled.get()
-    }
-}
-
-impl CodeHost for Storage {
-    type BytecodeBuffer = Vec<u8>;
-    type VerificationSlots = Slots;
-
-    async fn bytecode_buffer(&self, count: usize) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(count).map_err(io::Error::other)?;
-        bytes.resize(count, 0xff);
-        Ok(bytes)
-    }
-
-    async fn verification_slots(&self, count: usize) -> io::Result<Slots> {
+    async fn request<T>(&self, count: usize) -> io::Result<Slots<T>>
+    where
+        T: Default,
+    {
         self.requests.set(self.requests.get() + 1);
         let mode = self.mode.get();
         let len = match mode {
@@ -115,7 +131,7 @@ impl CodeHost for Storage {
         };
         let mut rows = Vec::new();
         rows.try_reserve_exact(len).map_err(io::Error::other)?;
-        rows.resize_with(len, VerificationSlot::default);
+        rows.resize_with(len, T::default);
         let slots = Slots {
             rows,
             mode,
@@ -133,6 +149,43 @@ impl CodeHost for Storage {
         }
         Ok(slots)
     }
+
+    fn released(&self, budget: &Budget) {
+        assert_eq!(Rc::strong_count(&self.cancelled), 1);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+impl Host for Storage {
+    type Error = io::Error;
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+impl PatternHost for Storage {
+    type PatternBuffer = Slots<PatternSlot>;
+
+    async fn regexp_pattern(&self, count: usize) -> io::Result<Self::PatternBuffer> {
+        self.request(count).await
+    }
+}
+
+impl CodeHost for Storage {
+    type BytecodeBuffer = Vec<u8>;
+    type VerificationSlots = Slots<VerificationSlot>;
+
+    async fn bytecode_buffer(&self, count: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(count).map_err(io::Error::other)?;
+        bytes.resize(count, 0xff);
+        Ok(bytes)
+    }
+
+    async fn verification_slots(&self, count: usize) -> io::Result<Self::VerificationSlots> {
+        self.request(count).await
+    }
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -147,26 +200,26 @@ enum Mode {
     CancelOnDrop,
 }
 
-struct Slots {
-    rows: Vec<VerificationSlot>,
+struct Slots<T> {
+    rows: Vec<T>,
     mode: Mode,
     cancelled: Rc<Cell<bool>>,
 }
 
-impl AsRef<[VerificationSlot]> for Slots {
-    fn as_ref(&self) -> &[VerificationSlot] {
+impl<T> AsRef<[T]> for Slots<T> {
+    fn as_ref(&self) -> &[T] {
         &self.rows[usize::from(self.mode == Mode::Offset)..]
     }
 }
 
-impl AsMut<[VerificationSlot]> for Slots {
-    fn as_mut(&mut self) -> &mut [VerificationSlot] {
+impl<T> AsMut<[T]> for Slots<T> {
+    fn as_mut(&mut self) -> &mut [T] {
         let end = self.rows.len() - usize::from(self.mode == Mode::Offset);
         &mut self.rows[..end]
     }
 }
 
-impl Drop for Slots {
+impl<T> Drop for Slots<T> {
     fn drop(&mut self) {
         if self.mode == Mode::CancelOnDrop {
             self.cancelled.set(true);
@@ -504,6 +557,96 @@ fn restore_worklist() {
         }
         host.released(&budget);
         host.mode.set(Mode::Normal);
+    }
+}
+
+/// Even dead literals that share a pool range each pay the full read and
+/// grammar cost. The worklist is reused and stricter admission sees the cost.
+#[test]
+fn shared_patterns() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut costs = Vec::new();
+        for copies in 0..=3 {
+            let mut budget = Budget::new(&policy);
+            let code = ready(host.literals(&mut budget, 0xd800, copies)).unwrap();
+            let cost = code.verify_work();
+            costs.push(cost);
+            assert_eq!(host.requests.get(), copies as usize);
+            assert_eq!(budget.used(Resource::VerifyWork), cost);
+            let mut narrower = policy.clone();
+            narrower.set(Resource::VerifyWork, Limit::Finite(cost - 1));
+            assert!(matches!(
+                code.admit(&host, &mut Budget::new(&narrower)),
+                Err(Fault::Exhausted(Resource::VerifyWork))
+            ));
+        }
+        // Two instruction scans and two operand units precede grammar work.
+        assert!(costs[2] - costs[1] > 4);
+        assert_eq!(costs[3] - costs[2], costs[2] - costs[1]);
+    }
+}
+
+/// Disjoint views are rejected. Releasing scratch after a malformed literal
+/// must still observe and latch host cancellation.
+#[test]
+fn pattern_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        host.mode.set(Mode::Offset);
+        assert!(matches!(
+            ready(host.literals(&mut budget, 0xd800, 1)),
+            Err(Fault::Capacity)
+        ));
+        host.released(&budget);
+        host.mode.set(Mode::CancelOnDrop);
+        assert!(matches!(
+            ready(host.literals(&mut budget, u16::from(b'['), 1)),
+            Err(Fault::Cancelled)
+        ));
+        host.released(&budget);
+        host.cancelled.set(false);
+        assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+    }
+}
+
+/// Restore must reverify the actual literal payload, even when the declared
+/// work, version, operand ranges, and source are unchanged.
+#[test]
+fn restored_literals() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut original = Budget::new(&policy);
+        let code = ready(host.literals(&mut original, u16::from(b'z'), 2)).unwrap();
+        let mut stream = Stream(vec![]);
+        let mut out = Encoder::new(&host, &mut stream, &original, 1).unwrap();
+        code.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let pool = [b'z', 0, b'u', 0].map(Atom::U8);
+        let start = stream
+            .0
+            .windows(pool.len())
+            .position(|p| p == pool)
+            .unwrap();
+        for (body, flags) in [(b'z', b'u'), (b'[', b'u'), (b'z', b'q')] {
+            stream.0[start] = Atom::U8(body);
+            stream.0[start + 2] = Atom::U8(flags);
+            let mut input = Input(stream.0.iter());
+            let (mut decoder, mut budget) =
+                Decoder::new(&host, &mut input, &checkpoint, &policy, 1).unwrap();
+            {
+                let result = ready(Program::read_snapshot(&host, &mut budget, &mut decoder));
+                if (body, flags) == (b'z', b'u') {
+                    let (imported, _memory) = result.unwrap();
+                    assert_eq!(code.verify_work(), imported.verify_work());
+                    decoder.finish().unwrap();
+                } else {
+                    assert!(matches!(result, Err(SnapshotError::Invalid)));
+                }
+            }
+            host.released(&budget);
+        }
     }
 }
 

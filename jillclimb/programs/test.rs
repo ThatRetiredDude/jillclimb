@@ -37,6 +37,14 @@ impl Host for Storage {
     }
 }
 
+impl bytecode::PatternHost for Storage {
+    type PatternBuffer = Vec<bytecode::PatternSlot>;
+
+    async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
+        Mode::Success.allocate(count).await
+    }
+}
+
 impl CodeHost for Storage {
     type BytecodeBuffer = Vec<u8>;
     type VerificationSlots = Vec<bytecode::VerificationSlot>;

@@ -500,3 +500,69 @@ fn saved_reference_lifetime() {
         }
     }
 }
+
+/// In-bounds string operands still need literal grammar verification,
+/// including after a return. Cache provenance is a separate host policy.
+#[test]
+fn unreachable_patterns() {
+    let operation = CacheRecord::Instruction(Instruction::RegExp {
+        dst: Register(0),
+        pattern: ConstantId(0),
+        flags: ConstantId(1),
+    });
+    let mut h = header("0");
+    h.layout.instructions = 3;
+    h.layout.constants = 2;
+    for (pattern, flags, valid) in [
+        ("🪁", "ug", true),
+        (r"\/", "", true),
+        ("[/]", "u", true),
+        ("", "", false),
+        ("a/b", "", false),
+        ("a\n", "u", false),
+        ("[", "", false),
+        ("*", "", false),
+        (r"\2(a)", "u", false),
+        ("a", "gg", false),
+        ("a", "vu", false),
+        ("a", "q", false),
+        ("a", "ŧ", false),
+    ] {
+        let body = u32::try_from(pattern.encode_utf16().count()).unwrap();
+        let letters = u32::try_from(flags.encode_utf16().count()).unwrap();
+        h.sections.text_units = body + letters;
+        let mut records = vec![CacheRecord::Header(h), CacheRecord::Source(b"0")];
+        for unit in pattern.encode_utf16().chain(flags.encode_utf16()) {
+            records.push(CacheRecord::Unit(unit));
+        }
+        records.extend([
+            CacheRecord::Constant(Constant::String(Text {
+                start: 0,
+                len: body,
+            })),
+            CacheRecord::Constant(Constant::String(Text {
+                start: body,
+                len: letters,
+            })),
+            RETURN,
+            operation,
+            RETURN,
+        ]);
+        if valid {
+            run(import_cache(
+                &Local,
+                "0",
+                h.options,
+                &Policy::default(),
+                &mut Tape::new(&records),
+            ))
+            .unwrap();
+        } else {
+            assert_eq!(
+                reject("0", &records),
+                CacheError::Malformed,
+                "{pattern:?} {flags}"
+            );
+        }
+    }
+}

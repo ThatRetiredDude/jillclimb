@@ -7,10 +7,12 @@ interpreter_library(
     deps = [
         "//jillclimb/bytecode/flow",
         "//jillclimb/bytecode/image_snapshot",
+        "//jillclimb/bytecode/pattern_verify",
         "//jillclimb/bytecode/records",
         "//jillclimb/bytecode/sections",
         "//jillclimb/bytecode/validation",
         "//jillclimb/policy",
+        "//jillclimb/regexp/regexp_host",
         "//jillclimb/snapshot",
     ],
 )

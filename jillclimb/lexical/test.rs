@@ -36,6 +36,17 @@ impl Host for Local {
     }
 }
 
+impl bytecode::PatternHost for Local {
+    type PatternBuffer = Vec<bytecode::PatternSlot>;
+
+    async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count).map_err(|_| fmt::Error)?;
+        rows.resize_with(count, bytecode::PatternSlot::default);
+        Ok(rows)
+    }
+}
+
 impl CodeHost for Local {
     type BytecodeBuffer = Vec<u8>;
     type VerificationSlots = Vec<bytecode::VerificationSlot>;

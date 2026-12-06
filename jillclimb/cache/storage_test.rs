@@ -1,4 +1,4 @@
-//! Fault injection at both asynchronous storage services and every codec read.
+//! Fault injection at all asynchronous storage services and every codec read.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -16,10 +16,11 @@ use cache::import_with_budget;
 use host::{Local, run};
 use jillclimb::{
     Budget, CacheError, CacheReader, CacheRecord, CodeHost, CompileOptions, Fault, Host, Limit,
-    Policy, Program, Resource, VerificationSlot, compile, export_cache, import_cache,
+    PatternHost, PatternSlot, Policy, Program, Resource, VerificationSlot, compile, export_cache,
+    import_cache,
 };
 
-const SOURCE: &str = "{ let x = '🪁'; x; }";
+const SOURCE: &str = "{ let x = '🪁'; /abc/; /(🪁)+/du; x; }";
 
 #[derive(Default)]
 struct Storage {
@@ -27,6 +28,7 @@ struct Storage {
     cancelled: Cell<bool>,
     live: Rc<Cell<usize>>,
     calls: Cell<usize>,
+    pattern_slots: Cell<usize>,
 }
 
 impl Storage {
@@ -76,6 +78,17 @@ impl Host for Storage {
     }
 }
 
+impl PatternHost for Storage {
+    type PatternBuffer = Buffer<PatternSlot>;
+
+    async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
+        // Only the image remains live after control-flow verification.
+        assert_eq!(self.live.get(), 1);
+        self.pattern_slots.set(count);
+        self.request(Request::Pattern, count).await
+    }
+}
+
 impl CodeHost for Storage {
     type BytecodeBuffer = Buffer<u8>;
     type VerificationSlots = Buffer<VerificationSlot>;
@@ -119,6 +132,7 @@ impl<T> Drop for Buffer<T> {
 enum Request {
     Code,
     Verifier,
+    Pattern,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -192,7 +206,7 @@ fn retry(host: &Storage, budget: &mut Budget, original: &Program<Vec<u8>>) {
         &mut export_cache(original),
     ))
     .unwrap();
-    assert_eq!(host.calls.get() - before, 2);
+    assert_eq!(host.calls.get() - before, 3);
     assert_eq!(host.live.get(), 1);
     let bytes = imported.byte_len();
     assert_eq!(bytes, original.byte_len());
@@ -204,13 +218,13 @@ fn retry(host: &Storage, budget: &mut Budget, original: &Program<Vec<u8>>) {
     host.check_cleanup(budget);
 }
 
-/// Refusal and incorrect lengths at either service release all storage.
+/// Refusal and incorrect lengths at any service release all storage.
 /// The same meter can then retry without losing cumulative charges.
 #[test]
 fn storage_failures() {
     let original = program();
     for policy in [Policy::default(), Policy::permissive()] {
-        for kind in [Request::Code, Request::Verifier] {
+        for kind in [Request::Code, Request::Verifier, Request::Pattern] {
             for action in [Action::Refuse, Action::Short, Action::Long] {
                 let host = Storage::default();
                 host.action.set(Some((kind, action)));
@@ -243,7 +257,7 @@ fn storage_failures() {
 fn suspension() {
     let original = program();
     for policy in [Policy::default(), Policy::permissive()] {
-        for kind in [Request::Code, Request::Verifier] {
+        for kind in [Request::Code, Request::Verifier, Request::Pattern] {
             for stop in [Stop::Cancel, Stop::Drop, Stop::Resume] {
                 let host = Storage::default();
                 host.action.set(Some((kind, Action::Pending)));
@@ -348,13 +362,18 @@ fn interrupted_reader() {
     }
 }
 
-/// Flow verification holds both the program and its temporary worklist.
-/// Limits apply to their combined peak even though only the code survives.
+/// The program stays live through both checks. The two temporary buffers
+/// do not overlap, and literals share one pattern buffer.
 #[test]
 fn verification_peak() {
     let original = program();
     let count = usize::try_from(original.layout().instructions).unwrap();
-    let peak = original.byte_len() + count * size_of::<VerificationSlot>();
+    let probe = Storage::default();
+    retry(&probe, &mut Budget::new(&Policy::default()), &original);
+    let flow = count * size_of::<VerificationSlot>();
+    let patterns = probe.pattern_slots.get() * size_of::<PatternSlot>();
+    assert!(patterns > flow);
+    let peak = original.byte_len() + patterns;
     let work = 1 + SOURCE.len() + original.verify_work();
     for base in [Policy::default(), Policy::permissive()] {
         for (resource, required) in [(Resource::MemoryBytes, peak), (Resource::VerifyWork, work)] {
@@ -385,7 +404,7 @@ fn verification_peak() {
     }
 }
 
-/// Import and full control-flow verification run on a small host stack.
+/// Import, flow and pattern verification run on a small host stack.
 #[test]
 fn small_stack() {
     let original = program();

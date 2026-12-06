@@ -60,6 +60,17 @@ impl Host for Storage {
     }
 }
 
+impl bytecode::PatternHost for Storage {
+    type PatternBuffer = Vec<bytecode::PatternSlot>;
+
+    async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count).map_err(io::Error::other)?;
+        rows.resize_with(count, bytecode::PatternSlot::default);
+        Ok(rows)
+    }
+}
+
 impl CodeHost for Storage {
     type BytecodeBuffer = Buffer;
     type VerificationSlots = Vec<bytecode::VerificationSlot>;

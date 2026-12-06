@@ -4,6 +4,7 @@
 
 use core::future::Future;
 use core::ops::Range;
+use core::pin::pin;
 
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use records::Encoding;
@@ -17,16 +18,17 @@ pub use records::{
     FunctionKind, Instruction, Limbs, MethodKind, ModuleEntry, ModuleEntryId, PrivateMethodKind,
     Register, Target, Text, UnaryOp,
 };
+pub use regexp_host::{PatternHost, PatternSlot};
 pub use sections::{CompileOptions, Goal, Layout, Sections};
 pub use validation::accepts_private_method;
 
 /// Compatibility version of the typed instruction set and cache metadata.
 /// Bump for incompatible changes, including changes in opcode semantics.
-pub const BYTECODE_VERSION: u32 = 10;
+pub const BYTECODE_VERSION: u32 = 11;
 
 /// The two slice views must refer to the same exclusively owned, stable bytes.
 /// Dropping the buffer or a pending allocation must release its reservation.
-pub trait CodeHost: Host {
+pub trait CodeHost: PatternHost {
     type BytecodeBuffer: AsRef<[u8]> + AsMut<[u8]>;
     type VerificationSlots: AsRef<[VerificationSlot]> + AsMut<[VerificationSlot]>;
 
@@ -532,7 +534,8 @@ where
     H: CodeHost,
 {
     let before = budget.used(Resource::VerifyWork);
-    if verify(image, host, budget, bytes, options)? {
+    let needs = verify(image, host, budget, bytes, options)?;
+    if needs.depths {
         let count = usize::try_from(image.layout.instructions).map_err(|_| Fault::Overflow)?;
         budget.charge(host, Resource::VerifyWork, count)?;
         let (mut slots, mut scratch) = budget
@@ -542,6 +545,9 @@ where
         drop(slots);
         scratch.check(host)?;
         result?;
+    }
+    if let Some(maximum) = needs.pattern_units {
+        pin!(pattern_verify::check(host, budget, image, bytes, maximum)).await?;
     }
     let extra = budget
         .used(Resource::VerifyWork)
