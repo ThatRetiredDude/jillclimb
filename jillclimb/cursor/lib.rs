@@ -15,6 +15,8 @@ pub struct Cursor {
     pub pc: Target,
     pub base: EnvironmentId,
     pub current: EnvironmentId,
+    /// Variable environment inherited by a direct, non-strict eval.
+    pub variable_scope: EnvironmentId,
     pub depth: u32,
     /// Absent until the current top-level program is retained by the realm.
     pub code: Option<CodeId>,
@@ -22,6 +24,8 @@ pub struct Cursor {
     pub callee: Option<ObjectId>,
     /// Initial receiver supplied to a base constructor.
     pub construct: Option<ObjectId>,
+    /// Generator instance that owns this activation after its initial suspension.
+    pub generator: Option<ObjectId>,
     /// A caller instruction's result, or no register for a host or builtin.
     pub destination: Option<Register>,
 }
@@ -32,11 +36,13 @@ impl Cursor {
             pc: Target(0),
             base: EnvironmentId::GLOBAL,
             current: EnvironmentId::GLOBAL,
+            variable_scope: EnvironmentId::GLOBAL,
             depth: 0,
             code: None,
             function: None,
             callee: None,
             construct: None,
+            generator: None,
             destination: None,
         }
     }

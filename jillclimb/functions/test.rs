@@ -288,3 +288,55 @@ fn base_class() {
     };
     assert_eq!(heap.prototype(instance).unwrap(), Some(prototype));
 }
+
+/// Both generator forms have a fresh prototype with no own constructor
+/// link. They can enter a parameter prologue but cannot be constructors.
+#[test]
+fn generator_prototypes() {
+    let (mut heap, mut budget) = setup();
+    let mut scopes = Environments::new();
+    for kind in [FunctionKind::Generator, FunctionKind::GeneratorMethod] {
+        let meta = Function { kind, ..FUNCTION };
+        let f = ready(CLOSURE.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+        assert_eq!(
+            heap.prototype(f).unwrap(),
+            Some(
+                heap.intrinsic(Intrinsic::GeneratorFunctionPrototype)
+                    .unwrap()
+            )
+        );
+        let Value::Object(proto) = data(&heap, &mut budget, f, "prototype", true, false) else {
+            panic!()
+        };
+        assert_eq!(
+            heap.prototype(proto).unwrap(),
+            Some(heap.intrinsic(Intrinsic::GeneratorPrototype).unwrap())
+        );
+        assert!(get(&heap, &mut budget, proto, "constructor").is_none());
+        let mut invocation = call(f, Value::Null);
+        let cursor = ready(CLOSURE.enter(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut scopes,
+            meta,
+            invocation,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(cursor.generator.is_none());
+        invocation.new_target = Some(f);
+        assert!(
+            ready(CLOSURE.enter(
+                &Local,
+                &mut budget,
+                &mut heap,
+                &mut scopes,
+                meta,
+                invocation
+            ))
+            .unwrap()
+            .is_none()
+        );
+    }
+}

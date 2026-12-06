@@ -16,9 +16,12 @@ use to_object::{get_prototype_from_constructor, to_object};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 // Function object, length and name properties, their keys and the empty name.
-pub const METHOD_SLOTS: usize = 6;
-pub const METHOD_UNITS: usize = "length".len() + "name".len();
-const CONSTRUCTOR_UNITS: usize = METHOD_UNITS + "constructor".len() + "prototype".len();
+const PLAIN_SLOTS: usize = 6;
+const PLAIN_UNITS: usize = "length".len() + "name".len();
+// Generator methods also have a prototype object, property and key.
+pub const METHOD_SLOTS: usize = PLAIN_SLOTS + 3;
+pub const METHOD_UNITS: usize = PLAIN_UNITS + "prototype".len();
+const CONSTRUCTOR_UNITS: usize = METHOD_UNITS + "constructor".len();
 
 /// A retained code reference and the lexical environment at creation.
 #[derive(Clone, Copy, Debug)]
@@ -50,18 +53,23 @@ impl Closure {
     where
         H: HeapHost,
     {
-        let constructor = constructable(meta.kind)?;
-        // Constructors also need a prototype object and links in both directions.
-        let (slots, units) = if constructor {
-            (METHOD_SLOTS + 5, CONSTRUCTOR_UNITS)
-        } else {
-            (METHOD_SLOTS, METHOD_UNITS)
-        };
+        let (slots, units) = Self::capacity(meta)?;
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
         let object = self.create_reserved(host, budget, &mut batch, meta, name)?;
+        budget.check(host)?;
         batch.commit();
         Ok(object)
+    }
+
+    /// Slot and UTF-16 unit bounds for staging this function and its
+    /// properties in an outer transaction. A nonempty name is pre-interned.
+    pub fn capacity<E>(meta: Function) -> Result<(usize, usize), Fault<E>> {
+        Ok(match Prototypes::for_kind(meta.kind)? {
+            Prototypes::Plain => (PLAIN_SLOTS, PLAIN_UNITS),
+            Prototypes::Generator => (METHOD_SLOTS, METHOD_UNITS),
+            Prototypes::Constructor => (METHOD_SLOTS + 2, CONSTRUCTOR_UNITS),
+        })
     }
 
     /// Stage a closure inside a larger heap transaction, such as a method
@@ -77,8 +85,19 @@ impl Closure {
     where
         H: HeapHost,
     {
-        let constructor = constructable(meta.kind)?;
-        let parent = batch.intrinsic(Intrinsic::FunctionPrototype)?;
+        let prototypes = Prototypes::for_kind(meta.kind)?;
+        let (parent, root) = match prototypes {
+            Prototypes::Plain => (Intrinsic::FunctionPrototype, None),
+            Prototypes::Constructor => (
+                Intrinsic::FunctionPrototype,
+                Some(Intrinsic::ObjectPrototype),
+            ),
+            Prototypes::Generator => (
+                Intrinsic::GeneratorFunctionPrototype,
+                Some(Intrinsic::GeneratorPrototype),
+            ),
+        };
+        let parent = batch.intrinsic(parent)?;
         let object = batch.create_object(host, budget, self.kind(), Some(parent))?;
         let name = if let Some(id) = name {
             id
@@ -99,14 +118,16 @@ impl Closure {
             };
             define(host, budget, batch, object, key, descriptor)?;
         }
-        if constructor {
-            let root = batch.intrinsic(Intrinsic::ObjectPrototype)?;
+        if let Some(root) = root {
+            let root = batch.intrinsic(root)?;
             let prototype = batch.create_object(host, budget, ObjectKind::Ordinary, Some(root))?;
-            let backlink = Descriptor {
-                enumerable: false,
-                ..Descriptor::data(Value::Object(object))
-            };
-            define(host, budget, batch, prototype, "constructor", backlink)?;
+            if prototypes == Prototypes::Constructor {
+                let backlink = Descriptor {
+                    enumerable: false,
+                    ..Descriptor::data(Value::Object(object))
+                };
+                define(host, budget, batch, prototype, "constructor", backlink)?;
+            }
             let descriptor = Descriptor {
                 enumerable: false,
                 configurable: false,
@@ -138,7 +159,7 @@ impl Closure {
         if heap.kind(call.callee)? != self.kind() {
             return Err(Fault::InvalidState);
         }
-        let constructor = constructable(meta.kind)?;
+        let constructor = Prototypes::for_kind(meta.kind)? == Prototypes::Constructor;
         if (call.new_target.is_some() && !constructor)
             || (call.new_target.is_none() && meta.kind == FunctionKind::Class)
         {
@@ -176,11 +197,13 @@ impl Closure {
             pc: meta.entry,
             base,
             current: base,
+            variable_scope: base,
             depth: 0,
             code: Some(self.code),
             function: Some(self.function),
             callee: Some(call.callee),
             construct,
+            generator: None,
             destination: call.destination,
         }))
     }
@@ -192,6 +215,31 @@ pub struct Invocation {
     pub receiver: Value,
     pub new_target: Option<ObjectId>,
     pub destination: Option<Register>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Prototypes {
+    Plain,
+    Constructor,
+    Generator,
+}
+
+impl Prototypes {
+    const fn for_kind<E>(kind: FunctionKind) -> Result<Self, Fault<E>> {
+        if matches!(kind, FunctionKind::Normal | FunctionKind::Class) {
+            Ok(Self::Constructor)
+        } else if matches!(kind, FunctionKind::Method | FunctionKind::Arrow) {
+            Ok(Self::Plain)
+        } else if matches!(
+            kind,
+            FunctionKind::Generator | FunctionKind::GeneratorMethod
+        ) {
+            Ok(Self::Generator)
+        } else {
+            // TODO(anp) Support async functions once the VM can return and settle their promises.
+            Err(Fault::Unsupported)
+        }
+    }
 }
 
 /// Create a parameter rest array. Excess formal parameters yield an empty
@@ -233,19 +281,9 @@ where
             return Err(Fault::InvalidState);
         }
     }
+    budget.check(host)?;
     batch.commit();
     Ok(object)
-}
-
-const fn constructable<E>(kind: FunctionKind) -> Result<bool, Fault<E>> {
-    if matches!(kind, FunctionKind::Normal | FunctionKind::Class) {
-        Ok(true)
-    } else if matches!(kind, FunctionKind::Method | FunctionKind::Arrow) {
-        Ok(false)
-    } else {
-        // TODO(anp) Add activation and prototype kinds for generators and async functions.
-        Err(Fault::Unsupported)
-    }
 }
 
 fn define<H>(
