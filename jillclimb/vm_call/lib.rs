@@ -13,7 +13,7 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
 use collection::{CollectionHost, Collections};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
-use extension::ExtensionHost;
+use extension::{ExtensionHost, HostResult};
 use frames::{Arguments, FrameHost, Stack};
 use functions::{Closure, Construction, Invocation};
 use heap::{ArgumentList, Heap, HeapHost, ObjectKind};
@@ -254,6 +254,31 @@ where
         + BufferHost
         + CollectionHost,
 {
+    /// Apply the checked response after releasing the host operation.
+    fn host_result(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        result: HostResult,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let done = match result {
+            HostResult::Return(value) => BuiltinStep::Return(value),
+            HostResult::Throw(value) => BuiltinStep::Throw(value),
+            HostResult::Error(kind) => BuiltinStep::Error(kind),
+            HostResult::DetachArrayBuffer { buffer, key } => {
+                match self.views(stack.budget()).inputs().buffer(buffer) {
+                    // Ordinary buffers have an empty [[ArrayBufferDetachKey]].
+                    Ok(backing) if key.is_none() && !backing.shape.is_shared() => {
+                        self.buffers.detach(self.host, stack.budget(), backing.id)?;
+                        BuiltinStep::Return(Value::Undefined)
+                    }
+                    Ok(_) => BuiltinStep::Error(ErrorKind::Type),
+                    Err(error) => error.completion()?,
+                }
+            }
+        };
+        advance(self.host, stack, CallStep::Complete(done))
+    }
+
     const fn views<'s>(&'s mut self, budget: &'s mut Budget) -> view_access::Views<'s, H> {
         view_access::Views {
             host: self.host,
@@ -489,7 +514,7 @@ where
             .await?;
             output = Ok(CallStep::Complete(done));
         } else if let ObjectKind::HostFunction(service) = kind {
-            let done = pin!(extension::invoke(
+            let response = pin!(extension::invoke(
                 host,
                 view.budget,
                 self.heap,
@@ -498,7 +523,7 @@ where
                 call
             ))
             .await?;
-            output = Ok(CallStep::Complete(done));
+            return self.host_result(stack, response);
         } else if let ObjectKind::Builtin(Builtin::Number(method)) = kind {
             builtin::check_call(host, view.budget, self.heap, call)?;
             invoke!(

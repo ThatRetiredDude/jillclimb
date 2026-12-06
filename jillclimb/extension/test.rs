@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Waker};
 
 use bigint_store::{BigIntHost, BigInts};
 use bootstrap::initialize;
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{Call, ErrorKind};
 use extension::{
     ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, bind, install, invoke,
 };
@@ -223,7 +223,7 @@ fn explicit_completions() {
             construct
         ))
         .unwrap(),
-        BuiltinStep::Error(ErrorKind::Type)
+        HostResult::Error(ErrorKind::Type)
     );
     assert!(matches!(
         ready(invoke(&host, &mut budget, &heap, &integers, None, call)),
@@ -244,8 +244,8 @@ fn explicit_completions() {
         method(0),
         Err(Fault::MissingCapability(Capability::Extension))
     ));
-    assert_eq!(method(1).unwrap(), BuiltinStep::Return(text));
-    assert_eq!(method(2).unwrap(), BuiltinStep::Throw(Value::Object(id)));
+    assert_eq!(method(1).unwrap(), HostResult::Return(text));
+    assert_eq!(method(2).unwrap(), HostResult::Throw(Value::Object(id)));
     for i in [3, 4] {
         assert!(matches!(method(i), Err(Fault::InvalidState)));
     }
@@ -431,7 +431,7 @@ fn snapshot_omits_authority() {
             call
         ))
         .unwrap(),
-        BuiltinStep::Throw(Value::Null)
+        HostResult::Throw(Value::Null)
     );
     assert_eq!(host.calls.get(), 1);
     assert_eq!(old.calls.get(), 0);

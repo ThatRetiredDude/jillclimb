@@ -74,6 +74,14 @@ impl ExtensionHost for Services {
                 Some(HostResult::Return(value))
             }
             (4, _) => Some(HostResult::Return(Value::BigInt(BigIntId::new(u32::MAX)))),
+            (5, buffer) => Some(HostResult::DetachArrayBuffer {
+                buffer,
+                key: call.arguments().get(1).copied(),
+            }),
+            (6, buffer) => Some(HostResult::DetachArrayBuffer {
+                buffer,
+                key: Some(Value::BigInt(BigIntId::new(u32::MAX))),
+            }),
             _ => None,
         })
     }
@@ -273,6 +281,53 @@ fn integer_callbacks() {
         assert_eq!(host.requests.get(), 4);
         assert!(matches!(
             realm.bind_function(id, None),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+    }
+}
+
+/// Detachment preserves object identity while invalidating live views.
+/// Ordinary buffers accept only an absent key. Shared buffers stay attached.
+#[test]
+fn detach_buffer_from_callback() {
+    let source = r"
+        let b = new ArrayBuffer(8);
+        let view = new Uint8Array(b);
+        let get = new DataView(b);
+        let shared = new SharedArrayBuffer(4);
+        let errors=0;
+        try { detach(b, undefined) } catch(e) { if (e instanceof TypeError) errors++ }
+        try { detach(b, 0) } catch(e) { if (e instanceof TypeError) errors++ }
+        try { detach(shared) } catch(e) { if (e instanceof TypeError) errors++ }
+        try { detach(view) } catch(e) { if (e instanceof TypeError) errors++ }
+        if (b.byteLength !== 8 || shared.byteLength !== 4) throw 1;
+        if (detach(b) !== undefined || detach(b) !== undefined) throw 2;
+        try { get.getInt8(0) } catch(e) { if (e instanceof TypeError) errors++ }
+        b.detached && b.byteLength === 0 && view.length === 0 &&
+            view.buffer === b && errors === 5;
+    ";
+    let options = CompileOptions::default();
+    let program = run(compile(&Local, source, options, &Policy::default())).unwrap();
+    let invalid = run(compile(
+        &Local,
+        "try { detach(b) } catch(e) { 1 }",
+        options,
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let realm = Realm::new(&host, &policy);
+        let binding = HostBinding::Function {
+            arity: 1,
+            service: ExtensionId::new(5),
+        };
+        let id = run(realm.install(None, "detach", binding)).unwrap();
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+        assert_eq!(host.requests.get(), 6);
+        realm.bind_function(id, Some(ExtensionId::new(6))).unwrap();
+        assert!(matches!(
+            run(realm.execute(&invalid)),
             Err(ExecutionError::Fault(Fault::InvalidState))
         ));
     }

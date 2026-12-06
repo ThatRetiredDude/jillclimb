@@ -5,7 +5,7 @@
 use core::future::{Future, ready};
 
 use bigint_store::{BigIntHost, BigInts};
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{Call, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use policy::{Budget, Capability, Fault, Resource};
@@ -72,11 +72,20 @@ impl<H: ExtensionHost> HostCall<'_, H> {
     }
 }
 
-/// Explicit guest completion. Use only references from this realm.
+/// Explicit completion or a request for an operation in the running
+/// realm. All handles must belong to this realm.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HostResult {
     Return(Value),
     Throw(Value),
+    /// Throw a new intrinsic error in the running realm.
+    Error(ErrorKind),
+    /// Detach an ordinary `ArrayBuffer` after the host call finishes.
+    /// An absent key is distinct from a present `undefined`.
+    DetachArrayBuffer {
+        buffer: Value,
+        key: Option<Value>,
+    },
 }
 
 /// Stage a binding and its metadata before publishing the final property.
@@ -185,13 +194,13 @@ pub async fn invoke<H>(
     integers: &BigInts<H>,
     service: Option<ExtensionId>,
     call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
+) -> Result<HostResult, Fault<H::Error>>
 where
     H: ExtensionHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
     if call.new_target.is_some() {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
+        return Ok(HostResult::Error(ErrorKind::Type));
     }
     let service = service.ok_or(Fault::MissingCapability(Capability::Extension))?;
     let check_value = |value| {
@@ -216,11 +225,16 @@ where
         .host_call(host, || host.extension(service, view))
         .await?
         .ok_or(Fault::MissingCapability(Capability::Extension))?;
-    let (HostResult::Return(value) | HostResult::Throw(value)) = result;
-    check_value(value)?;
+    match result {
+        HostResult::Return(value) | HostResult::Throw(value) => check_value(value)?,
+        HostResult::Error(_) => {}
+        HostResult::DetachArrayBuffer { buffer, key } => {
+            check_value(buffer)?;
+            if let Some(key) = key {
+                check_value(key)?;
+            }
+        }
+    }
     budget.check(host)?;
-    Ok(match result {
-        HostResult::Return(value) => BuiltinStep::Return(value),
-        HostResult::Throw(value) => BuiltinStep::Throw(value),
-    })
+    Ok(result)
 }
