@@ -28,7 +28,7 @@ struct Verifier<'a> {
     strict: bool,
     kind: Option<FunctionKind>,
     module: bool,
-    generator_start: Option<u32>,
+    phases: Phases,
     prologue: Prologue,
     arguments: Option<u32>,
     var_prefix: u32,
@@ -60,11 +60,7 @@ impl Verifier<'_> {
         };
         self.var_prefix = 0;
         self.prologue = Prologue::Entry;
-        self.generator_start = if self.kind.is_some_and(FunctionKind::is_generator) {
-            Some(self.find_start(host, budget)?)
-        } else {
-            None
-        };
+        self.phases = Phases::default();
         for index in start..end {
             budget.check(host)?;
             let instruction = self.instruction(index).ok_or(Fault::InvalidState)?;
@@ -80,6 +76,9 @@ impl Verifier<'_> {
                 return Err(Fault::InvalidState);
             }
         }
+        if self.in_generator_prelude() {
+            return Err(Fault::InvalidState);
+        }
         Ok(())
     }
 
@@ -91,17 +90,8 @@ impl Verifier<'_> {
         Function::decode(self.headers.get(usize::try_from(id.0).ok()?)?)
     }
 
-    fn find_start<H>(&self, host: &H, budget: &mut Budget) -> Result<u32, Fault<H::Error>>
-    where
-        H: Host,
-    {
-        for index in self.region.clone() {
-            budget.charge(host, Resource::VerifyWork, 1)?;
-            if self.instruction(index) == Some(Instruction::GeneratorStart) {
-                return Ok(index);
-            }
-        }
-        Err(Fault::InvalidState)
+    fn in_generator_prelude(&self) -> bool {
+        self.kind.is_some_and(FunctionKind::is_generator) && !self.phases.resumable
     }
 
     fn template<H>(
@@ -138,21 +128,7 @@ impl Verifier<'_> {
         Ok(())
     }
 
-    fn valid(
-        &mut self,
-        frame: &mut RegisterUse,
-        instruction: Instruction,
-        index: u32,
-        last: bool,
-    ) -> bool {
-        if last
-            && !matches!(
-                instruction,
-                Instruction::Return { .. } | Instruction::Throw { .. } | Instruction::Jump { .. }
-            )
-        {
-            return false;
-        }
+    fn advance_prologue(&mut self, instruction: Instruction, index: u32) -> bool {
         if let Instruction::Declare { kind, .. } = instruction {
             if self.module
                 && self.kind.is_none()
@@ -183,10 +159,34 @@ impl Verifier<'_> {
             {
                 return false;
             }
-        } else if matches!(instruction, Instruction::EnterScope) {
+        } else if matches!(
+            instruction,
+            Instruction::EnterScope | Instruction::EnterBody { .. }
+        ) {
             self.prologue = Prologue::Scope;
         } else {
             self.prologue = Prologue::Done;
+        }
+        true
+    }
+
+    fn valid(
+        &mut self,
+        frame: &mut RegisterUse,
+        instruction: Instruction,
+        index: u32,
+        last: bool,
+    ) -> bool {
+        if last
+            && !matches!(
+                instruction,
+                Instruction::Return { .. } | Instruction::Throw { .. } | Instruction::Jump { .. }
+            )
+        {
+            return false;
+        }
+        if !self.advance_prologue(instruction, index) {
+            return false;
         }
         let mut register = |id: Register| frame.register(id);
         match instruction {
@@ -203,9 +203,7 @@ impl Verifier<'_> {
                 dst, left, right, ..
             } => register(dst) && register(left) && register(right),
             Instruction::RequireObject { src } | Instruction::Throw { src } => register(src),
-            Instruction::Return { src } => {
-                register(src) && self.generator_start.is_none_or(|start| index > start)
-            }
+            Instruction::Return { src } => register(src) && !self.in_generator_prelude(),
             Instruction::NewObject { dst }
             | Instruction::Template { dst, .. }
             | Instruction::NewArray { dst }
@@ -231,18 +229,24 @@ impl Verifier<'_> {
                         .function(function)
                         .is_some_and(|body| body.name.is_none() && !body.kind.is_method())
             }
-            Instruction::GeneratorStart => self.generator_start == Some(index),
+            Instruction::EnterBody { .. } => {
+                self.kind.is_some() && self.phases.marker.is_none() && self.phases.enter(index)
+            }
+            Instruction::GeneratorStart => {
+                if !self.in_generator_prelude() || !self.phases.enter(index) {
+                    return false;
+                }
+                self.phases.resumable = true;
+                true
+            }
             Instruction::Yield { dst, src, returned } => {
-                register(dst)
-                    && register(src)
-                    && self.generator_start.is_some_and(|start| index > start)
-                    && self.branch(index, returned)
+                register(dst) && register(src) && self.phases.resumable && self.branch(returned)
             }
             Instruction::Await { dst, src } => {
                 register(dst)
                     && register(src)
                     && self.kind.map_or(self.module, FunctionKind::is_async)
-                    && self.generator_start.is_none_or(|start| index > start)
+                    && !self.in_generator_prelude()
             }
             Instruction::RegExp {
                 dst,
@@ -301,17 +305,18 @@ impl Verifier<'_> {
                 scopes,
             } => {
                 register(dst)
-                    && self.branch(index, target)
+                    && self.branch(target)
                     && index < target.0
                     && index
                         .checked_sub(self.region.start)
                         .is_some_and(|depth| scopes <= depth)
             }
-            Instruction::Jump { target } => self.branch(index, target),
-            Instruction::Branch { test, target, .. } => {
-                register(test) && self.branch(index, target)
-            }
+            Instruction::Jump { target } => self.branch(target),
+            Instruction::Branch { test, target, .. } => register(test) && self.branch(target),
             Instruction::Declare { name, .. } => self.name(name),
+            Instruction::StoreBlockFunction { name, src } => {
+                !self.strict && self.name(name) && register(src)
+            }
             Instruction::Initialize { name, src } | Instruction::StoreName { name, src, .. } => {
                 self.name(name) && register(src)
             }
@@ -334,16 +339,11 @@ impl Verifier<'_> {
         matches!(Constant::decode(slot), Some(Constant::String(_)))
     }
 
-    fn branch(&self, index: u32, target: Target) -> bool {
+    fn branch(&mut self, target: Target) -> bool {
         if !self.region.contains(&target.0) {
             return false;
         }
-        // Only suspending at GeneratorStart may pass from instantiation to
-        // the body. A resumed body cannot rerun the prelude or the marker.
-        if self
-            .generator_start
-            .is_some_and(|start| (index > start) != (target.0 > start))
-        {
+        if !self.phases.branch(target) {
             return false;
         }
         // Declarations run together on entry and must not be replayed individually.
@@ -351,6 +351,31 @@ impl Verifier<'_> {
             self.instruction(target.0),
             None | Some(Instruction::Declare { .. })
         )
+    }
+}
+
+/// `EnterBody` and `GeneratorStart` may each run only once, in order. Before a
+/// marker, a forward edge may reach it but may not skip it. After a marker,
+/// no edge may replay it or any earlier instruction.
+#[derive(Default)]
+struct Phases {
+    marker: Option<u32>,
+    furthest: u32,
+    resumable: bool,
+}
+
+impl Phases {
+    const fn enter(&mut self, index: u32) -> bool {
+        if self.furthest > index {
+            return false;
+        }
+        self.marker = Some(index);
+        true
+    }
+
+    fn branch(&mut self, target: Target) -> bool {
+        self.furthest = self.furthest.max(target.0);
+        self.marker.is_none_or(|marker| target.0 > marker)
     }
 }
 
@@ -431,7 +456,7 @@ where
         region: 0..0,
         strict: options.strict || options.goal == Goal::Module,
         kind: None,
-        generator_start: None,
+        phases: Phases::default(),
         module: options.goal == Goal::Module,
         prologue: Prologue::Entry,
         arguments: None,

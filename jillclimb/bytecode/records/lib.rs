@@ -213,6 +213,9 @@ records! {
     45 => GeneratorStart,
     46 => Yield { dst: Register, src: Register, returned: Target },
     47 => Await { dst: Register, src: Register },
+    // The frame owns the variable scope. Bytecode cannot supply its identity.
+    48 => StoreBlockFunction { name: ConstantId, src: Register },
+    49 => EnterBody {; parameter_expressions: bool },
 }
 
 trait Selector: Sized {

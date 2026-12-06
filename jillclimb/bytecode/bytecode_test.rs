@@ -1269,3 +1269,69 @@ fn global_declarations() {
         assert!(verify_regions(sloppy, &[Instruction::EnterScope, declare, ret], &[]).is_err());
     }
 }
+
+/// A function may start one body prologue, even after parameter expressions.
+/// Both normal and exceptional edges must respect the transition.
+#[test]
+fn body_entry() {
+    let options = CompileOptions::default();
+    let src = Register(0);
+    let ret = Instruction::Return { src };
+    let enter = Instruction::EnterBody {
+        parameter_expressions: true,
+    };
+    let reuse = Instruction::EnterBody {
+        parameter_expressions: false,
+    };
+    let name = ConstantId(0);
+    let declare = Instruction::Declare {
+        kind: Declaration::BodyVarCopy,
+        name,
+    };
+    let jump = |pc| Instruction::Jump { target: Target(pc) };
+    let handler = Instruction::Handler {
+        target: Target(3),
+        dst: src,
+        scopes: 0,
+    };
+    let valid = verify_regions(options, &[ret], &[jump(2), enter, declare, ret]).unwrap();
+    assert_eq!(valid.instruction(Target(2)), Some(enter));
+    verify_regions(options, &[ret], &[reuse, ret]).unwrap();
+    assert!(verify_regions(options, &[reuse, ret], &[]).is_err());
+    for body in [
+        [enter, reuse, ret],
+        [jump(3), enter, ret],
+        [enter, jump(1), ret],
+        [handler, enter, ret],
+    ] {
+        assert!(verify_regions(options, &[ret], &body).is_err());
+    }
+}
+
+/// Legacy block-function assignments derive their destination from the
+/// running frame and are never valid in strict code or modules.
+#[test]
+fn block_function_store() {
+    let options = CompileOptions::default();
+    let src = Register(0);
+    let ret = Instruction::Return { src };
+    let store = Instruction::StoreBlockFunction {
+        name: ConstantId(0),
+        src,
+    };
+    let block = [Instruction::EnterScope, store, Instruction::LeaveScope, ret];
+    verify_regions(options, &block, &block).unwrap();
+    for options in [
+        CompileOptions {
+            strict: true,
+            ..options
+        },
+        CompileOptions {
+            goal: Goal::Module,
+            ..options
+        },
+    ] {
+        assert!(verify_regions(options, &block, &[]).is_err());
+        assert!(verify_regions(options, &[ret], &block).is_err());
+    }
+}
