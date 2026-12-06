@@ -3,7 +3,7 @@
 
 use call::BuiltinStep::Return;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
 use own_properties::{Properties, own_properties};
@@ -48,6 +48,61 @@ impl Realm {
             panic!()
         };
         object
+    }
+
+    fn proxy(&mut self) -> Value {
+        let slots = ProxySlots {
+            target: self.object(Value::Null),
+            handler: self.object(Value::Null),
+        };
+        let kind = ObjectKind::Proxy {
+            kind: ProxyKind::Object,
+            slots: Some(slots),
+        };
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, 0)).unwrap();
+        Value::Object(
+            self.heap
+                .create_object(&Local, &mut self.budget, kind, None)
+                .unwrap(),
+        )
+    }
+
+    fn array(&mut self, values: &[Value]) -> Value {
+        let (slots, units) = array_like::list_capacity(values.len()).unwrap();
+        ready(self.heap.reserve(&Local, &mut self.budget, slots, units)).unwrap();
+        Value::Object(
+            array_like::array_from_list(&Local, &mut self.budget, &mut self.heap, values).unwrap(),
+        )
+    }
+
+    fn request(
+        &self,
+        step: CallStep<object_builtin::Resume>,
+        method: Intrinsic,
+        arguments: &[Value],
+    ) -> object_builtin::Resume {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = step
+        else {
+            panic!("expected {method:?}, got {step:?}")
+        };
+        assert_eq!(callee, self.heap.intrinsic(method).unwrap());
+        assert_eq!(receiver, Value::Undefined);
+        assert_eq!(args.as_ref(), arguments);
+        resume
+    }
+
+    fn attrs(&mut self, enumerable: bool) -> Value {
+        let attrs = self.object(Value::Null);
+        self.put(attrs, "configurable", Value::Boolean(true));
+        self.put(attrs, "enumerable", Value::Boolean(enumerable));
+        self.put(attrs, "writable", Value::Boolean(true));
+        self.put(attrs, "value", Value::Null);
+        Value::Object(attrs)
     }
 
     fn put(&mut self, object: ObjectId, name: &str, value: Value) {
@@ -1256,4 +1311,122 @@ fn nested_lists() {
     };
     assert_eq!(r.items(output), [Value::Number(7.0), value]);
     assert!(!r.heap.has_work());
+}
+
+/// Name and symbol enumeration preserve proxy order even for absent
+/// properties. Neither operation asks for a descriptor or a value.
+#[test]
+fn proxy_names() {
+    let mut r = Realm::new();
+    let proxy = r.proxy();
+    let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let a = r.text("2");
+    let b = r.text("1");
+    let list = r.array(&[a, symbol, b]);
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[proxy],
+    };
+    for (method, expected) in [
+        (ObjectMethod::GetOwnPropertyNames, &[a, b][..]),
+        (ObjectMethod::GetOwnPropertySymbols, &[symbol][..]),
+    ] {
+        let step = r.begin(method, call);
+        let next = r.request(step, Intrinsic::ReflectOwnKeys, &[proxy]);
+        let CallStep::Complete(Return(array)) = r.resume(next, call, Ok(list)) else {
+            panic!()
+        };
+        assert_eq!(r.items(array), expected);
+        assert!(!r.heap.has_work());
+    }
+}
+
+/// A proxy can report a data descriptor and return a different value.
+/// Only enumerable string properties receive a separate Get request.
+#[test]
+fn proxy_enumeration() {
+    let mut r = Realm::new();
+    let proxy = r.proxy();
+    let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let a = r.text("a");
+    let b = r.text("b");
+    let c = r.text("c");
+    let list = r.array(&[a, symbol, b, c]);
+    let hidden = r.attrs(false);
+    let visible = r.attrs(true);
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[proxy],
+    };
+    let step = r.begin(ObjectMethod::Entries, call);
+    let next = r.request(step, Intrinsic::ReflectOwnKeys, &[proxy]);
+    let mut step = r.resume(next, call, Ok(list));
+    for (key, desc) in [(a, hidden), (b, Value::Undefined), (c, visible)] {
+        let next = r.request(
+            step,
+            Intrinsic::ReflectGetOwnPropertyDescriptor,
+            &[proxy, key],
+        );
+        step = r.resume(next, call, Ok(desc));
+    }
+    let next = r.request(step, Intrinsic::ReflectGet, &[proxy, c]);
+    let CallStep::Complete(Return(array)) = r.resume(next, call, Ok(proxy)) else {
+        panic!()
+    };
+    let entries = r.items(array);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(r.items(entries[0]), [c, proxy]);
+    assert!(!r.heap.has_work());
+}
+
+/// Bulk descriptors process symbols and skip deleted properties.
+/// A trap exception releases the entire unfinished descriptor list.
+#[test]
+fn proxy_descriptors() {
+    let mut r = Realm::new();
+    let proxy = r.proxy();
+    let symbol = r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap();
+    let gone = r.text("gone");
+    let list = r.array(&[Value::Symbol(symbol), gone]);
+    let desc = r.attrs(false);
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[proxy],
+    };
+    for result in [Ok(Value::Undefined), Err(proxy)] {
+        let step = r.begin(ObjectMethod::GetOwnPropertyDescriptors, call);
+        let next = r.request(step, Intrinsic::ReflectOwnKeys, &[proxy]);
+        let step = r.resume(next, call, Ok(list));
+        let next = r.request(
+            step,
+            Intrinsic::ReflectGetOwnPropertyDescriptor,
+            &[proxy, Value::Symbol(symbol)],
+        );
+        let step = r.resume(next, call, Ok(desc));
+        let next = r.request(
+            step,
+            Intrinsic::ReflectGetOwnPropertyDescriptor,
+            &[proxy, gone],
+        );
+        let CallStep::Complete(outcome) = r.resume(next, call, result) else {
+            panic!()
+        };
+        if result.is_err() {
+            assert_eq!(outcome, BuiltinStep::Throw(proxy));
+        } else {
+            let Return(Value::Object(output)) = outcome else {
+                panic!()
+            };
+            assert!(r.descriptor(output, "gone").is_none());
+            let Value::Object(copy) = r.read(output, PropertyKey::Symbol(symbol)) else {
+                panic!()
+            };
+            let key = r.key("enumerable");
+            assert_eq!(r.read(copy, key), Value::Boolean(false));
+        }
+        assert!(!r.heap.has_work());
+    }
 }

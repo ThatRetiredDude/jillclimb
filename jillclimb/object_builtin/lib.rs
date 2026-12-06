@@ -11,7 +11,7 @@ use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, Integrity, ObjectKind};
 use intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
 use object_definitions::Target;
-use own_properties::{Properties, own_properties};
+use own_properties::Properties;
 use policy::{Budget, Fault, Resource};
 use to_object::{Prototype, prototype, prototype_value, to_object};
 use value::{ObjectId, PropertyKey, Value};
@@ -43,7 +43,7 @@ impl Resume {
         match self.0 {
             Action::Value(_) | Action::Property(_) | Action::Iterable(_) => Ok(()),
             Action::Definitions(next) => next.abandon(budget, heap),
-            Action::Enumerable(next) => next.abandon(budget, heap),
+            Action::Own(next) => next.abandon(budget, heap),
             Action::Assign(next) => next.copy.abandon(budget, heap),
         }
     }
@@ -54,7 +54,7 @@ enum Action {
     Value(Returned),
     Property(object_property::Resume),
     Definitions(object_definitions::Resume),
-    Enumerable(own_properties::Resume),
+    Own(own_properties::Resume),
     Iterable(object_iterable::Resume),
     Assign(Assignment),
 }
@@ -80,7 +80,7 @@ enum Operation {
     Done(BuiltinStep),
     Immediate(Immediate),
     Definitions(Target),
-    Enumerable(Properties),
+    Own(Properties),
     Iterable,
     String,
 }
@@ -88,7 +88,6 @@ enum Operation {
 enum Immediate {
     Prototype(Value),
     IsPrototypeOf(ObjectId),
-    List(Properties),
 }
 
 /// Synchronous guest operations can be used without a guest call stack.
@@ -141,8 +140,8 @@ where
             Ok(Complete(outcome))
         }
         Operation::String => pin!(object_string(host, budget, heap, method, call.receiver)).await,
-        Operation::Enumerable(selection) => invoke!(
-            Enumerable,
+        Operation::Own(selection) => invoke!(
+            Own,
             own_properties::begin(host, budget, heap, call.arg(0), selection)
         ),
         Operation::Definitions(target) => invoke!(
@@ -251,20 +250,14 @@ where
         | ObjectMethod::LookupGetter
         | ObjectMethod::LookupSetter => return Ok(Operation::Property),
         ObjectMethod::ToString | ObjectMethod::ToLocaleString => return Ok(Operation::String),
-        ObjectMethod::GetOwnPropertyNames => {
-            return Ok(Operation::Immediate(Immediate::List(Properties::Names)));
-        }
-        ObjectMethod::GetOwnPropertySymbols => {
-            return Ok(Operation::Immediate(Immediate::List(Properties::Symbols)));
-        }
+        ObjectMethod::GetOwnPropertyNames => return Ok(Operation::Own(Properties::Names)),
+        ObjectMethod::GetOwnPropertySymbols => return Ok(Operation::Own(Properties::Symbols)),
         ObjectMethod::GetOwnPropertyDescriptors => {
-            return Ok(Operation::Immediate(Immediate::List(
-                Properties::Descriptors,
-            )));
+            return Ok(Operation::Own(Properties::Descriptors));
         }
-        ObjectMethod::Keys => return Ok(Operation::Immediate(Immediate::List(Properties::Keys))),
-        ObjectMethod::Entries => return Ok(Operation::Enumerable(Properties::Entries)),
-        ObjectMethod::Values => return Ok(Operation::Enumerable(Properties::Values)),
+        ObjectMethod::Keys => return Ok(Operation::Own(Properties::Keys)),
+        ObjectMethod::Entries => return Ok(Operation::Own(Properties::Entries)),
+        ObjectMethod::Values => return Ok(Operation::Own(Properties::Values)),
         ObjectMethod::Assign => return Ok(Operation::Assign),
         ObjectMethod::FromEntries | ObjectMethod::GroupBy => {
             return Ok(Operation::Iterable);
@@ -309,9 +302,6 @@ where
             }
             Ok(Return(Value::Boolean(false)))
         }
-        Immediate::List(selection) => {
-            pin!(own_properties(host, budget, heap, call.arg(0), selection)).await
-        }
     }
 }
 
@@ -351,9 +341,9 @@ where
                 object_definitions::resume(host, budget, heap, next, result)
             );
         }
-        Action::Enumerable(next) => {
+        Action::Own(next) => {
             return invoke!(
-                Enumerable,
+                Own,
                 own_properties::resume(host, budget, heap, next, result)
             );
         }

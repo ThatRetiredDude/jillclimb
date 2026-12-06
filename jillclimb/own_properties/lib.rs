@@ -9,10 +9,12 @@ use call::CallStep::Complete;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use descriptor_value::from_descriptor;
 use heap::{Heap, HeapHost, Keys, ObjectKind, snapshot_keys};
-use intrinsic::Intrinsic;
+use intrinsic::{Intrinsic, ReflectMethod};
+use key_list::{Array, as_value};
 use key_scope::KeyScope;
 use policy::{Budget, Fault, Resource};
 use property::{Descriptor, Kind};
+use proxy_trap::reflect;
 use to_object::to_object_in;
 use value::{ObjectId, PropertyKey, Value};
 
@@ -69,22 +71,131 @@ impl Properties {
     }
 }
 
-/// Values of enumerable string properties are collected in the active
-/// key list. No output objects escape if a getter throws.
+/// Own keys are captured once. Descriptors and values are observed in
+/// order and can change during any earlier trap or getter.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
-    source: ObjectId,
-    keys: Keys,
-    selection: Properties,
-    count: usize,
-}
+pub struct Resume(Phase);
 
 impl Resume {
+    const fn keys(self) -> Option<Keys> {
+        match self.0 {
+            Phase::List(..) => None,
+            Phase::Descriptor(scan, _) | Phase::Value(scan) => Some(scan.keys),
+        }
+    }
+
     pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost,
     {
-        self.keys.release(budget, heap)
+        if let Some(keys) = self.keys() {
+            keys.release(budget, heap)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    List(ObjectId, Properties),
+    Descriptor(Scan, PropertyKey),
+    Value(Scan),
+}
+
+impl Phase {
+    async fn advance<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        value: Value,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let scan = match self {
+            Self::List(source, selection) => {
+                let list = Array::new(heap, value)?;
+                let keys = pin!(list.capture(host, budget, heap, &[])).await?;
+                return pin!(Scan::begin(
+                    host, budget, heap, source, keys, selection, true
+                ))
+                .await;
+            }
+            Self::Value(mut scan) => {
+                scan.stage(host, budget, heap, Descriptor::data(value))?;
+                scan
+            }
+            Self::Descriptor(mut scan, key) => {
+                if let Some(desc) = proxy_trap::descriptor(host, budget, heap, value)?
+                    && scan.selection.includes(key, desc.enumerable)
+                {
+                    if matches!(scan.selection, Properties::Entries | Properties::Values) {
+                        // A proxy's [[Get]] is independent of its own descriptor.
+                        return reflect(
+                            heap,
+                            ReflectMethod::Get,
+                            Arguments::Two([Value::Object(scan.source), as_value(key)]),
+                            Resume(Self::Value(scan)),
+                        );
+                    }
+                    scan.stage(host, budget, heap, desc)?;
+                }
+                scan
+            }
+        };
+        pin!(scan.collect(host, budget, heap)).await
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Scan {
+    source: ObjectId,
+    keys: Keys,
+    selection: Properties,
+    count: usize,
+    intercept: bool,
+}
+
+impl Scan {
+    async fn begin<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        source: ObjectId,
+        keys: Keys,
+        selection: Properties,
+        intercept: bool,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let scan = Self {
+            source,
+            keys,
+            selection,
+            count: 0,
+            intercept,
+        };
+        let mut scope = KeyScope::new(keys, budget, heap)?;
+        let (budget, heap) = scope.parts();
+        let step = pin!(scan.collect(host, budget, heap)).await;
+        scope.finish(step)
+    }
+
+    fn stage<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        descriptor: Descriptor,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.keys.stage(host, budget, heap, descriptor.into())?;
+        self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(())
     }
 
     async fn collect<H>(
@@ -92,47 +203,49 @@ impl Resume {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        mut returned: Option<Value>,
-    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        loop {
-            let value = if let Some(value) = returned.take() {
-                value
-            } else {
-                let Some(key) = self.keys.next(host, budget, heap)? else {
-                    break;
-                };
-                if matches!(key, PropertyKey::Symbol(_)) {
-                    continue;
-                }
-                // Earlier getters can delete, replace or hide a property
-                // or make a previously hidden one enumerable.
-                let Some(descriptor) = heap.own(host, budget, self.source, key)? else {
-                    continue;
-                };
-                if !descriptor.enumerable {
-                    continue;
-                }
-                match descriptor.kind {
-                    Kind::Data { value, .. } => value,
-                    Kind::Accessor { get: None, .. } => Value::Undefined,
-                    Kind::Accessor {
-                        get: Some(callee), ..
-                    } => {
-                        return Ok(CallStep::Call {
-                            callee,
-                            receiver: Value::Object(self.source),
-                            args: Arguments::None,
-                            resume: self,
-                        });
-                    }
-                }
+        while let Some(key) = self.keys.next(host, budget, heap)? {
+            if !self.selection.includes(key, true) {
+                continue;
+            }
+            if matches!(
+                self.selection,
+                Properties::Names | Properties::Symbols | Properties::AllKeys
+            ) {
+                // These operations do not check whether the property exists.
+                self.stage(host, budget, heap, Descriptor::data(Value::Undefined))?;
+                continue;
+            }
+            if self.intercept {
+                return reflect(
+                    heap,
+                    ReflectMethod::GetOwnPropertyDescriptor,
+                    Arguments::Two([Value::Object(self.source), as_value(key)]),
+                    Resume(Phase::Descriptor(self, key)),
+                );
+            }
+            let Some(descriptor) = heap.own(host, budget, self.source, key)? else {
+                continue;
             };
-            self.keys
-                .stage(host, budget, heap, Descriptor::data(value).into())?;
-            self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+            if !self.selection.includes(key, descriptor.enumerable) {
+                continue;
+            }
+            if matches!(self.selection, Properties::Entries | Properties::Values)
+                && let Kind::Accessor {
+                    get: Some(callee), ..
+                } = descriptor.kind
+            {
+                return Ok(CallStep::Call {
+                    callee,
+                    receiver: Value::Object(self.source),
+                    args: Arguments::None,
+                    resume: Resume(Phase::Value(self)),
+                });
+            }
+            self.stage(host, budget, heap, descriptor)?;
         }
         let (slots, units) = self
             .selection
@@ -224,20 +337,26 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    if matches!(selection, Properties::Entries | Properties::Values)
-        && let Value::Object(source) = target
-    {
-        let keys = pin!(snapshot_keys(host, budget, heap, source, &[])).await?;
-        let state = Resume {
-            source,
-            keys,
-            selection,
-            count: 0,
-        };
-        let mut scope = KeyScope::new(keys, budget, heap)?;
-        let (budget, heap) = scope.parts();
-        let step = pin!(state.collect(host, budget, heap, None)).await;
-        return scope.finish(step);
+    budget.check(host)?;
+    if let Value::Object(source) = target {
+        if matches!(
+            heap.kind(source)?,
+            ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
+        ) {
+            return reflect(
+                heap,
+                ReflectMethod::OwnKeys,
+                Arguments::One(target),
+                Resume(Phase::List(source, selection)),
+            );
+        }
+        if matches!(selection, Properties::Entries | Properties::Values) {
+            let keys = pin!(snapshot_keys(host, budget, heap, source, &[])).await?;
+            return pin!(Scan::begin(
+                host, budget, heap, source, keys, selection, false
+            ))
+            .await;
+        }
     }
     let step = pin!(own_properties(host, budget, heap, target, selection)).await?;
     Ok(Complete(step))
@@ -253,7 +372,7 @@ pub fn resume<'a, H>(
 where
     H: HeapHost,
 {
-    let scope = KeyScope::new(state.keys, budget, heap);
+    let scope = KeyScope::optional(state.keys(), budget, heap);
     async move {
         let mut scope = scope?;
         let (budget, heap) = scope.parts();
@@ -266,7 +385,7 @@ where
             }
         };
         heap.check_value(value)?;
-        let step = pin!(state.collect(host, budget, heap, Some(value))).await;
+        let step = pin!(state.0.advance(host, budget, heap, value)).await;
         scope.finish(step)
     }
 }
@@ -343,10 +462,7 @@ fn materialize<H>(
 where
     H: HeapHost,
 {
-    let name = match key {
-        PropertyKey::String(id) => Value::String(id),
-        PropertyKey::Symbol(id) => Value::Symbol(id),
-    };
+    let name = as_value(key);
     match selection {
         Properties::Keys | Properties::AllKeys | Properties::Names | Properties::Symbols => {
             Ok(name)

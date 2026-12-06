@@ -26,6 +26,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":object_builtin",
+        "//jillclimb/array_like",
         "//jillclimb/bootstrap",
         "//jillclimb/call",
         "//jillclimb/heap",
