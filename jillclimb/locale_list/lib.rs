@@ -566,7 +566,8 @@ where
     canonicalize(tag, output, step).map_err(canonical_fault)
 }
 
-fn canonical_fault<E>(error: Error<Fault<E>>) -> Fault<E> {
+/// Preserve terminal faults when measuring or writing locale data.
+pub fn canonical_fault<E>(error: Error<Fault<E>>) -> Fault<E> {
     match error {
         Error::Overflow => Fault::Overflow,
         Error::Capacity => Fault::Capacity,
