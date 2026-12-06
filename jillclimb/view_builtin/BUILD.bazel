@@ -21,8 +21,8 @@ interpreter_library(
     deps = _DEPS + [
         "//jillclimb/binary",
         "//jillclimb/coerce",
+        "//jillclimb/data_builtin",
         "//jillclimb/length",
-        "//jillclimb/to_object",
         "//jillclimb/typed_create",
         "//jillclimb/typed_iterator",
         "//jillclimb/typed_methods",
