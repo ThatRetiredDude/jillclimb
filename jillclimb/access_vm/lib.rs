@@ -652,13 +652,13 @@ pub async fn new_object<H>(
 where
     H: HeapHost,
 {
-    create(
+    pin!(create(
         host,
         budget,
         heap,
         ObjectKind::Ordinary,
         Intrinsic::ObjectPrototype,
-    )
+    ))
     .await
 }
 
@@ -670,7 +670,7 @@ pub async fn new_array<H>(
 where
     H: HeapHost,
 {
-    create(
+    pin!(create(
         host,
         budget,
         heap,
@@ -679,7 +679,7 @@ where
             writable: true,
         },
         Intrinsic::ArrayPrototype,
-    )
+    ))
     .await
 }
 
@@ -694,7 +694,7 @@ where
     H: HeapHost,
 {
     let prototype = heap.intrinsic(prototype)?;
-    heap.reserve(host, budget, 1, 0).await?;
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
     let mut batch = heap.batch();
     let id = batch.create_object(host, budget, kind, Some(prototype))?;
     budget.check(host)?;

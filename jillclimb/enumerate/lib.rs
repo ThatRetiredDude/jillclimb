@@ -468,7 +468,7 @@ where
     } else {
         2
     };
-    heap.reserve(host, budget, slots, 0).await?;
+    pin!(heap.reserve(host, budget, slots, 0)).await?;
     let mut batch = heap.batch();
     let object = to_object_in(host, budget, &mut batch, object)?;
     let id = batch.start_for_in(host, budget, object)?;

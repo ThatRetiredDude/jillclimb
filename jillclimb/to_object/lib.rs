@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault};
@@ -80,7 +82,7 @@ where
 {
     let conversion = Conversion::prepare(host, budget, heap, value)?;
     if matches!(conversion, Conversion::Wrapper(..)) {
-        heap.reserve(host, budget, 1, 0).await?;
+        pin!(heap.reserve(host, budget, 1, 0)).await?;
     }
     conversion.complete(host, budget, heap)
 }

@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use heap::{Heap, HeapHost};
 use policy::{Budget, Fault};
 use property::{Descriptor, Kind, Partial};
@@ -219,9 +221,13 @@ pub async fn get_v<H>(
 where
     H: HeapHost,
 {
-    with_target(host, budget, heap, receiver, |budget, heap, id| {
-        get(host, budget, heap, id, key)
-    })
+    pin!(with_target(
+        host,
+        budget,
+        heap,
+        receiver,
+        |budget, heap, id| { get(host, budget, heap, id, key) }
+    ))
     .await
 }
 
@@ -236,9 +242,13 @@ pub async fn named_v<H>(
 where
     H: HeapHost,
 {
-    with_target(host, budget, heap, receiver, |budget, heap, id| {
-        named(host, budget, heap, id, name)
-    })
+    pin!(with_target(
+        host,
+        budget,
+        heap,
+        receiver,
+        |budget, heap, id| { named(host, budget, heap, id, name) }
+    ))
     .await
 }
 
@@ -311,7 +321,7 @@ where
     let result = if let Value::Object(id) = receiver {
         read(budget, heap, id)?
     } else {
-        heap.reserve(host, budget, 1, 0).await?;
+        pin!(heap.reserve(host, budget, 1, 0)).await?;
         let mut batch = heap.batch();
         let id = to_object::to_object_in(host, budget, &mut batch, receiver)?
             .ok_or(Fault::InvalidState)?;

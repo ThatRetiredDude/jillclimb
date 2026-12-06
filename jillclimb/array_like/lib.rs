@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use access::Get;
 use coerce::to_number;
 use heap::{Heap, HeapHost, ObjectKind, index_units};
@@ -54,7 +56,7 @@ pub async fn length_of<H>(
 where
     H: HeapHost,
 {
-    let Get::Value(value) = length_get(host, budget, heap, object).await? else {
+    let Get::Value(value) = pin!(length_get(host, budget, heap, object)).await? else {
         // TODO(anp) resume length conversion after running the getter.
         return Err(Fault::Unsupported);
     };
@@ -91,11 +93,15 @@ pub async fn length_get<H>(
 where
     H: HeapHost,
 {
-    Ok(
-        lookup(host, budget, heap, object, &b"length".map(u16::from))
-            .await?
-            .unwrap_or(Get::Value(Value::Undefined)),
-    )
+    Ok(pin!(lookup(
+        host,
+        budget,
+        heap,
+        object,
+        &b"length".map(u16::from)
+    ))
+    .await?
+    .unwrap_or(Get::Value(Value::Undefined)))
 }
 
 /// Read an index, distinguishing absence, a value and a getter.
@@ -111,7 +117,7 @@ where
 {
     let mut digits = [0; 20];
     let units = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
-    lookup(host, budget, heap, object, units).await
+    pin!(lookup(host, budget, heap, object, units)).await
 }
 
 async fn lookup<H>(
@@ -130,7 +136,7 @@ where
     // A virtual length or string index can exist without an interned name.
     // Its value is a number or a canonical single-unit string. Neither can
     // refer to the temporary key. Roll that key back even on success.
-    heap.reserve(host, budget, 1, units.len()).await?;
+    pin!(heap.reserve(host, budget, 1, units.len())).await?;
     let mut batch = heap.batch();
     let id = batch.intern(host, budget, units)?;
     access::lookup(host, budget, &batch, object, PropertyKey::String(id))
@@ -144,7 +150,7 @@ pub async fn length_key<H>(
 where
     H: HeapHost,
 {
-    key(host, budget, heap, &b"length".map(u16::from)).await
+    pin!(key(host, budget, heap, &b"length".map(u16::from))).await
 }
 
 pub async fn index_key<H>(
@@ -158,7 +164,7 @@ where
 {
     let mut digits = [0; 20];
     let units = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
-    key(host, budget, heap, units).await
+    pin!(key(host, budget, heap, units)).await
 }
 
 async fn key<H>(
@@ -173,7 +179,7 @@ where
     if let Some(id) = heap.find(host, budget, units)? {
         return Ok(id);
     }
-    heap.reserve(host, budget, 1, units.len()).await?;
+    pin!(heap.reserve(host, budget, 1, units.len())).await?;
     heap.intern(host, budget, units)
 }
 

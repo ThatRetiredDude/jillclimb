@@ -171,7 +171,7 @@ where
         return Ok(None);
     };
     if let Spelling::Inline { len, .. } = text.0 {
-        heap.reserve(host, budget, 1, len).await?;
+        pin!(heap.reserve(host, budget, 1, len)).await?;
     }
     Ok(Some(text.intern(host, budget, heap)?))
 }
@@ -187,7 +187,7 @@ pub async fn ascii_string<H>(
 where
     H: HeapHost,
 {
-    heap.reserve(host, budget, 1, text.len()).await?;
+    pin!(heap.reserve(host, budget, 1, text.len())).await?;
     heap.create_string(host, budget, text.len(), |_, dest, budget| {
         for (unit, &byte) in dest.iter_mut().zip(text) {
             budget.charge(host, Resource::Fuel, 1)?;
@@ -215,7 +215,7 @@ where
         heap.symbol(id)?;
         return Ok(PropertyKey::Symbol(id));
     }
-    let id = to_string(host, budget, heap, value)
+    let id = pin!(to_string(host, budget, heap, value))
         .await?
         .ok_or(Fault::InvalidState)?;
     Ok(PropertyKey::String(id))
