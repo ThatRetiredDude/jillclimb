@@ -35,13 +35,16 @@ pub struct Resume(Next);
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Forward,
-    Array(array_callback::Resume),
+    Array(array_builtin::Resume),
+    ArrayCallback(array_callback::Resume),
     ArrayIterator(array_iterator::Resume),
     Error(error_builtin::Resume),
     Math(math_builtin::Resume),
     Object(object_builtin::Resume),
     Reflect(reflect_builtin::Resume),
     String(string_call::Resume),
+    Symbol(symbol_builtin::Resume),
+    Uri(uri_builtin::Resume),
 }
 
 /// Single-step adapter for callers without a guest callback stack.
@@ -77,6 +80,18 @@ where
     if call.new_target.is_some() && !builtin.is_constructor() {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
+    if builtin == Builtin::Function(FunctionMethod::Prototype) {
+        return Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined)));
+    }
+    if builtin == Builtin::Function(FunctionMethod::ThrowTypeError) {
+        return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+    }
+    let def = builtin.definition();
+    if builtin == Builtin::Iterator(IteratorMethod::Iterator)
+        || (def.role == Role::Getter && def.key == Key::Symbol(WellKnownSymbol::Species))
+    {
+        return Ok(CallStep::Complete(BuiltinStep::Return(call.receiver)));
+    }
     if let Builtin::Function(method @ (FunctionMethod::Call | FunctionMethod::Apply)) = builtin {
         let step = forward::begin(host, budget, heap, method, call)?;
         return Ok(step.map_resume(|()| Resume(Next::Forward)));
@@ -84,7 +99,7 @@ where
     if let Builtin::Array(method) = builtin {
         if array_callback::handles(method) {
             return invoke!(
-                Array,
+                ArrayCallback,
                 array_callback::call(host, budget, heap, method, call)
             );
         }
@@ -97,6 +112,19 @@ where
                 array_iterator::begin(host, budget, heap, method, call)
             );
         }
+        return invoke!(
+            Array,
+            array_builtin::begin(host, budget, heap, method, call)
+        );
+    }
+    if let Builtin::Symbol(method) = builtin {
+        return invoke!(
+            Symbol,
+            symbol_builtin::begin(host, budget, heap, method, call)
+        );
+    }
+    if let Builtin::Uri(method) = builtin {
+        return invoke!(Uri, uri_builtin::begin(host, budget, heap, method, call));
     }
     if let Builtin::Error(method) = builtin {
         return invoke!(
@@ -147,8 +175,17 @@ where
             Ok(value) => BuiltinStep::Return(value),
             Err(thrown) => BuiltinStep::Throw(thrown),
         })),
+        Next::Symbol(next) => invoke!(
+            Symbol,
+            symbol_builtin::resume(host, budget, heap, next, result)
+        ),
+        Next::Uri(next) => invoke!(Uri, uri_builtin::resume(host, budget, heap, next, result)),
         Next::Array(next) => invoke!(
             Array,
+            array_builtin::resume(host, budget, heap, next, call, result)
+        ),
+        Next::ArrayCallback(next) => invoke!(
+            ArrayCallback,
             array_callback::resume(host, budget, heap, next, result)
         ),
         Next::ArrayIterator(next) => invoke!(
@@ -223,25 +260,10 @@ async fn direct<H>(
 where
     H: BuiltinHost,
 {
-    if builtin == Builtin::Function(FunctionMethod::Prototype) {
-        return Ok(BuiltinStep::Return(Value::Undefined));
-    }
-    if builtin == Builtin::Function(FunctionMethod::ThrowTypeError) {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
-    }
-    let def = builtin.definition();
-    if builtin == Builtin::Iterator(IteratorMethod::Iterator)
-        || (def.role == Role::Getter && def.key == Key::Symbol(WellKnownSymbol::Species))
-    {
-        return Ok(BuiltinStep::Return(call.receiver));
-    }
     // Pin mutually exclusive handler futures in place. In unoptimized builds
     // IntoFuture temporaries would otherwise reserve stack space for every arm.
     if let Builtin::Intl(method) = builtin {
         return pin!(intl_builtin::call(host, budget, heap, method, call)).await;
-    }
-    if let Builtin::Uri(method) = builtin {
-        return pin!(uri_builtin::call(host, budget, heap, method, call)).await;
     }
     if let Builtin::RegExp(method) = builtin {
         return pin!(regexp_builtin::call(host, budget, heap, method, call)).await;
@@ -251,9 +273,6 @@ where
     }
     if let Builtin::Boolean(method) = builtin {
         return pin!(boolean_builtin::call(host, budget, heap, method, call)).await;
-    }
-    if let Builtin::Symbol(method) = builtin {
-        return pin!(symbol_builtin::call(host, budget, heap, method, call)).await;
     }
     if let Builtin::Number(method) = builtin {
         return pin!(number_builtin::call(host, budget, heap, method, call)).await;

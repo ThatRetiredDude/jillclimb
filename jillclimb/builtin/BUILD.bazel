@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/array_builtin",
         "//jillclimb/array_callback",
         "//jillclimb/array_iterator",
         "//jillclimb/boolean_builtin",
@@ -42,5 +43,14 @@ host_test(
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "script",
+    src = "script.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
     ],
 )

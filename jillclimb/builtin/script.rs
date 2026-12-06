@@ -1,0 +1,53 @@
+//! Observable callback effects through public script execution.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use host::{Local, run};
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+
+/// Nested native conversions retain the original arguments. Both realms
+/// look up the same registry key and evaluate the search offset last.
+#[test]
+fn nested_calls() {
+    let policy = Policy::default();
+    let source = r#"
+        let trace = "";
+        const key = {
+            toString() {
+                trace += "s";
+                return encodeURIComponent({ toString() { trace += "u"; return "a b"; } });
+            }
+        };
+        const array = new Array(Symbol.for("a%20b"), 9);
+        const offset = { valueOf() { trace += "i"; return 0; } };
+        const position = array.indexOf(Symbol.for(key), offset);
+        position === 0 && trace === "sui" && Array.isArray(array)
+    "#;
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for policy in [policy, Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// A guest throw leaves the outer callback once and preserves identity
+/// across array iteration, string conversion and native exception unwinding.
+#[test]
+fn nested_throw() {
+    let policy = Policy::default();
+    let source = r#"
+        const reason = {};
+        const source = { toString() { throw reason; } };
+        let count = 0, caught;
+        function visit(entry) {
+            count += 1;
+            return decodeURI(entry);
+        }
+        try { Array.of(source, "next").forEach(visit); }
+        catch (e) { caught = e; }
+        caught === reason && count === 1
+    "#;
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
