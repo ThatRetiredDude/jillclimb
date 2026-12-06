@@ -1,0 +1,369 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::future::pending;
+use std::pin::pin;
+use std::rc::Rc;
+use std::str::ParseBoolError;
+use std::task::{Context, Poll, Waker};
+
+use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use intrinsic::{Intrinsic, WellKnownSymbol};
+use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use property::{Descriptor, Kind, Partial};
+use value::{ObjectId, PropertyKey, StringId, Value};
+
+#[derive(Default)]
+struct Provider {
+    slots: Cell<Request>,
+    units: Cell<Request>,
+    live: Rc<Cell<usize>>,
+    cancelled: Cell<bool>,
+}
+
+impl Provider {
+    async fn supply<T>(
+        &self,
+        request: Request,
+        count: usize,
+        initial: T,
+    ) -> Result<Buffer<T>, ParseBoolError>
+    where
+        T: Clone,
+    {
+        let n = match request {
+            Request::Refuse => return Err("refuse".parse::<bool>().unwrap_err()),
+            Request::Ready | Request::Delay => count,
+            Request::Short => count - 1,
+            Request::Long => count + 1,
+        };
+        self.live.set(self.live.get() + 1);
+        let buffer = Buffer {
+            items: vec![initial; n],
+            live: Rc::clone(&self.live),
+        };
+        if matches!(request, Request::Delay) {
+            pending::<()>().await;
+        }
+        Ok(buffer)
+    }
+}
+
+impl Host for Provider {
+    type Error = ParseBoolError;
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+impl HeapHost for Provider {
+    type HeapSlots = Buffer<HeapSlot>;
+    type StringUnits = Buffer<u16>;
+    async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+        self.supply(self.slots.get(), count, HeapSlot::default())
+            .await
+    }
+    async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
+        self.supply(self.units.get(), count, 0xffff).await
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+enum Request {
+    #[default]
+    Ready,
+    Refuse,
+    Short,
+    Long,
+    Delay,
+}
+
+struct Buffer<T> {
+    items: Vec<T>,
+    live: Rc<Cell<usize>>,
+}
+
+impl<T> AsRef<[T]> for Buffer<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.items
+    }
+}
+
+impl<T> AsMut<[T]> for Buffer<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        &mut self.items
+    }
+}
+
+impl<T> Drop for Buffer<T> {
+    fn drop(&mut self) {
+        self.live.set(self.live.get() - 1);
+    }
+}
+
+fn finish<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    let Poll::Ready(value) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("expected immediate result")
+    };
+    value
+}
+
+/// Failed growth at either host boundary releases all staged data and
+/// reservations and leaves the old string and its handle usable on retry.
+#[test]
+fn failed_growth() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        finish(heap.reserve(&host, &mut budget, 1, 1)).unwrap();
+        let text = heap.intern(&host, &mut budget, &[0xd800]).unwrap();
+        let bytes = budget.used(Resource::MemoryBytes);
+        for target in [&host.slots, &host.units] {
+            for request in [
+                Request::Refuse,
+                Request::Short,
+                Request::Long,
+                Request::Delay,
+            ] {
+                target.set(request);
+                {
+                    let mut task = pin!(heap.reserve(&host, &mut budget, 5, 2));
+                    let value = task.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                    match request {
+                        Request::Refuse => {
+                            assert!(matches!(value, Poll::Ready(Err(Fault::Host(_)))))
+                        }
+                        Request::Delay => assert!(value.is_pending()),
+                        Request::Short | Request::Long => {
+                            assert_eq!(value, Poll::Ready(Err(Fault::Capacity)))
+                        }
+                        Request::Ready => unreachable!(),
+                    }
+                }
+                target.set(Request::Ready);
+                assert_eq!(host.live.get(), 2);
+                assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+                assert_eq!(heap.string(text).unwrap(), [0xd800]);
+            }
+        }
+        finish(heap.reserve(&host, &mut budget, 5, 2)).unwrap();
+        assert_eq!(heap.intern(&host, &mut budget, &[0xd800]).unwrap(), text);
+        drop(heap);
+        assert_eq!(host.live.get(), 0);
+    }
+}
+
+/// Both suspension points remain cancellable with quotas disabled.
+#[test]
+fn cancelled_growth() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for slots in [true, false] {
+            let host = Provider::default();
+            let mut heap = Heap::new();
+            let mut budget = Budget::new(&policy);
+            if slots {
+                host.slots.set(Request::Delay);
+            } else {
+                host.units.set(Request::Delay);
+            }
+            {
+                let mut task = pin!(heap.reserve(&host, &mut budget, 1, 1));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(task.as_mut().poll(&mut cx).is_pending());
+                host.cancelled.set(true);
+                assert_eq!(task.poll(&mut cx), Poll::Ready(Err(Fault::Cancelled)));
+            }
+            assert_eq!(host.live.get(), 0);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+    }
+}
+
+/// Growth pays for both live buffers including the peak before publication.
+/// Doubling falls back to the exact minimum when the quota is tight.
+#[test]
+fn exact_memory() {
+    let host = Provider::default();
+    let mut policy = Policy::permissive();
+    policy.set(
+        Resource::MemoryBytes,
+        Limit::Finite(size_of::<HeapSlot>() * 5),
+    );
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+    finish(heap.reserve(&host, &mut budget, 3, 0)).unwrap();
+    assert_eq!(
+        budget.used(Resource::MemoryBytes),
+        size_of::<HeapSlot>() * 3
+    );
+    assert_eq!(
+        finish(heap.reserve(&host, &mut budget, 4, 0)),
+        Err(Fault::Exhausted(Resource::MemoryBytes))
+    );
+    assert_eq!(host.live.get(), 1);
+}
+
+/// A failed batch can neither expose a new reference through an old object
+/// nor restore work fuel. A successful batch retains interned lone surrogates.
+#[test]
+fn rollback() {
+    let host = Provider::default();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    finish(heap.reserve(&host, &mut budget, 8, 10)).unwrap();
+    let object = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let text = heap.intern(&host, &mut budget, &[0xd800]).unwrap();
+    let fuel = budget.used(Resource::Fuel);
+    let unpublished;
+    {
+        let mut batch = heap.batch();
+        unpublished = batch
+            .create_string(&host, &mut budget, 3, |strings, dest, _| {
+                assert_eq!(strings.get(text), Some(&[0xd800][..]));
+                assert_eq!(dest, [0, 0, 0]);
+                dest[0] = 0xdc00;
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(
+            batch.define(
+                &host,
+                &mut budget,
+                object,
+                PropertyKey::String(text),
+                Partial::value(Value::String(unpublished))
+            ),
+            Err(Fault::InvalidState)
+        );
+    }
+    assert!(budget.used(Resource::Fuel) > fuel);
+    assert_eq!(heap.string(unpublished), Err(Fault::InvalidState));
+    assert_eq!(
+        heap.string(StringId::new(object.index())),
+        Err(Fault::InvalidState)
+    );
+    let mut batch = heap.batch();
+    let next = batch.intern(&host, &mut budget, &[0xdfff]).unwrap();
+    batch.commit();
+    assert_eq!(heap.string(next).unwrap(), [0xdfff]);
+    assert_eq!(heap.find(&host, &mut budget, &[0xdc00]).unwrap(), None);
+}
+
+/// Root links are installed once. Prototype mutation rejects cycles,
+/// invalid handles and changing the intrinsic object prototype.
+#[test]
+fn object_graph() {
+    let host = Provider::default();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    finish(heap.reserve(&host, &mut budget, roots + 10, 10)).unwrap();
+    heap.initialize_roots(&host, &mut budget).unwrap();
+    let base = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::ObjectPrototype, base)
+        .unwrap();
+    let parent = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let child = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, Some(parent))
+        .unwrap();
+    assert!(
+        !heap
+            .set_prototype(&host, &mut budget, base, Some(parent))
+            .unwrap()
+    );
+    assert!(
+        !heap
+            .set_prototype(&host, &mut budget, parent, Some(child))
+            .unwrap()
+    );
+    assert_eq!(
+        heap.install_intrinsic(Intrinsic::ObjectPrototype, parent),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        heap.set_prototype(&host, &mut budget, parent, Some(ObjectId::new(u32::MAX))),
+        Err(Fault::InvalidState)
+    );
+    let symbol = heap.create_symbol(&host, &mut budget, None).unwrap();
+    let key = PropertyKey::Symbol(symbol);
+    assert!(
+        heap.define(
+            &host,
+            &mut budget,
+            parent,
+            key,
+            Descriptor::data(Value::Object(child)).into()
+        )
+        .unwrap()
+    );
+    assert!(
+        matches!(heap.lookup(&host,&mut budget,child,key).unwrap().unwrap().kind,Kind::Data{value:Value::Object(id),..} if id==child)
+    );
+    assert!(heap.delete(&host, &mut budget, parent, key).unwrap());
+    assert!(
+        heap.lookup(&host, &mut budget, child, key)
+            .unwrap()
+            .is_none()
+    );
+    heap.prevent_extensions(&host, &mut budget, child).unwrap();
+    assert!(
+        !heap
+            .define(&host, &mut budget, child, key, Partial::default())
+            .unwrap()
+    );
+}
+
+/// A large sparse index updates array length without materializing holes.
+#[test]
+fn sparse_array() {
+    let host = Provider::default();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    finish(heap.reserve(&host, &mut budget, 4, 16)).unwrap();
+    let array = heap
+        .create_object(
+            &host,
+            &mut budget,
+            ObjectKind::Array {
+                length: 0,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+    let index = PropertyKey::String(heap.intern_index(&host, &mut budget, u32::MAX - 1).unwrap());
+    let length = PropertyKey::String(heap.intern_str(&host, &mut budget, "length").unwrap());
+    assert!(
+        heap.define(
+            &host,
+            &mut budget,
+            array,
+            index,
+            Partial::value(Value::Null)
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        heap.kind(array).unwrap(),
+        ObjectKind::Array {
+            length: u32::MAX,
+            writable: true
+        }
+    );
+    assert!(!heap.delete(&host, &mut budget, array, length).unwrap());
+    assert!(!heap.delete(&host, &mut budget, array, index).unwrap());
+}
