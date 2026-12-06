@@ -5,7 +5,7 @@
 
 use core::ops::Range;
 
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
 use property::Descriptor;
@@ -13,6 +13,32 @@ use regexp::{Pattern, Slot};
 use regexp_match::Match;
 use utf16::CodePoint;
 use value::{ObjectId, PropertyKey, StringId, Value};
+
+/// Unpublished results borrow only the heap. Dropping this value discards the
+/// result and leaves the original `lastIndex` intact.
+#[must_use]
+pub struct Pending<'h, H: HeapHost> {
+    batch: Batch<'h, H>,
+    result: ObjectId,
+    update: Option<(ObjectId, PropertyKey, Value)>,
+}
+
+impl<H> Pending<'_, H>
+where
+    H: HeapHost,
+{
+    /// Release pattern and matcher scratch before publishing. The host may
+    /// request cancellation while dropping those buffers.
+    pub fn commit(self, host: &H, budget: &mut Budget) -> Result<ObjectId, Fault<H::Error>> {
+        budget.check(host)?;
+        if let Some((id, key, value)) = self.update {
+            self.batch.commit_set(host, budget, id, key, value)?;
+        } else {
+            self.batch.commit();
+        }
+        Ok(self.result)
+    }
+}
 
 /// Upper bound before heap interning. Each capture contributes an array key
 /// and property, even when it did not participate in the match.
@@ -303,15 +329,15 @@ struct Record {
 /// Create all guest-visible results of a match in one transaction. For a
 /// global or sticky pattern, the caller supplies the previously checked own
 /// writable `lastIndex` data property to update as part of publication.
-pub async fn create<H>(
+pub async fn prepare<'h, H>(
     host: &H,
     budget: &mut Budget,
-    heap: &mut Heap<H>,
+    heap: &'h mut Heap<H>,
     input: StringId,
     pattern: Pattern<'_>,
     matched: Match<'_>,
     update: Option<(ObjectId, PropertyKey)>,
-) -> Result<ObjectId, Fault<H::Error>>
+) -> Result<Pending<'h, H>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -328,13 +354,16 @@ where
         prototype,
     };
     let result = builder.build(input, pattern, &matched, &layout, whole.start)?;
-    budget.check(host)?;
-    if let Some((id, key)) = update {
-        batch.commit_set(host, budget, id, key, number(whole.end)?)?;
+    let update = if let Some((id, key)) = update {
+        Some((id, key, number(whole.end)?))
     } else {
-        batch.commit();
-    }
-    Ok(result)
+        None
+    };
+    Ok(Pending {
+        batch,
+        result,
+        update,
+    })
 }
 
 fn number<E>(index: usize) -> Result<Value, Fault<E>> {

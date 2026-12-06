@@ -11,8 +11,17 @@ use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use regexp::{Flags, Slot, capacity, parse};
 use regexp_match::{Frame, Matcher, Outcome};
-use regexp_result::create;
+use regexp_result::prepare;
 use value::{ObjectId, PropertyKey, StringId, Value};
+
+struct Cancelled;
+
+impl policy::Host for Cancelled {
+    type Error = TryReserveError;
+    fn cancelled(&self) -> bool {
+        true
+    }
+}
 
 struct Fixture {
     heap: Heap<Local>,
@@ -68,7 +77,7 @@ impl Fixture {
             panic!("expected successful match")
         };
         let update = (flags.sticky() || flags.global()).then_some((self.receiver, self.last_index));
-        ready(create(
+        let pending = ready(prepare(
             &Local,
             &mut self.budget,
             &mut self.heap,
@@ -76,7 +85,9 @@ impl Fixture {
             pattern,
             found,
             update,
-        ))
+        ))?;
+        drop((slots, frames));
+        pending.commit(&Local, &mut self.budget)
     }
 
     fn descriptor(&self, id: ObjectId, key: &str) -> Option<Descriptor> {
@@ -241,4 +252,58 @@ fn atomic_exhaustion() {
     let mut f = Fixture::new(&input, &policy);
     f.matched("(?<name>a)", "dg").unwrap();
     assert_eq!(f.get(f.receiver, "lastIndex"), Value::Number(2.0));
+}
+
+/// Dropping the scratch or abandoning a prepared result must not publish any
+/// staged data. A terminal cancellation observed during cleanup wins.
+#[test]
+fn cancellation_before_commit() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for abandon in [false, true] {
+            let mut f = Fixture::new(&units("za"), &policy);
+            let pending = {
+                let mut slots = vec![Slot::default(); capacity(1).unwrap()];
+                let step = || Ok::<(), Infallible>(());
+                let pattern = parse(
+                    &units("a"),
+                    Flags::parse(&units("dg")).unwrap(),
+                    &mut slots,
+                    step,
+                )
+                .unwrap();
+                let mut matcher = Matcher::new(pattern, f.heap.string(f.input).unwrap(), 0);
+                let mut frames = [];
+                let Outcome::Matched(found) = matcher.run(&mut frames, step).unwrap() else {
+                    panic!()
+                };
+                ready(prepare(
+                    &Local,
+                    &mut f.budget,
+                    &mut f.heap,
+                    f.input,
+                    pattern,
+                    found,
+                    Some((f.receiver, f.last_index)),
+                ))
+                .unwrap()
+            };
+            if abandon {
+                drop(pending);
+            } else {
+                assert!(matches!(f.budget.check(&Cancelled), Err(Fault::Cancelled)));
+                assert!(matches!(
+                    pending.commit(&Local, &mut f.budget),
+                    Err(Fault::Cancelled)
+                ));
+            }
+            assert_eq!(f.get(f.receiver, "lastIndex"), Value::Number(0.0));
+            let mut observer = Budget::new(&policy);
+            assert!(
+                f.heap
+                    .find(&Local, &mut observer, &units("indices"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
 }
