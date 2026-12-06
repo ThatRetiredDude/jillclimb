@@ -4,6 +4,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, StringMethod, WellKnownSymbol};
@@ -234,7 +236,7 @@ where
         } else {
             Action::without_hook(method, call)
         };
-    drive(host, budget, heap, method, call, action).await
+    pin!(drive(host, budget, heap, method, call, action)).await
 }
 
 pub async fn resume<H>(
@@ -257,7 +259,7 @@ where
     let action = match resume.after {
         After::Get(object, property) => property.received(heap, method, call, object, value)?,
         After::Convert(input, pending) => {
-            let step = primitive::resume(host, budget, heap, pending, Ok(value)).await?;
+            let step = pin!(primitive::resume(host, budget, heap, pending, Ok(value))).await?;
             input.converted(method, step)
         }
         After::Created(subject) => {
@@ -268,7 +270,7 @@ where
         }
         After::Called => return Ok(Some(CallStep::Complete(BuiltinStep::Return(value)))),
     };
-    drive(host, budget, heap, method, call, action).await
+    pin!(drive(host, budget, heap, method, call, action)).await
 }
 
 async fn drive<H>(
@@ -302,7 +304,7 @@ where
                 }
             }
             Action::Convert(input, value) => {
-                let step = primitive::begin(host, budget, heap, value, Hint::String).await?;
+                let step = pin!(primitive::begin(host, budget, heap, value, Hint::String)).await?;
                 input.converted(method, step)
             }
             Action::Text(Input::Flags(object), value) => {
@@ -318,7 +320,7 @@ where
                 }
             }
             Action::Text(input, value) => {
-                if let Some(text) = coerce::to_string(host, budget, heap, value).await? {
+                if let Some(text) = pin!(coerce::to_string(host, budget, heap, value)).await? {
                     if let Input::Pattern(subject) = input {
                         Action::Create(subject, Value::String(text))
                     } else if matches!(call.arg(0), Value::Undefined) {
