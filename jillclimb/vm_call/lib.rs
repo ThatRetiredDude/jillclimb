@@ -258,13 +258,29 @@ where
             invoke!(
                 output,
                 Resume::Promise,
-                promise_builtin::call(host, view.budget, self.heap, self.jobs, method, call, constructor_check(host, self.programs))
+                promise_builtin::call(
+                    host,
+                    view.budget,
+                    self.heap,
+                    self.jobs,
+                    method,
+                    call,
+                    constructor_check(host, self.programs)
+                )
             );
         } else if let ObjectKind::PromiseFunction(function) = kind {
             invoke!(
                 output,
                 Resume::Promise,
-                promise_builtin::invoke(host, view.budget, self.heap, self.jobs, function, call, constructor_check(host, self.programs))
+                promise_builtin::invoke(
+                    host,
+                    view.budget,
+                    self.heap,
+                    self.jobs,
+                    function,
+                    call,
+                    constructor_check(host, self.programs)
+                )
             );
         } else if let ObjectKind::Builtin(Builtin::Function(FunctionMethod::ToString)) = kind {
             let done = pin!(function_source::to_string(
@@ -379,7 +395,15 @@ where
             Resume::Promise(next) => invoke!(
                 output,
                 Resume::Promise,
-                promise_builtin::resume(host, view.budget, self.heap, self.jobs, next, result, constructor_check(host, self.programs))
+                promise_builtin::resume(
+                    host,
+                    view.budget,
+                    self.heap,
+                    self.jobs,
+                    next,
+                    result,
+                    constructor_check(host, self.programs)
+                )
             ),
             Resume::BigInt(next) => invoke!(
                 output,
