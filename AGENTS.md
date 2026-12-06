@@ -21,6 +21,12 @@
 - Prefer imperative control flow, nominal types, small interfaces and minimal
   visibility. Give related behavior to the type that owns it. Review for
   duplication, unnecessary abstractions and invalid representable states.
+- Use a small exhaustive error enum where a library owns distinct failures.
+  Forward existing errors through layers that add no failure modes. Match
+  variants explicitly and preserve typed causes through the embedding API.
+  Implement `Display` and `core::error::Error` where appropriate. Keep
+  diagnostics allocation-free and omit guest data. Expose underlying errors
+  through `source` without formatting untrusted payloads.
 
 ## Interpreter
 
@@ -36,6 +42,19 @@
   source, compilation options, script or module goal and bytecode version.
   Structural verification cannot prove that instructions implement a source.
   The embedder must control cache provenance.
+- Separate untrusted records and mutable builders from verified values.
+  Restrict construction of verified values to the code that proves their
+  invariants. Issue compact handles only for the operations they permit.
+  Distinguish branch destinations from patch sites. Tie each handle
+  or lease to its owner and valid lifetime, or reject stale and foreign use
+  before mutation. Recheck every changing host view. A typed handle grants
+  no exemption from metering, verification, cancellation or authority checks.
+- Distinguish invalid patch sites, operands and control flow, incompatible
+  images, malformed records, changing storage, refusal and exhausted limits.
+  Test the precise error, cleanup and publication of state at public entry
+  points. Pair compile-fail clients for prohibited operations with valid
+  integration tests. Measure type sizes and native stack use with different
+  concrete host errors before accepting an API change.
 - Stream caches through typed `CacheReader` records and require exact end
   of input. Preflight section sizes and quotas before decoding the body.
   Charge `ImportBytes` for 38 header bytes and the packed program size,
@@ -204,10 +223,8 @@
 - Use bounded explicit stacks. Eliminate recursion throughout the interpreter,
   including mutual calls, traversal and destruction.
 - Design for panic freedom. Allocate fallibly and reserve wrapping arithmetic
-  for specified modular behavior. Handle every failure mode explicitly with
-  granular error types. Implement `Display` and `core::error::Error`, preserve
-  error sources and distinguish guest exceptions, invalid input or state,
-  host failures and terminal resource exhaustion.
+  for specified modular behavior. Distinguish guest exceptions from invalid
+  input or state, host failures, cancellation and terminal exhaustion.
 - Support snapshots only between top-level evaluations. Preserve all guest
   state, including heap identity, closures, modules, pending jobs and remaining
   budgets. Let embedders choose the format. Validate restored state and
@@ -225,6 +242,17 @@
   reconstruct job links before exposing a restored realm. Structural
   verification does not prove a guest snapshot came from the recorded
   program. Authenticate the whole payload when provenance matters.
+- Version persisted schemas and semantics independently of host codecs.
+  Declare old representations, supported forward steps and fallible upgrades
+  beside the types that own them. Compose those steps iteratively for caches
+  and idle snapshots, including retained code. Reject unknown versions,
+  missing steps and incompatible data. Identify the schema and failing step.
+  Never interpret a missing field as a current record, recompile source as an
+  upgrade, grant a capability or trust a historical verification result.
+- Charge migration work and temporary storage under the active policy.
+  Preserve identity, linkage, pending jobs and spent budgets. Release all
+  reservations on refusal, cancellation or drop. Apply current validation to
+  the entire migrated program or realm before publishing it.
 
 ## Testing
 
@@ -243,3 +271,17 @@
 - Compare trusted probes with the pinned test-only engines. Use seeded
   simulations to reproduce inputs, host responses and scheduling. Minimize
   disagreements, consult the specification and add regression tests.
+- Maintain a schema history with real first-writer commits, changes, support
+  gaps and reproducible hashed fixtures. Exercise each adjacent upgrade and
+  every origin to current. Start each feature at its earliest supported
+  revision. Restore, execute, export and advance under both test codecs.
+  Compare fresh execution and include malformed and mixed-version inputs.
+- Run Bazel coverage separately from the ordinary checks at the same commit.
+  Use pinned Rust and matching LLVM tools. Link the profiler in test hosts,
+  preserve the core-only transition and lints, and collect separate profiles
+  for all binaries, subprocesses and shards. Audit the merge against every
+  first-party `no_std` interpreter library. Report unmapped and unexecuted
+  code, missed spans, exact line counts by library and in aggregate, and
+  region, function and branch counts where supported. Require
+  `covered * 100 > total * 99` over all executable lines. Use tests with
+  behavioral assertions. Never omit code or round a percentage to meet a goal.
