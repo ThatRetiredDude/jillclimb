@@ -194,3 +194,19 @@ impl fmt::Display for ErrorKind {
 }
 
 impl core::error::Error for ErrorKind {}
+
+/// Write a mapped continuation into the caller's result slot. Returning
+/// unit from the poll avoids a separate temporary for each dispatch arm.
+pub async fn wrap<R, T, E>(
+    step: impl Future<Output = Result<CallStep<R>, E>>,
+    convert: impl FnOnce(R) -> T,
+    output: &mut Result<CallStep<T>, E>,
+) where
+    R: Copy,
+    T: Copy,
+{
+    *output = match step.await {
+        Ok(step) => Ok(step.map_resume(convert)),
+        Err(error) => Err(error),
+    };
+}

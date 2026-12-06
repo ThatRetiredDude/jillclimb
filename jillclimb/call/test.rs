@@ -2,6 +2,10 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::future::{pending, ready};
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
 use call::{Arguments, BuiltinStep, Call, CallStep, Source, WorkStep};
 use value::{ObjectId, Value};
 
@@ -108,4 +112,26 @@ fn map_register_request() {
         step.map_resume(|()| panic!("unexpected continuation")),
         WorkStep::<()>::Run(CallStep::Complete(BuiltinStep::Throw(Value::Null)))
     ));
+}
+
+/// An unfinished operation does not overwrite the caller's slot.
+/// A host error propagates unchanged without mapping a continuation.
+#[test]
+fn wrap_result_slot() {
+    let mut context = Context::from_waker(Waker::noop());
+    let mut output = Err(12u16);
+    {
+        let future = call::wrap(pending(), Some::<u8>, &mut output);
+        assert_eq!(pin!(future).poll(&mut context), Poll::Pending);
+    }
+    assert!(matches!(output, Err(12)));
+    {
+        let future = call::wrap(
+            ready(Err(13)),
+            |()| panic!("unexpected guest return"),
+            &mut output,
+        );
+        assert_eq!(pin!(future).poll(&mut context), Poll::Ready(()));
+    }
+    assert!(matches!(output, Err(13)));
 }
