@@ -4,15 +4,16 @@
 
 use core::pin::pin;
 
+use access::Get;
 use bigint_store::BigIntHost;
 use binary::ElementType;
 use buffer_builtin::Failure;
 use buffers::BufferHost;
-use call::{Call, ErrorKind};
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, TypedArrayMethod};
 use length::Length;
-use policy::{Budget, Fault};
+use policy::{Budget, Fault, Resource};
 use property::Descriptor;
 use typed_create::{Creation, Source};
 use uint8_codec::{Alphabet, Decode, Decoded, Encode, LastChunk};
@@ -22,8 +23,7 @@ use view_access::Views;
 pub struct Plan(Operation);
 
 impl Plan {
-    /// Validate the brand and string before reading options, but obtain
-    /// the buffer bounds only after those property reads.
+    /// Single-step dispatch for callers without a guest callback stack.
     pub fn prepare<H>(
         state: &mut Views<'_, H>,
         method: TypedArrayMethod,
@@ -32,73 +32,19 @@ impl Plan {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        use TypedArrayMethod::{FromBase64, FromHex, SetFromBase64, SetFromHex, ToBase64, ToHex};
-        let (operation, options) =
-            if matches!(method, FromHex | FromBase64 | SetFromHex | SetFromBase64) {
-                let target = if matches!(method, SetFromHex | SetFromBase64) {
-                    Some(receiver(state.heap, call.receiver)?)
-                } else {
-                    None
-                };
-                let Value::String(string) = call.arg(0) else {
-                    return Err(Failure::Guest(ErrorKind::Type));
-                };
-                if matches!(method, FromHex | SetFromHex) {
-                    return Ok(Some(Self(Operation::Decode(target, string, Decode::Hex))));
-                }
-                (
-                    Operation::Decode(
-                        target,
-                        string,
-                        Decode::Base64(Alphabet::Standard, LastChunk::Loose),
-                    ),
-                    call.arg(1),
-                )
-            } else if matches!(method, ToHex | ToBase64) {
-                let target = receiver(state.heap, call.receiver)?;
-                if method == ToHex {
-                    return Ok(Some(Self(Operation::Encode(target, Encode::Hex))));
-                }
-                (
-                    Operation::Encode(
-                        target,
-                        Encode::Base64 {
-                            alphabet: Alphabet::Standard,
-                            omit_padding: false,
-                        },
-                    ),
-                    call.arg(0),
-                )
-            } else {
-                return Ok(None);
+        use TypedArrayMethod::{FromHex, SetFromHex, ToHex};
+        if handles(method) {
+            return match Action::prepare(state, method, call)? {
+                Action::Run(plan) => Ok(Some(plan)),
+                Action::Getter(..) => Err(Fault::Unsupported.into()),
             };
-        if matches!(options, Value::Undefined) {
-            return Ok(Some(Self(operation)));
         }
-        let Value::Object(options) = options else {
-            return Err(Failure::Guest(ErrorKind::Type));
-        };
-        // TODO(anp) resume option accessors through the guest frame stack.
-        let mut input = state.inputs();
-        let value = input.property(options, &b"alphabet".map(u16::from))?;
-        let alphabet = alphabet(input.heap, value)?;
-        let operation = match operation {
-            Operation::Decode(target, string, _) => {
-                let value = input.property(options, &b"lastChunkHandling".map(u16::from))?;
-                let codec = Decode::Base64(alphabet, last_chunk(input.heap, value)?);
-                Operation::Decode(target, string, codec)
-            }
-            Operation::Encode(target, _) => {
-                let value = input.property(options, &b"omitPadding".map(u16::from))?;
-                let omit_padding = coerce::to_boolean(input.heap, value)?;
-                Operation::Encode(
-                    target,
-                    Encode::Base64 {
-                        alphabet,
-                        omit_padding,
-                    },
-                )
-            }
+        if !matches!(method, FromHex | SetFromHex | ToHex) {
+            return Ok(None);
+        }
+        let operation = match Input::new(state.heap, method, call)? {
+            Input::Decode(target, string) => Operation::Decode(target, string, Decode::Hex),
+            Input::Encode(target) => Operation::Encode(target, Encode::Hex),
         };
         Ok(Some(Self(operation)))
     }
@@ -186,6 +132,211 @@ impl Plan {
 enum Operation {
     Decode(Option<ObjectId>, StringId, Decode),
     Encode(ObjectId, Encode),
+}
+
+/// Continuations retain IDs, never borrowed options, input or buffer bounds.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume {
+    input: Input,
+    options: ObjectId,
+    alphabet: Option<Alphabet>,
+}
+
+impl Resume {
+    fn advance<H>(
+        mut self,
+        state: &mut Views<'_, H>,
+        mut supplied: Option<Value>,
+    ) -> Result<Action, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        loop {
+            let value = if let Some(value) = supplied.take() {
+                value
+            } else {
+                let name: &[u16] = match (self.alphabet, self.input) {
+                    (None, _) => &b"alphabet".map(u16::from),
+                    (Some(_), Input::Decode(..)) => &b"lastChunkHandling".map(u16::from),
+                    (Some(_), Input::Encode(_)) => &b"omitPadding".map(u16::from),
+                };
+                match access::named(state.host, state.budget, state.heap, self.options, name)? {
+                    Get::Value(value) => value,
+                    Get::Getter(callee) => return Ok(Action::Getter(callee, self)),
+                }
+            };
+            if let Some(alphabet) = self.alphabet {
+                return Ok(Action::Run(self.input.base64(state.heap, alphabet, value)?));
+            }
+            self.alphabet = Some(alphabet(state.heap, value)?);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Decode(Option<ObjectId>, StringId),
+    Encode(ObjectId),
+}
+
+impl Input {
+    fn new<H>(
+        heap: &Heap<H>,
+        method: TypedArrayMethod,
+        call: Call<'_>,
+    ) -> Result<Self, Failure<H::Error>>
+    where
+        H: HeapHost,
+    {
+        use TypedArrayMethod::{SetFromBase64, SetFromHex, ToBase64, ToHex};
+        if call.new_target.is_some() {
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
+        if matches!(method, ToBase64 | ToHex) {
+            return Ok(Self::Encode(receiver(heap, call.receiver)?));
+        }
+        let target = if matches!(method, SetFromHex | SetFromBase64) {
+            Some(receiver(heap, call.receiver)?)
+        } else {
+            None
+        };
+        let Value::String(input) = call.arg(0) else {
+            return Err(Failure::Guest(ErrorKind::Type));
+        };
+        Ok(Self::Decode(target, input))
+    }
+
+    fn base64<H>(
+        self,
+        heap: &Heap<H>,
+        alphabet: Alphabet,
+        option: Value,
+    ) -> Result<Plan, Failure<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Ok(Plan(match self {
+            Self::Decode(target, string) => {
+                let codec = Decode::Base64(alphabet, last_chunk(heap, option)?);
+                Operation::Decode(target, string, codec)
+            }
+            Self::Encode(target) => {
+                let omit_padding = coerce::to_boolean(heap, option)?;
+                Operation::Encode(
+                    target,
+                    Encode::Base64 {
+                        alphabet,
+                        omit_padding,
+                    },
+                )
+            }
+        }))
+    }
+}
+
+enum Action {
+    Run(Plan),
+    Getter(ObjectId, Resume),
+}
+
+impl Action {
+    fn prepare<H>(
+        state: &mut Views<'_, H>,
+        method: TypedArrayMethod,
+        call: Call<'_>,
+    ) -> Result<Self, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let input = Input::new(state.heap, method, call)?;
+        let options = match input {
+            Input::Decode(..) => call.arg(1),
+            Input::Encode(_) => call.arg(0),
+        };
+        if matches!(options, Value::Undefined) {
+            return Ok(Self::Run(input.base64(
+                state.heap,
+                Alphabet::Standard,
+                Value::Undefined,
+            )?));
+        }
+        let Value::Object(options) = options else {
+            return Err(Failure::Guest(ErrorKind::Type));
+        };
+        Resume {
+            input,
+            options,
+            alphabet: None,
+        }
+        .advance(state, None)
+    }
+
+    async fn step<H>(
+        state: &mut Views<'_, H>,
+        action: Result<Self, Failure<H::Error>>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let outcome = match action {
+            Ok(Self::Getter(callee, resume)) => {
+                return Ok(CallStep::Call {
+                    callee,
+                    receiver: Value::Object(resume.options),
+                    args: Arguments::None,
+                    resume,
+                });
+            }
+            Ok(Self::Run(plan)) => pin!(plan.finish(state)).await,
+            Err(error) => Err(error),
+        };
+        Ok(CallStep::Complete(match outcome {
+            Ok(value) => BuiltinStep::Return(value),
+            Err(error) => error.completion()?,
+        }))
+    }
+}
+
+/// Only Base64 methods can invoke option accessors.
+pub const fn handles(method: TypedArrayMethod) -> bool {
+    use TypedArrayMethod::{FromBase64, SetFromBase64, ToBase64};
+    matches!(method, FromBase64 | SetFromBase64 | ToBase64)
+}
+
+/// Validate the brand and string before reading options. A getter can
+/// change the second option or resize the buffer before bounds validation.
+pub async fn begin<H>(
+    state: &mut Views<'_, H>,
+    method: TypedArrayMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    state.budget.charge(state.host, Resource::Fuel, 1)?;
+    if !handles(method) {
+        return Err(Fault::InvalidState);
+    }
+    let action = Action::prepare(state, method, call);
+    pin!(Action::step(state, action)).await
+}
+
+/// Continue after exactly one guest getter return or throw.
+pub async fn resume<H>(
+    state: &mut Views<'_, H>,
+    resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    state.budget.charge(state.host, Resource::Fuel, 1)?;
+    let value = match result {
+        Ok(value) => value,
+        Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
+    };
+    let action = resume.advance(state, Some(value));
+    pin!(Action::step(state, action)).await
 }
 
 fn receiver<H>(heap: &Heap<H>, value: Value) -> Result<ObjectId, Failure<H::Error>>

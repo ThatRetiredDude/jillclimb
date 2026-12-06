@@ -11,12 +11,13 @@ use std::task::{Context, Poll, Waker};
 use bigint_store::{BigIntHost, BigInts};
 use bootstrap::initialize;
 use buffers::{BufferHost, BufferSlot, Buffers};
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{HeapHost, HeapSlot, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, TypedArrayMethod as Method};
 use policy::{Budget, Fault, Host, Policy, Resource};
 use property::{Descriptor, Kind};
+use uint8_builtin::Resume;
 use value::{ObjectId, PropertyKey, Value};
 use view_access::Views;
 
@@ -332,5 +333,175 @@ fn storage_interruptions() {
                 }
             });
         }
+    }
+}
+
+fn getter(v: &mut Views<'_, TestHost>, owner: ObjectId, name: &str, callee: ObjectId) {
+    let key = PropertyKey::String(v.heap.intern_str(v.host, v.budget, name).unwrap());
+    let desc = Descriptor {
+        configurable: true,
+        enumerable: true,
+        kind: Kind::Accessor {
+            get: Some(callee),
+            set: None,
+        },
+    };
+    assert!(
+        v.heap
+            .define(v.host, v.budget, owner, key, desc.into())
+            .unwrap()
+    );
+}
+
+fn begin(
+    v: &mut Views<'_, TestHost>,
+    method: Method,
+    receiver: Value,
+    args: &[Value],
+) -> CallStep<Resume> {
+    ready(uint8_builtin::begin(
+        v,
+        method,
+        Call {
+            receiver,
+            args,
+            new_target: None,
+        },
+    ))
+    .unwrap()
+}
+
+fn called(step: CallStep<Resume>, expected: ObjectId, options: Value) -> Resume {
+    let CallStep::Call {
+        callee,
+        receiver,
+        args: Arguments::None,
+        resume,
+    } = step
+    else {
+        panic!("{step:?}")
+    };
+    assert_eq!(callee, expected);
+    assert_eq!(receiver, options);
+    resume
+}
+
+fn completed(step: CallStep<Resume>) -> BuiltinStep {
+    let CallStep::Complete(outcome) = step else {
+        panic!("{step:?}")
+    };
+    outcome
+}
+
+/// The inherited alphabet getter receives the original options object.
+/// Its side effects can install the next getter and alter the source bytes.
+#[test]
+fn encode_getters() {
+    realm(&Policy::default(), |v| {
+        let source = text(v, "00");
+        let target = object(call(v, Method::FromHex, Value::Undefined, &[source]));
+        let first = v.heap.intrinsic(Intrinsic::String).unwrap();
+        let second = v.heap.intrinsic(Intrinsic::Number).unwrap();
+        let Value::Object(proto) = options(v, &[]) else {
+            panic!()
+        };
+        getter(v, proto, "alphabet", first);
+        let options = v
+            .heap
+            .create_object(v.host, v.budget, ObjectKind::Ordinary, Some(proto))
+            .unwrap();
+        let args = [Value::Object(options)];
+        assert_eq!(
+            completed(begin(v, Method::ToBase64, Value::Null, &args)),
+            TYPE
+        );
+        let initial = begin(v, Method::ToBase64, Value::Object(target), &args);
+        let resume = called(initial, first, Value::Object(options));
+        getter(v, options, "omitPadding", second);
+        let alphabet = text(v, "base64url");
+        let step = ready(uint8_builtin::resume(v, resume, Ok(alphabet))).unwrap();
+        let resume = called(step, second, Value::Object(options));
+        let backing = v.indexed(target).unwrap().backing.id;
+        v.buffers.get_mut(backing).unwrap().1[0] = 0xff;
+        let step = ready(uint8_builtin::resume(v, resume, Ok(Value::Object(options)))).unwrap();
+        assert_eq!(completed(step), BuiltinStep::Return(text(v, "_w")));
+    });
+}
+
+/// A rejected alphabet skips the second getter. A guest throw propagates
+/// intact. Buffer validation happens only after the final getter returns.
+#[test]
+fn decode_getters() {
+    realm(&Policy::default(), |v| {
+        let source = text(v, "00");
+        let target = object(call(v, Method::FromHex, Value::Undefined, &[source]));
+        let receiver = Value::Object(target);
+        let first = v.heap.intrinsic(Intrinsic::String).unwrap();
+        let second = v.heap.intrinsic(Intrinsic::Number).unwrap();
+        let opts = options(v, &[]);
+        let Value::Object(id) = opts else { panic!() };
+        getter(v, id, "alphabet", first);
+        getter(v, id, "lastChunkHandling", second);
+        let input = text(v, "Zh==");
+        let args = [input, opts];
+        assert_eq!(
+            completed(begin(v, Method::FromBase64, receiver, &[Value::Null, opts])),
+            TYPE
+        );
+        let initial = begin(v, Method::FromBase64, receiver, &args);
+        let resume = called(initial, first, opts);
+        let step = ready(uint8_builtin::resume(v, resume, Ok(Value::Null))).unwrap();
+        assert_eq!(completed(step), TYPE);
+
+        let initial = begin(v, Method::SetFromBase64, receiver, &args);
+        let resume = called(initial, first, opts);
+        let step = ready(uint8_builtin::resume(v, resume, Ok(Value::Undefined))).unwrap();
+        let resume = called(step, second, opts);
+        let backing = v.indexed(target).unwrap().backing.id;
+        v.buffers.detach(v.host, v.budget, backing).unwrap();
+        let step = ready(uint8_builtin::resume(v, resume, Err(receiver))).unwrap();
+        assert_eq!(completed(step), BuiltinStep::Throw(receiver));
+
+        let strict = text(v, "strict");
+        for (method, expected) in [(Method::SetFromBase64, TYPE), (Method::FromBase64, SYNTAX)] {
+            let initial = begin(v, method, receiver, &args);
+            let resume = called(initial, first, opts);
+            let step = ready(uint8_builtin::resume(v, resume, Ok(Value::Undefined))).unwrap();
+            let resume = called(step, second, opts);
+            let step = ready(uint8_builtin::resume(v, resume, Ok(strict))).unwrap();
+            assert_eq!(completed(step), expected);
+        }
+    });
+}
+
+/// Resuming a suspended codec cannot bypass cancellation under either preset.
+#[test]
+fn cancelled_getter() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        realm(&policy, |v| {
+            let source = text(v, "88");
+            let target = object(call(v, Method::FromHex, Value::Undefined, &[source]));
+            let backing = v.indexed(target).unwrap().backing.id;
+            let callee = v.heap.intrinsic(Intrinsic::Number).unwrap();
+            let opts = options(v, &[]);
+            let Value::Object(id) = opts else { panic!() };
+            getter(v, id, "lastChunkHandling", callee);
+            let input = text(v, "AA");
+            let step = begin(
+                v,
+                Method::SetFromBase64,
+                Value::Object(target),
+                &[input, opts],
+            );
+            let resume = called(step, callee, opts);
+            let slots = v.heap.slot_count().unwrap();
+            v.host.cancelled.set(true);
+            assert!(matches!(
+                ready(uint8_builtin::resume(v, resume, Ok(Value::Undefined))),
+                Err(Fault::Cancelled)
+            ));
+            assert_eq!(v.heap.slot_count().unwrap(), slots);
+            assert_eq!(v.buffers.get(backing).unwrap().1, [0x88]);
+        });
     }
 }
