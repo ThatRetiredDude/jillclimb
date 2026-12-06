@@ -301,3 +301,32 @@ fn cancel_while_suspended() {
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
+
+/// Count both buffers during growth. An exact three-slot replacement
+/// must work at a peak limit of five slots even if doubling would fail.
+#[test]
+fn exact_capacity_at_peak_memory_boundary() {
+    let host = Store::default();
+    for (allowed, count) in [(0, 0), (3, 2), (5, 3)] {
+        let mut policy = Policy::permissive();
+        policy.set(
+            Resource::MemoryBytes,
+            Limit::Finite(allowed * size_of::<JobSlot>()),
+        );
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let (mut p, _) = Promise::new(ObjectId::new(0));
+        for i in 0..count {
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            jobs.then(&host, &mut budget, &mut p, handlers(i)).unwrap();
+        }
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            usize::try_from(count).unwrap() * size_of::<JobSlot>()
+        );
+        assert!(matches!(
+            reserve(&mut jobs, &host, &mut budget),
+            Err(Fault::Exhausted(Resource::MemoryBytes))
+        ));
+    }
+}

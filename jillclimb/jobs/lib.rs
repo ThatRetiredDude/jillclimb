@@ -48,10 +48,8 @@ impl<H: JobHost> Jobs<H> {
         }
         let old = self.slots.as_ref().map_or(0, |s| s.as_ref().len());
         let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
-        if old >= bound {
-            return Err(Fault::Overflow);
-        }
-        let count = old.checked_mul(2).ok_or(Fault::Overflow)?.clamp(1, bound);
+        let required = old.checked_add(1).ok_or(Fault::Overflow)?;
+        let count = budget.growth::<JobSlot, H::Error>(old, required, bound)?;
         let old_bytes = old
             .checked_mul(size_of::<JobSlot>())
             .ok_or(Fault::Overflow)?;
