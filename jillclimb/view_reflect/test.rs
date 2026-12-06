@@ -86,3 +86,14 @@ fn prevent_extensions() {
         "var a=new Uint8Array(0); var v={toString:function(){throw 1;}}; Reflect.preventExtensions(a,v) && Object.preventExtensions(a,v)===a",
     ]);
 }
+
+/// Indexed names precede ordinary names, including hidden properties.
+/// Symbols come last. Reading the key list must not invoke accessors.
+#[test]
+fn ordered_keys() {
+    cases(&[
+        "var a=new Int8Array(12),s=Symbol('x');a[s]=0; a['01']=3; Object.defineProperty(a,'hidden',{get:function(){throw 5;}});a[-1]=9; var k=Reflect.ownKeys(a); k.length===15 && k[0]==='0' && k[11]==='11' && k[12]==='01' && k[13]==='hidden' && k[14]===s",
+        "var b=new ArrayBuffer(1,{ maxByteLength: 4 }), a=new Uint8Array(b); a.x=5; var k=Reflect.ownKeys(a); b.resize(3); var m=Reflect.ownKeys(a); b.transfer(); var n=Reflect.ownKeys(a); k.length===2 && k[1]==='x' && m.length===4 && m[2]==='2' && n.length===1 && n[0]==='x'",
+        "var b=new ArrayBuffer(4,{ maxByteLength: 4 }), a=new Int16Array(b,0,2);b.resize(2); var x=Reflect.ownKeys(a);b.resize(4);var y=Reflect.ownKeys(a);x.length===0 && y.length===2 && y[1]==='1'",
+    ]);
+}

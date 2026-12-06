@@ -57,6 +57,38 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         })
     }
 
+    /// Collect indexed, named, and symbol property keys in one batch.
+    /// Values and accessors remain unevaluated during this operation.
+    pub async fn keys(&mut self, object: ObjectId) -> Result<ObjectId, Fault<H::Error>> {
+        let host = self.host;
+        let shape = self.indexed(object)?.backing.shape;
+        let (mut keys, count) = self.heap.typed_keys(host, self.budget, object, shape)?;
+        // Each virtual name is also its result position's name. Leave
+        // room for the last spelling while the interner checks for reuse.
+        let (slots, units) = array_like::list_capacity(count).ok_or(Fault::Overflow)?;
+        let units = units.checked_add(10).ok_or(Fault::Overflow)?;
+        let length = u32::try_from(count).map_err(|_| Fault::Overflow)?;
+        pin!(self.heap.reserve(host, self.budget, slots, units)).await?;
+        let mut batch = self.heap.batch();
+        let result = array_like::array_from_list(host, self.budget, &mut batch, &[])?;
+        for index in 0..length {
+            let key = keys
+                .next(host, self.budget, &mut batch)?
+                .ok_or(Fault::InvalidState)?;
+            array_like::create_index(
+                host,
+                self.budget,
+                &mut batch,
+                result,
+                index,
+                key_list::as_value(key),
+            )?;
+        }
+        self.budget.check(host)?;
+        batch.commit();
+        Ok(result)
+    }
+
     /// Numeric [[Delete]] returns the inverse of this result.
     pub fn has(&mut self, object: ObjectId, index: Index) -> Result<bool, Fault<H::Error>> {
         self.budget.charge(self.host, Resource::Fuel, 1)?;

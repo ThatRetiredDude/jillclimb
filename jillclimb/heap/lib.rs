@@ -1773,6 +1773,42 @@ impl<H: HeapHost> Heap<H> {
         id: ObjectId,
     ) -> Result<usize, Fault<H::Error>> {
         let keys = self.own_keys(host, budget, id)?;
+        self.key_count(host, budget, keys)
+    }
+
+    /// Supply a fresh backing shape. Typed integer indices precede
+    /// ordinary names and symbols and have no own length property.
+    pub fn typed_keys(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        shape: typed_array::Buffer,
+    ) -> Result<(OwnKeys, usize), Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let object = self.object(id)?;
+        let ObjectKind::TypedArray { view, .. } = object.kind else {
+            return Err(Fault::InvalidState);
+        };
+        let keys = OwnKeys {
+            id,
+            exports: None,
+            head: object.last,
+            after: None,
+            virtual_length: false,
+            unit: 0,
+            units: encode(view.length(shape))?,
+        };
+        Ok((keys, self.key_count(host, budget, keys)?))
+    }
+
+    fn key_count(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        keys: OwnKeys,
+    ) -> Result<usize, Fault<H::Error>> {
+        let id = keys.id;
         let mut count = offset(keys.units)?
             .checked_add(usize::from(keys.virtual_length))
             .ok_or(Fault::Overflow)?;

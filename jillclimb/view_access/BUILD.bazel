@@ -19,9 +19,11 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = _DEPS + [
+        "//jillclimb/array_like",
         "//jillclimb/bigint_builtin",
         "//jillclimb/coerce",
         "//jillclimb/descriptor_value",
+        "//jillclimb/key_list",
     ],
 )
 

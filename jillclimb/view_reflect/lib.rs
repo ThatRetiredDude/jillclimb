@@ -64,7 +64,8 @@ impl Target {
         };
         let value = match method {
             Method::Reflect(
-                R::PreventExtensions
+                R::OwnKeys
+                | R::PreventExtensions
                 | R::Has
                 | R::Get
                 | R::Set
@@ -121,6 +122,10 @@ impl Target {
                 shape,
             )?;
             return Ok(self.mutation(success));
+        }
+        if matches!(self.method, Method::Reflect(R::OwnKeys)) {
+            let keys = pin!(views.keys(self.object)).await?;
+            return Ok(Complete(Return(Value::Object(keys))));
         }
         let key = call.arg(self.key_arg());
         let step = pin!(primitive::begin(
