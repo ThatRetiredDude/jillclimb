@@ -1112,6 +1112,114 @@ impl Growth {
     }
 }
 
+/// ECMA-262 integrity levels for own properties.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Integrity {
+    Sealed,
+    Frozen,
+}
+
+impl<H: HeapHost> Heap<H> {
+    /// Test all own properties, including non-enumerable properties and symbols.
+    /// String indices and their length already satisfy both integrity levels.
+    pub fn test_integrity(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        level: Integrity,
+    ) -> Result<bool, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let object = self.object(id)?;
+        let frozen = level == Integrity::Frozen;
+        if object.extensible
+            || frozen && matches!(object.kind, ObjectKind::Array { writable: true, .. })
+        {
+            return Ok(false);
+        }
+        let mut next = object.last;
+        while let Some(index) = next {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let Entry::Property(property) = self.slot(index)? else {
+                return Err(Fault::InvalidState);
+            };
+            next = property.previous_for(id, index)?;
+            if let Some(d) = property.descriptor
+                && (d.configurable || frozen && matches!(d.kind, Kind::Data { writable: true, .. }))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Seal or freeze ordinary own properties without invoking accessors.
+    /// Check and charge the entire update before modifying the first property.
+    pub fn set_integrity(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        level: Integrity,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let start = offset(id.index())?;
+        self.writable(start)?;
+        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = slots.get_mut(..self.cursor.slots).ok_or(Fault::Capacity)?;
+        let Entry::Object(mut object) = slots.get(start).ok_or(Fault::InvalidState)?.0 else {
+            return Err(Fault::InvalidState);
+        };
+        let mut next = object.last;
+        while let Some(index) = next {
+            budget.charge(host, Resource::Fuel, 2)?;
+            let Entry::Property(property) = slots.get(offset(index)?).ok_or(Fault::InvalidState)?.0
+            else {
+                return Err(Fault::InvalidState);
+            };
+            next = property.previous_for(id, index)?;
+        }
+        budget.check(host)?;
+        // Commit in the same storage view. No links or slot kinds change
+        // during this pass, and no host calls occur after the first write.
+        let frozen = level == Integrity::Frozen;
+        let mut next = object.last;
+        while let Some(index) = next {
+            let Entry::Property(property) =
+                &mut slots.get_mut(offset(index)?).ok_or(Fault::InvalidState)?.0
+            else {
+                return Err(Fault::InvalidState);
+            };
+            if let Some(descriptor) = &mut property.descriptor {
+                descriptor.configurable = false;
+                if frozen && let Kind::Data { writable, .. } = &mut descriptor.kind {
+                    *writable = false;
+                }
+            }
+            next = property.previous;
+        }
+        object.extensible = false;
+        if frozen && let ObjectKind::Array { writable, .. } = &mut object.kind {
+            *writable = false;
+        }
+        slots.get_mut(start).ok_or(Fault::InvalidState)?.0 = Entry::Object(object);
+        Ok(())
+    }
+}
+
+impl Property {
+    /// All records follow their owner in storage and point strictly backward.
+    fn previous_for<E>(&self, owner: ObjectId, index: u32) -> Result<Option<u32>, Fault<E>> {
+        if self.owner != owner
+            || index <= owner.index()
+            || self.previous.is_some_and(|p| p >= index)
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(self.previous)
+    }
+}
+
 /// Meter and copy a bounded prefix into pre-reserved, unpublished storage.
 pub fn copy<H, T>(
     host: &H,
