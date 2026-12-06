@@ -1,0 +1,52 @@
+load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+)
+
+genrule(
+    name = "tables",
+    srcs = [
+        "@cldr//:common/uca/allkeys_CLDR.txt",
+        "@ucd_unicode_data//file",
+    ],
+    outs = [
+        "elements.bin",
+        "nodes.bin",
+    ],
+    cmd = "$(location :generate) $(location @cldr//:common/uca/allkeys_CLDR.txt) $(location @ucd_unicode_data//file) $(@D)",
+    tools = [":generate"],
+)
+
+interpreter_library(
+    name = "collation",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/collator_style",
+        "//jillclimb/normalize",
+        "//jillclimb/policy",
+        "//jillclimb/utf16",
+    ],
+)
+
+host_test(
+    name = "collation_test",
+    src = "test.rs",
+    data = [
+        "@cldr//:common/uca/CollationTest_CLDR_NON_IGNORABLE.txt",
+        "@cldr//:common/uca/CollationTest_CLDR_SHIFTED.txt",
+    ],
+    env = {
+        "NON_IGNORABLE": "$(rootpath @cldr//:common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)",
+        "SHIFTED": "$(rootpath @cldr//:common/uca/CollationTest_CLDR_SHIFTED.txt)",
+    },
+    deps = [
+        ":collation",
+        "//jillclimb/collator_style",
+        "//jillclimb/policy",
+        "//jillclimb/utf16",
+    ],
+)

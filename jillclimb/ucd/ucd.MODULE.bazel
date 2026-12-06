@@ -127,6 +127,9 @@ exports_files([
     "common/supplemental/likelySubtags.xml",
     "common/supplemental/supplementalData.xml",
     "common/supplemental/supplementalMetadata.xml",
+    "common/uca/CollationTest_CLDR_NON_IGNORABLE.txt",
+    "common/uca/CollationTest_CLDR_SHIFTED.txt",
+    "common/uca/allkeys_CLDR.txt",
 ])
 filegroup(
     name = "bcp47",

@@ -241,7 +241,8 @@ impl Iterator for Expansion {
     }
 }
 
-fn combining_class(point: u32) -> u8 {
+/// Canonical combining class, also needed for UTS #10 discontiguous matches.
+pub fn combining_class(point: u32) -> u8 {
     let index = CLASSES.binary_search_by_key(&point, |&[low, mid, high, top, _]| {
         u32::from_le_bytes([low, mid, high, top])
     });
