@@ -2372,6 +2372,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Error
             | ObjectKind::Builtin(_)
             | ObjectKind::HostFunction(None)
+            | ObjectKind::HtmlDda(None)
             | ObjectKind::Number(_)
             | ObjectKind::Boolean(_)
             | ObjectKind::Temporal(_)
@@ -2499,6 +2500,7 @@ impl<H: HeapHost> Heap<H> {
                 self.string(text)?;
             }
             ObjectKind::HostFunction(Some(_))
+            | ObjectKind::HtmlDda(Some(_))
             | ObjectKind::Generator(_)
             | ObjectKind::Arguments { .. }
             | ObjectKind::Collection(_)

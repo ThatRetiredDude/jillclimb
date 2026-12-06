@@ -93,6 +93,10 @@
   the callback after admission. Keep clock and randomness disabled unless
   the executing host supplies them. The embedder must wake suspended tasks
   on cancellation. Check cancellation before publishing staged changes.
+- Reserve `HostBinding::HtmlDda` for embedders modeling a web host's
+  Annex B `[[IsHTMLDDA]]` callable. Ordinary realms have no such object.
+  Preserve the internal slot on restore and require a fresh service grant
+  before invoking it.
 - Install host functions only with explicit embedder grants. Service IDs
   belong to the executing runtime and must never appear in bytecode or
   snapshot payloads. Restore host functions unbound. Bind or revoke them

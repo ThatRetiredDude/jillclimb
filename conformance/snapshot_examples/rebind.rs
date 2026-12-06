@@ -121,3 +121,56 @@ fn rebind_saved_callbacks() {
         }
     }
 }
+
+/// Both encodings preserve the web object's internal slot and aliases,
+/// while dropping the right to invoke its host service.
+#[test]
+fn rebind_web_callable() {
+    let policy = Policy::default();
+    let compile_script =
+        |text: &str| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+    let init = compile_script("let alias = legacy;");
+    let shape = compile_script(
+        "!alias && alias === legacy && alias !== undefined && alias == null && typeof alias === 'undefined'",
+    );
+    let call = compile_script("alias(4)");
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let host = Recorder {
+            service: ExtensionId::new(3),
+            digits: Cell::new(0.0),
+        };
+        let original = Realm::new(&host, &policy);
+        let binding = HostBinding::HtmlDda {
+            service: host.service,
+        };
+        let id = run(original.install(None, "legacy", binding)).unwrap();
+        run(original.execute(&init)).unwrap();
+        let mut saved = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut saved).unwrap();
+        let restore = || {
+            run(Realm::restore(
+                &host,
+                &policy,
+                &checkpoint,
+                &mut saved.input(),
+            ))
+            .unwrap()
+        };
+        let denied = restore();
+        assert_eq!(run(denied.execute(&shape)).unwrap(), Value::Boolean(true));
+        assert!(matches!(
+            run(denied.execute(&call)),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::Extension
+            )))
+        ));
+        assert_eq!(host.digits.get(), 0.0);
+        let resumed = restore();
+        resumed.bind_function(id, Some(host.service)).unwrap();
+        for realm in [&original, &resumed] {
+            assert_eq!(run(realm.execute(&shape)).unwrap(), Value::Boolean(true));
+            assert_eq!(run(realm.execute(&call)).unwrap(), Value::Number(5.0));
+        }
+        assert_eq!(host.digits.get(), 44.0);
+    }
+}

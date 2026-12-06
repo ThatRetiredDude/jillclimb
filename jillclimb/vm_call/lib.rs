@@ -514,7 +514,7 @@ where
             ))
             .await?;
             output = Ok(CallStep::Complete(done));
-        } else if let ObjectKind::HostFunction(service) = kind {
+        } else if let ObjectKind::HostFunction(service) | ObjectKind::HtmlDda(service) = kind {
             let response = pin!(extension::invoke(
                 host,
                 view.budget,

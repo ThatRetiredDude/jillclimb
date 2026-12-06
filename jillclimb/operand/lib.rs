@@ -98,7 +98,7 @@ where
     H: HeapHost + BigIntHost,
 {
     budget.check(host)?;
-    if let Some(result) = operators::direct_equality(op, left, right) {
+    if let Some(result) = expressions::direct_equality(heap, op, left, right)? {
         return Ok(CallStep::Complete(BuiltinStep::Return(Value::Boolean(
             result,
         ))));

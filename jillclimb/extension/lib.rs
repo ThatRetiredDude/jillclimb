@@ -36,6 +36,8 @@ pub trait ExtensionHost: HeapHost + BigIntHost {
 pub enum HostBinding {
     /// A non-constructible method with this name and length.
     Function { arity: u32, service: ExtensionId },
+    /// Opt in to a web host callable with the Annex B `[[IsHTMLDDA]]` slot.
+    HtmlDda { service: ExtensionId },
     /// A new ordinary object with the original Object prototype.
     Object,
     /// A reference to the actual global object of this realm.
@@ -110,7 +112,7 @@ where
     let (slots, units) = match binding {
         // Name, function, "name" and "length", two descriptors and the binding.
         HostBinding::Function { .. } => (7, name.len().checked_add(10).ok_or(Fault::Overflow)?),
-        HostBinding::Object => (3, name.len()),
+        HostBinding::Object | HostBinding::HtmlDda { .. } => (3, name.len()),
         HostBinding::Global => (2, name.len()),
     };
     heap.reserve(host, budget, slots, units).await?;
@@ -125,6 +127,15 @@ where
         HostBinding::Object => {
             let proto = batch.intrinsic(Intrinsic::ObjectPrototype)?;
             batch.create_object(host, budget, ObjectKind::Ordinary, Some(proto))?
+        }
+        HostBinding::HtmlDda { service } => {
+            let proto = batch.intrinsic(Intrinsic::ObjectPrototype)?;
+            batch.create_object(
+                host,
+                budget,
+                ObjectKind::HtmlDda(Some(service)),
+                Some(proto),
+            )?
         }
         HostBinding::Function { arity, service } => {
             let proto = batch.intrinsic(Intrinsic::FunctionPrototype)?;
@@ -179,11 +190,12 @@ where
     H: HeapHost,
 {
     budget.check(host)?;
-    if !matches!(heap.kind(id)?, ObjectKind::HostFunction(_)) {
+    let mut kind = heap.kind(id)?;
+    let (ObjectKind::HostFunction(grant) | ObjectKind::HtmlDda(grant)) = &mut kind else {
         return Err(Fault::InvalidState);
-    }
-    heap.batch()
-        .commit_kind(host, budget, id, ObjectKind::HostFunction(service))
+    };
+    *grant = service;
+    heap.batch().commit_kind(host, budget, id, kind)
 }
 
 /// Invoke the service read from the callee's live internal slot.

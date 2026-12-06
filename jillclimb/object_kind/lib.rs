@@ -23,6 +23,8 @@ pub enum ObjectKind {
     /// The embedder grants a service to this object in one runtime.
     /// Snapshots always restore it without a binding.
     HostFunction(Option<ExtensionId>),
+    /// Host callable with the optional Annex B `[[IsHTMLDDA]]` internal slot.
+    HtmlDda(Option<ExtensionId>),
     ArrayIterator {
         array: Option<ObjectId>,
         index: usize,
@@ -109,11 +111,18 @@ impl ObjectKind {
             self,
             Self::Builtin(_)
                 | Self::HostFunction(_)
+                | Self::HtmlDda(_)
                 | Self::FormatFunction(_)
                 | Self::Function { .. }
                 | Self::BoundFunction { .. }
                 | Self::PromiseFunction(_)
         )
+    }
+
+    /// Only the object itself can have this slot. Neither a prototype
+    /// chain nor the target of a proxy confers it.
+    pub const fn is_html_dda(self) -> bool {
+        matches!(self, Self::HtmlDda(_))
     }
 }
 

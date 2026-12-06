@@ -35,8 +35,17 @@ where
                 Value::String(_) => b"string",
                 Value::BigInt(_) => b"bigint",
                 Value::Symbol(_) => b"symbol",
-                Value::Object(id) if heap.kind(id)?.is_callable() => b"function",
-                Value::Object(_) | Value::Null => b"object",
+                Value::Object(id) => {
+                    let kind = heap.kind(id)?;
+                    if kind.is_html_dda() {
+                        b"undefined"
+                    } else if kind.is_callable() {
+                        b"function"
+                    } else {
+                        b"object"
+                    }
+                }
+                Value::Null => b"object",
             };
             Value::String(pin!(ascii_string(host, budget, heap, name)).await?)
         }
@@ -82,7 +91,7 @@ where
         }
         return has_property(host, budget, heap, object, left);
     }
-    if let Some(result) = operators::direct_equality(op, left, right) {
+    if let Some(result) = direct_equality(heap, op, left, right)? {
         return Ok(BuiltinStep::Return(Value::Boolean(result)));
     }
     let loose = matches!(op, BinaryOp::Equal | BinaryOp::NotEqual);
@@ -122,6 +131,27 @@ where
     let right = to_number(host, budget, heap, right)?.ok_or(Fault::InvalidState)?;
     let result = operators::binary(op, Value::Number(left), Value::Number(right))?;
     Ok(BuiltinStep::Return(result))
+}
+
+/// Annex B `IsLooselyEqual` compares a web host object directly to null
+/// and undefined. It must never request `ToPrimitive` for this pair.
+pub fn direct_equality<H>(
+    heap: &Heap<H>,
+    op: BinaryOp,
+    left: Value,
+    right: Value,
+) -> Result<Option<bool>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if matches!(op, BinaryOp::Equal | BinaryOp::NotEqual)
+        && let (Value::Object(id), Value::Undefined | Value::Null)
+        | (Value::Undefined | Value::Null, Value::Object(id)) = (left, right)
+    {
+        let equal = heap.kind(id)?.is_html_dda();
+        return Ok(Some(equal == (op == BinaryOp::Equal)));
+    }
+    Ok(operators::direct_equality(op, left, right))
 }
 
 /// Membership tests observe inherited and virtual properties without

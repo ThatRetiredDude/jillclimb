@@ -187,6 +187,47 @@ fn execute_across_services() {
     }
 }
 
+/// Annex B changes only truthiness, loose nullish equality and typeof.
+/// Calling the object still requires a grant, even through a bound function.
+#[test]
+fn web_callable() {
+    let source = "
+        let alias = legacy;
+        if (alias || Boolean(alias) || typeof alias !== 'undefined') throw 1;
+        if (alias != null || undefined != alias || !(alias == undefined) || !(null == alias)) throw 2;
+        if (alias === undefined || alias === null || alias !== legacy || (alias ?? 5) !== alias) throw 3;
+        if (alias?.(4) !== 4) throw 4;
+        let derived = {__proto__: alias};
+        if (!derived || derived == null || typeof derived !== 'object') throw 5;
+        let bound = Function.prototype.bind.call(alias, null, 7);
+        if (!bound || bound == null || typeof bound !== 'function') throw 6;
+        bound();";
+    let host = Services::default();
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&host, &policy);
+    let binding = HostBinding::HtmlDda {
+        service: ExtensionId::new(1),
+    };
+    let id = run(realm.install(None, "legacy", binding)).unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
+    realm.bind_function(id, None).unwrap();
+    let call = run(compile(
+        &Local,
+        "bound()",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    assert!(matches!(
+        run(realm.execute(&call)),
+        Err(ExecutionError::Fault(Fault::MissingCapability(
+            Capability::Extension
+        )))
+    ));
+    assert_eq!(host.requests.get(), 2);
+}
+
 /// During suspension no reentrant operation may access the realm. A
 /// resumed call runs once. Cancelling or dropping it retires guest state.
 #[test]

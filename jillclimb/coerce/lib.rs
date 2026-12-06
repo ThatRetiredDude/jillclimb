@@ -210,7 +210,8 @@ where
         Value::Number(number) => !number.is_nan() && number != 0.0,
         Value::String(id) => !heap.string(id)?.is_empty(),
         Value::BigInt(id) => id != BigIntId::new(0),
-        Value::Object(_) | Value::Symbol(_) => true,
+        Value::Object(id) => !heap.kind(id)?.is_html_dda(),
+        Value::Symbol(_) => true,
     })
 }
 
