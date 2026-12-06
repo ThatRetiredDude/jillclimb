@@ -219,6 +219,19 @@ impl<B: AsRef<[u8]>> Program<B> {
         )
     }
 
+    /// Canonical nonnegative magnitude, least-significant limb first.
+    pub fn limbs(&self, limbs: Limbs) -> Option<impl ExactSizeIterator<Item = u32> + Clone + '_> {
+        let bytes = self.buffer.as_ref().get(self.image.limbs(limbs)?)?;
+        Some(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes),
+        )
+    }
+
     pub fn constant(&self, id: ConstantId) -> Option<Constant> {
         let slot = self.image.constant(id)?;
         Constant::decode(self.buffer.as_ref().get(slot)?)
@@ -322,6 +335,9 @@ instructions! {
     34 => DeleteProperty { dst: Register, object: Register, key: Register; strict: bool },
     35 => DeleteName { dst: Register, name: ConstantId },
     36 => ToString { dst: Register, src: Register },
+    37 => ForInStart { dst: Register, object: Register },
+    38 => ForInNext { dst: Register, enumerator: Register },
+    39 => DefineMethod { object: Register, key: Register, function: FunctionId; kind: MethodKind },
 }
 
 trait Selector: Sized {
@@ -343,7 +359,9 @@ impl Selector for bool {
     }
 }
 
-operators!(Declaration { Var = 0, Let = 1, Const = 2, FunctionName = 3 });
+operators!(Declaration {
+    Var = 0, Let = 1, Const = 2, FunctionName = 3, BodyVarCopy = 4, BodyVarShared = 5,
+});
 operators!(UnaryOp {
     Plus = 0, Minus = 1, Not = 2, BitNot = 3, Void = 4, Typeof = 5,
     ToNumeric = 6, Increment = 7, Decrement = 8,
@@ -446,12 +464,52 @@ impl Function {
 operators!(FunctionKind {
     Normal = 0, Method = 1, Arrow = 2, Async = 3, AsyncMethod = 4,
     AsyncArrow = 5, Generator = 6, GeneratorMethod = 7, AsyncGenerator = 8,
-    AsyncGeneratorMethod = 9,
+    AsyncGeneratorMethod = 9, Class = 10,
 });
+
+operators!(MethodKind {
+    ObjectMethod = 0, ObjectGetter = 1, ObjectSetter = 2,
+    ClassMethod = 3, ClassGetter = 4, ClassSetter = 5,
+});
+
+impl MethodKind {
+    fn accepts(self, function: Function) -> bool {
+        if matches!(
+            self,
+            Self::ClassMethod | Self::ClassGetter | Self::ClassSetter
+        ) && !function.strict
+        {
+            return false;
+        }
+        match self {
+            Self::ObjectMethod | Self::ClassMethod => matches!(
+                function.kind,
+                FunctionKind::Method
+                    | FunctionKind::GeneratorMethod
+                    | FunctionKind::AsyncMethod
+                    | FunctionKind::AsyncGeneratorMethod
+            ),
+            Self::ObjectGetter | Self::ClassGetter => {
+                function.kind == FunctionKind::Method && function.length == 0
+            }
+            Self::ObjectSetter | Self::ClassSetter => {
+                function.kind == FunctionKind::Method && function.length <= 1
+            }
+        }
+    }
+}
 
 /// Range in the pool of decoded UTF-16 code units.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Text {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// `BigInt` magnitude in the literal pool. The offset counts 16-bit units.
+/// The length counts 32-bit limbs. Zero has no limbs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limbs {
     pub start: u32,
     pub len: u32,
 }
@@ -464,6 +522,7 @@ pub enum Constant {
     Boolean(bool),
     Number(f64),
     String(Text),
+    BigInt(Limbs),
 }
 
 impl Constant {
@@ -475,6 +534,7 @@ impl Constant {
             Self::Null => (1, 0),
             Self::Boolean(b) => (2, u64::from(b)),
             Self::Number(n) => (3, n.to_bits()),
+            Self::BigInt(limbs) => (5, u64::from(limbs.start) | (u64::from(limbs.len) << 32)),
             Self::String(text) => (4, u64::from(text.start) | (u64::from(text.len) << 32)),
         };
         *tag = kind;
@@ -490,6 +550,10 @@ impl Constant {
             (1, 0) => Some(Self::Null),
             (2, 0 | 1) => Some(Self::Boolean(bits != 0)),
             (3, _) => Some(Self::Number(f64::from_bits(bits))),
+            (5, _) => Some(Self::BigInt(Limbs {
+                start: u32::from_le_bytes(*rest.first_chunk()?),
+                len: u32::from_le_bytes(*rest.last_chunk()?),
+            })),
             (4, _) => Some(Self::String(Text {
                 start: u32::from_le_bytes(*rest.first_chunk()?),
                 len: u32::from_le_bytes(*rest.last_chunk()?),
@@ -595,6 +659,44 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         *out.first_chunk_mut()? = unit.to_le_bytes();
         self.units = self.units.checked_add(1)?;
         Some(())
+    }
+
+    /// Emit a magnitude directly into its planned reservation. Initialize the
+    /// whole span so padding exported in the pool never exposes stale bytes.
+    pub fn limbs<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        capacity: u32,
+        write: impl FnOnce(&mut [u8], &mut Budget) -> Result<usize, Fault<H::Error>>,
+    ) -> Result<Limbs, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let start = self.units;
+        let units = capacity.checked_mul(2).ok_or(Fault::Overflow)?;
+        let end = start.checked_add(units).ok_or(Fault::Overflow)?;
+        let slot = self
+            .image
+            .text(Text { start, len: units })
+            .ok_or(Fault::InvalidState)?;
+        budget.charge(
+            host,
+            Resource::CompileWork,
+            usize::try_from(capacity).map_err(|_| Fault::Overflow)?,
+        )?;
+        let bytes = self.buffer.as_mut().get_mut(slot).ok_or(Fault::Capacity)?;
+        for chunk in bytes.chunks_mut(1024) {
+            budget.check(host)?;
+            chunk.fill(0);
+        }
+        let len = u32::try_from(write(bytes, budget)?).map_err(|_| Fault::Overflow)?;
+        budget.check(host)?;
+        if len > capacity {
+            return Err(Fault::InvalidState);
+        }
+        self.units = end;
+        Ok(Limbs { start, len })
     }
 
     pub fn constant(&mut self, value: Constant) -> Option<ConstantId> {
@@ -726,8 +828,21 @@ impl Image {
         };
         for slot in constants {
             budget.check(host)?;
-            if let Constant::String(text) = Constant::decode(slot).ok_or(Fault::InvalidState)? {
-                self.text(text).ok_or(Fault::InvalidState)?;
+            match Constant::decode(slot).ok_or(Fault::InvalidState)? {
+                Constant::String(text) => {
+                    self.text(text).ok_or(Fault::InvalidState)?;
+                }
+                Constant::BigInt(limbs) => {
+                    let range = self.limbs(limbs).ok_or(Fault::InvalidState)?;
+                    let data = bytes.get(range).ok_or(Fault::Capacity)?;
+                    if limbs.len != 0 && data.last_chunk::<4>().is_none_or(|word| *word == [0; 4]) {
+                        return Err(Fault::InvalidState);
+                    }
+                }
+                Constant::Undefined
+                | Constant::Null
+                | Constant::Boolean(_)
+                | Constant::Number(_) => {}
             }
         }
         let code = bytes.get(self.code..self.bytes).ok_or(Fault::Capacity)?;
@@ -749,13 +864,15 @@ impl Image {
             functions: self.sections.functions,
             region: 0..0,
             strict: options.strict || options.goal == Goal::Module,
-            prologue: true,
+            prologue: Prologue::Entry,
+            headers: functions,
         };
         let mut registers = self.layout.registers;
         for slot in functions {
             budget.check(host)?;
             let function = Function::decode(slot).ok_or(Fault::InvalidState)?;
             if !function.valid_span(source)
+                || (function.kind == FunctionKind::Class && !function.strict)
                 || function.registers == 0
                 || function.name.is_some_and(|id| !verifier.name(id))
                 || ((options.strict || options.goal == Goal::Module) && !function.strict)
@@ -783,6 +900,13 @@ impl Image {
                 .checked_add(usize::try_from(pos).ok()?.checked_mul(2)?)
         };
         Some(offset(text.start)?..offset(end)?)
+    }
+
+    fn limbs(&self, limbs: Limbs) -> Option<Range<usize>> {
+        self.text(Text {
+            start: limbs.start,
+            len: limbs.len.checked_mul(2)?,
+        })
     }
 
     fn constant(&self, id: ConstantId) -> Option<Range<usize>> {
@@ -815,6 +939,13 @@ impl Image {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Prologue {
+    Entry,
+    Scope,
+    Done,
+}
+
 struct Verifier<'a> {
     layout: Layout,
     constants: &'a [[u8; CONSTANT_BYTES]],
@@ -822,7 +953,8 @@ struct Verifier<'a> {
     functions: u32,
     region: Range<u32>,
     strict: bool,
-    prologue: bool,
+    prologue: Prologue,
+    headers: &'a [[u8; FUNCTION_BYTES]],
 }
 
 impl Verifier<'_> {
@@ -844,7 +976,7 @@ impl Verifier<'_> {
         }
         self.region = start..end;
         self.layout.registers = registers;
-        self.prologue = true;
+        self.prologue = Prologue::Entry;
         for index in start..end {
             budget.check(host)?;
             let slot = self
@@ -868,19 +1000,29 @@ impl Verifier<'_> {
         {
             return false;
         }
-        if matches!(instruction, Instruction::Declare { .. }) && !self.prologue {
-            return false;
+        if let Instruction::Declare { kind, .. } = instruction {
+            if self.prologue == Prologue::Done
+                || (matches!(kind, Declaration::BodyVarCopy | Declaration::BodyVarShared)
+                    && (self.region.start == 0 || self.prologue != Prologue::Scope))
+            {
+                return false;
+            }
+        } else if matches!(instruction, Instruction::EnterScope) {
+            self.prologue = Prologue::Scope;
+        } else {
+            self.prologue = Prologue::Done;
         }
-        self.prologue = matches!(
-            instruction,
-            Instruction::Declare { .. } | Instruction::EnterScope
-        );
         let register = |id: Register| id.0 < self.layout.registers;
         match instruction {
             Instruction::LoadConstant { dst, constant } => {
                 register(dst) && constant.0 < self.layout.constants
             }
             Instruction::Unary { dst, src, .. }
+            | Instruction::ForInStart { dst, object: src }
+            | Instruction::ForInNext {
+                dst,
+                enumerator: src,
+            }
             | Instruction::ToString { dst, src }
             | Instruction::Move { dst, src }
             | Instruction::ToPropertyKey { dst, src } => register(dst) && register(src),
@@ -895,6 +1037,23 @@ impl Verifier<'_> {
             | Instruction::IteratorKey { dst }
             | Instruction::This { dst } => register(dst),
             Instruction::Closure { dst, function } => register(dst) && function.0 < self.functions,
+            Instruction::DefineMethod {
+                object,
+                key,
+                function,
+                kind,
+            } => {
+                let Ok(id) = usize::try_from(function.0) else {
+                    return false;
+                };
+                register(object)
+                    && register(key)
+                    && self
+                        .headers
+                        .get(id)
+                        .and_then(|slot| Function::decode(slot))
+                        .is_some_and(|body| kind.accepts(body))
+            }
             Instruction::RegExp {
                 dst,
                 pattern,

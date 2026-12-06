@@ -8,8 +8,8 @@ use std::task::{Context, Poll, Waker};
 
 use bytecode::{
     BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Declaration,
-    Function, FunctionId, FunctionKind, Instruction, Layout, Register, Sections, Target, Text,
-    UnaryOp,
+    Function, FunctionId, FunctionKind, Instruction, Layout, Limbs, MethodKind, Register, Sections,
+    Target, Text, UnaryOp,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 
@@ -508,4 +508,134 @@ fn retain_verified_code() {
     assert_eq!(realm.used(Resource::Fuel), bytes);
     assert_eq!(copy.source(), Some(source.as_str()));
     assert_eq!(copy.instruction(Target(0)), Some(ret));
+}
+
+/// The pool stores predecoded `BigInt` values even at odd unit offsets. A failed
+/// write can be retried, and exported padding has no stale host data.
+#[test]
+fn bigint_pool() {
+    let layout = Layout {
+        registers: 1,
+        constants: 1,
+        instructions: 1,
+    };
+    for high in [u32::MAX, 0] {
+        let mut budget = Budget::new(&Policy::default());
+        let (mut code, mut guard) = ready(Builder::with_text(
+            &Storage,
+            &mut budget,
+            "",
+            CompileOptions::default(),
+            layout,
+            7,
+        ))
+        .unwrap();
+        code.unit(0xdc00).unwrap();
+        assert!(matches!(
+            code.limbs(&Storage, &mut guard, 3, |out, _| {
+                out.fill(0xff);
+                Ok(4)
+            }),
+            Err(Fault::InvalidState)
+        ));
+        let limbs = code
+            .limbs(&Storage, &mut guard, 3, |out, _| {
+                assert_eq!(out, [0; 12]);
+                out[4..8].copy_from_slice(&high.to_le_bytes());
+                Ok(2)
+            })
+            .unwrap();
+        assert_eq!(limbs, Limbs { start: 1, len: 2 });
+        let constant = code.constant(Constant::BigInt(limbs)).unwrap();
+        code.emit(Instruction::Return { src: Register(0) }).unwrap();
+        let result = code.finish(&Storage, &mut guard);
+        if high == 0 {
+            assert!(matches!(result, Err(Fault::InvalidState)));
+        } else {
+            let program = result.unwrap();
+            assert_eq!(program.constant(constant), Some(Constant::BigInt(limbs)));
+            assert!(program.limbs(limbs).unwrap().eq([0, high]));
+            assert!(program.text(Text { start: 5, len: 2 }).unwrap().eq([0, 0]));
+            assert!(
+                program
+                    .limbs(Limbs {
+                        start: 0,
+                        len: u32::MAX
+                    })
+                    .is_none()
+            );
+        }
+    }
+}
+
+/// Method installation cannot attach a home object to a constructor,
+/// install an async getter, or weaken a class method's strictness.
+#[test]
+fn method_kinds() {
+    let options = CompileOptions::default();
+    let sections = Sections {
+        functions: 1,
+        ..Sections::default()
+    };
+    let layout = Layout {
+        registers: 1,
+        constants: 0,
+        instructions: 3,
+    };
+    for (body, kind, strict, valid) in [
+        (FunctionKind::Normal, MethodKind::ObjectMethod, false, false),
+        (
+            FunctionKind::AsyncMethod,
+            MethodKind::ObjectGetter,
+            true,
+            false,
+        ),
+        (FunctionKind::Method, MethodKind::ClassGetter, false, false),
+        (FunctionKind::Method, MethodKind::ClassGetter, true, true),
+        (
+            FunctionKind::GeneratorMethod,
+            MethodKind::ObjectMethod,
+            false,
+            true,
+        ),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let (mut code, mut guard) = ready(Builder::with_sections(
+            &Storage,
+            &mut budget,
+            "",
+            options,
+            layout,
+            sections,
+        ))
+        .unwrap();
+        let function = code
+            .function(Function {
+                entry: Target(2),
+                registers: 1,
+                kind: body,
+                strict,
+                length: 0,
+                name: None,
+                source_start: 0,
+                source_end: 0,
+            })
+            .unwrap();
+        let src = Register(0);
+        let instruction = Instruction::DefineMethod {
+            object: src,
+            key: src,
+            function,
+            kind,
+        };
+        code.emit(instruction).unwrap();
+        code.emit(Instruction::Return { src }).unwrap();
+        code.emit(Instruction::Return { src }).unwrap();
+        let program = code.finish(&Storage, &mut guard);
+        if valid {
+            assert_eq!(program.unwrap().instruction(Target(0)), Some(instruction));
+        } else {
+            assert!(matches!(program, Err(Fault::InvalidState)));
+        }
+    }
 }
