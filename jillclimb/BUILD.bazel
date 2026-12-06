@@ -22,6 +22,7 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/programs",
         "//jillclimb/snapshot",
+        "//jillclimb/suspension",
         "//jillclimb/value",
         "//jillclimb/vm",
         "//jillclimb/vm_call",

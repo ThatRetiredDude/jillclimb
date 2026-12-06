@@ -15,7 +15,7 @@ use extension::ExtensionHost;
 use frames::{Arguments, FrameHost, Stack};
 use functions::{Closure, Invocation};
 use heap::{Heap, ObjectKind};
-use intrinsic::{Builtin, FunctionMethod};
+use intrinsic::{Builtin, FunctionMethod, GeneratorMethod};
 use jobs::{JobHost, Jobs};
 use policy::{Budget, Fault, Resource};
 use programs::{CodeId, ProgramHost, Programs};
@@ -62,7 +62,14 @@ pub enum Input {
     Native(Source),
 }
 
+pub enum Generator {
+    Park,
+    Resume(GeneratorMethod, Invocation, Value),
+    Finish(Result<Value, Value>),
+}
+
 pub enum Flow {
+    Generator(Generator),
     Run,
     Invoke(Invocation, Input),
     /// Deliver a guest completion to the current caller. Terminal faults
@@ -176,6 +183,15 @@ where
             return advance(host, stack, step.map_resume(Resume::Forward));
         }
         let view = stack.top()?;
+        if let ObjectKind::Builtin(Builtin::Generator(method)) = kind {
+            if method == GeneratorMethod::Constructor {
+                // TODO(anp) Share the dynamic function constructor once supported.
+                return Err(Fault::Unsupported);
+            }
+            let sent = view.arguments.first().copied().unwrap_or(Value::Undefined);
+            stack.pop()?;
+            return Ok(Flow::Generator(Generator::Resume(method, target, sent)));
+        }
         let call = Call {
             receiver: target.receiver,
             new_target: target.new_target,

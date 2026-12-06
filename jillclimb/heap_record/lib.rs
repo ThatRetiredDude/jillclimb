@@ -347,6 +347,7 @@ where
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
         ObjectKind::Arguments { .. }
+        | ObjectKind::Generator(_)
         | ObjectKind::RegExp { .. }
         | ObjectKind::RegExpStringIterator { .. }
         | ObjectKind::ArrayBuffer(_)

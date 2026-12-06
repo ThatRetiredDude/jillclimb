@@ -28,6 +28,7 @@ use vm_reference::{Name, Property};
 
 pub enum Action<'a> {
     Direct(Step<Infallible>),
+    Park,
     Enter,
     EnterBody(bool),
     Leave,
@@ -48,6 +49,7 @@ impl<'a> Action<'a> {
         B: AsRef<[u8]>,
     {
         let action = match instruction {
+            Instruction::GeneratorStart | Instruction::Yield { .. } => Self::Park,
             Instruction::EnterScope => Self::Enter,
             Instruction::EnterBody {
                 parameter_expressions,
@@ -71,8 +73,6 @@ impl<'a> Action<'a> {
             | Instruction::DisposeResult { .. }
             | Instruction::CallEval { .. }
             | Instruction::Template { .. }
-            | Instruction::GeneratorStart
-            | Instruction::Yield { .. }
             | Instruction::Await { .. }
             | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {

@@ -15,7 +15,7 @@ use call::{BuiltinStep, Call, ErrorKind};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
 use extension::{ExtensionHost, ExtensionId, HostBinding};
-use frames::{Arguments, FrameHost, Stack, View};
+use frames::{Arguments, Stack, View};
 use functions::Invocation;
 use handler::Handler;
 use heap::{Heap, ObjectKind};
@@ -26,8 +26,9 @@ use modules::Instance;
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use programs::{CodeId, ProgramHost, Programs};
 use snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use suspension::{SuspensionHost, Suspensions};
 use value::{BigIntId, ObjectId, StringId, Value};
-use vm_call::{Activation, CallArgs, Calls, Flow};
+use vm_call::{Activation, CallArgs, Calls, Flow, Generator};
 use vm_flow::{Step, write};
 use vm_step::Action;
 
@@ -38,7 +39,7 @@ pub trait Runtime:
     BuiltinHost
     + ExtensionHost
     + EnvironmentHost
-    + FrameHost<Activation>
+    + SuspensionHost<Activation>
     + ProgramHost
     + JobHost
     + BigIntHost
@@ -114,7 +115,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
             programs,
             jobs,
             integers,
+            suspensions,
         } = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
+        // TODO(anp) Verify parked generator sites and ownership during restore.
+        if suspensions.capacity() != 0 {
+            return Err(Fault::Unsupported.into());
+        }
         let mut out = Encoder::new(self.host, writer, budget, SNAPSHOT_VERSION)?;
         programs.write_snapshot(&mut out)?;
         integers.write_snapshot(&mut out)?;
@@ -424,6 +430,16 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     *dirty = true;
                     pin!(calls.start(&mut stack, target, CallArgs::from(&input))).await?
                 }
+                Flow::Generator(action) => {
+                    *dirty = true;
+                    let mut generators = vm_generator::Generators {
+                        host,
+                        heap: stores.heap.as_mut().ok_or(Fault::InvalidState)?,
+                        programs: stores.programs,
+                        suspensions: &mut state.suspensions,
+                    };
+                    pin!(generators.run(&mut stack, action)).await?
+                }
                 Flow::Error(kind) => {
                     let budget = stack.budget();
                     let heap = pin!(self.heap(budget, stores.heap)).await?;
@@ -442,8 +458,13 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     } else if let Some(reason) =
                         stores.complete_guest(host, root, &mut view, dst, result)?
                     {
-                        stack.pop()?;
-                        Flow::Complete(None, Err(reason))
+                        if matches!(view.context,Activation::Guest(context) if context.generator.is_some())
+                        {
+                            Flow::Generator(Generator::Finish(Err(reason)))
+                        } else {
+                            stack.pop()?;
+                            Flow::Complete(None, Err(reason))
+                        }
                     } else {
                         Flow::Run
                     }
@@ -482,6 +503,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             let action = Action::select(instruction, slots, arguments, &program, heap.as_ref())?;
             let step = match action {
                 Action::Direct(step) => step.into(),
+                Action::Park => return Ok(Flow::Generator(Generator::Park)),
                 Action::Enter => {
                     pin!(context.enter(host, budget, environments)).await?;
                     *dirty = true;
@@ -553,6 +575,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
                 Step::Error(kind) => Flow::Error(kind),
                 Step::Throw(reason) => Flow::Complete(None, Err(reason)),
+                Step::Return(value) if context.generator.is_some() => {
+                    Flow::Generator(Generator::Finish(Ok(value)))
+                }
                 Step::Return(value) => {
                     let result = Flow::Complete(context.destination, Ok(context.returned(value)));
                     stack.pop()?;
@@ -622,6 +647,7 @@ struct State<H: Runtime> {
     environments: Environments<H>,
     programs: Programs<H>,
     jobs: Jobs<H>,
+    suspensions: Suspensions<H, Activation>,
     integers: BigInts<H>,
 }
 
@@ -633,6 +659,7 @@ impl<H: Runtime> State<H> {
             environments: Environments::new(),
             programs: Programs::new(),
             jobs: Jobs::new(),
+            suspensions: Suspensions::new(),
             integers: BigInts::new(),
         }
     }

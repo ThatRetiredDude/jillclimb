@@ -111,6 +111,10 @@ where
 
 impl jillclimb::ExtensionHost for Trigger {}
 
+impl<C: Copy> jillclimb::SuspensionHost<C> for Trigger {
+    storage!(Suspensions, jillclimb::SuspensionSlot<C, Self::Registers>, suspensions);
+}
+
 impl Runtime for Trigger {
     type Lock<T> = Cell<Option<T>>;
 }

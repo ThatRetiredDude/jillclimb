@@ -28,6 +28,7 @@ pub use programs::{ProgramHost, ProgramSlot};
 pub use snapshot::{
     Atom, Checkpoint, Reader as SnapshotReader, SnapshotError, Writer as SnapshotWriter,
 };
+pub use suspension::{Slot as SuspensionSlot, SuspensionHost};
 pub use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 pub use vm::{ExecutionError, Lock, Realm, Runtime};
 pub use vm_call::Activation;

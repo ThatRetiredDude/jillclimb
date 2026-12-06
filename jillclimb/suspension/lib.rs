@@ -48,6 +48,10 @@ where
         }
     }
 
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub const fn len(&self) -> usize {
         self.len
     }

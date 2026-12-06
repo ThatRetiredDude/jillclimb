@@ -92,6 +92,7 @@ pub enum ObjectKind {
     },
     RawJson,
     Error,
+    Generator(GeneratorState),
     Promise(Promise),
     PromiseFunction(Function),
 }
@@ -123,6 +124,14 @@ impl ExtensionId {
     pub const fn index(self) -> u32 {
         self.0
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GeneratorState {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -14,7 +14,7 @@ use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, ParameterId, PropertyKey, StringId, SymbolId, Value};
 
-pub use object_kind::{ArrayIteration, ObjectKind};
+pub use object_kind::{ArrayIteration, GeneratorState, ObjectKind};
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 
@@ -2014,6 +2014,7 @@ impl<H: HeapHost> Heap<H> {
                 }
             }
             ObjectKind::HostFunction(Some(_))
+            | ObjectKind::Generator(_)
             | ObjectKind::Arguments { .. }
             | ObjectKind::RegExp { .. }
             | ObjectKind::RegExpStringIterator { .. }

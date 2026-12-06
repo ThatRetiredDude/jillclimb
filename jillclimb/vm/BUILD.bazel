@@ -25,10 +25,12 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/programs",
         "//jillclimb/snapshot",
+        "//jillclimb/suspension",
         "//jillclimb/value",
         "//jillclimb/vm_call",
         "//jillclimb/vm_flow",
         "//jillclimb/vm_forward",
+        "//jillclimb/vm_generator",
         "//jillclimb/vm_step",
     ],
 )

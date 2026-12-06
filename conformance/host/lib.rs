@@ -80,6 +80,14 @@ macro_rules! implement_storage {
             $crate::implement_storage!(Registers, registers, jillclimb::Value);
         }
 
+        impl<C: Copy> jillclimb::SuspensionHost<C> for $host {
+            $crate::implement_storage!(
+                Suspensions,
+                suspensions,
+                jillclimb::SuspensionSlot<C, Self::Registers>
+            );
+        }
+
         impl jillclimb::Runtime for $host {
             type Lock<T> = std::cell::Cell<Option<T>>;
         }
