@@ -1,0 +1,157 @@
+//! Shared indexed access and construction of intrinsic arrays.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use access::Get;
+use coerce::to_number;
+use heap::{Heap, HeapHost, ObjectKind, index_units};
+use intrinsic::Intrinsic;
+use length::Length;
+use policy::{Budget, Fault};
+use property::Descriptor;
+use value::{ObjectId, PropertyKey, StringId, Value};
+
+/// ECMA-262 `LengthOfArrayLike`. A length that cannot convert to Number
+/// requires a guest `TypeError`, represented by `None`.
+pub async fn length_of<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+) -> Result<Option<Length>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let key = length_key(host, budget, heap).await?;
+    let Get::Value(value) = access::get(host, budget, heap, object, PropertyKey::String(key))?
+    else {
+        // TODO(anp) resume length conversion after running the getter.
+        return Err(Fault::Unsupported);
+    };
+    Ok(to_number(host, budget, heap, value)?.map(Length::from_number))
+}
+
+/// None denotes a hole. A present property, including an inherited
+/// property with the value undefined, yields Some.
+pub async fn element<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    index: usize,
+) -> Result<Option<Value>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let key = index_key(host, budget, heap, index).await?;
+    match access::lookup(host, budget, heap, object, PropertyKey::String(key))? {
+        None => Ok(None),
+        Some(Get::Value(value)) => Ok(Some(value)),
+        // TODO(anp) resume indexed reads after running the getter.
+        Some(Get::Getter(_)) => Err(Fault::Unsupported),
+    }
+}
+
+pub async fn length_key<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+) -> Result<StringId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    key(host, budget, heap, &b"length".map(u16::from)).await
+}
+
+pub async fn index_key<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    index: usize,
+) -> Result<StringId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let mut digits = [0; 20];
+    let units = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
+    key(host, budget, heap, units).await
+}
+
+async fn key<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    units: &[u16],
+) -> Result<StringId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Some(id) = heap.find(host, budget, units)? {
+        return Ok(id);
+    }
+    heap.reserve(host, budget, 1, units.len()).await?;
+    heap.intern(host, budget, units)
+}
+
+/// Upper bound on the additional heap slots and UTF-16 units needed by
+/// `array_from_list`. Each item needs a property and at most a ten-digit key.
+pub fn list_capacity(items: usize) -> Option<(usize, usize)> {
+    u32::try_from(items).ok()?;
+    Some((
+        items.checked_mul(2)?.checked_add(1)?,
+        items.checked_mul(10)?,
+    ))
+}
+
+/// ECMA-262 `CreateArrayFromList`. Reserve `list_capacity` and use a heap
+/// batch so a fault cannot publish partially constructed properties.
+pub fn array_from_list<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    items: &[Value],
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
+    array_with_prototype(host, budget, heap, items, prototype)
+}
+
+/// Construct with an explicit prototype, under the same reservation and batch
+/// requirements as `array_from_list`.
+pub fn array_with_prototype<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    items: &[Value],
+    prototype: ObjectId,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let length = u32::try_from(items.len()).map_err(|_| Fault::Overflow)?;
+    let object = heap.create_object(
+        host,
+        budget,
+        ObjectKind::Array {
+            length,
+            writable: true,
+        },
+        Some(prototype),
+    )?;
+    for (index, &value) in (0..length).zip(items) {
+        let key = heap.intern_index(host, budget, index)?;
+        if !heap.define(
+            host,
+            budget,
+            object,
+            PropertyKey::String(key),
+            Descriptor::data(value).into(),
+        )? {
+            return Err(Fault::InvalidState);
+        }
+    }
+    Ok(object)
+}
