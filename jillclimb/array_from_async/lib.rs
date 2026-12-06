@@ -4,7 +4,6 @@
 
 use core::pin::pin;
 
-use access::Get;
 use array_from::{Factory, Operation};
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
@@ -107,18 +106,13 @@ impl Open {
                         Protocol::Sync => WellKnownSymbol::Iterator,
                     };
                     let key = PropertyKey::Symbol(heap.well_known(symbol)?);
-                    match pin!(access::get_v(host, budget, heap, items, key)).await? {
-                        None => return Ok(Acquired::Step(CallStep::Complete(TYPE_ERROR))),
-                        Some(Get::Getter(callee)) => {
-                            return Ok(Acquired::Step(CallStep::Call {
-                                callee,
-                                receiver: items,
-                                args: Arguments::None,
-                                resume: Stage::Method(protocol),
-                            }));
-                        }
-                        Some(Get::Value(method)) => Self::Method(protocol, method),
-                    }
+                    let step = pin!(proxy_trap::read_key_v(host, budget, heap, items, key)).await?;
+                    let CallStep::Complete(BuiltinStep::Return(method)) = step else {
+                        return Ok(Acquired::Step(
+                            step.map_resume(|()| Stage::Method(protocol)),
+                        ));
+                    };
+                    Self::Method(protocol, method)
                 }
                 Self::Method(protocol, Value::Undefined | Value::Null) => match protocol {
                     Protocol::Async => Self::Lookup(Protocol::Sync),

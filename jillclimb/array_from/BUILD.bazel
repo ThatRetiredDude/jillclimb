@@ -5,7 +5,6 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
-        "//jillclimb/access",
         "//jillclimb/array_length",
         "//jillclimb/array_species",
         "//jillclimb/array_write",
@@ -16,6 +15,7 @@ interpreter_library(
         "//jillclimb/length",
         "//jillclimb/object_receiver",
         "//jillclimb/policy",
+        "//jillclimb/proxy_trap",
         "//jillclimb/value",
     ],
 )
@@ -28,6 +28,7 @@ host_test(
         ":array_from",
         "//jillclimb/bootstrap",
         "//jillclimb/call",
+        "//jillclimb/heap",
         "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",

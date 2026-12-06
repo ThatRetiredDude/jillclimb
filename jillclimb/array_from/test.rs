@@ -3,9 +3,10 @@
 #![cfg(test)]
 
 use array_from::{Factory, Operation};
-use call::{Arguments, BuiltinStep, Call, CallStep};
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use heap::{ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
-use intrinsic::{ArrayMethod, Intrinsic};
+use intrinsic::{ArrayMethod, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use value::Value;
 
@@ -103,4 +104,112 @@ fn indexed_awaits() {
         ready(factory.proceed(next, Err(Value::Null))).unwrap(),
         Operation::Run(CallStep::Complete(BuiltinStep::Throw(Value::Null)))
     ));
+}
+
+/// Get, define and length requests preserve receiver identity. False
+/// results reject strict writes and must never advance the factory.
+#[test]
+fn intercepted_indexed_factory() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let ctor = heap.intrinsic(Intrinsic::Object).unwrap();
+        let get = heap.intrinsic(Intrinsic::ReflectGet).unwrap();
+        let define = heap.intrinsic(Intrinsic::ReflectDefineProperty).unwrap();
+        let set = heap.intrinsic(Intrinsic::ReflectSet).unwrap();
+        let iter = Value::Symbol(heap.well_known(WellKnownSymbol::Iterator).unwrap());
+        let length = Value::String(
+            heap.find(&Local, &mut budget, &b"length".map(u16::from))
+                .unwrap()
+                .unwrap(),
+        );
+        let index = Value::String(
+            heap.find(&Local, &mut budget, &b"0".map(u16::from))
+                .unwrap()
+                .unwrap(),
+        );
+        ready(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
+        let proxy = Value::Object(
+            heap.create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::Proxy {
+                    kind: ProxyKind::Object,
+                    slots: Some(ProxySlots {
+                        target: ctor,
+                        handler: ctor,
+                    }),
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let call = Call {
+            receiver: Value::Object(ctor),
+            new_target: None,
+            args: &[proxy],
+        };
+        let mut factory = Factory::new(&Local, &mut budget, &mut heap, call, |_, _, id| {
+            Ok(id == ctor)
+        });
+        let read = |step, key| {
+            let CallStep::Call {
+                callee,
+                args: Arguments::Three(actual),
+                resume,
+                ..
+            } = step
+            else {
+                panic!("expected intercepted get")
+            };
+            assert_eq!(callee, get);
+            assert_eq!(actual, [proxy, key, proxy]);
+            resume
+        };
+        let method = read(ready(factory.begin(ArrayMethod::From)).unwrap(), iter);
+        let extent = read(
+            ready(factory.resume(method, Ok(Value::Null))).unwrap(),
+            length,
+        );
+        let CallStep::Forward { callee, resume, .. } =
+            ready(factory.resume(extent, Ok(Value::Number(1.0)))).unwrap()
+        else {
+            panic!("expected constructor")
+        };
+        assert_eq!(callee, ctor);
+        let entry = read(ready(factory.resume(resume, Ok(proxy))).unwrap(), index);
+        let CallStep::Call {
+            callee,
+            args: Arguments::Three([target, key, Value::Object(_)]),
+            resume,
+            ..
+        } = ready(factory.resume(entry, Ok(Value::Null))).unwrap()
+        else {
+            panic!("expected definition")
+        };
+        assert_eq!((callee, target, key), (define, proxy, index));
+        assert!(matches!(
+            ready(factory.resume(resume, Ok(Value::Boolean(false)))).unwrap(),
+            CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+        ));
+        let CallStep::Call {
+            callee,
+            args: Arguments::Four(actual),
+            resume,
+            ..
+        } = ready(factory.resume(resume, Ok(Value::Boolean(true)))).unwrap()
+        else {
+            panic!("expected length set")
+        };
+        assert_eq!(callee, set);
+        assert_eq!(actual, [proxy, length, Value::Number(1.0), proxy]);
+        assert!(matches!(
+            ready(factory.resume(resume, Ok(Value::Boolean(false)))).unwrap(),
+            CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+        ));
+        assert!(
+            matches!(ready(factory.resume(resume,Ok(Value::Boolean(true)))).unwrap(),
+            CallStep::Complete(BuiltinStep::Return(v)) if v==proxy)
+        );
+    }
 }

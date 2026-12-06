@@ -5,8 +5,7 @@
 
 use core::pin::pin;
 
-use access::Get;
-use array_write::Set;
+use array_write::Action;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
 use heap::{Heap, HeapHost, index_units};
 use intrinsic::{ArrayMethod, Intrinsic, WellKnownSymbol};
@@ -99,16 +98,18 @@ where
         }
         let key = PropertyKey::Symbol(self.heap.well_known(WellKnownSymbol::Iterator)?);
         let items = self.call.arg(0);
-        let found = pin!(access::get_v(self.host, self.budget, self.heap, items, key)).await?;
-        match found {
-            None => Ok(Step::Complete(TYPE_ERROR)),
-            Some(Get::Getter(callee)) => Ok(Step::Call {
-                callee,
-                receiver: items,
-                args: Arguments::None,
-                resume: Resume(Phase::Method),
-            }),
-            Some(Get::Value(method)) => pin!(self.method(method)).await?.synchronous(),
+        let step = pin!(proxy_trap::read_key_v(
+            self.host,
+            self.budget,
+            self.heap,
+            items,
+            key
+        ))
+        .await?;
+        if let CallStep::Complete(BuiltinStep::Return(method)) = step {
+            pin!(self.method(method)).await?.synchronous()
+        } else {
+            Ok(step.map_resume(|()| Resume(Phase::Method)))
         }
     }
 
@@ -150,7 +151,8 @@ where
         self.heap.check_value(value)?;
         if result.is_err() && !matches!(resume.0, Phase::Iterate(..)) {
             let thrown = BuiltinStep::Throw(value);
-            if let Phase::Map(cursor) | Phase::Mapped(cursor) = resume.0 {
+            if let Phase::Map(cursor) | Phase::Mapped(cursor) | Phase::Define(cursor, _) = resume.0
+            {
                 return self.fail(cursor, thrown);
             }
             return Ok(Operation::Run(Step::Complete(thrown)));
@@ -196,7 +198,19 @@ where
                 return Ok(Operation::Await(value, Resume(Phase::Mapped(cursor))));
             }
             Phase::Map(cursor) | Phase::Mapped(cursor) => (cursor, Item::Write(value)),
-            Phase::Finish(target) => return Ok(Operation::Run(returned(target))),
+            Phase::Define(cursor, write) => {
+                if !write.accepted(value)? {
+                    return self.fail(cursor, TYPE_ERROR);
+                }
+                (cursor.advanced()?, Item::Next)
+            }
+            Phase::Finish(target, write) => {
+                return Ok(Operation::Run(if write.accepted(value)? {
+                    returned(target)
+                } else {
+                    Step::Complete(TYPE_ERROR)
+                }));
+            }
         };
         pin!(self.copy(cursor, item)).await
     }
@@ -376,21 +390,15 @@ where
                     Input::Indexed(mut source, end) => {
                         let mut digits = [0; 20];
                         let name = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
-                        let got =
-                            pin!(source.lookup(self.host, self.budget, self.heap, name)).await?;
+                        let step =
+                            pin!(source.get(self.host, self.budget, self.heap, name)).await?;
                         cursor.input = Input::Indexed(source, end);
-                        match got {
-                            None => Item::Read(Value::Undefined),
-                            Some(Get::Value(value)) => Item::Read(value),
-                            Some(Get::Getter(callee)) => {
-                                return Ok(Operation::Run(Step::Call {
-                                    callee,
-                                    receiver: source.value(),
-                                    args: Arguments::None,
-                                    resume: Resume(Phase::Get(cursor)),
-                                }));
-                            }
-                        }
+                        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                            return Ok(Operation::Run(
+                                step.map_resume(|()| Resume(Phase::Get(cursor))),
+                            ));
+                        };
+                        Item::Read(value)
                     }
                 };
             }
@@ -412,22 +420,24 @@ where
                 Item::Write(value) => value,
                 Item::Next => return Err(Fault::InvalidState),
             };
-            if !pin!(array_write::define(
+            let write = pin!(array_write::begin(
                 self.host,
                 self.budget,
                 self.heap,
                 cursor.target,
                 index,
-                value
+                Action::Define(value)
             ))
-            .await?
-            {
-                return self.fail(cursor, TYPE_ERROR);
+            .await?;
+            if let Some(step) = write {
+                if let CallStep::Complete(error) = step {
+                    return self.fail(cursor, error);
+                }
+                return Ok(Operation::Run(
+                    step.map_resume(|write| Resume(Phase::Define(cursor, write))),
+                ));
             }
-            cursor.index = index
-                .checked_add(1)
-                .and_then(Length::new)
-                .ok_or(Fault::Overflow)?;
+            cursor = cursor.advanced()?;
             item = Item::Next;
         }
     }
@@ -445,26 +455,19 @@ where
         target: ObjectId,
         length: Length,
     ) -> Result<Operation, Fault<H::Error>> {
-        Ok(Operation::Run(
-            match pin!(array_write::set_length(
-                self.host,
-                self.budget,
-                self.heap,
-                target,
-                length
-            ))
-            .await?
-            {
-                Set::Written => returned(target),
-                Set::Error(error) => Step::Complete(BuiltinStep::Error(error)),
-                Set::Setter(callee) => Step::Call {
-                    callee,
-                    receiver: Value::Object(target),
-                    args: Arguments::One(Value::Number(length.number())),
-                    resume: Resume(Phase::Finish(target)),
-                },
-            },
+        let step = pin!(array_write::length(
+            self.host,
+            self.budget,
+            self.heap,
+            target,
+            length
         ))
+        .await?;
+        Ok(Operation::Run(if let Some(step) = step {
+            step.map_resume(|write| Resume(Phase::Finish(target, write)))
+        } else {
+            returned(target)
+        }))
     }
 }
 
@@ -577,7 +580,8 @@ enum Phase {
     Value(Cursor),
     Map(Cursor),
     Mapped(Cursor),
-    Finish(ObjectId),
+    Define(Cursor, array_write::Resume),
+    Finish(ObjectId, array_write::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -589,6 +593,16 @@ struct Cursor {
 }
 
 impl Cursor {
+    fn advanced<E>(mut self) -> Result<Self, Fault<E>> {
+        self.index = self
+            .index
+            .get()
+            .checked_add(1)
+            .and_then(Length::new)
+            .ok_or(Fault::Overflow)?;
+        Ok(self)
+    }
+
     fn pending<E>(self, progress: Progress) -> Result<Operation, Fault<E>> {
         let Progress::Step(step) = progress else {
             return Err(Fault::InvalidState);
