@@ -7,7 +7,7 @@ use bytecode::{
     Register, UnaryOp,
 };
 use lower_core::{Pass, Slot, Task};
-use policy::{Budget, Fault, Resource};
+use policy::{Budget, Fault};
 use syntax::{Kind, Node};
 
 const COMPLETION: Register = Register(0);
@@ -67,19 +67,9 @@ where
     }
     // Each suspended operation represents a distinct node in the tree.
     let slots = nodes.len();
-    let bytes = slots
-        .checked_mul(size_of::<LowerFrame>())
-        .ok_or(Fault::Overflow)?;
-    let mut memory = budget.reserve(host, Resource::MemoryBytes, bytes)?;
-    let mut frames = {
-        let mut pending = memory.reserve(host, Resource::HostOperations, 1)?;
-        let allocation = host.lower_frames(slots).await;
-        pending.check(host)?;
-        allocation.map_err(Fault::Host)?
-    };
-    if frames.as_ref().len() != slots || frames.as_mut().len() != slots {
-        return Err(Fault::Capacity);
-    }
+    let (mut frames, mut memory) = budget
+        .storage(host, slots, || host.lower_frames(slots))
+        .await?;
 
     let layout = run(
         Pass::new(host, &mut memory, source, children, frames.as_mut(), None),
