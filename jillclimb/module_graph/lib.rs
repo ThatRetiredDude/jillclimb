@@ -27,8 +27,8 @@ pub struct Plan<'a, B, S> {
 
 impl<'a, B, S> Plan<'a, B, S>
 where
-    B: AsRef<[u8]>,
-    S: AsRef<[ModuleSlot]> + AsMut<[ModuleSlot]>,
+    B: AsRef<[u8]> + Sync,
+    S: AsRef<[ModuleSlot]> + AsMut<[ModuleSlot]> + Send,
 {
     pub async fn prepare<'m, H, L>(
         host: &H,

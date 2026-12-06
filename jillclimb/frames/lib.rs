@@ -540,13 +540,13 @@ impl<B> Storage<B> {
         budget: &'a mut Budget,
         live: usize,
         capacity: usize,
-        request: impl FnOnce(usize) -> F,
+        request: impl FnOnce(usize) -> F + Send,
     ) -> Result<(Option<Self>, Reservation<'a>), Fault<H::Error>>
     where
         H: Host,
         T: Copy,
         B: AsRef<[T]> + AsMut<[T]>,
-        F: Future<Output = Result<B, H::Error>>,
+        F: Future<Output = Result<B, H::Error>> + Send,
     {
         if capacity == self.capacity {
             return Ok((None, budget.reserve(host, Resource::MemoryBytes, 0)?));

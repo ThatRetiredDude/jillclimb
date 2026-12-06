@@ -327,11 +327,11 @@ impl Budget {
     pub async fn host_call<H, F, T>(
         &mut self,
         host: &H,
-        start: impl FnOnce() -> F,
+        start: impl FnOnce() -> F + Send,
     ) -> Result<T, Fault<H::Error>>
     where
         H: Host,
-        F: Future<Output = Result<T, H::Error>>,
+        F: Future<Output = Result<T, H::Error>> + Send,
     {
         let mut guard = self.reserve(host, Resource::HostOperations, 1)?;
         let result = {
@@ -360,11 +360,11 @@ impl Budget {
         &mut self,
         host: &H,
         slots: usize,
-        start: impl FnOnce() -> F,
+        start: impl FnOnce() -> F + Send,
     ) -> Result<(B, Reservation<'_>), Fault<H::Error>>
     where
         H: Host,
-        F: Future<Output = Result<B, H::Error>>,
+        F: Future<Output = Result<B, H::Error>> + Send,
         B: AsRef<[T]> + AsMut<[T]>,
     {
         let bytes = storage_bytes::<T>(slots).map_err(|stop| self.stop(stop))?;
@@ -429,11 +429,11 @@ impl Reservation<'_> {
         &mut self,
         host: &H,
         slots: usize,
-        start: impl FnOnce() -> F,
+        start: impl FnOnce() -> F + Send,
     ) -> Result<B, Fault<H::Error>>
     where
         H: Host,
-        F: Future<Output = Result<B, H::Error>>,
+        F: Future<Output = Result<B, H::Error>> + Send,
         B: AsRef<[T]> + AsMut<[T]>,
     {
         if self.resource != Resource::MemoryBytes {

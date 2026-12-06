@@ -7,9 +7,9 @@ use std::future::Future;
 
 use host::Local;
 use jillclimb::{
-    Checkpoint, CompileOptions, Goal, HostBinding, LowerHost, ModuleKey, ModuleLoader,
+    Budget, Checkpoint, CompileOptions, Goal, HostBinding, LowerHost, ModuleKey, ModuleLoader,
     ModuleRequest, ModuleResolution, ModuleSlot, ParseHost, Policy, Pristine, Program, Realm,
-    Runtime, SnapshotReader, Timeout, Value, compile, parse,
+    Resource, Runtime, SnapshotReader, Timeout, Value, compile, parse,
 };
 use snapshot_examples::{Encoding, Output};
 
@@ -108,7 +108,13 @@ where
         run(restored.parse_json(b"42")).unwrap(),
         Value::Number(42.0)
     );
-    assert_eq!(observe(&restored, &script), Value::Number(42.0));
+    let mut budget = Budget::new(&policy);
+    let (copy, charge) = run(script.duplicate(host, &mut budget)).unwrap();
+    assert_eq!(charge.used(Resource::MemoryBytes), script.byte_len());
+    assert_eq!(observe(&restored, &copy), Value::Number(42.0));
+    drop(copy);
+    drop(charge);
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
     assert_eq!(observe(&realm, &script), Value::Number(41.0));
 }
 

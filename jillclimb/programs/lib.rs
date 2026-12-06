@@ -92,7 +92,7 @@ impl<H: ProgramHost> Programs<H> {
         program: &Program<B>,
     ) -> Result<CodeId, Fault<H::Error>>
     where
-        B: AsRef<[u8]>,
+        B: AsRef<[u8]> + Sync,
     {
         let count = usize::from(program.options().goal == Goal::Module);
         let mut modules = budget.reserve(host, Resource::Modules, count)?;

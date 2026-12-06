@@ -149,6 +149,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         pc: Target,
     ) -> Result<u32, SnapshotError<H::Error, R::Error>>
     where
+        B: Sync,
         H: CodeHost,
         R: Reader,
     {
@@ -192,6 +193,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         budget: &'a mut Budget,
     ) -> Result<(Program<H::BytecodeBuffer>, Reservation<'a>), Fault<H::Error>>
     where
+        B: Sync,
         H: CodeHost,
     {
         self.admit(host, budget)?;
