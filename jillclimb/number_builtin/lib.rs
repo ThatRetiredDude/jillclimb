@@ -2,26 +2,227 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use call::{BuiltinStep, Call, ErrorKind};
+use core::pin::pin;
+
+use bigint_store::{BigIntHost, BigInts};
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::{Text, ascii_string, to_number};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, NumberMethod};
 use policy::{Budget, Fault, Resource};
-use to_object::get_prototype_from_constructor;
+use primitive::Hint;
+use to_object::Prototype;
 use value::{BigIntId, ObjectId, Value};
 
 const TYPE_ERROR: Outcome = Outcome::Step(BuiltinStep::Error(ErrorKind::Type));
 const RANGE_ERROR: Outcome = Outcome::Step(BuiltinStep::Error(ErrorKind::Range));
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
+
+/// Captured state for a guest conversion or prototype getter.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Next);
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    Convert(primitive::Resume, Input),
+    Prototype(f64),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Constructor(Option<ObjectId>),
+    Numeric(NumberMethod, Value),
+    Text(Option<Value>),
+    Radix(Value),
+}
+
+impl Input {
+    async fn advance<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        integers: &BigInts<H>,
+        mut step: CallStep<primitive::Resume>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        loop {
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(step.map_resume(|state| Resume(Next::Convert(state, self))));
+            };
+            let mut args = [value, Value::Undefined];
+            let mut receiver = Value::Undefined;
+            let mut new_target = None;
+            let method = match self {
+                Self::Constructor(target) => {
+                    if let Value::BigInt(id) = value {
+                        args[0] = Value::Number(bigint_ops::to_number(host, budget, integers, id)?);
+                    }
+                    new_target = target;
+                    NumberMethod::Constructor
+                }
+                Self::Numeric(method, this) => {
+                    // An object returning undefined supplies NaN to
+                    // ToIntegerOrInfinity. It does not omit the argument.
+                    if matches!(value, Value::Undefined) {
+                        args[0] = Value::Number(f64::NAN);
+                    }
+                    receiver = this;
+                    method
+                }
+                Self::Text(radix) => {
+                    // ToString can throw before any radix conversion. Keep
+                    // the primitive, whose spelling cannot change during a
+                    // callback, so temporary digits need no guest identity.
+                    if matches!(value, Value::Symbol(_)) {
+                        return Ok(TYPE);
+                    }
+                    if let Some(radix) = radix {
+                        self = Self::Radix(value);
+                        step =
+                            pin!(primitive::begin(host, budget, heap, radix, Hint::Number)).await?;
+                        continue;
+                    }
+                    if let Value::BigInt(id) = value {
+                        let number = bigint_ops::to_number(host, budget, integers, id)?;
+                        return Ok(CallStep::Complete(BuiltinStep::Return(Value::Number(
+                            number,
+                        ))));
+                    }
+                    NumberMethod::ParseFloat
+                }
+                Self::Radix(text) => {
+                    if let Value::BigInt(id) = text {
+                        let Some(radix) = to_number(host, budget, heap, value)? else {
+                            return Ok(TYPE);
+                        };
+                        let number = pin!(parse_integer(
+                            host,
+                            budget,
+                            integers,
+                            id,
+                            binary::to_int32(radix)
+                        ))
+                        .await?;
+                        return Ok(CallStep::Complete(BuiltinStep::Return(Value::Number(
+                            number,
+                        ))));
+                    }
+                    args = [text, value];
+                    NumberMethod::ParseInt
+                }
+            };
+            let call = Call {
+                receiver,
+                new_target,
+                args: &args,
+            };
+            return pin!(complete(host, budget, heap, method, call)).await;
+        }
+    }
+}
 
 /// All primitive coercions and checks finish before storage is requested.
 enum Outcome {
     Step(BuiltinStep),
     Boxed(f64, ObjectId),
+    PrototypeGetter(f64, ObjectId, ObjectId),
     Localized(f64),
     Text(usize),
 }
 
+/// Apply the method's coercions in order, suspending on observable
+/// property access and guest methods with a metered continuation.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &BigInts<H>,
+    method: NumberMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    if call.new_target.is_some() && method != NumberMethod::Constructor {
+        return Ok(TYPE);
+    }
+    let first = call.arg(0);
+    let input = match method {
+        NumberMethod::Constructor if !call.args.is_empty() => Input::Constructor(call.new_target),
+        NumberMethod::ParseFloat => Input::Text(None),
+        NumberMethod::ParseInt => Input::Text(Some(call.arg(1))),
+        NumberMethod::GlobalIsFinite | NumberMethod::GlobalIsNaN => {
+            Input::Numeric(method, Value::Undefined)
+        }
+        NumberMethod::ToString
+        | NumberMethod::ToFixed
+        | NumberMethod::ToExponential
+        | NumberMethod::ToPrecision
+            if matches!(first, Value::Object(_)) =>
+        {
+            let Some(number) = this_number_value(heap, call.receiver)? else {
+                return Ok(TYPE);
+            };
+            Input::Numeric(method, Value::Number(number))
+        }
+        NumberMethod::Constructor
+        | NumberMethod::IsFinite
+        | NumberMethod::IsInteger
+        | NumberMethod::IsNaN
+        | NumberMethod::IsSafeInteger
+        | NumberMethod::ValueOf
+        | NumberMethod::ToLocaleString
+        | NumberMethod::ToString
+        | NumberMethod::ToFixed
+        | NumberMethod::ToExponential
+        | NumberMethod::ToPrecision => {
+            return pin!(complete(host, budget, heap, method, call)).await;
+        }
+    };
+    let hint = if matches!(input, Input::Text(_)) {
+        Hint::String
+    } else {
+        Hint::Number
+    };
+    let step = pin!(primitive::begin(host, budget, heap, first, hint)).await?;
+    pin!(input.advance(host, budget, heap, integers, step)).await
+}
+
+/// Only guest returns and throws can resume a suspended conversion.
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &BigInts<H>,
+    state: Resume,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    match state.0 {
+        Next::Convert(state, input) => {
+            let step = pin!(primitive::resume(host, budget, heap, state, result)).await?;
+            pin!(input.advance(host, budget, heap, integers, step)).await
+        }
+        Next::Prototype(number) => {
+            let value = match result {
+                Ok(value) => value,
+                Err(reason) => return Ok(CallStep::Complete(BuiltinStep::Throw(reason))),
+            };
+            let prototype = to_object::prototype_value(heap, value, Intrinsic::NumberPrototype)?;
+            pin!(wrap(host, budget, heap, number, prototype)).await
+        }
+    }
+}
+
+/// Direct dispatch for callers without an integer store or guest frames.
 pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
@@ -32,31 +233,56 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
+    let step = pin!(complete(host, budget, heap, method, call)).await?;
+    let CallStep::Complete(result) = step else {
+        return Err(Fault::Unsupported);
+    };
+    Ok(result)
+}
+
+async fn complete<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: NumberMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     let mut bytes = [0; number::MAX_RADIX_LEN];
     let outcome = prepare(host, budget, heap, method, call, &mut bytes)?;
     let text = match outcome {
-        Outcome::Step(step) => return Ok(step),
+        Outcome::Step(step) => return Ok(CallStep::Complete(step)),
         Outcome::Boxed(number, prototype) => {
-            heap.reserve(host, budget, 1, 0).await?;
-            let id =
-                heap.create_object(host, budget, ObjectKind::Number(number), Some(prototype))?;
-            return Ok(BuiltinStep::Return(Value::Object(id)));
+            return pin!(wrap(host, budget, heap, number, prototype)).await;
+        }
+        Outcome::PrototypeGetter(number, target, callee) => {
+            return Ok(CallStep::Call {
+                callee,
+                receiver: Value::Object(target),
+                args: Arguments::None,
+                resume: Resume(Next::Prototype(number)),
+            });
         }
         Outcome::Localized(number) => {
-            return number_format_builtin::locale_string(
+            let step = pin!(number_format_builtin::locale_string(
                 host,
                 budget,
                 heap,
                 number,
                 call.arg(0),
                 call.arg(1),
-            )
-            .await;
+            ))
+            .await?;
+            return Ok(CallStep::Complete(step));
         }
         Outcome::Text(length) => bytes.get(..length).ok_or(Fault::InvalidState)?,
     };
-    let string = ascii_string(host, budget, heap, text).await?;
-    Ok(BuiltinStep::Return(Value::String(string)))
+    let string = pin!(ascii_string(host, budget, heap, text)).await?;
+    Ok(CallStep::Complete(BuiltinStep::Return(Value::String(
+        string,
+    ))))
 }
 
 fn prepare<H>(
@@ -182,7 +408,7 @@ where
     let number = if call.args.is_empty() {
         0.0
     } else if let Value::BigInt(id) = call.arg(0) {
-        // TODO(anp) round nonzero integers when BigInt storage is accessible.
+        // The resumable entry rounds every nonzero integer before this step.
         if id != BigIntId::new(0) {
             return Err(Fault::Unsupported);
         }
@@ -196,9 +422,57 @@ where
     let Some(target) = call.new_target else {
         return Ok(Outcome::Step(BuiltinStep::Return(Value::Number(number))));
     };
-    let prototype =
-        get_prototype_from_constructor(host, budget, heap, target, Intrinsic::NumberPrototype)?;
-    Ok(Outcome::Boxed(number, prototype))
+    Ok(
+        match to_object::prototype(host, budget, heap, target, Intrinsic::NumberPrototype)? {
+            Prototype::Ready(id) => Outcome::Boxed(number, id),
+            Prototype::Getter(callee) => Outcome::PrototypeGetter(number, target, callee),
+        },
+    )
+}
+
+async fn wrap<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    number: f64,
+    prototype: ObjectId,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
+    let id = heap.create_object(host, budget, ObjectKind::Number(number), Some(prototype))?;
+    Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(id))))
+}
+
+/// The decimal spelling of a canonical integer is a complete numeral
+/// with no leading zeroes or exponent. Other radices may consume a prefix.
+async fn parse_integer<H>(
+    host: &H,
+    budget: &mut Budget,
+    integers: &BigInts<H>,
+    id: BigIntId,
+    radix: i32,
+) -> Result<f64, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    let integer = integers.get(id)?;
+    if matches!(radix, 0 | 10) {
+        return bigint_ops::to_number(host, budget, integers, id);
+    }
+    if !(2..=36).contains(&radix) {
+        return Ok(f64::NAN);
+    }
+    pin!(bigint_format::with_decimal(
+        host,
+        budget,
+        integer,
+        |meter, units| {
+            number_parse::parse_int(units, radix, || meter.charge(host, Resource::Fuel, 1))
+        }
+    ))
+    .await
 }
 
 fn this_number_value<H>(heap: &Heap<H>, receiver: Value) -> Result<Option<f64>, Fault<H::Error>>

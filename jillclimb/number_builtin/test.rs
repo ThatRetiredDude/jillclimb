@@ -4,12 +4,14 @@
 
 use std::collections::TryReserveError;
 
-use call::{BuiltinStep, Call, ErrorKind};
+use bigint_store::BigInts;
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, NumberMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
-use value::{BigIntId, Value};
+use property::{Change, Partial};
+use value::{BigIntId, PropertyKey, Value};
 
 struct Realm {
     heap: Heap<Local>,
@@ -139,6 +141,157 @@ fn constructor() {
         realm.invoke(NumberMethod::IsNaN, call).unwrap(),
         BuiltinStep::Error(ErrorKind::Type)
     );
+}
+
+/// Numeric conversion precedes the inherited prototype getter. Construction
+/// keeps the rounded value across suspension and publishes only on success.
+#[test]
+fn constructor_getter() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    let mut integers = BigInts::new();
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    ready(heap.reserve(&Local, &mut budget, roots + 12, 9)).unwrap();
+    heap.initialize_roots(&Local, &mut budget).unwrap();
+    let default = heap
+        .create_object(&Local, &mut budget, ObjectKind::Number(0.0), None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::NumberPrototype, default)
+        .unwrap();
+    let parent = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let method = NumberMethod::Constructor;
+    let function = ObjectKind::Builtin(Builtin::Number(method));
+    let target = heap
+        .create_object(&Local, &mut budget, function, Some(parent))
+        .unwrap();
+    let getter = heap
+        .create_object(&Local, &mut budget, function, None)
+        .unwrap();
+    let key = heap.intern_str(&Local, &mut budget, "prototype").unwrap();
+    let property = Partial {
+        change: Change::Accessor {
+            get: Some(Some(getter)),
+            set: None,
+        },
+        ..Partial::default()
+    };
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            parent,
+            PropertyKey::String(key),
+            property
+        )
+        .unwrap()
+    );
+    let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
+    let integer =
+        ready(integers.intern64(&Local, &mut budget, 9_007_199_254_740_995, false)).unwrap();
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: Some(target),
+        args: &[Value::Symbol(symbol)],
+    };
+    let count = heap.slot_count().unwrap();
+    let result = ready(number_builtin::begin(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &integers,
+        method,
+        call,
+    ))
+    .unwrap();
+    assert!(matches!(
+        result,
+        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+    ));
+    let call = Call {
+        args: &[Value::BigInt(integer)],
+        ..call
+    };
+    let result = ready(number_builtin::begin(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &integers,
+        method,
+        call,
+    ))
+    .unwrap();
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!(callee, getter);
+    assert_eq!(receiver, Value::Object(target));
+    assert!(args.as_ref().is_empty());
+    let finish = |heap: &mut Heap<Local>, budget: &mut Budget, result| {
+        ready(number_builtin::resume(
+            &Local, budget, heap, &integers, resume, result,
+        ))
+        .unwrap()
+    };
+    let result = finish(&mut heap, &mut budget, Err(Value::Boolean(true)));
+    assert!(matches!(
+        result,
+        CallStep::Complete(BuiltinStep::Throw(Value::Boolean(true)))
+    ));
+    assert_eq!(heap.slot_count().unwrap(), count);
+    for (value, expected) in [(Value::Null, default), (Value::Object(parent), parent)] {
+        let result = finish(&mut heap, &mut budget, Ok(value));
+        let CallStep::Complete(BuiltinStep::Return(Value::Object(boxed))) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(heap.prototype(boxed).unwrap(), Some(expected));
+        let ObjectKind::Number(number) = heap.kind(boxed).unwrap() else {
+            panic!("missing NumberData")
+        };
+        assert_eq!(number, 9_007_199_254_740_996.0);
+    }
+}
+
+/// Nondecimal parsing consumes the canonical decimal digits, with no
+/// intermediate heap entries or outstanding scratch reservations.
+#[test]
+fn parse_integer_text() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    let mut integers = BigInts::new();
+    let id =
+        ready(integers.intern64(&Local, &mut budget, (-123_i64).cast_unsigned(), true)).unwrap();
+    let before = budget.used(Resource::MemoryBytes);
+    for (radix, expected) in [(2.0, -1.0), (3.0, -5.0), (16.0, -291.0), (0.0, -123.0)] {
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: None,
+            args: &[Value::BigInt(id), Value::Number(radix)],
+        };
+        let result = ready(number_builtin::begin(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &integers,
+            NumberMethod::ParseInt,
+            call,
+        ))
+        .unwrap();
+        let CallStep::Complete(result) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(number(result), expected);
+        assert_eq!(heap.slot_count().unwrap(), 0);
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
 }
 
 /// Static predicates do not coerce, while the global forms perform

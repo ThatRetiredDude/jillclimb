@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::cell::Cell;
 use std::fmt;
+use std::future::pending;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
@@ -14,13 +16,23 @@ use value::StringId;
 #[derive(Default)]
 struct Provider {
     refuse: bool,
+    request: Request,
+    cancelled: Cell<bool>,
+}
+
+#[derive(Default)]
+enum Request {
+    #[default]
+    Ready,
+    Short,
+    Pending,
 }
 
 impl Host for Provider {
     type Error = fmt::Error;
 
     fn cancelled(&self) -> bool {
-        false
+        self.cancelled.get()
     }
 }
 
@@ -36,7 +48,11 @@ impl HeapHost for Provider {
         if self.refuse {
             return Err(fmt::Error);
         }
-        Ok(vec![0xffff; count])
+        match self.request {
+            Request::Ready => Ok(vec![0xffff; count]),
+            Request::Short => Ok(Vec::new()),
+            Request::Pending => pending().await,
+        }
     }
 }
 
@@ -55,7 +71,10 @@ where
 #[test]
 fn publish_once() {
     for policy in [Policy::default(), Policy::permissive()] {
-        let mut host = Provider { refuse: true };
+        let mut host = Provider {
+            refuse: true,
+            ..Provider::default()
+        };
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
         let value = BigInt::new(true, &[0, 0, 1]).unwrap();
@@ -208,5 +227,90 @@ fn transient_key() {
         let key = bigint_format::format_in(&host, &mut budget, &mut heap, value, 10).unwrap();
         assert_eq!(heap.string(key).unwrap(), digits);
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
+    }
+}
+
+/// Decimal text is temporary even while its reader runs. Refusal, a short
+/// buffer and dropping a pending request all permit a clean retry.
+#[test]
+fn borrowed_decimal() {
+    let value = BigInt::new(true, &[0, 1]).unwrap();
+    let bytes = 2 * bigint_format::capacity::<fmt::Error>(value, 10).unwrap();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let read = |meter: &mut Budget, units: &[u16]| {
+            assert_eq!(meter.used(Resource::MemoryBytes), bytes);
+            assert_eq!(units, b"-4294967296".map(u16::from));
+            Ok(())
+        };
+        host.refuse = true;
+        assert_eq!(
+            finish(bigint_format::with_decimal(&host, &mut budget, value, read)),
+            Err(Fault::Host(fmt::Error))
+        );
+        host.refuse = false;
+        host.request = Request::Short;
+        assert_eq!(
+            finish(bigint_format::with_decimal(&host, &mut budget, value, read)),
+            Err(Fault::Capacity)
+        );
+        host.request = Request::Pending;
+        {
+            let request = pin!(bigint_format::with_decimal(&host, &mut budget, value, read));
+            assert!(
+                request
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        host.request = Request::Ready;
+        finish(bigint_format::with_decimal(&host, &mut budget, value, read)).unwrap();
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        for capacity in [0, bytes - 1, bytes] {
+            policy.set(Resource::MemoryBytes, Limit::Finite(capacity));
+            let mut meter = Budget::new(&policy);
+            let result = finish(bigint_format::with_decimal(&host, &mut meter, value, read));
+            if capacity == bytes {
+                result.unwrap();
+            } else {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::MemoryBytes)));
+            }
+            assert_eq!(meter.used(Resource::MemoryBytes), 0);
+        }
+    }
+}
+
+/// Cancellation while suspended prevents publication and releases both
+/// reservations, even with all quotas disabled.
+#[test]
+fn cancel_decimal() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider {
+            request: Request::Pending,
+            ..Provider::default()
+        };
+        let mut budget = Budget::new(&policy);
+        let value = BigInt::new(false, &[5]).unwrap();
+        {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut pending = pin!(bigint_format::with_decimal(
+                &host,
+                &mut budget,
+                value,
+                |_, _| Ok(())
+            ));
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+            host.cancelled.set(true);
+            assert_eq!(
+                pending.as_mut().poll(&mut cx),
+                Poll::Ready(Err(Fault::Cancelled))
+            );
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        host.cancelled.set(false);
+        assert_eq!(budget.check(&host), Err(Fault::Cancelled));
     }
 }

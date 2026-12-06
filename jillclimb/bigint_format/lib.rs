@@ -1,6 +1,8 @@
-//! Intern `BigInt` text in the running realm.
+//! Format `BigInt` text in checked temporary or realm storage.
 #![no_std]
 #![forbid(unsafe_code)]
+
+use core::pin::pin;
 
 use bigint::{BigInt, Error};
 use heap::{Heap, HeapHost};
@@ -151,6 +153,34 @@ where
     budget.charge(host, Resource::Fuel, 1)?;
     let capacity = capacity(value, radix)?;
     Style::Radix(radix).create(host, budget, heap, value, capacity)
+}
+
+/// Borrow a decimal spelling without interning it. The temporary storage
+/// remains charged through the callback and is released before completion.
+pub async fn with_decimal<H, T>(
+    host: &H,
+    budget: &mut Budget,
+    value: BigInt<'_>,
+    read: impl FnOnce(&mut Budget, &[u16]) -> Result<T, Fault<H::Error>>,
+) -> Result<T, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let style = Style::Radix(10);
+    let size = style.capacity(value)?;
+    let (storage, mut guard) = pin!(budget.storage(host, size, || host.string_units(size))).await?;
+    let mut buffer = storage;
+    let units = buffer.as_mut();
+    guard.check(host)?;
+    if units.len() != size {
+        return Err(Fault::Capacity);
+    }
+    let length = style.write(host, &mut guard, value, units)?;
+    let result = read(&mut guard, units.get(..length).ok_or(Fault::Capacity)?);
+    drop(buffer);
+    guard.check(host)?;
+    result
 }
 
 /// Format an integer with the English default locale and no options.
