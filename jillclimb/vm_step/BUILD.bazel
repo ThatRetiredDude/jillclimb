@@ -16,6 +16,7 @@ interpreter_library(
         "//jillclimb/cursor",
         "//jillclimb/enumerate",
         "//jillclimb/environment",
+        "//jillclimb/error_object",
         "//jillclimb/functions",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",

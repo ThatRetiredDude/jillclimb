@@ -55,11 +55,7 @@ impl<'a> Action<'a> {
             Instruction::Handler { .. } => Self::Direct(Step::Next),
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::RegExp { .. }
-            | Instruction::AsyncIteratorKey { .. }
             | Instruction::AsyncFromSync { .. }
-            | Instruction::RequireCallable { .. }
-            | Instruction::DisposeKey { .. }
-            | Instruction::SuppressedError { .. }
             | Instruction::YieldResult { .. }
             | Instruction::AddField { .. }
             | Instruction::RunField { .. }
@@ -157,13 +153,13 @@ impl<'a> Action<'a> {
             Instruction::CloneScope => Self::Clone,
             Instruction::This { dst } => Self::Heap(HeapAction::This(dst)),
             Instruction::NewTarget { dst } => Self::Heap(HeapAction::NewTarget(dst)),
-            Instruction::IteratorKey { dst } => Self::Heap(HeapAction::IteratorKey(dst)),
-            Instruction::RequireObject { src } => {
-                if matches!(read(slots, src)?, Value::Object(_)) {
-                    Self::Direct(Step::Next)
-                } else {
-                    Self::Direct(Step::Error(ErrorKind::Type))
-                }
+            Instruction::IteratorKey { .. }
+            | Instruction::AsyncIteratorKey { .. }
+            | Instruction::DisposeKey { .. }
+            | Instruction::RequireCallable { .. }
+            | Instruction::RequireObject { .. }
+            | Instruction::SuppressedError { .. } => {
+                return Self::protocol(instruction, slots, heap);
             }
             Instruction::SetPrototype { object, value } => Self::Heap(HeapAction::SetPrototype(
                 read(slots, object)?,
@@ -224,6 +220,49 @@ impl<'a> Action<'a> {
             _ => return Err(Fault::InvalidState),
         };
         Ok(action)
+    }
+
+    fn protocol<H>(
+        instruction: Instruction,
+        slots: &[Value],
+        heap: Option<&Heap<H>>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let Instruction::RequireObject { src } | Instruction::RequireCallable { src } =
+            instruction
+        {
+            if let Value::Object(id) = read(slots, src)? {
+                let kind = heap.ok_or(Fault::InvalidState)?.kind(id)?;
+                if matches!(instruction, Instruction::RequireObject { .. }) || kind.is_callable() {
+                    return Ok(Self::Direct(Step::Next));
+                }
+            }
+            return Ok(Self::Direct(Step::Error(ErrorKind::Type)));
+        }
+        let action = if let Instruction::SuppressedError {
+            dst,
+            error,
+            suppressed,
+        } = instruction
+        {
+            HeapAction::SuppressedError(dst, read(slots, error)?, read(slots, suppressed)?)
+        } else if let Instruction::IteratorKey { dst } = instruction {
+            HeapAction::Symbol(dst, WellKnownSymbol::Iterator)
+        } else if let Instruction::AsyncIteratorKey { dst } = instruction {
+            HeapAction::Symbol(dst, WellKnownSymbol::AsyncIterator)
+        } else if let Instruction::DisposeKey { dst, asynchronous } = instruction {
+            let key = if asynchronous {
+                WellKnownSymbol::AsyncDispose
+            } else {
+                WellKnownSymbol::Dispose
+            };
+            HeapAction::Symbol(dst, key)
+        } else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(Self::Heap(action))
     }
 
     fn method<E>(
@@ -290,7 +329,8 @@ pub enum HeapAction<'a> {
     Arguments(Register, bool),
     ForInStart(Register, Value),
     ForInNext(Register, Value),
-    IteratorKey(Register),
+    Symbol(Register, WellKnownSymbol),
+    SuppressedError(Register, Value, Value),
     SetPrototype(Value, Value),
     PropertyKey(Register, Value),
 }
@@ -423,10 +463,14 @@ impl HeapAction<'_> {
                 let key = pin!(enumerate::next(host, budget, heap, cursor)).await?;
                 Step::Write(dst, key)
             }
-            Self::IteratorKey(dst) => Step::Write(
-                dst,
-                Value::Symbol(heap.well_known(WellKnownSymbol::Iterator)?),
-            ),
+            Self::Symbol(dst, key) => Step::Write(dst, Value::Symbol(heap.well_known(key)?)),
+            Self::SuppressedError(dst, error, suppressed) => {
+                let id = pin!(error_object::suppressed(
+                    host, budget, heap, error, suppressed
+                ))
+                .await?;
+                Step::Write(dst, Value::Object(id))
+            }
             Self::SetPrototype(object, value) => {
                 let Value::Object(id) = object else {
                     return Err(Fault::InvalidState);
