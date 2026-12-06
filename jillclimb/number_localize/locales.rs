@@ -8,7 +8,7 @@ use number_localize::{Localized, Part, integer_capacity};
 use number_round::WIDTH;
 use number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Locale, Notation,
-    Options, Precision, Range, Style, UnitDisplay,
+    Options, Precision, Range, Sign, Style, UnitDisplay,
 };
 use number_unit::{Currency, Unit, available_units};
 use numbering_system::System;
@@ -136,6 +136,41 @@ fn currency_and_percent() {
     assert_eq!(format(1e6, o), "1 Million US-Dollar");
     o.style = currency(CurrencyDisplay::Code);
     assert_eq!(format(1e6, o), "1\u{a0}Mio.\u{a0}USD");
+    o.locale = Locale::English;
+    o.style = currency(CurrencyDisplay::Symbol);
+    assert_eq!(format(-100.0, o), "($100)");
+    assert_eq!(format(-1e6, o), "-$1M");
+    o.system = System::Arab;
+    assert_eq!(format(-1e6, o), "\u{61c}-$١M");
+    o.system = System::Latn;
+    o.locale = Locale::IndianEnglish;
+    assert_eq!(format(-1e17, o), "-$100,000LCr");
+    o.locale = Locale::English;
+    o.style = Style::Currency {
+        code: Currency::parse(&b"XCG".map(u16::from)).unwrap(),
+        display: CurrencyDisplay::Symbol,
+        sign: CurrencySign::Standard,
+    };
+    assert_eq!(format(1.0, o), "Cg.\u{a0}1");
+}
+
+/// Arabic decimal patterns can override one directional mark without
+/// overriding the other sign or the extended Arabic numbering system.
+#[test]
+fn sign_marks() {
+    let mut o = options(Locale::Korean);
+    o.system = System::Arab;
+    assert_eq!(format(-2.0, o), "\u{200f}-٢");
+    o.locale = Locale::Taiwan;
+    assert_eq!(format(-2.0, o), "-٢");
+    o.sign = Sign::Always;
+    assert_eq!(format(2.0, o), "\u{61c}+٢");
+    o.system = System::Arabext;
+    assert_eq!(format(2.0, o), "+\u{200e}۲");
+    o = options(Locale::IndianEnglish);
+    o.system = System::Arab;
+    o.style = Style::Percent;
+    assert_eq!(format(12345.67, o), "١٬٢٣٤٬٥٦٧٪\u{61c}");
 }
 
 /// Measurements can surround both the signed number and the scale.

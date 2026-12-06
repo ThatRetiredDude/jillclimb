@@ -15,7 +15,7 @@ struct Scale {
 ///
 /// # Panics
 /// Aborts generation if a required field or supported pattern is missing.
-pub fn emit(numbers: &[&str]) {
+pub fn emit(numbers: &[&str], plural: &str) {
     let symbols = sections(numbers, "symbols", "latn");
     for (field, key) in [
         ("decimal", "decimal"),
@@ -29,6 +29,8 @@ pub fn emit(numbers: &[&str]) {
             .unwrap();
         println!("{field}: {value:?},");
     }
+    marks(numbers, "arab");
+    marks(numbers, "arabext");
     let range = sections(numbers, "miscPatterns", "latn")
         .iter()
         .find_map(|s| s.field("pattern", "type", Some("range")))
@@ -62,6 +64,11 @@ pub fn emit(numbers: &[&str]) {
         .unwrap();
     assert!(matches!(space, "" | "\u{a0}"));
     println!("percent_space: {space:?},");
+    let arab = sections(numbers, "percentFormats", "arab");
+    assert_eq!(
+        standard(&arab, "percentFormat", None).as_deref(),
+        Some("#,##0%")
+    );
 
     let monetary = sections(numbers, "currencyFormats", "latn");
     let name = monetary
@@ -88,8 +95,29 @@ pub fn emit(numbers: &[&str]) {
     let short = compact(&decimal, "short");
     let long = compact(&decimal, "long");
     assert!(!short.is_empty());
-    scales("short", &short);
-    scales("long", if long.is_empty() { &short } else { &long });
+    scales("short", &short, plural);
+    scales("long", if long.is_empty() { &short } else { &long }, plural);
+}
+
+fn marks(numbers: &[&str], system: &str) {
+    let symbols = sections(numbers, "symbols", system);
+    println!("{system}: Signs {{");
+    for (key, ch) in [("plus", '+'), ("minus", '-')] {
+        let name = format!("{key}Sign");
+        let sign = symbols
+            .iter()
+            .find_map(|entry| entry.field(&name, "alt", None))
+            .unwrap();
+        let (before, after) = sign.split_once(ch).unwrap();
+        assert!(
+            before
+                .chars()
+                .chain(after.chars())
+                .all(|c| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}'))
+        );
+        println!("{key}: Label {{ before: {before:?}, after: {after:?} }},");
+    }
+    println!("}},");
 }
 
 fn sections<'a>(numbers: &[&'a str], field: &str, system: &str) -> Vec<Element<'a>> {
@@ -162,7 +190,7 @@ fn compact(groups: &[Element<'_>], width: &str) -> BTreeMap<usize, Scale> {
     map
 }
 
-fn scales(width: &str, entries: &BTreeMap<usize, Scale>) {
+fn scales(width: &str, entries: &BTreeMap<usize, Scale>, plural: &str) {
     println!("{width}: &[");
     let mut prior = None;
     for (&magnitude, scale) in entries {
@@ -183,9 +211,16 @@ fn scales(width: &str, entries: &BTreeMap<usize, Scale>) {
         assert_eq!(first, power);
         if power == magnitude {
             println!("Compact {{ power: {power}, one: {one:?}, other: {other:?} }},");
-            prior = Some((power, other));
+            prior = Some((power, one, other));
         } else {
-            assert_eq!(prior.as_ref(), Some(&(power, other)));
+            let (previous, singular, suffix) = prior.as_ref().unwrap();
+            assert_eq!(*previous, power);
+            assert_eq!(*suffix, other);
+            // German and European Portuguese require i = 1 and v = 0
+            // for singular. Their 10+ rows repeat the plural label.
+            if *singular != one {
+                assert!(matches!(plural, "de" | "pt-PT") && one == other);
+            }
         }
     }
     println!("],");

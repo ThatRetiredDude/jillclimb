@@ -111,7 +111,12 @@ impl<'a> Localized<'a> {
         let style = self.options.style;
         let system = self.options.system;
         let table = Table::get(self.options.locale);
-        let pattern = self.currency_pattern(table);
+        let mut pattern = self.currency_pattern(table);
+        if pattern.is_some() && self.has_compact_scale() {
+            // Compact currency affixes use the locale's plain placement
+            // and minus sign. Grouping keeps the original style.
+            pattern = Some(&table.standard);
+        }
         let mut buffer = [0; LABEL_WIDTH];
         let mut unit_after = "";
         if let Style::Unit { unit, display } = style {
@@ -150,11 +155,14 @@ impl<'a> Localized<'a> {
             && pattern.placement != Placement::Suffix
         {
             emit("currency", symbol)?;
-            // CLDR currencySpacing can separate an alphabetic prefix
-            // from digits even in a pattern without explicit spacing.
+            // The bundled non-symbol prefixes end in a letter or a
+            // period. CLDR currencySpacing separates them from digits.
             if pattern.placement == Placement::SpacedPrefix
                 || (matches!(self.amount, Amount::Finite(_) | Amount::Integer(..))
-                    && symbol.chars().next_back().is_some_and(char::is_alphabetic))
+                    && symbol
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphabetic() || c == '.'))
             {
                 emit("literal", "\u{a0}")?;
             }
@@ -197,7 +205,9 @@ impl<'a> Localized<'a> {
             } => {
                 let code = code.code().ok_or(Fault::InvalidState)?;
                 let label = match table.currency(code) {
-                    Some(data) if self.label_is_one(table, false)? => data.one,
+                    Some(data) if data.one != data.other && self.label_is_one(table, false)? => {
+                        data.one
+                    }
                     Some(data) => data.other,
                     None => code,
                 };
@@ -225,6 +235,15 @@ impl<'a> Localized<'a> {
 
     pub const fn range_separator(&self) -> &'static str {
         Table::get(self.options.locale).range
+    }
+
+    const fn has_compact_scale(&self) -> bool {
+        matches!(self.options.notation, Notation::Compact(_))
+            && match self.amount {
+                Amount::Finite(n) => n.power != 0,
+                Amount::Integer(n, _) => n.power != 0,
+                Amount::Nan | Amount::Infinity => false,
+            }
     }
 
     fn currency_pattern(&self, table: &'static Table) -> Option<&'static CurrencyPattern> {
@@ -322,23 +341,28 @@ impl<'a> Localized<'a> {
         }
     }
 
-    // CLDR's root Arabic and extended Arabic decimal symbols carry
-    // directionality marks. These have their own literal part type.
+    // The sign can have different directional literals on either side.
     fn sign<E>(
         &self,
         kind: &'static str,
         text: &str,
         emit: &mut impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
-        let system = self.options.system;
-        if system == System::Arab {
-            emit("literal", "\u{61c}")?;
-        } else if system == System::Arabext {
-            emit("literal", "\u{200e}")?;
+        let table = Table::get(self.options.locale);
+        let signs = if self.options.system == System::Arab {
+            &table.arab
+        } else if self.options.system == System::Arabext {
+            &table.arabext
+        } else {
+            return emit(kind, text);
+        };
+        let marks = if text == "-" { signs.minus } else { signs.plus };
+        if !marks.before.is_empty() {
+            emit("literal", marks.before)?;
         }
         emit(kind, text)?;
-        if system == System::Arabext {
-            emit("literal", "\u{200e}")?;
+        if !marks.after.is_empty() {
+            emit("literal", marks.after)?;
         }
         Ok(())
     }
@@ -365,9 +389,13 @@ impl<'a> Localized<'a> {
             let tail = numeral.stride.checked_mul(3).ok_or(Fault::Overflow)?;
             let start = offset.checked_sub(tail).ok_or(Fault::InvalidState)?;
             let (leading, last) = whole.split_at_checked(start).ok_or(Fault::InvalidState)?;
-            let secondary = self
-                .currency_pattern(table)
-                .map_or(table.secondary, |p| p.secondary);
+            let secondary =
+                if self.options.style == Style::Percent && self.options.system == System::Arab {
+                    3
+                } else {
+                    self.currency_pattern(table)
+                        .map_or(table.secondary, |p| p.secondary)
+                };
             let width = secondary
                 .checked_mul(numeral.stride)
                 .ok_or(Fault::Overflow)?;
@@ -418,7 +446,7 @@ impl<'a> Localized<'a> {
                 if power != 0 {
                     let scale =
                         number_round::compact(self.options, power).ok_or(Fault::InvalidState)?;
-                    let text = if self.label_is_one(table, true)? {
+                    let text = if scale.one != scale.other && self.label_is_one(table, true)? {
                         scale.one
                     } else {
                         scale.other

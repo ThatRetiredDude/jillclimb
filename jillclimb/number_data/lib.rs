@@ -26,6 +26,8 @@ pub struct Table {
     pub standard: CurrencyPattern,
     pub accounting: CurrencyPattern,
     pub arabic: CurrencyPattern,
+    pub arab: Signs,
+    pub arabext: Signs,
     short: &'static [Compact],
     long: &'static [Compact],
     currencies: &'static [Currency],
@@ -78,6 +80,12 @@ pub struct CurrencyPattern {
     pub placement: Placement,
     pub parentheses: bool,
     pub secondary: usize,
+}
+
+/// Directional literals surrounding the sign of a number or exponent.
+pub struct Signs {
+    pub minus: Label,
+    pub plus: Label,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
