@@ -9,7 +9,7 @@ use access::{Get, Selection, Set};
 use call::BuiltinStep::{Error, Return, Throw};
 use call::CallStep::Complete;
 use call::{Arguments, Call, CallStep, ErrorKind, Source};
-use coerce::{Text, to_property_key};
+use coerce::PropertyName;
 use heap::{Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
 use intrinsic::ReflectMethod;
 use own_properties::{Properties, own_properties};
@@ -86,34 +86,6 @@ impl Chain {
                 value,
                 receiver,
             },
-        }
-    }
-}
-
-/// The spelling of a primitive without an interned key. An ordinary read
-/// only needs these units, even when it finds a virtual string property.
-#[derive(Clone, Copy)]
-enum Name<'a> {
-    Existing(PropertyKey),
-    Unstored(&'a [u16]),
-}
-
-impl Name<'_> {
-    async fn retain<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-    ) -> Result<PropertyKey, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        match self {
-            Self::Existing(key) => Ok(key),
-            Self::Unstored(units) => {
-                pin!(heap.reserve(host, budget, 1, units.len())).await?;
-                Ok(PropertyKey::String(heap.intern(host, budget, units)?))
-            }
         }
     }
 }
@@ -336,18 +308,8 @@ where
             })
         }));
     };
-    let text;
-    let name = if matches!(name, Value::String(_) | Value::Symbol(_)) {
-        Name::Existing(pin!(to_property_key(host, budget, heap, name)).await?)
-    } else {
-        budget.charge(host, Resource::Fuel, 1)?;
-        text = Text::new(name)?.ok_or(Fault::InvalidState)?;
-        let spelling = text.inline().ok_or(Fault::InvalidState)?;
-        match heap.find(host, budget, spelling)? {
-            Some(id) => Name::Existing(PropertyKey::String(id)),
-            None => Name::Unstored(spelling),
-        }
-    };
+    let mut text = None;
+    let name = PropertyName::new(host, budget, heap, name, &mut text)?;
     match property {
         Property::Chain(chain) => pin!(lookup(host, budget, heap, target, name, chain)).await,
         Property::Own(query) => pin!(own(host, budget, heap, target, name, query)).await,
@@ -359,13 +321,13 @@ async fn own<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     target: ObjectId,
-    name: Name<'_>,
+    name: PropertyName<'_>,
     query: Own,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    if let Name::Unstored(units) = name
+    if let PropertyName::Unstored(units) = name
         && matches!(query, Own::Describe | Own::Delete)
         && !matches!(
             heap.kind(target)?,
@@ -452,15 +414,15 @@ async fn lookup<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     target: ObjectId,
-    name: Name<'_>,
+    name: PropertyName<'_>,
     chain: Chain,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let access = match name {
-        Name::Existing(key) => access::select(host, budget, heap, target, key)?,
-        Name::Unstored(units) => access::select_named(host, budget, heap, target, units)?,
+        PropertyName::Existing(key) => access::select(host, budget, heap, target, key)?,
+        PropertyName::Unstored(units) => access::select_named(host, budget, heap, target, units)?,
     };
     let own = match access {
         // A namespace rejects every [[Set]], including an absent inherited
@@ -539,7 +501,7 @@ async fn assign<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     object: ObjectId,
-    name: Name<'_>,
+    name: PropertyName<'_>,
     value: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -551,8 +513,8 @@ where
         return Ok(step.map_resume(|next| Resume(Phase::Definition(next))));
     }
     let key = match name {
-        Name::Existing(key) => key,
-        Name::Unstored(units) => {
+        PropertyName::Existing(key) => key,
+        PropertyName::Unstored(units) => {
             // Primitive spellings cannot be "length". An ordinary write
             // and its new name can therefore be committed in one batch.
             if !heap.extensible(object)? {
