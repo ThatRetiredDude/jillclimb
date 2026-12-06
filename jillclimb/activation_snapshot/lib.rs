@@ -130,6 +130,7 @@ where
             return Err(Fault::InvalidState);
         };
         if cursor.generator != Some(owner)
+            || cursor.resumer.is_some()
             || cursor.destination.is_some()
             || cursor.callee.ok_or(Fault::InvalidState)?.index() >= owner.index()
         {

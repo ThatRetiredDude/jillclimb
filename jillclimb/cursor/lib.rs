@@ -10,7 +10,7 @@ use environment::{EnvironmentHost, EnvironmentId, Environments};
 use jobs::Callbacks;
 use policy::{Budget, Fault, Resource};
 use programs::CodeId;
-use value::{ObjectId, Value};
+use value::{ObjectId, RealmId, Value};
 
 /// Suspended callers retain the position of the pending instruction so a
 /// guest exception can find the same handler as a synchronous throw.
@@ -30,6 +30,8 @@ pub struct Cursor {
     pub construct: Option<Receiver>,
     /// Generator instance that owns this activation after its initial suspension.
     pub generator: Option<ObjectId>,
+    /// The current synchronous generator method's realm, cleared on yield.
+    pub resumer: Option<RealmId>,
     /// Resolving functions for the result of an async function call.
     pub async_body: Option<AsyncBody>,
     /// A caller instruction's result, or no register for a host or builtin.
@@ -49,6 +51,7 @@ impl Cursor {
             callee: None,
             construct: None,
             generator: None,
+            resumer: None,
             async_body: None,
             destination: None,
         }
