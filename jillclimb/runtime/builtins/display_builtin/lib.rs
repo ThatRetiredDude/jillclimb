@@ -10,7 +10,7 @@ use jillclimb_display_names::Name;
 use jillclimb_display_style::{Fallback, Kind, LanguageDisplay, Locale, Settings, Style};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intl_option::{Options, Step};
-use jillclimb_intl_record::{Data, Size};
+use jillclimb_intl_record::{Data, publish_record};
 use jillclimb_intrinsic::{DisplayNamesMethod, Intrinsic};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
@@ -306,23 +306,8 @@ impl<H: HeapHost> Context<'_, H> {
             ("type", Data::String(settings.kind.name())),
             ("fallback", Data::String(settings.fallback.name())),
         ];
-        let mut size = Size::default();
-        size.record(fields.into_iter().chain(language))?;
-        pin!(
-            self.heap
-                .reserve(self.host, self.budget, size.slots, size.units)
-        )
-        .await?;
-        let mut batch = self.heap.batch();
-        let result = jillclimb_intl_record::record(
-            self.host,
-            self.budget,
-            &mut batch,
-            fields.into_iter().chain(language),
-        )?;
-        self.budget.check(self.host)?;
-        batch.commit();
-        Ok(result)
+        let entries = || fields.iter().copied().chain(language);
+        pin!(publish_record(self.host, self.budget, self.heap, entries)).await
     }
 }
 

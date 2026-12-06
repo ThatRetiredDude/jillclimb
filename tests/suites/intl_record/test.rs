@@ -3,7 +3,7 @@
 
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_intl_record::{Data, PartField, Parts, Size, Source, record};
+use jillclimb_intl_record::{Data, PartField, Parts, Size, Source, publish_record};
 use jillclimb_policy::{Budget, Fault, Policy};
 use jillclimb_property::Kind;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -131,7 +131,8 @@ fn unit_parts() {
 /// record creation without leaking staged keys into the realm.
 #[test]
 fn failed_record() {
-    let fields = [("unused-key-123", Value::Object(ObjectId::new(u32::MAX)))];
+    let invalid = Value::Object(ObjectId::new(u32::MAX));
+    let fields = [("unused-key-123", Data::Value(invalid))];
     let mut size = Size {
         slots: 0,
         units: usize::MAX,
@@ -141,10 +142,11 @@ fn failed_record() {
     assert_eq!(size, old);
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
-    let mut size = Size::default();
-    size.record::<(), _>(fields).unwrap();
-    ready(heap.reserve(&Local, &mut budget, size.slots, size.units)).unwrap();
-    record(&Local, &mut budget, &mut heap.batch(), fields).unwrap_err();
+    let entries = || fields.iter().copied();
+    assert!(matches!(
+        ready(publish_record(&Local, &mut budget, &mut heap, entries)),
+        Err(Fault::InvalidState)
+    ));
     assert!(
         heap.find(&Local, &mut budget, &b"unused-key-123".map(u16::from))
             .unwrap()

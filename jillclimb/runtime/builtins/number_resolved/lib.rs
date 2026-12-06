@@ -5,7 +5,7 @@ use core::iter::once;
 use core::pin::pin;
 
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_intl_record::{Data, Size};
+use jillclimb_intl_record::{Data, Size, publish_record};
 use jillclimb_number_options::Name;
 use jillclimb_number_style::{
     DigitOptions, Grouping, Notation, Options, PluralOptions, Precision, RoundingMode, Style,
@@ -55,14 +55,7 @@ where
             .flatten()
             .chain(rounding.iter().copied())
     };
-    let mut size = Size::default();
-    size.record(fields())?;
-    pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
-    let mut batch = heap.batch();
-    let object = jillclimb_intl_record::record(host, budget, &mut batch, fields())?;
-    budget.check(host)?;
-    batch.commit();
-    Ok(object)
+    pin!(publish_record(host, budget, heap, fields)).await
 }
 
 /// Build Table 32 and its fresh category array in the same batch.

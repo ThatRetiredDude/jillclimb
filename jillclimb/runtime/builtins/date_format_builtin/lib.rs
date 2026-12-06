@@ -3,11 +3,12 @@
 #![no_std]
 
 use core::fmt::{Display, Write};
+use core::pin::pin;
 
 use jillclimb_date_locale::{Locale, Resolved};
 use jillclimb_date_style::{Options, TimeZone};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_intl_record::{Data, Size, record};
+use jillclimb_intl_record::{Data, publish_record};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_utf16::Writer;
 use jillclimb_value::{ObjectId, StringId, Value};
@@ -52,14 +53,8 @@ where
 {
     let mut buffer = [0; TimeZone::WIDTH];
     let zone = spelling(&mut buffer, options.settings().time_zone)?;
-    let mut size = Size::default();
-    size.record(fields(locale, options, zone))?;
-    heap.reserve(host, budget, size.slots, size.units).await?;
-    let mut batch = heap.batch();
-    let value = record(host, budget, &mut batch, fields(locale, options, zone))?;
-    budget.check(host)?;
-    batch.commit();
-    Ok(value)
+    let entries = || fields(locale, options, zone);
+    pin!(publish_record(host, budget, heap, entries)).await
 }
 
 // ECMA-402 Table 15. A time style exposes its hour cycle, but keeps

@@ -8,7 +8,7 @@ use jillclimb_call::ErrorKind;
 use jillclimb_duration::Unit;
 use jillclimb_duration_style::{Builder, Locale, Options, Style, UnitStyle, display_name};
 use jillclimb_heap::HeapHost;
-use jillclimb_intl_record::{Data, Size};
+use jillclimb_intl_record::{Data, publish_record};
 use jillclimb_locale_list::Number;
 use jillclimb_numbering_system::System;
 use jillclimb_policy::Fault;
@@ -152,15 +152,8 @@ where
         .locale()
         .spell(options.extension(), &mut name)
         .ok_or(Fault::InvalidState)?;
-    let mut size = Size::default();
-    size.record(fields(options, name))?;
-    pin!(cx.heap.reserve(cx.host, cx.budget, size.slots, size.units)).await?;
-    let mut batch = cx.heap.batch();
-    let value =
-        jillclimb_intl_record::record(cx.host, cx.budget, &mut batch, fields(options, name))?;
-    cx.budget.check(cx.host)?;
-    batch.commit();
-    Ok(value)
+    let entries = || fields(options, name);
+    pin!(publish_record(cx.host, cx.budget, cx.heap, entries)).await
 }
 
 fn fields(options: Options, name: &[u16]) -> impl Iterator<Item = (&'static str, Data<'_>)> {

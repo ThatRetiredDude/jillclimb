@@ -11,7 +11,7 @@ use jillclimb_coerce::{Text, to_boolean};
 use jillclimb_collator_style::{CaseFirst, Collation, Locale, Options, Order, Sensitivity, Usage};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intl_option::Kind;
-use jillclimb_intl_record::{Data, Size};
+use jillclimb_intl_record::{Data, publish_record};
 use jillclimb_intrinsic::{Builtin, CollatorMethod, Intrinsic, StringMethod};
 use jillclimb_language_tag::{Keyword, LanguageTag, is_well_formed_type};
 use jillclimb_policy::{Budget, Fault, Resource, Stop};
@@ -443,18 +443,8 @@ impl<H: HeapHost> Context<'_, H> {
             ("numeric", Data::Value(Value::Boolean(settings.numeric))),
             ("caseFirst", Data::String(settings.case_first.name())),
         ];
-        let mut size = Size::default();
-        size.record(fields)?;
-        pin!(
-            self.heap
-                .reserve(self.host, self.budget, size.slots, size.units)
-        )
-        .await?;
-        let mut batch = self.heap.batch();
-        let result = jillclimb_intl_record::record(self.host, self.budget, &mut batch, fields)?;
-        self.budget.check(self.host)?;
-        batch.commit();
-        Ok(result)
+        let entries = || fields.iter().copied();
+        pin!(publish_record(self.host, self.budget, self.heap, entries)).await
     }
 }
 

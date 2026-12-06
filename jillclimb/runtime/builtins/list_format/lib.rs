@@ -3,8 +3,10 @@
 
 #![no_std]
 
+use core::pin::pin;
+
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_intl_record::{Data, Parts, Size};
+use jillclimb_intl_record::{Data, Parts, Size, publish_record};
 use jillclimb_list_style::Format;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{StringId, Value};
@@ -158,12 +160,6 @@ where
         ("type", Data::String(format.kind().name())),
         ("style", Data::String(format.style().name())),
     ];
-    let mut size = Size::default();
-    size.record(fields)?;
-    heap.reserve(host, budget, size.slots, size.units).await?;
-    let mut batch = heap.batch();
-    let value = jillclimb_intl_record::record(host, budget, &mut batch, fields)?;
-    budget.check(host)?;
-    batch.commit();
-    Ok(value)
+    let entries = || fields.iter().copied();
+    pin!(publish_record(host, budget, heap, entries)).await
 }

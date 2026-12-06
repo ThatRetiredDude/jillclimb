@@ -8,7 +8,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text, to_number};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intl_option::Kind;
-use jillclimb_intl_record::{Data, PartField, Size};
+use jillclimb_intl_record::{Data, PartField, publish_record};
 use jillclimb_intl_render::{Output, Pattern};
 use jillclimb_intrinsic::{Intrinsic, RelativeTimeFormatMethod as Method};
 use jillclimb_locale_list::Available;
@@ -458,18 +458,8 @@ where
             ("numeric", Data::String(options.numeric.name())),
             ("numberingSystem", Data::String(options.system.name())),
         ];
-        let mut size = Size::default();
-        size.record(fields)?;
-        pin!(
-            self.heap
-                .reserve(self.host, self.budget, size.slots, size.units)
-        )
-        .await?;
-        let mut batch = self.heap.batch();
-        let result = jillclimb_intl_record::record(self.host, self.budget, &mut batch, fields)?;
-        self.budget.check(self.host)?;
-        batch.commit();
-        Ok(result)
+        let entries = || fields.iter().copied();
+        pin!(publish_record(self.host, self.budget, self.heap, entries)).await
     }
 
     async fn render(

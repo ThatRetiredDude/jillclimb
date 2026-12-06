@@ -3,6 +3,8 @@
 
 #![no_std]
 
+use core::pin::pin;
+
 use jillclimb_array_like::{array_from_list, create_index, list_capacity};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
@@ -158,6 +160,29 @@ impl From<Option<Source>> for PartField {
     fn from(source: Option<Source>) -> Self {
         Self::Source(source)
     }
+}
+
+/// Publish a single resolved-options object. Recreate the bounded field
+/// iterator after reservation so it need not live across suspension.
+/// Both visits must yield the same fields in specification order.
+pub async fn publish_record<'a, H, I>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    fields: impl Fn() -> I,
+) -> Result<Value, Fault<H::Error>>
+where
+    H: HeapHost,
+    I: Iterator<Item = (&'static str, Data<'a>)>,
+{
+    let mut size = Size::default();
+    size.record(fields())?;
+    pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
+    let mut batch = heap.batch();
+    let value = record(host, budget, &mut batch, fields())?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(value)
 }
 
 /// Install fresh, configurable, enumerable, writable data properties in

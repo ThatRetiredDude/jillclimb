@@ -269,3 +269,42 @@ fn native_stack() {
         .join()
         .unwrap();
 }
+
+/// Every formatter creates a fresh record with locale first. Defining that
+/// writable data property must bypass an inherited setter.
+#[test]
+fn resolved_options_are_own_data() {
+    let source = r"
+        const formatters = [
+            new Intl.Collator('en'),
+            new Intl.DateTimeFormat('en', {timeZone: 'UTC'}),
+            new Intl.DisplayNames('en', {type: 'language'}),
+            new Intl.DurationFormat('en'),
+            new Intl.ListFormat('en'),
+            new Intl.NumberFormat('en'),
+            new Intl.RelativeTimeFormat('en')
+        ];
+        Object.defineProperty(Object.prototype, 'locale', {set() { throw 1; }});
+        formatters.every(f => {
+            const a = f.resolvedOptions();
+            const d = Object.getOwnPropertyDescriptor(a, 'locale');
+            a.locale = 'changed';
+            const b = f.resolvedOptions();
+            return Object.getPrototypeOf(a) === Object.prototype &&
+                Object.keys(a)[0] === 'locale' && d.value === 'en' &&
+                d.writable && d.enumerable && d.configurable &&
+                a !== b && b.locale === 'en';
+        });
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
