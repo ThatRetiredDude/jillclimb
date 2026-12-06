@@ -115,3 +115,23 @@ fn nested_conversions() {
         .join()
         .unwrap();
 }
+
+/// A prototype trap runs after size conversion. Its mutations affect
+/// bounds, and revocation blocks fallback to the intrinsic prototype.
+#[test]
+fn intercepted_prototype() {
+    check(
+        "var b=new ArrayBuffer(6,{maxByteLength: 8}), log=''; \
+         var n={valueOf:function(){log+='n';return 4;}}; \
+         var t=new Proxy(DataView.bind(null),{get:function(o,k,r){ \
+         if(k==='prototype'&&r===t)log+='p';b.resize(2);return DataView.prototype;}}); \
+         try{Reflect.construct(DataView,[b,1,n],t);}catch(e){if(e instanceof RangeError)log+='r';} log==='npr'",
+    );
+    check(
+        "var b=new ArrayBuffer(1), log=''; \
+         var r=Proxy.revocable(DataView.bind(null),{get:function(){r.revoke();return null;}}); \
+         try{Reflect.construct(DataView,[b],r.proxy);}catch(e){if(e instanceof TypeError)log+='r';} \
+         var h=Proxy.revocable(DataView.bind(null),{get:function(){h.revoke();return DataView.prototype;}}); \
+         log==='r' && Reflect.construct(DataView,[b],h.proxy).buffer===b",
+    );
+}

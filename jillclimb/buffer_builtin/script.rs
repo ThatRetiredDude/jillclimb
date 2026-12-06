@@ -156,3 +156,30 @@ fn nested_conversions() {
         .join()
         .unwrap();
 }
+
+/// Proxy-backed options and constructor properties observe the original
+/// receiver. A throwing trap must prevent any subsequent reads.
+#[test]
+fn proxy_reads() {
+    check(
+        "var log='', opt=new Proxy({}, {get:function(o,k,r){if(k==='maxByteLength'&&r===opt)log+='o';return 3;}}); \
+         var target=new Proxy(ArrayBuffer.bind(null),{get:function(o,k,r){if(k==='prototype'&&r===target)log+='p';return ArrayBuffer.prototype;}}); \
+         var b=Reflect.construct(ArrayBuffer,[2,opt],target); \
+         var c=new Proxy({}, {get:function(o,k,r){if(k===Symbol.species&&r===c)log+='s';throw 8;}}); \
+         b.constructor=c;try{b.slice();}catch(e){if(e===8)log+='x';}log==='opsx' && b.resizable",
+    );
+}
+
+/// A prototype getter may revoke its own proxy. A primitive return
+/// requires realm lookup, whereas a returned object is already usable.
+#[test]
+fn revoked_prototype() {
+    for ctor in ["ArrayBuffer", "SharedArrayBuffer"] {
+        let source = "var C=BRAND, result={}, count=0; \
+             function make(v){var h=Proxy.revocable(C.bind(null), {get:function(){h.revoke();return v;}}); \
+             return Reflect.construct(C,[0],h.proxy);} \
+             try{make(2);}catch(e){if(e instanceof TypeError)count++;} \
+             count===1 && Object.getPrototypeOf(make(result))===result";
+        check(&source.replace("BRAND", ctor));
+    }
+}

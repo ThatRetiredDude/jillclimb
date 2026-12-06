@@ -8,13 +8,13 @@ use bigint_store::BigIntHost;
 use binary::{ByteOrder, ElementType, Numeric};
 use buffer_builtin::Failure;
 use buffers::BufferHost;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use constructor_prototype::Step;
 use heap::{HeapHost, ObjectKind};
 use intrinsic::{DataViewMethod, Intrinsic};
 use length::Length;
 use policy::{Fault, Resource};
 use primitive::Hint;
-use to_object::Prototype;
 use typed_array::DataView;
 use value::{ObjectId, Value};
 use view_access::Views;
@@ -28,7 +28,7 @@ pub struct Resume(Next);
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Number(Input, primitive::Resume),
-    Prototype(Create),
+    Prototype(Create, ObjectId),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -294,8 +294,18 @@ where
         }
     };
     match next.0 {
-        Next::Prototype(plan) => {
-            let prototype = to_object::prototype_value(state.heap, value, DEFAULT)?;
+        Next::Prototype(plan, target) => {
+            let Some(prototype) = constructor_prototype::finish(
+                state.host,
+                state.budget,
+                state.heap,
+                target,
+                value,
+                DEFAULT,
+            )?
+            else {
+                return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+            };
             pin!(plan.finish(state, prototype)).await
         }
         Next::Number(input, next) => {
@@ -347,15 +357,19 @@ where
                 action = input.converted(state, value);
             }
             Ok(Action::Prototype(plan, target)) => {
-                return match to_object::prototype(host, state.budget, state.heap, target, DEFAULT)?
-                {
-                    Prototype::Ready(prototype) => pin!(plan.finish(state, prototype)).await,
-                    Prototype::Getter(callee) => Ok(CallStep::Call {
-                        callee,
-                        receiver: Value::Object(target),
-                        args: Arguments::None,
-                        resume: Resume(Next::Prototype(plan)),
-                    }),
+                let step = pin!(constructor_prototype::begin(
+                    host,
+                    state.budget,
+                    state.heap,
+                    target,
+                    DEFAULT
+                ))
+                .await?;
+                return match step {
+                    Step::Ready(proto) => pin!(plan.finish(state, proto)).await,
+                    Step::Invoke(step) => {
+                        Ok(step.map_resume(|()| Resume(Next::Prototype(plan, target))))
+                    }
                 };
             }
         }
