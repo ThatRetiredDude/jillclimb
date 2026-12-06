@@ -5,9 +5,9 @@ use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Policy};
-use property::Descriptor;
-use to_object::{get_prototype_from_constructor, to_object};
-use value::{PropertyKey, StringId, Value};
+use property::{Change, Descriptor, Partial};
+use to_object::{Prototype, get_prototype_from_constructor, prototype, prototype_value, to_object};
+use value::{ObjectId, PropertyKey, StringId, Value};
 
 fn realm() -> (Budget, Heap<Local>) {
     let mut heap = Heap::new();
@@ -137,6 +137,56 @@ fn prototype_resolution() {
             expected
         );
     }
+}
+
+/// An inherited accessor returns the getter to the caller. Its result must
+/// resolve to an existing object or to the original intrinsic fallback.
+#[test]
+fn prototype_getter() {
+    let (mut budget, mut heap) = realm();
+    let function = ObjectKind::Builtin(Builtin::Object(ObjectMethod::Constructor));
+    let parent = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let child = heap
+        .create_object(&Local, &mut budget, function, Some(parent))
+        .unwrap();
+    let getter = heap
+        .create_object(&Local, &mut budget, function, None)
+        .unwrap();
+    let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, "prototype").unwrap());
+    let descriptor = Partial {
+        change: Change::Accessor {
+            get: Some(Some(getter)),
+            set: None,
+        },
+        ..Partial::default()
+    };
+    assert!(
+        heap.define(&Local, &mut budget, parent, key, descriptor)
+            .unwrap()
+    );
+    let default = Intrinsic::StringPrototype;
+    assert_eq!(
+        prototype(&Local, &mut budget, &heap, child, default).unwrap(),
+        Prototype::Getter(getter)
+    );
+    assert!(matches!(
+        get_prototype_from_constructor(&Local, &mut budget, &heap, child, default),
+        Err(Fault::Unsupported)
+    ));
+    assert_eq!(
+        prototype_value(&heap, Value::Object(parent), default).unwrap(),
+        parent
+    );
+    assert_eq!(
+        prototype_value(&heap, Value::Null, default).unwrap(),
+        heap.intrinsic(default).unwrap()
+    );
+    assert!(matches!(
+        prototype_value(&heap, Value::Object(ObjectId::new(u32::MAX)), default),
+        Err(Fault::InvalidState)
+    ));
 }
 
 /// A pre-reserved wrapper remains unpublished if a larger transaction

@@ -6,7 +6,14 @@ use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault};
 use property::Kind;
-use value::{ObjectId, PropertyKey, Value};
+use value::{ObjectId, Value};
+
+/// A getter must run in a guest frame with the new target as its receiver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Prototype {
+    Ready(ObjectId),
+    Getter(ObjectId),
+}
 
 enum Conversion {
     Existing(Option<ObjectId>),
@@ -92,8 +99,52 @@ where
     Conversion::prepare(host, budget, heap, value)?.complete(host, budget, heap)
 }
 
-/// ECMA-262 `GetPrototypeFromConstructor` in a single realm.
-/// The caller has established that `constructor` is constructable.
+/// Begin `GetPrototypeFromConstructor` in a single realm. The caller
+/// establishes constructability and propagates any throw from the getter.
+pub fn prototype<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    constructor: ObjectId,
+    default: Intrinsic,
+) -> Result<Prototype, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    heap.check_value(Value::Object(constructor))?;
+    let name = b"prototype".map(u16::from);
+    let descriptor = heap.lookup_units(host, budget, constructor, &name)?;
+    let value = match descriptor.map(|d| d.kind) {
+        Some(Kind::Data { value, .. }) => value,
+        Some(Kind::Accessor {
+            get: Some(callee), ..
+        }) => return Ok(Prototype::Getter(callee)),
+        Some(Kind::Accessor { get: None, .. }) | None => Value::Undefined,
+    };
+    let proto = prototype_value(heap, value, default)?;
+    budget.check(host)?;
+    Ok(Prototype::Ready(proto))
+}
+
+/// Resolve a data value or the successful return of a prototype getter.
+pub fn prototype_value<H>(
+    heap: &Heap<H>,
+    value: Value,
+    default: Intrinsic,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    heap.check_value(value)?;
+    if let Value::Object(id) = value {
+        Ok(id)
+    } else {
+        heap.intrinsic(default)
+    }
+}
+
+/// Direct callers can only resolve a prototype without guest callbacks.
 pub fn get_prototype_from_constructor<H>(
     host: &H,
     budget: &mut Budget,
@@ -104,21 +155,9 @@ pub fn get_prototype_from_constructor<H>(
 where
     H: HeapHost,
 {
-    budget.check(host)?;
-    heap.check_value(Value::Object(constructor))?;
-    if let Some(key) = heap.find(host, budget, &b"prototype".map(u16::from))?
-        && let Some(descriptor) =
-            heap.lookup(host, budget, constructor, PropertyKey::String(key))?
-    {
-        match descriptor.kind {
-            Kind::Data {
-                value: Value::Object(proto),
-                ..
-            } => return Ok(proto),
-            // TODO(anp) resume construction after calling the prototype getter.
-            Kind::Accessor { get: Some(_), .. } => return Err(Fault::Unsupported),
-            Kind::Data { .. } | Kind::Accessor { get: None, .. } => {}
-        }
+    match prototype(host, budget, heap, constructor, default)? {
+        Prototype::Ready(id) => Ok(id),
+        // TODO(anp) migrate remaining constructors to the resumable interface.
+        Prototype::Getter(_) => Err(Fault::Unsupported),
     }
-    heap.intrinsic(default)
 }
