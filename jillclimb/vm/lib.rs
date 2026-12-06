@@ -2,7 +2,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::cell::Cell;
 use core::error::Error;
 use core::fmt;
 use core::pin::pin;
@@ -29,6 +28,7 @@ use module_graph::{Evaluation, LinkError, ModuleKey, ModuleLoader, Plan};
 use modules::Instance;
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use programs::{CodeId, Pending, ProgramHost, Programs};
+use realm_lease::{Changes, ReadLease, WriteLease};
 use regexp_host::PatternHost;
 use snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use suspension::{SuspensionHost, Suspensions};
@@ -37,6 +37,8 @@ use vm_call::{Activation, Async, CallArgs, Calls, Flow, Generator};
 use vm_dynamic::DynamicHost;
 use vm_flow::{Step, write};
 use vm_step::Action;
+
+pub use realm_lease::Lock;
 
 const SNAPSHOT_VERSION: u32 = 12;
 
@@ -54,29 +56,6 @@ pub trait Runtime:
     + CollectionHost
 {
     type Lock<T>: Lock<T>;
-}
-
-/// An initially occupied slot. Both operations must be atomic with respect
-/// to each other. The interpreter owns the state while the slot is vacant,
-/// including during suspension. No lock guard lives across an await.
-pub trait Lock<T> {
-    fn occupied(value: T) -> Self;
-    fn acquire(&self) -> Option<T>;
-    fn release(&self, value: T);
-}
-
-impl<T> Lock<T> for Cell<Option<T>> {
-    fn occupied(value: T) -> Self {
-        Self::new(Some(value))
-    }
-
-    fn acquire(&self) -> Option<T> {
-        self.take()
-    }
-
-    fn release(&self, value: T) {
-        self.set(Some(value));
-    }
 }
 
 /// One isolated guest instance. Cumulative execution charges survive calls.
@@ -116,7 +95,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         W: Writer,
     {
-        let Some(lease) = Lease::new(&self.state) else {
+        let Some(lease) = ReadLease::new(&self.state) else {
             return Err(SnapshotError::Busy);
         };
         let State {
@@ -129,7 +108,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             buffers,
             suspensions,
             collections,
-        } = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
+        } = lease.state().ok_or(Fault::InvalidState)?;
         let mut out = Encoder::with_suspensions(
             self.host,
             writer,
@@ -187,10 +166,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
         id: StringId,
         read: impl FnOnce(&[u16]) -> T,
     ) -> Result<T, ExecutionError<H::Error>> {
-        let Some(lease) = Lease::new(&self.state) else {
+        let Some(lease) = ReadLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
-        let state = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
+        let state = lease.state().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
         Ok(read(heap.string(id)?))
     }
@@ -203,10 +182,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
         name: &str,
         binding: HostBinding,
     ) -> Result<ObjectId, ExecutionError<H::Error>> {
-        let Some(mut lease) = Lease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
-        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let heap = pin!(self.heap(&mut state.budget, &mut state.heap)).await?;
         let object = pin!(extension::install(
             self.host,
@@ -217,9 +196,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
             binding,
         ))
         .await?;
-        lease.dirty = true;
-        state.budget.check(self.host)?;
-        lease.dirty = false;
+        changes.mark();
+        changes.publish(self.host, &mut state.budget)?;
         Ok(object)
     }
 
@@ -231,15 +209,14 @@ impl<'h, H: Runtime> Realm<'h, H> {
         object: ObjectId,
         service: Option<ExtensionId>,
     ) -> Result<(), ExecutionError<H::Error>> {
-        let Some(mut lease) = Lease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
-        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
         extension::bind(self.host, &mut state.budget, heap, object, service)?;
-        lease.dirty = true;
-        state.budget.check(self.host)?;
-        lease.dirty = false;
+        changes.mark();
+        changes.publish(self.host, &mut state.budget)?;
         Ok(())
     }
 
@@ -251,10 +228,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
         id: BigIntId,
         read: impl FnOnce(bool, &[u32]) -> T,
     ) -> Result<T, ExecutionError<H::Error>> {
-        let Some(lease) = Lease::new(&self.state) else {
+        let Some(lease) = ReadLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
-        let state = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
+        let state = lease.state().ok_or(Fault::InvalidState)?;
         let integer = state.integers.get(id)?;
         Ok(read(integer.negative(), integer.limbs()))
     }
@@ -267,10 +244,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
         object: ObjectId,
         key: &[u16],
     ) -> Result<Option<OrdinaryProperty>, ExecutionError<H::Error>> {
-        let Some(mut lease) = Lease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
-        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
         Ok(extension::inspect_ordinary(
             self.host,
@@ -285,10 +262,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// Classify an intrinsic error object by its internal slot and direct
     /// prototype. Guest-controlled names and accessors are never read.
     pub fn error_kind(&self, value: Value) -> Result<Option<ErrorKind>, ExecutionError<H::Error>> {
-        let Some(lease) = Lease::new(&self.state) else {
+        let Some(lease) = ReadLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
-        let state = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
+        let state = lease.state().ok_or(Fault::InvalidState)?;
         let Value::Object(id) = value else {
             return Ok(None);
         };
@@ -335,10 +312,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// UTF-8 and invalid JSON both produce guest syntax errors. The input is
     /// data, never JavaScript source or a call to an overridable property.
     pub async fn parse_json(&self, bytes: &[u8]) -> Result<Value, ExecutionError<H::Error>> {
-        let Some(mut lease) = Lease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
-        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let host = self.host;
         state.budget.check(host)?;
         if let Limit::Finite(limit) = state.budget.policy().limit(Resource::SourceBytes)
@@ -352,7 +329,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let step = if let Ok(text) = str::from_utf8(bytes) {
             pin!(heap.reserve(host, &mut frame, 1, text.len())).await?;
             let input = Value::String(heap.intern_str(host, &mut frame, text)?);
-            lease.dirty = true;
+            changes.mark();
             pin!(builtin::dispatch(
                 host,
                 &mut frame,
@@ -373,12 +350,11 @@ impl<'h, H: Runtime> Realm<'h, H> {
             BuiltinStep::Throw(value) => Err(ExecutionError::Exception(value)),
             BuiltinStep::Error(kind) => {
                 let value = pin!(bootstrap::guest_error(host, &mut frame, heap, kind)).await?;
-                lease.dirty = true;
+                changes.mark();
                 Err(ExecutionError::Exception(value))
             }
         };
-        frame.check(host)?;
-        lease.dirty = false;
+        changes.publish(host, &mut frame)?;
         result
     }
 
@@ -388,10 +364,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         B: AsRef<[u8]>,
     {
-        let Some(mut lease) = Lease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
-        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         program.admit(self.host, &mut state.budget)?;
         let root = program.borrowed().ok_or(Fault::Capacity)?;
         let entry = match root.options().goal {
@@ -406,7 +382,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     &root
                 ))
                 .await?;
-                lease.dirty = true;
+                changes.mark();
                 let heap = pin!(self.heap(&mut state.budget, &mut state.heap)).await?;
                 let instance = pin!(Instance::instantiate(
                     self.host,
@@ -420,8 +396,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Entry::Module(instance)
             }
         };
-        let result = pin!(self.drive(state, entry, &mut lease.dirty)).await;
-        let value = state.finish(self.host, &mut lease.dirty, result)?;
+        let result = pin!(self.drive(state, entry, changes)).await;
+        let value = state.finish(self.host, changes, result)?;
         Ok(if matches!(entry, Entry::Module(_)) {
             Value::Undefined
         } else {
@@ -442,12 +418,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
         B: AsRef<[u8]>,
         L: ModuleLoader<Error = H::Error>,
     {
-        let Some(mut lease) = Lease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state) else {
             return Err(ExecutionError::Busy.into());
         };
-        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let host = self.host;
-        let linked = pin!(self.link_modules(state, root, programs, loader, &mut lease.dirty)).await;
+        let linked = pin!(self.link_modules(state, root, programs, loader, changes)).await;
         let mut modules = match linked {
             Ok(modules) => modules,
             Err(LinkError::Guest(kind)) => {
@@ -458,15 +434,13 @@ impl<'h, H: Runtime> Realm<'h, H> {
         };
         let mut result = Ok(Value::Undefined);
         while let Some(instance) = modules.next_module(host, &mut state.budget)? {
-            if let Err(error) =
-                pin!(self.drive(state, Entry::Module(instance), &mut lease.dirty)).await
-            {
+            if let Err(error) = pin!(self.drive(state, Entry::Module(instance), changes)).await {
                 result = Err(error);
                 break;
             }
         }
         modules.finish(&mut state.budget)?;
-        Ok(state.finish(host, &mut lease.dirty, result)?)
+        Ok(state.finish(host, changes, result)?)
     }
 
     async fn link_modules<B, L>(
@@ -475,7 +449,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         root: ModuleKey,
         programs: &[Program<B>],
         loader: &L,
-        dirty: &mut bool,
+        changes: &mut Changes,
     ) -> Result<Evaluation<L::ModuleBuffer>, LinkError<H::Error>>
     where
         B: AsRef<[u8]>,
@@ -490,7 +464,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             loader
         ))
         .await?;
-        *dirty = true;
+        changes.mark();
         let heap = pin!(self.heap(&mut memory, &mut state.heap)).await?;
         Ok(pin!(plan.instantiate(
             host,
@@ -510,10 +484,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
         receiver: Value,
         args: &[Value],
     ) -> Result<Value, ExecutionError<H::Error>> {
-        let Some(mut lease) = Lease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
-        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let host = self.host;
         state.budget.check(host)?;
         let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
@@ -532,18 +506,18 @@ impl<'h, H: Runtime> Realm<'h, H> {
             new_target: None,
             destination: None,
         };
-        let result = pin!(self.drive(state, Entry::Call(call, args), &mut lease.dirty)).await;
-        state.finish(host, &mut lease.dirty, result)
+        let result = pin!(self.drive(state, Entry::Call(call, args), changes)).await;
+        state.finish(host, changes, result)
     }
 
     /// Poll the earliest atomic timeout once, using the executing host's
     /// UTC clock. Ties follow registration order. A due wait resolves to
     /// "timed-out" and its reactions enter the usual Promise job queue.
     pub async fn poll_timeout(&self) -> Result<Timeout, ExecutionError<H::Error>> {
-        let Some(mut lease) = Lease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
-        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let host = self.host;
         state.budget.check(host)?;
         let Some(heap) = state.heap.as_mut() else {
@@ -555,7 +529,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             NextTimeout::Due(id) => id,
         };
         pin!(heap.reserve(host, &mut state.budget, 1, 9)).await?;
-        lease.dirty = true;
+        changes.mark();
         let message = heap.intern_str(host, &mut state.budget, "timed-out")?;
         let callee = atomics_wait::wake(host, &mut state.budget, heap, promise)?;
         let call = Invocation {
@@ -565,27 +539,27 @@ impl<'h, H: Runtime> Realm<'h, H> {
             destination: None,
         };
         let args = [Value::String(message)];
-        let result = pin!(self.drive(state, Entry::Call(call, &args), &mut lease.dirty)).await?;
+        let result = pin!(self.drive(state, Entry::Call(call, &args), changes)).await?;
         if result != Value::Undefined {
             return Err(Fault::InvalidState.into());
         }
-        state.finish(host, &mut lease.dirty, Ok(result))?;
+        state.finish(host, changes, Ok(result))?;
         Ok(Timeout::Fired)
     }
 
     /// Run the oldest ready Promise job. Returns false for an empty queue.
     /// The embedder chooses when to advance this realm's job queue.
     pub async fn run_next_job(&self) -> Result<bool, ExecutionError<H::Error>> {
-        let Some(mut lease) = Lease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
-        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         state.budget.check(self.host)?;
         if state.jobs.ready() == 0 {
             return Ok(false);
         }
-        let result = pin!(self.drive(state, Entry::Job, &mut lease.dirty)).await;
-        state.finish(self.host, &mut lease.dirty, result)?;
+        let result = pin!(self.drive(state, Entry::Job, changes)).await;
+        state.finish(self.host, changes, result)?;
         Ok(true)
     }
 
@@ -593,7 +567,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         &self,
         state: &mut State<H>,
         entry: Entry<'_>,
-        dirty: &mut bool,
+        changes: &mut Changes,
     ) -> Result<Value, ExecutionError<H::Error>> {
         let host = self.host;
         let root = if let Entry::Script(program) = entry {
@@ -617,20 +591,20 @@ impl<'h, H: Runtime> Realm<'h, H> {
         };
         let mut stack = Stack::new(budget);
         let mut staged = Pending::new();
-        let mut flow = pin!(entry.start(host, &mut stack, &mut stores, dirty)).await?;
+        let mut flow = pin!(entry.start(host, &mut stack, &mut stores, changes)).await?;
         loop {
             stack.budget().check(host)?;
             // One pending dispatch result avoids duplicating large temporaries
             // for each handler in an unoptimized native frame.
             let next = match flow {
-                Flow::Run => pin!(self.guest(&mut stack, root, &mut stores, dirty)).await,
+                Flow::Run => pin!(self.guest(&mut stack, root, &mut stores, changes)).await,
                 Flow::Invoke(target, input) => {
                     let mut calls = stores.calls(host)?;
-                    *dirty = true;
+                    changes.mark();
                     pin!(calls.start(&mut stack, target, CallArgs::from(&input))).await
                 }
                 Flow::Async(action) => {
-                    *dirty = true;
+                    changes.mark();
                     let mut functions = vm_async::Functions {
                         host,
                         heap: stores.heap.as_mut().ok_or(Fault::InvalidState)?,
@@ -641,12 +615,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     pin!(functions.run(&mut stack, action)).await
                 }
                 Flow::SuperCall(op) => {
-                    *dirty = true;
+                    changes.mark();
                     let mut calls = stores.calls(host)?;
                     pin!(calls.derived(&mut stack, op)).await
                 }
                 Flow::Generator(action) => {
-                    *dirty = true;
+                    changes.mark();
                     let mut generators = vm_generator::Generators {
                         host,
                         heap: stores.heap.as_mut().ok_or(Fault::InvalidState)?,
@@ -657,7 +631,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
                 Flow::Dynamic(call) => {
                     let heap = stores.heap.as_mut().ok_or(Fault::InvalidState)?;
-                    *dirty = true;
+                    changes.mark();
                     pin!(call.run(
                         host,
                         &mut stack,
@@ -671,7 +645,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Flow::Error(kind) => {
                     let budget = stack.budget();
                     let heap = pin!(self.heap(budget, stores.heap)).await?;
-                    *dirty = true;
+                    changes.mark();
                     let value = pin!(bootstrap::guest_error(host, budget, heap, kind)).await?;
                     Ok(Flow::Complete(None, Err(value)))
                 }
@@ -709,7 +683,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         stack: &mut Stack<'_, H, Activation>,
         root: Option<&Program<&[u8]>>,
         stores: &mut Stores<'_, H>,
-        dirty: &mut bool,
+        changes: &mut Changes,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
         let Stores {
@@ -747,7 +721,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     let (Some(code), Some(heap)) = (context.code, heap.as_mut()) else {
                         return Err(Fault::InvalidState);
                     };
-                    *dirty = true;
+                    changes.mark();
                     match pin!(modules::import_meta(host, budget, heap, programs, code)).await {
                         Ok(value) => Step::Write(dst, value),
                         Err(error) => return Err(error),
@@ -763,7 +737,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
                 Action::Enter(scope) => {
                     pin!(scope.enter(host, budget, environments, context, &program)).await?;
-                    *dirty = true;
+                    changes.mark();
                     Step::Next
                 }
                 Action::Leave => {
@@ -772,7 +746,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
                 Action::Heap(op) => {
                     let heap = pin!(self.heap(budget, heap)).await?;
-                    *dirty = true;
+                    changes.mark();
                     // Closures and tagged template sites share the executing
                     // script's realm-local code identity.
                     if context.code.is_none()
@@ -859,7 +833,7 @@ impl Entry<'_> {
         host: &H,
         stack: &mut Stack<'_, H, Activation>,
         stores: &mut Stores<'_, H>,
-        dirty: &mut bool,
+        changes: &mut Changes,
     ) -> Result<Flow, Fault<H::Error>>
     where
         H: Runtime,
@@ -873,13 +847,13 @@ impl Entry<'_> {
             }
             Self::Call(target, args) => {
                 let mut calls = stores.calls(host)?;
-                *dirty = true;
+                changes.mark();
                 return pin!(calls.start(stack, target, CallArgs::Ready(Arguments::Values(args))))
                     .await;
             }
             Self::Job => {
                 let mut calls = stores.calls(host)?;
-                *dirty = true;
+                changes.mark();
                 return pin!(calls.job(stack)).await;
             }
         };
@@ -1236,14 +1210,13 @@ impl<H: Runtime> State<H> {
     fn finish(
         &mut self,
         host: &H,
-        dirty: &mut bool,
+        changes: &mut Changes,
         result: Result<Value, ExecutionError<H::Error>>,
     ) -> Result<Value, ExecutionError<H::Error>> {
         // Destruction of any temporary host-owned buffers may signal
         // cancellation. Check once more before exposing guest state.
         if matches!(result, Ok(_) | Err(ExecutionError::Exception(_))) {
-            self.budget.check(host)?;
-            *dirty = false;
+            changes.publish(host, &mut self.budget)?;
         }
         result
     }
@@ -1312,35 +1285,6 @@ impl<H: Runtime> Stores<'_, H> {
             collections: self.collections,
             json: self.json,
         })
-    }
-}
-
-struct Lease<'a, T, L: Lock<Option<T>>> {
-    // Only normal guest completion or a guest throw may expose mutations.
-    // Dropping a dirty execution releases the state and retires its realm.
-    owned: Option<T>,
-    dirty: bool,
-    lock: &'a L,
-}
-
-impl<'a, T, L: Lock<Option<T>>> Lease<'a, T, L> {
-    // Match the lease directly at each entry. Wrapping it in a Result
-    // can duplicate the whole guest state on the native stack.
-    fn new(lock: &'a L) -> Option<Self> {
-        Some(Self {
-            owned: lock.acquire()?,
-            dirty: false,
-            lock,
-        })
-    }
-}
-
-impl<T, L: Lock<Option<T>>> Drop for Lease<'_, T, L> {
-    fn drop(&mut self) {
-        if self.dirty {
-            self.owned = None;
-        }
-        self.lock.release(self.owned.take());
     }
 }
 
