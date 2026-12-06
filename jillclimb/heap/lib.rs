@@ -3829,7 +3829,7 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::Intl { fallback } => {
                 // Bootstrap creates one fresh symbol immediately before
                 // this realm's Intl object. A second root cannot reuse it.
-                if self.intrinsic(Intrinsic::Intl)? != ObjectId::new(index)
+                if self.intrinsic_in(object.realm, Intrinsic::Intl)? != ObjectId::new(index)
                     || fallback.index().checked_add(1) != Some(index)
                 {
                     return Err(SnapshotError::Invalid);
