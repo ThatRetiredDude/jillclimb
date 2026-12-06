@@ -115,7 +115,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         W: Writer,
     {
-        let lease = Lease::new(&self.state).ok_or(SnapshotError::Busy)?;
+        let Some(lease) = Lease::new(&self.state) else {
+            return Err(SnapshotError::Busy);
+        };
         let State {
             budget,
             heap,
