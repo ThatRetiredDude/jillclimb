@@ -18,7 +18,7 @@ fn program(source: &str) -> Program<Vec<u8>> {
     .unwrap_or_else(|error| panic!("{source}: {error}"))
 }
 
-fn expect(source: &str) {
+fn programs(source: &str) -> [Program<Vec<u8>>; 2] {
     let code = program(source);
     let cached = run(import_cache(
         &Local,
@@ -28,12 +28,49 @@ fn expect(source: &str) {
         &mut export_cache(&code),
     ))
     .unwrap();
+    [code, cached]
+}
+
+fn expect(source: &str) {
+    let programs = programs(source);
     for policy in [Policy::default(), Policy::permissive()] {
-        for code in [&code, &cached] {
+        for code in &programs {
             let realm = Realm::new(&Local, &policy);
             let value =
                 run(realm.execute(code)).unwrap_or_else(|error| panic!("{source}: {error}"));
             assert_eq!(value, Value::Boolean(true), "{source}");
+        }
+    }
+}
+
+fn expect_resumed(setup: &str, steps: [&str; 2]) {
+    let steps = steps.map(program);
+    for code in programs(setup) {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            for policy in [Policy::default(), Policy::permissive()] {
+                let original = Realm::new(&Local, &policy);
+                run(original.execute(&code)).unwrap();
+                let mut resumed = None;
+                for step in &steps {
+                    let mut output = Output::new(encoding);
+                    let checkpoint = resumed
+                        .as_ref()
+                        .unwrap_or(&original)
+                        .snapshot(&mut output)
+                        .unwrap();
+                    let restored = run(Realm::restore(
+                        &Local,
+                        &policy,
+                        &checkpoint,
+                        &mut output.input(),
+                    ))
+                    .unwrap();
+                    for realm in [&restored, &original] {
+                        assert_eq!(run(realm.execute(step)).unwrap(), Value::Boolean(true));
+                    }
+                    resumed = Some(restored);
+                }
+            }
         }
     }
 }
@@ -258,8 +295,7 @@ fn class_homes() {
 /// the receiver or initialize its private field twice.
 #[test]
 fn retained_derived_receiver() {
-    let setup = program(
-        "
+    let setup = "
         let bases = 0, fields = 0;
         class Base {
             constructor() { this.target = new.target; ++bases }
@@ -272,49 +308,75 @@ fn retained_derived_receiver() {
         }
         class Child extends Derived {}
         const handles = new Child();
-        ",
-    );
-    let bind = program(
-        "
+    ";
+    let bind = "
         let absent = false;
         try { handles.get() } catch (e) { absent = e instanceof ReferenceError }
         const receiver = handles.bind();
         absent && receiver.target === Child && receiver instanceof Child &&
             receiver === handles.get() && handles.read() === 1 && bases === 1
-        ",
-    );
-    let repeat = program(
-        "
+    ";
+    let repeat = "
         let duplicate = false;
         try { handles.bind() } catch (e) { duplicate = e instanceof ReferenceError }
         duplicate && receiver === handles.get() && handles.read() === 1 &&
             bases === 2 && fields === 1
-        ",
-    );
-    for encoding in [Encoding::Fixed, Encoding::Varint] {
-        for policy in [Policy::default(), Policy::permissive()] {
-            let original = Realm::new(&Local, &policy);
-            run(original.execute(&setup)).unwrap();
-            let mut resumed = None;
-            for step in [&bind, &repeat] {
-                let mut output = Output::new(encoding);
-                let checkpoint = resumed
-                    .as_ref()
-                    .unwrap_or(&original)
-                    .snapshot(&mut output)
-                    .unwrap();
-                let restored = run(Realm::restore(
-                    &Local,
-                    &policy,
-                    &checkpoint,
-                    &mut output.input(),
-                ))
-                .unwrap();
-                for realm in [&restored, &original] {
-                    assert_eq!(run(realm.execute(step)).unwrap(), Value::Boolean(true));
-                }
-                resumed = Some(restored);
-            }
-        }
-    }
+    ";
+    expect_resumed(setup, [bind, repeat]);
+}
+
+/// A super target captures the home's prototype after evaluating its key.
+/// The default may then suspend before key conversion and the setter call.
+#[test]
+fn suspended_super_target() {
+    let setup = "
+        const receiver = {}, symbol = Symbol();
+        let keyName = 'early', trace = '';
+        const key = { [Symbol.toPrimitive](hint) { trace += hint; return keyName } };
+        const home = { __proto__: null,
+            *assign() { [super[yield 1] = yield 2] = [undefined] }
+        };
+        const g = home.assign.call(receiver);
+        const first = g.next();
+    ";
+    let capture = "
+        Object.setPrototypeOf(home, { set [symbol](v) { trace += '!'; this.value = v } });
+        const second = g.next(key);
+        first.value === 1 && !first.done && second.value === 2 && !second.done && trace === ''
+    ";
+    let write = "
+        Object.setPrototypeOf(home, null);
+        keyName = symbol;
+        g.next(7).done && trace === 'string!' && receiver.value === 7
+    ";
+    expect_resumed(setup, [capture, write]);
+}
+
+/// A private target retains its object and class identity. A brand installed
+/// while the default is suspended participates in the eventual write.
+#[test]
+fn suspended_private_target() {
+    let setup = "
+        class Base { constructor(object) { return object } }
+        const make = () => class extends Base {
+            #value = 0;
+            static read(object) { return object.#value }
+            static *assign() { ({ [yield 1]: target.#value = yield 2 } = {}) }
+        };
+        const A = make(), B = make(), original = new B({});
+        let target = null;
+        const g = A.assign();
+        const first = g.next();
+    ";
+    let capture = "
+        target = original;
+        const second = g.next('field');
+        first.value === 1 && !first.done && second.value === 2 && !second.done
+    ";
+    let write = "
+        target = new A({});
+        new A(original);
+        g.next(7).done && A.read(original) === 7 && B.read(original) === 0 && A.read(target) === 0
+    ";
+    expect_resumed(setup, [capture, write]);
 }
