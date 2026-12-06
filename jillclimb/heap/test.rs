@@ -380,6 +380,112 @@ fn check_image(records: &[Record], units: &[u16], valid: bool) {
     assert_eq!(host.live.get(), 0);
 }
 
+/// Private argument slots cannot be used as guest values. Each serialized
+/// link and handle must already exist when its node is restored.
+#[test]
+fn argument_list_images() {
+    let head = || Record::Argument(None);
+    let append = |previous, value| Record::Argument(Some((previous, value)));
+    let object = || Record::Object {
+        kind: ObjectKind::Ordinary,
+        prototype: None,
+        extensible: true,
+    };
+    check_image(
+        &[
+            head(),
+            object(),
+            append(0, Value::Object(ObjectId::new(1))),
+            append(2, Value::Null),
+            append(0, Value::Undefined),
+        ],
+        &[],
+        true,
+    );
+    for rows in [
+        vec![append(0, Value::Null)],
+        vec![head(), append(2, Value::Null), head()],
+        vec![object(), append(0, Value::Null)],
+        vec![Record::ForIn(None), append(0, Value::Null)],
+        vec![head(), append(0, Value::Object(ObjectId::new(0)))],
+        vec![head(), append(0, Value::Object(ObjectId::new(2))), object()],
+        vec![head(), append(0, Value::String(StringId::new(0)))],
+        vec![head(), append(0, Value::BigInt(BigIntId::new(0)))],
+        vec![
+            Record::String { end: 0 },
+            object(),
+            head(),
+            Record::Property {
+                owner: ObjectId::new(1),
+                key: PropertyKey::String(StringId::new(0)),
+                descriptor: Some(Descriptor::data(Value::Object(ObjectId::new(2)))),
+            },
+        ],
+    ] {
+        check_image(&rows, &[], false);
+    }
+}
+
+/// Forking, cancellation and capacity refusal preserve every published
+/// list prefix, and materialization keeps guest argument order.
+#[test]
+fn argument_list_prefixes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 4, 0)).unwrap();
+        let head = heap.extend_list(&host, &mut budget, None).unwrap();
+        assert!(matches!(
+            heap.check_value(head.token()),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(
+            heap.argument_list(Value::Null).unwrap_err(),
+            Fault::InvalidState
+        );
+        let first = heap
+            .extend_list(&host, &mut budget, Some((head, Value::Null)))
+            .unwrap();
+        let n = Value::Number(42.0);
+        let two = heap
+            .extend_list(&host, &mut budget, Some((first, n)))
+            .unwrap();
+        let fork = heap
+            .extend_list(&host, &mut budget, Some((head, n)))
+            .unwrap();
+        assert!(matches!(
+            heap.extend_list(&host, &mut budget, Some((two, n))),
+            Err(Fault::Capacity)
+        ));
+        assert_eq!(
+            heap.first_argument(&host, &mut budget, head),
+            Ok(Value::Undefined)
+        );
+        assert_eq!(heap.first_argument(&host, &mut budget, fork), Ok(n));
+        let list = heap.argument_list(two.token()).unwrap();
+        assert_eq!(heap.argument_count(list), Ok(2));
+        assert_eq!(
+            heap.first_argument(&host, &mut budget, list),
+            Ok(Value::Null)
+        );
+        let mut output = [Value::Undefined; 2];
+        assert_eq!(
+            heap.copy_arguments(&host, &mut budget, list, &mut []),
+            Err(Fault::InvalidState)
+        );
+        heap.copy_arguments(&host, &mut budget, list, &mut output)
+            .unwrap();
+        assert_eq!(output, [Value::Null, n]);
+        host.cancelled.set(true);
+        assert_eq!(
+            heap.first_argument(&host, &mut budget, list),
+            Err(Fault::Cancelled)
+        );
+        assert_eq!(heap.slot_count(), Ok(4));
+    }
+}
+
 /// The raw JSON brand must retain the same immutable, validated spelling
 /// trusted by the stringifier even when all quotas are disabled.
 #[test]

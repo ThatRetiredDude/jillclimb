@@ -364,6 +364,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::Symbol(description) => Ok(description),
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
+            | Entry::Argument { .. }
             | Entry::BoundArgument(_)
             | Entry::Pending(..)
             | Entry::Root(_)
@@ -418,6 +419,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::Symbol(_) => Ok(None),
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
+            | Entry::Argument { .. }
             | Entry::BoundArgument(_)
             | Entry::Pending(..)
             | Entry::Root(_)
@@ -825,6 +827,111 @@ impl<H: HeapHost> Heap<H> {
             return Err(Fault::InvalidState);
         };
         Ok(value)
+    }
+
+    /// Start an empty list or append one argument in pre-reserved storage.
+    /// Publishing a new head leaves all earlier list prefixes intact.
+    pub fn extend_list(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        item: Option<(ArgumentList, Value)>,
+    ) -> Result<ArgumentList, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let entry = self.argument_entry(item)?;
+        Ok(ArgumentList(self.push(host, budget, entry)?))
+    }
+
+    fn argument_entry(
+        &self,
+        item: Option<(ArgumentList, Value)>,
+    ) -> Result<Entry, Fault<H::Error>> {
+        let count = if let Some((previous, value)) = item {
+            self.check_value(value)?;
+            let Entry::Argument { count, .. } = self.slot(previous.0)? else {
+                return Err(Fault::InvalidState);
+            };
+            count.checked_add(1).ok_or(Fault::Overflow)?
+        } else {
+            0
+        };
+        Ok(Entry::Argument { count, item })
+    }
+
+    /// Only a private register can hold this token. Its slot cannot
+    /// satisfy an ordinary guest object, string or symbol reference.
+    pub fn argument_list(&self, token: Value) -> Result<ArgumentList, Fault<H::Error>> {
+        let Value::Object(id) = token else {
+            return Err(Fault::InvalidState);
+        };
+        let list = ArgumentList(id.index());
+        self.argument_count(list)?;
+        Ok(list)
+    }
+
+    pub fn argument_count(&self, list: ArgumentList) -> Result<usize, Fault<H::Error>> {
+        let Entry::Argument { count, .. } = self.slot(list.0)? else {
+            return Err(Fault::InvalidState);
+        };
+        offset(count)
+    }
+
+    /// Fill an unpublished native frame in call order. Discard it on fault.
+    pub fn copy_arguments(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        list: ArgumentList,
+        dst: &mut [Value],
+    ) -> Result<(), Fault<H::Error>> {
+        if dst.len() != self.argument_count(list)? {
+            return Err(Fault::InvalidState);
+        }
+        self.walk_arguments(host, budget, list, Some(dst))?;
+        Ok(())
+    }
+
+    /// Direct eval reads only the first value after evaluating all arguments.
+    pub fn first_argument(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        list: ArgumentList,
+    ) -> Result<Value, Fault<H::Error>> {
+        self.walk_arguments(host, budget, list, None)
+    }
+
+    fn walk_arguments(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        mut list: ArgumentList,
+        mut dst: Option<&mut [Value]>,
+    ) -> Result<Value, Fault<H::Error>> {
+        let mut remaining = self.argument_count(list)?;
+        let mut first = Value::Undefined;
+        loop {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let Entry::Argument { count, item } = self.slot(list.0)? else {
+                return Err(Fault::InvalidState);
+            };
+            if offset(count)? != remaining {
+                return Err(Fault::InvalidState);
+            }
+            let Some((previous, value)) = item else {
+                if remaining != 0 {
+                    return Err(Fault::InvalidState);
+                }
+                budget.check(host)?;
+                return Ok(first);
+            };
+            remaining = remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
+            if let Some(values) = &mut dst {
+                *values.get_mut(remaining).ok_or(Fault::InvalidState)? = value;
+            }
+            first = value;
+            list = previous;
+        }
     }
 
     fn object(&self, id: ObjectId) -> Result<Object, Fault<H::Error>> {
@@ -1692,6 +1799,9 @@ impl<H: HeapHost> Heap<H> {
                 }
                 Entry::ClassField(link) => Record::ClassField(link.field),
                 Entry::ForIn(state) => Record::ForIn(state.object),
+                Entry::Argument { item, .. } => {
+                    Record::Argument(item.map(|(previous, value)| (previous.0, value)))
+                }
                 Entry::ForInKey(key) => {
                     let state = self.for_in(key.owner)?;
                     let id = encode(index)?;
@@ -1860,6 +1970,17 @@ impl<H: HeapHost> Heap<H> {
                 binding = index..end;
             }
             let entry = match record {
+                Record::Argument(item) => {
+                    input.work(1)?;
+                    if let Some((_, Value::BigInt(id))) = item
+                        && !external(ObjectKind::BigInt(id))
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    // Both the predecessor and captured heap handles must
+                    // predate this entry. Derive the count from that prefix.
+                    self.argument_entry(item.map(|(id, value)| (ArgumentList(id), value)))?
+                }
                 Record::BoundArgument(value) => {
                     if matches!(value, Value::Object(id) if offset(id.index())? >= binding.start)
                         || matches!(value, Value::BigInt(id) if !external(ObjectKind::BigInt(id)))
@@ -2003,6 +2124,7 @@ impl<H: HeapHost> Heap<H> {
                 }
                 Entry::Root(None)
                 | Entry::ClassField(_)
+                | Entry::Argument { .. }
                 | Entry::BoundArgument(_)
                 | Entry::String { .. }
                 | Entry::Symbol(_)
@@ -3498,6 +3620,16 @@ struct Cursor {
     last_field: Option<u32>,
 }
 
+/// Handle to a private, immutable argument list in one heap.
+#[derive(Clone, Copy, Debug)]
+pub struct ArgumentList(u32);
+
+impl ArgumentList {
+    pub const fn token(self) -> Value {
+        Value::Object(ObjectId::new(self.0))
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 enum Entry {
     #[default]
@@ -3506,6 +3638,10 @@ enum Entry {
     Pending(PropertyKey, Option<Partial>),
     Root(Option<u32>),
     BoundArgument(Value),
+    Argument {
+        count: u32,
+        item: Option<(ArgumentList, Value)>,
+    },
     String {
         start: u32,
         end: u32,

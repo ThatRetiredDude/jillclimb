@@ -39,6 +39,8 @@ pub enum Record {
         name: StringId,
         role: KeyRole,
     },
+    /// An empty spread argument list or an earlier list and one captured value.
+    Argument(Option<(u32, Value)>),
 }
 
 impl Record {
@@ -56,6 +58,15 @@ impl Record {
                 out.u32(field.class.index())?;
                 write_key(out, field.key)?;
                 out.u32(field.initializer.index())
+            }
+            Self::Argument(item) => {
+                out.u8(13)?;
+                out.flag(item.is_some())?;
+                if let Some((previous, value)) = item {
+                    out.u32(previous)?;
+                    out.value(value)?;
+                }
+                Ok(())
             }
             Self::ForIn(object) => {
                 out.u8(10)?;
@@ -144,6 +155,14 @@ impl Record {
                 key: read_key(input)?,
                 initializer: ObjectId::new(input.u32()?),
             })),
+            13 => {
+                let item = if input.flag()? {
+                    Some((input.u32()?, input.value()?))
+                } else {
+                    None
+                };
+                Ok(Self::Argument(item))
+            }
             10 => Ok(Self::ForIn(read_index(input)?.map(ObjectId::new))),
             9 => Ok(Self::ForInKey {
                 owner: input.u32()?,
