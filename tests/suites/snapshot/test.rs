@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
-    Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+    Atom, Checkpoint, Decoder, Encoder, MigrationError, Reader, SnapshotError, SnapshotOrigin,
+    SnapshotRecordError, Writer,
 };
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
@@ -94,6 +95,8 @@ fn round_trip() {
     }
     let checkpoint = out.finish().unwrap();
     let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
+    assert_eq!(checkpoint.origin(), SnapshotOrigin::CURRENT);
+    assert_eq!(input.origin(), checkpoint.origin());
     assert_eq!(input.u16().unwrap(), 0xdfff);
     assert!(input.flag().unwrap());
     assert_eq!(input.size().unwrap(), values.len());
@@ -368,4 +371,19 @@ fn parked_frames() {
     assert_eq!(input.expected(Resource::Frames), 2);
     assert_eq!(state.used(Resource::Frames), 0);
     input.finish().unwrap();
+}
+
+/// A migration failure retains its type through the public error chain
+/// without disclosing a guest-supplied header.
+#[test]
+fn migration_cause() {
+    let origin = SnapshotOrigin::historical(313).unwrap();
+    let cause = origin.check_header(u32::MAX).unwrap_err();
+    let error: SnapshotError<Infallible, Infallible> = cause.into();
+    assert_eq!(error, SnapshotError::Migration(cause));
+    assert_eq!(error.to_string(), "expected snapshot V1");
+    assert_eq!(
+        error.source().unwrap().downcast_ref::<MigrationError>(),
+        Some(&cause)
+    );
 }

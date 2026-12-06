@@ -25,7 +25,7 @@ fn writer_history() {
     ];
     for writer in u16::MIN..=u16::MAX {
         let result = SnapshotOrigin::historical(writer);
-        if !(250..=1315).contains(&writer) {
+        if !(250..=1325).contains(&writer) {
             assert_eq!(result, Err(MigrationError::UnknownWriter));
             continue;
         }
@@ -48,7 +48,7 @@ fn writer_history() {
 /// version cannot select the record layout of an authenticated snapshot.
 #[test]
 fn headers_cannot_choose_the_origin() {
-    for writer in [313, 450, 542, 795, 799, 1100, 1305, 1315] {
+    for writer in [313, 450, 542, 795, 799, 1100, 1305, 1325] {
         let origin = SnapshotOrigin::historical(writer).unwrap();
         for header in (0..=13).chain([u32::MAX]) {
             let expected = origin.version();

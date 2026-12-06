@@ -9,6 +9,7 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot_schema",
         "//jillclimb/runtime/value",
     ],
 )

@@ -8,6 +8,10 @@ use core::fmt;
 use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
+pub use jillclimb_snapshot_schema::{
+    MigrationError, MigrationIssue, Section, SnapshotOrigin, SnapshotVersion,
+};
+
 /// A codec must bound its own encoded size and work. Discard partial output
 /// unless export returns a checkpoint.
 pub trait Writer {
@@ -31,6 +35,7 @@ pub trait Reader: Send {
 pub struct Checkpoint {
     budget: Budget,
     bytes: usize,
+    origin: SnapshotOrigin,
 }
 
 impl Checkpoint {
@@ -56,7 +61,12 @@ impl Checkpoint {
         Ok(Self {
             budget: saved,
             bytes,
+            origin: SnapshotOrigin::CURRENT,
         })
+    }
+
+    pub const fn origin(&self) -> SnapshotOrigin {
+        self.origin
     }
 
     /// Includes cumulative consumption. Live resources are charged again
@@ -201,7 +211,7 @@ pub struct Decoder<'a, H, R> {
     reader: &'a mut R,
     meter: Budget,
     remaining: usize,
-    original: &'a Budget,
+    checkpoint: &'a Checkpoint,
 }
 
 impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
@@ -222,7 +232,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             reader,
             meter,
             remaining: checkpoint.bytes,
-            original: &checkpoint.budget,
+            checkpoint,
         };
         if stream.u32()? != version {
             return Err(SnapshotError::Version);
@@ -256,7 +266,12 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     /// Usage recorded by the trusted checkpoint. A restored section must
     /// charge the destination budget for its actual live records.
     pub const fn expected(&self, resource: Resource) -> usize {
-        self.original.used(resource)
+        self.checkpoint.budget.used(resource)
+    }
+
+    /// Layout authorized by the embedder, independent of custom framing.
+    pub const fn origin(&self) -> SnapshotOrigin {
+        self.checkpoint.origin()
     }
 
     /// Bound untrusted retained capacities by the original allocation, even
@@ -366,6 +381,7 @@ pub enum SnapshotError<E, C> {
     Invalid,
     Unbound,
     Record(SnapshotRecordError),
+    Migration(MigrationError),
     Fault(Fault<E>),
     Codec(C),
 }
@@ -410,6 +426,12 @@ impl<E, C> From<SnapshotRecordError> for SnapshotError<E, C> {
     }
 }
 
+impl<E, C> From<MigrationError> for SnapshotError<E, C> {
+    fn from(error: MigrationError) -> Self {
+        Self::Migration(error)
+    }
+}
+
 impl<E, C> fmt::Display for SnapshotError<E, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -420,6 +442,7 @@ impl<E, C> fmt::Display for SnapshotError<E, C> {
             Self::Invalid => f.write_str("invalid snapshot data"),
             Self::Unbound => f.write_str("unbound snapshot capability"),
             Self::Record(record) => record.fmt(f),
+            Self::Migration(error) => error.fmt(f),
             Self::Fault(fault) => fault.fmt(f),
             Self::Codec(_) => f.write_str("snapshot codec failure"),
         }
@@ -432,6 +455,7 @@ impl<E: Error + 'static, C: Error + 'static> Error for SnapshotError<E, C> {
             Self::Codec(e) => Some(e),
             Self::Fault(e) => Some(e),
             Self::Record(e) => Some(e),
+            Self::Migration(e) => Some(e),
             Self::Busy
             | Self::Version
             | Self::Incomplete

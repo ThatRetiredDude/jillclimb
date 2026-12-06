@@ -22,7 +22,7 @@ impl SnapshotOrigin {
 
     /// The embedder must authenticate the exact writer, the snapshot and its
     /// checkpoint together. The ordinal is the one-based first-parent index
-    /// after c6f0a69 on the ancestry of aa1fa845. Counts on other branches
+    /// after c6f0a69 on the ancestry of 1dd79579. Counts on other branches
     /// and identifiers supplied by a guest stream cannot establish identity.
     pub fn historical(writer: u16) -> Result<Self, MigrationError> {
         let writer = NonZeroU16::new(writer).ok_or(MigrationError::UnknownWriter)?;
@@ -34,7 +34,7 @@ impl SnapshotOrigin {
             796..=799 => SnapshotVersion::V5,
             800..=1100 => SnapshotVersion::V8,
             1101..=1305 => SnapshotVersion::V9,
-            1306..=1315 => SnapshotVersion::V11,
+            1306..=1325 => SnapshotVersion::V11,
             _ => return Err(MigrationError::UnknownWriter),
         };
         Ok(Self {
