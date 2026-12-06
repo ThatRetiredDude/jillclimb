@@ -132,7 +132,26 @@ pub fn prepare_set<H>(
 where
     H: HeapHost,
 {
-    if let Some(property) = heap.lookup(host, budget, target, key)? {
+    let own = heap.lookup(host, budget, target, key)?;
+    prepare_descriptor(host, budget, heap, own, key, value, receiver)
+}
+
+/// Complete `OrdinarySetWithOwnDescriptor` after the caller resolves the
+/// prototype chain. An absent descriptor defaults to a writable data property.
+pub fn prepare_descriptor<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    own: Option<Descriptor>,
+    key: PropertyKey,
+    value: Value,
+    receiver: Value,
+) -> Result<Set, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    if let Some(property) = own {
         match property.kind {
             Kind::Accessor {
                 set: Some(setter), ..
