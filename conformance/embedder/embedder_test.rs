@@ -102,6 +102,46 @@ fn helper_identity() {
     assert_eq!(output.stdout, b"ok\nok\nunsupported\nok\n");
 }
 
+/// Ordinary script success, an unverified pass signal and inconsistent
+/// completion state must never become an A+ success.
+#[test]
+fn promise_completion() {
+    for source in [
+        "1;",
+        "function stepPromiseTest() { return 'pass'; }",
+        "let completed = false, failed = false, timers = []; function stepPromiseTest() { return 'pass'; }",
+        "let completed = true, failed = true, timers = []; function stepPromiseTest() { return 'pass'; }",
+    ] {
+        assert_ne!(request("promises", source), "ok promises\n");
+    }
+}
+
+/// Reactions must run before the first timer, between timers and after
+/// the final hook. A late failure invalidates a tentative pass.
+#[test]
+fn reaction_order() {
+    let source = "
+        let failed = false, completed = false, timers = [], stage = 0;
+        Promise.resolve(1).then(function(n) { stage = n });
+        function stepPromiseTest() {
+            if (stage === 1) {
+                stage = 0;
+                Promise.resolve(2).then(function(n) { stage = n });
+                return 'pending';
+            }
+            completed = stage === 2;
+            return 'pass';
+        }";
+    assert_eq!(request("promises", source), "ok promises\n");
+    let late = "
+        let failed = false, completed = true, timers = [];
+        function stepPromiseTest() {
+            Promise.resolve(1).then(function() { failed = true });
+            return 'pass';
+        }";
+    assert_eq!(request("promises", late), "failure\n");
+}
+
 /// Precedence, operators, literal values and child order are observable.
 /// Optional grouping, comments, semicolons and equivalent spelling are not.
 #[test]

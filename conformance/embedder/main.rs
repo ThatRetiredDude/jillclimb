@@ -59,6 +59,7 @@ enum Reply {
     Greeting,
     Ok,
     Parsed(u64),
+    Promises,
     SyntaxError,
     Throw(ErrorKind),
     Unsupported,
@@ -105,6 +106,7 @@ impl fmt::Display for Reply {
             Self::Greeting => f.write_str("hello world"),
             Self::Ok => f.write_str("ok"),
             Self::Parsed(hash) => write!(f, "ok {hash:016x}"),
+            Self::Promises => f.write_str("ok promises"),
             Self::SyntaxError => f.write_str("parse SyntaxError"),
             Self::Throw(kind) => write!(f, "throw {kind}"),
             Self::Unsupported => f.write_str("unsupported"),
@@ -243,8 +245,10 @@ fn request(
             Ok(syntax(source, goal, policy))
         }
         ("json", Some(bytes), None) => Ok(Reply::execution(realm, run(realm.parse_json(bytes)))),
-        // TODO(anp) Drive Promise jobs and the virtual timer loop.
-        ("promises", Some(_), None) => Ok(Reply::Unsupported),
+        ("promises", Some(code), None) => {
+            let source = str::from_utf8(code).map_err(|_| invalid())?;
+            Ok(promises(realm, policy, source))
+        }
         ("script" | "module" | "async-script" | "async-module", Some(code), Some(name)) => {
             if name.is_empty() || str::from_utf8(name).is_err() {
                 return Err(invalid());
@@ -332,4 +336,62 @@ fn script(realm: &Realm<'_, Local>, policy: &Policy, source: &str) -> Reply {
         Err(error) => return Reply::compilation(error),
     };
     Reply::execution(realm, run(realm.execute(&program)))
+}
+
+fn promises(realm: &Realm<'_, Local>, policy: &Policy, source: &str) -> Reply {
+    match script(realm, policy, source) {
+        Reply::Ok => {}
+        other => return other,
+    }
+    let options = CompileOptions::default();
+    let step = match run(compile(&Local, "stepPromiseTest();", options, policy)) {
+        Ok(program) => program,
+        Err(error) => return Reply::compilation(error),
+    };
+    let check = "failed === false && completed === true && timers.length === 0;";
+    let finish = match run(compile(&Local, check, options, policy)) {
+        Ok(program) => program,
+        Err(error) => return Reply::compilation(error),
+    };
+    match drive_timers(realm, &step, &finish) {
+        Ok(true) => Reply::Promises,
+        Ok(false) => Reply::Failure,
+        Err(error) => Reply::execution(realm, Err(error)),
+    }
+}
+
+/// The guest harness orders equal-deadline timers. Drain the realm's
+/// FIFO to quiescence before each timer and after the final hooks.
+/// Every iteration consumes the original realm's finite execution fuel.
+fn drive_timers(
+    realm: &Realm<'_, Local>,
+    step: &Program<Vec<u8>>,
+    finish: &Program<Vec<u8>>,
+) -> Result<bool, ExecutionError<TryReserveError>> {
+    drain_jobs(realm)?;
+    loop {
+        let Value::String(status) = run(realm.execute(step))? else {
+            return Ok(false);
+        };
+        let pending = realm.with_string(status, |units| {
+            if units.iter().copied().eq("pending".encode_utf16()) {
+                Some(true)
+            } else if units.iter().copied().eq("pass".encode_utf16()) {
+                Some(false)
+            } else {
+                None
+            }
+        })?;
+        drain_jobs(realm)?;
+        match pending {
+            Some(true) => {}
+            Some(false) => return Ok(matches!(run(realm.execute(finish))?, Value::Boolean(true))),
+            None => return Ok(false),
+        }
+    }
+}
+
+fn drain_jobs(realm: &Realm<'_, Local>) -> Result<(), ExecutionError<TryReserveError>> {
+    while run(realm.run_next_job())? {}
+    Ok(())
 }
