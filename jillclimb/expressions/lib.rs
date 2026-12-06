@@ -7,7 +7,7 @@ use core::mem::discriminant;
 
 use bytecode::{BinaryOp, UnaryOp};
 use call::{BuiltinStep, ErrorKind};
-use coerce::{Text, ascii_string, to_boolean, to_number, to_property_key};
+use coerce::{Text, ascii_string, compare_strings, to_boolean, to_number, to_property_key};
 use heap::{Heap, HeapHost};
 use policy::{Budget, Fault, Resource};
 use value::Value;
@@ -180,22 +180,4 @@ where
         Ok(len)
     })?;
     Ok(BuiltinStep::Return(Value::String(id)))
-}
-
-fn compare_strings<H>(
-    host: &H,
-    budget: &mut Budget,
-    left: &[u16],
-    right: &[u16],
-) -> Result<Ordering, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    for (a, b) in left.iter().zip(right) {
-        budget.charge(host, Resource::Fuel, 1)?;
-        if a != b {
-            return Ok(a.cmp(b));
-        }
-    }
-    Ok(left.len().cmp(&right.len()))
 }

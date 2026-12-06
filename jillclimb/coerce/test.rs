@@ -125,3 +125,30 @@ fn failure_atomicity() {
         Err(Fault::Exhausted(Resource::Fuel))
     ));
 }
+
+/// Lexical comparison includes lone surrogates and distinguishes
+/// proper prefixes. Every position compared consumes fuel.
+#[test]
+fn compare_code_units() {
+    use core::cmp::Ordering;
+
+    let mut limits = Policy::permissive();
+    limits.set(Resource::Fuel, Limit::Finite(3));
+    let mut budget = Budget::new(&limits);
+    assert_eq!(
+        coerce::compare_strings(&Local, &mut budget, &[0xd800], &[0xd800, 0xdc00]).unwrap(),
+        Ordering::Less
+    );
+    assert_eq!(
+        coerce::compare_strings(&Local, &mut budget, &[0xe000], &[0xd800, 0xdc00]).unwrap(),
+        Ordering::Greater
+    );
+    assert_eq!(
+        coerce::compare_strings(&Local, &mut budget, &[0xdfff], &[0xdfff]).unwrap(),
+        Ordering::Equal
+    );
+    assert!(matches!(
+        coerce::compare_strings(&Local, &mut budget, &[0], &[0]),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+}

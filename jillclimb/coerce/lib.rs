@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::cmp::Ordering;
+
 use heap::{Heap, HeapHost, Strings};
 use policy::{Budget, Fault, Host, Resource};
 use value::{BigIntId, PropertyKey, StringId, Value};
@@ -196,4 +198,24 @@ where
         Value::BigInt(id) => id != BigIntId::new(0),
         Value::Object(_) | Value::Symbol(_) => true,
     })
+}
+
+/// Compare strings in UTF-16 code-unit order, charging each position examined.
+pub fn compare_strings<H>(
+    host: &H,
+    budget: &mut Budget,
+    left: &[u16],
+    right: &[u16],
+) -> Result<Ordering, Fault<H::Error>>
+where
+    H: Host,
+{
+    budget.check(host)?;
+    for (a, b) in left.iter().zip(right) {
+        budget.charge(host, Resource::Fuel, 1)?;
+        if a != b {
+            return Ok(a.cmp(b));
+        }
+    }
+    Ok(left.len().cmp(&right.len()))
 }
