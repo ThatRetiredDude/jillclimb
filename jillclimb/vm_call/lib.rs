@@ -1310,7 +1310,10 @@ where
                 );
             }
         }
-        advance(host, stack, &output?)
+        match output {
+            Ok(ref step) => advance(host, stack, step),
+            Err(error) => Err(error),
+        }
     }
 
     /// Only native frames may grow. A guest callback returns through
