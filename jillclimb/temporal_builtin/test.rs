@@ -5,19 +5,8 @@
 use std::thread;
 
 use host::{Local, run};
-use jillclimb::{CompileOptions, ExecutionError, Fault, Policy, Realm, Value, compile};
-
-fn check(realm: &Realm<'_, Local>, script: &str) {
-    let program = run(compile(
-        &Local,
-        script,
-        CompileOptions::default(),
-        &Policy::default(),
-    ))
-    .unwrap_or_else(|e| panic!("compile {script}: {e}"));
-    let value = run(realm.execute(&program)).unwrap_or_else(|e| panic!("execute {script}: {e}"));
-    assert_eq!(value, Value::Boolean(true), "{script}");
-}
+use jillclimb::{CompileOptions, ExecutionError, Fault, Policy, Realm, compile};
+use temporal_test::check;
 
 /// Temporal values use their own private slot and original prototype.
 /// Getter results and Date conversion preserve subsecond precision.

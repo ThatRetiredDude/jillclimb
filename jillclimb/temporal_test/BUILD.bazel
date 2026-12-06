@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "temporal_test",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
