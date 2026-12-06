@@ -26,6 +26,7 @@ host_test(
         "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
+        "//jillclimb/property",
         "//jillclimb/value",
     ],
 )

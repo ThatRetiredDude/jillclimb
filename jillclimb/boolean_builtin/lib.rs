@@ -2,13 +2,40 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use call::{BuiltinStep, Call, ErrorKind};
+use core::pin::pin;
+
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{BooleanMethod, Intrinsic};
-use policy::{Budget, Fault};
-use to_object::get_prototype_from_constructor;
-use value::Value;
+use policy::{Budget, Fault, Resource};
+use to_object::{Prototype, prototype, prototype_value};
+use value::{ObjectId, Value};
 
+/// Boolean data computed before looking up the new target's prototype.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(bool);
+
+impl Resume {
+    async fn construct<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        prototype: ObjectId,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        pin!(heap.reserve(host, budget, 1, 0)).await?;
+        let object =
+            heap.create_object(host, budget, ObjectKind::Boolean(self.0), Some(prototype))?;
+        Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
+            object,
+        ))))
+    }
+}
+
+/// Direct entry for callers without a guest callback stack.
 pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
@@ -19,28 +46,46 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
+    match pin!(begin(host, budget, heap, method, call)).await? {
+        CallStep::Complete(step) => Ok(step),
+        CallStep::Call { .. } | CallStep::Forward { .. } => Err(Fault::Unsupported),
+    }
+}
+
+/// Start a Boolean operation, requesting a guest frame for a prototype getter.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: BooleanMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     budget.check(host)?;
     match method {
         BooleanMethod::Constructor => {
             let boolean = coerce::to_boolean(heap, call.arg(0))?;
             let Some(target) = call.new_target else {
-                return Ok(BuiltinStep::Return(Value::Boolean(boolean)));
+                return Ok(CallStep::Complete(BuiltinStep::Return(Value::Boolean(
+                    boolean,
+                ))));
             };
-            let prototype = get_prototype_from_constructor(
-                host,
-                budget,
-                heap,
-                target,
-                Intrinsic::BooleanPrototype,
-            )?;
-            heap.reserve(host, budget, 1, 0).await?;
-            let object =
-                heap.create_object(host, budget, ObjectKind::Boolean(boolean), Some(prototype))?;
-            Ok(BuiltinStep::Return(Value::Object(object)))
+            let resume = Resume(boolean);
+            match prototype(host, budget, heap, target, Intrinsic::BooleanPrototype)? {
+                Prototype::Ready(id) => pin!(resume.construct(host, budget, heap, id)).await,
+                Prototype::Getter(callee) => Ok(CallStep::Call {
+                    callee,
+                    receiver: Value::Object(target),
+                    args: Arguments::None,
+                    resume,
+                }),
+            }
         }
         BooleanMethod::ValueOf | BooleanMethod::ToString => {
             if call.new_target.is_some() {
-                return Ok(BuiltinStep::Error(ErrorKind::Type));
+                return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
             }
             let boolean = if let Value::Boolean(boolean) = call.receiver {
                 boolean
@@ -49,16 +94,41 @@ where
             {
                 boolean
             } else {
-                return Ok(BuiltinStep::Error(ErrorKind::Type));
+                return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
             };
             let value = Value::Boolean(boolean);
             if method == BooleanMethod::ValueOf {
-                return Ok(BuiltinStep::Return(value));
+                return Ok(CallStep::Complete(BuiltinStep::Return(value)));
             }
-            let text = coerce::to_string(host, budget, heap, value)
+            let text = pin!(coerce::to_string(host, budget, heap, value))
                 .await?
                 .ok_or(Fault::InvalidState)?;
-            Ok(BuiltinStep::Return(Value::String(text)))
+            Ok(CallStep::Complete(BuiltinStep::Return(Value::String(text))))
+        }
+    }
+}
+
+/// Only a normal getter return creates a wrapper. Non-objects use the
+/// current realm's original Boolean prototype.
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    next: Resume,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    match result {
+        Ok(value) => {
+            let id = prototype_value(heap, value, Intrinsic::BooleanPrototype)?;
+            pin!(next.construct(host, budget, heap, id)).await
+        }
+        Err(thrown) => {
+            heap.check_value(thrown)?;
+            Ok(CallStep::Complete(BuiltinStep::Throw(thrown)))
         }
     }
 }
