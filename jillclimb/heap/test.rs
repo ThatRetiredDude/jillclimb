@@ -23,7 +23,8 @@ struct Provider {
     slots: Cell<Request>,
     units: Cell<Request>,
     live: Rc<Cell<usize>>,
-    cancelled: Cell<bool>,
+    cancelled: Rc<Cell<bool>>,
+    cancel_on_write: Rc<Cell<bool>>,
 }
 
 impl Provider {
@@ -46,6 +47,8 @@ impl Provider {
         let buffer = Buffer {
             items: vec![initial; n],
             live: Rc::clone(&self.live),
+            cancelled: Rc::clone(&self.cancelled),
+            cancel_on_write: Rc::clone(&self.cancel_on_write),
         };
         if matches!(request, Request::Delay) {
             pending::<()>().await;
@@ -86,6 +89,8 @@ enum Request {
 struct Buffer<T> {
     items: Vec<T>,
     live: Rc<Cell<usize>>,
+    cancelled: Rc<Cell<bool>>,
+    cancel_on_write: Rc<Cell<bool>>,
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
@@ -96,6 +101,9 @@ impl<T> AsRef<[T]> for Buffer<T> {
 
 impl<T> AsMut<[T]> for Buffer<T> {
     fn as_mut(&mut self) -> &mut [T] {
+        if self.cancel_on_write.replace(false) {
+            self.cancelled.set(true);
+        }
         &mut self.items
     }
 }
@@ -712,6 +720,132 @@ fn batch_publication() {
         matches!(property.kind,Kind::Data{value:Value::Object(current),writable:true} if current==id)
     );
     assert_eq!(heap.kind(id), Ok(ObjectKind::Error));
+}
+
+/// A cancellation observed during the final host view leaves root storage
+/// unpublished. Initializing an already published root table would fail.
+#[test]
+fn cancelled_root_publication() {
+    let host = Provider::default();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::permissive());
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    finish(heap.reserve(&host, &mut budget, roots, 0)).unwrap();
+    host.cancel_on_write.set(true);
+    assert_eq!(
+        heap.initialize_roots(&host, &mut budget),
+        Err(Fault::Cancelled)
+    );
+    host.cancelled.set(false);
+    let mut inspection = Budget::new(&Policy::permissive());
+    heap.initialize_roots(&host, &mut inspection).unwrap();
+}
+
+/// A final mutable view can coincide with cancellation under either preset.
+/// None of these writes may publish new records or change existing ones.
+#[test]
+fn cancelled_heap_writes() {
+    #[derive(Debug)]
+    enum Write {
+        Register,
+        PreventExtensions,
+        Prototype,
+        Define,
+        Update,
+        Delete,
+        CommitKind,
+        CommitSet,
+    }
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        for write in [
+            Write::Register,
+            Write::PreventExtensions,
+            Write::Prototype,
+            Write::Define,
+            Write::Update,
+            Write::Delete,
+            Write::CommitKind,
+            Write::CommitSet,
+        ] {
+            let host = Provider::default();
+            let mut heap = Heap::new();
+            let mut budget = Budget::new(&policy);
+            finish(heap.reserve(&host, &mut budget, 5, 1)).unwrap();
+            let owner = heap
+                .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+                .unwrap();
+            let other = heap
+                .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+                .unwrap();
+            let label = heap.intern_str(&host, &mut budget, "k").unwrap();
+            let key = PropertyKey::String(label);
+            let original = Descriptor::data(Value::Null);
+            assert!(
+                heap.define(&host, &mut budget, owner, key, original.into())
+                    .unwrap()
+            );
+            host.cancel_on_write.set(true);
+            let failure = match write {
+                Write::Register => heap.registered_symbol(&host, &mut budget, label).err(),
+                Write::PreventExtensions => {
+                    heap.prevent_extensions(&host, &mut budget, owner).err()
+                }
+                Write::Prototype => heap
+                    .set_prototype(&host, &mut budget, owner, Some(other))
+                    .err(),
+                Write::Define => heap
+                    .define(&host, &mut budget, other, key, original.into())
+                    .err(),
+                Write::Update => heap
+                    .define(
+                        &host,
+                        &mut budget,
+                        owner,
+                        key,
+                        Partial::value(Value::Undefined),
+                    )
+                    .err(),
+                Write::Delete => heap.delete(&host, &mut budget, owner, key).err(),
+                Write::CommitKind => heap
+                    .batch()
+                    .commit_kind(&host, &mut budget, owner, ObjectKind::Error)
+                    .err(),
+                Write::CommitSet => heap
+                    .batch()
+                    .commit_set(&host, &mut budget, owner, key, Value::Object(other))
+                    .err(),
+            };
+            assert_eq!(failure, Some(Fault::Cancelled), "{write:?}");
+            host.cancelled.set(false);
+            assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+            let mut inspection = Budget::new(&policy);
+            assert_eq!(heap.kind(owner), Ok(ObjectKind::Ordinary));
+            assert_eq!(heap.extensible(owner), Ok(true));
+            assert_eq!(heap.prototype(owner), Ok(None));
+            let retained = heap
+                .own(&host, &mut inspection, owner, key)
+                .unwrap()
+                .unwrap();
+            assert!(retained.configurable && retained.enumerable);
+            assert!(matches!(
+                retained.kind,
+                Kind::Data {
+                    value: Value::Null,
+                    writable: true
+                }
+            ));
+            assert!(
+                heap.own(&host, &mut inspection, other, key)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                heap.find_registered_symbol(&host, &mut inspection, label),
+                Ok(None)
+            );
+        }
+    }
 }
 
 /// Publishing a descriptor on an older object is atomic. Refusal, an
