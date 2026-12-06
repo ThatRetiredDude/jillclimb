@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "calendar_math",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/binary",
+        "//jillclimb/calendar",
+        "//jillclimb/duration",
+        "//jillclimb/gregorian",
+        "//jillclimb/temporal",
+    ],
+)
+
+host_test(
+    name = "calendar_math_test",
+    src = "test.rs",
+    deps = [
+        ":calendar_math",
+        "//jillclimb/calendar",
+        "//jillclimb/duration",
+        "//jillclimb/gregorian",
+    ],
+)
