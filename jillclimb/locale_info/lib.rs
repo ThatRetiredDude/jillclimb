@@ -111,15 +111,17 @@ impl Answer {
                 locale_data::hour_cycles(tag, step).map_err(fault)?,
             ));
         }
-        // TODO(anp) Consult additional Collator and NumberFormat locale
-        // data when more than the default English settings are available.
+        // English is Collator's only installed locale. Unmatched tags use
+        // the two fallback orders specified by CollationsOfLocale.
         if method == LocaleMethod::GetCollations {
             return Ok(Self::Names(if tag.language() == b"en".map(u16::from) {
-                &[]
+                collator_style::COLLATIONS
             } else {
                 &["emoji", "eor"]
             }));
         }
+        // TODO(anp) Use NumberFormat's locale data once any installed
+        // locale has a default numbering system other than Latin.
         Ok(Self::Names(&["latn"]))
     }
 

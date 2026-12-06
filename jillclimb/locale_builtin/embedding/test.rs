@@ -164,3 +164,42 @@ fn options_receiver() {
     "#,
     );
 }
+
+/// The English sort orders are selectable and returned in fresh arrays.
+/// Unmatched locales use the specified fallback unless a keyword is present.
+#[test]
+fn collation_orders() {
+    isolated(
+        r#"
+        const english = new Intl.Locale("en-US-u-kn");
+        Object.defineProperty(english, "collation", { get() { throw 1; } });
+        const first = english.getCollations();
+        first[0] = "changed";
+        const orders = english.getCollations();
+        const fallback = new Intl.Locale("zzzzz").getCollations();
+        const explicit = new Intl.Locale("en-u-co-eor", { collation: "PHONEBK" }).getCollations();
+        let usable = true;
+        for (let i = 0; i < orders.length; i++) {
+            const c = Intl.Collator("en", { collation: orders[i] });
+            if (c.resolvedOptions().collation !== orders[i]) usable = false;
+        }
+        usable && orders.length === 2 && orders[0] === "emoji" && orders[1] === "eor"
+            && fallback.length === 2 && fallback[0] === "emoji" && fallback[1] === "eor"
+            && explicit.length === 1 && explicit[0] === "phonebk"
+    "#,
+    );
+}
+
+/// The language accessor returns the literal undetermined subtag.
+/// Keyword slots use canonical spelling even for converted option values.
+#[test]
+fn canonical_keyword_slots() {
+    isolated(
+        r#"
+        const loc = new Intl.Locale("und", { collation: NaN, numberingSystem: NaN });
+        loc.language === "und" && loc.toString() === "und-u-co-nan-nu-nan"
+            && loc.collation === "nan" && loc.getCollations()[0] === "nan"
+            && loc.numberingSystem === "nan" && loc.getNumberingSystems()[0] === "nan"
+    "#,
+    );
+}

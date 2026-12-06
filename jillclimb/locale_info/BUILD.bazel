@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb/locale_builtin:__pkg__"],
     deps = [
         "//jillclimb/array_like",
+        "//jillclimb/collator_style",
         "//jillclimb/heap",
         "//jillclimb/intl_record",
         "//jillclimb/intrinsic",
