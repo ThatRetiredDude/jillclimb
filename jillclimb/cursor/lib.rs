@@ -126,7 +126,7 @@ impl Cursor {
         H: EnvironmentHost,
     {
         if self.function.is_none()
-            || self.base == EnvironmentId::GLOBAL
+            || scopes.is_global(self.base)?
             || self.variable_scope != self.base
         {
             return Err(Fault::InvalidState);

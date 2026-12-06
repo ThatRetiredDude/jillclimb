@@ -5,7 +5,7 @@
 use core::pin::pin;
 
 use bytecode::{Constant, Declaration, Function, FunctionId, FunctionKind, Instruction, Program};
-use environment::{EnvironmentHost, EnvironmentId};
+use environment::EnvironmentHost;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, WellKnownSymbol};
 use lexical::Bindings;
@@ -31,7 +31,7 @@ where
     let host = bindings.host;
     bindings.budget.check(host)?;
     let meta = program.function(function).ok_or(Fault::InvalidState)?;
-    if bindings.scope == EnvironmentId::GLOBAL
+    if bindings.env.is_global(bindings.scope)?
         || matches!(meta.kind, FunctionKind::Arrow | FunctionKind::AsyncArrow)
         || mapped && meta.strict
         || !matches!(bindings.heap.kind(callee)?, ObjectKind::Function { function: id, .. } if id == function.0)
