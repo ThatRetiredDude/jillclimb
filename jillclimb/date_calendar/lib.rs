@@ -18,12 +18,11 @@ pub struct Date {
 }
 
 impl Date {
-    pub fn new(calendar: Calendar, year: i32, month: u32, day: u32) -> Option<Self> {
-        let iso = gregorian::Date::new(year, month, day)?;
-        Some(Self {
+    pub fn new(calendar: Calendar, iso: gregorian::Date) -> Self {
+        Self {
             calendar,
             fields: calendar.fields(iso),
-        })
+        }
     }
 
     pub const fn calendar(&self) -> Calendar {

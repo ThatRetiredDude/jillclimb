@@ -8,7 +8,7 @@ use core::pin::pin;
 
 use call::{BuiltinStep, CallStep, ErrorKind};
 use coerce::{Text, to_boolean, to_number};
-use date::Time;
+use date::Moment;
 use date_pattern::Buffer;
 use date_style::{
     Calendar, Digits, Fraction, HourCycle, Month, Name, NumberingSystem, Options, Settings, Style,
@@ -443,7 +443,7 @@ pub async fn format<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    time: Time,
+    time: impl Into<Moment>,
     options: Options,
 ) -> Result<StringId, Fault<H::Error>>
 where

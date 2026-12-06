@@ -13,19 +13,14 @@ const LIMIT: i64 = 8_640_000_000_000_000;
 
 /// A finite time value. The day uses floor division even before the epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Time {
-    days: i32,
-    millis: u32,
-}
+pub struct Time(WallTime);
 
 impl Time {
     pub fn from_millis(value: i64) -> Option<Self> {
         if !(-LIMIT..=LIMIT).contains(&value) {
             return None;
         }
-        let days = i32::try_from(value.div_euclid(i64::from(DAY))).ok()?;
-        let millis = u32::try_from(value.rem_euclid(i64::from(DAY))).ok()?;
-        Some(Self { days, millis })
+        Some(Self(WallTime::from_millis(value)?))
     }
 
     /// Applies `TimeClip`, including converting negative zero to positive zero.
@@ -67,9 +62,9 @@ impl Time {
     pub fn as_millis(self) -> i64 {
         // The private fields bound the result to ±LIMIT and the product to
         // ±100,000,000 days, so neither operation can saturate.
-        i64::from(self.days)
+        i64::from(self.0.date.epoch_days())
             .saturating_mul(i64::from(DAY))
-            .saturating_add(i64::from(self.millis))
+            .saturating_add(i64::from(self.0.millis))
     }
 
     pub fn number(self) -> f64 {
@@ -87,18 +82,75 @@ impl Time {
     }
 
     /// Resolve local fields for offsets including historical seconds.
-    /// Whole days are separated first so two sub-day values fit in i32.
     pub fn components_at_seconds(self, offset: i32) -> Components {
+        self.local_at_seconds(offset).components()
+    }
+
+    /// Split whole days first so the sum of two sub-day values fits i32.
+    pub const fn local_at_seconds(self, offset: i32) -> WallTime {
         let local = offset
             .rem_euclid(86_400)
             .saturating_mul(1000)
-            .saturating_add(self.millis.cast_signed());
+            .saturating_add(self.0.millis.cast_signed());
         let days = self
-            .days
+            .0
+            .date
+            .epoch_days()
             .saturating_add(offset.div_euclid(86_400))
             .saturating_add(local.div_euclid(DAY.cast_signed()));
-        let millis = local.rem_euclid(DAY.cast_signed()).unsigned_abs();
-        let fields = Date::from_epoch_days(days).fields();
+        WallTime {
+            date: Date::from_epoch_days(days),
+            millis: local.rem_euclid(DAY.cast_signed()).unsigned_abs(),
+        }
+    }
+}
+
+/// Only instants are shifted into the formatter's time zone. Plain
+/// Temporal values have class-specific bounds that extend beyond `TimeClip`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Moment {
+    Instant(Time),
+    Plain(WallTime),
+}
+
+impl Moment {
+    /// Project a wall-clock value after validating its Temporal class.
+    /// The day must be representable even when the instant would clip.
+    pub fn plain(millis: i64) -> Option<Self> {
+        Some(Self::Plain(WallTime::from_millis(millis)?))
+    }
+}
+
+impl From<Time> for Moment {
+    fn from(time: Time) -> Self {
+        Self::Instant(time)
+    }
+}
+
+/// Local calendar day and milliseconds since the start of that day.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WallTime {
+    date: Date,
+    millis: u32,
+}
+
+impl WallTime {
+    fn from_millis(value: i64) -> Option<Self> {
+        let days = i32::try_from(value.div_euclid(i64::from(DAY))).ok()?;
+        let millis = u32::try_from(value.rem_euclid(i64::from(DAY))).ok()?;
+        Some(Self {
+            date: Date::from_epoch_days(days),
+            millis,
+        })
+    }
+
+    pub const fn date(self) -> Date {
+        self.date
+    }
+
+    pub fn components(self) -> Components {
+        let fields = self.date.fields();
+        let millis = self.millis;
         Components {
             year: fields.year,
             month: fields.month.saturating_sub(1),
@@ -112,7 +164,7 @@ impl Time {
     }
 }
 
-/// UTC fields. Month and weekday start at zero for January and Sunday.
+/// Civil fields. Month and weekday start at zero for January and Sunday.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Components {
     pub year: i32,

@@ -5,7 +5,7 @@
 
 use core::fmt::{self, Write};
 
-use date::{Components, Time};
+use date::{Components, Moment};
 use date_calendar::Date;
 use date_style::{
     Calendar, Digits, Fields, Fraction, HourCycle, Month, Name, NumberingSystem, Options, Settings,
@@ -17,10 +17,11 @@ use utf16::Writer;
 // parenthesis can end a date or join the following literal. There are at
 // most eleven fields and ten literals for a complete date/time pattern.
 // Labels are checked in date_calendar's generator. Including astral
-// digits, fields take at most 9+17+4+13+15+4+4+4+6+16+26 units.
+// digits and a signed i32 related year, fields take at most
+// 9+17+4+21+15+4+4+4+6+16+26 units.
 // Date separators, a connector and time separators take at most 8+5+5.
 const MAX_PARTS: usize = 21;
-const MAX_UNITS: usize = 136;
+const MAX_UNITS: usize = 144;
 
 #[derive(Clone, Copy)]
 pub struct Pattern<'a> {
@@ -116,27 +117,31 @@ impl Buffer {
         }
     }
 
-    pub fn render(&mut self, time: Time, options: Options) -> Result<Pattern<'_>, fmt::Error> {
+    pub fn render(
+        &mut self,
+        time: impl Into<Moment>,
+        options: Options,
+    ) -> Result<Pattern<'_>, fmt::Error> {
         self.len = 0;
         self.count = 0;
         let settings = options.settings();
         self.system = settings.numbering_system;
         let fields = options.fields();
-        let offset = settings
-            .time_zone
-            .offset_seconds(time.as_millis())
-            .ok_or(fmt::Error)?;
-        let parts = time.components_at_seconds(offset);
-        let date = Date::new(
-            settings.calendar,
-            parts.year,
-            parts.month.checked_add(1).ok_or(fmt::Error)?,
-            parts.day,
-        )
-        .ok_or(fmt::Error)?;
+        let (wall, offset) = match time.into() {
+            Moment::Instant(time) => {
+                let offset = settings
+                    .time_zone
+                    .offset_seconds(time.as_millis())
+                    .ok_or(fmt::Error)?;
+                (time.local_at_seconds(offset), Some(offset))
+            }
+            Moment::Plain(wall) => (wall, None),
+        };
+        let parts = wall.components();
+        let date = Date::new(settings.calendar, wall.date());
         self.date(&date, fields)?;
         self.time(parts, fields, settings)?;
-        if let Some(width) = fields.zone_name {
+        if let (Some(width), Some(offset)) = (fields.zone_name, offset) {
             self.separator(" ")?;
             self.zone(settings.time_zone, width, offset)?;
         }

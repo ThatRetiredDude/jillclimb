@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use date::Time;
+use date::{Moment, Time};
 use date_pattern::Buffer;
 use date_style::{
     Calendar, Digits, Fields, Fraction, HourCycle, Mode, Month, Name, NumberingSystem, Options,
@@ -296,4 +296,44 @@ fn clipped_calendar_patterns() {
             }
         }
     }
+}
+
+/// A wall time keeps even a skipped civil date and a reference date
+/// before or after `TimeClip`. It has no time-zone offset or name.
+#[test]
+fn plain_dates() {
+    let settings = Settings {
+        time_zone: TimeZone::parse(&b"Pacific/Apia".map(u16::from)).unwrap(),
+        calendar: Calendar::Iso,
+        fields: Fields {
+            era: Some(Name::Short),
+            zone_name: Some(ZoneName::Long),
+            ..Fields::default()
+        },
+        ..Settings::default()
+    };
+    let options = Options::resolve(settings, Mode::Date).unwrap();
+    let mut buffer = Buffer::new();
+    for (millis, expected) in [
+        (1_325_203_200_000, "2011-12-30 AD"),
+        (-8_640_000_000_000_000 - 19 * 86_400_000, "271822-04-01 BC"),
+        (8_640_000_000_000_000 + 17 * 86_400_000, "275760-09-30 AD"),
+    ] {
+        let pattern = buffer
+            .render(Moment::plain(millis).unwrap(), options)
+            .unwrap();
+        assert_eq!(String::from_utf16(pattern.units()).unwrap(), expected);
+    }
+}
+
+/// Hong Kong Observatory conversion tables place 1987's leap month
+/// before ordinary month seven and start the 2027 lunar year on February 6.
+#[test]
+fn recorded_chinese_dates() {
+    let settings = Settings {
+        calendar: Calendar::Chinese,
+        ..Settings::default()
+    };
+    assert_eq!(render(558_748_800_000, settings, Mode::Date), "7/24/1987");
+    assert_eq!(render(1_804_118_400_000, settings, Mode::Date), "1/27/2027");
 }

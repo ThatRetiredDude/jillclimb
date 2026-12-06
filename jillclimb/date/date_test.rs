@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use date::{Components, Time, full_year};
+use date::{Components, Moment, Time, full_year};
 
 const LIMIT: i64 = 8_640_000_000_000_000;
 
@@ -191,4 +191,28 @@ fn offset_seconds() {
         (after.year, after.day, after.hour, after.second),
         (275_760, 13, 23, 59)
     );
+}
+
+/// Plain day values span the calendar representation without extending
+/// `TimeClip`. Negative milliseconds always use the preceding civil day.
+#[test]
+fn wall_time_bounds() {
+    let day = 86_400_000;
+    let minimum = i64::from(i32::MIN) * day;
+    let maximum = (i64::from(i32::MAX) + 1) * day - 1;
+    for value in [i64::MIN, minimum - 1, maximum + 1, i64::MAX] {
+        assert!(Moment::plain(value).is_none());
+    }
+    for value in [minimum, -LIMIT - 1, -1, 0, LIMIT + 1, maximum] {
+        let Moment::Plain(local) = Moment::plain(value).unwrap() else {
+            panic!()
+        };
+        assert_eq!(i64::from(local.date().epoch_days()), value.div_euclid(day));
+        let c = local.components();
+        let millis = (c.hour * 3600 + c.minute * 60 + c.second) * 1000 + c.millisecond;
+        assert_eq!(i64::from(millis), value.rem_euclid(day));
+        if !(-LIMIT..=LIMIT).contains(&value) {
+            assert!(Time::from_millis(value).is_none());
+        }
+    }
 }

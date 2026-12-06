@@ -3,7 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use date::Time;
+use date::{Moment, Time};
 use date_pattern::{Buffer, Pattern};
 use date_style::Options;
 use heap::{Heap, HeapHost, copy};
@@ -14,15 +14,15 @@ use value::Value;
 // English default range pattern, with an en dash as the shared literal.
 const SEPARATOR: &[u16] = &[0x20, 0x2013, 0x20];
 
-/// Both endpoints have already been coerced and clipped.
+/// Endpoints have passed the appropriate Date or Temporal checks.
 #[derive(Clone, Copy)]
-pub enum Request {
-    Parts(Time),
-    Range(Time, Time),
-    RangeParts(Time, Time),
+pub enum Request<T = Time> {
+    Parts(T),
+    Range(T, T),
+    RangeParts(T, T),
 }
 
-impl Request {
+impl<T: Copy + Into<Moment>> Request<T> {
     pub async fn render<H>(
         self,
         host: &H,
