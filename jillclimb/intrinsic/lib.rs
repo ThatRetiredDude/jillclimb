@@ -348,6 +348,11 @@ intrinsics! {
     139 ReflectPreventExtensions => FunctionPrototype;
     140 ReflectSet => FunctionPrototype;
     141 ReflectSetPrototypeOf => FunctionPrototype;
+    142 AsyncFunction => Function;
+    143 AsyncFunctionPrototype => FunctionPrototype;
+    144 AsyncGeneratorFunction => Function;
+    145 AsyncGeneratorFunctionPrototype => FunctionPrototype;
+    146 AsyncGeneratorPrototype => AsyncIteratorPrototype;
 }
 
 symbols! {
@@ -1439,6 +1444,19 @@ builtins! {
             3702 Next(0, "next");
             3703 Return(0, "return");
             3704 Throw(0, "throw");
+        }
+    }
+    AsyncFunction(AsyncFunctionMethod) {
+        AsyncFunction {
+            3900 Constructor(1, "AsyncFunction", AsyncFunction, AsyncFunctionPrototype);
+        }
+        AsyncGeneratorFunction {
+            3901 GeneratorConstructor(1, "AsyncGeneratorFunction", AsyncGeneratorFunction, AsyncGeneratorFunctionPrototype);
+        }
+        AsyncGeneratorPrototype {
+            3902 Next(1, "next");
+            3903 Return(1, "return");
+            3904 Throw(1, "throw");
         }
     }
 }

@@ -329,18 +329,53 @@ fn restricted_functions() {
     assert_eq!(heap.intrinsic(Intrinsic::ArrayValues).unwrap(), values);
 }
 
-/// Generator links are initially read-only and the constructor has no global binding.
+/// Generator and async function constructors are reached through ordinary,
+/// tagged prototypes. Their initial links are read-only and non-enumerable.
 #[test]
-fn generator_intrinsics() {
+fn function_intrinsics() {
     let mut budget = Budget::new(&Policy::default());
     let heap = ready(initialize(&Local, &mut budget)).unwrap();
     let global = heap.intrinsic(Intrinsic::Global).unwrap();
-    let name = key(&heap, &mut budget, Key::String("GeneratorFunction"));
-    assert!(
-        heap.own(&Local, &mut budget, global, name)
-            .unwrap()
-            .is_none()
-    );
+    for (root, tag) in [
+        (Intrinsic::GeneratorFunctionPrototype, "GeneratorFunction"),
+        (Intrinsic::GeneratorPrototype, "Generator"),
+        (Intrinsic::AsyncFunctionPrototype, "AsyncFunction"),
+        (
+            Intrinsic::AsyncGeneratorFunctionPrototype,
+            "AsyncGeneratorFunction",
+        ),
+        (Intrinsic::AsyncGeneratorPrototype, "AsyncGenerator"),
+    ] {
+        let id = heap.intrinsic(root).unwrap();
+        assert_eq!(heap.kind(id).unwrap(), ObjectKind::Ordinary);
+        let name = key(&heap, &mut budget, Key::String(tag));
+        assert!(
+            heap.own(&Local, &mut budget, global, name)
+                .unwrap()
+                .is_none()
+        );
+        let desc = own(
+            &heap,
+            &mut budget,
+            root,
+            Key::Symbol(WellKnownSymbol::ToStringTag),
+        );
+        assert!(desc.configurable && !desc.enumerable);
+        let Kind::Data {
+            value: Value::String(text),
+            writable: false,
+        } = desc.kind
+        else {
+            panic!("expected a read-only tag")
+        };
+        assert!(
+            heap.string(text)
+                .unwrap()
+                .iter()
+                .copied()
+                .eq(tag.encode_utf16())
+        );
+    }
     for (root, name, target) in [
         (
             Intrinsic::GeneratorFunctionPrototype,
@@ -357,6 +392,26 @@ fn generator_intrinsics() {
             "constructor",
             Intrinsic::GeneratorFunctionPrototype,
         ),
+        (
+            Intrinsic::AsyncFunctionPrototype,
+            "constructor",
+            Intrinsic::AsyncFunction,
+        ),
+        (
+            Intrinsic::AsyncGeneratorFunctionPrototype,
+            "constructor",
+            Intrinsic::AsyncGeneratorFunction,
+        ),
+        (
+            Intrinsic::AsyncGeneratorFunctionPrototype,
+            "prototype",
+            Intrinsic::AsyncGeneratorPrototype,
+        ),
+        (
+            Intrinsic::AsyncGeneratorPrototype,
+            "constructor",
+            Intrinsic::AsyncGeneratorFunctionPrototype,
+        ),
     ] {
         let descriptor = own(&heap, &mut budget, root, Key::String(name));
         assert!(descriptor.configurable);
@@ -368,6 +423,25 @@ fn generator_intrinsics() {
             }
         ));
         assert_eq!(object(descriptor), heap.intrinsic(target).unwrap());
+    }
+    let generator = heap.intrinsic(Intrinsic::AsyncGeneratorPrototype).unwrap();
+    assert_eq!(
+        heap.prototype(generator).unwrap(),
+        Some(heap.intrinsic(Intrinsic::AsyncIteratorPrototype).unwrap())
+    );
+    for name in ["next", "return", "throw"] {
+        let id = object(own(
+            &heap,
+            &mut budget,
+            Intrinsic::AsyncGeneratorPrototype,
+            Key::String(name),
+        ));
+        let ObjectKind::Builtin(Builtin::AsyncFunction(method)) = heap.kind(id).unwrap() else {
+            panic!("expected an async generator method")
+        };
+        let def = Builtin::AsyncFunction(method).definition();
+        assert_eq!(def.name, name);
+        assert_eq!(def.length, 1);
     }
 }
 

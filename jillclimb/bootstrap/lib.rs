@@ -59,6 +59,12 @@ const TAGS: &[(Intrinsic, &str)] = &[
     (Intrinsic::LocalePrototype, "Intl.Locale"),
     (Intrinsic::GeneratorFunctionPrototype, "GeneratorFunction"),
     (Intrinsic::GeneratorPrototype, "Generator"),
+    (Intrinsic::AsyncFunctionPrototype, "AsyncFunction"),
+    (
+        Intrinsic::AsyncGeneratorFunctionPrototype,
+        "AsyncGeneratorFunction",
+    ),
+    (Intrinsic::AsyncGeneratorPrototype, "AsyncGenerator"),
     (Intrinsic::ArrayIteratorPrototype, "Array Iterator"),
     (Intrinsic::StringIteratorPrototype, "String Iterator"),
     (
@@ -483,10 +489,21 @@ impl<'a, H: HeapHost> Installer<'a, H> {
     ) -> Result<(), Fault<H::Error>> {
         let proto = self.heap.intrinsic(prototype)?;
         self.define(id, self.prototype, fixed(Value::Object(proto)).into())?;
-        // Iterator.prototype has a constructor accessor.
-        if prototype == Intrinsic::GeneratorFunctionPrototype {
-            let generator = self.heap.intrinsic(Intrinsic::GeneratorPrototype)?;
+        let generator = if prototype == Intrinsic::GeneratorFunctionPrototype {
+            Some(Intrinsic::GeneratorPrototype)
+        } else if prototype == Intrinsic::AsyncGeneratorFunctionPrototype {
+            Some(Intrinsic::AsyncGeneratorPrototype)
+        } else {
+            None
+        };
+        if generator.is_some() || prototype == Intrinsic::AsyncFunctionPrototype {
             self.define(proto, self.constructor, attribute(Value::Object(id)).into())?;
+        } else if prototype != Intrinsic::IteratorPrototype {
+            // Iterator.prototype has a constructor accessor.
+            self.define(proto, self.constructor, method(Value::Object(id)).into())?;
+        }
+        if let Some(generator) = generator {
+            let generator = self.heap.intrinsic(generator)?;
             self.define(
                 proto,
                 self.prototype,
@@ -497,8 +514,6 @@ impl<'a, H: HeapHost> Installer<'a, H> {
                 self.constructor,
                 attribute(Value::Object(proto)).into(),
             )?;
-        } else if prototype != Intrinsic::IteratorPrototype {
-            self.define(proto, self.constructor, method(Value::Object(id)).into())?;
         }
         if prototype == Intrinsic::ErrorPrototype
             || prototype.parent() == Some(Intrinsic::ErrorPrototype)
