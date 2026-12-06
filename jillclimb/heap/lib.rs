@@ -6,7 +6,7 @@
 use core::ops::{Deref, DerefMut};
 
 use intrinsic::{Intrinsic, WellKnownSymbol};
-use policy::{Budget, Fault, Host, Limit, Resource};
+use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use property::{Descriptor, Kind, Partial, array_index};
 use value::{ObjectId, PropertyKey, StringId, SymbolId, Value};
 
@@ -87,35 +87,71 @@ impl<H: HeapHost> Heap<H> {
                 units.next = units.minimum;
             }
         }
-        let (replacement_slots, mut slot_guard) = if slots.next == 0 {
-            (None, budget.reserve(host, Resource::MemoryBytes, 0)?)
-        } else {
-            let (mut fresh, mut guard) = budget
-                .storage(host, slots.next, || host.heap_slots(slots.next))
-                .await?;
-            copy(host, &mut guard, self.slots()?, fresh.as_mut())?;
-            (Some(fresh), guard)
-        };
-        let (replacement_units, mut unit_guard) = if units.next == 0 {
-            (None, slot_guard.reserve(host, Resource::MemoryBytes, 0)?)
-        } else {
-            let (mut fresh, mut guard) = slot_guard
-                .storage(host, units.next, || host.string_units(units.next))
-                .await?;
-            copy(host, &mut guard, self.units()?, fresh.as_mut())?;
-            (Some(fresh), guard)
-        };
-        unit_guard.check(host)?;
-        unit_guard.release(Resource::MemoryBytes, old_bytes)?;
-        if let Some(replacement) = replacement_slots {
-            self.slots = Some(replacement);
+        let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
+        let replacement = self
+            .replacement(host, &mut guard, slots.next, units.next)
+            .await?;
+        guard.release(Resource::MemoryBytes, old_bytes)?;
+        if let Some(slots) = replacement.slots {
+            self.slots = Some(slots);
         }
-        if let Some(replacement) = replacement_units {
-            self.units = Some(replacement);
+        if let Some(units) = replacement.units {
+            self.units = Some(units);
         }
-        unit_guard.keep();
-        slot_guard.keep();
+        guard.keep();
         Ok(())
+    }
+
+    /// Copy a trusted, pristine intrinsic graph into fresh host storage.
+    /// Expose this only on a sealed template. The template owner must also
+    /// account for the original bootstrap work using the receiving policy.
+    pub async fn duplicate(&self, host: &H, budget: &mut Budget) -> Result<Self, Fault<H::Error>> {
+        if self.floor.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        let slots = self.slots.as_ref().map_or(0, |s| s.as_ref().len());
+        let units = self.units.as_ref().map_or(0, |s| s.as_ref().len());
+        if self.cursor.slots > slots || self.cursor.units > units {
+            return Err(Fault::Capacity);
+        }
+        let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
+        let fresh = self.replacement(host, &mut guard, slots, units).await?;
+        guard.keep();
+        Ok(Self {
+            slots: fresh.slots,
+            units: fresh.units,
+            cursor: self.cursor,
+            floor: None,
+        })
+    }
+
+    async fn replacement(
+        &self,
+        host: &H,
+        guard: &mut Reservation<'_>,
+        slots: usize,
+        units: usize,
+    ) -> Result<Replacement<H>, Fault<H::Error>> {
+        let slots = if slots == 0 {
+            None
+        } else {
+            let mut fresh = guard
+                .extend_storage(host, slots, || host.heap_slots(slots))
+                .await?;
+            copy(host, guard, self.slots()?, fresh.as_mut())?;
+            Some(fresh)
+        };
+        let units = if units == 0 {
+            None
+        } else {
+            let mut fresh = guard
+                .extend_storage(host, units, || host.string_units(units))
+                .await?;
+            copy(host, guard, self.units()?, fresh.as_mut())?;
+            Some(fresh)
+        };
+        guard.check(host)?;
+        Ok(Replacement { slots, units })
     }
 
     /// Start a transaction on unpublished slots in pre-reserved capacity.
@@ -272,15 +308,27 @@ impl<H: HeapHost> Heap<H> {
         budget: &mut Budget,
         key: StringId,
     ) -> Result<SymbolId, Fault<H::Error>> {
+        if let Some(symbol) = self.find_registered_symbol(host, budget, key)? {
+            return Ok(symbol);
+        }
+        Ok(SymbolId::new(self.push(Entry::RegisteredSymbol(key))?))
+    }
+
+    pub fn find_registered_symbol(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        key: StringId,
+    ) -> Result<Option<SymbolId>, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         self.string(key)?;
         for (index, slot) in self.slots()?.iter().enumerate() {
             budget.charge(host, Resource::Fuel, 1)?;
             if matches!(slot.0,Entry::RegisteredSymbol(name) if name==key) {
-                return Ok(SymbolId::new(encode(index)?));
+                return Ok(Some(SymbolId::new(encode(index)?)));
             }
         }
-        Ok(SymbolId::new(self.push(Entry::RegisteredSymbol(key))?))
+        Ok(None)
     }
 
     pub fn symbol_key(&self, id: SymbolId) -> Result<Option<StringId>, Fault<H::Error>> {
@@ -393,26 +441,22 @@ impl<H: HeapHost> Heap<H> {
         &mut self,
         host: &H,
         budget: &mut Budget,
-        mut index: u32,
+        index: u32,
     ) -> Result<StringId, Fault<H::Error>> {
-        let mut digits = [0u16; 10];
-        let mut start = digits.len();
-        loop {
-            start = start.checked_sub(1).ok_or(Fault::Overflow)?;
-            let digit = u16::try_from(index.checked_rem(10).ok_or(Fault::Overflow)?)
-                .map_err(|_| Fault::Overflow)?;
-            *digits.get_mut(start).ok_or(Fault::InvalidState)? =
-                digit.checked_add(u16::from(b'0')).ok_or(Fault::Overflow)?;
-            index = index.checked_div(10).ok_or(Fault::Overflow)?;
-            if index == 0 {
-                break;
-            }
-        }
-        self.intern(
-            host,
-            budget,
-            digits.get(start..).ok_or(Fault::InvalidState)?,
-        )
+        let mut buffer = [0u16; 20];
+        let text = index_units(offset(index)?, &mut buffer).ok_or(Fault::Overflow)?;
+        self.intern(host, budget, text)
+    }
+
+    pub fn find_index(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        index: u32,
+    ) -> Result<Option<StringId>, Fault<H::Error>> {
+        let mut buffer = [0u16; 20];
+        let text = index_units(offset(index)?, &mut buffer).ok_or(Fault::Overflow)?;
+        self.find(host, budget, text)
     }
 
     pub fn create_object(
@@ -936,6 +980,11 @@ struct Located {
     descriptor: Descriptor,
 }
 
+struct Replacement<H: HeapHost> {
+    slots: Option<H::HeapSlots>,
+    units: Option<H::StringUnits>,
+}
+
 #[derive(Default)]
 struct Growth {
     old: usize,
@@ -1012,4 +1061,19 @@ fn symbol_index<E>(symbol: WellKnownSymbol) -> Result<usize, Fault<E>> {
         .len()
         .checked_add(symbol.index())
         .ok_or(Fault::Overflow)
+}
+
+/// Spell a non-negative integer in decimal for an array-like property key.
+/// Twenty digits suffice for all supported 64-bit indices.
+pub fn index_units(mut index: usize, units: &mut [u16; 20]) -> Option<&[u16]> {
+    let mut start = units.len();
+    loop {
+        start = start.checked_sub(1)?;
+        let digit = u16::try_from(index.checked_rem(10)?).ok()?;
+        *units.get_mut(start)? = u16::from(b'0').checked_add(digit)?;
+        index = index.checked_div(10)?;
+        if index == 0 {
+            return units.get(start..);
+        }
+    }
 }

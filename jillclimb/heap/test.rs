@@ -434,3 +434,79 @@ fn batch_publication() {
     );
     assert_eq!(heap.kind(id), Ok(ObjectKind::Error));
 }
+
+/// A template copy pays its receiving host's memory and work costs, and
+/// publishes neither buffer until both copies succeed.
+#[test]
+fn independent_copy() {
+    let host = Provider::default();
+    let mut heap = Heap::new();
+    let mut source = Budget::new(&Policy::default());
+    finish(heap.reserve(&host, &mut source, 5, 8)).unwrap();
+    let id = heap
+        .create_object(&host, &mut source, ObjectKind::Ordinary, None)
+        .unwrap();
+    let name = heap.intern_index(&host, &mut source, 1024).unwrap();
+    let key = PropertyKey::String(name);
+    assert!(
+        heap.define(
+            &host,
+            &mut source,
+            id,
+            key,
+            Descriptor::data(Value::Null).into()
+        )
+        .unwrap()
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let target = Provider::default();
+        let mut budget = Budget::new(&policy);
+        for boundary in [&target.slots, &target.units] {
+            for request in [
+                Request::Refuse,
+                Request::Short,
+                Request::Long,
+                Request::Delay,
+            ] {
+                boundary.set(request);
+                let value = pin!(heap.duplicate(&target, &mut budget))
+                    .poll(&mut Context::from_waker(Waker::noop()));
+                assert!(!matches!(value, Poll::Ready(Ok(_))));
+                boundary.set(Request::Ready);
+                assert_eq!(target.live.get(), 0);
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+            }
+        }
+        let mut copy = finish(heap.duplicate(&target, &mut budget)).unwrap();
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            source.used(Resource::MemoryBytes)
+        );
+        assert_eq!(copy.find_index(&target, &mut budget, 1024), Ok(Some(name)));
+        assert!(copy.delete(&target, &mut budget, id, key).unwrap());
+        assert!(heap.own(&host, &mut source, id, key).unwrap().is_some());
+    }
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(3));
+    let mut budget = Budget::new(&policy);
+    assert!(matches!(
+        finish(heap.duplicate(&host, &mut budget)),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    assert_eq!(host.live.get(), 2);
+}
+
+/// Property names use exact unsigned decimal spellings through the largest
+/// representable index, including values above Number's integer precision.
+#[test]
+fn index_names() {
+    for i in [0, 1, 999, 1000, usize::MAX] {
+        let mut buffer = [0; 20];
+        assert_eq!(
+            String::from_utf16(heap::index_units(i, &mut buffer).unwrap()).unwrap(),
+            i.to_string()
+        );
+    }
+}
