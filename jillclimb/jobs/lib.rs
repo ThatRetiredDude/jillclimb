@@ -463,6 +463,35 @@ impl Promise {
         )
     }
 
+    /// Record an indefinite wait on a fresh intrinsic promise. Both
+    /// stores publish in order, with the buffer first and the resolver last.
+    pub const fn waiting(id: ObjectId, waiter: Waiter) -> Option<Self> {
+        if !waiter.byte_offset.is_multiple_of(4)
+            || waiter.buffer.index() >= id.index()
+            || waiter.resolve.index() <= id.index()
+        {
+            return None;
+        }
+        let (mut promise, _) = Self::new(id);
+        promise.state = State::Pending {
+            reactions: List::EMPTY,
+            phase: Phase::Waiting(waiter),
+        };
+        Some(promise)
+    }
+
+    pub const fn waiter(self) -> Option<Waiter> {
+        if let State::Pending {
+            phase: Phase::Waiting(waiter),
+            ..
+        } = self.state
+        {
+            Some(waiter)
+        } else {
+            None
+        }
+    }
+
     /// A fresh, settled intrinsic promise with no reactions. Only undefined
     /// can fulfill it here, so a thenable can never bypass assimilation.
     pub const fn completed(id: ObjectId, result: Result<(), Value>) -> Self {
@@ -481,7 +510,7 @@ impl Promise {
         let State::Pending { phase, .. } = &mut self.state else {
             return false;
         };
-        if *phase != Phase::Open || self.pair != pair {
+        if !matches!(phase, Phase::Open | Phase::Waiting(_)) || self.pair != pair {
             return false;
         }
         *phase = Phase::Claimed;
@@ -554,6 +583,15 @@ impl Promise {
                 ..
             } => out.u8(1),
             State::Pending {
+                phase: Phase::Waiting(waiter),
+                ..
+            } => {
+                out.u8(5)?;
+                out.u32(waiter.buffer.index())?;
+                out.size(waiter.byte_offset)?;
+                out.u32(waiter.resolve.index())
+            }
+            State::Pending {
                 phase: Phase::Claimed,
                 ..
             } => Err(SnapshotError::Busy),
@@ -600,6 +638,16 @@ impl Promise {
                 State::Settled(Settlement::Fulfilled(value))
             }
             3 => State::Settled(Settlement::Rejected(input.value()?)),
+            5 if pair.round == 0 => {
+                let waiter = Waiter {
+                    buffer: ObjectId::new(input.u32()?),
+                    byte_offset: input.size()?,
+                    resolve: ObjectId::new(input.u32()?),
+                };
+                Self::waiting(pair.promise, waiter)
+                    .ok_or(SnapshotError::Invalid)?
+                    .state
+            }
             _ => return Err(SnapshotError::Invalid),
         };
         Ok(Self {
@@ -620,7 +668,7 @@ impl Promise {
             && match self.state {
                 State::Settled(_) => true,
                 State::Pending { reactions, phase } => {
-                    matches!(phase, Phase::Open | Phase::Adopting)
+                    matches!(phase, Phase::Open | Phase::Adopting | Phase::Waiting(_))
                         && self.handled == (reactions.count != 0)
                 }
             }
@@ -649,12 +697,22 @@ enum State {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
     Open,
+    Waiting(Waiter),
     Claimed,
     Adopting,
     /// Awaiting exactly one thenable job in a provisional snapshot.
     Unlinked,
     /// An exclusive async result during snapshot validation.
     Reserved,
+}
+
+/// The key is the backing object and its absolute byte index. Different
+/// integer views can wait on and notify the same location.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Waiter {
+    pub buffer: ObjectId,
+    pub byte_offset: usize,
+    pub resolve: ObjectId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

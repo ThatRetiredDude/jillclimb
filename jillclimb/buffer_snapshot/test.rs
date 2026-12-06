@@ -9,6 +9,7 @@ use buffer_snapshot::{external, validate};
 use buffers::{BufferId, Buffers};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
+use jobs::{Function, Promise, Waiter};
 use policy::{Budget, Policy, Resource};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use typed_array::{Buffer, DataView, TypedArray};
@@ -268,6 +269,127 @@ fn numeric_own_properties() {
                     State::restore(tape, &checkpoint, true),
                     Err(SnapshotError::Invalid)
                 ));
+            }
+        }
+    }
+}
+
+/// A restored wait must own its resolving function and name a live,
+/// four-byte-aligned word in an earlier shared buffer.
+#[test]
+fn wait_links() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut state = State::new(&policy);
+        let shape = Buffer::shared(10, Some(16)).unwrap();
+        let backing = ready(state.buffers.prepare(&Local, &mut state.budget, shape))
+            .unwrap()
+            .commit()
+            .unwrap();
+        ready(state.heap.reserve(&Local, &mut state.budget, 4, 0)).unwrap();
+        let mut create = |kind| {
+            state
+                .heap
+                .create_object(&Local, &mut state.budget, kind, None)
+                .unwrap()
+        };
+        let buffer = create(ObjectKind::ArrayBuffer(backing));
+        let id = create(ObjectKind::Ordinary);
+        let pair = Promise::new(id).1;
+        let resolve = create(ObjectKind::PromiseFunction(Function::Resolve(pair)));
+        let reject = create(ObjectKind::PromiseFunction(Function::Reject(pair)));
+        let waiter = Waiter {
+            buffer,
+            byte_offset: 4,
+            resolve,
+        };
+        assert!(
+            Promise::waiting(
+                id,
+                Waiter {
+                    byte_offset: 1,
+                    ..waiter
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            Promise::waiting(
+                id,
+                Waiter {
+                    buffer: id,
+                    ..waiter
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            Promise::waiting(
+                id,
+                Waiter {
+                    resolve: buffer,
+                    ..waiter
+                }
+            )
+            .is_none()
+        );
+        for value in [
+            waiter,
+            Waiter {
+                byte_offset: 8,
+                ..waiter
+            },
+            Waiter {
+                byte_offset: usize::MAX - 3,
+                ..waiter
+            },
+            Waiter {
+                buffer: ObjectId::new(0),
+                ..waiter
+            },
+            Waiter {
+                buffer: ObjectId::new(1),
+                ..waiter
+            },
+            Waiter {
+                buffer: ObjectId::new(3),
+                ..waiter
+            },
+            Waiter {
+                resolve: reject,
+                ..waiter
+            },
+            Waiter {
+                resolve: ObjectId::new(u32::MAX),
+                ..waiter
+            },
+        ] {
+            let promise = Promise::waiting(id, value).unwrap();
+            state
+                .heap
+                .set_kind(id, ObjectKind::Promise(promise))
+                .unwrap();
+            let (mut tape, checkpoint) = state.save();
+            let (mut input, mut budget) =
+                Decoder::new(&Local, &mut tape, &checkpoint, &policy, 1).unwrap();
+            let buffers = ready(Buffers::read_snapshot(&Local, &mut budget, &mut input)).unwrap();
+            let heap = ready(Heap::stage_snapshot(
+                &Local,
+                &mut budget,
+                &mut input,
+                |kind| {
+                    Ok(matches!(
+                        kind,
+                        ObjectKind::Promise(_) | ObjectKind::PromiseFunction(_)
+                    ) || external(kind))
+                },
+            ))
+            .unwrap();
+            let result = validate(&mut input, &heap, &buffers);
+            if value == waiter {
+                result.unwrap();
+                input.finish().unwrap();
+            } else {
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
             }
         }
     }

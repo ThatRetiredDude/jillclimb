@@ -4,6 +4,7 @@
 
 use buffers::{BufferHost, Buffers};
 use heap::{Heap, HeapHost, ObjectKind};
+use jobs::{Function, Promise};
 use policy::Fault;
 use snapshot::{Decoder, Reader, SnapshotError};
 use value::ObjectId;
@@ -37,6 +38,35 @@ where
                 return Err(SnapshotError::Invalid);
             }
             owners = owners.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        if let Some(ObjectKind::Promise(promise)) = kind
+            && let Some(waiter) = promise.waiter()
+        {
+            // Promise decoding checks alignment and publication order.
+            // A wait must link to a live shared word and its own first
+            // resolving function, never to an arbitrary callable.
+            input.work(2)?;
+            if waiter.buffer.index() >= slot
+                || waiter.resolve.index() <= slot
+                || waiter.resolve.index() >= heap.slot_count()?
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            let Some(ObjectKind::ArrayBuffer(id)) = heap.object_at(waiter.buffer.index())? else {
+                return Err(SnapshotError::Invalid);
+            };
+            let shape = buffers.get(id)?.0;
+            if !shape.is_shared() || shape.byte_length().saturating_sub(waiter.byte_offset) < 4 {
+                return Err(SnapshotError::Invalid);
+            }
+            let Some(ObjectKind::PromiseFunction(Function::Resolve(pair))) =
+                heap.object_at(waiter.resolve.index())?
+            else {
+                return Err(SnapshotError::Invalid);
+            };
+            if pair != Promise::new(ObjectId::new(slot)).1 {
+                return Err(SnapshotError::Invalid);
+            }
         }
         let Some(ObjectKind::TypedArray { buffer, .. } | ObjectKind::DataView { buffer, .. }) =
             kind
