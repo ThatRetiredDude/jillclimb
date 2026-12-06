@@ -1168,6 +1168,65 @@ fn enumeration_storage_faults() {
     }
 }
 
+/// Restored duration formats must be valid, already-resolved styles.
+/// Reject corrupt tags and inconsistent neighboring units without leaks.
+#[test]
+fn restored_duration_format() {
+    use duration_style::{Builder, Style};
+    use numbering_system::System;
+
+    let mut builder = Builder::new(System::Latn, true, Style::Digital);
+    for _ in duration::Unit::ALL {
+        builder.push(None, None).unwrap();
+    }
+    let kind = ObjectKind::DurationFormat(builder.finish(Some(9)).unwrap());
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        let id = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+        let mut packet = saved.clone();
+        let (mut input, mut staging) =
+            Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
+        let heap = finish(Heap::read_snapshot(&host, &mut staging, &mut input)).unwrap();
+        input.finish().unwrap();
+        assert_eq!(heap.kind(id).unwrap(), kind);
+        assert_eq!(Packet::capture(&host, &staging, &heap).0.0, saved.0);
+        drop(heap);
+
+        let start = saved.0.iter().position(|a| *a == Atom::U8(77)).unwrap();
+        let invalid = (0..30).map(|index| (index, 254)).chain([
+            (3, b'L'), // Noncanonical system name.
+            (9, 3),    // Numeric year.
+            (19, 3),   // Unpadded minutes after numeric hours.
+            (21, 0),   // Textual seconds after numeric minutes.
+            (24, 1),   // Fractional milliseconds displayed separately.
+            (25, 4),   // Two-digit microseconds.
+            (29, 10),  // Too many fractional digits.
+        ]);
+        for (index, byte) in invalid {
+            let mut packet = saved.clone();
+            packet.0[start + index] = Atom::U8(byte);
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
+            let result = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
+            if index == 1 {
+                assert!(matches!(result, Err(SnapshotError::Version)));
+            } else {
+                assert!(
+                    matches!(result, Err(SnapshotError::Invalid)),
+                    "field {index}"
+                );
+            }
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
+    }
+}
+
 /// Named zones must belong to the current data revision. A malformed
 /// token, a duplicate encoding of UTC or a revision mismatch aborts restore.
 #[test]

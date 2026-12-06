@@ -78,6 +78,34 @@ pub fn valid_locale(units: &[u16], options: Options) -> bool {
             .eq(units.iter().copied())
 }
 
+/// Number and duration formatters preserve the same canonical digit names.
+pub fn write_system<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    system: System,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    write_name(out, system.name())
+}
+
+pub fn read_system<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<System, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let mut buffer = [0; 8];
+    let name = read_name(input, &mut buffer)?;
+    let system = System::parse(name).ok_or(SnapshotError::Invalid)?;
+    if !system.name().encode_utf16().eq(name.iter().copied()) {
+        return Err(SnapshotError::Invalid);
+    }
+    Ok(system)
+}
+
 /// Encode options without exposing private IDs or representation bytes.
 pub fn write<H, W>(
     out: &mut Encoder<'_, H, W>,
@@ -88,7 +116,7 @@ where
     W: Writer,
 {
     out.u8(VERSION)?;
-    write_name(out, options.system.name())?;
+    write_system(out, options.system)?;
     match options.style {
         Style::Decimal => out.u8(0)?,
         Style::Percent => out.u8(1)?,
@@ -181,12 +209,7 @@ where
     if input.u8()? != VERSION {
         return Err(SnapshotError::Version);
     }
-    let mut buffer = [0; 8];
-    let name = read_name(input, &mut buffer)?;
-    let system = System::parse(name).ok_or(SnapshotError::Invalid)?;
-    if !system.name().encode_utf16().eq(name.iter().copied()) {
-        return Err(SnapshotError::Invalid);
-    }
+    let system = read_system(input)?;
     let style = match input.u8()? {
         0 => Style::Decimal,
         1 => Style::Percent,

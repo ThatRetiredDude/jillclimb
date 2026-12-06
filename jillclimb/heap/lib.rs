@@ -3407,6 +3407,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::PluralRules(_)
             | ObjectKind::Temporal(_)
             | ObjectKind::IteratorUnwrap(_)
+            | ObjectKind::DurationFormat(_)
             | ObjectKind::Date(_)
             | ObjectKind::DisposableStack(_)
             | ObjectKind::ArrayIterator { array: None, .. } => {}

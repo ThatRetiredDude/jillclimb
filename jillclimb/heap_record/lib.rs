@@ -460,6 +460,10 @@ where
             out.u8(80)?;
             temporal_record::write(out, value)
         }
+        ObjectKind::DurationFormat(options) => {
+            out.u8(77)?;
+            duration_record::write(out, options)
+        }
         ObjectKind::Duration(head) => {
             out.u8(81)?;
             for n in head {
@@ -713,6 +717,7 @@ where
         }
         46 => ObjectKind::DisposableStack(Stack::read(input)?),
         80 => ObjectKind::Temporal(temporal_record::read(input)?),
+        77 => ObjectKind::DurationFormat(duration_record::read(input)?),
         81 => ObjectKind::Duration(duration_fields(input)?),
         7 => ObjectKind::String(StringId::new(input.u32()?)),
         23 => ObjectKind::Locale(StringId::new(input.u32()?)),

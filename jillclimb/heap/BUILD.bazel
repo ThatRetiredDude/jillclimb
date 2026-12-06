@@ -40,6 +40,7 @@ host_test(
         "//jillclimb/date_style",
         "//jillclimb/disposal",
         "//jillclimb/duration",
+        "//jillclimb/duration_style",
         "//jillclimb/enumerate",
         "//jillclimb/heap_record",
         "//jillclimb/intrinsic",

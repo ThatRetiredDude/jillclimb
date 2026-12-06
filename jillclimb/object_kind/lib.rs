@@ -73,6 +73,7 @@ pub enum ObjectKind {
     Temporal(temporal::Temporal),
     /// Years through weeks. One adjacent private slot holds days through nanoseconds.
     Duration([f64; 3]),
+    DurationFormat(duration_style::Options),
     RegExp {
         source: StringId,
         flags: StringId,

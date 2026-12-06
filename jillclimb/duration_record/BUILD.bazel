@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "duration_record",
+    src = "lib.rs",
+    visibility = ["//jillclimb/heap_record:__pkg__"],
+    deps = [
+        "//jillclimb/duration_style",
+        "//jillclimb/number_record",
+        "//jillclimb/policy",
+        "//jillclimb/snapshot",
+    ],
+)

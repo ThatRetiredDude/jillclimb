@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/date",
         "//jillclimb/date_record",
         "//jillclimb/disposal",
+        "//jillclimb/duration_record",
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
         "//jillclimb/number_record",
