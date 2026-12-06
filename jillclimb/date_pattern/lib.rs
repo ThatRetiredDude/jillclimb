@@ -355,7 +355,7 @@ impl Buffer {
         if let Some(width) = f.second {
             self.separator(separator)?;
             self.number(Part::Second, c.second, width)?;
-            separator = ".";
+            separator = self.system.decimal(".");
         }
         if let Some(fraction) = f.fraction {
             self.separator(separator)?;

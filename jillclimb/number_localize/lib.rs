@@ -554,7 +554,7 @@ impl<'a> Localized<'a> {
         if !fraction.is_empty() {
             visit(
                 "decimal",
-                Part::Text(if arabic { "٫" } else { table.decimal }),
+                Part::Text(self.options.system.decimal(table.decimal)),
             )?;
             visit("fraction", Part::Digits(fraction))?;
         }
