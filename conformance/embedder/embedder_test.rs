@@ -40,6 +40,10 @@ fn request_parts(mode: &str, parts: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn raw(source: &str) -> String {
+    request_parts("script", &[source, "a.js", "default"])
+}
+
 fn frame(mode: &str, parts: &[&str]) -> Vec<u8> {
     let mut payload = mode.as_bytes().to_vec();
     for part in parts {
@@ -237,7 +241,6 @@ fn web_host_object() {
 /// even inside a guest catch block.
 #[test]
 fn host_bindings() {
-    let raw = |source| request_parts("script", &[source, "a.js", "default"]);
     assert_eq!(
         raw("if ($262.global !== globalThis || typeof print !== 'function') throw 1;"),
         "ok\n"
@@ -252,7 +255,6 @@ fn host_bindings() {
 /// environment. Syntax errors in guest-generated code occur at runtime.
 #[test]
 fn generated_source() {
-    let raw = |source| request_parts("script", &[source, "a.js", "default"]);
     assert_eq!(
         raw(
             "var x = 7; function f(x) { return eval('x') + Function('return x')(); }
@@ -267,6 +269,46 @@ fn generated_source() {
         raw("try { eval('$262.agent.start(1)') } catch(e) {}"),
         "unsupported\n"
     );
+}
+
+/// Host-requested script evaluation shares the global environment.
+/// Declarations persist and a syntax error is thrown into the calling script.
+#[test]
+fn host_script() {
+    assert_eq!(
+        raw("let x = 7;
+            function f(x) { return $262.evalScript('let y = x; y'); }
+            if (f(9) !== 7 || y !== 7) throw 1;"),
+        "ok\n"
+    );
+    assert_eq!(raw("$262.evalScript('/*')"), "throw SyntaxError\n");
+    assert_eq!(raw("$262.evalScript(7)"), "throw TypeError\n");
+    assert_eq!(raw("$262.gc()"), "throw Error\n");
+    assert_eq!(
+        raw("try { $262.evalScript('$262.createRealm()') } catch(e) {}"),
+        "unsupported\n"
+    );
+}
+
+/// Detachment affects all aliases. An explicit undefined key, a shared
+/// buffer and an invalid receiver cause genuine guest type errors.
+#[test]
+fn host_detachment() {
+    assert_eq!(
+        raw("let a = new ArrayBuffer(4); let b = a;
+            $262.detachArrayBuffer(a); if (b.byteLength !== 0) throw 1;"),
+        "ok\n"
+    );
+    for expr in [
+        "{}",
+        "new ArrayBuffer(4), undefined",
+        "new SharedArrayBuffer(4)",
+    ] {
+        assert_eq!(
+            raw(&format!("$262.detachArrayBuffer({expr});")),
+            "throw TypeError\n"
+        );
+    }
 }
 
 /// Completion must be observed once, during the current subject or a

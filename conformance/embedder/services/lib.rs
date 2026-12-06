@@ -5,13 +5,16 @@ use std::cell::Cell;
 use std::collections::TryReserveError;
 
 use jillclimb::{
-    ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding, HostCall, HostResult,
-    Realm, Value,
+    ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding, HostCall,
+    HostResult, Realm, Value,
 };
 
 const PRINT: ExtensionId = ExtensionId::new(0);
 const UNAVAILABLE: ExtensionId = ExtensionId::new(1);
 const HTML_DDA: ExtensionId = ExtensionId::new(2);
+const EVALUATE: ExtensionId = ExtensionId::new(3);
+const DETACH: ExtensionId = ExtensionId::new(4);
+const GC: ExtensionId = ExtensionId::new(5);
 
 /// A call to `print` is observable only by this request. No output is
 /// written to the result channel and no state survives into another realm.
@@ -24,7 +27,7 @@ pub struct Services {
 
 impl Services {
     /// Install the Test262 globals before evaluating any harness scripts.
-    /// Unavailable methods terminate outside guest exception handling.
+    /// Unsupported realm and agent operations are terminal denials.
     pub async fn install(realm: &Realm<'_, Self>) -> Result<(), ExecutionError<TryReserveError>> {
         realm
             .install(
@@ -50,23 +53,20 @@ impl Services {
         let agent = realm
             .install(Some(object), "agent", HostBinding::Object)
             .await?;
-        // TODO(anp) Grant the individual services once their host APIs
-        // exist and expose the realm's actual AbstractModuleSource intrinsic.
-        for (parent, name, arity) in [
-            (object, "createRealm", 0),
-            (object, "detachArrayBuffer", 1),
-            (object, "evalScript", 1),
-            (object, "gc", 0),
-            (agent, "start", 1),
-            (agent, "broadcast", 2),
-            (agent, "getReport", 0),
-            (agent, "sleep", 1),
-            (agent, "monotonicNow", 0),
+        // TODO(anp) Enable additional realms and agents and expose
+        // the AbstractModuleSource intrinsic when the runtime supports them.
+        for (parent, name, arity, service) in [
+            (object, "createRealm", 0, UNAVAILABLE),
+            (object, "detachArrayBuffer", 1, DETACH),
+            (object, "evalScript", 1, EVALUATE),
+            (object, "gc", 0, GC),
+            (agent, "start", 1, UNAVAILABLE),
+            (agent, "broadcast", 2, UNAVAILABLE),
+            (agent, "getReport", 0, UNAVAILABLE),
+            (agent, "sleep", 1, UNAVAILABLE),
+            (agent, "monotonicNow", 0, UNAVAILABLE),
         ] {
-            let binding = HostBinding::Function {
-                arity,
-                service: UNAVAILABLE,
-            };
+            let binding = HostBinding::Function { arity, service };
             realm.install(Some(parent), name, binding).await?;
         }
         Ok(())
@@ -135,24 +135,40 @@ impl ExtensionHost for Services {
         service: ExtensionId,
         call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
-        if service == HTML_DDA {
-            return Ok(Some(HostResult::Return(Value::Null)));
-        }
-        if service != PRINT {
-            return Ok(None);
-        }
-        // TODO(anp) Request guest ToString for non-string arguments.
-        let Some(Value::String(id)) = call.arguments().first() else {
-            return Ok(None);
-        };
-        match call.string(*id) {
-            Ok(units) => self.observe(units),
-            Err(error) => {
-                self.fault.set(Some(error));
-                return Ok(None);
+        let first = call
+            .arguments()
+            .first()
+            .copied()
+            .unwrap_or(Value::Undefined);
+        let result = match service {
+            HTML_DDA => HostResult::Return(Value::Null),
+            EVALUATE => match first {
+                Value::String(source) => HostResult::EvaluateScript(source),
+                _ => HostResult::Error(ErrorKind::Type),
+            },
+            DETACH => HostResult::DetachArrayBuffer {
+                buffer: first,
+                key: call.arguments().get(1).copied(),
+            },
+            // Test262 requires an exception when forced collection is unavailable.
+            GC => HostResult::Error(ErrorKind::Error),
+            PRINT => {
+                // TODO(anp) Request guest ToString for non-string arguments.
+                let Value::String(id) = first else {
+                    return Ok(None);
+                };
+                match call.string(id) {
+                    Ok(units) => self.observe(units),
+                    Err(error) => {
+                        self.fault.set(Some(error));
+                        return Ok(None);
+                    }
+                }
+                HostResult::Return(Value::Undefined)
             }
-        }
-        Ok(Some(HostResult::Return(Value::Undefined)))
+            _ => return Ok(None),
+        };
+        Ok(Some(result))
     }
 }
 
