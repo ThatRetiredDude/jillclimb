@@ -24,7 +24,7 @@ pub struct Node {
     pub scratch: Option<Id>,
 }
 
-/// Legacy token restrictions and Annex B block function semantics.
+/// Strict token restrictions and function declaration semantics.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Legacy {
     #[default]
@@ -35,6 +35,8 @@ pub enum Legacy {
     BodyVar,
     /// Use the lexical binding already created for an earlier block function.
     RepeatedFunction,
+    /// A later script function replaces this one, even in strict code.
+    Overridden,
 }
 
 /// One-based internally to keep optional syntax links four bytes wide.

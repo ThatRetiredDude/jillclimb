@@ -738,6 +738,59 @@ fn block_function_bindings() {
     }
 }
 
+/// Only the last declaration of a script function creates a binding.
+/// Names are decoded, and nested scopes keep their own definitions.
+#[test]
+fn global_function_bindings() {
+    use parser::Legacy::{GlobalVar, None, Overridden};
+
+    let host = Storage::default();
+    for (source, expected) in [
+        (
+            r"function f(){} var f; function g(){} a:b:function \u0066(){}",
+            &[Overridden, None, None][..],
+        ),
+        (
+            "'use strict'; async function f(){} function* f(){} async function* f(){} function f(){}",
+            &[Overridden, Overridden, Overridden, None],
+        ),
+        (
+            "function f(){} { function f(){} } function f(){}",
+            &[Overridden, GlobalVar, None],
+        ),
+        (
+            "function f() { function f() {} } var x = function f(){}",
+            &[None, None, None],
+        ),
+    ] {
+        let tree = run(parse(
+            &host,
+            &mut Budget::new(&Policy::default()),
+            source,
+            false,
+            false,
+        ))
+        .unwrap_or_else(|error| panic!("{source} failed with {error}"));
+        let functions: Vec<_> = tree
+            .nodes()
+            .unwrap()
+            .iter()
+            .filter(|node| node.kind.is_function())
+            .map(|node| node.legacy)
+            .collect();
+        assert_eq!(functions, expected, "{source}");
+    }
+    scope_cases(
+        false,
+        &[
+            (false, "function f(){} function f(){} let f"),
+            (false, "let f; function f(){} function f(){}"),
+            (false, "function f(){ let a; let a } function f(){}"),
+        ],
+    );
+    scope_cases(true, &[(false, "function f(){} function f(){}")]);
+}
+
 /// Local exports may refer to hoisted vars or imports. Re-exports do
 /// not require local bindings and module functions are lexical.
 #[test]

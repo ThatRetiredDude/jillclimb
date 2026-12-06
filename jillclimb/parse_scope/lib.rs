@@ -141,7 +141,9 @@ impl<'a, H: Host> Scopes<'a, H> {
                 }
                 let scope = self.scope(owner)?;
                 let container = self.node(scope)?;
-                let binding = if container.kind == Kind::Script || is_body(container.kind) {
+                let binding = if container.kind == Kind::Script {
+                    Binding::GlobalFunction
+                } else if is_body(container.kind) {
                     Binding::Var
                 } else if container.kind != Kind::Module
                     && !container.strict
@@ -266,6 +268,14 @@ impl<'a, H: Host> Scopes<'a, H> {
             Entry::Vacant(slot) => self.store(slot, id),
             Entry::Occupied(slot, other) => {
                 if kind == other {
+                    if kind == Binding::GlobalFunction {
+                        // GlobalDeclarationInstantiation creates only the last
+                        // definition of each name, in that definition's order.
+                        let previous = self.node(slot)?.scratch.ok_or_else(invalid)?;
+                        let function = self.node(previous)?.parent.ok_or_else(invalid)?;
+                        self.annotate(function, Legacy::Overridden)?;
+                        return self.store(slot, id);
+                    }
                     if kind == Binding::LegacyFunction {
                         // Replacing any one of these functions by a var
                         // would conflict with another lexical declaration.
@@ -321,8 +331,13 @@ impl<'a, H: Host> Scopes<'a, H> {
                 ) => {
                     return Err(syntax(node));
                 }
-                Entry::Occupied(_, Binding::Parameter(_) | Binding::SimpleCatch | Binding::Var) => {
-                }
+                Entry::Occupied(
+                    _,
+                    Binding::Parameter(_)
+                    | Binding::SimpleCatch
+                    | Binding::Var
+                    | Binding::GlobalFunction,
+                ) => {}
                 Entry::Occupied(_, Binding::Accessor { .. }) => return Err(invalid()),
                 Entry::Vacant(slot) => {
                     // Only a module's vars need storage, to resolve its exports.
@@ -360,7 +375,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         let name = self.name(key)?;
         loop {
             if let Entry::Occupied(slot, kind) = self.entry(scope, name, None)?
-                && kind != Binding::SimpleCatch
+                && !matches!(kind, Binding::SimpleCatch | Binding::GlobalFunction)
                 && self.node(slot)?.scratch != Some(binding)
             {
                 // This also excludes formal parameters (§10.2.11).
@@ -492,6 +507,7 @@ enum Binding {
     Lexical,
     Unique,
     LegacyFunction,
+    GlobalFunction,
     Parameter(Id),
     SimpleCatch,
     Var,
@@ -524,7 +540,7 @@ where
     .check();
     for node in nodes {
         node.scratch = None;
-        if result.is_err() && node.kind == Kind::FunctionDeclaration {
+        if result.is_err() && node.kind.is_function() {
             node.legacy = Legacy::None;
         }
     }

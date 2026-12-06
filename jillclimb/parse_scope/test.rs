@@ -101,9 +101,10 @@ fn all_stops() {
     assert_eq!(nodes, pair());
 }
 
-/// Neither a repeated binding nor a var projection survives a failed name pass.
+/// No tentative annotation, including an overridden global generator,
+/// survives cancellation of the name pass.
 #[test]
-fn cancelled_block_functions() {
+fn cancelled_function_bindings() {
     let mut tree = pair();
     for index in [0, 3] {
         tree[index].parent = Id::new(index + 2);
@@ -111,7 +112,17 @@ fn cancelled_block_functions() {
         tree[index + 2].kind = Kind::FunctionDeclaration;
         tree[index + 2].first_child = Id::new(index);
     }
-    for source in [r"a \u0069", r"a \u0061"] {
+    let mut globals = tree;
+    globals[6] = Node::default();
+    globals[7].first_child = Id::new(2);
+    globals[2].kind = Kind::GeneratorDeclaration;
+    globals[2].parent = Id::new(7);
+    globals[5].parent = Id::new(7);
+    for (tree, source) in [
+        (tree, r"a \u0069"),
+        (tree, r"a \u0061"),
+        (globals, r"a \u0061"),
+    ] {
         let host = CancelAfter(Cell::new(usize::MAX));
         let mut budget = Budget::new(&Policy::permissive());
         let mut nodes = tree;
