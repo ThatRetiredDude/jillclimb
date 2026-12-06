@@ -1,0 +1,27 @@
+# Test-only Linux x86-64 release binaries.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_archive(
+    name = "oracle_node",
+    build_file_content = 'exports_files(["bin/node"])',
+    sha256 = "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a",
+    strip_prefix = "node-v24.23.0-linux-x64",
+    url = "https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.gz",
+)
+
+http_file(
+    name = "oracle_qjs",
+    executable = True,
+    sha256 = "85ded23b9fabe8c1644fc40a8d2bbdd71157affcbd807359c618cc717ee24d7d",
+    url = "https://github.com/quickjs-ng/quickjs/releases/download/v0.18.0/qjs-linux-x86_64",
+)
+
+http_archive(
+    name = "oracle_bun",
+    build_file_content = 'exports_files(["bun"])',
+    sha256 = "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463",
+    strip_prefix = "bun-linux-x64-baseline",
+    url = "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64-baseline.zip",
+)

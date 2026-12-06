@@ -1,0 +1,39 @@
+load(":rust.bzl", "host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+constraint_setting(name = "runtime")
+
+constraint_value(
+    name = "alloc",
+    constraint_setting = ":runtime",
+)
+
+platform(
+    name = "interpreter",
+    constraint_values = [":alloc"],
+    parents = ["@platforms//host"],
+)
+
+exports_files(["check_layout.sh"])
+
+exports_files(glob([
+    "*/clippy.args",
+    "*/clippy.toml",
+]))
+
+config_setting(
+    name = "hermetic",
+    values = {"platform_suffix": "hermetic"},
+)
+
+host_test(
+    name = "sandbox_test",
+    size = "small",
+    src = "sandbox_test.rs",
+    crate_features = select({
+        ":hermetic": ["hermetic"],
+        "//conditions:default": [],
+    }),
+    tags = ["external"],
+)

@@ -1,0 +1,105 @@
+# Test data only. The archive BUILD files expose just the corpus and its license.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_archive(
+    name = "test262_data",
+    build_file_content = """
+exports_files(["LICENSE"])
+filegroup(
+    name = "suite",
+    srcs = glob(["harness/**", "test/**"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "feb1c5e4dc1bfd5af1e3d7fa18c086b1c62bc7d3b84b185ecdc61019290a5074",
+    strip_prefix = "test262-b0f0d0972a66d8d35665c16edba725889faef15b",
+    type = "tar.gz",
+    url = "https://codeload.github.com/tc39/test262/tar.gz/b0f0d0972a66d8d35665c16edba725889faef15b",
+)
+
+http_archive(
+    name = "parser_data",
+    build_file_content = """
+exports_files(["licenses.md"])
+filegroup(
+    name = "suite",
+    srcs = glob(["early/*.js", "fail/*.js", "pass-explicit/*.js", "pass/*.js"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "363d1f684888d3cbf0ee5e6cdd248cd33453972b01856bcd7380f3a3ee3a1b52",
+    strip_prefix = "test262-parser-tests-0e808c74fbec780646434cad17bb22dc52461003",
+    type = "tar.gz",
+    url = "https://codeload.github.com/tc39/test262-parser-tests/tar.gz/0e808c74fbec780646434cad17bb22dc52461003",
+)
+
+http_archive(
+    name = "promises_data",
+    build_file_content = """
+exports_files(["LICENSE.txt"])
+filegroup(
+    name = "suite",
+    srcs = glob(["lib/tests/**/*.js"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "698a7cb0ff0aa62d2a767b4544c7646099f6d0fec4f8362011a6edb91f82c4f0",
+    strip_prefix = "promises-tests-4786505fcb0cafabc5f5ce087e1df86358de2da6",
+    type = "tar.gz",
+    url = "https://codeload.github.com/promises-aplus/promises-tests/tar.gz/4786505fcb0cafabc5f5ce087e1df86358de2da6",
+)
+
+http_archive(
+    name = "json_data",
+    build_file_content = """
+exports_files(["LICENSE"])
+filegroup(
+    name = "suite",
+    srcs = glob(["test_parsing/*.json"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "32ab2fb37cc26679dbd9164dbb7053bcef10134643d53cb0cef45de7680dcdcc",
+    strip_prefix = "JSONTestSuite-1ef36fa01286573e846ac449e8683f8833c5b26a",
+    type = "tar.gz",
+    url = "https://codeload.github.com/nst/JSONTestSuite/tar.gz/1ef36fa01286573e846ac449e8683f8833c5b26a",
+)
+
+UCD = "https://raw.githubusercontent.com/unicode-org/unicodetools/dab2709cbea876ec702b6cb150921e8e611e4891/unicodetools/data/ucd/18.0.0/"
+
+http_file(
+    name = "unicode_data",
+    downloaded_file_path = "UnicodeData.txt",
+    sha256 = "0736451de439ae7baf1425136617da495e09ee5afbe6e394374db7009ea08950",
+    url = UCD + "UnicodeData.txt",
+)
+
+http_file(
+    name = "normalization",
+    downloaded_file_path = "NormalizationTest.txt",
+    sha256 = "25a50d816764b04abfb4a646d3eb2b2a803284c3873d9a06757b94fe4513dde3",
+    url = UCD + "NormalizationTest.txt",
+)
+
+http_file(
+    name = "grapheme",
+    downloaded_file_path = "GraphemeBreakTest.txt",
+    sha256 = "b0cf047ee94485bbdc846de2b902f5f8a815f6b674f9d04223cddadd91c9df31",
+    url = UCD + "auxiliary/GraphemeBreakTest.txt",
+)
+
+http_file(
+    name = "word",
+    downloaded_file_path = "WordBreakTest.txt",
+    sha256 = "3dd70c071781276067c680d87303f60434adce7b067bd063194af374edad86a5",
+    url = UCD + "auxiliary/WordBreakTest.txt",
+)
+
+http_file(
+    name = "sentence",
+    downloaded_file_path = "SentenceBreakTest.txt",
+    sha256 = "84ca7516e7bd1203ab7e8d888ae77f0a0af0a254d10e09a2847000588848885c",
+    url = UCD + "auxiliary/SentenceBreakTest.txt",
+)

@@ -1,0 +1,11 @@
+load(":check_sysroot.bzl", "check_sysroot")
+load(":toolchains.bzl", "toolchains")
+
+toolchains(version = "1.98.1")
+
+check_sysroot(
+    name = "verify",
+    tags = ["manual"],
+    target_compatible_with = ["//build:alloc"],
+    visibility = ["//visibility:public"],
+)

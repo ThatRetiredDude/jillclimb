@@ -1,0 +1,108 @@
+"""Single-source Rust libraries with separate interpreter and host policies."""
+
+load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
+load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
+load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_test.bzl", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "rust_common", "rustfmt_aspect", "rustfmt_test")
+
+_Interpreter = provider(doc = "A library built by interpreter_library.")
+
+def _alloc_impl(_settings, _attr):
+    return {
+        "//command_line_option:platforms": ["//build:interpreter"],
+        "@rules_rust//rust/settings:no_std": "alloc",
+    }
+
+_alloc = transition(
+    implementation = _alloc_impl,
+    inputs = [],
+    outputs = ["//command_line_option:platforms", "@rules_rust//rust/settings:no_std"],
+)
+
+def _boundary_impl(ctx):
+    lib = ctx.attr.lib[0]
+    groups = lib[OutputGroupInfo]
+    return [
+        _Interpreter(),
+        lib[DefaultInfo],
+        lib[rust_common.crate_info],
+        lib[rust_common.dep_info],
+        lib[CcInfo],
+        OutputGroupInfo(
+            clippy_checks = groups.clippy_checks,
+            rustfmt_checks = groups.rustfmt_checks,
+            _validation = depset(transitive = [groups.clippy_checks, groups.rustfmt_checks, ctx.attr._verify[0][DefaultInfo].files]),
+        ),
+    ]
+
+_boundary = rule(
+    implementation = _boundary_impl,
+    attrs = {
+        "deps": attr.label_list(providers = [_Interpreter]),
+        "_verify": attr.label(cfg = _alloc, default = "//build/toolchains:verify"),
+        "lib": attr.label(cfg = _alloc, aspects = [rust_clippy_aspect, rustfmt_aspect]),
+        "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+    },
+)
+
+def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
+    flags = "//build:" + profile + "/clippy.args"
+    layout = name + "_layout"
+
+    # Keep the response file beside generated outputs. rules_rust expands
+    # @files there when compile_data includes generated inputs.
+    native.genrule(
+        name = layout,
+        srcs = [src, flags],
+        tools = ["//build:check_layout.sh"],
+        outs = [layout + ".args"],
+        cmd = "$(location //build:check_layout.sh) %s $(location %s) && cp $(location %s) $@" % (profile, src, flags),
+        tags = ["manual"],
+    )
+    rule_fn(
+        name = name,
+        srcs = [src],
+        crate_root = src,
+        edition = "2024",
+        compile_data = compile_data + [":" + layout],
+        rustc_flags = ["@$(location :%s)" % layout],
+        clippy_config = "//build:" + profile + "/clippy.toml",
+        **kwargs
+    )
+
+def _check_library_name(name):
+    # The package basename is the unique library target in that directory.
+    if name != native.package_name().split("/")[-1]:
+        fail("put library %s in its own %s/BUILD.bazel" % (name, name))
+
+def interpreter_library(name, src, deps = [], visibility = None):
+    _check_library_name(name)
+    inner = name + "_alloc"
+    _crate(
+        rust_library,
+        inner,
+        src,
+        "interpreter",
+        deps = deps,
+        crate_name = name,
+        target_compatible_with = ["//build:alloc"],
+        visibility = ["//visibility:private"],
+        tags = ["manual"],
+    )
+    _boundary(name = name, lib = ":" + inner, deps = deps, visibility = visibility)
+
+def _host(rule_fn, name, src, **kwargs):
+    _crate(rule_fn, name, src, "global", **kwargs)
+    rust_clippy_test(name = name + "_clippy", targets = [":" + name], size = "small")
+    rustfmt_test(name = name + "_fmt", targets = [":" + name], size = "small")
+
+def host_binary(name, src, **kwargs):
+    _host(rust_binary, name, src, **kwargs)
+
+def host_test(name, src, **kwargs):
+    _host(rust_test, name, src, **kwargs)
+
+def host_library(name, src, **kwargs):
+    _check_library_name(name)
+    _host(rust_library, name, src, **kwargs)

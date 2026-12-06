@@ -1,0 +1,28 @@
+module(name = "jillclimb")
+
+bazel_dep(name = "rules_rs", version = "0.2.6")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.22")
+bazel_dep(name = "llvm", version = "0.8.18")
+
+rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+use_repo(rules_rust, "rules_rust")
+
+toolchains = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
+toolchains.toolchain(
+    edition = "2024",
+    use_rust_redist = False,
+    version = "1.98.1",
+)
+use_repo(toolchains, "default_rust_toolchains")
+
+register_toolchains("//build/toolchains:all", "@default_rust_toolchains//rustfmt:all")
+
+register_toolchains("@llvm//toolchain:all")
+
+include("//conformance:upstreams.MODULE.bazel")
+include("//oracles:engines.MODULE.bazel")
+
+sandbox_root = use_repo_rule("//build:sandbox.bzl", "sandbox_root")
+
+sandbox_root(name = "sandbox")

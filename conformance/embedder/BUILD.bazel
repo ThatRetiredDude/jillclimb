@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_binary", "host_test")
+
+host_binary(
+    name = "embedder",
+    testonly = True,
+    src = "main.rs",
+    visibility = ["//conformance:__pkg__"],
+    deps = ["//jillclimb"],
+)
+
+host_test(
+    name = "embedder_test",
+    src = "embedder_test.rs",
+    data = [":embedder"],
+    env = {"EMBEDDER": "$(rootpath :embedder)"},
+)

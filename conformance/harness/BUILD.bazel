@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "harness",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//conformance:__pkg__"],
+)

@@ -1,0 +1,30 @@
+# Enforce module structure without alphabetizing variants, fields or methods.
+source-item-ordering = ["module"]
+module-items-ordered-within-groupings = "none"
+module-item-order-groupings = [
+    ["declarations", ["extern_crate", "mod", "foreign_mod"]],
+    ["imports and re-exports", ["use"]],
+    ["macros", ["macro", "global_asm"]],
+    ["constants", ["const", "static"]],
+    ["traits, types and their implementations", ["trait", "trait_alias", "ty_alias", "struct", "enum", "union", "impl"]],
+    ["functions and tests", ["fn"]],
+]
+
+# Maximum accepted size in bytes. large_futures uses >= on Rust 1.98.1.
+stack-size-threshold = 8192
+array-size-threshold = 8192
+future-size-threshold = 8193
+
+# #![no_std] alone cannot prevent a build from linking std explicitly.
+# The interpreter toolchain must also omit std from its target sysroot.
+disallowed-macros = [
+    "core::assert", "core::assert_eq", "core::assert_ne",
+    "core::debug_assert", "core::debug_assert_eq", "core::debug_assert_ne",
+]
+disallowed-methods = [
+    "core::cell::RefCell::borrow",
+    "core::cell::RefCell::borrow_mut",
+]
+
+allow-unwrap-in-consts = false
+allow-expect-in-consts = false

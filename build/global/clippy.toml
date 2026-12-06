@@ -1,0 +1,11 @@
+# Enforce module structure without alphabetizing variants, fields or methods.
+source-item-ordering = ["module"]
+module-items-ordered-within-groupings = "none"
+module-item-order-groupings = [
+    ["declarations", ["extern_crate", "mod", "foreign_mod"]],
+    ["imports and re-exports", ["use"]],
+    ["macros", ["macro", "global_asm"]],
+    ["constants", ["const", "static"]],
+    ["traits, types and their implementations", ["trait", "trait_alias", "ty_alias", "struct", "enum", "union", "impl"]],
+    ["functions and tests", ["fn"]],
+]

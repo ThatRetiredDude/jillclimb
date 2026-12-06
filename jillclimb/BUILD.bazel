@@ -1,0 +1,7 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "jillclimb",
+    src = "lib.rs",
+    visibility = ["//visibility:public"],
+)

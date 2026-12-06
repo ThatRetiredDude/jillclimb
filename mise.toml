@@ -1,0 +1,22 @@
+[tools]
+bazel = "{{ read_file(path=config_root ~ '/.bazelversion') | trim }}"
+buildifier = "8.5.1"
+
+[tasks.format]
+description = "Format Rust and Bazel sources throughout the checkout"
+dir = "{{config_root}}"
+shell = "bash -euo pipefail -c"
+run = '''
+sources() {
+    git ls-files -z --cached --others --exclude-standard -- "$@" |
+    while IFS= read -r -d '' path; do
+        if [[ -f "$path" && ! -L "$path" ]]; then
+            printf './%s\0' "$path"
+        fi
+    done
+}
+sources '*.bazel' '*.bzl' '*.star' ':(glob)**/BUILD' ':(glob)**/WORKSPACE' |
+    xargs -0 -r buildifier -mode=fix
+sources '*.rs' |
+    xargs -0 -r bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- --config-path rustfmt.toml --config skip_children=true
+'''
