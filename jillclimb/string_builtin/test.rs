@@ -615,6 +615,22 @@ fn legacy_markup() {
     );
 }
 
+/// Annex B `CreateHTML` applies `ToString` to the value of a named attribute
+/// even when it is omitted or null.
+#[test]
+fn nullish_attributes() {
+    let mut state = State::new(&Policy::default());
+    let empty = state.input(&[]);
+    assert_eq!(
+        state.units(StringMethod::Anchor, empty, &[]),
+        &b"<a name=\"undefined\"></a>".map(u16::from)
+    );
+    assert_eq!(
+        state.units(StringMethod::Link, empty, &[Value::Null]),
+        &b"<a href=\"null\"></a>".map(u16::from)
+    );
+}
+
 /// Exercise native polling, output growth and inline Number conversion on
 /// a small host stack, even with a string larger than that stack.
 #[test]
