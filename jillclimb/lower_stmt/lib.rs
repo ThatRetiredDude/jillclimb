@@ -77,7 +77,7 @@ struct Flow<'p, 'a, H: CodeHost, F: Slot<Task> + Slot<Step>> {
     dst: Register,
 }
 
-impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
+impl<H: CodeHost, F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>> Flow<'_, '_, H, F> {
     fn start(&mut self, node: Node) -> Result<(), Fault<H::Error>> {
         if matches!(node.kind, Kind::Break | Kind::Continue) {
             return self.abrupt(node);
@@ -232,7 +232,7 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
             }
             Action::IterationEnd(tail) => tail.finish(self.pass, self.dst),
             Action::Switch(clause) => {
-                self.switch_scope(clause)?;
+                lower_binding::case_block(self.pass, self.dst, clause)?;
                 let (entry, exit) = self.trampoline()?;
                 self.pass.patch(entry, self.pass.current())?;
                 self.clause(
@@ -302,47 +302,6 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
         self.pass.emit(Instruction::EnterScope)?;
         self.pass
             .push(self.dst, Task::Emit(Instruction::LeaveScope))
-    }
-
-    // All clauses share one lexical environment. It begins after the
-    // discriminant, before any selector expression can read these bindings.
-    fn switch_scope(&mut self, first: Id) -> Result<(), Fault<H::Error>> {
-        let mut scoped = false;
-        let mut clause = Some(first);
-        while let Some(id) = clause {
-            self.pass.charge(1)?;
-            let node = self.pass.node(id)?;
-            let mut item = node.first_child;
-            if node.kind == Kind::Case {
-                let test = item.ok_or(Fault::InvalidState)?;
-                item = self.pass.node(test)?.next;
-            }
-            while let Some(id) = item {
-                self.pass.charge(1)?;
-                let stmt = self.pass.node(id)?;
-                if matches!(stmt.kind, Kind::Let | Kind::Const | Kind::ClassDeclaration) {
-                    if !scoped {
-                        self.scope()?;
-                        scoped = true;
-                    }
-                    lower_binding::declare(self.pass, stmt)?;
-                } else if matches!(
-                    stmt.kind,
-                    Kind::Using
-                        | Kind::AwaitUsing
-                        | Kind::FunctionDeclaration
-                        | Kind::GeneratorDeclaration
-                        | Kind::AsyncFunctionDeclaration
-                        | Kind::AsyncGeneratorDeclaration
-                ) {
-                    // TODO(anp) share declaration instantiation for additional binding kinds.
-                    return Err(Fault::Unsupported);
-                }
-                item = stmt.next;
-            }
-            clause = node.next;
-        }
-        Ok(())
     }
 
     // Each case has two entries. The previous test's miss enters the
@@ -495,7 +454,7 @@ pub fn start<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task> + Slot<Step>,
+    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
     Flow { pass, dst }.start(node)
 }
@@ -508,7 +467,7 @@ pub fn resume<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task> + Slot<Step>,
+    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
     Flow { pass, dst }.resume(step.0)
 }

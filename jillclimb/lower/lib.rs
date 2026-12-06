@@ -9,7 +9,7 @@ use bytecode::{
 use lower_binding::Scope;
 use lower_core::{Exit, Pass, Slot, Task};
 use policy::{Budget, Fault};
-use syntax::{Kind, Node};
+use syntax::{Id, Kind, Legacy, Node};
 
 /// Keep the host stack opaque while each lowering crate owns its steps.
 macro_rules! steps {
@@ -178,7 +178,21 @@ where
                 }
                 Task::Node(id) => {
                     let node = pass.take(id)?;
-                    visit(&mut pass, dst, node)?;
+                    if node.legacy == Legacy::Overridden {
+                        // The early checks cover all definitions, but only
+                        // the last one creates a function (§16.1.7).
+                        let start =
+                            usize::try_from(node.subtree_start).map_err(|_| Fault::Overflow)?;
+                        if start >= id.index() || !lower_function::is_declaration(node.kind) {
+                            return Err(Fault::InvalidState);
+                        }
+                        for index in start..id.index() {
+                            pass.charge(1)?;
+                            pass.take(Id::new(index).ok_or(Fault::Overflow)?)?;
+                        }
+                    } else {
+                        visit(&mut pass, dst, node)?;
+                    }
                 }
                 Task::Patch(branch) => pass.patch(branch, pass.current())?,
                 Task::Pattern(id, mode) => lower_pattern::start(&mut pass, dst, id, mode)?,
@@ -211,8 +225,7 @@ where
         return lower_function::start(pass, dst, node);
     }
     if lower_function::is_declaration(node.kind) {
-        // The scope prologue has already instantiated the function.
-        return Ok(());
+        return lower_binding::evaluate_function(pass, dst, node);
     }
     if matches!(
         node.kind,

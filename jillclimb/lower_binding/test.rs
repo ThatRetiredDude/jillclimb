@@ -1,0 +1,186 @@
+//! Declaration instantiation through the public compiler.
+
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use bytecode::{Declaration, Instruction, Register, Target};
+use host::{Local, run};
+use jillclimb::{CompileOptions, Policy, compile};
+
+fn instructions(source: &str) -> Vec<Instruction> {
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap_or_else(|error| panic!("{source}: {error}"));
+    (0..program.layout().instructions)
+        .map(|index| program.instruction(Target(index)).unwrap())
+        .collect()
+}
+
+/// Every selector can observe all clause functions. Neither the discriminant
+/// nor the completion register can double as a closure temporary.
+#[test]
+fn functions_across_clauses() {
+    let code = instructions(
+        "'use strict'; switch (x) {case f(): case 7: function g(){} default: function f(){}}",
+    );
+    let start = code
+        .iter()
+        .position(|i| *i == Instruction::EnterScope)
+        .unwrap();
+    assert!(matches!(
+        code[start - 1],
+        Instruction::LoadName {
+            dst: Register(1),
+            ..
+        }
+    ));
+    assert!(matches!(
+        code[start + 1..start + 7],
+        [
+            Instruction::Declare {
+                kind: Declaration::Let,
+                ..
+            },
+            Instruction::Declare {
+                kind: Declaration::Let,
+                ..
+            },
+            Instruction::Closure {
+                dst: Register(2),
+                ..
+            },
+            Instruction::Initialize { .. },
+            Instruction::Closure {
+                dst: Register(2),
+                ..
+            },
+            Instruction::Initialize { .. },
+        ]
+    ));
+}
+
+/// A repeated block function updates the shared initialized binding.
+/// Labels preserve declaration scope and the order of following siblings.
+#[test]
+fn labelled_and_repeated_functions() {
+    let code =
+        instructions("a: b: function x(){} function y(){} {f(); function f(){} function f(){}}");
+    assert_eq!(
+        code.iter()
+            .filter(|i| matches!(i, Instruction::Closure { .. }))
+            .count(),
+        4
+    );
+    let start = code
+        .iter()
+        .position(|i| *i == Instruction::EnterScope)
+        .unwrap();
+    assert!(matches!(
+        code[start + 1..start + 6],
+        [
+            Instruction::Declare {
+                kind: Declaration::Let,
+                ..
+            },
+            Instruction::Closure { .. },
+            Instruction::Initialize { .. },
+            Instruction::Closure { .. },
+            Instruction::StoreName { .. },
+        ]
+    ));
+}
+
+/// An outer lexical binding suppresses projection. Each bare if branch
+/// still creates and initializes its own private lexical binding.
+#[test]
+fn implicit_blocks() {
+    let code = instructions("let f; if (true) function f() {} else function f() {}");
+    let mut blocks = 0;
+    for ops in code.windows(5) {
+        if matches!(
+            ops,
+            [
+                Instruction::EnterScope,
+                Instruction::Declare {
+                    kind: Declaration::Let,
+                    ..
+                },
+                Instruction::Closure { .. },
+                Instruction::Initialize { .. },
+                Instruction::LeaveScope,
+            ]
+        ) {
+            blocks += 1;
+        }
+    }
+    assert_eq!(blocks, 2);
+}
+
+/// The additional variable exists before control reaches a block, but
+/// receives its current local value only when the declaration executes.
+#[test]
+fn legacy_assignment_order() {
+    let code = instructions("if (take) { f=3; function f(){} } f");
+    assert!(matches!(
+        code[0],
+        Instruction::Declare {
+            kind: Declaration::LegacyVar,
+            ..
+        }
+    ));
+    let copy = code
+        .iter()
+        .position(|i| matches!(i, Instruction::StoreBlockFunction { .. }))
+        .unwrap();
+    let Instruction::StoreBlockFunction { name, src } = code[copy] else {
+        unreachable!()
+    };
+    assert_eq!(code[copy - 1], Instruction::LoadName { dst: src, name });
+    assert_eq!(code[copy + 1], Instruction::LeaveScope);
+    assert!(code[..copy].iter().any(|i| matches!(i, Instruction::Branch {target, ..} if usize::try_from(target.0).unwrap() > copy)));
+    let code = instructions("if (take) function f(){}");
+    assert!(code.windows(4).any(|ops| matches!(
+        ops,
+        [
+            Instruction::Initialize { .. },
+            Instruction::LoadName { .. },
+            Instruction::StoreBlockFunction { .. },
+            Instruction::LeaveScope
+        ]
+    )));
+}
+
+/// Formal parameters prevent an Annex B store. The special arguments name
+/// allows a store but no new hoisted var, even with an escaped spelling.
+#[test]
+fn body_projection() {
+    for (source, stores, variables) in [
+        ("(function(p=0){{function p(){}}})", 0, 0),
+        ("(function(p=0){{function q(){}}})", 1, 1),
+        (r"(function(p=0){{function \u0061rguments(){}}})", 1, 0),
+    ] {
+        let code = instructions(source);
+        assert_eq!(
+            code.iter()
+                .filter(|op| matches!(op, Instruction::StoreBlockFunction { .. }))
+                .count(),
+            stores
+        );
+        assert_eq!(
+            code.iter()
+                .filter(|op| matches!(
+                    op,
+                    Instruction::Declare {
+                        kind: Declaration::BodyVarCopy,
+                        ..
+                    }
+                ))
+                .count(),
+            variables
+        );
+    }
+}

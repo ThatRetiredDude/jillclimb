@@ -5,7 +5,7 @@
 use bytecode::{CodeHost, Constant, ConstantId, Declaration, Instruction, Register};
 use lower_core::{Pass, PatternMode, Slot, Task};
 use policy::Fault;
-use syntax::{Id, Kind, Node};
+use syntax::{Id, Kind, Legacy, Node};
 
 /// Variable declarations belong to a script or function even when nested in
 /// another statement. A block installs only its immediately scoped names.
@@ -30,7 +30,14 @@ impl Scope {
         F: Slot<Task> + Slot<lower_function::Step>,
     {
         if let Some(first) = node.first_child {
-            self.instantiate(pass, dst, node, first)?;
+            self.instantiate(
+                pass,
+                dst,
+                Items {
+                    item: Some(first),
+                    clause: None,
+                },
+            )?;
         }
         if matches!(self, Self::Function { .. }) {
             let function = pass.node(node.parent.ok_or(Fault::InvalidState)?)?;
@@ -55,8 +62,7 @@ impl Scope {
         self,
         pass: &mut Pass<'_, H, F>,
         dst: Register,
-        node: Node,
-        first: Id,
+        items: Items,
     ) -> Result<(), Fault<H::Error>>
     where
         H: CodeHost,
@@ -65,15 +71,15 @@ impl Scope {
         let mut entered = self != Self::Block;
         let mut functions = false;
         let mut body_lexicals = false;
-        let mut item = Some(first);
-        while let Some(id) = item {
-            pass.charge(1)?;
-            let statement = pass.node(id)?;
-            let function = lower_function::is_declaration(statement.kind);
+        let mut iter = items;
+        while let Some(statement) = iter.next(pass)? {
+            let function = hoisted_function(statement);
+            if matches!(statement.kind, Kind::Using | Kind::AwaitUsing) {
+                return Err(Fault::Unsupported);
+            }
             if function || lexical(statement.kind) {
                 if self == Self::Module {
                     lower_module::declare(pass, statement, false)?;
-                    item = statement.next;
                     continue;
                 }
                 if !entered {
@@ -82,18 +88,15 @@ impl Scope {
                     entered = true;
                 }
                 if function {
-                    // TODO(anp) support Annex B additional var bindings in sloppy blocks.
-                    if self == Self::Block
-                        && !node.strict
-                        && statement.kind == Kind::FunctionDeclaration
-                    {
-                        return Err(Fault::Unsupported);
+                    if statement.legacy != Legacy::RepeatedFunction {
+                        let name = declared_name(pass, statement)?;
+                        let kind = if self == Self::Script {
+                            Declaration::GlobalFunction
+                        } else {
+                            self.var_kind()
+                        };
+                        pass.emit(Instruction::Declare { name, kind })?;
                     }
-                    let name = declared_name(pass, statement)?;
-                    pass.emit(Instruction::Declare {
-                        name,
-                        kind: self.var_kind(),
-                    })?;
                     functions = true;
                 } else if matches!(self, Self::Function { .. }) {
                     body_lexicals = true;
@@ -101,28 +104,24 @@ impl Scope {
                     declare(pass, statement)?;
                 }
             }
-            item = statement.next;
         }
         if self != Self::Block {
-            hoist(pass, first, self)?;
+            hoist(pass, items.item.ok_or(Fault::InvalidState)?, self)?;
         }
         if body_lexicals {
             // Sloppy eval must distinguish lexical declarations from vars.
             // Hoisted functions close over this inner lexical environment.
             pass.emit(Instruction::EnterScope)?;
             pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
-            let mut item = Some(first);
-            while let Some(id) = item {
-                pass.charge(1)?;
-                let statement = pass.node(id)?;
+            let mut iter = items;
+            while let Some(statement) = iter.next(pass)? {
                 if lexical(statement.kind) {
                     declare(pass, statement)?;
                 }
-                item = statement.next;
             }
         }
         if functions {
-            self.functions(pass, dst, first)?;
+            self.functions(pass, dst, items)?;
         }
         Ok(())
     }
@@ -144,21 +143,18 @@ impl Scope {
         self,
         pass: &mut Pass<'_, H, F>,
         dst: Register,
-        first: Id,
+        mut items: Items,
     ) -> Result<(), Fault<H::Error>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<lower_function::Step>,
     {
         let src = pass.after(dst)?;
-        let mut item = Some(first);
-        while let Some(id) = item {
-            pass.charge(1)?;
-            let statement = pass.node(id)?;
-            if lower_function::is_declaration(statement.kind) {
+        while let Some(statement) = items.next(pass)? {
+            if hoisted_function(statement) {
                 let name = declared_name(pass, statement)?;
                 lower_function::declaration(pass, src, statement, name)?;
-                let store = if self == Self::Block {
+                let store = if self == Self::Block && statement.legacy != Legacy::RepeatedFunction {
                     Instruction::Initialize { name, src }
                 } else {
                     Instruction::StoreName {
@@ -169,10 +165,92 @@ impl Scope {
                 };
                 pass.emit(store)?;
             }
-            item = statement.next;
         }
         Ok(())
     }
+}
+
+/// Immediate declarations of a statement list or all lists of a `CaseBlock`.
+#[derive(Clone, Copy)]
+struct Items {
+    item: Option<Id>,
+    clause: Option<Id>,
+}
+
+impl Items {
+    fn next<H, F>(&mut self, pass: &mut Pass<'_, H, F>) -> Result<Option<Node>, Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task>,
+    {
+        while self.item.is_none() {
+            let Some(clause) = self.clause else {
+                return Ok(None);
+            };
+            pass.charge(1)?;
+            let node = pass.node(clause)?;
+            self.clause = node.next;
+            self.item = if node.kind == Kind::Case {
+                pass.node(node.first_child.ok_or(Fault::InvalidState)?)?
+                    .next
+            } else if node.kind == Kind::Default {
+                node.first_child
+            } else {
+                return Err(Fault::InvalidState);
+            };
+        }
+        pass.charge(1)?;
+        let node = pass.node(self.item.ok_or(Fault::InvalidState)?)?;
+        self.item = node.next;
+        Ok(Some(pass.unlabel(node)?))
+    }
+}
+
+/// A `CaseBlock` has one shared lexical environment. Instantiate it after
+/// the discriminant and before the first selector, keeping both live values.
+pub fn case_block<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    first: Id,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<lower_function::Step>,
+{
+    let discriminant = pass.after(dst)?;
+    Scope::Block.instantiate(
+        pass,
+        discriminant,
+        Items {
+            item: None,
+            clause: Some(first),
+        },
+    )
+}
+
+/// Normal block functions are instantiated at scope entry. The additional
+/// Annex B assignment occurs only if execution reaches the declaration.
+pub fn evaluate_function<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    node: Node,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
+    if matches!(node.legacy, Legacy::GlobalVar | Legacy::BodyVar) {
+        let name = declared_name(pass, node)?;
+        let src = pass.after(dst)?;
+        // Earlier statements may have replaced the closure in its binding.
+        pass.emit(Instruction::LoadName { dst: src, name })?;
+        pass.emit(Instruction::StoreBlockFunction { name, src })?;
+    }
+    Ok(())
+}
+
+const fn hoisted_function(node: Node) -> bool {
+    lower_function::is_declaration(node.kind) && !matches!(node.legacy, Legacy::Overridden)
 }
 
 const fn lexical(kind: Kind) -> bool {
@@ -304,7 +382,24 @@ where
     loop {
         pass.charge(1)?;
         let mut item = pass.node(id)?;
-        if item.kind == Kind::Var {
+        if item.legacy == Legacy::GlobalVar {
+            let name = declared_name(pass, item)?;
+            pass.emit(Instruction::Declare {
+                name,
+                kind: Declaration::LegacyVar,
+            })?;
+        } else if item.legacy == Legacy::BodyVar {
+            // FunctionDeclarationInstantiation excludes "arguments" from
+            // additional variables, but still performs the eventual store.
+            let id = item.first_child.ok_or(Fault::InvalidState)?;
+            if !lower_pattern::inspect(pass, id)?.binds_arguments {
+                let name = declared_name(pass, item)?;
+                pass.emit(Instruction::Declare {
+                    name,
+                    kind: scope_kind.var_kind(),
+                })?;
+            }
+        } else if item.kind == Kind::Var {
             if scope_kind == Scope::Module {
                 lower_module::declare(pass, item, false)?;
             } else {

@@ -126,6 +126,17 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(id)
     }
 
+    /// Inspect a labelled statement during declaration instantiation.
+    /// The statement compiler consumes the labels later.
+    pub fn unlabel(&mut self, mut node: Node) -> Result<Node, Fault<H::Error>> {
+        while node.kind == Kind::Label {
+            self.charge(1)?;
+            let label = self.node(node.first_child.ok_or(Fault::InvalidState)?)?;
+            node = self.node(label.next.ok_or(Fault::InvalidState)?)?;
+        }
+        Ok(node)
+    }
+
     pub fn push<T>(&mut self, dst: Register, step: T) -> Result<(), Fault<H::Error>>
     where
         F: Slot<T>,

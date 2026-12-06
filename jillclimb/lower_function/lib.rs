@@ -464,6 +464,8 @@ where
     while let Some(id) = statement {
         pass.charge(1)?;
         let node = pass.node(id)?;
+        statement = node.next;
+        let node = pass.unlabel(node)?;
         if is_declaration(node.kind) || node.kind == Kind::ClassDeclaration {
             let name = node.first_child.ok_or(Fault::InvalidState)?;
             if lower_pattern::inspect(pass, name)?.binds_arguments {
@@ -483,7 +485,6 @@ where
                 binding = node.next;
             }
         }
-        statement = node.next;
     }
     Ok(false)
 }

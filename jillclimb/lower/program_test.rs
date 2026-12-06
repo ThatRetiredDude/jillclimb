@@ -488,3 +488,42 @@ fn deferred_functions() {
         Some(Instruction::LoadName { .. })
     ));
 }
+
+/// Only the last definition of each global function creates a property.
+/// Its order among the other functions is observable through global own keys.
+#[test]
+fn global_function_order() {
+    for source in [
+        r"'use strict'; var unused; function* \u0061(){yield 1} function b(){} function a(){} var a;",
+        r"var unused; x:y:function \u0061(){} function b(){} z:function a(){} var a;",
+    ] {
+        let program = program(source);
+        assert_eq!(program.source(), Some(source));
+        assert_eq!(program.sections().functions, 2);
+        let mut names = Vec::new();
+        for pc in 0..program.layout().instructions {
+            let Some(Instruction::Declare { name, kind }) = program.instruction(Target(pc)) else {
+                break;
+            };
+            let Some(Constant::String(text)) = program.constant(name) else {
+                panic!("expected a binding name");
+            };
+            let name =
+                String::from_utf16(&program.text(text).unwrap().collect::<Vec<_>>()).unwrap();
+            names.push((name, kind));
+        }
+        assert_eq!(
+            names,
+            [
+                ("b".to_owned(), Declaration::GlobalFunction),
+                ("a".to_owned(), Declaration::GlobalFunction),
+                ("unused".to_owned(), Declaration::Var),
+                ("a".to_owned(), Declaration::Var),
+            ]
+        );
+        let last = program.function(FunctionId(1)).unwrap();
+        let start = usize::try_from(last.source_start).unwrap();
+        let end = usize::try_from(last.source_end).unwrap();
+        assert_eq!(&source[start..end], "function a(){}");
+    }
+}
