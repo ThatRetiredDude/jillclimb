@@ -31,3 +31,13 @@ host_test(
         "//jillclimb",
     ],
 )
+
+host_test(
+    name = "regexp",
+    src = "regexp.rs",
+    deps = [
+        ":snapshot_examples",
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
