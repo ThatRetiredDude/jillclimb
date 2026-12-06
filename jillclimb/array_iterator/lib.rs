@@ -159,15 +159,17 @@ impl Item {
         } else {
             (0, 0)
         };
-        heap.reserve(
-            host,
-            budget,
-            slots
-                .checked_add(iterator_result::SLOTS)
-                .ok_or(Fault::Overflow)?,
-            units
-                .checked_add(iterator_result::UNITS)
-                .ok_or(Fault::Overflow)?,
+        pin!(
+            heap.reserve(
+                host,
+                budget,
+                slots
+                    .checked_add(iterator_result::SLOTS)
+                    .ok_or(Fault::Overflow)?,
+                units
+                    .checked_add(iterator_result::UNITS)
+                    .ok_or(Fault::Overflow)?,
+            )
         )
         .await
     }
@@ -263,7 +265,7 @@ where
     } else {
         2
     };
-    heap.reserve(host, budget, slots, 0).await?;
+    pin!(heap.reserve(host, budget, slots, 0)).await?;
     let mut batch = heap.batch();
     let array = to_object::to_object_in(host, budget, &mut batch, call.receiver)?
         .ok_or(Fault::InvalidState)?;

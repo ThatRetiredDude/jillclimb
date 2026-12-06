@@ -45,7 +45,7 @@ impl Style {
     {
         budget.charge(host, Resource::Fuel, 1)?;
         let capacity = self.capacity(value)?;
-        heap.reserve(host, budget, 1, capacity).await?;
+        pin!(heap.reserve(host, budget, 1, capacity)).await?;
         self.create(host, budget, heap, value, capacity)
     }
 
@@ -130,7 +130,7 @@ pub async fn format<H>(
 where
     H: HeapHost,
 {
-    Style::Radix(radix).intern(host, budget, heap, value).await
+    pin!(Style::Radix(radix).intern(host, budget, heap, value)).await
 }
 
 /// UTF-16 capacity needed by `format_in`. The spelling may be shorter.
@@ -207,7 +207,7 @@ pub async fn english<H>(
 where
     H: HeapHost,
 {
-    Style::English.intern(host, budget, heap, value).await
+    pin!(Style::English.intern(host, budget, heap, value)).await
 }
 
 /// Concatenate with a string in one publication, without interning the
@@ -229,7 +229,7 @@ where
         .capacity(value)?
         .checked_add(heap.string(other)?.len())
         .ok_or(Fault::Overflow)?;
-    heap.reserve(host, budget, 1, capacity).await?;
+    pin!(heap.reserve(host, budget, 1, capacity)).await?;
     heap.create_string(host, budget, capacity, |strings, output, budget| {
         let units = strings.get(other).ok_or(Fault::InvalidState)?;
         let digits = if integer_first {

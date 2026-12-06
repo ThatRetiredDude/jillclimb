@@ -102,7 +102,7 @@ where
     } else {
         Inputs::First(method)
     };
-    advance(host, budget, heap, args, call, None).await
+    pin!(advance(host, budget, heap, args, call, None)).await
 }
 
 pub async fn resume<H>(
@@ -116,8 +116,15 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    let step = primitive::resume(host, budget, heap, resume.conversion, result).await?;
-    advance(host, budget, heap, resume.args, call, Some(step)).await
+    let step = pin!(primitive::resume(
+        host,
+        budget,
+        heap,
+        resume.conversion,
+        result
+    ))
+    .await?;
+    pin!(advance(host, budget, heap, resume.args, call, Some(step))).await
 }
 
 async fn advance<H>(
@@ -147,7 +154,14 @@ where
                     arg
                 }
             };
-            primitive::begin(host, budget, heap, value, primitive::Hint::Number).await?
+            pin!(primitive::begin(
+                host,
+                budget,
+                heap,
+                value,
+                primitive::Hint::Number
+            ))
+            .await?
         };
         let CallStep::Complete(BuiltinStep::Return(value)) = conversion else {
             return Ok(conversion.map_resume(|conversion| Resume { args, conversion }));
