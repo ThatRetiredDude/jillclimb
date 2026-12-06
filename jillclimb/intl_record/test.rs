@@ -3,7 +3,7 @@
 
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intl_record::{Data, Parts, Size, Source, record};
+use intl_record::{Data, PartField, Parts, Size, Source, record};
 use policy::{Budget, Fault, Policy};
 use property::Kind;
 use value::{ObjectId, PropertyKey, Value};
@@ -85,6 +85,46 @@ fn parts() {
         units(&heap, get(&heap, &mut budget, last, "source").unwrap()),
         b"endRange".map(u16::from)
     );
+}
+
+/// Numeric parts preserve their singular unit. The separator omits
+/// both unit and source and retains its own mutable record.
+#[test]
+fn unit_parts() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let fields = [
+        ("integer", Data::String("𝟏"), PartField::Unit(Some("hour"))),
+        ("literal", Data::String(":"), PartField::Unit(None)),
+    ];
+    let mut size = Size::array();
+    for (kind, value, field) in fields {
+        size.part::<()>(kind, value, field).unwrap();
+    }
+    ready(heap.reserve(&Local, &mut budget, size.slots, size.units)).unwrap();
+    let mut batch = heap.batch();
+    let list = Parts::new(&Local, &mut budget, &mut batch).unwrap();
+    for (kind, value, field) in fields {
+        list.push(&Local, &mut budget, &mut batch, kind, value, field)
+            .unwrap();
+    }
+    batch.commit();
+    let Value::Object(id) = list.value() else {
+        panic!()
+    };
+    let Some(Value::Object(part)) = get(&heap, &mut budget, id, "0") else {
+        panic!()
+    };
+    let Some(Value::Object(sep)) = get(&heap, &mut budget, id, "1") else {
+        panic!()
+    };
+    assert_ne!(part, sep);
+    let unit = get(&heap, &mut budget, part, "unit").unwrap();
+    assert_eq!(units(&heap, unit), b"hour".map(u16::from));
+    assert_eq!(get(&heap, &mut budget, sep, "unit"), None);
+    for field in [part, sep] {
+        assert_eq!(get(&heap, &mut budget, field, "source"), None);
+    }
 }
 
 /// Overflow preserves the measurement and a bad foreign reference aborts

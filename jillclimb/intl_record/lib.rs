@@ -81,12 +81,12 @@ impl Size {
         &mut self,
         kind: &'static str,
         text: Data<'_>,
-        source: Option<Source>,
+        field: impl Into<PartField>,
     ) -> Result<(), Fault<E>> {
         let (slots, units) = list_capacity(1).ok_or(Fault::Overflow)?;
         // Size::array already counted the array itself.
         let mut size = self.add(slots.checked_sub(1).ok_or(Fault::Overflow)?, units)?;
-        size.record(part_fields(kind, text, source))?;
+        size.record(part_fields(kind, text, field.into()))?;
         *self = size;
         Ok(())
     }
@@ -121,7 +121,7 @@ impl Parts {
         heap: &mut Heap<H>,
         kind: &'static str,
         text: Data<'_>,
-        source: Option<Source>,
+        field: impl Into<PartField>,
     ) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost,
@@ -136,12 +136,26 @@ impl Parts {
         if length == u32::MAX {
             return Err(Fault::Overflow);
         }
-        let value = record(host, budget, heap, part_fields(kind, text, source))?;
+        let value = record(host, budget, heap, part_fields(kind, text, field.into()))?;
         create_index(host, budget, heap, self.0, length, value)
     }
 
     pub const fn value(&self) -> Value {
         Value::Object(self.0)
+    }
+}
+
+/// Optional final property of a formatted part. Separators in a duration
+/// or a relative time have no unit. Range parts may carry a source.
+#[derive(Clone, Copy, Debug)]
+pub enum PartField {
+    Source(Option<Source>),
+    Unit(Option<&'static str>),
+}
+
+impl From<Option<Source>> for PartField {
+    fn from(source: Option<Source>) -> Self {
+        Self::Source(source)
     }
 }
 
@@ -193,12 +207,14 @@ where
 fn part_fields<'a>(
     kind: &'static str,
     text: Data<'a>,
-    source: Option<Source>,
+    field: PartField,
 ) -> impl Iterator<Item = (&'static str, Data<'a>)> {
     let fields = [("type", Data::String(kind)), ("value", text)];
-    fields
-        .into_iter()
-        .chain(source.map(|source| ("source", Data::String(source.name()))))
+    let last = match field {
+        PartField::Source(source) => source.map(|v| ("source", Data::String(v.name()))),
+        PartField::Unit(unit) => unit.map(|v| ("unit", Data::String(v))),
+    };
+    fields.into_iter().chain(last)
 }
 
 /// Build a fresh array after reserving `Size::strings`. The caller
