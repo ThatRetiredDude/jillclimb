@@ -941,3 +941,58 @@ fn check_suspensions(seed: u32, sources: &[String], filename: &str) {
     }
     assert_eq!(errors, 0, "seed={seed}");
 }
+
+/// Retained raw tokens keep their brand and spelling. Nested callbacks can
+/// suspend or throw as a boxed replacer key interns an earlier numeric key.
+#[test]
+fn seeded_json_jobs() {
+    let seed = seed();
+    let mut seq = Sequence(seed);
+    let mut sources = Vec::new();
+    let digits = seq.number();
+    let unit = seq.draw();
+    for token in [
+        "-0.00".to_owned(),
+        format!("1.{digits}e+400"),
+        format!("9{digits}0000000000000001"),
+        format!(r#""\ud800\u{unit:04x}""#),
+    ] {
+        let index = 100_000 + seq.draw();
+        for fail in [false, true] {
+            let json = format!("[{token}]");
+            let source = format!(
+                "const box = JSON.parse({json:?}, (k,v,c) => k ? JSON.rawJSON(c.source) : v); \
+                 const raw = box[0], child = Object.create(raw), holder = {{raw}}; \
+                 const key = new Number({index}); \
+                 key[Symbol.toPrimitive] = hint => {{ \
+                     probe(hint); \
+                     const name = JSON.stringify({index}, (k,v) => {{ probe(v,{fail}); return v; }}); \
+                     holder[name] = box[0]; \
+                     return name; \
+                 }}; \
+                 Promise.resolve().then(() => {{ \
+                     probe(raw === box[0] && JSON.isRawJSON(raw) && !JSON.isRawJSON(child)); \
+                     try {{ probe(JSON.stringify(holder, [{index}, key, 'raw'])); }} \
+                     catch (e) {{ probe(e); }} \
+                 }}).then(() => probe(JSON.stringify([box[0], child]))); \
+                 probe(Reflect.defineProperty(raw, 'rawJSON', {{value:raw.rawJSON}}))"
+            );
+            let text = |s: &str| utf16(&s.encode_utf16().collect::<Vec<_>>());
+            let hint = text("string");
+            let value = format!("f64:{:016x}", f64::from(index).to_bits());
+            let first = if fail {
+                value.clone()
+            } else {
+                text(&format!(r#"{{"{index}":{token},"raw":{token}}}"#))
+            };
+            let second = text(&format!("[{token},{{}}]"));
+            let expected = format!(
+                "call:true normal:f64:3ff0000000000000 call:true call:{hint} call:{value} call:{first} call:{second}"
+            );
+            assert_eq!(observe(&source, false, true), expected, "{seed} {source}");
+            sources.push(source);
+        }
+    }
+    check_suspensions(seed, &sources, "json.tsv");
+    check_restores(seed, &sources, 2, "json-jobs.tsv");
+}
