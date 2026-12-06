@@ -215,6 +215,10 @@ impl Target {
     {
         let desc = match read {
             Read::Invalid => return Ok(TYPE_ERROR),
+            Read::Intercept(next) => {
+                let step = pin!(next.intercept(views.host, views.budget, views.heap)).await?;
+                return Ok(step.map_resume(|next| Resume(Phase::Descriptor(self, index, next))));
+            }
             Read::Getter {
                 callee,
                 receiver,
