@@ -5,11 +5,11 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::RegExpMethod;
 use jillclimb_policy::{Budget, Fault, Reservation, Resource};
 use jillclimb_regexp::Pattern;
-use jillclimb_regexp_exec::{MatchHost, MatchStack, native_exec};
+use jillclimb_regexp_exec::{Match, MatchHost, MatchStack, native_exec};
 use jillclimb_regexp_history::{History, Tracking};
 use jillclimb_regexp_index::{Modes, advance};
 use jillclimb_regexp_instance::{LastIndex, PatternSource, read, reset};
@@ -62,81 +62,147 @@ impl Operation {
         let (mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
         let pattern = original.parse_original(host, &mut guard, slots.as_mut())?;
         let mut stack = MatchStack::empty();
-        let tracking = Tracking::receiver(heap, receiver, input)?;
-        let Self::Collect { unicode } = self else {
-            let found = pin!(stack.run(host, &mut guard, size.subject(heap)?, pattern, 0,)).await?;
-            // A native g or y exec writes lastIndex on a miss as well as a hit.
-            if !last.writable && (pattern.flags().global() || pattern.flags().sticky()) {
-                drop((stack, slots, guard));
-                budget.check(host)?;
-                return Ok(TYPE_ERROR);
-            }
-            let mut history = None;
-            let position = if let Some(found) = found {
-                let index = found.capture(0).ok_or(Fault::InvalidState)?.start;
-                history = tracking.matched(host, &mut guard, pattern.captures(), &found)?;
-                f64::from(u32::try_from(index).map_err(|_| Fault::Overflow)?)
-            } else {
-                -1.0
-            };
-            drop((stack, slots, guard));
-            heap.batch()
-                .commit_regexp(host, budget, history.as_ref(), None, None)?;
-            return Ok(BuiltinStep::Return(Value::Number(position)));
-        };
-        let mut scan = Collection {
-            unicode,
+        let mut scan = Scan {
             pattern,
-            tracking,
+            tracking: Tracking::receiver(heap, receiver, input)?,
             history: None,
+            unicode: matches!(self, Self::Collect { unicode: true }),
         };
-        pin!(scan.run(host, &mut guard, heap, &mut stack, &mut size, 0)).await?;
-        if size.length() == 0 {
-            drop((stack, slots, guard));
-            if !last.set(host, budget, heap, receiver, ZERO)? {
-                return Ok(TYPE_ERROR);
+        let result = if matches!(self, Self::Search) {
+            let found =
+                pin!(stack.run(host, &mut guard, size.subject(heap)?, scan.pattern, 0)).await?;
+            // A native g or y exec writes lastIndex on a miss as well as a hit.
+            if !last.writable && (scan.pattern.flags().global() || scan.pattern.flags().sticky()) {
+                Outcome::ReadOnly
+            } else {
+                let position = scan.position(host, &mut guard, found)?;
+                Outcome::Position(heap, position)
             }
-            return Ok(BuiltinStep::Return(Value::Null));
-        }
-        pin!(size.reserve(host, &mut guard, heap)).await?;
-        let mut batch = heap.batch();
-        let (mut writer, array) = size.write(host, &mut guard, &mut batch)?;
-        pin!(scan.run(
-            host,
-            &mut guard,
-            &mut batch,
-            &mut stack,
-            &mut writer,
-            size.length()
-        ))
-        .await?;
-        if size.length() != writer.length() {
-            return Err(Fault::InvalidState);
-        }
+        } else {
+            pin!(scan.collect(host, &mut guard, heap, &mut stack, &mut size, 0)).await?;
+            if size.length() == 0 {
+                Outcome::Empty(heap)
+            } else {
+                pin!(size.reserve(host, &mut guard, heap)).await?;
+                let mut batch = heap.batch();
+                let (mut writer, array) = size.write(host, &mut guard, &mut batch)?;
+                pin!(scan.collect(
+                    host,
+                    &mut guard,
+                    &mut batch,
+                    &mut stack,
+                    &mut writer,
+                    size.length(),
+                ))
+                .await?;
+                if size.length() != writer.length() {
+                    return Err(Fault::InvalidState);
+                }
+                Outcome::Array(batch, array)
+            }
+        };
         let history = scan.history;
-        drop((stack, slots, guard));
-        batch.commit_regexp(
-            host,
-            budget,
-            history.as_ref(),
-            Some((receiver, last.key, ZERO)),
-            None,
-        )?;
-        Ok(BuiltinStep::Return(Value::Object(array)))
+        // Releasing host buffers can signal cancellation. Every outcome
+        // checks the budget after release and before publishing effects.
+        drop(stack);
+        drop(slots);
+        drop(guard);
+        result.publish(host, budget, receiver, &last, history.as_ref())
     }
 }
 
-struct Collection<'a> {
+/// Keep staged matches private until the scratch buffers are released.
+enum Outcome<'h, H>
+where
+    H: HeapHost,
+{
+    Position(&'h mut Heap<H>, f64),
+    Array(Batch<'h, H>, ObjectId),
+    Empty(&'h mut Heap<H>),
+    ReadOnly,
+}
+
+impl<H> Outcome<'_, H>
+where
+    H: HeapHost,
+{
+    fn publish(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        receiver: ObjectId,
+        last: &LastIndex,
+        history: Option<&History>,
+    ) -> Result<BuiltinStep, Fault<H::Error>> {
+        let (batch, value, write) = match self {
+            Self::Position(heap, position) => (heap.batch(), Value::Number(position), None),
+            Self::Array(batch, array) => (
+                batch,
+                Value::Object(array),
+                Some((receiver, last.key, ZERO)),
+            ),
+            Self::Empty(heap) => {
+                if !last.set(host, budget, heap, receiver, ZERO)? {
+                    return Ok(TYPE_ERROR);
+                }
+                return Ok(BuiltinStep::Return(Value::Null));
+            }
+            Self::ReadOnly => {
+                budget.check(host)?;
+                return Ok(TYPE_ERROR);
+            }
+        };
+        batch.commit_regexp(host, budget, history, write, None)?;
+        Ok(BuiltinStep::Return(value))
+    }
+}
+
+struct Scan<'a> {
     unicode: bool,
     pattern: Pattern<'a>,
     tracking: Tracking,
     history: Option<History>,
 }
 
-impl Collection<'_> {
+impl Scan<'_> {
+    /// Hold only the history of the final successful match until publication.
+    fn remember<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        found: &Match<'_>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.history = self
+            .tracking
+            .matched(host, budget, self.pattern.captures(), found)?;
+        Ok(())
+    }
+
+    fn position<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        found: Option<Match<'_>>,
+    ) -> Result<f64, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Some(found) = found else {
+            return Ok(-1.0);
+        };
+        let index = found.capture(0).ok_or(Fault::InvalidState)?.start;
+        self.remember(host, budget, &found)?;
+        Ok(f64::from(
+            u32::try_from(index).map_err(|_| Fault::Overflow)?,
+        ))
+    }
+
     /// Observable flags decide how to advance after an empty match.
     /// Native matching itself uses only the internal flags.
-    async fn run<H>(
+    async fn collect<H>(
         &mut self,
         host: &H,
         guard: &mut Reservation<'_>,
@@ -164,9 +230,7 @@ impl Collection<'_> {
             }
             list.push(host, guard, heap, Some(whole))?;
             if list.length() == total {
-                self.history =
-                    self.tracking
-                        .matched(host, guard, self.pattern.captures(), &matched)?;
+                self.remember(host, guard, &matched)?;
             }
         }
     }
