@@ -16,11 +16,21 @@ _RESERVED = [
 def _is_hex(value, size):
     return len(value) == size and all([c in _HEX for c in value.elems()])
 
-def _path(value):
-    if not all([c in _PATH_CHARS for c in value.elems()]):
+def _path(value, allowed = _PATH_CHARS):
+    if not all([c in allowed for c in value.elems()]):
         return False
     for part in value.split("/"):
         if not part or part.startswith(".") or part.endswith("."):
+            return False
+    return True
+
+def _fixture_path(path):
+    # JS intrinsic and symbol names can contain literal '%' and '@'.
+    # Disallow Bazel repository labels and pre-escaped URL components.
+    if path.startswith("@") or not _path(path, _PATH_CHARS + "%@"):
+        return False
+    for suffix in path.lower().split("%")[1:]:
+        if _is_hex(suffix[:2], 2):
             return False
     return True
 
@@ -38,7 +48,7 @@ def _check(project, revision, files):
     for path in sorted(files, key = lambda name: name.lower()):
         lower = path.lower()
         parts = lower.split("/")
-        if not _path(path) or any([p in _RESERVED for p in parts]) or lower.endswith(".bzl"):
+        if not _fixture_path(path) or any([p in _RESERVED for p in parts]) or lower.endswith(".bzl"):
             return "invalid fixture path: %s" % path
         if any(["/".join(parts[:n + 1]) in seen for n in range(len(parts))]):
             return "case-insensitive fixture collision: %s" % path
@@ -58,7 +68,7 @@ def _upstream_files_impl(ctx):
     for offset in range(0, len(paths), 8):
         pending = []
         for path in paths[offset:offset + 8]:
-            url = base + path
+            url = base + path.replace("%", "%25")
             pending.append(ctx.download(
                 url = url,
                 output = path,
@@ -89,7 +99,11 @@ def _controls_impl(_ctx):
     project = "example/repository"
     revision = "a" * 40
     digest = "b" * 64
-    valid = {"tests/a.js": digest, "src/LICENSE.txt": digest}
+    valid = {
+        "tests/%IteratorPrototype%.js": digest,
+        "tests/Iterator.prototype.@@toStringTag.js": digest,
+        "src/LICENSE.txt": digest,
+    }
     if _check(project, revision, valid):
         return [AnalysisTestResultInfo(success = False, message = "valid inventory rejected")]
     invalid = [
@@ -100,7 +114,7 @@ def _controls_impl(_ctx):
         (project, revision, {"A": digest, "a": digest}),
         (project, revision, {"src": digest, "SRC/test": digest}),
     ]
-    for path in ["../a", "/a", "%2f", "a?b", "sub/BUILD", "BUILD.bazel", "a.bzl", "manifest.tsv"]:
+    for path in ["../a", "/a", "@a", "%2f", "a/%2E/b", "a?b", "sub/BUILD", "BUILD.bazel", "a.bzl", "manifest.tsv"]:
         invalid.append((project, revision, {path: digest}))
     for args in invalid:
         if not _check(*args):
