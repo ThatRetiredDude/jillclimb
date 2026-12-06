@@ -67,6 +67,11 @@ impl<'a> Action<'a> {
             | Instruction::GetResolved { .. }
             | Instruction::PutResolved { .. }
             | Instruction::EnterWith { .. }
+            | Instruction::WithBase { .. }
+            | Instruction::StartList { .. }
+            | Instruction::AppendList { .. }
+            | Instruction::CallList { .. }
+            | Instruction::DisposeResult { .. }
             | Instruction::CallEval { .. }
             | Instruction::Template { .. }
             | Instruction::NamedClosure { .. }
