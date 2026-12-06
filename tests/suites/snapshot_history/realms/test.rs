@@ -7,7 +7,8 @@ use std::path::Path;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileOptions, Policy, Realm, Resource, SnapshotOrigin, SnapshotVersion, Value, compile,
+    Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
+    SnapshotMigrationError, SnapshotOrigin, SnapshotVersion, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::Output;
 use jillclimb_snapshot_history::{Encoding, Fixture};
@@ -98,8 +99,124 @@ impl<'a> Scenario<'a> {
             ))
             .unwrap();
             self.finish(&restored);
+            // TODO(anp) Also replay initialized heaps when historical intrinsic
+            // identities and retained functions can be upgraded.
+            if self.stem == "spent" {
+                self.check_spent_limits(&history, codec);
+                self.upgrade(&history, codec);
+            }
         }
         self.finish(&fresh);
+    }
+
+    fn upgrade(&self, history: &Fixture<'_>, codec: Encoding) {
+        let policy = Policy::permissive();
+        let upgraded = run(Realm::restore(
+            &Local,
+            &policy,
+            &history.checkpoint(),
+            &mut history.input(codec),
+        ))
+        .unwrap();
+        let mut current = Output::new(codec);
+        let saved = upgraded.snapshot(&mut current).unwrap();
+        assert_eq!(saved.origin(), SnapshotOrigin::CURRENT);
+        assert_eq!(saved.budget().policy(), history.budget().policy());
+        for &resource in Resource::ALL {
+            if resource != Resource::MemoryBytes || history.budget().used(resource) == 0 {
+                assert_eq!(
+                    saved.budget().used(resource),
+                    history.budget().used(resource)
+                );
+            }
+        }
+        let resumed = run(Realm::restore(
+            &Local,
+            &policy,
+            &saved,
+            &mut current.input(),
+        ))
+        .unwrap();
+        self.finish(&upgraded);
+        self.finish(&resumed);
+        let mut first = Output::new(codec);
+        let before = upgraded.snapshot(&mut first).unwrap();
+        let mut second = Output::new(codec);
+        let after = resumed.snapshot(&mut second).unwrap();
+        assert_eq!(first.bytes(), second.bytes());
+        for &resource in Resource::ALL {
+            assert_eq!(
+                before.budget().used(resource),
+                after.budget().used(resource)
+            );
+        }
+    }
+
+    fn check_spent_limits(&self, history: &Fixture<'_>, codec: Encoding) {
+        let checkpoint = history.checkpoint();
+        let spent = history.budget().used(Resource::Fuel);
+        assert_eq!(history.budget().used(Resource::MemoryBytes), 0);
+        let version = history.origin().version();
+        let steps = std::iter::successors(version.next(), |v| v.next()).count();
+        for (resource, ceiling) in [
+            (Resource::Fuel, spent - 1),
+            (Resource::SnapshotBytes, history.bytes() - 1),
+            (Resource::SnapshotWork, steps),
+        ] {
+            let mut policy = Policy::permissive();
+            policy.set(resource, Limit::Finite(ceiling));
+            let result = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut history.input(codec),
+            ));
+            assert!(
+                matches!(result, Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource)
+            );
+        }
+        // No skipped, future or current schema can substitute for this producer.
+        for forged in [
+            6,
+            7,
+            10,
+            u32::MAX,
+            SnapshotOrigin::CURRENT.version().number(),
+        ] {
+            let mut image = Output::new(codec);
+            image.write(Atom::U32(forged)).unwrap();
+            let result = run(Realm::restore(
+                &Local,
+                &Policy::permissive(),
+                &checkpoint,
+                &mut image.input(),
+            ));
+            assert!(matches!(
+                result,
+                Err(SnapshotError::Migration(SnapshotMigrationError::HeaderMismatch { expected }))
+                    if expected == version
+            ));
+        }
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(spent));
+        let exhausted = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut history.input(codec),
+        ))
+        .unwrap();
+        let script = run(compile(
+            &Local,
+            self.check,
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        assert!(matches!(
+            run(exhausted.execute(&script)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+        ));
     }
 }
 
@@ -149,8 +266,8 @@ fn every_origin_has_an_image() {
     assert_eq!(origins, covered);
 }
 
-/// Original typed data agree across codecs. The same guest steps still
-/// produce the historical results live and after a current-format restore.
+/// Receipts preserve every old counter. Spent no-heap realms must also
+/// upgrade and execute, then agree with a second current-format restore.
 #[test]
 fn historical_scenarios() {
     for entry in include_str!("cases.tsv").lines() {
