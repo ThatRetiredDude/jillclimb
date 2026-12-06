@@ -1607,6 +1607,34 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         Ok(())
     }
 
+    /// Publish staged values by defining one own property on an ordinary
+    /// object or guest function. These receivers have no exotic definition
+    /// that could mutate the object and then reject the descriptor.
+    pub fn commit_define(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        key: PropertyKey,
+        descriptor: Partial,
+    ) -> Result<bool, Fault<H::Error>> {
+        if !matches!(
+            self.heap.kind(id)?,
+            ObjectKind::Ordinary | ObjectKind::Function { .. }
+        ) {
+            return Err(Fault::InvalidState);
+        }
+        // Keep the enclosing batch's write boundary. The last write either
+        // succeeds atomically or Drop discards everything staged in this batch.
+        self.heap.floor = self.floor;
+        if self.heap.define(host, budget, id, key, descriptor)? {
+            self.commit();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn commit(mut self) {
         self.cursor = self.heap.cursor;
     }

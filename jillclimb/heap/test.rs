@@ -714,6 +714,81 @@ fn batch_publication() {
     assert_eq!(heap.kind(id), Ok(ObjectKind::Error));
 }
 
+/// Publishing a descriptor on an older object is atomic. Refusal, an
+/// enclosing batch and cancellation leave no reference to staged values.
+#[test]
+fn batch_definition() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        finish(heap.reserve(&host, &mut budget, 8, 8)).unwrap();
+        let owner = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let key = PropertyKey::String(heap.intern_str(&host, &mut budget, "f").unwrap());
+        let mut batch = heap.batch();
+        let mut nested = batch.batch();
+        let text = nested.intern_str(&host, &mut budget, "xx").unwrap();
+        assert_eq!(
+            nested.commit_define(
+                &host,
+                &mut budget,
+                owner,
+                key,
+                Partial::value(Value::String(text))
+            ),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(batch.string(text), Err(Fault::InvalidState));
+        let original = batch.intern_str(&host, &mut budget, "aa").unwrap();
+        assert!(
+            batch
+                .commit_define(
+                    &host,
+                    &mut budget,
+                    owner,
+                    key,
+                    Partial::value(Value::String(original))
+                )
+                .unwrap()
+        );
+        let mut batch = heap.batch();
+        let text = batch.intern_str(&host, &mut budget, "bb").unwrap();
+        assert!(
+            !batch
+                .commit_define(
+                    &host,
+                    &mut budget,
+                    owner,
+                    key,
+                    Partial::value(Value::String(text))
+                )
+                .unwrap()
+        );
+        assert_eq!(heap.string(text), Err(Fault::InvalidState));
+        let property = heap.own(&host, &mut budget, owner, key).unwrap().unwrap();
+        assert!(
+            matches!(property.kind, Kind::Data {value: Value::String(id), writable:false} if id==original)
+        );
+
+        let mut batch = heap.batch();
+        let text = batch.intern_str(&host, &mut budget, "cc").unwrap();
+        host.cancelled.set(true);
+        assert_eq!(
+            batch.commit_define(
+                &host,
+                &mut budget,
+                owner,
+                PropertyKey::String(text),
+                Partial::value(Value::Null)
+            ),
+            Err(Fault::Cancelled)
+        );
+        assert_eq!(heap.string(text), Err(Fault::InvalidState));
+    }
+}
+
 /// A template copy pays its receiving host's memory and work costs, and
 /// publishes neither buffer until both copies succeed.
 #[test]
