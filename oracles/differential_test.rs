@@ -768,8 +768,19 @@ fn seeded_expressions() {
 #[test]
 fn seeded_restores() {
     let seed = seed();
+    check_restores(seed, &host_programs(seed), 3, "restores.tsv");
+}
+
+/// Generator activations and pending completions must survive both snapshot
+/// encodings. Compare continuation effects and fuel with uninterrupted jobs.
+#[test]
+fn seeded_generator_restores() {
+    let seed = seed();
+    check_restores(seed, &generator_programs(seed), 4, "parked.tsv");
+}
+
+fn check_restores(seed: u32, sources: &[String], prefix_count: u32, filename: &str) {
     let trusted = Policy::permissive();
-    let sources = host_programs(seed);
     let mut schedule = Sequence(seed);
     let mut report = String::from("seed\tstrict\tsource\tprefix_jobs\tcalls\tjob_calls\ttrace\n");
     for strict in [false, true] {
@@ -777,7 +788,7 @@ fn seeded_restores() {
             strict,
             ..CompileOptions::default()
         };
-        for source in &sources {
+        for source in sources {
             let input = source.clone();
             let compiled = run(compile(&Local, &input, options, &trusted)).unwrap();
             drop(input);
@@ -808,7 +819,7 @@ fn seeded_restores() {
             host.events.borrow_mut().push(outcome);
             drop(program);
             let mut prefix = 0;
-            for _ in 0..schedule.draw() % 3 {
+            for _ in 0..schedule.draw() % prefix_count {
                 if !host.drive(realm.run_next_job()).unwrap() {
                     break;
                 }
@@ -826,7 +837,7 @@ fn seeded_restores() {
         }
     }
     if let Some(directory) = env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
-        fs::write(PathBuf::from(directory).join("restores.tsv"), report).unwrap();
+        fs::write(PathBuf::from(directory).join(filename), report).unwrap();
     }
 }
 
