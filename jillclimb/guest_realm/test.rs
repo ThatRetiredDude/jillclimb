@@ -209,3 +209,108 @@ fn crossed_throws_and_host_calls() {
     assert_eq!(realm.error_kind(thrown).unwrap(), Some(ErrorKind::Type));
     check(&realm, "globalThis !== g && r.global === g");
 }
+
+/// A Proxy forwards in the current execution context. All thirteen Reflect
+/// methods report invalid traps and revocation in the calling intrinsic's
+/// realm while preserving an exception from a trap getter.
+#[test]
+fn proxy_errors_in_the_calling_realm() {
+    let host = Services::default();
+    host.children.set(true);
+    let realm = fresh(&host, &Policy::default());
+    check(
+        &realm,
+        r"
+        let g = child().global;
+        function operations(realm) {
+            const R = realm.Reflect;
+            const cases = [
+                ['apply', [null, []]], ['construct', [[]]], ['get', ['name']],
+                ['set', ['x', 17]], ['has', ['x']], ['deleteProperty', ['x']],
+                ['defineProperty', ['x', {value: 17}]], ['getOwnPropertyDescriptor', ['name']],
+                ['getPrototypeOf', []], ['setPrototypeOf', [null]], ['isExtensible', []],
+                ['preventExtensions', []], ['ownKeys', []]
+            ];
+            for (const [key, args] of cases) {
+                let hits = 0, handler = {};
+                Object.defineProperty(handler, key, {get() {
+                    hits++;
+                    if (hits === 1) return R[key];
+                    if (hits === 2) throw g;
+                    return true;
+                }});
+                const pair = g.Proxy.revocable(function(){}, handler);
+                const invoke = () => R[key](pair.proxy, ...args);
+                const caught = () => { try { invoke() } catch (e) { return e } };
+                invoke();
+                if (caught() !== g || !(caught() instanceof realm.TypeError)) return false;
+                pair.revoke();
+                if (!(caught() instanceof realm.TypeError) || hits !== 3) return false;
+            }
+            return true;
+        }
+        g.TypeError !== TypeError && operations(globalThis) && operations(g)
+        ",
+    );
+}
+
+/// Proxy trap arguments and Reflect results use the active realm's
+/// intrinsics, even when the handler and target come from another realm.
+#[test]
+fn proxy_container_prototypes() {
+    let host = Services::default();
+    host.children.set(true);
+    let realm = fresh(&host, &Policy::default());
+    check(
+        &realm,
+        r"
+        let g = child().global, descriptor;
+        const handler = {
+            apply(t, v, args) { return args },
+            construct(t, args) { return args },
+            defineProperty(t, k, d) {
+                descriptor = d;
+                return Reflect.defineProperty(t, k, d)
+            }
+        };
+        const pair = g.Proxy.revocable(function(){}, handler), p = pair.proxy;
+        const proto = Object.getPrototypeOf;
+        function verify(realm) {
+            const R = realm.Reflect, array = realm.Array.prototype, object = realm.Object.prototype;
+            const args = R.apply(p, null, [17]), ctorArgs = R.construct(p, [18]);
+            const key = realm.Symbol();
+            R.defineProperty(p, key, {value: 19});
+            const read = R.getOwnPropertyDescriptor(p, key), keys = R.ownKeys(p);
+            return proto(args) === array && args[0] === 17 &&
+                proto(ctorArgs) === array && ctorArgs[0] === 18 &&
+                proto(descriptor) === object && descriptor.value === 19 &&
+                proto(read) === object && read !== descriptor && read.value === 19 &&
+                proto(keys) === array && keys[keys.length - 1] === key;
+        }
+        g.Array !== Array && g.Object !== Object && proto(pair) === g.Object.prototype &&
+        proto(pair.revoke) === g.Function.prototype && verify(g) && verify(globalThis)
+        ",
+    );
+}
+
+/// Prototype fallback follows the bound target through a Proxy. Child
+/// realms have distinct constructors and share brands and registered symbols.
+#[test]
+fn wrapped_constructor_realm_and_brands() {
+    let host = Services::default();
+    host.children.set(true);
+    let realm = fresh(&host, &Policy::default());
+    check(
+        &realm,
+        r"
+        let g = child().global;
+        const target = new Proxy(g.Boolean.bind(null), {get() { return null }});
+        const box = Reflect.construct(Boolean, [17], target), key = Symbol.for('shared');
+        Object.getPrototypeOf(box) === g.Boolean.prototype && g.Boolean !== Boolean &&
+        Boolean.prototype.valueOf.call(box) && g.Boolean.prototype.valueOf.call(new Boolean(1)) &&
+        g.Symbol !== Symbol && g.Symbol('shared') !== key && g.Symbol.for('shared') === key &&
+        g.Symbol.keyFor(key) === 'shared' && typeof key === 'symbol' &&
+        typeof Symbol.toPrimitive === 'symbol' && g.Symbol.toPrimitive === Symbol.toPrimitive
+        ",
+    );
+}
