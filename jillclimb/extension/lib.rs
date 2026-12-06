@@ -4,18 +4,20 @@
 
 use core::future::{Future, ready};
 
+use bigint_store::{BigIntHost, BigInts};
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use policy::{Budget, Capability, Fault, Resource};
 use property::{Descriptor, Kind};
-use value::{ObjectId, PropertyKey, StringId, Value};
+use value::{BigIntId, ObjectId, PropertyKey, StringId, Value};
 
+pub use bigint::BigInt;
 pub use object_kind::ExtensionId;
 
 /// Async services are disabled until explicitly implemented by the host
 /// and installed by the embedder. A host error bypasses guest handlers.
-pub trait ExtensionHost: HeapHost {
+pub trait ExtensionHost: HeapHost + BigIntHost {
     /// Return `None` to deny the request, even if the service was installed.
     fn extension(
         &self,
@@ -42,13 +44,14 @@ pub enum HostBinding {
 
 /// Read-only access during a host call. Retained handles are valid only
 /// in the originating realm. The host must bound its own external work.
-pub struct HostCall<'a, H: HeapHost> {
+pub struct HostCall<'a, H: ExtensionHost> {
     heap: &'a Heap<H>,
+    integers: &'a BigInts<H>,
     receiver: Value,
     args: &'a [Value],
 }
 
-impl<H: HeapHost> HostCall<'_, H> {
+impl<H: ExtensionHost> HostCall<'_, H> {
     pub const fn receiver(&self) -> Value {
         self.receiver
     }
@@ -60,6 +63,12 @@ impl<H: HeapHost> HostCall<'_, H> {
     /// Read exact UTF-16 units, including any unpaired surrogate.
     pub fn string(&self, id: StringId) -> Result<&[u16], Fault<H::Error>> {
         self.heap.string(id)
+    }
+
+    /// Borrow the sign and little-endian magnitude of an integer. Zero
+    /// has an empty magnitude. The view cannot outlive this host call.
+    pub fn bigint(&self, id: BigIntId) -> Result<BigInt<'_>, Fault<H::Error>> {
+        self.integers.get(id)
     }
 }
 
@@ -173,6 +182,7 @@ pub async fn invoke<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
+    integers: &BigInts<H>,
     service: Option<ExtensionId>,
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
@@ -184,16 +194,21 @@ where
         return Ok(BuiltinStep::Error(ErrorKind::Type));
     }
     let service = service.ok_or(Fault::MissingCapability(Capability::Extension))?;
+    let check_value = |value| {
+        if let Value::BigInt(id) = value {
+            integers.get(id)?;
+            Ok(())
+        } else {
+            heap.check_value(value)
+        }
+    };
     for value in core::iter::once(call.receiver).chain(call.args.iter().copied()) {
         budget.charge(host, Resource::Fuel, 1)?;
-        // TODO(anp) allow BigInt once the VM validates its separate store.
-        if matches!(value, Value::BigInt(_)) {
-            return Err(Fault::Unsupported);
-        }
-        heap.check_value(value)?;
+        check_value(value)?;
     }
     let view = HostCall {
         heap,
+        integers,
         receiver: call.receiver,
         args: call.args,
     };
@@ -202,10 +217,7 @@ where
         .await?
         .ok_or(Fault::MissingCapability(Capability::Extension))?;
     let (HostResult::Return(value) | HostResult::Throw(value)) = result;
-    heap.check_value(value)?;
-    if matches!(value, Value::BigInt(_)) {
-        return Err(Fault::InvalidState);
-    }
+    check_value(value)?;
     budget.check(host)?;
     Ok(match result {
         HostResult::Return(value) => BuiltinStep::Return(value),

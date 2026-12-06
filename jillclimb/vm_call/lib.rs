@@ -413,6 +413,7 @@ where
                 host,
                 view.budget,
                 self.heap,
+                self.integers,
                 service,
                 call
             ))

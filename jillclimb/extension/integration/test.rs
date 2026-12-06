@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
 use jillclimb::{
-    Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
+    BigIntId, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, Policy, Realm, Value, compile,
 };
 
@@ -63,6 +63,16 @@ impl ExtensionHost for Services {
                 n + f64::from(self.offset),
             ))),
             (2, _) => Some(HostResult::Throw(value)),
+            (3, Value::BigInt(id)) => {
+                let n = call.bigint(id).unwrap();
+                match n.limbs() {
+                    [] => assert!(!n.negative()),
+                    [1, 0, 1] => assert!(n.negative()),
+                    other => panic!("unexpected magnitude {other:?}"),
+                }
+                Some(HostResult::Return(value))
+            }
+            (4, _) => Some(HostResult::Return(Value::BigInt(BigIntId::new(u32::MAX)))),
             _ => None,
         })
     }
@@ -203,5 +213,44 @@ fn suspended_call_excludes_reentry() {
                 )),
             }
         }
+    }
+}
+
+/// Callbacks borrow exact `BigInt` values and may return or throw them.
+/// A missing result handle is a host fault outside guest catch blocks.
+#[test]
+fn integer_callbacks() {
+    let code = |text| {
+        run(compile(
+            &Local,
+            text,
+            CompileOptions::default(),
+            &Policy::default(),
+        ))
+        .unwrap()
+    };
+    let echo = code("let n= -18446744073709551617n; read(0n) === 0n && read(n) === n");
+    let caught = code("try { read(n) } catch (e) { e === n }");
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let realm = Realm::new(&host, &policy);
+        let method = HostBinding::Function {
+            arity: 1,
+            service: ExtensionId::new(3),
+        };
+        let id = run(realm.install(None, "read", method)).unwrap();
+        assert_eq!(run(realm.execute(&echo)).unwrap(), Value::Boolean(true));
+        realm.bind_function(id, Some(ExtensionId::new(2))).unwrap();
+        assert_eq!(run(realm.execute(&caught)).unwrap(), Value::Boolean(true));
+        realm.bind_function(id, Some(ExtensionId::new(4))).unwrap();
+        assert!(matches!(
+            run(realm.execute(&caught)),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        assert_eq!(host.requests.get(), 4);
+        assert!(matches!(
+            realm.bind_function(id, None),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
     }
 }

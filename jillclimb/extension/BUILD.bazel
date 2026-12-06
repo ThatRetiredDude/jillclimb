@@ -5,6 +5,8 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/bigint",
+        "//jillclimb/bigint_store",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
@@ -20,6 +22,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":extension",
+        "//jillclimb/bigint_store",
         "//jillclimb/bootstrap",
         "//jillclimb/call",
         "//jillclimb/heap",

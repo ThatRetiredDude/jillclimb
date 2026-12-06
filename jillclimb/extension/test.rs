@@ -8,6 +8,7 @@ use std::future::{Future, pending};
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
+use bigint_store::{BigIntHost, BigInts};
 use bootstrap::initialize;
 use call::{BuiltinStep, Call, ErrorKind};
 use extension::{
@@ -45,6 +46,14 @@ impl HeapHost for Services {
 
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
         Local.string_units(count).await
+    }
+}
+
+impl BigIntHost for Services {
+    type BigIntBuffer = Vec<u32>;
+
+    async fn bigint_buffer(&self, count: usize) -> Result<Self::BigIntBuffer, Self::Error> {
+        Local.bigint_buffer(count).await
     }
 }
 
@@ -188,6 +197,7 @@ fn installation_and_binding() {
 /// capability denial bypass guest exception handling.
 #[test]
 fn explicit_completions() {
+    let integers = BigInts::new();
     let host = Services::default();
     let mut budget = Budget::new(&Policy::permissive());
     let mut heap = ready(initialize(&host, &mut budget)).unwrap();
@@ -208,6 +218,7 @@ fn explicit_completions() {
             &host,
             &mut budget,
             &heap,
+            &integers,
             Some(ExtensionId::new(1)),
             construct
         ))
@@ -215,7 +226,7 @@ fn explicit_completions() {
         BuiltinStep::Error(ErrorKind::Type)
     );
     assert!(matches!(
-        ready(invoke(&host, &mut budget, &heap, None, call)),
+        ready(invoke(&host, &mut budget, &heap, &integers, None, call)),
         Err(Fault::MissingCapability(Capability::Extension))
     ));
     assert_eq!(host.calls.get(), 0);
@@ -224,6 +235,7 @@ fn explicit_completions() {
             &host,
             &mut budget,
             &heap,
+            &integers,
             Some(ExtensionId::new(i)),
             call,
         ))
@@ -246,6 +258,7 @@ fn explicit_completions() {
 /// call releases its reservation even with optional limits disabled.
 #[test]
 fn suspension_and_quota() {
+    let integers = BigInts::new();
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let mut budget = Budget::new(&policy);
@@ -260,13 +273,13 @@ fn suspension_and_quota() {
         };
         let service = Some(ExtensionId::new(6));
         assert!(matches!(
-            ready(invoke(&host, &mut blocked, &heap, service, call)),
+            ready(invoke(&host, &mut blocked, &heap, &integers, service, call)),
             Err(Fault::Exhausted(Resource::HostOperations))
         ));
         assert_eq!(host.calls.get(), 0);
         {
             let mut cx = Context::from_waker(Waker::noop());
-            let mut future = pin!(invoke(&host, &mut budget, &heap, service, call));
+            let mut future = pin!(invoke(&host, &mut budget, &heap, &integers, service, call));
             assert!(future.as_mut().poll(&mut cx).is_pending());
             host.cancel.set(true);
             assert!(matches!(
@@ -282,11 +295,18 @@ fn suspension_and_quota() {
 /// Invalid arguments and receivers cannot reach a host callback.
 #[test]
 fn validate_before_effects() {
+    let integers = BigInts::new();
     let host = Services::default();
     let mut budget = Budget::new(&Policy::permissive());
     let heap = ready(initialize(&host, &mut budget)).unwrap();
     let invalid = Value::Object(ObjectId::new(u32::MAX));
-    for (receiver, arg) in [(Value::Null, invalid), (invalid, Value::Null)] {
+    let missing = Value::BigInt(BigIntId::new(1));
+    for (receiver, arg) in [
+        (Value::Null, invalid),
+        (invalid, Value::Null),
+        (Value::Null, missing),
+        (missing, Value::Null),
+    ] {
         let call = Call {
             receiver,
             args: &[arg],
@@ -296,6 +316,7 @@ fn validate_before_effects() {
             &host,
             &mut budget,
             &heap,
+            &integers,
             Some(ExtensionId::new(2)),
             call,
         ))
@@ -309,6 +330,7 @@ fn validate_before_effects() {
 /// Each restored identity needs an explicit grant from the new host.
 #[test]
 fn snapshot_omits_authority() {
+    let integers = BigInts::new();
     let old = Services::default();
     let limits = Policy::default();
     let mut budget = Budget::new(&limits);
@@ -377,7 +399,14 @@ fn snapshot_omits_authority() {
     };
     assert_eq!(unbound, None);
     assert!(matches!(
-        ready(invoke(&host, &mut resumed, &restored, unbound, call)),
+        ready(invoke(
+            &host,
+            &mut resumed,
+            &restored,
+            &integers,
+            unbound,
+            call
+        )),
         Err(Fault::MissingCapability(Capability::Extension))
     ));
     assert_eq!(host.calls.get(), 0);
@@ -393,7 +422,15 @@ fn snapshot_omits_authority() {
         panic!("lost alias")
     };
     assert_eq!(
-        ready(invoke(&host, &mut resumed, &restored, grant, call)).unwrap(),
+        ready(invoke(
+            &host,
+            &mut resumed,
+            &restored,
+            &integers,
+            grant,
+            call
+        ))
+        .unwrap(),
         BuiltinStep::Throw(Value::Null)
     );
     assert_eq!(host.calls.get(), 1);

@@ -97,7 +97,11 @@
   belong to the executing runtime and must never appear in bytecode or
   snapshot payloads. Restore host functions unbound. Bind or revoke them
   by trusted object identity so all aliases reflect the same authority.
-  Validate callback results and keep host failures outside guest handlers.
+  Keep authorized identities outside the guest snapshot. A restored object
+  may have new aliases anywhere in the realm. Regrant a service only if the
+  entire restored realm may use it. Check callback inputs and outputs in
+  the originating heap and integer store. A handle's numeric index alone
+  cannot prove its provenance. Keep host failures outside guest handlers.
 - Make every resource quota configurable. Use finite defaults and offer a
   permissive preset that disables all optional quotas. Each limit has explicit
   units and scope. Zero is a real limit and unlimited is a separate choice.
