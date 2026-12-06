@@ -379,3 +379,55 @@ fn staged_width() {
         }
     }
 }
+
+/// Primitive typed writes keep only the residue modulo 2⁶⁴. Even a
+/// very long string requires no host storage or intermediate identity.
+#[test]
+fn typed_bits() {
+    let mut realm = Realm::new();
+    let negative = realm.integer(Value::Number(-2.0));
+    let long = realm.text(&format!("0x1{}ff", "0".repeat(4096)));
+    let negative_text = realm.text("-18446744073709551617");
+    let invalid = realm.text("z0000000000000000000000000000000000000000");
+    let memory = realm.budget.used(Resource::MemoryBytes);
+    realm.host.delay.set(1);
+    for (primitive, expected) in [
+        (Value::Boolean(false), Ok(0)),
+        (Value::Boolean(true), Ok(1)),
+        (negative, Ok(u64::MAX - 1)),
+        (long, Ok(255)),
+        (negative_text, Ok(u64::MAX)),
+        (invalid, Err(ErrorKind::Syntax)),
+        (Value::Number(2.0), Err(ErrorKind::Type)),
+        (Value::Undefined, Err(ErrorKind::Type)),
+        (Value::Null, Err(ErrorKind::Type)),
+    ] {
+        assert_eq!(
+            bigint_builtin::to_biguint64(
+                &realm.host,
+                &mut realm.budget,
+                &realm.heap,
+                &realm.integers,
+                primitive
+            ),
+            Ok(expected)
+        );
+    }
+    assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
+    assert_eq!(realm.host.delay.get(), 1);
+    assert!(!realm.integers.contains(BigIntId::new(2)));
+
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, policy::Limit::Finite(10));
+    let mut limited = Budget::new(&policy);
+    assert_eq!(
+        bigint_builtin::to_biguint64(
+            &realm.host,
+            &mut limited,
+            &realm.heap,
+            &realm.integers,
+            long
+        ),
+        Err(Fault::Exhausted(Resource::Fuel))
+    );
+}

@@ -103,6 +103,40 @@ where
     Ok(BuiltinStep::Return(value))
 }
 
+/// Primitive `ToBigUint64`. Signed views use the same 64 bits. The
+/// caller must perform any object conversion with number hint first.
+pub fn to_biguint64<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    integers: &BigInts<H>,
+    primitive: Value,
+) -> Result<Result<u64, ErrorKind>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let bits = match primitive {
+        Value::Undefined | Value::Null | Value::Number(_) | Value::Symbol(_) => {
+            return Ok(Err(ErrorKind::Type));
+        }
+        Value::Boolean(value) => u64::from(value),
+        Value::BigInt(id) => integers.bits64(id)?,
+        Value::String(id) => {
+            match bigint_convert::parse_u64(heap.string(id)?, &mut || {
+                budget.charge(host, Resource::Fuel, 1)
+            }) {
+                Ok(bits) => bits,
+                Err(bigint::Error::InvalidSyntax) => return Ok(Err(ErrorKind::Syntax)),
+                Err(bigint::Error::Interrupted(cause)) => return Err(cause),
+                Err(_) => return Err(Fault::InvalidState),
+            }
+        }
+        Value::Object(_) => return Err(Fault::Unsupported),
+    };
+    Ok(Ok(bits))
+}
+
 /// The primitive part of `ToBigInt` for integer widths and typed storage.
 /// Only the explicit `BigInt` function accepts a Number.
 pub async fn to_bigint<H>(

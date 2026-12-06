@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use bigint::{BigInt, Error};
 use bigint_convert::{
     compare_number, encode_literal, format, format_capacity, from_number, literal, number_capacity,
-    parse, parse_capacity, to_number,
+    parse, parse_capacity, parse_u64, to_number,
 };
 
 fn unlimited() -> impl FnMut() -> Result<(), Infallible> {
@@ -226,6 +226,14 @@ fn string_grammar() {
         let mut work = vec![u32::MAX; parse_capacity(input.len())];
         let value = parse(&utf16(input), &mut work, &mut unlimited()).unwrap();
         assert_eq!(display(value, 10), expected);
+        let mut low = 0_u64;
+        for &word in value.limbs().iter().take(2).rev() {
+            low = (low << 32) | u64::from(word);
+        }
+        if value.negative() {
+            low = low.wrapping_neg();
+        }
+        assert_eq!(parse_u64(&utf16(input), &mut unlimited()), Ok(low));
     }
     for input in [
         "-",
@@ -254,6 +262,10 @@ fn string_grammar() {
         "٢",
         "1\0",
     ] {
+        assert_eq!(
+            parse_u64(&utf16(input), &mut unlimited()),
+            Err(Error::InvalidSyntax)
+        );
         assert_eq!(
             parse(&utf16(input), &mut [0; 4], &mut unlimited()).unwrap_err(),
             Error::InvalidSyntax,

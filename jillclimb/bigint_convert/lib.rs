@@ -59,6 +59,54 @@ impl Integral {
     }
 }
 
+/// Sign and radix of a nonempty string integer. Only decimal digits
+/// are permitted after a sign. Whitespace-only strings represent zero.
+struct StringDigits<'a> {
+    negative: bool,
+    radix: u32,
+    body: &'a [u16],
+}
+
+impl<'a> StringDigits<'a> {
+    fn new<E>(
+        mut input: &'a [u16],
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<Self>, Error<E>> {
+        tick().map_err(Error::Interrupted)?;
+        while let Some((&unit, rest)) = input.split_first() {
+            if !space(unit) {
+                break;
+            }
+            tick().map_err(Error::Interrupted)?;
+            input = rest;
+        }
+        while let Some((&unit, rest)) = input.split_last() {
+            if !space(unit) {
+                break;
+            }
+            tick().map_err(Error::Interrupted)?;
+            input = rest;
+        }
+        let Some((&first, rest)) = input.split_first() else {
+            return Ok(None);
+        };
+        let negative = first == u16::from(b'-');
+        let (radix, body) = if negative || first == u16::from(b'+') {
+            (10, rest)
+        } else {
+            unprefixed(input)
+        };
+        if body.is_empty() {
+            return Err(Error::InvalidSyntax);
+        }
+        Ok(Some(Self {
+            negative,
+            radix,
+            body,
+        }))
+    }
+}
+
 /// Accumulate digits in the caller's native magnitude or bytecode pool.
 trait Limb: Copy {
     fn read(self) -> u32;
@@ -201,36 +249,50 @@ pub const fn parse_capacity(input_len: usize) -> usize {
 /// `StringToBigInt` on UTF-16. `InvalidSyntax` means unordered for
 /// relations, unequal for loose equality, and `SyntaxError` in `ToBigInt`.
 pub fn parse<'a, E>(
-    mut input: &[u16],
+    input: &[u16],
     output: &'a mut [u32],
     tick: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<BigInt<'a>, Error<E>> {
-    tick().map_err(Error::Interrupted)?;
-    while let Some((&unit, rest)) = input.split_first() {
-        if !space(unit) {
-            break;
-        }
-        tick().map_err(Error::Interrupted)?;
-        input = rest;
-    }
-    while let Some((&unit, rest)) = input.split_last() {
-        if !space(unit) {
-            break;
-        }
-        tick().map_err(Error::Interrupted)?;
-        input = rest;
-    }
-    let Some((&first, rest)) = input.split_first() else {
+    let Some(StringDigits {
+        negative,
+        radix,
+        body,
+    }) = StringDigits::new(input, tick)?
+    else {
         return Ok(BigInt::ZERO);
-    };
-    let negative = first == u16::from(b'-');
-    let (radix, body) = if negative || first == u16::from(b'+') {
-        (10, rest)
-    } else {
-        unprefixed(input)
     };
     let len = digits(body, radix, false, output, tick)?;
     BigInt::finish(negative, output.get(..len).ok_or(Error::Capacity)?, tick)
+}
+
+/// `StringToBigInt` followed by reduction modulo 2⁶⁴, without storage.
+/// Reduction commutes with each radix multiply and addition. Scan even
+/// digits that cannot affect the low bits so invalid text still rejects.
+pub fn parse_u64<E>(
+    input: &[u16],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<u64, Error<E>> {
+    let Some(StringDigits {
+        negative,
+        radix,
+        body,
+    }) = StringDigits::new(input, tick)?
+    else {
+        return Ok(0);
+    };
+    let mut result = 0_u64;
+    for &unit in body {
+        tick().map_err(Error::Interrupted)?;
+        let next = digit(unit, radix).ok_or(Error::InvalidSyntax)?;
+        result = result
+            .wrapping_mul(u64::from(radix))
+            .wrapping_add(u64::from(next));
+    }
+    Ok(if negative {
+        result.wrapping_neg()
+    } else {
+        result
+    })
 }
 
 /// Convert a complete numeric token, including its trailing `n`. The sign
@@ -304,6 +366,11 @@ where
     (10, input)
 }
 
+// Input radix comes only from the prefix or decimal production.
+fn digit(unit: u16, radix: u32) -> Option<u32> {
+    char::from_u32(u32::from(unit))?.to_digit(radix)
+}
+
 fn digits<T, W, E>(
     input: &[T],
     radix: u32,
@@ -319,14 +386,13 @@ where
     let mut needs_digit = true;
     for &unit in input {
         tick().map_err(Error::Interrupted)?;
-        let c = char::from_u32(u32::from(unit.into())).ok_or(Error::InvalidSyntax)?;
-        if c == '_' && separators && !needs_digit {
+        let unit = unit.into();
+        if unit == u16::from(b'_') && separators && !needs_digit {
             needs_digit = true;
             continue;
         }
         needs_digit = false;
-        // Input radix comes only from the prefix or decimal production.
-        let mut carry = c.to_digit(radix).ok_or(Error::InvalidSyntax)?;
+        let mut carry = digit(unit, radix).ok_or(Error::InvalidSyntax)?;
         let (words, spare) = output.split_at_mut_checked(len).ok_or(Error::Capacity)?;
         for word in words {
             tick().map_err(Error::Interrupted)?;
