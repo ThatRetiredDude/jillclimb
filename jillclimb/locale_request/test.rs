@@ -1,0 +1,360 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use call::{BuiltinStep, CallStep, ErrorKind};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
+use locale_request::{Goal, ListResume, ListStep, Step};
+use policy::{Budget, Fault, Limit, Policy, Resource};
+use property::{Change, Descriptor, Partial};
+use value::{BigIntId, ObjectId, PropertyKey, StringId, Value};
+
+struct Realm {
+    heap: Heap<Local>,
+    budget: Budget,
+    hook: ObjectId,
+}
+
+impl Realm {
+    fn new(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
+        let mut heap = Heap::new();
+        let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 64;
+        ready(heap.reserve(&Local, &mut budget, slots, 256)).unwrap();
+        heap.initialize_roots(&Local, &mut budget).unwrap();
+        let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
+        heap.install_symbol(WellKnownSymbol::ToPrimitive, symbol)
+            .unwrap();
+        let hook = heap
+            .create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::Builtin(Builtin::String(StringMethod::Constructor)),
+                None,
+            )
+            .unwrap();
+        Self { heap, budget, hook }
+    }
+
+    fn text(&mut self, tag: &str) -> StringId {
+        self.heap.intern_str(&Local, &mut self.budget, tag).unwrap()
+    }
+
+    fn object(&mut self, kind: ObjectKind) -> ObjectId {
+        self.heap
+            .create_object(&Local, &mut self.budget, kind, None)
+            .unwrap()
+    }
+
+    fn property(&mut self, object: ObjectId, name: &str, value: Option<Value>) {
+        let key = PropertyKey::String(self.text(name));
+        let desc = if let Some(value) = value {
+            Descriptor::data(value).into()
+        } else {
+            Partial {
+                change: Change::Accessor {
+                    get: Some(Some(self.hook)),
+                    set: None,
+                },
+                ..Partial::default()
+            }
+        };
+        assert!(
+            self.heap
+                .define(&Local, &mut self.budget, object, key, desc)
+                .unwrap()
+        );
+    }
+
+    fn convertible(&mut self) -> Value {
+        let object = self.object(ObjectKind::Ordinary);
+        let symbol = self.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap();
+        let slot = Descriptor::data(Value::Object(self.hook)).into();
+        assert!(
+            self.heap
+                .define(
+                    &Local,
+                    &mut self.budget,
+                    object,
+                    PropertyKey::Symbol(symbol),
+                    slot
+                )
+                .unwrap()
+        );
+        Value::Object(object)
+    }
+
+    fn begin(&mut self, locales: Value, goal: Goal) -> Step {
+        ready(locale_request::begin(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            locales,
+            goal,
+        ))
+        .unwrap()
+    }
+
+    fn resume(&mut self, step: Step, result: Result<Value, Value>) -> Step {
+        let Step::Invoke(CallStep::Call { callee, resume, .. }) = step else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, self.hook);
+        ready(locale_request::resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            resume,
+            result,
+        ))
+        .unwrap()
+    }
+
+    fn reply(&mut self, state: ListResume, value: Value) -> ListStep {
+        ready(locale_request::reply(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            state,
+            Ok(value),
+        ))
+        .unwrap()
+    }
+
+    fn call(&self, step: ListStep, hint: &str) -> (Value, ListResume) {
+        let ListStep::Invoke(CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        }) = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, self.hook);
+        if hint.is_empty() {
+            assert!(args.as_ref().is_empty());
+        } else {
+            let [Value::String(id)] = args.as_ref() else {
+                panic!()
+            };
+            assert_eq!(
+                self.heap.string(*id).unwrap(),
+                hint.encode_utf16().collect::<Vec<_>>()
+            );
+        }
+        (receiver, resume)
+    }
+}
+
+fn selected(step: Step) -> Option<StringId> {
+    let Step::Ready(tag) = step else {
+        panic!("{step:?}")
+    };
+    tag
+}
+
+fn abrupt(step: Step) -> BuiltinStep {
+    let Step::Invoke(CallStep::Complete(error)) = step else {
+        panic!("{step:?}")
+    };
+    error
+}
+
+/// A locale internal slot bypasses ordinary conversion. English matching
+/// considers aliases, and every goal still rejects a later invalid tag.
+#[test]
+fn selection_and_validation() {
+    let mut r = Realm::new(&Policy::default());
+    let french = r.text("fr");
+    let locale = r.object(ObjectKind::Locale(french));
+    r.property(locale, "toString", None);
+    assert_eq!(
+        selected(r.begin(Value::Object(locale), Goal::First)),
+        Some(french)
+    );
+    assert_eq!(selected(r.begin(Value::Undefined, Goal::First)), None);
+    let english = r.text("ENG-u-nu-latn");
+    let list = r.object(ObjectKind::Ordinary);
+    r.property(list, "length", Some(Value::Number(5.0)));
+    r.property(list, "1", Some(Value::Object(locale)));
+    r.property(list, "2", Some(Value::String(english)));
+    let locales = Value::Object(list);
+    assert_eq!(selected(r.begin(locales, Goal::First)), Some(french));
+    assert_eq!(selected(r.begin(locales, Goal::English)), Some(english));
+    assert_eq!(selected(r.begin(locales, Goal::Validate)), None);
+    let invalid = r.text("en-US-US");
+    for (value, err) in [
+        (Value::String(invalid), ErrorKind::Range),
+        (Value::Undefined, ErrorKind::Type),
+    ] {
+        r.property(list, "4", Some(value));
+        let slots = r.heap.slot_count().unwrap();
+        for goal in [Goal::First, Goal::English, Goal::Validate] {
+            assert_eq!(abrupt(r.begin(locales, goal)), BuiltinStep::Error(err));
+            assert_eq!(r.heap.slot_count().unwrap(), slots);
+        }
+    }
+}
+
+/// Boxed receivers persist across getters. The captured length stays
+/// fixed while later indexed properties are observed when reached.
+#[test]
+fn resumable_candidate_stream() {
+    let mut r = Realm::new(&Policy::default());
+    let proto = r.object(ObjectKind::Ordinary);
+    r.heap
+        .install_intrinsic(Intrinsic::NumberPrototype, proto)
+        .unwrap();
+    r.property(proto, "length", None);
+    r.property(proto, "2", None);
+    let value = r.convertible();
+    let english = Value::String(r.text("eng"));
+    let turkish = Value::String(r.text("tur"));
+    let step = ready(locale_request::list(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        Value::Number(7.0),
+    ))
+    .unwrap();
+    let (receiver, pending) = r.call(step, "");
+    let Value::Object(wrapper) = receiver else {
+        panic!()
+    };
+    let step = r.reply(pending, value);
+    let (subject, pending) = r.call(step, "number");
+    assert_eq!(subject, value);
+    let ListStep::Length { length: 3, cursor } = r.reply(pending, Value::Number(3.8)) else {
+        panic!()
+    };
+    r.property(wrapper, "1", Some(english));
+    r.property(wrapper, "length", Some(Value::Number(0.0)));
+    let ListStep::Item {
+        tag,
+        language,
+        cursor,
+    } = ready(locale_request::next(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        cursor,
+    ))
+    .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(tag, english);
+    assert_eq!(&language, b"en\0\0\0\0\0\0");
+    let step = ready(locale_request::next(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        cursor,
+    ))
+    .unwrap();
+    let (subject, pending) = r.call(step, "");
+    assert_eq!(subject, receiver);
+    let step = r.reply(pending, value);
+    let (subject, pending) = r.call(step, "string");
+    assert_eq!(subject, value);
+    let ListStep::Item {
+        tag,
+        language,
+        cursor,
+    } = r.reply(pending, turkish)
+    else {
+        panic!()
+    };
+    assert_eq!(tag, turkish);
+    assert_eq!(&language, b"tr\0\0\0\0\0\0");
+    assert!(matches!(
+        ready(locale_request::next(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            cursor
+        ))
+        .unwrap(),
+        ListStep::End
+    ));
+}
+
+/// Bare primitive elements and primitives produced by object conversion
+/// have distinct error rules. A failed list cannot publish its first tag.
+#[test]
+fn element_types_and_abrupt_conversion() {
+    let mut r = Realm::new(&Policy::default());
+    let array = r.object(ObjectKind::Ordinary);
+    r.property(array, "length", Some(Value::Number(1.0)));
+    let list = Value::Object(array);
+    let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let nan = Value::Number(f64::NAN);
+    for v in [
+        Value::Null,
+        nan,
+        Value::Undefined,
+        symbol,
+        Value::Boolean(false),
+    ] {
+        r.property(array, "0", Some(v));
+        assert_eq!(
+            abrupt(r.begin(list, Goal::First)),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+    }
+    let object = r.convertible();
+    r.property(array, "0", Some(object));
+    for (v, error) in [
+        (
+            Ok(Value::BigInt(BigIntId::new(0))),
+            BuiltinStep::Error(ErrorKind::Range),
+        ),
+        (Ok(symbol), BuiltinStep::Error(ErrorKind::Type)),
+        (
+            Ok(Value::Boolean(true)),
+            BuiltinStep::Error(ErrorKind::Range),
+        ),
+        (Err(object), BuiltinStep::Throw(object)),
+    ] {
+        let step = r.begin(list, Goal::First);
+        assert_eq!(abrupt(r.resume(step, v)), error);
+    }
+    r.property(array, "1", Some(Value::Undefined));
+    r.property(array, "length", Some(Value::Number(2.0)));
+    let step = r.begin(list, Goal::First);
+    let slots = r.heap.slot_count().unwrap();
+    assert_eq!(
+        abrupt(r.resume(step, Ok(nan))),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    assert_eq!(r.heap.slot_count().unwrap(), slots);
+    r.property(array, "length", Some(Value::Number(1.0)));
+    let step = r.begin(list, Goal::First);
+    let id = selected(r.resume(step, Ok(nan))).unwrap();
+    assert_eq!(r.heap.string(id).unwrap(), &b"NaN".map(u16::from));
+}
+
+/// Traversing holes consumes fuel after resumption even when all other
+/// optional quotas are disabled.
+#[test]
+fn sparse_length_is_metered() {
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(8192));
+    let mut r = Realm::new(&policy);
+    let object = r.object(ObjectKind::Ordinary);
+    r.property(object, "length", None);
+    let Step::Invoke(CallStep::Call { resume, .. }) = r.begin(Value::Object(object), Goal::English)
+    else {
+        panic!()
+    };
+    let outcome = ready(locale_request::resume(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        resume,
+        Ok(Value::Number(f64::INFINITY)),
+    ));
+    assert!(matches!(outcome, Err(Fault::Exhausted(Resource::Fuel))));
+}
