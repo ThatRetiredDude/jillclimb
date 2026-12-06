@@ -13,10 +13,7 @@ macro_rules! choices {
             }
 
             pub fn parse(input: &[u16]) -> Option<Self> {
-                $(if input.iter().copied().eq($name.encode_utf16()) {
-                    return Some(Self::$variant);
-                })+
-                None
+                intl_choice::exact(input, &[$(Self::$variant,)+], Self::name)
             }
         }
     };

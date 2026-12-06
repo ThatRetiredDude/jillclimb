@@ -235,6 +235,45 @@ fn primary_time_zones() {
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
 
+/// Enumerated Intl options use the exact post-coercion spelling. Collation
+/// types instead undergo Unicode extension canonicalization.
+#[test]
+fn exact_option_names() {
+    let source = r"
+        function check(resolve, name) {
+            let reads = 0;
+            if (resolve({toString() { reads++; return name; }}) !== name || reads !== 1)
+                return false;
+            const invalid = [name.toUpperCase(), name.slice(1), name + '\0', name + '\ud800'];
+            for (const value of invalid) {
+                try { resolve(value); return false; }
+                catch (error) { if (!(error instanceof RangeError)) return false; }
+            }
+            const sentinel = {};
+            try { resolve({toString() { throw sentinel; }}); return false; }
+            catch (error) { return error === sentinel; }
+        }
+        check(x => Intl.Collator('en', {caseFirst: x}).resolvedOptions().caseFirst, 'upper') &&
+            check(x => Intl.DateTimeFormat('en', {month: x}).resolvedOptions().month, 'long') &&
+            check(x => new Intl.DisplayNames('en', {type: 'language', style: x})
+                .resolvedOptions().style, 'narrow') &&
+            check(x => Intl.NumberFormat('en', {notation: x})
+                .resolvedOptions().notation, 'scientific') &&
+            Intl.Collator('en', {collation: 'EoR'}).resolvedOptions().collation === 'eor';
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Prefix selection retains the canonical supported profile. All locale
 /// reads precede the option getters, including after the first match.
 #[test]

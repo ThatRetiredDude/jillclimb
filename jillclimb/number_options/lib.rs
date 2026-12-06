@@ -631,12 +631,7 @@ impl<H: HeapHost> Reader<'_, H> {
             return Ok(T::default());
         };
         let units = text.units(self.heap.strings()?)?;
-        for &choice in T::VALUES {
-            if units.iter().copied().eq(choice.name().encode_utf16()) {
-                return Ok(choice);
-            }
-        }
-        Err(ErrorKind::Range.into())
+        intl_choice::exact(units, T::VALUES, T::name).ok_or_else(|| ErrorKind::Range.into())
     }
 
     fn grouping(&self, fallback: Grouping) -> Result<Grouping, Error<H::Error>> {

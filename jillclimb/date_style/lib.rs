@@ -21,10 +21,7 @@ macro_rules! choices {
 
         impl $name {
             pub fn parse(value: &[u16]) -> Option<Self> {
-                $(if value.iter().copied().eq($text.encode_utf16()) {
-                    return Some(Self::$variant);
-                })+
-                None
+                intl_choice::exact(value, &[$(Self::$variant,)+], Self::name)
             }
 
             pub const fn name(self) -> &'static str {

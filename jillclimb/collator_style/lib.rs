@@ -10,10 +10,7 @@ macro_rules! choices {
     ($name:ident { $($tag:literal $variant:ident $text:literal;)+ }) => {
         impl $name {
             pub fn parse(units: &[u16]) -> Option<Self> {
-                $(if units.iter().copied().eq($text.encode_utf16()) {
-                    return Some(Self::$variant);
-                })+
-                None
+                intl_choice::exact(units, &[$(Self::$variant,)+], Self::name)
             }
 
             pub const fn name(self) -> &'static str {
