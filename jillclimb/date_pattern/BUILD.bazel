@@ -9,6 +9,7 @@ interpreter_library(
         "//jillclimb/date_calendar",
         "//jillclimb/date_style",
         "//jillclimb/utf16",
+        "//jillclimb/zone_label",
     ],
 )
 

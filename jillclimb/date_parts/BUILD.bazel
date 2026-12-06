@@ -1,4 +1,4 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//build:rust.bzl", "host_test", "interpreter_library")
 
 interpreter_library(
     name = "date_parts",
@@ -12,5 +12,14 @@ interpreter_library(
         "//jillclimb/intl_record",
         "//jillclimb/policy",
         "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "embedding_test",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
     ],
 )

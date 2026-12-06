@@ -18,10 +18,15 @@ use utf16::Writer;
 // most eleven fields and ten literals for a complete date/time pattern.
 // Labels are checked in date_calendar's generator. Including astral
 // digits and a signed i32 related year, fields take at most
-// 9+17+4+21+15+4+4+4+6+16+26 units.
+// 9+17+4+21+15+4+4+4+6+16 units plus a zone label.
 // Date separators, a connector and time separators take at most 8+5+5.
 const MAX_PARTS: usize = 21;
-const MAX_UNITS: usize = 144;
+const MAX_UNITS: usize = 118
+    + if zone_label::WIDTH > 26 {
+        zone_label::WIDTH
+    } else {
+        26
+    };
 
 #[derive(Clone, Copy)]
 pub struct Pattern<'a> {
@@ -127,13 +132,14 @@ impl Buffer {
         let settings = options.settings();
         self.system = settings.numbering_system;
         let fields = options.fields();
-        let (wall, offset) = match time.into() {
+        let (wall, instant) = match time.into() {
             Moment::Instant(time) => {
+                let millis = time.as_millis();
                 let offset = settings
                     .time_zone
-                    .offset_seconds(time.as_millis())
+                    .offset_seconds(millis)
                     .ok_or(fmt::Error)?;
-                (time.local_at_seconds(offset), Some(offset))
+                (time.local_at_seconds(offset), Some((millis, offset)))
             }
             Moment::Plain(wall) => (wall, None),
         };
@@ -141,9 +147,9 @@ impl Buffer {
         let date = Date::new(settings.calendar, wall.date());
         self.date(&date, fields)?;
         self.time(parts, fields, settings)?;
-        if let (Some(width), Some(offset)) = (fields.zone_name, offset) {
+        if let (Some(width), Some((millis, offset))) = (fields.zone_name, instant) {
             self.separator(" ")?;
-            self.zone(settings.time_zone, width, offset)?;
+            self.zone(settings.time_zone, width, millis, offset)?;
         }
         Ok(Pattern {
             units: self.units.get(..self.len).ok_or(fmt::Error)?,
@@ -300,7 +306,7 @@ impl Buffer {
         Ok(())
     }
 
-    fn zone(&mut self, zone: TimeZone, width: ZoneName, offset: i32) -> fmt::Result {
+    fn zone(&mut self, zone: TimeZone, width: ZoneName, millis: i64, offset: i32) -> fmt::Result {
         if zone == TimeZone::UTC {
             let label = match width {
                 ZoneName::Long => "Coordinated Universal Time",
@@ -312,8 +318,10 @@ impl Buffer {
             };
             return self.push(Part::Zone, format_args!("{label}"));
         }
-        // TODO(anp) Use localized specific and generic names when
-        // metazone data is available. The GMT fallback preserves seconds.
+        if let Some(label) = zone_label::label(zone, millis, width) {
+            return self.push(Part::Zone, format_args!("{label}"));
+        }
+        // The GMT fallback preserves historical sub-minute offsets.
         if offset == 0 {
             return self.push(Part::Zone, format_args!("GMT"));
         }
