@@ -180,6 +180,49 @@ fn declaration_scopes() {
     ));
 }
 
+/// Returning during an initializer disposes only the records already
+/// captured. Another yield in finally preserves the original return.
+#[test]
+fn suspend_during_initialization() {
+    expect(
+        "let order=0;
+         function* f(){
+             using a={ [Symbol.dispose](){ order=order*10+3; } };
+             try {
+                 using b={ [Symbol.dispose](){ order=order*10+1; } }, c=yield 4;
+             } finally {
+                 order=order*10+2;
+                 yield 5;
+             }
+         }
+         const unused=f().return(9), g=f();
+         const a=g.next(), b=g.return(7), partial=order, c=g.next();
+         unused.value===9 && !a.done && a.value===4 && !b.done && b.value===5 &&
+           partial===12 && c.done && c.value===7 ? order : 0",
+        123.0,
+    );
+}
+
+/// An injected throw closes a default initializer's iterator before
+/// disposing the surrounding resource. Both throw identities survive.
+#[test]
+fn throw_through_pattern_and_resource() {
+    expect(
+        "let order=0, a={}, b={};
+         const it={ [Symbol.iterator](){return this;}, next(){return {};},
+                    return(){order=1; throw 8;} };
+         function* f(){
+             using x={ [Symbol.dispose](){ order=order*10+2; throw b; } };
+             let [y=yield 4]=it;
+         }
+         const g=f();
+         g.next();
+         try { g.throw(a); }
+         catch(e){ e.error===b && e.suppressed===a && g.next().done ? order : 0; }",
+        12.0,
+    );
+}
+
 /// Lexical nesting uses the checked guest stacks, including on exits
 /// with a pending throw and a failing outermost disposer.
 #[test]
