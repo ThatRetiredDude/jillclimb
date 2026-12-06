@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/display_style",
         "//jillclimb/number_locale",
         "//jillclimb/plural_rules",
+        "//jillclimb/segment_locale",
     ],
 )
 

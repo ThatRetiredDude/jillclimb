@@ -17,7 +17,7 @@ use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use private_element::{Link, Member};
 use property::{Change, Descriptor, Kind, Partial, array_index};
 use property_index::Links;
-use segment::{Granularity, Segments};
+use segment::Segments;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use string_index::{Index, Placement};
 use value::{
@@ -3919,11 +3919,8 @@ impl<H: HeapHost> Heap<H> {
                 granularity,
                 locale,
             } => {
-                if self.string(locale)? != b"en".map(u16::from)
-                    || Granularity::parse(self.string(granularity)?).is_none()
-                {
-                    return Err(SnapshotError::Invalid);
-                }
+                Segments::from_slots(self.string(locale)?, self.string(granularity)?)
+                    .ok_or(SnapshotError::Invalid)?;
             }
             ObjectKind::Segments {
                 segmenter,
@@ -4077,11 +4074,17 @@ impl<H: HeapHost> Heap<H> {
         else {
             return Err(SnapshotError::Invalid);
         };
-        let ObjectKind::Segmenter { granularity, .. } = self.kind(segmenter)? else {
+        let ObjectKind::Segmenter {
+            locale,
+            granularity,
+        } = self.kind(segmenter)?
+        else {
             return Err(SnapshotError::Invalid);
         };
-        let kind = Granularity::parse(self.string(granularity)?).ok_or(SnapshotError::Invalid)?;
-        Segments::at_boundary(kind, self.string(text)?, index, || input.work(1))?
+        let cursor = Segments::from_slots(self.string(locale)?, self.string(granularity)?)
+            .ok_or(SnapshotError::Invalid)?;
+        cursor
+            .at_boundary(self.string(text)?, index, || input.work(1))?
             .ok_or(SnapshotError::Invalid)?;
 
         Ok(())

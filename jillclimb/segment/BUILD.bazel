@@ -31,7 +31,10 @@ interpreter_library(
     src = "lib.rs",
     compile_data = [":tables"],
     visibility = ["//jillclimb:__subpackages__"],
-    deps = ["//jillclimb/utf16"],
+    deps = [
+        "//jillclimb/segment_locale",
+        "//jillclimb/utf16",
+    ],
 )
 
 host_test(

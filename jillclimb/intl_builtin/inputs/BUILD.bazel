@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/heap",
+        "//jillclimb/intl_available",
         "//jillclimb/intl_option",
         "//jillclimb/intrinsic",
         "//jillclimb/locale_list",

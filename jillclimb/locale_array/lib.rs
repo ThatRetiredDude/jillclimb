@@ -33,7 +33,9 @@ impl Service {
         if matches!(builtin, Builtin::Intl(IntlMethod::GetCanonicalLocales)) {
             return Some(Self::Canonical);
         }
-        let available = if matches!(
+        let available = if matches!(builtin, Builtin::Intl(IntlMethod::SupportedLocalesOf)) {
+            Available::Segmenter
+        } else if matches!(
             builtin,
             Builtin::NumberFormat(NumberFormatMethod::SupportedLocalesOf)
                 | Builtin::ListFormat(ListFormatMethod::SupportedLocalesOf)
@@ -53,8 +55,7 @@ impl Service {
             Available::Display
         } else if matches!(
             builtin,
-            Builtin::Intl(IntlMethod::SupportedLocalesOf)
-                | Builtin::DateTimeFormat(DateTimeFormatMethod::SupportedLocalesOf)
+            Builtin::DateTimeFormat(DateTimeFormatMethod::SupportedLocalesOf)
                 | Builtin::Collator(CollatorMethod::SupportedLocalesOf)
         ) {
             Available::English

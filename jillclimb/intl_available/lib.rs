@@ -12,6 +12,7 @@ pub const NAME_WIDTH: usize = 8 + 1 + 4 + 1 + 3;
 #[derive(Clone, Copy, Debug)]
 pub enum Available {
     English,
+    Segmenter,
     Number,
     Plural,
     Display,
@@ -32,6 +33,7 @@ impl Available {
 
     fn primary(self, language: &[u16]) -> bool {
         match self {
+            Self::Segmenter => segment_locale::Locale::lookup(language).is_some(),
             Self::English => language == [0x65, 0x6e],
             Self::Number => number_locale::Locale::lookup(language).is_some(),
             Self::Plural => plural_rules::Locale::lookup(language).is_some(),

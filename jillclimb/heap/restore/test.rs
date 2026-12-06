@@ -70,3 +70,49 @@ fn linked_restore() {
         .join()
         .unwrap();
 }
+
+/// Greek sentence boundaries apply to lookahead, containing and the
+/// reconstruction of a saved iterator at a locale-specific break.
+#[test]
+fn localized_sentence_cursor() {
+    let policy = Policy::default();
+    let script =
+        |source: &str| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(
+        r"
+        const s = new Intl.Segmenter('el-GR', {granularity:'sentence'});
+        const input = 'Α. 1; α\u037e Ω.';
+        const greek = s.segment(input), cursor = greek[Symbol.iterator]();
+        const english = new Intl.Segmenter('en', {granularity:'sentence'});
+        english.segment(input).containing(3).segment === input &&
+            cursor.next().value.segment === 'Α. ' &&
+            cursor.next().value.segment === '1; ';
+    ",
+    );
+    let check = script(
+        r"
+        s.resolvedOptions().locale === 'el' &&
+            greek.containing(7).index === 6 &&
+            cursor.next().value.segment === 'α\u037e ' &&
+            cursor.next().value.index === 9 && cursor.next().done;
+    ",
+    );
+    for policy in [policy, Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
+            let mut out = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut out).unwrap();
+            let saved = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            for current in [&realm, &saved] {
+                assert_eq!(run(current.execute(&check)).unwrap(), Value::Boolean(true));
+            }
+        }
+    }
+}

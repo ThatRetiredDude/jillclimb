@@ -191,3 +191,36 @@ fn primary_time_zones() {
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
+
+/// Prefix selection retains the canonical supported profile. All locale
+/// reads precede the option getters, including after the first match.
+#[test]
+fn segmenter_selection() {
+    let source = r"
+        var order = '';
+        var tags = {length:3, 0:'qaa', get 1(){order += 'a'; return 'sh-RS'},
+                    get 2(){order += 'b'; return 'de'}};
+        var s = new Intl.Segmenter(tags, {
+            get localeMatcher(){order += 'c'; return 'lookup'},
+            get granularity(){order += 'd'; return 'word'}
+        });
+        var first = s.segment('људи, džak').containing(1);
+        var full = Intl.Segmenter.supportedLocalesOf(['sh-RS-u-ss-standard', 'qaa', 'AR']);
+        order === 'abcd' && s.resolvedOptions().locale === 'sr-Latn' &&
+            first.segment === 'људи' && first.isWordLike &&
+            full.join() === 'sr-Latn-RS-u-ss-standard,ar' &&
+            new Intl.Segmenter('en-us-u-ss-standard').resolvedOptions().locale === 'en-US' &&
+            new Intl.Segmenter('qaa').resolvedOptions().locale === 'en';
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}

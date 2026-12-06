@@ -15,14 +15,13 @@ use length::Length;
 use locale_list::Locales;
 use normalize::{Error, Form};
 use policy::{Budget, Fault, Resource};
-use segment::{Granularity, Segment, Segments};
+use segment::{Locale, Segment, Segments};
 use value::{ObjectId, StringId, Value};
 
 pub use inputs::Resume;
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const RANGE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Range);
-const LOCALE: &str = "en";
 const DEFAULT_GRANULARITY: &str = "grapheme";
 
 struct Context<'a, H>
@@ -166,15 +165,19 @@ where
         input: StringId,
         index: usize,
     ) -> Result<Data, Fault<H::Error>> {
-        let ObjectKind::Segmenter { granularity, .. } = self.heap.kind(segmenter)? else {
+        let ObjectKind::Segmenter {
+            locale,
+            granularity,
+        } = self.heap.kind(segmenter)?
+        else {
             return Err(Fault::InvalidState);
         };
-        let granularity =
-            Granularity::parse(self.heap.string(granularity)?).ok_or(Fault::InvalidState)?;
         let text = self.heap.string(input)?;
         // Rebuild the boundary context from the immutable input. Only the
         // UTF-16 cursor needs to survive suspension or a snapshot.
-        let mut cursor = Segments::new(granularity);
+        let mut cursor =
+            Segments::from_slots(self.heap.string(locale)?, self.heap.string(granularity)?)
+                .ok_or(Fault::InvalidState)?;
         while let Some(segment) =
             cursor.next_segment(text, || self.budget.charge(self.host, Resource::Fuel, 1))?
         {
@@ -204,6 +207,7 @@ enum ResultObject {
         size: Size,
     },
     Segmenter {
+        locale: Locale,
         prototype: ObjectId,
         granularity: Option<Text>,
     },
@@ -228,9 +232,13 @@ impl ResultObject {
         let mut size = Size::default();
         match self {
             Self::Values { size, .. } => return Ok(*size),
-            Self::Segmenter { granularity, .. } => {
+            Self::Segmenter {
+                locale,
+                granularity,
+                ..
+            } => {
                 size.slots = 2;
-                size.units = LOCALE.len();
+                size.units = locale.name().len();
                 if granularity.is_none() {
                     size.slots = 3;
                     size.units = size
@@ -280,10 +288,11 @@ impl ResultObject {
                 intl_record::strings(host, budget, &mut batch, values.names())?
             }
             Self::Segmenter {
+                locale,
                 prototype,
                 granularity,
             } => {
-                let locale = batch.intern_str(host, budget, LOCALE)?;
+                let locale = batch.intern_str(host, budget, locale.name())?;
                 let granularity = match granularity {
                     Some(name) => name.intern(host, budget, &mut batch)?,
                     None => batch.intern_str(host, budget, DEFAULT_GRANULARITY)?,
@@ -564,9 +573,11 @@ where
     let action = match step {
         inputs::Step::Invoke(call) => return Ok(call),
         inputs::Step::Segmenter {
+            locale,
             prototype,
             granularity,
         } => Action::Allocate(ResultObject::Segmenter {
+            locale,
             prototype,
             granularity,
         }),
@@ -576,7 +587,7 @@ where
                 IntlMethod::SupportedLocalesOf | IntlMethod::GetCanonicalLocales
             ) {
                 let kind = if method == IntlMethod::SupportedLocalesOf {
-                    Locales::Supported(locale_list::Available::English, call.arg(1))
+                    Locales::Supported(locale_list::Available::Segmenter, call.arg(1))
                 } else {
                     Locales::Canonical
                 };

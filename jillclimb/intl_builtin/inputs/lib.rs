@@ -10,7 +10,7 @@ use heap::{Heap, HeapHost, ObjectKind};
 use intl_option::{Kind, Options};
 use intrinsic::{IntlMethod, Intrinsic};
 use policy::{Budget, Fault, Resource};
-use segment::Granularity;
+use segment::{Granularity, Locale};
 use to_object::Prototype;
 use value::{ObjectId, Value};
 
@@ -19,6 +19,7 @@ const RANGE: Step = Step::Invoke(CallStep::Complete(BuiltinStep::Error(ErrorKind
 
 pub enum Step {
     Segmenter {
+        locale: Locale,
         prototype: ObjectId,
         granularity: Option<Text>,
     },
@@ -52,6 +53,7 @@ enum Phase {
 
 #[derive(Clone, Copy, Debug)]
 struct Settings {
+    locale: Locale,
     prototype: ObjectId,
     options: Options,
     field: Field,
@@ -106,6 +108,7 @@ impl Settings {
                     }
                     return Ok(Step::Segmenter {
                         prototype: self.prototype,
+                        locale: self.locale,
                         granularity,
                     });
                 }
@@ -225,14 +228,14 @@ async fn locales<H>(
 where
     H: HeapHost,
 {
-    // English is the only available locale. There are no relevant keys,
+    // There are no relevant extension keys,
     // but every locale and its guest effects must still be processed.
     let step = pin!(locale_request::begin(
         host,
         budget,
         heap,
         call.arg(0),
-        locale_request::Goal::Validate
+        locale_request::Goal::Available(locale_list::Available::Segmenter)
     ))
     .await?;
     pin!(options(host, budget, heap, call, prototype, step)).await
@@ -249,15 +252,28 @@ async fn options<H>(
 where
     H: HeapHost,
 {
-    if let locale_request::Step::Invoke(call) = step {
-        return Ok(Step::Invoke(
-            call.map_resume(|next| Resume(Phase::Locales(prototype, next))),
-        ));
-    }
+    let selected = match step {
+        locale_request::Step::Invoke(call) => {
+            return Ok(Step::Invoke(
+                call.map_resume(|next| Resume(Phase::Locales(prototype, next))),
+            ));
+        }
+        locale_request::Step::Ready(id) => id,
+    };
     let Some(options) = Options::strict(call.arg(1)) else {
         return Ok(TYPE);
     };
+    let locale = pin!(locale_list::with_selected(
+        host,
+        budget,
+        heap,
+        selected,
+        |_, tag| { intl_available::lookup(tag, Locale::lookup).ok_or(Fault::InvalidState) }
+    ))
+    .await?
+    .unwrap_or(Locale::ENGLISH);
     let settings = Settings {
+        locale,
         prototype,
         options,
         field: Field::Matcher,

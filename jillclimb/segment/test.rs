@@ -159,7 +159,9 @@ fn restore() {
         let kind = Granularity::parse(&name).unwrap();
         let mut cursor = Segments::new(kind);
         for offset in 0..=input.len() {
-            let restored = Segments::at_boundary(kind, &input, offset, step).unwrap();
+            let restored = Segments::new(kind)
+                .at_boundary(&input, offset, step)
+                .unwrap();
             if cursor.position() == offset {
                 assert_eq!(restored, Some(cursor));
                 cursor.next_segment(&input, step).unwrap();
@@ -168,22 +170,25 @@ fn restore() {
             }
         }
         assert_eq!(
-            Segments::at_boundary(kind, &[], 0, step).unwrap(),
+            Segments::new(kind).at_boundary(&[], 0, step).unwrap(),
             Some(Segments::new(kind))
         );
         assert_eq!(
-            Segments::at_boundary(kind, &input, usize::MAX, step).unwrap(),
+            Segments::new(kind)
+                .at_boundary(&input, usize::MAX, step)
+                .unwrap(),
             None
         );
         let mut remaining = 3;
-        let error = Segments::at_boundary(kind, &input, input.len(), || {
-            if remaining == 0 {
-                return Err("stop");
-            }
-            remaining -= 1;
-            Ok(())
-        })
-        .unwrap_err();
+        let error = Segments::new(kind)
+            .at_boundary(&input, input.len(), || {
+                if remaining == 0 {
+                    return Err("stop");
+                }
+                remaining -= 1;
+                Ok(())
+            })
+            .unwrap_err();
         assert_eq!(error, "stop");
     }
     assert_eq!(Granularity::parse(&b"Word".map(u16::from)), None);

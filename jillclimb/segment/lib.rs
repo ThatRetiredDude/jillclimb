@@ -5,6 +5,8 @@
 
 use utf16::CodePoint;
 
+pub use segment_locale::Locale;
+
 static TABLES: Tables = include!("tables.in");
 
 /// An allocation-free cursor over one immutable ECMAScript string.
@@ -24,10 +26,20 @@ impl Segments {
         Self { position: 0, state }
     }
 
-    /// Reconstruct a cursor from a saved UTF-16 index, rejecting offsets
+    /// Parse both stored slots before starting a localized boundary scan.
+    pub fn from_slots(locale: &[u16], granularity: &[u16]) -> Option<Self> {
+        let locale = Locale::lookup(locale)?;
+        let mut cursor = Self::new(Granularity::parse(granularity)?);
+        if let State::Sentence(context) = &mut cursor.state {
+            context.greek = locale == Locale::GREEK;
+        }
+        Some(cursor)
+    }
+
+    /// Advance a cursor to a saved UTF-16 index, rejecting offsets
     /// inside a segment. Charge the caller for every replayed boundary scan.
     pub fn at_boundary<E>(
-        granularity: Granularity,
+        mut self,
         input: &[u16],
         index: usize,
         mut tick: impl FnMut() -> Result<(), E>,
@@ -36,13 +48,12 @@ impl Segments {
         if index > input.len() {
             return Ok(None);
         }
-        let mut cursor = Self::new(granularity);
-        while cursor.position < index {
-            if cursor.next_segment(input, &mut tick)?.is_none() {
+        while self.position < index {
+            if self.next_segment(input, &mut tick)?.is_none() {
                 return Ok(None);
             }
         }
-        Ok((cursor.position == index).then_some(cursor))
+        Ok((self.position == index).then_some(self))
     }
 
     /// The UTF-16 code unit index of the next segment, or the length at end of input.
@@ -98,7 +109,7 @@ impl Segments {
                     context.advance(current);
                 }
                 State::Sentence(context) => {
-                    let current = property(TABLES.sentence, point);
+                    let current = context.class(point);
                     if !first && !context.joins(current, next, &mut tick)? {
                         break;
                     }
@@ -308,6 +319,7 @@ impl Word {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Sentence {
+    greek: bool,
     previous: Sb,
     after_letter: bool,
     // Saved while the suffix matches SATerm Close* Sp*.
@@ -315,6 +327,16 @@ struct Sentence {
 }
 
 impl Sentence {
+    // CLDR common/segments/el.xml adds both spellings of the Greek
+    // question mark to STerm. SB8 lookahead uses the same class.
+    fn class(self, point: u32) -> Sb {
+        if self.greek && matches!(point, 0x003b | 0x037e) {
+            Sb::STerm
+        } else {
+            property(TABLES.sentence, point)
+        }
+    }
+
     fn joins<E>(
         self,
         current: Sb,
@@ -352,7 +374,7 @@ impl Sentence {
                 let Some((point, rest)) = next.read(tick)? else {
                     return Ok(false);
                 };
-                following = property(TABLES.sentence, point);
+                following = self.class(point);
                 next = rest;
             }
             return Ok(following == Sb::Lower);
