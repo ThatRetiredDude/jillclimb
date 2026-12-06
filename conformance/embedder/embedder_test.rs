@@ -25,13 +25,30 @@ fn send(bytes: &[u8]) -> Output {
     child.wait_with_output().unwrap()
 }
 
-/// The standalone host prints its greeting and exits successfully.
+fn request(mode: &str, source: &str) -> String {
+    let payload = format!("{mode} {}\n{source}", source.len());
+    let mut bytes = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
+    bytes.extend_from_slice(payload.as_bytes());
+    let output = send(&bytes);
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The standalone host prints the result of executing verified bytecode.
 #[test]
-fn hello_world() {
+fn example() {
     let output = embedder().output().unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"hello world\n");
+    assert_eq!(output.stdout, b"7\n");
     assert!(output.stderr.is_empty());
+}
+
+/// A script can pass only if compilation and execution both succeed.
+#[test]
+fn script() {
+    assert_eq!(request("script", "1 +\n2 * 3"), "ok\n");
+    assert_eq!(request("script", "/*"), "parse SyntaxError\n");
+    assert_ne!(request("script", "throw 1;"), "ok\n");
 }
 
 /// Embedded newlines and invalid UTF-8 must not move a request boundary.
