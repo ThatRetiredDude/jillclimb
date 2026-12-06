@@ -110,6 +110,24 @@ fn private_optional_call() {
     );
 }
 
+/// Grouping an optional private member preserves its receiver. A comma
+/// extracts the value, and a call outside the chain evaluates its arguments.
+#[test]
+fn grouped_private_call() {
+    check(
+        "class C {
+            #f=function(){return this};
+            run() {
+                if ((this?.#f)() !== this || (0, this?.#f)() !== undefined) return 0;
+                let n=0;
+                try { (null?.#f)(++n); } catch(e) { if (e instanceof TypeError) n+=2; }
+                return n;
+            }
+        } new C().run()",
+        3.0,
+    );
+}
+
 /// Distinct evaluations of the same class have distinct brands. A
 /// failing compound read precedes RHS effects, while a plain store follows.
 #[test]
