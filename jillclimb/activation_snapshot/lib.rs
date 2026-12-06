@@ -164,8 +164,8 @@ where
         };
         let code = self
             .programs
-            .get(CodeId(program))
-            .ok_or(SnapshotError::Invalid)?;
+            .borrowed(CodeId(program))
+            .map_err(SnapshotError::link)?;
         let meta = code
             .function(FunctionId(function))
             .ok_or(SnapshotError::Invalid)?;
@@ -277,11 +277,11 @@ where
         }
         let code = self
             .programs
-            .get(cursor.code.ok_or(SnapshotError::Invalid)?)
-            .ok_or(SnapshotError::Invalid)?;
+            .borrowed(cursor.code.ok_or(SnapshotError::Invalid)?)
+            .map_err(SnapshotError::link)?;
         let public = parked_registers::public(
             input,
-            code,
+            &code,
             cursor.function.ok_or(SnapshotError::Invalid)?,
             self.heap,
             self.environments,

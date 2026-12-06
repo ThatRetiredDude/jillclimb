@@ -477,7 +477,7 @@ fn proxy_snapshot_links() {
                     &host,
                     &mut resumed,
                     &mut input,
-                    |kind| matches!(kind, ObjectKind::Proxy { .. }),
+                    |kind| Ok(matches!(kind, ObjectKind::Proxy { .. })),
                 ))
             } else {
                 finish(Heap::read_snapshot(&host, &mut resumed, &mut input))
@@ -536,7 +536,7 @@ fn proxy_private_field() {
         &host,
         &mut resumed,
         &mut input,
-        |kind| matches!(kind, ObjectKind::Proxy { .. }),
+        |kind| Ok(matches!(kind, ObjectKind::Proxy { .. })),
     ))
     .unwrap();
     input.finish().unwrap();
@@ -2323,7 +2323,7 @@ fn regexp_last_index() {
                     &host,
                     &mut budget,
                     &mut input,
-                    |kind| matches!(kind, ObjectKind::RegExp { .. }),
+                    |kind| Ok(matches!(kind, ObjectKind::RegExp { .. })),
                 ))
             } else {
                 finish(Heap::read_snapshot(&host, &mut budget, &mut input))
@@ -2779,7 +2779,7 @@ fn linked_integer_wrapper() {
             &host,
             &mut budget,
             &mut input,
-            |kind| matches!(kind, ObjectKind::BigInt(value) if value == accepted),
+            |kind| Ok(matches!(kind, ObjectKind::BigInt(value) if value == accepted)),
         ));
         if id == accepted {
             let heap = result.unwrap();
@@ -3414,7 +3414,7 @@ fn restored_home() {
                 &host,
                 &mut restored,
                 &mut input,
-                |kind| matches!(kind, ObjectKind::Function { .. }),
+                |kind| Ok(matches!(kind, ObjectKind::Function { .. })),
             ));
             if id == home {
                 let heap = result.unwrap();
@@ -5170,13 +5170,13 @@ fn private_snapshot_links() {
                 &mut restored,
                 &mut input,
                 |external| {
-                    matches!(
+                    Ok(matches!(
                         external,
                         ObjectKind::Function {
                             function: 0..=3,
                             ..
                         }
-                    ) || external == ObjectKind::BigInt(integer)
+                    ) || external == ObjectKind::BigInt(integer))
                 },
             ));
             if mutation.is_some() {
@@ -5615,7 +5615,7 @@ fn private_method_snapshots() {
             set: Some(captures[3]),
         };
         let allowed = |kind| {
-            matches!(
+            Ok(matches!(
                 kind,
                 ObjectKind::Function {
                     program: 0,
@@ -5623,7 +5623,7 @@ fn private_method_snapshots() {
                     function: 0..=6,
                     ..
                 }
-            )
+            ))
         };
         let mut packet = data.clone();
         let (mut input, mut resumed) =

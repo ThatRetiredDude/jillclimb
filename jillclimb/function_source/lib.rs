@@ -30,11 +30,12 @@ where
         return Ok(TYPE_ERROR);
     };
     let kind = heap.kind(object)?;
+    let code;
     let parts: [&[u8]; 3] = if let ObjectKind::Function {
         program, function, ..
     } = kind
     {
-        let code = programs.get(CodeId(program)).ok_or(Fault::InvalidState)?;
+        code = programs.borrowed(CodeId(program))?;
         let meta = code
             .function(FunctionId(function))
             .ok_or(Fault::InvalidState)?;

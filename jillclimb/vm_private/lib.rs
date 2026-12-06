@@ -187,13 +187,13 @@ where
             ..
         } => (Class::declaring(heap, env, class, name)?, element),
     };
-    let code = programs.get(class.code).ok_or(Fault::InvalidState)?;
+    let code = programs.borrowed(class.code)?;
     let check = |id, role| {
         let ObjectKind::Function { function, .. } = heap.kind(id)? else {
             return Err(Fault::InvalidState);
         };
         class
-            .method(code, FunctionId(function), role)
+            .method(&code, FunctionId(function), role)
             .ok_or(Fault::InvalidState)?;
         Ok(())
     };

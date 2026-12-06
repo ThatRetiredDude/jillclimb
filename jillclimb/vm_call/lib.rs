@@ -608,12 +608,7 @@ where
 
     // Keep the metadata lookup off the call dispatcher’s poll stack.
     fn is_derived(&self, code: CodeId, function: FunctionId) -> Result<bool, Fault<H::Error>> {
-        let meta = self
-            .programs
-            .get(code)
-            .ok_or(Fault::InvalidState)?
-            .function(function)
-            .ok_or(Fault::InvalidState)?;
+        let meta = self.programs.function(code, function)?;
         Ok(meta.kind == FunctionKind::DerivedClass)
     }
 
@@ -722,12 +717,7 @@ where
         };
         let code = CodeId(program);
         let function = FunctionId(function);
-        let meta = self
-            .programs
-            .get(code)
-            .ok_or(Fault::InvalidState)?
-            .function(function)
-            .ok_or(Fault::InvalidState)?;
+        let meta = self.programs.function(code, function)?;
         let environment = self.environments.environment(environment)?;
         let closure = Closure {
             code,

@@ -65,11 +65,7 @@ where
             program, function, ..
         } = kind
         {
-            let meta = programs
-                .get(CodeId(program))
-                .ok_or(Fault::InvalidState)?
-                .function(FunctionId(function))
-                .ok_or(Fault::InvalidState)?;
+            let meta = programs.function(CodeId(program), FunctionId(function))?;
             return Ok(meta.kind.is_constructor());
         } else {
             return Ok(matches!(kind, ObjectKind::Builtin(builtin) if builtin.is_constructor()));

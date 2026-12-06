@@ -841,7 +841,7 @@ impl<H: HeapHost> Heap<H> {
     pub fn check_fields<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
-        accepts: impl Fn(FieldFunctions, u32) -> bool,
+        accepts: impl Fn(FieldFunctions, u32) -> Result<bool, Fault<H::Error>>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -850,16 +850,14 @@ impl<H: HeapHost> Heap<H> {
         while let Some(index) = next {
             input.work(1)?;
             let link = self.field_link(index)?;
-            if !accepts(
+            SnapshotError::require_link(accepts(
                 self.member_functions(
                     link.field.class,
                     link.field.initializer,
                     ClassMember::Field,
                 )?,
                 link.ordinal,
-            ) {
-                return Err(SnapshotError::Invalid);
-            }
+            ))?;
             next = link.previous;
         }
         Ok(())
@@ -2781,7 +2779,12 @@ impl<H: HeapHost> Heap<H> {
     where
         R: Reader,
     {
-        Self::stage(host, budget, input, None::<fn(ObjectKind) -> bool>)
+        Self::stage(
+            host,
+            budget,
+            input,
+            None::<fn(ObjectKind) -> Result<bool, Fault<H::Error>>>,
+        )
     }
 
     /// Check heap references and stage provisional records. The caller must
@@ -2791,7 +2794,7 @@ impl<H: HeapHost> Heap<H> {
         host: &H,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
-        external: impl Fn(ObjectKind) -> bool,
+        external: impl Fn(ObjectKind) -> Result<bool, Fault<H::Error>>,
     ) -> impl Future<Output = Result<Self, SnapshotError<H::Error, R::Error>>>
     where
         R: Reader,
@@ -2803,7 +2806,7 @@ impl<H: HeapHost> Heap<H> {
         host: &H,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
-        external: Option<impl Fn(ObjectKind) -> bool>,
+        external: Option<impl Fn(ObjectKind) -> Result<bool, Fault<H::Error>>>,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -2871,13 +2874,16 @@ impl<H: HeapHost> Heap<H> {
         input: &mut Decoder<'_, H, R>,
         slot_count: usize,
         unit_count: usize,
-        validate: Option<&impl Fn(ObjectKind) -> bool>,
+        validate: Option<&impl Fn(ObjectKind) -> Result<bool, Fault<H::Error>>>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
         let linked = validate.is_some();
-        let external = |kind| validate.is_some_and(|check| check(kind));
+        let external = |kind| match validate {
+            Some(check) => check(kind).map_err(SnapshotError::link),
+            None => Ok(false),
+        };
         let roots = Intrinsic::ALL
             .len()
             .checked_add(WellKnownSymbol::ALL.len())
@@ -2943,7 +2949,7 @@ impl<H: HeapHost> Heap<H> {
                 Record::Argument(item) => {
                     input.work(1)?;
                     if let Some((_, Value::BigInt(id))) = item
-                        && !external(ObjectKind::BigInt(id))
+                        && !external(ObjectKind::BigInt(id))?
                     {
                         return Err(SnapshotError::Invalid);
                     }
@@ -2953,7 +2959,7 @@ impl<H: HeapHost> Heap<H> {
                 }
                 Record::FinalizationCell(owner, cell) => self.read_cell(owner, cell, &external)?,
                 Record::JointItem(item) => {
-                    if matches!(item.padding, Value::BigInt(id) if !external(ObjectKind::BigInt(id)))
+                    if matches!(item.padding, Value::BigInt(id) if !external(ObjectKind::BigInt(id))?)
                     {
                         return Err(SnapshotError::Invalid);
                     }
@@ -2963,7 +2969,7 @@ impl<H: HeapHost> Heap<H> {
                 }
                 Record::BoundArgument(value) => {
                     if matches!(value, Value::Object(id) if offset(id.index())? >= binding.start)
-                        || matches!(value, Value::BigInt(id) if !external(ObjectKind::BigInt(id)))
+                        || matches!(value, Value::BigInt(id) if !external(ObjectKind::BigInt(id))?)
                     {
                         return Err(SnapshotError::Invalid);
                     }
@@ -3064,7 +3070,7 @@ impl<H: HeapHost> Heap<H> {
                         value: Value::BigInt(id),
                         ..
                     } = action
-                        && !external(ObjectKind::BigInt(id))
+                        && !external(ObjectKind::BigInt(id))?
                     {
                         return Err(SnapshotError::Invalid);
                     }
@@ -3125,7 +3131,7 @@ impl<H: HeapHost> Heap<H> {
     fn check_slots<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
-        external: &impl Fn(ObjectKind) -> bool,
+        external: &impl Fn(ObjectKind) -> Result<bool, SnapshotError<H::Error, R::Error>>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -3146,7 +3152,7 @@ impl<H: HeapHost> Heap<H> {
                         value: Value::BigInt(id),
                         ..
                     } = d.kind
-                        && !external(ObjectKind::BigInt(id))
+                        && !external(ObjectKind::BigInt(id))?
                     {
                         return Err(SnapshotError::Invalid);
                     }
@@ -3171,7 +3177,7 @@ impl<H: HeapHost> Heap<H> {
                 Entry::Private(link) => match link.member {
                     Member::Own(PrivateElement::Field(value)) => {
                         if let Value::BigInt(id) = value
-                            && !external(ObjectKind::BigInt(id))
+                            && !external(ObjectKind::BigInt(id))?
                         {
                             return Err(SnapshotError::Invalid);
                         }
@@ -3223,7 +3229,7 @@ impl<H: HeapHost> Heap<H> {
         &mut self,
         owner: ObjectId,
         cell: Cell,
-        external: &impl Fn(ObjectKind) -> bool,
+        external: &impl Fn(ObjectKind) -> Result<bool, SnapshotError<H::Error, E>>,
     ) -> Result<Entry, SnapshotError<H::Error, E>> {
         if let Some(token) = cell.token()
             && self.weak_target(token.value())?.is_none()
@@ -3232,7 +3238,7 @@ impl<H: HeapHost> Heap<H> {
         }
         if let Cell::Registered { target, held, .. } = cell {
             if self.weak_target(target.value())?.is_none()
-                || matches!(held, Value::BigInt(id) if !external(ObjectKind::BigInt(id)))
+                || matches!(held, Value::BigInt(id) if !external(ObjectKind::BigInt(id))?)
             {
                 return Err(SnapshotError::Invalid);
             }
@@ -3655,7 +3661,7 @@ impl<H: HeapHost> Heap<H> {
         input: &mut Decoder<'_, H, R>,
         index: u32,
         object: Object,
-        external: &impl Fn(ObjectKind) -> bool,
+        external: &impl Fn(ObjectKind) -> Result<bool, SnapshotError<H::Error, R::Error>>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -3750,7 +3756,7 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::Proxy { slots, .. } => {
                 // Public properties and ordinary prototype state cannot
                 // belong to the proxy itself. Private elements can.
-                if !external(object.kind)
+                if !external(object.kind)?
                     || object.prototype.is_some()
                     || object.last.is_some()
                     || !object.extensible
@@ -3851,7 +3857,7 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::Function {
                 home: Some(home), ..
             } => {
-                if !external(object.kind) {
+                if !external(object.kind)? {
                     return Err(SnapshotError::Invalid);
                 }
                 self.check_home(input, index, object, home)?;
@@ -3866,12 +3872,12 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::ArrayBuffer(_)
             | ObjectKind::TypedArray { .. }
             | ObjectKind::DataView { .. } => {
-                if !external(object.kind) {
+                if !external(object.kind)? {
                     return Err(SnapshotError::Invalid);
                 }
             }
             ObjectKind::RegExp { source, flags } => {
-                if !external(object.kind) {
+                if !external(object.kind)? {
                     return Err(SnapshotError::Invalid);
                 }
                 self.string(source)?;

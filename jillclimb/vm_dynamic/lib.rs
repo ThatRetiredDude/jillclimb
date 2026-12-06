@@ -212,10 +212,7 @@ impl Eval {
         else {
             return Err(Fault::InvalidState);
         };
-        let code = programs.get(CodeId(program)).ok_or(Fault::InvalidState)?;
-        let meta = code
-            .function(FunctionId(function))
-            .ok_or(Fault::InvalidState)?;
+        let meta = programs.function(CodeId(program), FunctionId(function))?;
         if meta.kind == FunctionKind::DerivedClass {
             Ok(EvalScope::DerivedConstructor)
         } else if meta.kind == FunctionKind::Initializer {

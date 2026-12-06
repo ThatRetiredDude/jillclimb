@@ -70,7 +70,7 @@ where
     };
     let code = cursor.code.ok_or(Fault::InvalidState)?;
     let id = cursor.function.ok_or(Fault::InvalidState)?;
-    let table = programs.get(code).ok_or(Fault::InvalidState)?;
+    let table = programs.borrowed(code)?;
     let meta = table.function(id).ok_or(Fault::InvalidState)?;
     let bounds = table.bounds(Some(id)).ok_or(Fault::InvalidState)?;
     if cursor.construct.is_some()

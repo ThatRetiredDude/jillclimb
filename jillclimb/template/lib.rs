@@ -196,9 +196,9 @@ where
 {
     let result = heap.check_templates(input, |input, part| {
         let program = programs
-            .get(CodeId(part.site.program))
-            .ok_or(SnapshotError::Invalid)?;
-        let parts = Parts::at(program, Target(part.site.target)).ok_or(SnapshotError::Invalid)?;
+            .borrowed(CodeId(part.site.program))
+            .map_err(SnapshotError::link)?;
+        let parts = Parts::at(&program, Target(part.site.target)).ok_or(SnapshotError::Invalid)?;
         if parts.count != part.length {
             return Err(SnapshotError::Invalid);
         }

@@ -121,7 +121,7 @@ impl State {
                 &Local,
                 &mut budget,
                 &mut input,
-                external,
+                |kind| Ok(external(kind)),
             ))?
         } else {
             ready(Heap::read_snapshot(&Local, &mut budget, &mut input))?

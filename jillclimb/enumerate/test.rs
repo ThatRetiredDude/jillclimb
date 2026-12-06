@@ -427,13 +427,13 @@ fn pending_proxy_keys() {
                 &mut resumed,
                 &mut input,
                 |kind| {
-                    matches!(
+                    Ok(matches!(
                         kind,
                         ObjectKind::Proxy {
                             kind: ProxyKind::Object,
                             ..
                         }
-                    )
+                    ))
                 },
             ))
             .unwrap();

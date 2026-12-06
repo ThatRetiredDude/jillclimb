@@ -7,7 +7,8 @@ use core::future::Future;
 use core::mem;
 use core::pin::pin;
 
-use bytecode::{CodeHost, FunctionId, Goal, Program};
+use bytecode::{CodeHost, Function, FunctionId, Goal, Program};
+use heap_storage::Storage;
 use policy::{Budget, Fault, Host, Reservation, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::ObjectId;
@@ -26,30 +27,37 @@ pub trait ProgramHost: CodeHost {
 
 /// Code references are local to this realm and remain stable across growth.
 pub struct Programs<H: ProgramHost> {
-    slots: Option<H::ProgramBuffer>,
+    slots: Storage<H::ProgramBuffer>,
     count: u32,
-    capacity: usize,
 }
 
 impl<H: ProgramHost> Programs<H> {
     pub const fn new() -> Self {
         Self {
-            slots: None,
+            slots: Storage::empty(),
             count: 0,
-            capacity: 0,
         }
     }
 
-    pub fn get(&self, id: CodeId) -> Option<&Program<H::BytecodeBuffer>> {
-        if id.0 >= self.count {
-            return None;
-        }
-        self.slots
-            .as_ref()?
-            .as_ref()
-            .get(usize::try_from(id.0).ok()?)?
+    /// Hold one complete, verified image for all reads in a lookup.
+    pub fn borrowed(&self, id: CodeId) -> Result<Program<&[u8]>, Fault<H::Error>> {
+        let index = usize::try_from(id.0).map_err(|_| Fault::Overflow)?;
+        self.occupied()?
+            .get(index)
+            .ok_or(Fault::InvalidState)?
             .code
             .as_ref()
+            .ok_or(Fault::InvalidState)?
+            .borrowed()
+            .ok_or(Fault::Capacity)
+    }
+
+    /// A missing function is an invalid link. An incomplete image is a
+    /// storage fault even if the requested record is still visible.
+    pub fn function(&self, id: CodeId, function: FunctionId) -> Result<Function, Fault<H::Error>> {
+        self.borrowed(id)?
+            .function(function)
+            .ok_or(Fault::InvalidState)
     }
 
     /// Borrow the identity cache of one retained module. A reusable
@@ -59,13 +67,7 @@ impl<H: ProgramHost> Programs<H> {
             return Err(Fault::InvalidState);
         }
         let index = usize::try_from(id.0).map_err(|_| Fault::Overflow)?;
-        let slot = self
-            .slots
-            .as_mut()
-            .ok_or(Fault::InvalidState)?
-            .as_mut()
-            .get_mut(index)
-            .ok_or(Fault::Capacity)?;
+        let slot = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
         if slot
             .code
             .as_ref()
@@ -77,12 +79,6 @@ impl<H: ProgramHost> Programs<H> {
             return Err(Fault::InvalidState);
         }
         Ok(&mut slot.meta)
-    }
-
-    /// Check an external closure reference against this realm's code table.
-    pub fn valid_function(&self, program: u32, function: u32) -> bool {
-        self.get(CodeId(program))
-            .is_some_and(|code| code.function(FunctionId(function)).is_some())
     }
 
     /// Retain once, when a program first needs to outlive this evaluation.
@@ -135,9 +131,8 @@ impl<H: ProgramHost> Programs<H> {
         let count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
         let size = usize::try_from(count).map_err(|_| Fault::Overflow)?;
         let index = usize::try_from(self.count).map_err(|_| Fault::Overflow)?;
-        if size <= self.capacity {
-            let storage = self.slots.as_mut().ok_or(Fault::InvalidState)?;
-            let target = storage.as_mut().get_mut(index).ok_or(Fault::Capacity)?;
+        if size <= self.slots.capacity() {
+            let target = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
             budget.charge(host, Resource::Fuel, 1)?;
             *target = ProgramSlot {
                 code: Some(code),
@@ -147,24 +142,25 @@ impl<H: ProgramHost> Programs<H> {
             return Ok(id);
         }
         let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
-        let capacity =
-            budget.growth::<ProgramSlot<H::BytecodeBuffer>, _>(self.capacity, size, bound)?;
+        let capacity = budget.growth::<ProgramSlot<H::BytecodeBuffer>, _>(
+            self.slots.capacity(),
+            size,
+            bound,
+        )?;
         budget.charge(host, Resource::Fuel, capacity)?;
-        let (mut slots, mut memory) =
+        let (buffer, mut memory) =
             pin!(budget.storage(host, capacity, || host.program_buffer(capacity))).await?;
-        let buffer = slots.as_mut();
-        if buffer.len() != capacity {
-            return Err(Fault::Capacity);
-        }
+        let mut slots = Storage::accepted(buffer, capacity);
+        let buffer = slots.write()?;
         let (prefix, tail) = buffer.split_at_mut_checked(index).ok_or(Fault::Capacity)?;
         let (last, spare) = tail.split_first_mut().ok_or(Fault::Capacity)?;
         for slot in spare {
             memory.check(host)?;
             *slot = ProgramSlot::default();
         }
-        if let Some(previous) = &mut self.slots {
+        if self.slots.capacity() != 0 {
             Transfer {
-                source: previous.as_mut(),
+                source: self.slots.write()?,
                 target: prefix,
                 moved: 0,
             }
@@ -176,15 +172,14 @@ impl<H: ProgramHost> Programs<H> {
             code: Some(code),
             meta: None,
         };
-        self.slots = Some(slots);
-        self.capacity = capacity;
+        self.slots = slots;
         self.count = count;
         memory.keep();
         Ok(id)
     }
 
     fn occupied(&self) -> Result<&[ProgramSlot<H::BytecodeBuffer>], Fault<H::Error>> {
-        let slots: &[_] = self.slots.as_ref().map_or(&[], AsRef::as_ref);
+        let slots = self.slots.read()?;
         let count = usize::try_from(self.count).map_err(|_| Fault::Overflow)?;
         slots.get(..count).ok_or(Fault::Capacity)
     }
@@ -232,7 +227,7 @@ impl<H: ProgramHost> Programs<H> {
         W: Writer,
     {
         encoder.u32(self.count)?;
-        encoder.u32(u32::try_from(self.capacity).map_err(|_| Fault::Overflow)?)?;
+        encoder.u32(u32::try_from(self.slots.capacity()).map_err(|_| Fault::Overflow)?)?;
         for slot in self.occupied()? {
             let program = slot.code.as_ref().ok_or(Fault::InvalidState)?;
             program.write_snapshot(encoder)?;
@@ -281,12 +276,10 @@ impl<H: ProgramHost> Programs<H> {
         )?;
         decoder.work(capacity)?;
         let mut modules = budget.reserve(host, Resource::Modules, expected)?;
-        let (mut slots, mut memory) =
+        let (buffer, mut memory) =
             pin!(modules.storage(host, capacity, || host.program_buffer(capacity))).await?;
-        let buffer = slots.as_mut();
-        if buffer.len() != capacity {
-            return Err(Fault::Capacity.into());
-        }
+        let mut slots = Storage::accepted(buffer, capacity);
+        let buffer = slots.write()?;
         let (occupied, spare) = buffer.split_at_mut_checked(size).ok_or(Fault::Capacity)?;
         for slot in spare {
             memory.check(host)?;
@@ -314,11 +307,7 @@ impl<H: ProgramHost> Programs<H> {
         memory.check(host)?;
         memory.keep();
         modules.keep();
-        Ok(Self {
-            slots: Some(slots),
-            count,
-            capacity,
-        })
+        Ok(Self { slots, count })
     }
 }
 
@@ -368,10 +357,7 @@ impl<H: ProgramHost> Pending<H> {
             return Err(Fault::InvalidState);
         }
         let index = usize::try_from(id.0).map_err(|_| Fault::Overflow)?;
-        let buffer = table.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
-        if buffer.len() != table.capacity {
-            return Err(Fault::Capacity);
-        }
+        let buffer = table.slots.write()?;
         let bytes = size_of_val(buffer);
         let slot = buffer.get_mut(index).ok_or(Fault::Capacity)?;
         let program = slot.code.as_ref().ok_or(Fault::InvalidState)?;
@@ -380,8 +366,7 @@ impl<H: ProgramHost> Pending<H> {
         let code = slot.code.take().ok_or(Fault::InvalidState)?;
         table.count = id.0;
         if table.count == 0 {
-            drop(table.slots.take());
-            table.capacity = 0;
+            table.slots = Storage::empty();
             memory.release(Resource::MemoryBytes, bytes)?;
             memory.check(host)?;
         }

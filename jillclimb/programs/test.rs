@@ -6,11 +6,13 @@ use std::collections::TryReserveError;
 use std::convert::Infallible;
 use std::future::{Future, pending};
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    Builder, CodeHost, CompileOptions, Constant, Declaration, Function, FunctionKind, Goal,
-    Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Register, Sections, Target, Text,
+    Builder, CodeHost, CompileOptions, Constant, Declaration, Function, FunctionId, FunctionKind,
+    Goal, Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Register, Sections, Target,
+    Text,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use programs::{CodeId, Pending, ProgramHost, ProgramSlot, Programs};
@@ -21,6 +23,8 @@ struct Storage {
     code: Cell<Mode>,
     skip_code: Cell<usize>,
     slots: Cell<Mode>,
+    short_code: Rc<Cell<bool>>,
+    short_slots: Rc<Cell<bool>>,
     cancel_after: Cell<Option<usize>>,
 }
 
@@ -46,7 +50,7 @@ impl bytecode::PatternHost for Storage {
 }
 
 impl CodeHost for Storage {
-    type BytecodeBuffer = Vec<u8>;
+    type BytecodeBuffer = View<u8>;
     type VerificationSlots = Vec<bytecode::VerificationSlot>;
 
     async fn verification_slots(
@@ -57,20 +61,48 @@ impl CodeHost for Storage {
     }
 
     async fn bytecode_buffer(&self, size: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
-        if let Some(left) = self.skip_code.get().checked_sub(1) {
+        let mode = if let Some(left) = self.skip_code.get().checked_sub(1) {
             self.skip_code.set(left);
-            Mode::Success.allocate(size).await
+            Mode::Success
         } else {
-            self.code.get().allocate(size).await
-        }
+            self.code.get()
+        };
+        Ok(View(
+            mode.allocate(size).await?,
+            Rc::clone(&self.short_code),
+        ))
     }
 }
 
 impl ProgramHost for Storage {
-    type ProgramBuffer = Vec<ProgramSlot<Vec<u8>>>;
+    type ProgramBuffer = View<ProgramSlot<View<u8>>>;
 
     async fn program_buffer(&self, size: usize) -> Result<Self::ProgramBuffer, Self::Error> {
-        self.slots.get().allocate(size).await
+        Ok(View(
+            self.slots.get().allocate(size).await?,
+            Rc::clone(&self.short_slots),
+        ))
+    }
+}
+
+struct View<T>(Vec<T>, Rc<Cell<bool>>);
+
+impl<T> View<T> {
+    fn len(&self) -> usize {
+        self.0.len().saturating_sub(usize::from(self.1.get()))
+    }
+}
+
+impl<T> AsRef<[T]> for View<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.0[..self.len()]
+    }
+}
+
+impl<T> AsMut<[T]> for View<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        let len = self.len();
+        &mut self.0[..len]
     }
 }
 
@@ -140,11 +172,11 @@ where
     }
 }
 
-fn code() -> Program<Vec<u8>> {
+fn code() -> Program<View<u8>> {
     code_with_goal(Goal::Script)
 }
 
-fn code_with_goal(goal: Goal) -> Program<Vec<u8>> {
+fn code_with_goal(goal: Goal) -> Program<View<u8>> {
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     let layout = Layout {
@@ -206,15 +238,72 @@ fn lifetimes() {
     drop(program);
     assert_eq!(
         budget.used(Resource::MemoryBytes),
-        7 * size + 8 * size_of::<ProgramSlot<Vec<u8>>>()
+        7 * size + 8 * size_of::<ProgramSlot<View<u8>>>()
     );
     for id in 0..7 {
-        assert_eq!(programs.get(CodeId(id)).unwrap().source(), Some("()=>{}"));
-        assert!(programs.valid_function(id, 0));
-        assert!(!programs.valid_function(id, 1));
+        assert_eq!(
+            programs.borrowed(CodeId(id)).unwrap().source(),
+            Some("()=>{}")
+        );
+        programs.function(CodeId(id), FunctionId(0)).unwrap();
+        assert!(matches!(
+            programs.function(CodeId(id), FunctionId(1)),
+            Err(Fault::InvalidState)
+        ));
     }
-    assert!(!programs.valid_function(7, 0));
-    assert!(programs.get(CodeId(u32::MAX)).is_none());
+    assert!(matches!(
+        programs.function(CodeId(7), FunctionId(0)),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        programs.borrowed(CodeId(u32::MAX)),
+        Err(Fault::InvalidState)
+    ));
+}
+
+/// Hiding one image byte or one spare slot invalidates the entire view.
+/// A failed insertion preserves the existing IDs and live charges for retry.
+#[test]
+fn incomplete_retained_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut programs = Programs::new();
+        let mut budget = Budget::new(&policy);
+        let body = code();
+        let module = module();
+        for program in [&body, &module, &body] {
+            ready(programs.retain(&host, &mut budget, program)).unwrap();
+        }
+        let used = budget.used(Resource::MemoryBytes);
+        for short in [&host.short_code, &host.short_slots] {
+            short.set(true);
+            assert!(matches!(
+                programs.function(CodeId(0), FunctionId(0)),
+                Err(Fault::Capacity)
+            ));
+            short.set(false);
+            let meta = programs.function(CodeId(0), FunctionId(0)).unwrap();
+            assert_eq!(meta.entry, Target(1));
+        }
+        host.short_slots.set(true);
+        assert!(matches!(
+            programs.import_meta(CodeId(1)),
+            Err(Fault::Capacity)
+        ));
+        assert!(matches!(
+            ready(programs.retain(&host, &mut budget, &module)),
+            Err(Fault::Capacity)
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), used);
+        assert_eq!(budget.used(Resource::Modules), 1);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        host.short_slots.set(false);
+        assert_eq!(*programs.import_meta(CodeId(1)).unwrap(), None);
+        assert_eq!(
+            ready(programs.retain(&host, &mut budget, &module)).unwrap(),
+            CodeId(3)
+        );
+    }
 }
 
 /// Failure or suspension of either request must leave existing IDs and
@@ -245,8 +334,11 @@ fn refused_growth() {
                 }
                 assert_eq!(budget.used(Resource::MemoryBytes), bytes);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
-                assert!(programs.valid_function(0, 0));
-                assert!(programs.get(CodeId(1)).is_none());
+                programs.function(CodeId(0), FunctionId(0)).unwrap();
+                assert!(matches!(
+                    programs.borrowed(CodeId(1)),
+                    Err(Fault::InvalidState)
+                ));
             }
             injection.set(Mode::Success);
         }
@@ -281,9 +373,12 @@ fn cancel_during_move() {
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
         assert_eq!(budget.used(Resource::HostOperations), 0);
         for id in 0..4 {
-            assert!(programs.valid_function(id, 0));
+            programs.function(CodeId(id), FunctionId(0)).unwrap();
         }
-        assert!(programs.get(CodeId(4)).is_none());
+        assert!(matches!(
+            programs.borrowed(CodeId(4)),
+            Err(Fault::InvalidState)
+        ));
     }
     panic!("never reached the commit point");
 }
@@ -294,7 +389,7 @@ fn cancel_during_move() {
 fn peak() {
     let program = code();
     let host = Storage::default();
-    let slot = size_of::<ProgramSlot<Vec<u8>>>();
+    let slot = size_of::<ProgramSlot<View<u8>>>();
     let peak = program.byte_len() * 3 + slot * 5;
     for limit in [peak - 1, peak] {
         let mut policy = Policy::permissive();
@@ -317,7 +412,10 @@ fn peak() {
                 budget.used(Resource::MemoryBytes),
                 2 * (program.byte_len() + slot)
             );
-            assert!(programs.get(CodeId(2)).is_none());
+            assert!(matches!(
+                programs.borrowed(CodeId(2)),
+                Err(Fault::InvalidState)
+            ));
         }
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
@@ -334,10 +432,10 @@ fn owned_code() {
     let mut budget = Budget::new(&Policy::default());
     let guard = budget.reserve(&host, Resource::MemoryBytes, size).unwrap();
     let id = ready(programs.adopt(&host, code, guard)).unwrap();
-    assert!(programs.valid_function(id.0, 0));
+    programs.function(id, FunctionId(0)).unwrap();
     assert_eq!(
         budget.used(Resource::MemoryBytes),
-        size + size_of::<ProgramSlot<Vec<u8>>>()
+        size + size_of::<ProgramSlot<View<u8>>>()
     );
 }
 
@@ -371,7 +469,10 @@ fn refused_adoption() {
         Err(Fault::Exhausted(Resource::VerifyWork))
     ));
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
-    assert!(programs.get(CodeId(0)).is_none());
+    assert!(matches!(
+        programs.borrowed(CodeId(0)),
+        Err(Fault::InvalidState)
+    ));
 }
 
 fn save(programs: &Programs<Storage>, budget: &Budget) -> (Vec<Atom>, Checkpoint) {
@@ -402,7 +503,7 @@ fn restore(
     Ok((programs, budget))
 }
 
-fn module() -> Program<Vec<u8>> {
+fn module() -> Program<View<u8>> {
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     let source = format!("/*{}🪶*/ export var x;", " ".repeat(1021));
@@ -482,7 +583,7 @@ fn restored_eval_goal() {
     let id = ready(programs.adopt(&host, program, memory)).unwrap();
     let (mut atoms, saved) = save(&programs, &budget);
     let (restored, _) = restore(&host, &atoms, &saved, &policy).unwrap();
-    assert_eq!(restored.get(id).unwrap().options(), options);
+    assert_eq!(restored.borrowed(id).unwrap().options(), options);
     assert_eq!(atoms[4], Atom::U8(2));
     for tag in [0, 1, 3] {
         atoms[4] = Atom::U8(tag);
@@ -500,7 +601,10 @@ fn retained_snapshots() {
         let mut budget = Budget::new(&policy);
         let (empty, checkpoint) = save(&programs, &budget);
         let (restored, balance) = restore(&host, &empty, &checkpoint, &policy).unwrap();
-        assert!(restored.get(CodeId(0)).is_none());
+        assert!(matches!(
+            restored.borrowed(CodeId(0)),
+            Err(Fault::InvalidState)
+        ));
         assert_eq!(balance.used(Resource::MemoryBytes), 0);
 
         let module = module();
@@ -510,9 +614,12 @@ fn retained_snapshots() {
         let (atoms, saved) = save(&programs, &budget);
         let (mut restored, mut balance) = restore(&host, &atoms, &saved, &policy).unwrap();
         assert_eq!(save(&restored, &balance).0, atoms);
-        assert!(restored.valid_function(0, 0));
-        assert!(!restored.valid_function(1, 0));
-        let dependency = restored.get(CodeId(1)).unwrap();
+        restored.function(CodeId(0), FunctionId(0)).unwrap();
+        assert!(matches!(
+            restored.function(CodeId(1), FunctionId(0)),
+            Err(Fault::InvalidState)
+        ));
+        let dependency = restored.borrowed(CodeId(1)).unwrap();
         assert_eq!(dependency.source(), module.source());
         assert_eq!(
             dependency.module_entry(ModuleEntryId(1)),
@@ -793,7 +900,7 @@ fn nested_pending_images() {
         }
         assert_eq!(
             budget.used(Resource::MemoryBytes),
-            original.byte_len() + size_of::<ProgramSlot<Vec<u8>>>()
+            original.byte_len() + size_of::<ProgramSlot<View<u8>>>()
         );
     }
 }

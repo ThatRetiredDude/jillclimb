@@ -43,7 +43,7 @@ impl Derived {
         else {
             return Err(Fault::InvalidState);
         };
-        let code = programs.get(CodeId(program)).ok_or(Fault::InvalidState)?;
+        let code = programs.borrowed(CodeId(program))?;
         let meta = code
             .function(FunctionId(function))
             .ok_or(Fault::InvalidState)?;

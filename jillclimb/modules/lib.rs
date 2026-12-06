@@ -38,7 +38,7 @@ impl Instance {
     where
         H: HeapHost + EnvironmentHost + ProgramHost,
     {
-        let program = programs.get(code).ok_or(Fault::InvalidState)?;
+        let program = &programs.borrowed(code)?;
         let count = program.sections().module_entries;
         let mut slots = 1_usize;
         for index in 0..count {
@@ -169,7 +169,12 @@ where
             roots = Some(last);
             last
         };
-        if meta.index() <= last || !matches!(heap.kind(meta), Ok(ObjectKind::Ordinary)) {
+        if meta.index() <= last
+            || !matches!(
+                heap.kind(meta).map_err(SnapshotError::link)?,
+                ObjectKind::Ordinary
+            )
+        {
             return Err(SnapshotError::Invalid);
         }
         Ok(())

@@ -892,17 +892,18 @@ impl<H: Runtime> State<H> {
                 input,
                 |kind| {
                     if buffer_snapshot::external(kind) {
-                        return true;
+                        return Ok(true);
                     }
                     if let ObjectKind::Function {
                         program, function, ..
                     } = kind
                     {
-                        programs.valid_function(program, function)
+                        programs.function(CodeId(program), FunctionId(function))?;
+                        Ok(true)
                     } else if let ObjectKind::BigInt(id) = kind {
-                        valid_bigint(id)
+                        Ok(valid_bigint(id))
                     } else {
-                        matches!(
+                        Ok(matches!(
                             kind,
                             // Collection links require fallible reads in the
                             // metered heap scan before publication.
@@ -913,7 +914,7 @@ impl<H: Runtime> State<H> {
                                 | ObjectKind::Promise(_)
                                 | ObjectKind::PromiseFunction(_)
                                 | ObjectKind::RegExp { .. }
-                        )
+                        ))
                     }
                 }
             ))
@@ -986,12 +987,7 @@ impl<H: Runtime> State<H> {
                 else {
                     return Ok(false);
                 };
-                let Some(code) = programs.get(CodeId(program)) else {
-                    return Ok(false);
-                };
-                let Some(meta) = code.function(FunctionId(function)) else {
-                    return Ok(false);
-                };
+                let meta = programs.function(CodeId(program), FunctionId(function))?;
                 if environment != parent.index() || meta.kind.is_arrow() {
                     return Ok(false);
                 }
@@ -1077,9 +1073,8 @@ impl<H: Runtime> State<H> {
                 }) = kind
                 {
                     let meta = programs
-                        .get(CodeId(program))
-                        .and_then(|code| code.function(FunctionId(function)))
-                        .ok_or(SnapshotError::Invalid)?;
+                        .function(CodeId(program), FunctionId(function))
+                        .map_err(SnapshotError::link)?;
                     if meta.kind.is_class() {
                         if home.is_none_or(|id| id.index() <= index) {
                             return Err(SnapshotError::Invalid);
@@ -1099,15 +1094,13 @@ impl<H: Runtime> State<H> {
                 return Err(SnapshotError::Invalid);
             }
             heap.check_fields(input, |field, ordinal| {
-                let Some(code) = programs.get(CodeId(field.program)) else {
-                    return false;
-                };
-                vm_function::valid_field(
-                    code,
+                let code = programs.borrowed(CodeId(field.program))?;
+                Ok(vm_function::valid_field(
+                    &code,
                     FunctionId(field.class),
                     FunctionId(field.initializer),
                     ordinal,
-                )
+                ))
             })?;
         }
         if input.expected(Resource::Frames) != 0 {
@@ -1309,10 +1302,7 @@ where
     H: ProgramHost,
 {
     if let Some(id) = context.code {
-        programs
-            .get(id)
-            .and_then(Program::borrowed)
-            .ok_or(Fault::InvalidState)
+        programs.borrowed(id)
     } else {
         root.and_then(Program::borrowed).ok_or(Fault::InvalidState)
     }
