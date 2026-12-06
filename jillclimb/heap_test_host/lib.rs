@@ -7,6 +7,7 @@ use std::task::{Context, Poll, Waker};
 
 use heap::{HeapHost, HeapSlot};
 use jobs::{JobHost, JobSlot};
+use json_builtin::{JsonHost, JsonRecord};
 use policy::Host;
 
 pub struct Local;
@@ -36,6 +37,14 @@ impl JobHost for Local {
     type JobBuffer = Vec<JobSlot>;
 
     async fn job_buffer(&self, count: usize) -> Result<Self::JobBuffer, Self::Error> {
+        slots(count)
+    }
+}
+
+impl JsonHost for Local {
+    type JsonBuffer = Vec<JsonRecord>;
+
+    async fn json_buffer(&self, count: usize) -> Result<Self::JsonBuffer, Self::Error> {
         slots(count)
     }
 }

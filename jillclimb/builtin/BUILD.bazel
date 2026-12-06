@@ -1,0 +1,31 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "builtin",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/json_builtin",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "builtin_test",
+    src = "test.rs",
+    deps = [
+        ":builtin",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/value",
+    ],
+)

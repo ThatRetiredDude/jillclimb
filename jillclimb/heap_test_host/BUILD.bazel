@@ -8,6 +8,7 @@ host_library(
     deps = [
         "//jillclimb/heap",
         "//jillclimb/jobs",
+        "//jillclimb/json_builtin",
         "//jillclimb/policy",
     ],
 )
