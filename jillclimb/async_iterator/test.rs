@@ -402,3 +402,86 @@ fn ready_job_limit() {
         }
     }
 }
+
+/// A yielded thenable is assimilated at a separate job boundary. Its
+/// rejection closes only a live next or throw, using the current return.
+#[test]
+fn thenable_adoption_preserves_close_and_error_order() {
+    for op in ["next", "return", "throw"] {
+        for done in [false, true] {
+            for policy in [Policy::default(), Policy::permissive()] {
+                let realm = Realm::new(&Local, &policy);
+                wrap(
+                    &realm,
+                    &format!(
+                        "let w,i={{}}, done={done};{}",
+                        r#"
+                    let trace=0, reason={};
+                    const t={get then(){
+                        trace=trace*10+3;
+                        return function(yes,no){
+                            trace=trace*10+4;
+                            no(reason);yes(null);throw 9;
+                        };
+                    }};
+                    function f(){return {
+                        get done(){trace=trace*10+1;return done},
+                        get value(){trace=trace*10+2;return t}
+                    };}
+                    i.next=f; i.return=f; i.throw=f;
+                "#
+                    ),
+                );
+                let input = format!(
+                    "const p=w.{op}();{}",
+                    r#"
+                    Object.defineProperty(i,'return',{get(){
+                        trace=trace*10+5;
+                        return function(){if(this===i)trace=trace*10+6;throw 7};
+                    }});
+                    p.then(()=>{trace=0},err=>{if(err===reason)trace=trace*10+8});
+                    trace;
+                "#
+                );
+                assert_eq!(eval(&realm, &input), Value::Number(123.0));
+                let closed = op != "return" && !done;
+                let at_close = if closed { 123_456.0 } else { 1234.0 };
+                for value in [1234.0, at_close, 10.0 * at_close + 8.0] {
+                    assert!(run(realm.run_next_job()).unwrap());
+                    assert_eq!(eval(&realm, "trace"), Value::Number(value));
+                }
+                assert!(!run(realm.run_next_job()).unwrap());
+            }
+        }
+    }
+}
+
+/// Internal reactions ignore a guest promise's then override. A getter
+/// on the original promise must remain untouched even after disposal.
+#[test]
+fn disposal_and_yield_ignore_guest_then() {
+    let realm = Realm::new(&Local, &Policy::default());
+    wrap(
+        &realm,
+        r#"
+        let w, d=Promise.withResolvers(), trace=0;
+        let i={ next(){return {value:d.promise}} };
+        Object.defineProperty(d.promise,"then",{ get(){throw 9} });
+    "#,
+    );
+    eval(
+        &realm,
+        r#"
+        const obj={return(){return d.promise}};
+        obj.finish=w[Symbol.asyncDispose];
+        obj.finish().then(n=>{if(n===undefined)trace=trace*10+1});
+        w.next().then(x=>{trace=trace*10+x.value});
+        d.resolve(2);
+    "#,
+    );
+    for trace in [0.0, 0.0, 1.0, 12.0] {
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(&realm, "trace"), Value::Number(trace));
+    }
+    assert!(!run(realm.run_next_job()).unwrap());
+}
