@@ -3,9 +3,9 @@
 #![forbid(unsafe_code)]
 
 use access::{Get, Set};
-use bytecode::{Constant, ConstantId, Program, Text};
+use bytecode::{Constant, ConstantId, Declaration, Instruction, Program, Target, Text};
 use call::ErrorKind;
-use environment::{Assignment, EnvironmentHost, EnvironmentId, Environments};
+use environment::{Assignment, BindingKind, EnvironmentHost, EnvironmentId, Environments};
 use heap::{Heap, HeapHost};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
@@ -20,6 +20,110 @@ pub struct Bindings<'a, H: HeapHost + EnvironmentHost> {
 }
 
 impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
+    /// Instantiate one verified declaration prologue before executing its
+    /// body. Global declaration conflicts are runtime guest exceptions.
+    pub async fn instantiate<B>(
+        &mut self,
+        program: &Program<B>,
+        start: Target,
+    ) -> Result<Result<Target, ErrorKind>, Fault<H::Error>>
+    where
+        B: AsRef<[u8]>,
+    {
+        let global = self.scope == EnvironmentId::GLOBAL;
+        let mut end = start;
+        let mut slots = 0usize;
+        let mut units = 0usize;
+        let mut bindings = 0usize;
+        while let Instruction::Declare { name, kind } =
+            program.instruction(end).ok_or(Fault::InvalidState)?
+        {
+            self.budget.charge(self.host, Resource::Fuel, 1)?;
+            let Some(Constant::String(text)) = program.constant(name) else {
+                return Err(Fault::InvalidState);
+            };
+            slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+            units = units
+                .checked_add(usize::try_from(text.len).map_err(|_| Fault::Overflow)?)
+                .ok_or(Fault::Overflow)?;
+            if global && kind == Declaration::Var {
+                slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+            } else {
+                bindings = bindings.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+            end.0 = end.0.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        if start == end {
+            return Err(Fault::InvalidState);
+        }
+        self.env.reserve(self.host, self.budget, bindings).await?;
+        self.heap
+            .reserve(self.host, self.budget, slots, units)
+            .await?;
+        let mut properties = self.heap.batch().globals()?;
+        let mut declarations = self.env.declarations(self.scope)?;
+        let mut prohibited = false;
+        // Globals check every lexical conflict before reporting an
+        // uncreatable var. Locals deduplicate vars before adding lexicals.
+        for vars in [!global, global] {
+            for pc in start.0..end.0 {
+                self.budget.charge(self.host, Resource::Fuel, 1)?;
+                let Some(Instruction::Declare { name, kind }) = program.instruction(Target(pc))
+                else {
+                    return Err(Fault::InvalidState);
+                };
+                if vars != (kind == Declaration::Var) {
+                    continue;
+                }
+                let Some(Constant::String(text)) = program.constant(name) else {
+                    return Err(Fault::InvalidState);
+                };
+                let units = program.text(text).ok_or(Fault::InvalidState)?;
+                let name = intern(self.host, self.budget, &mut properties, units)?;
+                if global {
+                    if vars {
+                        if declarations.contains(self.host, self.budget, name)? {
+                            return Ok(Err(ErrorKind::Syntax));
+                        }
+                        if !properties.stage_global_var(self.host, self.budget, name)? {
+                            prohibited = true;
+                        }
+                        continue;
+                    }
+                    let object = properties.intrinsic(Intrinsic::Global)?;
+                    if properties
+                        .own(self.host, self.budget, object, PropertyKey::String(name))?
+                        .is_some_and(|p| !p.configurable)
+                    {
+                        return Ok(Err(ErrorKind::Syntax));
+                    }
+                }
+                let mode = match kind {
+                    Declaration::Var | Declaration::Let => BindingKind::Mutable,
+                    Declaration::Const => BindingKind::Immutable,
+                    Declaration::FunctionName if !global => BindingKind::FunctionName,
+                    Declaration::FunctionName => return Err(Fault::InvalidState),
+                    _ => return Err(Fault::Unsupported),
+                };
+                let value = vars.then_some(Value::Undefined);
+                if declarations
+                    .create(self.host, self.budget, name, mode, value)?
+                    .is_none()
+                    && !vars
+                {
+                    return Ok(Err(ErrorKind::Syntax));
+                }
+            }
+        }
+        if prohibited {
+            return Ok(Err(ErrorKind::Type));
+        }
+        self.budget.check(self.host)?;
+        properties.commit()?;
+        declarations.commit()?;
+        Ok(Ok(end))
+    }
+
     pub fn initialize(&mut self, name: StringId, value: Value) -> Result<(), Fault<H::Error>> {
         let id = self
             .env

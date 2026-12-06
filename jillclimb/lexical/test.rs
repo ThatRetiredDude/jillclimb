@@ -242,3 +242,57 @@ fn global_attributes() {
     assert_eq!(b.load(name, true).unwrap(), Access::Value(Value::Null));
     assert!(!b.delete(name).unwrap());
 }
+
+/// Global declarations publish as a group. Duplicate var declarations
+/// create one non-configurable property and never reset an existing value.
+#[test]
+fn script_prologues() {
+    let (mut heap, mut env, mut budget) = global();
+    let mut b = Bindings {
+        host: &Local,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: EnvironmentId::GLOBAL,
+    };
+    let x = b.heap.intern_str(b.host, b.budget, "x").unwrap();
+    let y = b.heap.intern_str(b.host, b.budget, "y").unwrap();
+    let vars = Instruction::Declare {
+        name: ConstantId(0),
+        kind: bytecode::Declaration::Var,
+    };
+    let first = Instruction::Declare {
+        name: ConstantId(0),
+        kind: bytecode::Declaration::Let,
+    };
+    let second = Instruction::Declare {
+        name: ConstantId(1),
+        kind: bytecode::Declaration::Const,
+    };
+    let names = [
+        Constant::String(Text { start: 0, len: 1 }),
+        Constant::String(Text { start: 1, len: 1 }),
+    ];
+    let make = |decls: &[Instruction]| program(&[120, 121], &names, decls);
+    let pc = bytecode::Target(0);
+    let code = make(&[vars, vars]);
+    assert_eq!(
+        run(b.instantiate(&code, pc)).unwrap(),
+        Ok(bytecode::Target(2))
+    );
+    assert_eq!(b.load(x, false).unwrap(), Access::Value(Value::Undefined));
+    assert!(!b.delete(x).unwrap());
+    run(b.store(x, Value::Null, true)).unwrap();
+    run(b.instantiate(&code, pc)).unwrap().unwrap();
+    assert_eq!(b.load(x, false).unwrap(), Access::Value(Value::Null));
+    assert_eq!(
+        run(b.instantiate(&make(&[second, first]), pc)).unwrap(),
+        Err(ErrorKind::Syntax)
+    );
+    assert!(b.env.own(b.host, b.budget, b.scope, y).unwrap().is_none());
+    run(b.instantiate(&make(&[second]), pc)).unwrap().unwrap();
+    assert_eq!(
+        b.load(y, true).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+}
