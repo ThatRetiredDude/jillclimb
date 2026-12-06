@@ -5,6 +5,7 @@
 
 use core::convert::Infallible;
 use core::future::Future;
+use core::pin::pin;
 
 use policy::{Budget, Fault, Host, Reservation, Resource};
 use value::Value;
@@ -63,16 +64,82 @@ where
     /// Push a guest function or a resumable builtin. All growth is charged
     /// while old buffers remain live. Until both requests succeed, the
     /// suspended callers and active frame are unchanged.
-    pub async fn push(
+    pub fn push(
         &mut self,
         host: &H,
         context: C,
         registers: usize,
         args: Arguments<'_>,
-    ) -> Result<(), Fault<H::Error>> {
-        let next = self.active.child(context, registers, args)?;
+    ) -> impl Future<Output = Result<(), Fault<H::Error>>> {
+        self.enter(
+            host,
+            context,
+            registers,
+            Window::New(args),
+            move |budget, added, refund| {
+                let inputs = if let Arguments::Values(values) = args {
+                    values
+                } else {
+                    &[]
+                };
+                let (values, registers) = added
+                    .split_at_mut_checked(inputs.len())
+                    .ok_or(Fault::Capacity)?;
+                for (dst, src) in values.iter_mut().zip(inputs) {
+                    budget.check(host)?;
+                    *dst = *src;
+                }
+                for register in registers {
+                    budget.check(host)?;
+                    *register = Value::Undefined;
+                }
+                budget.check(host)?;
+                budget.release(Resource::MemoryBytes, refund)
+            },
+        )
+    }
+
+    /// Transfer one already charged frame from the realm's suspension table.
+    /// After storage requests succeed, the synchronous commit fills arguments
+    /// followed by registers, consumes the parked image and refunds the given
+    /// superseded stack bytes together with the image's storage.
+    pub fn resume<F>(
+        &mut self,
+        host: &H,
+        context: C,
+        arguments: usize,
+        registers: usize,
+        commit: F,
+    ) -> impl Future<Output = Result<(), Fault<H::Error>>>
+    where
+        F: FnOnce(&mut Budget, &mut [Value], usize) -> Result<(), Fault<H::Error>>,
+    {
+        self.enter(host, context, registers, Window::Resumed(arguments), commit)
+    }
+
+    async fn enter<F>(
+        &mut self,
+        host: &H,
+        context: C,
+        registers: usize,
+        window: Window<'_>,
+        commit: F,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        F: FnOnce(&mut Budget, &mut [Value], usize) -> Result<(), Fault<H::Error>>,
+    {
+        let charge = match window {
+            Window::New(_) => 1,
+            Window::Resumed(_) => {
+                if self.budget.used(Resource::Frames) <= self.depth {
+                    return Err(Fault::InvalidState);
+                }
+                0
+            }
+        };
+        let next = self.active.child(context, registers, window)?;
         let depth = self.depth.checked_add(1).ok_or(Fault::Overflow)?;
-        let mut frame = self.budget.reserve(host, Resource::Frames, 1)?;
+        let mut frame = self.budget.reserve(host, Resource::Frames, charge)?;
         let added = next
             .end
             .checked_sub(self.active.end)
@@ -95,50 +162,30 @@ where
             self.saved.capacity
         };
         let saved_len = self.depth.saturating_sub(1);
-        let (mut saved, mut saved_bytes) = self
-            .saved
-            .prepare(host, &mut frame, saved_len, saved_capacity, |n| {
-                host.frames(n)
-            })
-            .await?;
+        let (mut saved, mut saved_bytes) = pin!(self.saved.prepare(
+            host,
+            &mut frame,
+            saved_len,
+            saved_capacity,
+            |n| { host.frames(n) }
+        ))
+        .await?;
         let value_capacity =
             saved_bytes.growth::<Value, _>(self.values.capacity, next.end, usize::MAX)?;
-        let (mut values, mut value_bytes) = self
-            .values
-            .prepare(
-                host,
-                &mut saved_bytes,
-                self.active.end,
-                value_capacity,
-                |n| host.registers(n),
-            )
-            .await?;
+        let (mut values, mut value_bytes) = pin!(self.values.prepare(
+            host,
+            &mut saved_bytes,
+            self.active.end,
+            value_capacity,
+            |n| host.registers(n),
+        ))
+        .await?;
 
-        let buffer = values.as_mut().unwrap_or(&mut self.values).slots_mut()?;
-        if let Arguments::Values(inputs) = args {
-            let target = buffer
-                .get_mut(next.args_start..next.args_end)
-                .ok_or(Fault::Capacity)?;
-            for (dst, src) in target.iter_mut().zip(inputs) {
-                value_bytes.check(host)?;
-                *dst = *src;
-            }
-        }
-        for register in buffer
-            .get_mut(next.start..next.end)
-            .ok_or(Fault::Capacity)?
-        {
-            value_bytes.check(host)?;
-            *register = Value::Undefined;
-        }
-        value_bytes.check(host)?;
         if self.depth != 0 {
             let slots = saved.as_mut().unwrap_or(&mut self.saved).slots_mut()?;
             *slots.get_mut(saved_len).ok_or(Fault::Capacity)? = self.active;
         }
 
-        // Refund the two superseded charges atomically. Publication and
-        // buffer replacement cannot suspend or fail from this point on.
         let old_saved = if saved.is_some() { self.saved.bytes } else { 0 };
         let old_values = if values.is_some() {
             self.values.bytes
@@ -146,7 +193,14 @@ where
             0
         };
         let old_bytes = old_saved.checked_add(old_values).ok_or(Fault::Overflow)?;
-        value_bytes.release(Resource::MemoryBytes, old_bytes)?;
+        let buffer = values.as_mut().unwrap_or(&mut self.values).slots_mut()?;
+        let added = buffer
+            .get_mut(self.active.end..next.end)
+            .ok_or(Fault::Capacity)?;
+        value_bytes.check(host)?;
+        // Only unused capacity was touched. Commit the transfer before
+        // publishing either replacement, with no further host accesses.
+        commit(&mut value_bytes, added, old_bytes)?;
         if let Some(saved) = saved {
             self.saved = saved;
         }
@@ -185,6 +239,29 @@ where
     /// buffer capacity for subsequent calls until the evaluation ends.
     pub fn pop(&mut self) -> Result<C, Fault<H::Error>> {
         let context = self.active.context.ok_or(Fault::InvalidState)?;
+        let (depth, parent) = self.parent()?;
+        self.budget.release(Resource::Frames, 1)?;
+        self.depth = depth;
+        self.active = parent;
+        Ok(context)
+    }
+
+    /// Save a read-only image of the active frame, then leave it without
+    /// refunding its charge. If saving fails or is dropped, the stack is intact.
+    pub async fn park<F>(&mut self, save: F) -> Result<C, Fault<H::Error>>
+    where
+        F: AsyncFnOnce(&mut Budget, C, &[Value], &[Value]) -> Result<(), Fault<H::Error>>,
+    {
+        let (depth, parent) = self.parent()?;
+        let view = self.top()?;
+        let context = *view.context;
+        pin!(save(view.budget, context, view.arguments, view.registers)).await?;
+        self.depth = depth;
+        self.active = parent;
+        Ok(context)
+    }
+
+    fn parent(&mut self) -> Result<(usize, Frame<C>), Fault<H::Error>> {
         let depth = self.depth.checked_sub(1).ok_or(Fault::InvalidState)?;
         let parent = if let Some(slot) = depth.checked_sub(1) {
             let caller = self.saved.slots_mut()?.get(slot).ok_or(Fault::Capacity)?;
@@ -195,10 +272,7 @@ where
         } else {
             Frame::default()
         };
-        self.budget.release(Resource::Frames, 1)?;
-        self.depth = depth;
-        self.active = parent;
-        Ok(context)
+        Ok((depth, parent))
     }
 }
 
@@ -251,18 +325,11 @@ pub struct Frame<C> {
 }
 
 impl<C> Frame<C> {
-    fn child<E>(
-        &self,
-        context: C,
-        registers: usize,
-        args: Arguments<'_>,
-    ) -> Result<Self, Fault<E>> {
-        let (args_start, args_end, start) = match args {
-            Arguments::Values(values) => {
-                let end = self.end.checked_add(values.len()).ok_or(Fault::Overflow)?;
-                (self.end, end, end)
-            }
-            Arguments::Registers { first, count } => {
+    fn child<E>(&self, context: C, registers: usize, window: Window<'_>) -> Result<Self, Fault<E>> {
+        let (args_start, args_end, start) = match window {
+            Window::New(Arguments::Values(values)) => self.inline(values.len())?,
+            Window::Resumed(count) => self.inline(count)?,
+            Window::New(Arguments::Registers { first, count }) => {
                 let begin = self.start.checked_add(first).ok_or(Fault::Overflow)?;
                 let end = begin.checked_add(count).ok_or(Fault::Overflow)?;
                 if self.context.is_none() || end > self.end {
@@ -270,7 +337,7 @@ impl<C> Frame<C> {
                 }
                 (begin, end, self.end)
             }
-            Arguments::Forward { skip } => {
+            Window::New(Arguments::Forward { skip }) => {
                 if self.context.is_none() {
                     return Err(Fault::InvalidState);
                 }
@@ -286,6 +353,10 @@ impl<C> Frame<C> {
             start,
             end,
         })
+    }
+    fn inline<E>(&self, count: usize) -> Result<(usize, usize, usize), Fault<E>> {
+        let end = self.end.checked_add(count).ok_or(Fault::Overflow)?;
+        Ok((self.end, end, end))
     }
 }
 
@@ -349,7 +420,8 @@ impl<B> Storage<B> {
             return Ok((None, budget.reserve(host, Resource::MemoryBytes, 0)?));
         }
         budget.charge(host, Resource::Fuel, live)?;
-        let (buffer, mut charge) = budget.storage(host, capacity, || request(capacity)).await?;
+        let (buffer, mut charge) =
+            pin!(budget.storage(host, capacity, || request(capacity))).await?;
         let bytes = capacity
             .checked_mul(size_of::<T>())
             .ok_or(Fault::Overflow)?;
@@ -366,4 +438,10 @@ impl<B> Storage<B> {
         }
         Ok((Some(next), charge))
     }
+}
+
+#[derive(Clone, Copy)]
+enum Window<'a> {
+    New(Arguments<'a>),
+    Resumed(usize),
 }

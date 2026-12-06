@@ -377,3 +377,60 @@ fn forwarding() {
     drop(stack);
     clean(&host, &budget);
 }
+
+/// A parked frame keeps its charge even after the active stack is dropped.
+/// Resuming transfers that charge at the exact limit and restores both windows.
+#[test]
+fn park_and_resume() {
+    let host = TestHost::default();
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Frames, Limit::Finite(1));
+    let mut budget = Budget::new(&policy);
+    let mut stack = Stack::new(&mut budget);
+    let args = [Value::Boolean(true)];
+    let values = [Value::Number(2.0), Value::Null];
+    assert!(matches!(
+        ready(
+            stack.resume(&host, 7, args.len(), values.len(), |_, _, _| panic!(
+                "missing charge"
+            ))
+        ),
+        Err(Fault::InvalidState)
+    ));
+    ready(stack.push(&host, 7, 2, Arguments::Values(&args))).unwrap();
+    stack.top().unwrap().registers.copy_from_slice(&values);
+    let failed = ready(stack.park(async |_, _, _, _| Err(Fault::Capacity)));
+    assert!(matches!(failed, Err(Fault::Capacity)));
+    assert_eq!(*stack.top().unwrap().context, 7);
+    let parked = ready(stack.park(async |_, context, a, r| {
+        assert_eq!(context, 7);
+        assert_eq!(a, args);
+        assert_eq!(r, values);
+        Ok(())
+    }))
+    .unwrap();
+    assert!(stack.is_empty());
+    drop(stack);
+    assert_eq!(budget.used(Resource::Frames), 1);
+    let mut stack = Stack::new(&mut budget);
+    ready(stack.resume(
+        &host,
+        parked,
+        args.len(),
+        values.len(),
+        |budget, slots, refund| {
+            let (a, r) = slots.split_at_mut(args.len());
+            a.copy_from_slice(&args);
+            r.copy_from_slice(&values);
+            budget.release(Resource::MemoryBytes, refund)
+        },
+    ))
+    .unwrap();
+    let view = stack.top().unwrap();
+    assert_eq!(*view.context, 7);
+    assert_eq!(view.arguments, args);
+    assert_eq!(view.registers, values);
+    assert_eq!(view.budget.used(Resource::Frames), 1);
+    drop(stack);
+    clean(&host, &budget);
+}
