@@ -44,3 +44,13 @@ host_test(
         "//jillclimb/view_builtin",
     ],
 )
+
+host_test(
+    name = "script",
+    size = "small",
+    src = "script.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

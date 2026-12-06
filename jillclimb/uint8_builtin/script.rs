@@ -1,0 +1,84 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use host::{Local, run};
+use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+
+fn check(source: &str) {
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap_or_else(|e| panic!("{source} {e:?}"));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let result = run(realm.execute(&program)).unwrap_or_else(|e| panic!("{source} {e:?}"));
+        assert_eq!(result, Value::Boolean(true), "{source}");
+    }
+}
+
+/// Borrowed static methods still create the intrinsic view. A subarray
+/// setter leaves adjacent bytes intact and reports consumed whitespace.
+#[test]
+fn codec_aliases() {
+    check(
+        "var decode = Uint8Array.fromHex, a = decode('ff0000ff'); \
+         var b = a.subarray(1, 3); \
+         var p = b.setFromBase64(' -_8= ', {alphabet:'base64url'}); \
+         p.read === 6 && p.written === 2 && a.toHex() === 'fffbffff' && \
+         b.toBase64({omitPadding:true}) === '+/8'",
+    );
+}
+
+/// A malformed suffix produces a catchable `SyntaxError` after the
+/// successful prefix has been published through every shared view.
+#[test]
+fn malformed_suffix() {
+    check(
+        "var a = Uint8Array.fromBase64('AAAAAA=='); var n = 0; \
+         try { a.setFromHex('12xx'); } catch(e) { if (e instanceof SyntaxError) n++; } \
+         var first = a.at(0); \
+         try { a.setFromBase64('AQID?'); } catch(e) { if (e instanceof SyntaxError) n++; } \
+         n === 2 && first === 18 && a.toHex() === '01020300'",
+    );
+}
+
+/// Both option getters run before bounds checking. They can grow a
+/// length-tracking destination or detach the source before encoding.
+#[test]
+fn option_effects() {
+    check(
+        "var b = new ArrayBuffer(1, { maxByteLength: 2 }); var t = new Uint8Array(b); \
+         var trace = 0; \
+         var p = t.setFromBase64('-_8=', { \
+            get alphabet() { trace = trace * 10 + 1; b.resize(2); return 'base64url'; }, \
+            get lastChunkHandling() { trace = trace * 10 + 2; return 'strict'; } \
+         }); \
+         var bytes = t.toHex(); var caught = false; \
+         try { t.toBase64({ get omitPadding() { b.transfer(); return true; } }); } \
+         catch(e) { caught = e instanceof TypeError; } \
+         trace === 12 && p.written === 2 && bytes === 'fbff' && caught",
+    );
+}
+
+/// Nested option getters consume guest frames without native recursion.
+#[test]
+fn nested_options() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            check(
+                "function nested(n) { \
+           if (n === 0) return 'base64'; \
+           var a = Uint8Array.fromBase64('AA==', { get alphabet() { return nested(n - 1); } }); \
+           return a.at(0) === 0 ? 'base64' : 'invalid'; \
+         } \
+         nested(32) === 'base64'",
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
