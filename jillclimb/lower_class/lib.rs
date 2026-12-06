@@ -170,7 +170,7 @@ where
     } else {
         None
     };
-    let function = constructor(pass, body, node.span, fixed)?;
+    let function = prepare(pass, class, body, node.span, fixed, binding.is_some())?;
     let closure = if let Name::Computed(key) = name {
         Instruction::NamedClosure {
             dst: class,
@@ -207,11 +207,15 @@ where
     Ok(())
 }
 
-fn constructor<H, F>(
+/// Establish every private name before computed keys run. Even an
+/// anonymous class allocates fresh identities on each evaluation.
+fn prepare<H, F>(
     pass: &mut Pass<'_, H, F>,
+    class: Register,
     body: Node,
     source: Span,
     name: Option<ConstantId>,
+    mut scoped: bool,
 ) -> Result<FunctionId, Fault<H::Error>>
 where
     H: CodeHost,
@@ -222,14 +226,34 @@ where
     let mut explicit = None;
     while let Some(id) = next {
         pass.charge(1)?;
-        let member = pass.node(id)?;
+        let outer = pass.node(id)?;
+        let member = if outer.kind == Kind::Static {
+            pass.node(outer.first_child.ok_or(Fault::InvalidState)?)?
+        } else {
+            outer
+        };
         if member.kind == Kind::Constructor {
             let key = pass.take(member.first_child.ok_or(Fault::InvalidState)?)?;
             explicit = Some(key.next.ok_or(Fault::InvalidState)?);
         } else if member.kind == Kind::Field {
-            count = count.checked_add(1).ok_or(Fault::Overflow)?;
+            if outer.kind != Kind::Static {
+                count = count.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+            let key = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
+            if key.kind == Kind::PrivateIdentifier {
+                if !scoped {
+                    pass.emit(Instruction::EnterScope)?;
+                    pass.push(class, Task::Emit(Instruction::LeaveScope))?;
+                    scoped = true;
+                }
+                let name = pass.name(key)?;
+                pass.emit(Instruction::Declare {
+                    name,
+                    kind: Declaration::PrivateName,
+                })?;
+            }
         }
-        next = member.next;
+        next = outer.next;
     }
     if let Some(id) = explicit {
         lower_function::constructor(pass, id, name, count)
@@ -262,8 +286,19 @@ where
     if !matches!(member.kind, Kind::Constructor | Kind::StaticBlock) {
         let property = member.first_child.ok_or(Fault::InvalidState)?;
         if pass.node(property)?.kind == Kind::PrivateIdentifier {
-            // TODO(anp) bind private elements to their class's private environment.
-            return Err(Fault::Unsupported);
+            if member.kind != Kind::Field {
+                // TODO(anp) install private methods and accessor pairs before fields.
+                return Err(Fault::Unsupported);
+            }
+            // Only the spelling is needed for NamedEvaluation. AddPrivate
+            // resolves the identity in the initializer's captured scope.
+            let name = pass.take(property)?;
+            let constant = pass.name(name)?;
+            pass.emit(Instruction::LoadConstant {
+                dst: cursor.key,
+                constant,
+            })?;
+            return Ok(());
         }
         pass.push(cursor.key, Task::Node(property))?;
     }
@@ -291,7 +326,10 @@ where
         cursor.statics.get_or_insert(cursor.current);
     } else if member.kind != Kind::Constructor {
         let name = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
-        if !matches!(name.kind, Kind::PropertyName | Kind::String) {
+        if !matches!(
+            name.kind,
+            Kind::PropertyName | Kind::String | Kind::PrivateIdentifier
+        ) {
             pass.emit(Instruction::ToPropertyKey { dst: key, src: key })?;
         }
         if member.kind == Kind::Field {
@@ -370,7 +408,7 @@ where
                 continue;
             }
             let name = pass.node(node.first_child.ok_or(Fault::InvalidState)?)?;
-            if name.next.is_none() {
+            if name.next.is_none() && name.kind != Kind::PrivateIdentifier {
                 pass.load(scratch, Constant::Undefined)?;
                 pass.emit(Instruction::DefineProperty {
                     object: class,
@@ -448,15 +486,23 @@ where
     let value = pass.after(key)?;
     pass.emit(Instruction::This { dst })?;
     pass.emit(Instruction::Argument { dst: key, index: 0 })?;
-    pass.push(
-        dst,
-        Task::Emit(Instruction::DefineProperty {
+    let property = pass.node(child)?;
+    let add = if property.kind == Kind::PrivateIdentifier {
+        let name = pass.name(property)?;
+        Instruction::AddPrivate {
+            object: dst,
+            name,
+            value,
+        }
+    } else {
+        Instruction::DefineProperty {
             object: dst,
             key,
             value,
-        }),
-    )?;
-    if let Some(expr) = pass.node(child)?.next {
+        }
+    };
+    pass.push(dst, Task::Emit(add))?;
+    if let Some(expr) = property.next {
         pass.push(value, Task::Computed(expr, key))
     } else {
         pass.load(value, Constant::Undefined)

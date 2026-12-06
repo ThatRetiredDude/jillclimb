@@ -157,3 +157,62 @@ fn compilation_cutoffs() {
     }
     panic!("compile budget exceeded");
 }
+
+/// Anonymous classes need their own scope for instance and static private
+/// names. Key evaluation follows all declarations. Synthetic initializers
+/// add private elements even when the field has no expression.
+#[test]
+fn private_definitions() {
+    let program = program(r"(class { [0] = 1; #\u0078; static #\u{1d49c}; })");
+    let mut declared = Vec::new();
+    let mut added = Vec::new();
+    let mut closure = false;
+    let mut scopes = 0;
+    for index in 0..program.layout().instructions {
+        let (name, names) = match program.instruction(Target(index)).unwrap() {
+            Instruction::EnterScope => {
+                scopes += 1;
+                continue;
+            }
+            Instruction::Declare {
+                name,
+                kind: bytecode::Declaration::PrivateName,
+            } => {
+                assert!(!closure);
+                (name, &mut declared)
+            }
+            Instruction::Closure { .. } => {
+                closure = true;
+                continue;
+            }
+            Instruction::AddPrivate { name, .. } => (name, &mut added),
+            _ => continue,
+        };
+        let Some(Constant::String(text)) = program.constant(name) else {
+            panic!("expected private name");
+        };
+        let units: Vec<_> = program.text(text).unwrap().collect();
+        names.push(String::from_utf16(&units).unwrap());
+    }
+    assert!(closure);
+    assert_eq!(scopes, 1);
+    assert_eq!(declared, ["#x", "#\u{1d49c}"]);
+    assert_eq!(declared, added);
+}
+
+/// Minimal private classes fit the syntax-sized compiler work stack.
+#[test]
+fn minimal_private_classes() {
+    for source in [
+        "(class {#x})",
+        "(class {static #x})",
+        "class C {#x=0}",
+        "class C{static #x}",
+    ] {
+        let program = program(source);
+        assert_eq!(program.sections().functions, 2);
+        let init = program.function(FunctionId(1)).unwrap();
+        assert_eq!(init.kind, FunctionKind::Initializer);
+        assert!(init.strict);
+    }
+}
