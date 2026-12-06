@@ -249,6 +249,16 @@ intrinsics! {
     81 Float32ArrayPrototype => TypedArrayPrototype;
     82 Float64Array => TypedArray;
     83 Float64ArrayPrototype => TypedArrayPrototype;
+    84 Map => FunctionPrototype;
+    85 MapPrototype => ObjectPrototype;
+    86 MapIteratorPrototype => IteratorPrototype;
+    87 Set => FunctionPrototype;
+    88 SetPrototype => ObjectPrototype;
+    89 SetIteratorPrototype => IteratorPrototype;
+    90 WeakMap => FunctionPrototype;
+    91 WeakMapPrototype => ObjectPrototype;
+    92 WeakSet => FunctionPrototype;
+    93 WeakSetPrototype => ObjectPrototype;
 }
 
 symbols! {
@@ -879,6 +889,71 @@ builtins! {
             2154 SetFromHex(1, "setFromHex");
             2155 ToBase64(0, "toBase64");
             2156 ToHex(0, "toHex");
+        }
+    }
+    Collection(CollectionMethod) {
+        Global {
+            2200 Map(0, "Map", Map, MapPrototype);
+            2201 Set(0, "Set", Set, SetPrototype);
+            2202 WeakMap(0, "WeakMap", WeakMap, WeakMapPrototype);
+            2203 WeakSet(0, "WeakSet", WeakSet, WeakSetPrototype);
+        }
+        Map {
+            2204 MapGroupBy(2, "groupBy");
+            2205 MapSpecies(0, get [Species]);
+        }
+        MapPrototype {
+            2206 MapClear(0, "clear");
+            2207 MapDelete(1, "delete");
+            2208 MapEntries(0, "entries");
+            2209 MapForEach(1, "forEach");
+            2210 MapGet(1, "get");
+            2211 MapGetOrInsert(2, "getOrInsert");
+            2212 MapGetOrInsertComputed(2, "getOrInsertComputed");
+            2213 MapHas(1, "has");
+            2214 MapKeys(0, "keys");
+            2215 MapSet(2, "set");
+            2216 MapSize(0, get "size");
+            2217 MapValues(0, "values");
+        }
+        MapIteratorPrototype {
+            2218 MapNext(0, "next");
+        }
+        Set {
+            2219 SetSpecies(0, get [Species]);
+        }
+        SetPrototype {
+            2220 SetAdd(1, "add");
+            2221 SetClear(0, "clear");
+            2222 SetDelete(1, "delete");
+            2223 SetDifference(1, "difference");
+            2224 SetEntries(0, "entries");
+            2225 SetForEach(1, "forEach");
+            2226 SetHas(1, "has");
+            2227 SetIntersection(1, "intersection");
+            2228 SetIsDisjointFrom(1, "isDisjointFrom");
+            2229 SetIsSubsetOf(1, "isSubsetOf");
+            2230 SetIsSupersetOf(1, "isSupersetOf");
+            2231 SetSize(0, get "size");
+            2232 SetSymmetricDifference(1, "symmetricDifference");
+            2233 SetUnion(1, "union");
+            2234 SetValues(0, "values");
+        }
+        SetIteratorPrototype {
+            2235 SetNext(0, "next");
+        }
+        WeakMapPrototype {
+            2236 WeakMapDelete(1, "delete");
+            2237 WeakMapGet(1, "get");
+            2238 WeakMapGetOrInsert(2, "getOrInsert");
+            2239 WeakMapGetOrInsertComputed(2, "getOrInsertComputed");
+            2240 WeakMapHas(1, "has");
+            2241 WeakMapSet(2, "set");
+        }
+        WeakSetPrototype {
+            2242 WeakSetAdd(1, "add");
+            2243 WeakSetDelete(1, "delete");
+            2244 WeakSetHas(1, "has");
         }
     }
 }
