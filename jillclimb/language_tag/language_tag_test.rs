@@ -76,6 +76,7 @@ fn malformed() {
         "en-u",
         "en-a-u-ca",
         "en-u-a0",
+        "aa-u-aa-aa-a0",
         "en-U-cc-U-dd",
         "en-u-123456789",
         "en-t-latn",
