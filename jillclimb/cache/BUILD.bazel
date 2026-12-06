@@ -19,3 +19,13 @@ host_test(
         "//jillclimb",
     ],
 )
+
+host_test(
+    name = "storage_test",
+    src = "storage_test.rs",
+    deps = [
+        ":cache",
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

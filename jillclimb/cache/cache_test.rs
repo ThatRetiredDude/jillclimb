@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::cell::RefCell;
 use std::collections::TryReserveError;
 use std::convert::Infallible;
 use std::slice::Iter;
@@ -12,12 +13,38 @@ use jillclimb::bytecode::{
     Target, Text,
 };
 use jillclimb::{
-    Budget, CacheError, CacheHeader, CacheReader, CacheRecord, CompileOptions, ExecutionError,
-    Fault, Goal, Limit, Policy, Realm, Resource, Value, compile, export_cache, import_cache,
+    Budget, CacheError, CacheHeader, CacheReader, CacheRecord, Capability, CompileOptions,
+    ExecutionError, ExtensionHost, Fault, Goal, Host, Limit, Policy, Realm, Resource, Value,
+    compile, export_cache, import_cache,
 };
 
 const RETURN: CacheRecord<'static> =
     CacheRecord::Instruction(Instruction::Return { src: Register(0) });
+
+#[derive(Default)]
+struct Services(RefCell<Vec<Capability>>);
+
+impl Host for Services {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
+        self.0.borrow_mut().push(Capability::Clock);
+        Ok(Some(17))
+    }
+
+    async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
+        self.0.borrow_mut().push(Capability::Random);
+        Ok(Some(1 << 63))
+    }
+}
+
+impl ExtensionHost for Services {}
+
+host::implement_storage!(Services);
 
 struct Tape<'a> {
     records: Iter<'a, CacheRecord<'a>>,
@@ -116,6 +143,45 @@ fn isolated_reuse() {
         assert!(matches!(
             run(realm.execute(&imported)),
             Err(ExecutionError::Fault(Fault::Exhausted(which))) if which == resource
+        ));
+    }
+}
+
+/// Compilation and import cannot call or grant clock and random services.
+/// Host effects and guest exceptions agree across fresh and cached code.
+#[test]
+fn capabilities_belong_to_the_realm() {
+    let policy = Policy::permissive();
+    let options = CompileOptions::default();
+    let source = "throw Date.now() + Math.random() + Date.now()";
+    let producer = Services::default();
+    let compiled = run(compile(&producer, source, options, &policy)).unwrap();
+    let imported = run(import_cache(
+        &producer,
+        source,
+        options,
+        &policy,
+        &mut export_cache(&compiled),
+    ))
+    .unwrap();
+    assert!(producer.0.borrow().is_empty());
+    for program in [&compiled, &imported] {
+        let host = Services::default();
+        let granted = Realm::new(&host, &Policy::default());
+        assert!(matches!(
+            run(granted.execute(program)),
+            Err(ExecutionError::Exception(Value::Number(34.5)))
+        ));
+        assert_eq!(
+            host.0.borrow().as_slice(),
+            [Capability::Clock, Capability::Random, Capability::Clock]
+        );
+        let denied = Realm::new(&Local, &policy);
+        assert!(matches!(
+            run(denied.execute(program)),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::Clock
+            )))
         ));
     }
 }
