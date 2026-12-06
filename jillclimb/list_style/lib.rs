@@ -1,18 +1,36 @@
-//! List patterns for the built-in English locale, from CLDR `en.xml`.
+//! ECMA-402 list patterns for the bundled CLDR locales.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub use number_locale::Locale;
+
+const TABLES: &Tables = &include!("tables.in");
+
 /// Resolved options shared by list formatting and its parts.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Format {
+    locale: Locale,
     kind: Type,
     style: Style,
 }
 
 impl Format {
     pub const fn new(kind: Type, style: Style) -> Self {
-        Self { kind, style }
+        Self {
+            locale: Locale::English,
+            kind,
+            style,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_locale(self, locale: Locale) -> Self {
+        Self { locale, ..self }
+    }
+
+    pub const fn locale(self) -> Locale {
+        self.locale
     }
 
     pub const fn kind(self) -> Type {
@@ -23,24 +41,51 @@ impl Format {
         self.style
     }
 
-    /// The literal preceding the element at `index`. English patterns always
-    /// retain both placeholders in order, with a single literal between them.
+    /// The literal preceding the element at `index`. Adjacent placeholders
+    /// have no literal part. Empty elements are the caller's to preserve.
     pub const fn separator(self, count: usize, index: usize) -> Option<&'static str> {
         if index == 0 || index >= count {
             return None;
         }
-        let separator = match (self.kind, self.style, count == 2) {
-            (Type::Unit, style, _) => style.unit_separator(),
-            _ if index != count.saturating_sub(1) => ", ",
-            (Type::Disjunction, _, true) => " or ",
-            (Type::Disjunction, _, false) => ", or ",
-            (Type::Conjunction, Style::Long, true) => " and ",
-            (Type::Conjunction, Style::Long, false) => ", and ",
-            (Type::Conjunction, Style::Short, true) => " & ",
-            (Type::Conjunction, Style::Short, false) => ", & ",
-            (Type::Conjunction, Style::Narrow, _) => ", ",
+        let &[start, middle, end, pair] = self.pattern();
+        let separator = if count == 2 {
+            pair
+        } else if index == 1 {
+            start
+        } else if index == count.saturating_sub(1) {
+            end
+        } else {
+            middle
         };
-        Some(separator)
+        if separator.is_empty() {
+            None
+        } else {
+            Some(separator)
+        }
+    }
+
+    const fn pattern(self) -> &'static Pattern {
+        let [and, or, unit] = match self.locale {
+            Locale::German => &TABLES.de,
+            Locale::English => &TABLES.en,
+            Locale::IndianEnglish => &TABLES.en_in,
+            Locale::Japanese => &TABLES.ja,
+            Locale::Korean => &TABLES.ko,
+            Locale::Portuguese => &TABLES.pt,
+            Locale::EuropeanPortuguese => &TABLES.pt_pt,
+            Locale::Chinese => &TABLES.zh,
+            Locale::TraditionalChinese | Locale::Taiwan => &TABLES.zh_hant,
+        };
+        let [long, short, narrow] = match self.kind {
+            Type::Conjunction => and,
+            Type::Disjunction => or,
+            Type::Unit => unit,
+        };
+        match self.style {
+            Style::Long => long,
+            Style::Short => short,
+            Style::Narrow => narrow,
+        }
     }
 }
 
@@ -129,9 +174,22 @@ impl Style {
 
     /// English uses the same unit separator in every list position.
     pub const fn unit_separator(self) -> &'static str {
-        match self {
-            Self::Long | Self::Short => ", ",
-            Self::Narrow => " ",
-        }
+        let &[_, _, _, pair] = Format::new(Type::Unit, self).pattern();
+        pair
     }
+}
+
+type Pattern = [&'static str; 4];
+type Patterns = [[Pattern; 3]; 3];
+
+struct Tables {
+    de: Patterns,
+    en: Patterns,
+    en_in: Patterns,
+    ja: Patterns,
+    ko: Patterns,
+    pt: Patterns,
+    pt_pt: Patterns,
+    zh: Patterns,
+    zh_hant: Patterns,
 }
