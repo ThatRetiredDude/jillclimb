@@ -1,0 +1,42 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "typed_species",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bigint_store",
+        "//jillclimb/binary",
+        "//jillclimb/buffers",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/length",
+        "//jillclimb/policy",
+        "//jillclimb/species_constructor",
+        "//jillclimb/typed_create",
+        "//jillclimb/value",
+        "//jillclimb/view_access",
+    ],
+)
+
+host_test(
+    name = "construct_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":typed_species",
+        "//jillclimb/bigint_store",
+        "//jillclimb/binary",
+        "//jillclimb/bootstrap",
+        "//jillclimb/buffers",
+        "//jillclimb/call",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
+        "//jillclimb/length",
+        "//jillclimb/policy",
+        "//jillclimb/typed_create",
+        "//jillclimb/value",
+        "//jillclimb/view_access",
+    ],
+)
