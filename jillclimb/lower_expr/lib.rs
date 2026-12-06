@@ -61,7 +61,7 @@ where
         return pass.push(dst, Task::Node(first()?));
     }
     if node.kind == Kind::Sequence {
-        return pass.push(dst, Task::Statements(first()?));
+        return pass.push(dst, Task::Statements(first()?, None));
     }
     if node.kind == Kind::ImportCall {
         let first = first()?;

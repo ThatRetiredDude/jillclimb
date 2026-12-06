@@ -353,7 +353,7 @@ where
         }
         self.push(Action::CaseEnd { next, miss, paths })?;
         if let Some(first) = first {
-            self.pass.push(self.dst, Task::Statements(first))?;
+            self.pass.push(self.dst, Task::Statements(first, None))?;
         }
         Ok(())
     }

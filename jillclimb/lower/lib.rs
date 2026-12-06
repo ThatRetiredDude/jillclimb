@@ -178,9 +178,17 @@ where
                     }
                     pass.emit(Instruction::Return { src: dst })?;
                 }
-                Task::Statements(id) => {
+                Task::Statements(id, mut resources) => {
+                    // The lexical names already exist. Calls preceding
+                    // the first using can still be tail calls (§15.10.2).
+                    let dst = if resources == Some(id) {
+                        resources = None;
+                        lower_try::resources(&mut pass, dst, lower_try::Resources::Statements(id))?
+                    } else {
+                        dst
+                    };
                     if let Some(next) = pass.node(id)?.next {
-                        pass.push(dst, Task::Statements(next))?;
+                        pass.push(dst, Task::Statements(next, resources))?;
                     }
                     pass.push(dst, Task::Node(id))?;
                 }
@@ -330,7 +338,7 @@ where
     ) {
         return pass.push(
             dst,
-            Task::Statements(node.first_child.ok_or(Fault::InvalidState)?),
+            Task::Statements(node.first_child.ok_or(Fault::InvalidState)?, None),
         );
     }
     if node.kind == Kind::Binding {

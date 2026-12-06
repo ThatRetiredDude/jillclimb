@@ -304,3 +304,49 @@ fn mixed_global_property_order() {
     ";
     check(&[source]);
 }
+
+/// Resource names are uninitialized from scope entry. Their finalizer
+/// starts at the first using so earlier strict calls can release the frame.
+#[test]
+fn dispose_only_after_reaching_using() {
+    let code =
+        instructions("'use strict'; function f(n){if(n)return f(n-1); using r=null; return f(0)}");
+    let declared = code
+        .iter()
+        .position(|i| {
+            matches!(
+                i,
+                Instruction::Declare {
+                    kind: Declaration::Const,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let first = code
+        .iter()
+        .position(|i| matches!(i, Instruction::Call { .. }))
+        .unwrap();
+    let handler = code
+        .iter()
+        .position(|i| matches!(i, Instruction::Handler { .. }))
+        .unwrap();
+    assert!(declared < first && first < handler);
+    let Instruction::Handler { target, .. } = code[handler] else {
+        unreachable!()
+    };
+    let end = usize::try_from(target.0).unwrap();
+    assert!(
+        code[handler..end]
+            .iter()
+            .any(|i| matches!(i, Instruction::Call { .. }))
+    );
+    check(&[
+        "let saved; function f(){saved=()=>r; return 1; using r=null} f();
+         try{saved()}catch(e){e instanceof ReferenceError}",
+        "let sum=0; for(let i=0;i<3;++i){if(i===1) continue;
+         using x={ [Symbol.dispose](){sum+=i+1} }; using y=null} sum===4",
+        "true; {using x=null}",
+        "{false; true; using x=null; using y=null}",
+    ]);
+}

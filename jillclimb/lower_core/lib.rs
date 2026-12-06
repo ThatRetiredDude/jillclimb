@@ -484,7 +484,8 @@ pub enum Task {
     Abrupt(Exit),
     /// Cleanup marker consumed by the for-of compiler after its body.
     Iteration(Cleanup),
-    Statements(Id),
+    /// Current item and the first resource declaration still to be reached.
+    Statements(Id, Option<Id>),
     Emit(Instruction),
     Patch(Target),
 }

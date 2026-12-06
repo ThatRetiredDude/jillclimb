@@ -27,7 +27,7 @@ impl Scope {
     ) -> Result<(), Fault<H::Error>>
     where
         H: CodeHost,
-        F: Slot<Task> + Slot<lower_function::Step> + Slot<lower_try::Step>,
+        F: Slot<Task> + Slot<lower_function::Step>,
     {
         let mut resources = None;
         if let Some(first) = node.first_child {
@@ -68,12 +68,7 @@ impl Scope {
             }
         }
         if let Some(first) = node.first_child {
-            let body = if let Some(id) = resources {
-                lower_try::resources(pass, dst, lower_try::Resources::Statements(id))?
-            } else {
-                dst
-            };
-            pass.push(body, Task::Statements(first))?;
+            pass.push(dst, Task::Statements(first, resources))?;
         }
         Ok(())
     }
