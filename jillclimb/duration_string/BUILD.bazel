@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "duration_string",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/binary",
+        "//jillclimb/duration",
+        "//jillclimb/temporal",
+        "//jillclimb/temporal_format",
+        "//jillclimb/temporal_parse",
+        "//jillclimb/utf16",
+    ],
+)
+
+host_test(
+    name = "duration_string_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":duration_string",
+        "//jillclimb/duration",
+    ],
+)

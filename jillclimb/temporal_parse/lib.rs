@@ -272,17 +272,6 @@ impl<'a> Input<'a> {
         (value <= max).then_some(i64::from(value))
     }
 
-    fn fraction(&mut self) -> Option<i64> {
-        let mut nanos = i64::from(self.digits(1)?);
-        for _ in 1..9 {
-            nanos = nanos.checked_mul(10)?;
-            if self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                nanos = nanos.checked_add(i64::from(self.digits(1)?))?;
-            }
-        }
-        Some(nanos)
-    }
-
     fn clock(&mut self, allow_leap_second: bool) -> Option<(i64, bool)> {
         let mut seconds = self.pair(23)?.checked_mul(3600)?;
         let extended = self.eat(b':');
@@ -300,8 +289,9 @@ impl<'a> Input<'a> {
             }
         }
         let mut nanos = seconds.checked_mul(1_000_000_000)?;
-        if has_seconds && (self.eat(b'.') || self.eat(b',')) {
-            nanos = nanos.checked_add(self.fraction()?)?;
+        if has_seconds && let Some((value, rest)) = fraction(self.0) {
+            nanos = nanos.checked_add(value)?;
+            self.0 = rest;
         }
         Some((nanos, has_seconds))
     }
@@ -440,4 +430,24 @@ pub fn time_zone<E>(
         return Ok(None);
     };
     Ok(parsed.zone.or(implicit))
+}
+
+/// Consume a `TemporalDecimalFraction` prefix and scale it to billionths.
+/// Both clocks and durations require a dot or comma and one to nine digits.
+pub fn fraction(input: &[u16]) -> Option<(i64, &[u16])> {
+    let mut input = Input(input);
+    if !input.eat(b'.') && !input.eat(b',') {
+        return None;
+    }
+    let mut nanos = i64::from(input.digits(1)?);
+    for _ in 1..9 {
+        nanos = nanos.checked_mul(10)?;
+        if input.peek().is_some_and(|c| c.is_ascii_digit()) {
+            nanos = nanos.checked_add(i64::from(input.digits(1)?))?;
+        }
+    }
+    if input.peek().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((nanos, input.0))
 }
