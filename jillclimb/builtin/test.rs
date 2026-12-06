@@ -3,15 +3,15 @@
 #![forbid(unsafe_code)]
 
 use bootstrap::initialize;
-use builtin::dispatch;
-use call::{BuiltinStep, Call, ErrorKind};
+use builtin::{begin, dispatch, resume};
+use call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
 use heap::ObjectKind;
 use heap_test_host::{Local, ready};
 use intrinsic::{
-    ArrayMethod, BooleanMethod, Builtin, DateMethod, IntlMethod, Intrinsic, MathMethod,
-    NumberMethod, RegExpMethod, StringMethod, SymbolMethod,
+    ArrayMethod, BooleanMethod, Builtin, DateMethod, FunctionMethod, IntlMethod, Intrinsic,
+    MathMethod, NumberMethod, RegExpMethod, StringMethod, SymbolMethod,
 };
-use policy::{Budget, Fault, Policy};
+use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Kind, Partial};
 use value::{ObjectId, PropertyKey, Value};
 
@@ -268,4 +268,114 @@ fn scalar_methods() {
             expected
         );
     }
+}
+
+/// An explicit frame carries the receiver, forwarded arguments and either
+/// guest completion through Function.prototype.call, with fuel checked again.
+#[test]
+fn forwarded_calls() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let target = heap.intrinsic(Intrinsic::ArrayValues).unwrap();
+    let call = Call {
+        receiver: Value::Object(target),
+        new_target: None,
+        args: &[Value::Number(1.0), Value::Boolean(true)],
+    };
+    let method = Builtin::Function(FunctionMethod::Call);
+    let CallStep::Forward {
+        callee,
+        receiver,
+        new_target: None,
+        args: Source::Skip(1),
+        resume: then,
+    } = ready(begin(&Local, &mut budget, &mut heap, method, call)).unwrap()
+    else {
+        panic!("missing request");
+    };
+    assert_eq!(callee, target);
+    let values = Call {
+        receiver,
+        new_target: None,
+        args: &[],
+    };
+    let iterator = Builtin::Array(ArrayMethod::Values);
+    let CallStep::Complete(BuiltinStep::Return(Value::Object(id))) =
+        ready(begin(&Local, &mut budget, &mut heap, iterator, values)).unwrap()
+    else {
+        panic!("missing iterator");
+    };
+    assert!(matches!(
+        heap.kind(id).unwrap(),
+        ObjectKind::ArrayIterator { .. }
+    ));
+    let value = Value::Object(id);
+    for (result, expected) in [
+        (Ok(value), BuiltinStep::Return(value)),
+        (Err(value), BuiltinStep::Throw(value)),
+    ] {
+        let CallStep::Complete(done) =
+            ready(resume(&Local, &mut budget, &mut heap, then, call, result)).unwrap()
+        else {
+            panic!("missing completion");
+        };
+        assert_eq!(done, expected);
+    }
+    let bad = Err(Value::Object(ObjectId::new(u32::MAX)));
+    assert!(matches!(
+        ready(resume(&Local, &mut budget, &mut heap, then, call, bad)),
+        Err(Fault::InvalidState)
+    ));
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let mut empty = Budget::new(&policy);
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut empty,
+            &mut heap,
+            then,
+            call,
+            Err(value)
+        )),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+}
+
+/// An array's successive callbacks reach the VM in order and can finish
+/// the native operation early without allocating another guest frame.
+#[test]
+fn callback_sequence() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 1, 3)).unwrap();
+    let text = heap.intern_str(&Local, &mut budget, "abc").unwrap();
+    let callback = heap.intrinsic(Intrinsic::FunctionPrototype).unwrap();
+    let call = Call {
+        receiver: Value::String(text),
+        new_target: None,
+        args: &[Value::Object(callback), Value::Null],
+    };
+    let builtin = Builtin::Array(ArrayMethod::Some);
+    let mut step = ready(begin(&Local, &mut budget, &mut heap, builtin, call)).unwrap();
+    for index in [0.0, 1.0] {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume: then,
+        } = step
+        else {
+            panic!("missing callback");
+        };
+        assert_eq!(callee, callback);
+        assert_eq!(receiver, Value::Null);
+        assert_eq!(args.as_ref().get(1), Some(&Value::Number(index)));
+        let result = Ok(Value::Boolean(index > 0.0));
+        step = ready(resume(&Local, &mut budget, &mut heap, then, call, result)).unwrap();
+    }
+    assert!(matches!(
+        step,
+        CallStep::Complete(BuiltinStep::Return(Value::Boolean(true)))
+    ));
 }

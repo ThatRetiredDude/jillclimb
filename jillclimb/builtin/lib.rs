@@ -4,10 +4,10 @@
 
 use core::pin::pin;
 
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::Heap;
 use intrinsic::{
-    Builtin, FunctionMethod, IteratorMethod, Key, Role, StringMethod, WellKnownSymbol,
+    ArrayMethod, Builtin, FunctionMethod, IteratorMethod, Key, Role, StringMethod, WellKnownSymbol,
 };
 use policy::{Budget, Fault, Resource};
 use value::Value;
@@ -19,8 +19,17 @@ pub trait BuiltinHost: JsonHost {}
 
 impl<H> BuiltinHost for H where H: JsonHost {}
 
-/// Run one native operation. The VM checks constructor eligibility of the
-/// new target and validates references to its separate integer store.
+/// An instruction for the VM to retain in the initiating native frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Next);
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    Forward,
+    Array(array_callback::Resume),
+}
+
+/// Single-step adapter for callers without a guest callback stack.
 pub async fn dispatch<H>(
     host: &H,
     budget: &mut Budget,
@@ -28,6 +37,79 @@ pub async fn dispatch<H>(
     builtin: Builtin,
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: BuiltinHost,
+{
+    match pin!(begin(host, budget, heap, builtin, call)).await? {
+        CallStep::Complete(outcome) => Ok(outcome),
+        CallStep::Call { .. } | CallStep::Forward { .. } => Err(Fault::Unsupported),
+    }
+}
+
+/// Start a native operation. The VM validates references to its integer store,
+/// checks constructor eligibility of the new target and schedules guest calls.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    builtin: Builtin,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: BuiltinHost,
+{
+    check_call(host, budget, heap, call)?;
+    if call.new_target.is_some() && !builtin.is_constructor() {
+        return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+    }
+    if let Builtin::Function(method @ (FunctionMethod::Call | FunctionMethod::Apply)) = builtin {
+        let step = forward::begin(host, budget, heap, method, call)?;
+        return Ok(step.map_resume(|()| Resume(Next::Forward)));
+    }
+    if let Builtin::Array(method) = builtin
+        && array_callback::handles(method)
+    {
+        let step = pin!(array_callback::call(host, budget, heap, method, call)).await?;
+        return Ok(step.map_resume(|next| Resume(Next::Array(next))));
+    }
+    let outcome = pin!(direct(host, budget, heap, builtin, call)).await?;
+    Ok(CallStep::Complete(outcome))
+}
+
+/// Pass only guest returns and throws here. A terminal fault unwinds the VM
+/// without resuming any native frame. `call` belongs to the original frame.
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    call: Call<'_>,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: BuiltinHost,
+{
+    check_call(host, budget, heap, call)?;
+    let (Ok(value) | Err(value)) = result;
+    heap.check_value(value)?;
+    match resume.0 {
+        Next::Forward => Ok(CallStep::Complete(match result {
+            Ok(value) => BuiltinStep::Return(value),
+            Err(thrown) => BuiltinStep::Throw(thrown),
+        })),
+        Next::Array(next) => {
+            let step = pin!(array_callback::resume(host, budget, heap, next, result)).await?;
+            Ok(step.map_resume(|next| Resume(Next::Array(next))))
+        }
+    }
+}
+
+fn check_call<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    call: Call<'_>,
+) -> Result<(), Fault<H::Error>>
 where
     H: BuiltinHost,
 {
@@ -42,9 +124,19 @@ where
         budget.charge(host, Resource::Fuel, 1)?;
         heap.check_value(arg)?;
     }
-    if call.new_target.is_some() && !builtin.is_constructor() {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
-    }
+    Ok(())
+}
+
+async fn direct<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    builtin: Builtin,
+    call: Call<'_>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: BuiltinHost,
+{
     if builtin == Builtin::Function(FunctionMethod::Prototype) {
         return Ok(BuiltinStep::Return(Value::Undefined));
     }
@@ -94,6 +186,15 @@ where
     }
     if let Builtin::Date(method) = builtin {
         return pin!(date_builtin::call(host, budget, heap, method, call)).await;
+    }
+    if let Builtin::Array(
+        method @ (ArrayMethod::Keys
+        | ArrayMethod::Values
+        | ArrayMethod::Entries
+        | ArrayMethod::Next),
+    ) = builtin
+    {
+        return pin!(array_iterator::call(host, budget, heap, method, call)).await;
     }
     // TODO(anp) route additional families as their call handlers become available.
     Err(Fault::Unsupported)
