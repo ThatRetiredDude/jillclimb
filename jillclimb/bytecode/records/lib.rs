@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use code_history::{CodeMigrationError, CodeRecord, Step};
+
 /// Declare both directions of the private subopcode encoding together.
 macro_rules! operators {
     ($name:ident { $($variant:ident = $tag:literal),* $(,)? }) => {
@@ -169,6 +171,18 @@ records! {
     9 => Function { name: ConstantId, function: FunctionId },
 }
 
+impl ModuleEntry {
+    /// All ten row kinds use the same IDs and word order since image v2.
+    /// Only the binding row has a selector. Current module verification
+    /// still checks declaration kinds, request groups and cross-references.
+    pub fn upgrade(self, step: Step) -> Result<Self, CodeMigrationError> {
+        match self.parts() {
+            (0..=9, 0, _) | (8, 1..=2, _) => Ok(self),
+            _ => Err(step.incompatible(CodeRecord::ModuleEntry)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ModuleEntryId(pub u32);
 
@@ -280,6 +294,40 @@ records! {
     84 => StaticInitializer { dst: Register, class: Register, function: FunctionId },
 }
 
+impl Instruction {
+    /// First compatible writer for each packed tag and selector. The three
+    /// words retain their order and units. Zero selectors include required
+    /// padding, which must stay zero even if a later writer adds a selector.
+    /// This upgrade preserves instruction sites. It does not verify operands.
+    pub fn upgrade(self, step: Step) -> Result<Self, CodeMigrationError> {
+        let (tag, selector, _) = self.parts();
+        let since = match (tag, selector) {
+            (0..=55 | 59..=61, 0)
+            | (1, 1..=8)
+            | (2, 1..=21)
+            | (6, 1..=3)
+            | (8, 1..=7)
+            | (11 | 20 | 34 | 40 | 42 | 49 | 52, 1)
+            | (39, 1..=5) => 2,
+            // Late v2 allocated one cursor slot for tags 56–58. The pair
+            // in v3 may overlap live registers in a v2 frame. Reject it.
+            (56..=58 | 62..=66, 0) | (58 | 66, 1) | (65, 1..=3) => 3,
+            (67..=70, 0) | (8, 8) => 5,
+            (71, 0) => 6,
+            (72..=75, 0) | (74, 1) => 8,
+            (76..=82, 0) | (82, 1) | (65, 4) => 9,
+            (83, 0..=5) | (84, 0) => 10,
+            (85, 0) => 12,
+            (86, 0) => 13,
+            _ => return Err(step.incompatible(CodeRecord::Instruction)),
+        };
+        if step.from() < since {
+            return Err(step.incompatible(CodeRecord::Instruction));
+        }
+        Ok(self)
+    }
+}
+
 trait Selector: Sized {
     fn encode(self) -> u8;
     fn decode(tag: u8) -> Option<Self>;
@@ -371,6 +419,18 @@ pub struct Function {
     pub name: Option<ConstantId>,
     pub source_start: u32,
     pub source_end: u32,
+}
+
+impl Function {
+    /// Strictness, the optional name, entry and source offsets keep their
+    /// v2 representation. Derived constructors first appeared in v9.
+    pub fn upgrade(self, step: Step) -> Result<Self, CodeMigrationError> {
+        match self.kind.encode() {
+            0..=11 => Ok(self),
+            12 if step.from() >= 9 => Ok(self),
+            _ => Err(step.incompatible(CodeRecord::Function)),
+        }
+    }
 }
 
 impl Encoding for Function {
@@ -517,6 +577,21 @@ pub enum Constant {
     Number(f64),
     String(Text),
     BigInt(Limbs),
+}
+
+impl Constant {
+    /// All six variants date to v2. Forward exact number bits and literal
+    /// pool offsets without interpreting them or granting access to a pool.
+    pub const fn upgrade(self, _step: Step) -> Result<Self, CodeMigrationError> {
+        match self {
+            Self::Undefined
+            | Self::Null
+            | Self::Boolean(_)
+            | Self::Number(_)
+            | Self::String(_)
+            | Self::BigInt(_) => Ok(self),
+        }
+    }
 }
 
 impl Encoding for Constant {
