@@ -1,0 +1,217 @@
+//! Observable regular expression hooks through the public interpreter.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use host::{Local, run};
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
+
+fn check(source: &str) {
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Search restores -0 after custom exec but before reading a raw
+/// object-valued position. An abrupt exec bypasses the restoration.
+#[test]
+fn search_effects() {
+    check(
+        r#"
+        let log = "", index = -0, fail = false;
+        const token = {};
+        const input = { toString() { log += "I"; return "ab"; } };
+        const rx = {
+            get lastIndex() { log += "R"; return index; },
+            set lastIndex(n) { log += 1/n < 0 ? "-" : "+"; index = n; },
+            get exec() {
+                log += "G";
+                return function(s) {
+                    if (this !== rx || s !== "ab") throw 42;
+                    log += "E"; index = 3;
+                    if (fail) throw token;
+                    return { get index() { log += "P"; return token; } };
+                };
+            }
+        };
+        const search = RegExp.prototype[Symbol.search];
+        const result = search.call(rx,input);
+        const first = result === token && 1/index < 0 && log === "IR+GER-P";
+        log = ""; fail = true;
+        let caught = false;
+        try { search.call(rx,input); } catch (e) { caught = e === token; }
+        first && caught && index === 3 && log === "IR+GE"
+    "#,
+    );
+}
+
+/// Changing flags and exec from an empty result getter preserves the
+/// originally observed v advancement and takes the new exec on the next pass.
+#[test]
+fn live_global_matches() {
+    check(
+        r#"
+        let log = "", count = 0;
+        const rx = {
+            get flags() { log += "F"; return { toString() { log += "T"; return "?vg"; } }; },
+            lastIndex: 9,
+            exec(s) {
+                if (s !== "🐛" || this.lastIndex !== 0) throw 1;
+                log += "A";
+                return { get 0() {
+                    log += "W";
+                    Object.defineProperty(rx,"flags",{ value: "" });
+                    rx.exec = second;
+                    rx.lastIndex = { valueOf() { log += "N"; return 0.8; } };
+                    return "";
+                } };
+            }
+        };
+        function second(s) {
+            if (s !== "🐛" || this.lastIndex !== 2) throw 2;
+            log += "B";
+            count++;
+            if (count === 1) return {0: 1755};
+            return null;
+        }
+        const a = RegExp.prototype[Symbol.match].call(rx, "🐛");
+        a.length === 2 && a[0] === "" && a[1] === "1755" && log === "FTAWNBB"
+    "#,
+    );
+}
+
+/// A bound species changes the source index before the iterator copies
+/// it. Finishing an inner step never revives the iterator on outer return.
+#[test]
+fn reentrant_iterator() {
+    check(
+        r#"
+        let log = "", count = 0, it;
+        const custom = {
+            exec(s) {
+                if (s !== "🐛") throw 1;
+                count++; log += "E";
+                if (count > 1) return null;
+                return hit;
+            }
+        };
+        const hit = {
+            get 0() {
+                log += "W";
+                if (!it.next().done) throw 2;
+                custom.lastIndex = 0;
+                return "";
+            }
+        };
+        const re = { constructor: {}, get flags() { log += "F"; return "vg"; } };
+        function make(src, flags) {
+            if (src !== re || flags !== "vg") throw 3;
+            log += "C";
+            re.lastIndex = { valueOf() { log += "L"; return 4.5; } };
+            return custom;
+        }
+        const all = RegExp.prototype[Symbol.matchAll];
+        re.constructor[Symbol.species] = make.bind(null);
+        it = all.call(re, "🐛");
+        const copied = custom.lastIndex === 4;
+        const first = it.next();
+        re.constructor[Symbol.species] = () => {};
+        let caught = false;
+        try { all.call(re, ""); } catch(e) { caught = e instanceof TypeError; }
+        copied && !first.done && first.value === hit && it.next().done &&
+          caught && custom.lastIndex === 2 && count === 2 && log === "FCLEWE"
+    "#,
+    );
+}
+
+/// Each nested guest call keeps its own converted prefix. Frame
+/// exhaustion remains terminal with every other optional limit disabled.
+#[test]
+fn nested_match_stack() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = r#"
+            const match = RegExp.prototype[Symbol.match];
+            function nested(level) {
+                let n = 0;
+                const re = { flags: "g", exec(s) {
+                    n++;
+                    if (n === 1) return {0: level};
+                    if (n === 2) {
+                        if (level > 0 && !nested(level - 1)) throw 1;
+                        return {0: s};
+                    }
+                    return null;
+                }};
+                const a = match.call(re,"!");
+                return a.length === 2 && a[0] === "" + level && a[1] === "!";
+            }
+            let ok = false;
+            try { ok = nested(30); } catch (e) {}
+            ok
+        "#;
+            let mut policy = Policy::permissive();
+            let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            assert_eq!(
+                run(Realm::new(&Local, &policy).execute(&code)).unwrap(),
+                Value::Boolean(true)
+            );
+            policy.set(Resource::Frames, Limit::Finite(15));
+            assert!(matches!(
+                run(Realm::new(&Local, &policy).execute(&code)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// An override can return an object whose "0" getter must never run for a
+/// non-global matcher. A symbol in a flags conversion must stop before exec.
+#[test]
+fn non_global_result() {
+    check(
+        r#"
+        const result = { get 0() { throw 1; } };
+        let flags, n = 0, log = "";
+        function make(src, f) {
+            if (src !== rx || f !== "71") throw 2;
+            log += "C";
+            return rx;
+        }
+        const rx = {
+            constructor: { [Symbol.species]: make },
+            get flags() {
+                log += "F";
+                return { toString() { log += "T"; return flags; } };
+            },
+            exec(s) {
+                if (this !== rx || s !== "undefined") throw 3;
+                n++;
+                return result;
+            }
+        };
+        flags = 71;
+        const match = RegExp.prototype[Symbol.match];
+        const a = match.call(rx);
+        const it = RegExp.prototype[Symbol.matchAll].call(rx);
+        const b = it.next();
+        flags = Symbol.iterator;
+        let caught = false;
+        try { match.call(rx); } catch(e) { caught = e instanceof TypeError; }
+        n === 2 && a === result && !b.done && b.value === result &&
+            it.next().done && caught && log === "FTFTCFT"
+    "#,
+    );
+}
