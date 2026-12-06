@@ -859,7 +859,8 @@ impl<H: Runtime> State<H> {
     {
         let (mut input, budget) = Decoder::new(host, reader, checkpoint, policy, SNAPSHOT_VERSION)?;
         self.budget = budget;
-        pin!(self.restore_stores(host, &mut input)).await?;
+        pin!(self.restore_heap(host, &mut input)).await?;
+        pin!(self.restore_links(host, &mut input)).await?;
         for &resource in Resource::ALL {
             if self.budget.used(resource) != checkpoint.budget().used(resource) {
                 return Err(SnapshotError::Invalid);
@@ -868,14 +869,13 @@ impl<H: Runtime> State<H> {
         input.finish()
     }
 
-    /// Keep header and checkpoint accounting off the decoder's polling frame.
-    async fn restore_stores<R>(
+    /// Stage the heap and its backing stores in a separate polling frame.
+    async fn restore_heap<R>(
         &mut self,
         host: &H,
         input: &mut Decoder<'_, H, R>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
-        H: PatternHost,
         R: Reader,
     {
         self.programs = pin!(Programs::read_snapshot(host, &mut self.budget, input)).await?;
@@ -935,6 +935,20 @@ impl<H: Runtime> State<H> {
         } else if self.buffers.count() != 0 {
             return Err(SnapshotError::Invalid);
         }
+        Ok(())
+    }
+
+    /// Resolve forward references while the restored realm is still unpublished.
+    async fn restore_links<R>(
+        &mut self,
+        host: &H,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: PatternHost,
+        R: Reader,
+    {
+        let programs = &self.programs;
         let heap = self.heap.as_ref();
         modules::check_meta(input, programs, heap)?;
         let valid_value = |value| match value {
@@ -942,7 +956,7 @@ impl<H: Runtime> State<H> {
             Value::Object(_) | Value::String(_) | Value::Symbol(_) => {
                 heap.is_some_and(|h| h.check_value(value).is_ok())
             }
-            Value::BigInt(id) => valid_bigint(id),
+            Value::BigInt(id) => self.integers.contains(id),
         };
         self.environments = pin!(Environments::read_linked_snapshot(
             host,
