@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "operators",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/binary",
+        "//jillclimb/bytecode",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "operators_test",
+    src = "test.rs",
+    deps = [
+        ":operators",
+        "//jillclimb/bytecode",
+        "//jillclimb/value",
+    ],
+)
