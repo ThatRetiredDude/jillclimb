@@ -357,3 +357,23 @@ fn combined_peak() {
     drop(stack);
     clean(&host, &budget);
 }
+
+/// Forwarding aliases an immutable suffix of suspended arguments through
+/// repeated growth and may skip more arguments than were supplied.
+#[test]
+fn forwarding() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut stack = Stack::new(&mut budget);
+    let input = [Value::Null, Value::Boolean(true), Value::Number(42.0)];
+    ready(stack.push(&host, 1, 0, Arguments::Values(&input))).unwrap();
+    for (cursor, skip) in [(2, 1), (3, 1), (4, usize::MAX)] {
+        ready(stack.push(&host, cursor, 1, Arguments::Forward { skip })).unwrap();
+    }
+    for cursor in (1..=4).rev() {
+        assert_eq!(stack.top().unwrap().arguments, &input[cursor - 1..]);
+        assert_eq!(stack.pop().unwrap(), cursor);
+    }
+    drop(stack);
+    clean(&host, &budget);
+}

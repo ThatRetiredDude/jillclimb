@@ -235,6 +235,9 @@ pub enum Arguments<'a> {
     Values(&'a [Value]),
     /// Borrow consecutive registers of the suspended caller.
     Registers { first: usize, count: usize },
+    /// Forward the caller's arguments after skipping a prefix. Missing
+    /// arguments, as in `fn.call()`, produce an empty list.
+    Forward { skip: usize },
 }
 
 /// Opaque host storage slot. Offsets remain valid as the stack grows.
@@ -266,6 +269,13 @@ impl<C> Frame<C> {
                     return Err(Fault::InvalidState);
                 }
                 (begin, end, self.end)
+            }
+            Arguments::Forward { skip } => {
+                if self.context.is_none() {
+                    return Err(Fault::InvalidState);
+                }
+                let start = self.args_start.saturating_add(skip).min(self.args_end);
+                (start, self.args_end, self.end)
             }
         };
         let end = start.checked_add(registers).ok_or(Fault::Overflow)?;
