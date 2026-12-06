@@ -5,10 +5,9 @@
 
 use core::pin::pin;
 
-use access::Get;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{AsyncIteratorMethod, Builtin, Intrinsic};
+use intrinsic::{AsyncIteratorMethod, Builtin, Intrinsic, IteratorField};
 use iterator_record::Progress;
 use jobs::{Function, JobHost, Jobs, Reactions, Settlement};
 use policy::{Budget, Fault, Resource};
@@ -80,18 +79,15 @@ impl Operation {
         if let Self::Dispose = self {
             let cap = pin!(Capability::intrinsic(host, cx.budget, cx.heap)).await?;
             let receiver = call.receiver;
-            let Some(get) = pin!(access::named_v(
+            let step = pin!(proxy_trap::read_named_v(
                 host,
                 cx.budget,
                 cx.heap,
                 receiver,
-                &b"return".map(u16::from)
+                IteratorField::Return.units()
             ))
-            .await?
-            else {
-                return pin!(cx.type_error(cap)).await;
-            };
-            return pin!(cx.lookup(cap, Method::Dispose(receiver), None, get)).await;
+            .await?;
+            return pin!(cx.read(cap, Read::Method(Method::Dispose(receiver), None), step)).await;
         }
         let Value::Object(wrapper) = call.receiver else {
             return Ok(invalid);
@@ -113,26 +109,15 @@ impl Operation {
                     Stage::Result(Some(iterator)),
                 ));
             }
-            return pin!(cx.type_error(cap)).await;
+            return pin!(cx.error(cap, ErrorKind::Type)).await;
         }
-        let (method, get) = if let Self::Return = self {
-            (
-                Method::Return(iterator),
-                access::named(
-                    host,
-                    cx.budget,
-                    cx.heap,
-                    iterator,
-                    &b"return".map(u16::from),
-                )?,
-            )
+        let (method, name) = if let Self::Return = self {
+            (Method::Return(iterator), IteratorField::Return)
         } else {
-            (
-                Method::Throw(iterator),
-                access::named(host, cx.budget, cx.heap, iterator, &b"throw".map(u16::from))?,
-            )
+            (Method::Throw(iterator), IteratorField::Throw)
         };
-        pin!(cx.lookup(cap, method, arg, get)).await
+        let step = iterator_record::field(host, cx.budget, cx.heap, iterator, name)?;
+        pin!(cx.read(cap, Read::Method(method, arg), step)).await
     }
 }
 
@@ -184,22 +169,17 @@ impl Resume {
             }
         };
         match stage {
-            Stage::Method(method, arg) => {
-                pin!(cx.lookup(cap, method, arg, Get::Value(value))).await
+            Stage::Read(field) => {
+                pin!(cx.read(cap, field, CallStep::Complete(BuiltinStep::Return(value)))).await
             }
             Stage::Result(close) => {
                 let Value::Object(result) = value else {
-                    return pin!(cx.type_error(cap)).await;
+                    return pin!(cx.error(cap, ErrorKind::Type)).await;
                 };
-                match access::named(host, cx.budget, cx.heap, result, &b"done".map(u16::from))? {
-                    Get::Getter(id) => {
-                        Ok(request(id, value, None, cap, Stage::Done(result, close)))
-                    }
-                    Get::Value(done) => cx.done(cap, result, close, done),
-                }
+                let step =
+                    iterator_record::field(host, cx.budget, cx.heap, result, IteratorField::Done)?;
+                pin!(cx.read(cap, Read::Done(result, close), step)).await
             }
-            Stage::Done(object, close) => cx.done(cap, object, close, value),
-            Stage::Value(reaction) => cx.resolve(cap, value, reaction),
             Stage::Wrapped(reaction) => {
                 let Value::Object(source) = value else {
                     return Err(Fault::InvalidState);
@@ -222,11 +202,16 @@ enum Next {
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
-    Method(Method, Option<Value>),
+    Read(Read),
     Result(Option<ObjectId>),
+    Wrapped(Reaction),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Read {
+    Method(Method, Option<Value>),
     Done(ObjectId, Option<ObjectId>),
     Value(Reaction),
-    Wrapped(Reaction),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -294,12 +279,12 @@ struct Context<'a, H: HeapHost> {
 }
 
 impl<H: HeapHost> Context<'_, H> {
-    async fn type_error(&mut self, cap: Capability) -> Result<Step, Fault<H::Error>> {
+    async fn error(&mut self, cap: Capability, kind: ErrorKind) -> Result<Step, Fault<H::Error>> {
         let error = pin!(bootstrap::guest_error(
             self.host,
             self.budget,
             self.heap,
-            ErrorKind::Type
+            kind
         ))
         .await?;
         Ok(settle(cap, Err(error)))
@@ -321,23 +306,17 @@ impl<H: HeapHost> Context<'_, H> {
         Ok(Value::Object(id))
     }
 
-    async fn lookup(
+    async fn method(
         &mut self,
         cap: Capability,
         method: Method,
         arg: Option<Value>,
-        get: Get,
+        value: Value,
     ) -> Result<Step, Fault<H::Error>> {
         let (receiver, stage) = match method {
             Method::Return(id) => (Value::Object(id), Stage::Result(None)),
             Method::Throw(id) => (Value::Object(id), Stage::Result(Some(id))),
-            Method::Dispose(receiver) => (receiver, Stage::Value(Reaction::Dispose)),
-        };
-        let value = match get {
-            Get::Getter(id) => {
-                return Ok(request(id, receiver, None, cap, Stage::Method(method, arg)));
-            }
-            Get::Value(value) => value,
+            Method::Dispose(receiver) => (receiver, Stage::Read(Read::Value(Reaction::Dispose))),
         };
         if matches!(value, Value::Null | Value::Undefined) {
             return match method {
@@ -364,37 +343,52 @@ impl<H: HeapHost> Context<'_, H> {
         {
             return Ok(request(id, receiver, arg, cap, stage));
         }
-        pin!(self.type_error(cap)).await
+        pin!(self.error(cap, ErrorKind::Type)).await
     }
 
-    fn done(
+    async fn read(
         &mut self,
         cap: Capability,
-        result: ObjectId,
-        close: Option<ObjectId>,
-        done: Value,
+        mut field: Read,
+        mut step: CallStep<()>,
     ) -> Result<Step, Fault<H::Error>> {
-        let reaction = if coerce::to_boolean(self.heap, done)? {
-            Reaction::Done
-        } else {
-            Reaction::Yield(close)
-        };
-        // The adapter retrieves value even when done is true.
-        match access::named(
-            self.host,
-            self.budget,
-            self.heap,
-            result,
-            &b"value".map(u16::from),
-        )? {
-            Get::Getter(id) => Ok(request(
-                id,
-                Value::Object(result),
-                None,
-                cap,
-                Stage::Value(reaction),
-            )),
-            Get::Value(value) => self.resolve(cap, value, reaction),
+        loop {
+            self.budget.charge(self.host, Resource::Fuel, 1)?;
+            let value = match step {
+                CallStep::Complete(BuiltinStep::Return(value)) => value,
+                CallStep::Complete(BuiltinStep::Throw(reason)) => {
+                    return Ok(settle(cap, Err(reason)));
+                }
+                CallStep::Complete(BuiltinStep::Error(kind)) => {
+                    return pin!(self.error(cap, kind)).await;
+                }
+                CallStep::Call { .. } | CallStep::Forward { .. } => {
+                    return Ok(step.map_resume(|()| Resume(Next::Call(cap, Stage::Read(field)))));
+                }
+            };
+            match field {
+                Read::Method(method, arg) => {
+                    return pin!(self.method(cap, method, arg, value)).await;
+                }
+                Read::Value(reaction) => return self.resolve(cap, value, reaction),
+                Read::Done(result, close) => {
+                    let reaction = if coerce::to_boolean(self.heap, value)? {
+                        Reaction::Done
+                    } else {
+                        Reaction::Yield(close)
+                    };
+                    // Read value even when done is true. A getter failure
+                    // rejects the capability without closing the source.
+                    step = iterator_record::field(
+                        self.host,
+                        self.budget,
+                        self.heap,
+                        result,
+                        IteratorField::Value,
+                    )?;
+                    field = Read::Value(reaction);
+                }
+            }
         }
     }
 
@@ -426,10 +420,12 @@ impl<H: HeapHost> Context<'_, H> {
         if let (Some(cap), CallStep::Complete(outcome)) = (cap, step) {
             // A missing throw method closes normally first. Even a
             // successful close then rejects with a fresh TypeError.
-            if let BuiltinStep::Throw(reason) = outcome {
-                return Ok(settle(cap, Err(reason)));
-            }
-            return pin!(self.type_error(cap)).await;
+            let kind = match outcome {
+                BuiltinStep::Throw(reason) => return Ok(settle(cap, Err(reason))),
+                BuiltinStep::Error(kind) => kind,
+                BuiltinStep::Return(_) => ErrorKind::Type,
+            };
+            return pin!(self.error(cap, kind)).await;
         }
         Ok(step.map_resume(|next| Resume(Next::Close(cap, next))))
     }

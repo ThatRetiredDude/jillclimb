@@ -372,6 +372,85 @@ fn async_disposal() {
     assert!(!run(realm.run_next_job()).unwrap());
 }
 
+/// Intercepted return and throw are looked up at invocation. Result
+/// fields retain receiver identity and read value even on completion.
+#[test]
+fn intercepted_results() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        wrap(
+            &realm,
+            r#"
+            let log='', w, ok=0;
+            const result=new Proxy({}, {get(t,k,r){
+                if(r!==result)throw 9;
+                log+=k;
+                return k==='done' ? true : 17;
+            }});
+            const i=new Proxy({}, {get(t,k,r){
+                if(r!==i)throw 8;
+                log+=k;
+                if(k==='throw')throw 7;
+                return function(n){
+                    if(this!==i || n!==3 || arguments.length!==1)throw 6;
+                    return result;
+                };
+            }});
+            Reflect.get=null;
+        "#,
+        );
+        assert_eq!(
+            eval(
+                &realm,
+                r#"
+            function done(x){if(x.done && x.value===17)ok++;}
+            w.next(3).then(done);
+            w.return(3).then(done);
+            w.throw().then(undefined, e=>{if(e===7)ok++;});
+            ok===0 && log==='nextdonevaluereturndonevaluethrow';
+        "#
+            ),
+            Value::Boolean(true)
+        );
+        for _ in 0..5 {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(&realm, "ok"), Value::Number(3.0));
+    }
+}
+
+/// With a revoked source, invoking the adapter's cached next still
+/// succeeds. Later intercepted reads reject the adapter or disposer.
+#[test]
+fn revoked_adapter() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        wrap(
+            &realm,
+            r#"
+            let w, count=0;
+            const p=Proxy.revocable({next(){return {value:5,done:false}}}, {}), i=p.proxy;
+        "#,
+        );
+        eval(
+            &realm,
+            r#"
+            function reject(e){if(e instanceof TypeError)count++;}
+            p.revoke();
+            w.next().then(x=>{if(x.value===5)count++;});
+            w.return().then(undefined,reject);
+            w[Symbol.asyncDispose].call(i).then(undefined,reject);
+        "#,
+        );
+        for _ in 0..4 {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(&realm, "count"), Value::Number(3.0));
+    }
+}
+
 /// Internal reactions consume the same ready-job budget as public
 /// reactions. Exhaustion bypasses guest exception handlers.
 #[test]
