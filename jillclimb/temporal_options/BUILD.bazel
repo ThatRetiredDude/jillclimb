@@ -1,0 +1,21 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "temporal_options",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bigint_store",
+        "//jillclimb/binary",
+        "//jillclimb/call",
+        "//jillclimb/duration",
+        "//jillclimb/heap",
+        "//jillclimb/policy",
+        "//jillclimb/temporal",
+        "//jillclimb/temporal_math",
+        "//jillclimb/temporal_object",
+        "//jillclimb/temporal_read",
+        "//jillclimb/temporal_relative",
+        "//jillclimb/value",
+    ],
+)
