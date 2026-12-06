@@ -517,6 +517,7 @@ where
         // internal-slot validator is available.
         ObjectKind::ModuleNamespace { .. }
         | ObjectKind::Arguments { .. }
+        | ObjectKind::Await { .. }
         | ObjectKind::Generator(_)
         | ObjectKind::Collection(_)
         | ObjectKind::CollectionIterator(_) => Err(Fault::Unsupported.into()),

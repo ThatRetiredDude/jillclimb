@@ -105,6 +105,11 @@ pub enum ObjectKind {
     },
     RawJson,
     Error,
+    /// Await handlers form a private pair until the Promise job runs.
+    Await {
+        peer: ObjectId,
+        rejected: bool,
+    },
     Generator(GeneratorState),
     Promise(Promise),
     PromiseFunction(Function),
@@ -121,6 +126,7 @@ impl ObjectKind {
                 | Self::Function { .. }
                 | Self::BoundFunction { .. }
                 | Self::PromiseFunction(_)
+                | Self::Await { .. }
         )
     }
 

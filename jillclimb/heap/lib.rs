@@ -2941,6 +2941,7 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::HostFunction(Some(_))
             | ObjectKind::HtmlDda(Some(_))
             | ObjectKind::ModuleNamespace { .. }
+            | ObjectKind::Await { .. }
             | ObjectKind::Generator(_)
             | ObjectKind::Arguments { .. }
             | ObjectKind::Collection(_)

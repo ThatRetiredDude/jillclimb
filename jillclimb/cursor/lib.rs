@@ -6,6 +6,7 @@ use core::pin::pin;
 
 use bytecode::{FunctionId, Register, Target};
 use environment::{EnvironmentHost, EnvironmentId, Environments};
+use jobs::Callbacks;
 use policy::{Budget, Fault, Resource};
 use programs::CodeId;
 use value::{ObjectId, Value};
@@ -28,6 +29,8 @@ pub struct Cursor {
     pub construct: Option<ObjectId>,
     /// Generator instance that owns this activation after its initial suspension.
     pub generator: Option<ObjectId>,
+    /// Resolving functions for the result of an async function call.
+    pub async_body: Option<AsyncBody>,
     /// A caller instruction's result, or no register for a host or builtin.
     pub destination: Option<Register>,
 }
@@ -45,6 +48,7 @@ impl Cursor {
             callee: None,
             construct: None,
             generator: None,
+            async_body: None,
             destination: None,
         }
     }
@@ -173,4 +177,12 @@ impl Cursor {
         *self = next;
         Ok(())
     }
+}
+
+/// Only the initial call returns the promise. After suspension each
+/// reaction returns undefined and keeps the original resolving functions.
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncBody {
+    pub promise: Option<ObjectId>,
+    pub callbacks: Callbacks,
 }
