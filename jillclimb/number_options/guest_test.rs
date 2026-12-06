@@ -314,6 +314,31 @@ fn integer_percent_grid() {
     );
 }
 
+/// ECMA-402 `ToIntlMathematicalValue` maps underflow to signed zero.
+/// `ComputeExponent` rounds a positive magnitude. The final rounding
+/// uses the original signed decimal scaled by the chosen power of ten.
+#[test]
+fn notation_rounds_original_signed_input() {
+    expect_true(
+        r"
+        function grid(notation, roundingMode, roundingIncrement) {
+            const fmt = Intl.NumberFormat('en', {
+                notation, roundingMode, roundingIncrement,
+                minimumFractionDigits: 0, maximumFractionDigits: 0
+            });
+            return (value, expected) => fmt.format(value) === expected &&
+                fmt.formatToParts(value).map(p => p.value).join('') === expected;
+        }
+        const floor = grid('standard', 'floor', 1);
+        const ceil = grid('scientific', 'ceil', 1);
+        const pairs = grid('engineering', 'halfExpand', 2);
+        floor('-2.47e-324', '-0') && floor('-2.48e-324', '-1') &&
+            ceil('-9.99', '-0E1') && ceil('9.99', '1E1') &&
+            pairs('999.99', '0E3') && pairs('1000', '2E3');
+    ",
+    );
+}
+
 /// Nested formatting callbacks must preserve exact integers and consume
 /// only the explicitly metered guest continuations as depth grows.
 #[test]
