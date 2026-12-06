@@ -180,6 +180,47 @@ fn integer_percent_grid() {
     );
 }
 
+/// Nested formatting callbacks must preserve exact integers and consume
+/// only the explicitly metered guest continuations as depth grows.
+#[test]
+fn nested_integer_arguments() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = r"
+                let fmt = Intl.NumberFormat('en', {
+                    useGrouping:false, minimumFractionDigits:1,
+                    maximumFractionDigits:1, roundingIncrement:2
+                });
+                let f = fmt.format, left = 120;
+                let x = {valueOf() {return --left ? f(x) : 10n ** 33n + 1n;}};
+                try { f(x) === '1' + '0'.repeat(32) + '1.0' } catch (e) { false }
+            ";
+            let program = run(compile(
+                &Local,
+                source,
+                CompileOptions::default(),
+                &Policy::default(),
+            ))
+            .unwrap();
+            let mut policy = Policy::permissive();
+            policy.set(jillclimb::Resource::Frames, jillclimb::Limit::Finite(240));
+            let realm = Realm::new(&Local, &policy);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(jillclimb::Fault::Exhausted(
+                    jillclimb::Resource::Frames
+                )))
+            ));
+            policy.set(jillclimb::Resource::Frames, jillclimb::Limit::Finite(241));
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Integers preserve magnitudes beyond Number overflow. Text and parts
 /// handle mixed ranges, formatting aliases and supplementary digits.
 #[test]
