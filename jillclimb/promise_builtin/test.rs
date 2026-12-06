@@ -430,3 +430,65 @@ fn catch_uses_dynamic_then() {
         Step::Complete(BuiltinStep::Return(Value::Boolean(false)))
     ));
 }
+
+/// Try forwards the entire argument tail. A matching returned promise
+/// keeps its identity, and a thrown value becomes a rejection.
+#[test]
+fn try_adopts_the_callback_completion() {
+    let mut i = Instance::new();
+    let [p, resolve, _] = i.deferred();
+    let mut args = [Value::Null; 13];
+    args[0] = Value::Object(resolve);
+    let ctor = Value::Object(i.ctor);
+    for completion in [Ok(Value::Object(p)), Err(Value::Null)] {
+        let Step::Forward {
+            callee,
+            receiver,
+            args: call::Source::Skip(1),
+            new_target: None,
+            resume,
+        } = i.start(PromiseMethod::Try, ctor, &args)
+        else {
+            panic!("callback not forwarded")
+        };
+        assert_eq!(receiver, Value::Undefined);
+        assert_eq!(callee, resolve);
+        let result = returned_object(i.resume(resume, completion));
+        if completion.is_ok() {
+            assert_eq!(result, p);
+        } else {
+            assert_eq!(i.result(result), Some(Settlement::Rejected(Value::Null)));
+        }
+    }
+    let p = returned_object(i.start(PromiseMethod::Try, ctor, &[Value::Null]));
+    let Some(Settlement::Rejected(Value::Object(error))) = i.result(p) else {
+        panic!("non-callable argument must reject")
+    };
+    assert_eq!(
+        i.heap.prototype(error).unwrap(),
+        Some(i.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
+    );
+    assert!(i.next().is_none());
+}
+
+/// Try checks that the receiver is an object before calling, but defers
+/// construction until the callback completes.
+#[test]
+fn try_calls_before_checking_constructability() {
+    let mut i = Instance::new();
+    let callback = Value::Object(i.ctor);
+    assert!(matches!(
+        i.start(PromiseMethod::Try, Value::Null, &[callback]),
+        Step::Complete(BuiltinStep::Error(ErrorKind::Type))
+    ));
+    let object = i.heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    let Step::Forward { resume, .. } =
+        i.start(PromiseMethod::Try, Value::Object(object), &[callback])
+    else {
+        panic!("callback skipped")
+    };
+    assert!(matches!(
+        i.resume(resume, Ok(Value::Boolean(true))),
+        Step::Complete(BuiltinStep::Error(ErrorKind::Type))
+    ));
+}

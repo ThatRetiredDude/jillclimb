@@ -25,6 +25,7 @@ pub struct Resume(Next);
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Forward,
+    Try(ObjectId),
     Executor {
         pair: Resolver,
         returns: Value,
@@ -70,7 +71,7 @@ enum Action {
     InvokeThen(Value, Value),
     Create(ObjectId, Purpose),
     Adopt(Resolver, ObjectId, ObjectId, Value),
-    SelfResolution(Resolver, Value),
+    RejectTypeError(Next),
 }
 
 impl Action {
@@ -138,20 +139,19 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         match method {
             PromiseMethod::Constructor => Ok(Action::TYPE_ERROR),
             PromiseMethod::Species => Ok(Action::returned(call.receiver)),
-            PromiseMethod::Resolve => {
-                if let Value::Object(promise) = first
-                    && matches!(self.heap.kind(promise)?, ObjectKind::Promise(_))
-                {
-                    return Ok(Action::Get(
-                        promise,
-                        Key::Constructor,
-                        Next::CheckIdentity {
-                            ctor: receiver,
-                            promise,
-                        },
-                    ));
-                }
-                self.capability(receiver, Purpose::Settle(Settlement::Fulfilled(first)))
+            PromiseMethod::Resolve => self.promise_resolve(receiver, first),
+            PromiseMethod::Try => {
+                let next = Next::Try(receiver);
+                let Some(callee) = self.callable(first)? else {
+                    return Ok(Action::RejectTypeError(next));
+                };
+                Ok(Action::Yield(Step::Forward {
+                    callee,
+                    receiver: Value::Undefined,
+                    new_target: None,
+                    args: call::Source::Skip(1),
+                    resume: Resume(next),
+                }))
             }
             PromiseMethod::Reject => {
                 self.capability(receiver, Purpose::Settle(Settlement::Rejected(first)))
@@ -173,13 +173,12 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                 ))
             }
             PromiseMethod::Catch => Ok(catch()),
-            // TODO(anp) add continuations for combinators, finally and try.
+            // TODO(anp) add continuations for combinators and finally.
             PromiseMethod::All
             | PromiseMethod::AllSettled
             | PromiseMethod::Any
             | PromiseMethod::Race
-            | PromiseMethod::Finally
-            | PromiseMethod::Try => Err(Fault::Unsupported),
+            | PromiseMethod::Finally => Err(Fault::Unsupported),
         }
     }
 
@@ -197,6 +196,19 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
             return Err(Fault::InvalidState);
         };
         Ok(promise)
+    }
+
+    fn promise_resolve(&self, ctor: ObjectId, value: Value) -> Result<Action, Fault<H::Error>> {
+        if let Value::Object(promise) = value
+            && matches!(self.heap.kind(promise)?, ObjectKind::Promise(_))
+        {
+            return Ok(Action::Get(
+                promise,
+                Key::Constructor,
+                Next::CheckIdentity { ctor, promise },
+            ));
+        }
+        self.capability(ctor, Purpose::Settle(Settlement::Fulfilled(value)))
     }
 
     fn capability(&self, ctor: ObjectId, purpose: Purpose) -> Result<Action, Fault<H::Error>> {
@@ -230,7 +242,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         }
         if let Settlement::Fulfilled(Value::Object(target)) = outcome {
             if target == pair.promise() {
-                return Ok(Action::SelfResolution(pair, returns));
+                return Ok(Action::RejectTypeError(Next::Executor { pair, returns }));
             }
             return Ok(Action::Get(
                 target,
@@ -329,6 +341,9 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                         self.resolve(pair, Settlement::Rejected(reason), returns)
                     }
                     Next::Handler(capability) => forward(capability, Settlement::Rejected(reason)),
+                    Next::Try(ctor) => {
+                        self.capability(ctor, Purpose::Settle(Settlement::Rejected(reason)))
+                    }
                     Next::Then { pair, returns, .. } => self.settle(
                         self.resolving(pair)?,
                         pair,
@@ -346,6 +361,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         };
         match next {
             Next::Forward => Ok(Action::returned(value)),
+            Next::Try(ctor) => self.promise_resolve(ctor, value),
             Next::Executor { returns, .. } => Ok(Action::returned(returns)),
             Next::Handler(capability) => forward(capability, Settlement::Fulfilled(value)),
             Next::Then {
@@ -443,15 +459,10 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                         .set_kind(pair.promise(), ObjectKind::Promise(promise))?;
                     Ok(Action::returned(returns))
                 }
-                Action::SelfResolution(pair, returns) => {
+                Action::RejectTypeError(next) => {
                     let error =
                         guest_error(self.host, self.budget, self.heap, ErrorKind::Type).await?;
-                    self.settle(
-                        self.resolving(pair)?,
-                        pair,
-                        Settlement::Rejected(error),
-                        returns,
-                    )
+                    self.advance(next, Err(error))
                 }
             }?;
         }
