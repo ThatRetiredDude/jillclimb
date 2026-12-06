@@ -8,7 +8,7 @@ use std::env;
 use std::fs;
 
 use collation::{capacity, compare};
-use collator_style::{CaseFirst, Collation, Sensitivity, Settings, Usage};
+use collator_style::{CaseFirst, Collation, Locale, Order, Sensitivity, Settings, Usage};
 use policy::Fault;
 use utf16::CodePoint;
 
@@ -28,6 +28,98 @@ fn check(settings: Settings, a: &str, b: &str, expected: Ordering) {
         "{settings:?} {a:?} {b:?}"
     );
     assert_eq!(order(settings, &units(b), &units(a)), expected.reverse());
+}
+
+/// German search imports both root search and phonebook expansions.
+/// Canonical equivalents and skipped lower-class accents survive expansion.
+#[test]
+fn german() {
+    let standard = Order::sort(Locale::German);
+    let search = Order::search(Locale::German);
+    let phonebook = Order::new(Locale::German, Usage::SortBy(Collation::Phonebook)).unwrap();
+    for order in [standard, search, phonebook] {
+        let settings = Settings {
+            order,
+            ..Settings::default()
+        };
+        for (umlaut, expanded) in [("Ä", "AE"), ("ö", "oe"), ("Ü", "UE")] {
+            check(
+                settings,
+                umlaut,
+                expanded,
+                if order == standard {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                },
+            );
+        }
+        check(settings, "ä\u{323}", "a\u{323}\u{308}", Ordering::Equal);
+        let base = Settings {
+            sensitivity: Sensitivity::Base,
+            ..settings
+        };
+        check(
+            base,
+            "Müller",
+            "Mueller",
+            if order == standard {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            },
+        );
+        check(
+            base,
+            "≠",
+            "=",
+            if order == search {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            },
+        );
+    }
+}
+
+/// Thai reordering preserves the digit group and preposed-vowel contractions.
+/// Shifted handling affects both newly variable signs, but retains letters.
+#[test]
+fn thai() {
+    let settings = Settings {
+        order: Order::sort(Locale::Thai),
+        ..Settings::default()
+    };
+    for (a, b) in [
+        ("\u{1d371}", "ก"),
+        ("ก", "a"),
+        ("ฺ", "a"),
+        ("เก", "ข"),
+        ("ฯ", "๚"),
+        ("๛", "ๆ"),
+        ("๎", "์"),
+        ("์", "็"),
+        ("ํ", "ะ"),
+        ("า", "ๅ"),
+        ("าํ", "ํา"),
+        ("ํา", "ำ"),
+        ("ๅํ", "ํๅ"),
+        ("ไ", "ฺ"),
+    ] {
+        check(settings, a, b, Ordering::Less);
+    }
+    let shifted = Settings {
+        ignore_punctuation: true,
+        ..settings
+    };
+    check(shifted, "กฯๆ", "ก", Ordering::Equal);
+    check(shifted, "กฺ", "ก", Ordering::Greater);
+    let base = Settings {
+        sensitivity: Sensitivity::Base,
+        ..settings
+    };
+    check(base, "า", "ๅ", Ordering::Equal);
+    check(base, "ำ", "าํ", Ordering::Equal);
 }
 
 /// Every adjacent pair must have the same order, including ties, as the keys in
@@ -134,7 +226,7 @@ fn mappings() {
     check(base, "l·", "l", Ordering::Equal);
     check(
         Settings {
-            usage: Usage::Search,
+            order: Order::search(Locale::English),
             ..base
         },
         "l·",
@@ -160,7 +252,7 @@ fn mappings() {
 #[test]
 fn arabic_and_thai_search() {
     let settings = Settings {
-        usage: Usage::Search,
+        order: Order::search(Locale::English),
         ..Settings::default()
     };
     let base = Settings {
@@ -198,7 +290,7 @@ fn arabic_and_thai_search() {
 #[test]
 fn korean_and_symbol_search() {
     let settings = Settings {
-        usage: Usage::Search,
+        order: Order::search(Locale::English),
         ..Settings::default()
     };
     for (left, right) in [("각", "가ᄀ"), ("깨", "ᄀ가ᅵ"), ("ᆳ", "ᄅᄉ"), ("ᅰ", "ᅮᅥᅵ")]
@@ -218,7 +310,7 @@ fn korean_and_symbol_search() {
     check(base, "=\u{338}", "≠", Ordering::Equal);
     check(
         Settings {
-            usage: Usage::Sort,
+            order: Order::sort(Locale::English),
             ..base
         },
         "=",
@@ -232,7 +324,7 @@ fn korean_and_symbol_search() {
 #[test]
 fn european_order() {
     let settings = Settings {
-        usage: Usage::SortBy(Collation::Eor),
+        order: Order::new(Locale::English, Usage::SortBy(Collation::Eor)).unwrap(),
         ..Settings::default()
     };
     for (a, b) in [
@@ -284,7 +376,7 @@ fn european_order() {
 #[test]
 fn emoji_order() {
     let settings = Settings {
-        usage: Usage::Locale(Collation::Emoji),
+        order: Order::new(Locale::English, Usage::Locale(Collation::Emoji)).unwrap(),
         ..Settings::default()
     };
     for (a, b) in [
@@ -354,7 +446,7 @@ fn cancellation_and_capacity() {
     let settings = Settings {
         numeric: true,
         ignore_punctuation: true,
-        usage: Usage::SortBy(Collation::Emoji),
+        order: Order::new(Locale::English, Usage::SortBy(Collation::Emoji)).unwrap(),
         ..Settings::default()
     };
     let text = units("и\u{327}\u{306}0٢𝟛-ß각🏳️‍🌈🏳\u{fe0f}\u{200d}");

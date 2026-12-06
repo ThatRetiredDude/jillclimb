@@ -1736,13 +1736,15 @@ fn restored_named_zone() {
 /// Reject invalid selectors and non-mutual cached function links before restore.
 #[test]
 fn restored_collator() {
-    use collator_style::{CaseFirst, Collation, Options, Sensitivity, Settings, Usage};
+    use collator_style::{
+        CaseFirst, Collation, Locale, Options, Order, Sensitivity, Settings, Usage,
+    };
     let options = Options {
         settings: Settings {
             case_first: CaseFirst::Upper,
             numeric: false,
             ignore_punctuation: true,
-            usage: Usage::Locale(Collation::Emoji),
+            order: Order::new(Locale::English, Usage::Locale(Collation::Emoji)).unwrap(),
             sensitivity: Sensitivity::Case,
         },
         retain_case_first: true,
@@ -1751,7 +1753,7 @@ fn restored_collator() {
     let mut locale = String::new();
     options.write_locale(&mut locale).unwrap();
     assert_eq!(locale, "en-u-co-emoji-kf-upper-kn-false");
-    assert_eq!(locale.len(), Options::LOCALE_WIDTH);
+    assert!(locale.len() <= Options::LOCALE_WIDTH);
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Provider::default();
         let mut budget = Budget::new(&policy);
@@ -1800,6 +1802,54 @@ fn restored_collator() {
         ] {
             let mut data = saved.clone();
             data.0[index] = atom;
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            assert!(matches!(
+                finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+                Err(SnapshotError::Invalid)
+            ));
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
+    }
+}
+
+/// The compact English prefix remains unambiguous. A localized record
+/// must name an installed locale and an order available to that locale.
+#[test]
+fn localized_collator() {
+    use collator_style::{CaseFirst, Collation, Locale, Options, Order, Settings, Usage};
+    let options = Options {
+        settings: Settings {
+            order: Order::new(Locale::German, Usage::Locale(Collation::Phonebook)).unwrap(),
+            case_first: CaseFirst::Upper,
+            ..Settings::default()
+        },
+        retain_case_first: true,
+        retain_numeric: true,
+    };
+    let mut locale = String::new();
+    options.write_locale(&mut locale).unwrap();
+    assert_eq!(locale, "de-u-co-phonebk-kf-upper-kn-false");
+    assert_eq!(locale.len(), Options::LOCALE_WIDTH);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        let kind = ObjectKind::Collator {
+            options,
+            bound: None,
+        };
+        heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let (packet, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+        let start = packet.0.iter().position(|a| *a == Atom::U8(52)).unwrap();
+        assert_eq!(packet.0[start + 2], Atom::U8(0x87));
+        assert_eq!(packet.0[start + 3], Atom::U8(1));
+        for (offset, token) in [(2, 7), (2, 0xff), (3, 0), (3, 2), (3, 0xff)] {
+            let mut data = packet.clone();
+            data.0[start + offset] = Atom::U8(token);
             let (mut input, mut staging) =
                 Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
             assert!(matches!(

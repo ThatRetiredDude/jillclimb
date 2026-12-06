@@ -6,7 +6,7 @@
 use core::num::NonZeroU32;
 
 use buffers::BufferId;
-use collator_style::{CaseFirst, Sensitivity, Usage};
+use collator_style::{CaseFirst, Locale, Order, Sensitivity, Usage};
 use collection::{CollectionId, CollectionIterator};
 use date::Time;
 use disposal::{Action, Stack};
@@ -24,6 +24,8 @@ use value::{BigIntId, ObjectId, PrivateId, PropertyKey, StringId, SymbolId, Valu
 
 pub use for_in::KeyRole;
 pub use private_element::Member as PrivateMember;
+
+const COLLATOR_LOCALE: u8 = 0x80;
 
 // English retains the original kind and style tokens. Only other locales
 // carry an intervening canonical name from the number locale codec.
@@ -488,13 +490,53 @@ where
 {
     write_index(out, bound.map(ObjectId::index))?;
     let settings = options.settings;
-    out.u8(settings.usage.tag())?;
+    let usage = settings.order.usage().tag();
+    let locale = settings.order.locale();
+    if locale == Locale::English {
+        out.u8(usage)?;
+    } else {
+        out.u8(COLLATOR_LOCALE | usage)?;
+        out.u8(locale.tag())?;
+    }
     out.u8(settings.sensitivity.tag())?;
     out.flag(settings.ignore_punctuation)?;
     out.flag(settings.numeric)?;
     out.u8(settings.case_first.tag())?;
     out.flag(options.retain_case_first)?;
     out.flag(options.retain_numeric)
+}
+
+fn read_collator<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let bound = read_index(input)?.map(ObjectId::new);
+    let tag = input.u8()?;
+    let usage = Usage::from_tag(tag & !COLLATOR_LOCALE).ok_or(SnapshotError::Invalid)?;
+    let locale = if tag & COLLATOR_LOCALE == 0 {
+        Locale::English
+    } else {
+        let locale = Locale::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?;
+        if locale == Locale::English {
+            return Err(SnapshotError::Invalid);
+        }
+        locale
+    };
+    let options = collator_style::Options {
+        settings: collator_style::Settings {
+            order: Order::new(locale, usage).ok_or(SnapshotError::Invalid)?,
+            sensitivity: Sensitivity::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
+            ignore_punctuation: input.flag()?,
+            numeric: input.flag()?,
+            case_first: CaseFirst::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
+        },
+        retain_case_first: input.flag()?,
+        retain_numeric: input.flag()?,
+    };
+    Ok(ObjectKind::Collator { options, bound })
 }
 
 fn write_kind<H, W>(
@@ -794,21 +836,7 @@ where
             bound: read_index(input)?.map(ObjectId::new),
             options: date_record::read(input)?,
         },
-        52 => ObjectKind::Collator {
-            bound: read_index(input)?.map(ObjectId::new),
-            options: collator_style::Options {
-                settings: collator_style::Settings {
-                    usage: Usage::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
-                    sensitivity: Sensitivity::from_tag(input.u8()?)
-                        .ok_or(SnapshotError::Invalid)?,
-                    ignore_punctuation: input.flag()?,
-                    numeric: input.flag()?,
-                    case_first: CaseFirst::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
-                },
-                retain_case_first: input.flag()?,
-                retain_numeric: input.flag()?,
-            },
-        },
+        52 => read_collator(input)?,
         78 => {
             let tag = input.u8()?;
             let kind =

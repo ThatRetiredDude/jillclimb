@@ -1,10 +1,11 @@
-//! Compile the CLDR root order and English tailorings into sparse prefix tries.
+//! Compile the CLDR root order and locale tailorings into sparse prefix tries.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use normalize::{Form, combining_class};
@@ -13,6 +14,8 @@ const ROOT: u16 = u16::MAX;
 const SEARCH: u16 = ROOT - 1;
 const EMOJI: u16 = ROOT - 2;
 const EOR: u16 = ROOT - 3;
+const PHONEBOOK: u16 = ROOT - 4;
+const THAI: u16 = ROOT - 5;
 const COMMON_SECONDARY: Rank = Rank(0x20, 0);
 const COMMON_TERTIARY: Rank = Rank(2, 0);
 
@@ -62,16 +65,23 @@ impl Table {
         Self { entries }
     }
 
-    fn tailor(&self, xml: &str, name: &str) -> Self {
-        let (_, xml) = xml.split_once(&format!("<collation type={name}")).unwrap();
-        let (_, xml) = xml.split_once("<cr><![CDATA[").unwrap();
-        let (rules, _) = xml.split_once("]]></cr>").unwrap();
+    fn tailor(&self, rules: &str) -> Self {
         let mut table = Self::default();
         let mut suppressed = BTreeSet::new();
+        let mut reorder = None;
         let mut weights = Vec::new();
         for line in rules.lines() {
             let mut text = line.trim();
-            if text == "[normalization on]" {
+            if matches!(text, "[normalization on]" | "[alternate shifted]") {
+                continue;
+            }
+            if text == "[reorder Thai]" {
+                // The Thai primary group in FractionalUCA starts at KO KAI
+                // and ends at LAKKHANGYAO, before the first Lao letter.
+                let first = self.entries[&[0xe01][..]][0].primary.0;
+                let last = self.entries[&[0xe45][..]][0].primary.0;
+                assert_eq!((first, last), (0x3815, 0x3854));
+                reorder = Some(first..=last);
                 continue;
             }
             if let Some(set) = text.strip_prefix("[suppressContractions [") {
@@ -120,8 +130,12 @@ impl Table {
         let entries = &mut table.entries;
         let mut affected: BTreeSet<u32> = entries.keys().map(|key| key[0]).collect();
         let omit = |key: &[u32]| key.len() > 1 && key.iter().any(|cp| suppressed.contains(cp));
-        for key in self.entries.keys() {
-            if omit(key) {
+        for (key, weights) in &self.entries {
+            if omit(key)
+                || reorder
+                    .as_ref()
+                    .is_some_and(|range| weights.iter().any(|e| range.contains(&e.primary.0)))
+            {
                 affected.insert(key[0]);
             }
         }
@@ -147,7 +161,31 @@ impl Table {
         for prefix in missing {
             entries.insert(prefix, Vec::new());
         }
+        if let Some(range) = reorder {
+            let latin = self.entries[&[0x61][..]][0].primary.0;
+            assert_eq!(latin, 0x2485);
+            table.reorder(range, latin);
+        }
         table
+    }
+
+    /// Insert the script after the digit group and before Latin. Preserve
+    /// all internal primary differences, including newly tailored letters.
+    fn reorder(&mut self, range: RangeInclusive<u16>, before: u16) {
+        let mut moved = BTreeMap::new();
+        for e in self.entries.values().flatten() {
+            if range.contains(&e.primary.0) {
+                moved.insert(e.primary, Rank::default());
+            }
+        }
+        for (i, rank) in moved.values_mut().enumerate() {
+            *rank = Rank(before - 1, u16::try_from(i + 1).unwrap());
+        }
+        for e in self.entries.values_mut().flatten() {
+            if let Some(replacement) = moved.get(&e.primary) {
+                e.primary = *replacement;
+            }
+        }
     }
 
     fn anchor(&self, tailored: &Self, value: &str) -> Vec<Element> {
@@ -170,6 +208,13 @@ impl Table {
             let mut weights = self.entries[&[0xa4][..]].clone();
             assert_eq!(weights.len(), 1);
             assert_eq!(weights[0].primary, Rank(0x223e, 0));
+            weights[0].primary.0 -= 1;
+            return weights;
+        }
+        if let Some(before) = value.strip_prefix("[before 1]") {
+            let mut weights = self.expand(tailored, &nfd(before.trim_start()));
+            assert_eq!(weights.len(), 1);
+            assert_eq!(weights[0].primary.1, 0);
             weights[0].primary.0 -= 1;
             return weights;
         }
@@ -251,7 +296,7 @@ impl Table {
                 // Keep the empty span's id unique for outgoing edges.
                 elements.push(Element::default());
             }
-            assert!(elements.len() <= usize::from(EOR));
+            assert!(elements.len() <= usize::from(THAI));
             let node = Node {
                 id,
                 end,
@@ -332,11 +377,27 @@ fn main() {
     let allkeys = fs::read_to_string(args.next().unwrap()).unwrap();
     let unicode = fs::read_to_string(args.next().unwrap()).unwrap();
     let xml = fs::read_to_string(args.next().unwrap()).unwrap();
+    let german = fs::read_to_string(args.next().unwrap()).unwrap();
+    let thai = fs::read_to_string(args.next().unwrap()).unwrap();
     let directory = PathBuf::from(args.next().unwrap());
     let table = Table::parse(&allkeys);
-    let search = table.tailor(&xml, "\"search\"");
-    let emoji = table.tailor(&xml, "'emoji'");
-    let eor = table.tailor(&xml, "\"eor\"");
+    let search = table.tailor(rules(&xml, "\"search\""));
+    let emoji = table.tailor(rules(&xml, "'emoji'"));
+    let eor = table.tailor(rules(&xml, "\"eor\""));
+    let phonebook = table.tailor(rules(&german, "\"phonebook\""));
+    // These two imports have disjoint first-point trees. German search
+    // can consult them in precedence order without copying either one.
+    let imports = rules(&german, "\"search\"")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    assert!(imports.eq(["[import und-u-co-search]", "[import de-u-co-phonebk]"]));
+    for key in phonebook.entries.keys() {
+        assert!(!search.entries.contains_key(&key[..1]));
+    }
+    let thai = rules(&thai, "\"standard\"");
+    assert!(thai.contains("[alternate shifted]") && thai.contains("[reorder Thai]"));
+    let thai = table.tailor(thai);
 
     let mut digits = BTreeMap::new();
     for line in unicode.lines() {
@@ -359,6 +420,8 @@ fn main() {
     search.insert(SEARCH, &mut edges, &mut elements, &digits);
     emoji.insert(EMOJI, &mut edges, &mut elements, &digits);
     eor.insert(EOR, &mut edges, &mut elements, &digits);
+    phonebook.insert(PHONEBOOK, &mut edges, &mut elements, &digits);
+    thai.insert(THAI, &mut edges, &mut elements, &digits);
     let mut nodes = Vec::new();
     for ((parent, point), node) in edges {
         nodes.extend(parent.to_le_bytes());
@@ -390,6 +453,13 @@ fn main() {
     }
     fs::write(directory.join("numeric.bin"), numeric.to_le_bytes()).unwrap();
     fs::write(directory.join("elements.bin"), data).unwrap();
+}
+
+fn rules<'a>(xml: &'a str, kind: &str) -> &'a str {
+    let (_, xml) = xml.split_once(&format!("<collation type={kind}")).unwrap();
+    let (_, xml) = xml.split_once("<cr><![CDATA[").unwrap();
+    let (rules, _) = xml.split_once("]]></cr>").unwrap();
+    rules
 }
 
 fn ranks(elements: &[Element], pick: impl Fn(&Element) -> Rank) -> BTreeMap<Rank, u16> {

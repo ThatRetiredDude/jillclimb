@@ -1,4 +1,4 @@
-//! Resolved options for deterministic English collation.
+//! Resolved options for deterministic collation.
 
 #![forbid(unsafe_code)]
 #![no_std]
@@ -32,7 +32,12 @@ macro_rules! choices {
 }
 
 /// Canonical sort specializations in lexicographic order.
-pub const COLLATIONS: &[&str] = &[Collation::Emoji.name(), Collation::Eor.name()];
+pub const COLLATIONS: &[&str] = &[
+    Collation::Emoji.name(),
+    Collation::Eor.name(),
+    Collation::Phonebook.name(),
+];
+const ROOT_COLLATIONS: &[&str] = &[Collation::Emoji.name(), Collation::Eor.name()];
 
 /// Keywords from the selected locale remain in its spelling only when the
 /// corresponding settings were not overridden. Derive their values from
@@ -45,11 +50,11 @@ pub struct Options {
 }
 
 impl Options {
-    pub const LOCALE_WIDTH: usize = "en-u-co-emoji-kf-upper-kn-false".len();
+    pub const LOCALE_WIDTH: usize = "de-u-co-phonebk-kf-upper-kn-false".len();
 
     pub fn write_locale(self, output: &mut impl Write) -> fmt::Result {
-        output.write_str("en")?;
-        if let Usage::Locale(collation) = self.settings.usage {
+        output.write_str(self.settings.order.locale.name())?;
+        if let Usage::Locale(collation) = self.settings.order.usage {
             output.write_str("-u-co-")?;
             output.write_str(collation.name())?;
         } else if self.retain_case_first || self.retain_numeric {
@@ -72,12 +77,76 @@ impl Options {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Settings {
-    pub usage: Usage,
+    pub order: Order,
     pub sensitivity: Sensitivity,
     pub ignore_punctuation: bool,
     pub numeric: bool,
     pub case_first: CaseFirst,
 }
+
+/// Locale and usage travel together so a restored or newly created
+/// Collator can only select a specialization installed in that locale.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Order {
+    locale: Locale,
+    usage: Usage,
+}
+
+impl Order {
+    pub const fn sort(locale: Locale) -> Self {
+        Self {
+            locale,
+            usage: Usage::Sort,
+        }
+    }
+
+    pub const fn search(locale: Locale) -> Self {
+        Self {
+            locale,
+            usage: Usage::Search,
+        }
+    }
+
+    pub fn new(locale: Locale, usage: Usage) -> Option<Self> {
+        if let Usage::SortBy(order) | Usage::Locale(order) = usage
+            && !locale.collations().contains(&order.name())
+        {
+            return None;
+        }
+        Some(Self { locale, usage })
+    }
+
+    pub const fn locale(self) -> Locale {
+        self.locale
+    }
+
+    pub const fn usage(self) -> Usage {
+        self.usage
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Locale {
+    #[default]
+    English,
+    German,
+    Thai,
+}
+
+impl Locale {
+    pub const fn collations(self) -> &'static [&'static str] {
+        match self {
+            Self::English | Self::Thai => ROOT_COLLATIONS,
+            Self::German => COLLATIONS,
+        }
+    }
+}
+
+choices!(Locale {
+    0 English "en";
+    1 German "de";
+    2 Thai "th";
+});
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Usage {
@@ -113,6 +182,8 @@ impl Usage {
             Self::SortBy(Collation::Eor) => 3,
             Self::Locale(Collation::Emoji) => 4,
             Self::Locale(Collation::Eor) => 5,
+            Self::SortBy(Collation::Phonebook) => 6,
+            Self::Locale(Collation::Phonebook) => 7,
         }
     }
 
@@ -124,6 +195,8 @@ impl Usage {
             3 => Some(Self::SortBy(Collation::Eor)),
             4 => Some(Self::Locale(Collation::Emoji)),
             5 => Some(Self::Locale(Collation::Eor)),
+            6 => Some(Self::SortBy(Collation::Phonebook)),
+            7 => Some(Self::Locale(Collation::Phonebook)),
             _ => None,
         }
     }
@@ -133,6 +206,7 @@ impl Usage {
 pub enum Collation {
     Emoji,
     Eor,
+    Phonebook,
 }
 
 impl Collation {
@@ -140,12 +214,13 @@ impl Collation {
         match self {
             Self::Emoji => "emoji",
             Self::Eor => "eor",
+            Self::Phonebook => "phonebk",
         }
     }
 
     pub fn parse(units: &[u16]) -> Option<Self> {
         // CanonicalizeUValue lowercases ASCII before matching.
-        for order in [Self::Emoji, Self::Eor] {
+        for order in [Self::Emoji, Self::Eor, Self::Phonebook] {
             let lower = units.iter().map(|&unit| {
                 if (0x41..=0x5a).contains(&unit) {
                     unit | 0x20

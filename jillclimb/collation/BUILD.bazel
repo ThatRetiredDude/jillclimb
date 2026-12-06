@@ -9,7 +9,9 @@ host_binary(
 genrule(
     name = "tables",
     srcs = [
+        "@cldr//:common/collation/de.xml",
         "@cldr//:common/collation/root.xml",
+        "@cldr//:common/collation/th.xml",
         "@cldr//:common/uca/allkeys_CLDR.txt",
         "@ucd_unicode_data//file",
     ],
@@ -18,7 +20,9 @@ genrule(
         "nodes.bin",
         "numeric.bin",
     ],
-    cmd = "$(location :generate) $(location @cldr//:common/uca/allkeys_CLDR.txt) $(location @ucd_unicode_data//file) $(location @cldr//:common/collation/root.xml) $(@D)",
+    cmd = "$(location :generate) $(location @cldr//:common/uca/allkeys_CLDR.txt) " +
+          "$(location @ucd_unicode_data//file) $(location @cldr//:common/collation/root.xml) " +
+          "$(location @cldr//:common/collation/de.xml) $(location @cldr//:common/collation/th.xml) $(@D)",
     tools = [":generate"],
 )
 

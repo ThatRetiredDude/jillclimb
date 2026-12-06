@@ -82,14 +82,100 @@ fn supported_collations() {
         const first = Intl.supportedValuesOf(key);
         first[0] = null;
         const orders = Intl.supportedValuesOf('collation');
-        count === 1 && first !== orders && orders.length === 2 &&
-            orders[0] === 'emoji' && orders[1] === 'eor' &&
+        count === 1 && first !== orders && orders.length === 3 &&
+            orders[0] === 'emoji' && orders[1] === 'eor' && orders[2] === 'phonebk' &&
             Intl.Collator('en', { collation: orders[0] }).resolvedOptions().collation === orders[0] &&
-            Intl.Collator('en', { collation: orders[1] }).resolvedOptions().collation === orders[1];
+            Intl.Collator('en', { collation: orders[1] }).resolvedOptions().collation === orders[1] &&
+            Intl.Collator('de', { collation: orders[2] }).resolvedOptions().collation === orders[2];
     ";
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Static locale lists, specialization inventories and resolved options
+/// agree. Unsupported options cannot replace a supported keyword.
+#[test]
+fn installed_locales() {
+    let source = r"
+        let reads = '';
+        let list = ['qaa', { toString(){ reads += 'D'; return 'deu-u-co-phonebk'; } }, 'th-TH'];
+        const tags = Intl.Collator.supportedLocalesOf(list, {
+            get localeMatcher(){ reads += 'M'; return 'lookup'; }
+        });
+        const book = Intl.Collator(list, {
+            get collation(){ reads += 'C'; list[1] = 'en'; return 'pinyin'; }
+        });
+        const tag = 'de-u-co-phonebk';
+        const same = Intl.Collator(tag, {collation:'PHONEBK'});
+        const other = Intl.Collator(tag, {collation:'eor'});
+        const search = Intl.Collator(tag, {usage:'search', sensitivity:'base'});
+        reads === 'DMDC' && tags.join() === 'de-u-co-phonebk,th-TH' &&
+            new Intl.Locale('de-DE').getCollations().join() === 'emoji,eor,phonebk' &&
+            new Intl.Locale('th').getCollations().join() === 'emoji,eor' &&
+            book.resolvedOptions().collation === 'phonebk' &&
+            book.resolvedOptions().locale === tag && same.resolvedOptions().locale === tag &&
+            other.resolvedOptions().locale === 'de' && other.resolvedOptions().collation === 'eor' &&
+            search.resolvedOptions().locale === 'de' && search.resolvedOptions().collation === 'default' &&
+            book.compare('Ö','OE') > 0 && 'Ö'.localeCompare('OE','de') < 0 &&
+            search.compare('Müller','Mueller') === 0 &&
+            Intl.Collator('en', {collation:'phonebk'}).resolvedOptions().collation === 'default';
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Thai sort uses shifted punctuation by default. Search uses distinct
+/// locale data, and an explicit boolean overrides either default.
+#[test]
+fn punctuation_defaults() {
+    let source = r"
+        const sort = Intl.Collator('th-TH');
+        const search = Intl.Collator('th', {usage:'search'});
+        const unshifted = Intl.Collator('th', {ignorePunctuation:false});
+        const specialized = Intl.Collator('th-u-co-eor');
+        sort.resolvedOptions().locale === 'th' && sort.resolvedOptions().ignorePunctuation &&
+            sort.compare('กฯๆ','ก') === 0 && 'ก'.localeCompare('a','th') < 0 &&
+            !search.resolvedOptions().ignorePunctuation && search.compare('ก','a') > 0 &&
+            !unshifted.resolvedOptions().ignorePunctuation && unshifted.compare('กฯ','ก') > 0 &&
+            specialized.resolvedOptions().ignorePunctuation && specialized.compare('!a','a') === 0;
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Mixed-script decimal digits form one run. Equal strings must have
+/// the same relative order even when a third shares an initial digit.
+#[test]
+fn numeric_prefix() {
+    let source = r"
+        const compare = Intl.Collator('th', { numeric: true }).compare;
+        compare('2๘', '28') === 0 && compare('28', '2a') > 0 && compare('2๘', '2a') > 0;
+    ";
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(
+        run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
+        Value::Boolean(true)
+    );
 }
 
 /// Convert the two operands before reading locales or options. Each getter
@@ -253,6 +339,9 @@ fn restored_comparator() {
             var cmp = c.compare;
             var aliases = { collator: c, compare: cmp };
             var other = Intl.Collator('en', { collation: 'eor' });
+            var de = Intl.Collator('de-u-co-phonebk-kf-upper-kn-false');
+            var german = de.compare;
+            var th = Intl.Collator('th');
         ",
         CompileOptions::default(),
         &policy,
@@ -264,6 +353,9 @@ fn restored_comparator() {
             c === aliases.collator && cmp === c.compare && cmp === aliases.compare &&
                 c.resolvedOptions().locale === 'en-u-co-emoji-kf-upper-kn' &&
                 other.resolvedOptions().locale === 'en' && other.compare('ʔ', '') === 0 &&
+                de.resolvedOptions().locale === 'de-u-co-phonebk-kf-upper-kn-false' &&
+                german === de.compare && german('Ä','AE') > 0 &&
+                th.resolvedOptions().locale === 'th' && th.compare('ฯ', '') === 0 &&
                 cmp('🏳️‍🌈', '🏳‍🌈') === 0 &&
                 cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
         ",

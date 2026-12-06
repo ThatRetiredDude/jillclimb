@@ -1,11 +1,11 @@
-//! UTS #10 English collation with the CLDR root order.
+//! UTS #10 collation with the CLDR root order and locale tailorings.
 
 #![forbid(unsafe_code)]
 #![no_std]
 
 use core::cmp::Ordering;
 
-use collator_style::{CaseFirst, Collation, Sensitivity, Settings, Usage};
+use collator_style::{CaseFirst, Collation, Locale, Order, Sensitivity, Settings, Usage};
 use normalize::{Form, combining_class};
 use policy::Fault;
 use utf16::CodePoint;
@@ -17,6 +17,8 @@ const ROOT: u16 = u16::MAX;
 const SEARCH: u16 = ROOT - 1;
 const EMOJI: u16 = ROOT - 2;
 const EOR: u16 = ROOT - 3;
+const PHONEBOOK: u16 = ROOT - 4;
+const THAI: u16 = ROOT - 5;
 
 struct Weights<'a> {
     units: &'a [u16],
@@ -78,7 +80,7 @@ impl<'a> Weights<'a> {
             let Some(point) = CodePoint::at(self.units, 0) else {
                 return Ok(None);
             };
-            let node = Node::first(point, settings.usage);
+            let node = Node::first(point, settings.order);
             if settings.numeric && node.is_some_and(|node| node.digit < 10) {
                 self.shifted = false;
                 return self.number(settings.case_first, level, step).map(Some);
@@ -193,12 +195,21 @@ struct Node {
 }
 
 impl Node {
-    fn first(point: CodePoint, usage: Usage) -> Option<Self> {
-        let root = match usage {
+    fn first(point: CodePoint, order: Order) -> Option<Self> {
+        let root = match order.usage() {
+            Usage::Sort if order.locale() == Locale::Thai => THAI,
             Usage::Sort => return Self::get(ROOT, point),
-            Usage::Search => SEARCH,
+            Usage::Search => {
+                if order.locale() == Locale::German
+                    && let Some(node) = Self::get(PHONEBOOK, point)
+                {
+                    return Some(node);
+                }
+                SEARCH
+            }
             Usage::SortBy(Collation::Emoji) | Usage::Locale(Collation::Emoji) => EMOJI,
             Usage::SortBy(Collation::Eor) | Usage::Locale(Collation::Eor) => EOR,
+            Usage::SortBy(Collation::Phonebook) | Usage::Locale(Collation::Phonebook) => PHONEBOOK,
         };
         Self::get(root, point).or_else(|| Self::get(ROOT, point))
     }
@@ -273,8 +284,8 @@ pub fn compare<E>(
     let (a, b) = scratch.split_at_mut_checked(used).ok_or(Fault::Capacity)?;
     let used = Form::Nfd.write(right, b, &mut step).map_err(fault)?;
     let b = b.get_mut(..used).ok_or(Fault::Capacity)?;
-    contract(a, settings.usage, &mut step)?;
-    contract(b, settings.usage, &mut step)?;
+    contract(a, settings.order, &mut step)?;
+    contract(b, settings.order, &mut step)?;
     let levels: &[Level] = match settings.sensitivity {
         Sensitivity::Base => &[Level::Primary],
         Sensitivity::Accent => &[Level::Primary, Level::Secondary],
@@ -302,7 +313,7 @@ pub fn compare<E>(
 /// only need to look for contiguous matches.
 fn contract<E>(
     mut units: &mut [u16],
-    usage: Usage,
+    order: Order,
     step: &mut impl FnMut() -> Result<(), Fault<E>>,
 ) -> Result<(), Fault<E>> {
     while let Some(first) = CodePoint::at(units, 0) {
@@ -310,7 +321,7 @@ fn contract<E>(
         let mut end = first.width();
         let mut cursor = end;
         let mut blocked = 0;
-        let mut node = Node::first(first, usage);
+        let mut node = Node::first(first, order);
         while let Some(parent) = node.filter(|node| node.extends) {
             let Some(point) = CodePoint::at(units, cursor) else {
                 break;

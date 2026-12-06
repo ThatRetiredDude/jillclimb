@@ -9,7 +9,7 @@ use core::pin::pin;
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::{Text, to_boolean};
-use collator_style::{CaseFirst, Collation, Options, Sensitivity, Usage};
+use collator_style::{CaseFirst, Collation, Locale, Options, Order, Sensitivity, Usage};
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_option::Kind;
 use intl_record::{Data, Size};
@@ -160,7 +160,7 @@ impl<H: HeapHost> Context<'_, H> {
                 self.budget,
                 self.heap,
                 locales,
-                locale_request::Goal::English
+                locale_request::Goal::Available(locale_list::Available::Collator)
             ))
             .await?
         };
@@ -244,28 +244,31 @@ impl<H: HeapHost> Context<'_, H> {
         Ok(CallStep::Complete(BuiltinStep::Return(result)))
     }
 
-    /// Canonicalize only the chosen spelling. This singleton is a primitive
-    /// string, so no locale-list getter or coercion runs a second time.
+    /// Resolve the selected canonical spelling without retaining its text
+    /// or repeating any locale-list getter or conversion.
     async fn locale(&mut self, selected: Option<StringId>) -> Result<Options, Fault<H::Error>> {
         let Some(id) = selected else {
             return Ok(Options::default());
         };
         let host = self.host;
-        pin!(locale_list::with_english(
+        pin!(locale_list::with_selected(
             host,
             self.budget,
             self.heap,
-            Value::String(id),
+            Some(id),
             |budget, units| {
                 let mut step = || budget.charge(host, Resource::Fuel, 1);
-                let tag = LanguageTag::parse(units.ok_or(Fault::InvalidState)?, &mut step)?
-                    .ok_or(Fault::InvalidState)?;
+                let tag = LanguageTag::parse(units, &mut step)?.ok_or(Fault::InvalidState)?;
+                let locale = Locale::parse(tag.language()).ok_or(Fault::InvalidState)?;
                 let mut options = Options::default();
-                if let Some(order) = tag
+                options.settings.order = Order::sort(locale);
+                options.settings.ignore_punctuation = locale == Locale::Thai;
+                if let Some(collation) = tag
                     .keyword(Keyword::Collation, &mut step)?
                     .and_then(Collation::parse)
+                    && let Some(order) = Order::new(locale, Usage::Locale(collation))
                 {
-                    options.settings.usage = Usage::Locale(order);
+                    options.settings.order = order;
                 }
                 if let Some(case) = tag
                     .keyword(Keyword::CaseFirst, &mut step)?
@@ -286,7 +289,7 @@ impl<H: HeapHost> Context<'_, H> {
             }
         ))
         .await?
-        .map_err(|_| Fault::InvalidState)
+        .ok_or(Fault::InvalidState)
     }
 
     fn option(
@@ -316,7 +319,8 @@ impl<H: HeapHost> Context<'_, H> {
                 match field {
                     Field::Usage => {
                         if units == b"search".map(u16::from) {
-                            settings.usage = Usage::Search;
+                            settings.order = Order::search(settings.order.locale());
+                            settings.ignore_punctuation = false;
                         } else if units != b"sort".map(u16::from) {
                             return Ok(Err(ErrorKind::Range));
                         }
@@ -327,11 +331,13 @@ impl<H: HeapHost> Context<'_, H> {
                         })? {
                             return Ok(Err(ErrorKind::Range));
                         }
-                        if let Some(order) = Collation::parse(units)
-                            && settings.usage != Usage::Search
-                            && settings.usage != Usage::Locale(order)
+                        if let Some(collation) = Collation::parse(units)
+                            && settings.order.usage() != Usage::Search
+                            && settings.order.usage() != Usage::Locale(collation)
+                            && let Some(order) =
+                                Order::new(settings.order.locale(), Usage::SortBy(collation))
                         {
-                            settings.usage = Usage::SortBy(order);
+                            settings.order = order;
                         }
                     }
                     Field::CaseFirst => {
@@ -410,13 +416,16 @@ impl<H: HeapHost> Context<'_, H> {
         let settings = options.settings;
         let fields = [
             ("locale", Data::Units(locale)),
-            ("usage", Data::String(settings.usage.name())),
+            ("usage", Data::String(settings.order.usage().name())),
             ("sensitivity", Data::String(settings.sensitivity.name())),
             (
                 "ignorePunctuation",
                 Data::Value(Value::Boolean(settings.ignore_punctuation)),
             ),
-            ("collation", Data::String(settings.usage.collation())),
+            (
+                "collation",
+                Data::String(settings.order.usage().collation()),
+            ),
             ("numeric", Data::Value(Value::Boolean(settings.numeric))),
             ("caseFirst", Data::String(settings.case_first.name())),
         ];
