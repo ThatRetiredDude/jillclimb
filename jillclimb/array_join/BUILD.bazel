@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/join_text",
         "//jillclimb/length",
         "//jillclimb/object_receiver",
         "//jillclimb/object_tag",

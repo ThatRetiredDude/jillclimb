@@ -12,7 +12,8 @@ use buffers::BufferHost;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use coerce::Text;
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{ArrayMethod, Intrinsic, TypedArrayMethod};
+use intrinsic::{ArrayMethod, TypedArrayMethod};
+use join_text::empty;
 use length::Length;
 use object_receiver::Receiver;
 use policy::{Budget, Fault, Resource};
@@ -169,7 +170,16 @@ impl Join {
                 }
             }
         }
-        pin!(self.render(host, views.budget, views.heap, registers)).await
+        let value = pin!(join_text::render(
+            host,
+            views.budget,
+            views.heap,
+            self.separator,
+            self.units,
+            registers
+        ))
+        .await?;
+        Ok(returned(value))
     }
 
     async fn read<H>(&mut self, views: &mut Views<'_, H>) -> Result<Option<Get>, Fault<H::Error>>
@@ -195,39 +205,6 @@ impl Join {
 
     fn converting(self, step: CallStep<text_primitive::Resume>) -> Step {
         Step::Run(step.map_resume(|next| Resume(Phase::Collect(self, Next::Text(next)))))
-    }
-
-    async fn render<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        registers: &[Value],
-    ) -> Result<Step, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let separator = Text::new(self.separator)?.ok_or(Fault::InvalidState)?;
-        pin!(heap.reserve(host, budget, 1, self.units)).await?;
-        let id = heap.create_string(host, budget, self.units, |strings, mut dest, budget| {
-            let separator = separator.units(strings)?;
-            for (index, &value) in registers.iter().enumerate() {
-                budget.charge(host, Resource::Fuel, 1)?;
-                if index != 0 {
-                    heap::copy(host, budget, separator, dest)?;
-                    dest = dest.get_mut(separator.len()..).ok_or(Fault::Capacity)?;
-                }
-                let text = Text::new(value)?.ok_or(Fault::InvalidState)?;
-                let units = text.units(strings)?;
-                heap::copy(host, budget, units, dest)?;
-                dest = dest.get_mut(units.len()..).ok_or(Fault::Capacity)?;
-            }
-            if !dest.is_empty() {
-                return Err(Fault::InvalidState);
-            }
-            Ok(self.units)
-        })?;
-        Ok(returned(Value::String(id)))
     }
 }
 
@@ -470,19 +447,6 @@ where
         })));
     };
     Join::prepare(heap, receiver, length, value, false)
-}
-
-/// The immutable string data of %String.prototype% is the empty string.
-/// Reusing its handle leaves no temporary heap entry for a missing element.
-fn empty<H>(heap: &Heap<H>) -> Result<Value, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let root = heap.intrinsic(Intrinsic::StringPrototype)?;
-    let ObjectKind::String(id) = heap.kind(root)? else {
-        return Err(Fault::InvalidState);
-    };
-    Ok(Value::String(id))
 }
 
 async fn string<H>(
