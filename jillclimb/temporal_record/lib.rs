@@ -32,10 +32,7 @@ where
         out.u64(time.nanoseconds().cast_unsigned())?;
     }
     if let Some(calendar) = slots.calendar() {
-        out.u8(match calendar {
-            Calendar::Iso => 0,
-            Calendar::Gregory => 1,
-        })?;
+        out.u8(calendar.token())?;
     }
     if let Slots::ZonedDateTime(_, zone, _) = slots {
         if let Some(minutes) = zone.minutes() {
@@ -125,9 +122,5 @@ where
     H: Host,
     R: Reader,
 {
-    match input.u8()? {
-        0 => Ok(Calendar::Iso),
-        1 => Ok(Calendar::Gregory),
-        _ => Err(SnapshotError::Invalid),
-    }
+    Calendar::from_token(input.u8()?).ok_or(SnapshotError::Invalid)
 }

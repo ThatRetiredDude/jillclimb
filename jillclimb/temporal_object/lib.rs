@@ -3,7 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::fmt;
+use core::fmt::{self, Write};
 
 use bigint_store::{BigIntHost, BigInts};
 use call::{BuiltinStep, CallStep, ErrorKind};
@@ -95,6 +95,20 @@ where
             self.budget,
             text,
         )?))
+    }
+
+    /// Month codes and clock offsets fit the widest offset spelling.
+    pub async fn label(&mut self, label: impl fmt::Display) -> Result<Value, Fault<H::Error>> {
+        let mut scratch = [0; "+23:59:59.999999999".len()];
+        let mut out = utf16::Writer::new(&mut scratch);
+        write!(out, "{label}").map_err(|_| Fault::InvalidState)?;
+        let remaining = out.remaining();
+        let count = scratch
+            .len()
+            .checked_sub(remaining)
+            .ok_or(Fault::InvalidState)?;
+        self.text(scratch.get(..count).ok_or(Fault::InvalidState)?)
+            .await
     }
 
     /// Both integer conversions require a finite Number. The origin of an

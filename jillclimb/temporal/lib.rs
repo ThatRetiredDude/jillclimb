@@ -6,6 +6,7 @@
 use date_style::TimeZone;
 use zone_rules::{Possible, Rules};
 
+pub use calendar::{Calendar, MonthCode, Overflow};
 pub use gregorian::Date;
 
 pub const NS_PER_SECOND: i64 = 1_000_000_000;
@@ -162,27 +163,6 @@ impl Time {
 
     pub const fn nanoseconds(self) -> i64 {
         self.0
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Calendar {
-    Iso,
-    Gregory,
-}
-
-impl Calendar {
-    pub fn parse(text: &[u16]) -> Option<Self> {
-        [Self::Iso, Self::Gregory]
-            .into_iter()
-            .find(|c| ascii_equal(text, c.name()))
-    }
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Iso => "iso8601",
-            Self::Gregory => "gregory",
-        }
     }
 }
 
@@ -404,12 +384,4 @@ pub const fn round_offset(ns: i64) -> i64 {
     minutes
         .saturating_mul(NS_PER_MINUTE)
         .saturating_mul(ns.signum())
-}
-
-fn ascii_equal(text: &[u16], name: &str) -> bool {
-    text.len() == name.len()
-        && text
-            .iter()
-            .zip(name.bytes())
-            .all(|(&unit, byte)| u8::try_from(unit).is_ok_and(|c| c.eq_ignore_ascii_case(&byte)))
 }

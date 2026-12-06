@@ -82,3 +82,18 @@ fn nested_constructor_coercions() {
         check(&realm,"let count=256;let obj={valueOf:function(){if(count===0)return 1;count-=1;return new Temporal.PlainTime(obj).hour}}; new Temporal.PlainTime(obj).hour===1 && count===0");
     }).unwrap().join().unwrap();
 }
+
+/// Constructor arguments always use ISO coordinates. The selected calendar
+/// changes observable fields and era transitions without changing the day.
+#[test]
+fn calendar_fields() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(
+        &realm,
+        "const a = new Temporal.PlainDate(2019,4,30,'japanese'); const b = new Temporal.PlainDate(2019,5,1,'JAPANESE'); a.era === 'heisei' && a.eraYear === 31 && b.era === 'reiwa' && b.eraYear === 1",
+    );
+    check(
+        &realm,
+        "new Temporal.PlainDate(1970,1,1,'buddhist').year===2513 && new Temporal.PlainDate(1912,1,1,'roc').year===1",
+    );
+}

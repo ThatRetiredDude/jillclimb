@@ -275,41 +275,41 @@ where
     }
     let date = date.ok_or(Fault::InvalidState)?;
     let c = slots.calendar().ok_or(Fault::InvalidState)?;
-    let fields = date.fields();
-    let year = fields.year;
+    let fields = c.fields(date);
     let n = match key {
         "calendarId" => return Ok(pin!(cx.name(c.name())).await?),
-        "era" | "eraYear" if c == Calendar::Iso => return Ok(Value::Undefined),
-        "era" => return Ok(pin!(cx.name(if year > 0 { "ce" } else { "bce" })).await?),
+        "era" => {
+            if let Some(era) = fields.era {
+                return Ok(pin!(cx.name(era)).await?);
+            }
+            return Ok(Value::Undefined);
+        }
         "eraYear" => {
-            return Ok(Value::Number(f64::from(if year > 0 {
-                year
-            } else {
-                1i32.checked_sub(year).ok_or(Fault::Overflow)?
-            })));
+            return Ok(fields
+                .era_year
+                .map_or(Value::Undefined, |y| Value::Number(f64::from(y))));
         }
-        "year" => return Ok(Value::Number(f64::from(year))),
+        "year" => return Ok(Value::Number(f64::from(fields.year))),
         "month" => fields.month,
-        "monthCode" => {
-            let m = u16::try_from(fields.month).map_err(|_| Fault::InvalidState)?;
-            let text = [
-                77,
-                48u16.saturating_add(m.div_euclid(10)),
-                48u16.saturating_add(m.rem_euclid(10)),
-            ];
-            return Ok(pin!(cx.text(&text)).await?);
-        }
+        "monthCode" => return Ok(pin!(cx.label(fields.month_code)).await?),
         "day" => fields.day,
         "dayOfWeek" => fields.day_of_week,
         "dayOfYear" => fields.day_of_year,
-        "weekOfYear" | "yearOfWeek" if c != Calendar::Iso => return Ok(Value::Undefined),
-        "weekOfYear" => date.iso_week().1,
-        "yearOfWeek" => return Ok(Value::Number(f64::from(date.iso_week().0))),
+        "weekOfYear" | "yearOfWeek" => {
+            let Some((year, week)) = fields.week else {
+                return Ok(Value::Undefined);
+            };
+            return Ok(Value::Number(if key == "yearOfWeek" {
+                f64::from(year)
+            } else {
+                f64::from(week)
+            }));
+        }
         "daysInWeek" => 7,
-        "daysInMonth" => gregorian::days_in_month(year, fields.month).ok_or(Fault::InvalidState)?,
-        "daysInYear" => gregorian::days_in_year(year),
-        "monthsInYear" => 12,
-        "inLeapYear" => return Ok(Value::Boolean(gregorian::is_leap_year(year))),
+        "daysInMonth" => fields.days_in_month,
+        "daysInYear" => fields.days_in_year,
+        "monthsInYear" => fields.months_in_year,
+        "inLeapYear" => return Ok(Value::Boolean(fields.in_leap_year)),
         _ => return Err(Fault::InvalidState.into()),
     };
     Ok(Value::Number(f64::from(n)))

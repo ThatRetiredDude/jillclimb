@@ -15,6 +15,7 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/temporal",
         "//jillclimb/temporal_parse",
+        "//jillclimb/utf16",
         "//jillclimb/value",
     ],
 )
