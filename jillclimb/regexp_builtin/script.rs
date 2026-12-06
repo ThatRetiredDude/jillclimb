@@ -32,6 +32,34 @@ fn symbol_methods() {
     }
 }
 
+/// Both surrogate units select the same character for Unicode assertions.
+/// Ignore-case Unicode sets fold each operand before taking the difference.
+#[test]
+fn unicode_assertions_and_folded_properties() {
+    let script = r#"
+        const atStart = /(?!^)/uy;
+        atStart.lastIndex = 1;
+        const behind = /(?<!^.)/uy;
+        behind.lastIndex = 2;
+        const letters = /^[\p{ASCII}--[z]]+$/iv;
+        atStart.exec("🐛") === null && atStart.lastIndex === 0 &&
+            behind.exec("a🐛") === null && behind.lastIndex === 0 &&
+            /^\p{ASCII}$/iv.test("K") &&
+            letters.test("KkK") && !letters.test("KZ")
+    "#;
+    let program = run(compile(
+        &Local,
+        script,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// A global iterator copies `lastIndex` once, advances by whole Unicode
 /// characters after empty matches and remains done on subsequent calls.
 #[test]
