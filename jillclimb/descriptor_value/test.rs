@@ -4,14 +4,15 @@
 use call::ErrorKind;
 use descriptor_read::Read;
 use descriptor_value::{
-    Definition, SLOTS, UNITS, define, from_descriptor, normalize_length, to_descriptor,
+    Definition, Exposure, SLOTS, UNITS, define, from_descriptor, normalize_length, publish,
+    to_descriptor,
 };
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
-use policy::{Budget, Policy, Resource};
+use policy::{Budget, Fault, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
-use value::{PropertyKey, Value};
+use value::{ObjectId, PropertyKey, Value};
 
 /// Only an explicit data value on an array's length undergoes numeric
 /// conversion. Invalid or incompatible values preserve the original update.
@@ -138,6 +139,99 @@ fn inherited_attributes() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Sparse descriptors preserve missing fields and explicit undefined.
+/// Only guest-visible records inherit the mutable Object prototype.
+#[test]
+fn sparse_descriptors() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    let count = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 8;
+    ready(heap.reserve(&Local, &mut budget, count, 8)).unwrap();
+    heap.initialize_roots(&Local, &mut budget).unwrap();
+    let parent = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::ObjectPrototype, parent)
+        .unwrap();
+    let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, "value").unwrap());
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            parent,
+            key,
+            Partial::value(Value::Null)
+        )
+        .unwrap()
+    );
+    let update = Partial {
+        configurable: Some(false),
+        enumerable: None,
+        change: Change::Accessor {
+            get: None,
+            set: Some(None),
+        },
+    };
+    for exposure in [Exposure::Internal, Exposure::Guest] {
+        let object = ready(publish(&Local, &mut budget, &mut heap, update, exposure)).unwrap();
+        assert_eq!(
+            heap.prototype(object).unwrap(),
+            (exposure == Exposure::Guest).then_some(parent)
+        );
+        let mut keys = heap.own_keys(&Local, &mut budget, object).unwrap();
+        for name in ["set", "configurable"] {
+            let Some(PropertyKey::String(text)) =
+                keys.next(&Local, &mut budget, &mut heap).unwrap()
+            else {
+                panic!("missing field")
+            };
+            assert_eq!(
+                heap.string(text).unwrap(),
+                name.encode_utf16().collect::<Vec<_>>()
+            );
+        }
+        assert!(keys.next(&Local, &mut budget, &mut heap).unwrap().is_none());
+        let decoded = to_descriptor(&Local, &mut budget, &heap, object).unwrap();
+        if exposure == Exposure::Internal {
+            let got = decoded.unwrap();
+            assert_eq!(got.enumerable, None);
+            assert_eq!(got.configurable, Some(false));
+            assert!(matches!(
+                got.change,
+                Change::Accessor {
+                    get: None,
+                    set: Some(None)
+                }
+            ));
+        } else {
+            assert!(decoded.is_none());
+        }
+    }
+    let before = heap.slot_count().unwrap();
+    for update in [
+        Partial::value(Value::Object(ObjectId::new(before))),
+        Partial {
+            change: Change::Accessor {
+                get: Some(Some(parent)),
+                set: None,
+            },
+            ..Partial::default()
+        },
+    ] {
+        assert!(matches!(
+            ready(publish(
+                &Local,
+                &mut budget,
+                &mut heap,
+                update,
+                Exposure::Guest
+            )),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(heap.slot_count().unwrap(), before);
+    }
 }
 
 /// Materializing an accessor descriptor preserves the function's identity

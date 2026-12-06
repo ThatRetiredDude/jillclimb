@@ -11,7 +11,7 @@ use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use length::array_length;
 use policy::{Budget, Fault};
-use property::{Change, Descriptor, Kind, Partial};
+use property::{Change, Descriptor, Partial};
 use value::{ObjectId, PropertyKey, Value};
 
 /// One object, up to four property names and four properties.
@@ -25,6 +25,15 @@ pub enum Definition {
     Applied,
     Rejected,
     Error(ErrorKind),
+}
+
+/// Only a descriptor passed to guest code inherits from Object.prototype.
+/// Internal descriptors pass through an original Reflect method and must
+/// not pick up inherited fields during its `ToPropertyDescriptor` step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Exposure {
+    Guest,
+    Internal,
 }
 
 /// Resolve an own descriptor into a fresh ordinary object or undefined.
@@ -42,12 +51,34 @@ where
     let Some(descriptor) = heap.own(host, budget, object, key)? else {
         return Ok(Value::Undefined);
     };
+    let id = pin!(publish(
+        host,
+        budget,
+        heap,
+        descriptor.into(),
+        Exposure::Guest
+    ))
+    .await?;
+    Ok(Value::Object(id))
+}
+
+/// Publish exactly the requested fields in `FromPropertyDescriptor` order.
+pub async fn publish<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    update: Partial,
+    exposure: Exposure,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     pin!(heap.reserve(host, budget, SLOTS, UNITS)).await?;
     let mut batch = heap.batch();
-    let result = from_descriptor(host, budget, &mut batch, descriptor)?;
+    let result = stage(host, budget, &mut batch, update, exposure)?;
     budget.check(host)?;
     batch.commit();
-    Ok(Value::Object(result))
+    Ok(result)
 }
 
 /// Shared by `Object.defineProperty` and `Reflect.defineProperty` after
@@ -181,23 +212,50 @@ pub fn from_descriptor<H>(
 where
     H: HeapHost,
 {
-    let prototype = heap.intrinsic(Intrinsic::ObjectPrototype)?;
-    let object = heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
-    let (first, second) = match descriptor.kind {
-        Kind::Data { value, writable } => {
-            (("value", value), ("writable", Value::Boolean(writable)))
-        }
-        Kind::Accessor { get, set } => (
-            ("get", get.map_or(Value::Undefined, Value::Object)),
-            ("set", set.map_or(Value::Undefined, Value::Object)),
-        ),
+    stage(host, budget, heap, descriptor.into(), Exposure::Guest)
+}
+
+fn stage<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    update: Partial,
+    exposure: Exposure,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let prototype = match exposure {
+        Exposure::Guest => Some(heap.intrinsic(Intrinsic::ObjectPrototype)?),
+        Exposure::Internal => None,
     };
+    // Check handles before creating the object or interning any field names.
+    let (first, second) = match update.change {
+        Change::Generic => (("value", None), ("writable", None)),
+        Change::Data { value, writable } => {
+            if let Some(value) = value {
+                heap.check_value(value)?;
+            }
+            (("value", value), ("writable", writable.map(Value::Boolean)))
+        }
+        Change::Accessor { get, set } => {
+            for id in [get.flatten(), set.flatten()].into_iter().flatten() {
+                if !heap.kind(id)?.is_callable() {
+                    return Err(Fault::InvalidState);
+                }
+            }
+            let value = |id: Option<ObjectId>| id.map_or(Value::Undefined, Value::Object);
+            (("get", get.map(value)), ("set", set.map(value)))
+        }
+    };
+    let object = heap.create_object(host, budget, ObjectKind::Ordinary, prototype)?;
     for (name, value) in [
         first,
         second,
-        ("enumerable", Value::Boolean(descriptor.enumerable)),
-        ("configurable", Value::Boolean(descriptor.configurable)),
+        ("enumerable", update.enumerable.map(Value::Boolean)),
+        ("configurable", update.configurable.map(Value::Boolean)),
     ] {
+        let Some(value) = value else { continue };
         let key = PropertyKey::String(heap.intern_str(host, budget, name)?);
         if !heap.define(host, budget, object, key, Descriptor::data(value).into())? {
             return Err(Fault::InvalidState);
