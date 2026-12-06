@@ -64,6 +64,17 @@ impl Format {
         }
     }
 
+    /// Select the last literal using the final element's original UTF-16.
+    /// Only pair and end patterns can depend on adjacent text.
+    pub fn ending(self, count: usize, last: &[u16]) -> Option<&'static str> {
+        let literal = self.separator(count, count.saturating_sub(1))?;
+        Some(if self.locale == Locale::Spanish {
+            spanish_end(literal, last)
+        } else {
+            literal
+        })
+    }
+
     const fn pattern(self) -> &'static Pattern {
         let [and, or, unit] = match self.locale {
             Locale::German => &TABLES.de,
@@ -194,4 +205,33 @@ struct Tables {
     pt_pt: Patterns,
     zh: Patterns,
     zh_hant: Patterns,
+}
+
+/// Spanish uses e before i or hi (except hia and hie), and u before
+/// o, ho, 8 or 11 as a word. Look only at the first three code units.
+fn spanish_end(literal: &'static str, last: &[u16]) -> &'static str {
+    let mut head = [0xff; 3];
+    for (out, &unit) in head.iter_mut().zip(last) {
+        if let Ok(byte) = u8::try_from(unit) {
+            *out = byte.to_ascii_lowercase();
+        }
+    }
+    match literal {
+        " y "
+            if head.starts_with(b"i")
+                || (head.starts_with(b"hi") && !matches!(&head, b"hia" | b"hie")) =>
+        {
+            " e "
+        }
+        // TODO(anp) Support further LDML grouped numerals with locale-aware number parsing.
+        " o "
+            if head.starts_with(b"o")
+                || head.starts_with(b"ho")
+                || head.starts_with(b"8")
+                || (head.starts_with(b"11") && (last.len() == 2 || head == *b"11 ")) =>
+        {
+            " u "
+        }
+        _ => literal,
+    }
 }

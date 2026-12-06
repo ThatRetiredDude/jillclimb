@@ -19,6 +19,7 @@ pub enum Output {
 struct List<'a> {
     format: Format,
     items: &'a [Value],
+    ending: Option<&'static str>,
 }
 
 impl List<'_> {
@@ -29,7 +30,12 @@ impl List<'_> {
             let Value::String(id) = *item else {
                 return Err(Fault::InvalidState);
             };
-            if let Some(separator) = self.format.separator(self.items.len(), index) {
+            let literal = if index == self.items.len().saturating_sub(1) {
+                self.ending
+            } else {
+                self.format.separator(self.items.len(), index)
+            };
+            if let Some(separator) = literal {
                 emit(Part::Literal(separator))?;
             }
             emit(Part::Element(id))?;
@@ -65,7 +71,16 @@ pub async fn render<H>(
 where
     H: HeapHost,
 {
-    let list = List { format, items };
+    let ending = if let Some(Value::String(last)) = items.last() {
+        format.ending(items.len(), heap.string(*last)?)
+    } else {
+        None
+    };
+    let list = List {
+        format,
+        items,
+        ending,
+    };
     let mut size = match output {
         Output::Text => Size { slots: 1, units: 0 },
         Output::Parts => Size::array(),
