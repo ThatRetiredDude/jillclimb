@@ -380,3 +380,89 @@ fn failed_instantiation_releases_all_replacements() {
         assert_eq!(run(b.instantiate(&code, Target(0))).unwrap(), Ok(Target(8)));
     }
 }
+
+/// A closure and a mapped arguments index share one cell. Deleting the
+/// index detaches that property but keeps the captured parameter live.
+#[test]
+fn mapped_parameters_and_capture() {
+    let (mut heap, mut env, mut budget) = global();
+    let name = heap.intern_str(&READY, &mut budget, "arg").unwrap();
+    let index = heap.intern_index(&READY, &mut budget, 0).unwrap();
+    run(env.reserve(&READY, &mut budget, 3)).unwrap();
+    let params = env
+        .nest_function(EnvironmentId::GLOBAL, Value::Null, None)
+        .unwrap();
+    let binding = env
+        .create(&READY, &mut budget, params, name, BindingKind::Mutable)
+        .unwrap();
+    env.initialize(binding, Value::Null).unwrap();
+    let capture = env.nest(params).unwrap();
+    let mut batch = heap.batch();
+    let args = batch
+        .create_object(
+            &READY,
+            &mut budget,
+            ObjectKind::Arguments { mapped: true },
+            None,
+        )
+        .unwrap();
+    let key = PropertyKey::String(index);
+    assert!(
+        batch
+            .define(
+                &READY,
+                &mut budget,
+                args,
+                key,
+                Descriptor::data(Value::Null).into()
+            )
+            .unwrap()
+    );
+    env.map_arguments(&READY, &mut budget, params, |meter, id| {
+        assert_eq!(id, name);
+        batch.map_parameter(&READY, meter, args, index).map(Some)
+    })
+    .unwrap();
+    batch.commit();
+    let mut b = Bindings {
+        host: &READY,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: capture,
+    };
+    run(b.store(name, Value::Boolean(true), true)).unwrap();
+    assert!(matches!(
+        b.heap
+            .own(b.host, b.budget, args, key)
+            .unwrap()
+            .unwrap()
+            .kind,
+        Kind::Data {
+            value: Value::Boolean(true),
+            ..
+        }
+    ));
+    assert!(
+        b.heap
+            .define(
+                b.host,
+                b.budget,
+                args,
+                key,
+                property::Partial::value(Value::Undefined)
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        b.load(name, false).unwrap(),
+        Access::Value(Value::Undefined)
+    );
+    assert!(b.heap.delete(b.host, b.budget, args, key).unwrap());
+    run(b.store(name, Value::Number(3.0), false)).unwrap();
+    assert_eq!(
+        b.load(name, false).unwrap(),
+        Access::Value(Value::Number(3.0))
+    );
+    assert!(b.heap.own(b.host, b.budget, args, key).unwrap().is_none());
+}

@@ -153,6 +153,9 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
     /// awaiting its initializer throws in either mode.
     pub fn load(&mut self, name: StringId, allow_missing: bool) -> Result<Access, Fault<H::Error>> {
         if let Some(binding) = self.env.resolve(self.host, self.budget, self.scope, name)? {
+            if let Some(parameter) = self.env.parameter(binding)? {
+                return Ok(Access::Value(self.heap.parameter(parameter)?));
+            }
             return Ok(match self.env.get(binding)? {
                 Some(value) => Access::Value(value),
                 None => Access::Error(ErrorKind::Reference),
@@ -177,6 +180,11 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         strict: bool,
     ) -> Result<Access, Fault<H::Error>> {
         if let Some(binding) = self.env.resolve(self.host, self.budget, self.scope, name)? {
+            if let Some(parameter) = self.env.parameter(binding)? {
+                self.heap
+                    .set_parameter(self.host, self.budget, parameter, value)?;
+                return Ok(Access::Value(value));
+            }
             return Ok(match self.env.set(binding, value, strict)? {
                 Assignment::Done => Access::Value(value),
                 Assignment::Uninitialized => Access::Error(ErrorKind::Reference),
