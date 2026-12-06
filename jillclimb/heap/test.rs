@@ -615,6 +615,86 @@ fn restored_enumeration() {
     }
 }
 
+/// Failed, dropped or cancelled growth while enumerating virtual keys must
+/// release both provisional buffers and leave the cursor at its first key.
+#[test]
+fn enumeration_storage_faults() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for slots in [true, false] {
+            for (request, cancel) in [
+                (Request::Short, false),
+                (Request::Long, false),
+                (Request::Refuse, false),
+                (Request::Delay, false),
+                (Request::Delay, true),
+            ] {
+                let host = Provider::default();
+                let mut budget = Budget::new(&policy);
+                let mut heap = Heap::new();
+                finish(heap.reserve(&host, &mut budget, 3, 2)).unwrap();
+                let text = heap.intern(&host, &mut budget, &[0xd800, 0x0020]).unwrap();
+                let object = heap
+                    .create_object(&host, &mut budget, ObjectKind::String(text), None)
+                    .unwrap();
+                let cursor = finish(enumerate::start(
+                    &host,
+                    &mut budget,
+                    &mut heap,
+                    Value::Object(object),
+                ))
+                .unwrap();
+                let (packet, _) = Packet::capture(&host, &budget, &heap);
+                let Value::Object(slot) = cursor else {
+                    panic!("missing cursor")
+                };
+                let id = heap::ForInId(slot.index());
+                let initial = heap.for_in(id).unwrap();
+                let old = budget.used(Resource::MemoryBytes);
+                let target = if slots { &host.slots } else { &host.units };
+                target.set(request);
+                {
+                    let mut step = pin!(enumerate::next(&host, &mut budget, &mut heap, cursor));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    let poll = step.as_mut().poll(&mut cx);
+                    match request {
+                        Request::Short | Request::Long => {
+                            assert_eq!(poll, Poll::Ready(Err(Fault::Capacity)))
+                        }
+                        Request::Refuse => {
+                            assert!(matches!(poll, Poll::Ready(Err(Fault::Host(_)))))
+                        }
+                        Request::Delay => {
+                            assert!(poll.is_pending());
+                            if cancel {
+                                host.cancelled.set(true);
+                                assert_eq!(step.poll(&mut cx), Poll::Ready(Err(Fault::Cancelled)));
+                            }
+                        }
+                        Request::Ready => unreachable!(),
+                    }
+                }
+                assert_eq!(host.live.get(), 2);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+                assert_eq!(budget.used(Resource::MemoryBytes), old);
+                assert_eq!(heap.for_in(id).unwrap(), initial);
+                if cancel {
+                    host.cancelled.set(false);
+                    assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+                    continue;
+                }
+                assert_eq!(Packet::capture(&host, &budget, &heap).0.0, packet.0);
+                target.set(Request::Ready);
+                let Value::String(name) =
+                    finish(enumerate::next(&host, &mut budget, &mut heap, cursor)).unwrap()
+                else {
+                    panic!("missing first key")
+                };
+                assert_eq!(heap.string(name).unwrap(), [48]);
+            }
+        }
+    }
+}
+
 /// Reject malformed ownership, ranges, registry collisions, aliases to the
 /// wrong kind and cycles even under a fully permissive policy.
 #[test]
