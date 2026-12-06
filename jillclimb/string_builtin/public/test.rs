@@ -198,3 +198,119 @@ fn guest_conversion_depth() {
         .join()
         .unwrap();
 }
+
+/// Code conversion stops at the first invalid argument. Concat permits a
+/// null produced by guest conversion and preserves left-to-right effects.
+#[test]
+fn variadic_coercions() {
+    check(
+        r#"
+        var log = "";
+        var first = {};
+        first[Symbol.toPrimitive] = function(h) {
+            log += h;
+            if (h === "string") return null;
+            return 0xd800;
+        };
+        var last = {};
+        last[Symbol.toPrimitive] = function(h) { log += "!"; return 90; };
+        var p = String.fromCodePoint(first, 0x1f600);
+        var q = String.fromCharCode(first, -1, last);
+        var r = String.prototype.concat.call(first, ": ", last);
+        var range = false;
+        try { String.fromCodePoint(-1, last); } catch(e) { range = e instanceof RangeError; }
+        range && p === "\ud800😀" && q === "\ud800\uffffZ" &&
+            r === "null: 90" && log === "numbernumber!string!"
+    "#,
+    );
+}
+
+/// Repeated getters on a primitive raw template share one wrapper. A
+/// substitution can mutate a later literal and unused arguments stay inert.
+#[test]
+fn raw_wrapper_and_mutable_literals() {
+    check(
+        r#"
+        var seen, checks = 0;
+        Object.defineProperty(Number.prototype, "length", {get: function() {
+            "use strict";
+            if (typeof this === "object") checks++;
+            seen = this;
+            this[1] = "before";
+            return 2;
+        }});
+        Object.defineProperty(Number.prototype, "0", {get: function() {
+            if (this === seen) checks++;
+            return "l";
+        }});
+        var sub = {toString: function() { seen[1] = "after"; return "!"; }};
+        var spare = {toString: function() { throw 1; }};
+        var result = String.raw({raw: 12}, sub, spare);
+        checks === 2 && result === "l!after"
+    "#,
+    );
+}
+
+/// Nested multi-match replacements and a throw on the second match keep
+/// separate register windows and permit a fresh replacement after a catch.
+#[test]
+fn nested_replacement_windows() {
+    check(
+        r#"
+        var marker = {}, log = "", caught;
+        function inner() { return "zz".replaceAll("z", function() { return "$&"; }); }
+        try {
+            "bb".replaceAll("b", function(word, i) {
+                log += i;
+                if (i) throw marker;
+                return inner();
+            });
+        } catch(e) { caught = e; }
+        var result = "𐀀".replaceAll("", inner);
+        log === "01" && caught === marker && result === "$&$&\ud800$&$&\udc00$&$&"
+    "#,
+    );
+}
+
+/// Guest replacement of the integer prototype method cannot change how
+/// primitive integers embedded in concatenation and callbacks are spelled.
+#[test]
+fn protected_integer_formatter() {
+    check(
+        r#"
+        var integer = 18446744073709551617n;
+        var digits = "18446744073709551617";
+        BigInt.prototype.toString = function() { throw 9; };
+        var object = {};
+        object[Symbol.toPrimitive] = function(h) { return integer; };
+        String(object) === digits &&
+            "".concat(integer, object) === digits + digits &&
+            String.raw({raw: [integer, "!"]}, object) === digits + digits + "!" &&
+            "xx".replaceAll("x", function(){ return object; }) === digits + digits
+    "#,
+    );
+}
+
+/// A size returned by guest code cannot exceed the host's work-register
+/// memory quota even when every other quota is disabled.
+#[test]
+fn raw_register_limit() {
+    let mut policy = Policy::permissive();
+    policy.set(Resource::MemoryBytes, Limit::Finite(8 * 1024 * 1024));
+    let source = r#"
+        var obj = {length: {valueOf: function() { return 1000000; }}};
+        try { String.raw({raw:obj}); } catch(e) { 1; }
+    "#;
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    let result = run(realm.execute(&program));
+    assert!(
+        matches!(
+            result,
+            Err(ExecutionError::Fault(Fault::Exhausted(
+                Resource::MemoryBytes
+            )))
+        ),
+        "{result:?}"
+    );
+}

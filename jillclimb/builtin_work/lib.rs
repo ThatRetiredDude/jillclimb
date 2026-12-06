@@ -6,18 +6,22 @@ use core::pin::pin;
 
 use call::{Call, WorkStep};
 use heap::{Heap, HeapHost};
-use intrinsic::{ArrayMethod, Builtin};
+use intrinsic::{ArrayMethod, Builtin, StringMethod};
 use policy::{Budget, Fault};
 use value::Value;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
     Sort(ArrayMethod),
+    String(StringMethod),
+    Replace(StringMethod),
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
     Sort(array_sort::Resume),
+    String(string_arguments::Resume),
+    Replace(string_call::Resume),
 }
 
 pub const fn resolve(builtin: Builtin) -> Option<Method> {
@@ -25,6 +29,20 @@ pub const fn resolve(builtin: Builtin) -> Option<Method> {
         && array_sort::handles(method)
     {
         return Some(Method::Sort(method));
+    }
+    if let Builtin::String(method) = builtin {
+        if matches!(method, StringMethod::Replace | StringMethod::ReplaceAll) {
+            return Some(Method::Replace(method));
+        }
+        if matches!(
+            method,
+            StringMethod::Concat
+                | StringMethod::Raw
+                | StringMethod::FromCodePoint
+                | StringMethod::FromCharCode
+        ) {
+            return Some(Method::String(method));
+        }
     }
     None
 }
@@ -44,6 +62,12 @@ where
         Method::Sort(method) => pin!(array_sort::begin(host, budget, heap, method, call))
             .await?
             .map_resume(Resume::Sort),
+        Method::String(method) => pin!(string_arguments::begin(host, budget, heap, method, call))
+            .await?
+            .map_resume(Resume::String),
+        Method::Replace(method) => pin!(string_call::begin_work(host, budget, heap, method, call))
+            .await?
+            .map_resume(Resume::Replace),
     })
 }
 
@@ -51,7 +75,7 @@ pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    _call: Call<'_>,
+    call: Call<'_>,
     registers: &mut [Value],
     next: Resume,
     result: Result<Value, Value>,
@@ -65,5 +89,15 @@ where
         ))
         .await?
         .map_resume(Resume::Sort),
+        Resume::String(next) => pin!(string_arguments::resume(
+            host, budget, heap, call, registers, next, result
+        ))
+        .await?
+        .map_resume(Resume::String),
+        Resume::Replace(next) => pin!(string_call::resume_work(
+            host, budget, heap, call, registers, next, result
+        ))
+        .await?
+        .map_resume(Resume::Replace),
     })
 }
