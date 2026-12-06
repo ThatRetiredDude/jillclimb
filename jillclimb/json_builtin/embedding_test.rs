@@ -489,3 +489,34 @@ fn reviver_source_after_inner_throw() {
         Value::Boolean(true)
     );
 }
+
+/// Equal duplicate values retain the last source token. A reviver writing
+/// through a proxy propagates a typed element's conversion error.
+#[test]
+fn reviver_typed_proxy() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const bytes = new Uint8Array([5]);
+            let trace = "";
+            const proxy = new Proxy(bytes, {defineProperty(t,k,d) {
+                trace += k;
+                return Reflect.defineProperty(t,k,d);
+            }});
+            function replace(value) {
+                return JSON.parse('{"a":1,"b":0,"a":1e0}', function(k,v,c) {
+                    if (k === "a") {
+                        if (c.source !== "1e0") throw 1;
+                        this.b = proxy;
+                    }
+                    return this === proxy ? value : v;
+                });
+            }
+            try { replace(Symbol()); throw 2; }
+            catch (e) { if (!(e instanceof TypeError)) throw e; }
+            bytes[0] === 5 && replace(257).b === proxy && bytes[0] === 1 && trace === "00";
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
