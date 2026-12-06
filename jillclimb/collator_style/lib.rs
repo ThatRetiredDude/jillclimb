@@ -187,6 +187,8 @@ impl Order {
                 Locale::Lingala => (!search).then_some(Tailoring::LINGALA),
                 Locale::Sinhala => (!search).then_some(Tailoring::SINHALA),
                 Locale::Arabic => (!search).then_some(Tailoring::ARABIC),
+                Locale::Korean if search => Some(Tailoring::KOREAN_SEARCH),
+                Locale::Korean => Some(Tailoring::KOREAN),
                 Locale::English | Locale::French | Locale::Italian => None,
             },
             Usage::SortBy(ordering) | Usage::Locale(ordering) => Some(match ordering {
@@ -228,6 +230,7 @@ pub enum Locale {
     Lingala,
     Sinhala,
     Arabic,
+    Korean,
 }
 
 impl Locale {
@@ -238,7 +241,8 @@ impl Locale {
             | Self::French
             | Self::Italian
             | Self::Turkish
-            | Self::Japanese => ROOT_COLLATIONS,
+            | Self::Japanese
+            | Self::Korean => ROOT_COLLATIONS,
             Self::German => PHONEBOOK,
             Self::Lingala => PHONETIC,
             Self::Sinhala => DICTIONARY,
@@ -261,6 +265,7 @@ choices!(Locale {
     9 Lingala "ln";
     10 Sinhala "si";
     11 Arabic "ar";
+    12 Korean "ko";
 });
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -354,6 +359,8 @@ impl Tailoring {
     pub const DICTIONARY: Self = Self(u16::MAX - 15);
     pub const ARABIC: Self = Self(u16::MAX - 16);
     pub const COMPAT: Self = Self(u16::MAX - 17);
+    pub const KOREAN: Self = Self(u16::MAX - 18);
+    pub const KOREAN_SEARCH: Self = Self(u16::MAX - 19);
 
     pub const fn root(self) -> u16 {
         self.0

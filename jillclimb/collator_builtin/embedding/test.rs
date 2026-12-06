@@ -203,6 +203,39 @@ fn arabic() {
     }
 }
 
+/// Korean sort compares Hanja by Hangul reading. Korean search includes
+/// archaic Jamo and retains the root search expansions used in its resets.
+#[test]
+fn korean() {
+    let source = r"
+        const standard = Intl.Collator('ko-KR');
+        const base = Intl.Collator('ko',{sensitivity:'base'});
+        const search = Intl.Collator('ko-u-co-emoji',{usage:'search'});
+        Intl.Collator.supportedLocalesOf(['ko-kr','ko','KO-KR']).join() === 'ko-KR,ko' &&
+            standard.resolvedOptions().locale === 'ko' && search.resolvedOptions().locale === 'ko' &&
+            base.compare('한국','韓國') === 0 && standard.compare('한국','韓國') < 0 &&
+            standard.compare('가','伽') < 0 && standard.compare('伽','佳') < 0 &&
+            standard.compare('각','각') === 0 && '각'.localeCompare('角','ko',{sensitivity:'base'}) === 0 &&
+            standard.compare('힣','𠀀') < 0 && standard.compare('𠀀','a') < 0 &&
+            standard.compare('\u11fa','\u1100\u1102') > 0 &&
+            search.compare('\u11fa','\u1100\u1102') === 0 &&
+            search.compare('\u1197','\u1173\u1175\u116e') === 0 &&
+            search.compare('가','伽') < 0 && search.compare('힣','a') > 0 &&
+            '가'.localeCompare('a','ko-u-co-emoji') > 0;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Japanese sort observes JIS order and the preceding kana. Search
 /// inherits root rules and must not share the sort customization.
 #[test]
@@ -489,6 +522,8 @@ fn restored_comparator() {
             var sinhala = si.compare;
             var ar = Intl.Collator('ar-u-co-compat');
             var arabic = ar.compare;
+            var ko = Intl.Collator('ko', {sensitivity:'base'});
+            var korean = ko.compare;
         ",
         CompileOptions::default(),
         &policy,
@@ -513,6 +548,8 @@ fn restored_comparator() {
                 sinhala('ඥ','ජ්ඤ') === 0 && sinhala('ක','a') < 0 &&
                 ar.resolvedOptions().locale === 'ar-u-co-compat' && arabic === ar.compare &&
                 arabic('ة','ت') > 0 && arabic('ب','a') < 0 &&
+                ko.resolvedOptions().locale === 'ko' && korean === ko.compare &&
+                korean('한국','韓國') === 0 && korean('가','a') < 0 &&
                 cmp('🏳️‍🌈', '🏳‍🌈') === 0 &&
                 cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
         ",

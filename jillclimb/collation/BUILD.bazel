@@ -18,6 +18,7 @@ filegroup(
         "@cldr//:common/collation/fr.xml",
         "@cldr//:common/collation/it.xml",
         "@cldr//:common/collation/ja.xml",
+        "@cldr//:common/collation/ko.xml",
         "@cldr//:common/collation/ln.xml",
         "@cldr//:common/collation/root.xml",
         "@cldr//:common/collation/si.xml",
@@ -37,6 +38,7 @@ genrule(
     outs = [
         "anchors.in",
         "elements.bin",
+        "hanja.bin",
         "jis.bin",
         "nodes.bin",
     ],
@@ -63,11 +65,13 @@ host_test(
     src = "test.rs",
     data = [
         "@cldr//:common/collation/ja.xml",
+        "@cldr//:common/collation/ko.xml",
         "@cldr//:common/uca/CollationTest_CLDR_NON_IGNORABLE.txt",
         "@cldr//:common/uca/CollationTest_CLDR_SHIFTED.txt",
     ],
     env = {
         "JAPANESE": "$(rootpath @cldr//:common/collation/ja.xml)",
+        "KOREAN": "$(rootpath @cldr//:common/collation/ko.xml)",
         "NON_IGNORABLE": "$(rootpath @cldr//:common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)",
         "SHIFTED": "$(rootpath @cldr//:common/uca/CollationTest_CLDR_SHIFTED.txt)",
     },

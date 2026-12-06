@@ -669,10 +669,46 @@ fn arabic_strengths() {
     check(settings, "\u{200e}ا", "ا", Ordering::Equal);
 }
 
+/// Each adjacent pair in a Korean reading has the same primary weights
+/// and increasing secondary weights, including two- and three-Jamo resets.
+#[test]
+fn korean_readings() {
+    let secondary = Settings {
+        order: Order::sort(Locale::Korean),
+        sensitivity: Sensitivity::Accent,
+        ..Settings::default()
+    };
+    let primary = Settings {
+        sensitivity: Sensitivity::Base,
+        ..secondary
+    };
+    let xml = fs::read_to_string(env::var_os("KOREAN").unwrap()).unwrap();
+    let section = xml.split_once("[reorder Hang Hani]").unwrap().1;
+    let rules = section.split_once("]]></cr>").unwrap().0;
+    let mut count = 0;
+    for line in rules.lines() {
+        let Some(line) = line.trim().strip_prefix('&') else {
+            continue;
+        };
+        let (reading, list) = line.split_once("<<").unwrap();
+        let mut previous = reading.to_owned();
+        for letter in list.trim_start_matches('*').chars() {
+            let current = letter.to_string();
+            check(primary, reading, &current, Ordering::Equal);
+            check(secondary, &previous, &current, Ordering::Less);
+            previous = current;
+            count += 1;
+        }
+    }
+    assert_eq!(count, 7476);
+}
+
 /// Each visit to either input can be interrupted. Insufficient scratch
 /// aborts the comparison before returning any ordering.
 #[test]
 fn cancellation_and_capacity() {
+    interrupted(Order::sort(Locale::Korean), "가角伽佳韓國a");
+    interrupted(Order::search(Locale::Korean), "ᆗᅴᅮᇺᄀᄂ");
     interrupted(Order::sort(Locale::Arabic), "أَ﷽ءَا");
     interrupted(
         Order::new(Locale::Lingala, Usage::Locale(Collation::Phonetic)).unwrap(),

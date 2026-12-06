@@ -13,12 +13,14 @@ use utf16::CodePoint;
 const NODES: &[[u8; 12]] = include_bytes!("nodes.bin").as_chunks::<12>().0;
 const ELEMENTS: &[[u8; 6]] = include_bytes!("elements.bin").as_chunks::<6>().0;
 const JIS: &[[u8; 4]] = include_bytes!("jis.bin").as_chunks::<4>().0;
+const HANJA: &[[u8; 6]] = include_bytes!("hanja.bin").as_chunks::<6>().0;
 const JIS_LEAD: u16 = 0xfb3f;
 const ANCHORS: Anchors = include!("anchors.in");
 
 struct Anchors {
     numeric: u16,
     greek: u16,
+    hangul: u16,
     kana: u16,
     bopomofo: u16,
     latin: u16,
@@ -41,7 +43,7 @@ impl<'a> Weights<'a> {
     const fn new(units: &'a [u16]) -> Self {
         Self {
             units,
-            pending: Pending::Elements(&[]),
+            pending: Pending::Elements(&[], 0),
             shifted: false,
         }
     }
@@ -60,8 +62,8 @@ impl<'a> Weights<'a> {
         loop {
             step()?;
             match self.pending {
-                Pending::Elements([first, rest @ ..]) => {
-                    self.pending = Pending::Elements(rest);
+                Pending::Elements([first, rest @ ..], after) => {
+                    self.pending = Pending::Elements(rest, after);
                     let [p, q, s, t, tertiary, flags] = *first;
                     let primary = u16::from_le_bytes([p, q]);
                     // Shift variable weights and any following primary
@@ -74,6 +76,9 @@ impl<'a> Weights<'a> {
                         let value =
                             level.weight(settings.case_first, primary, secondary, tertiary, flags);
                         if value != 0 {
+                            if level == Level::Secondary && rest.is_empty() && after != 0 {
+                                return Ok(Some(Weight(0, value, Some(usize::from(after)))));
+                            }
                             // A continuation belongs to the preceding wide primary.
                             let group = if tertiary == 0 { None } else { reorder };
                             return Ok(Some(Weight::new(value, group)));
@@ -82,7 +87,7 @@ impl<'a> Weights<'a> {
                     continue;
                 }
                 Pending::Trail(primary) => {
-                    self.pending = Pending::Elements(&[]);
+                    self.pending = Pending::Elements(&[], 0);
                     return Ok(Some(Weight::new(primary, None)));
                 }
                 Pending::Digits(units) => {
@@ -93,7 +98,7 @@ impl<'a> Weights<'a> {
                         return Ok(Some(Weight::new(u16::from(digit), None)));
                     }
                 }
-                Pending::Elements([]) => {}
+                Pending::Elements([], _) => {}
             }
             let Some(point) = CodePoint::at(self.units, 0) else {
                 return Ok(None);
@@ -105,6 +110,12 @@ impl<'a> Weights<'a> {
             }
             self.units = self.units.get(point.width()..).ok_or(Fault::InvalidState)?;
             let Some(mut node) = node else {
+                if settings.order.tailoring() == Some(Tailoring::KOREAN)
+                    && let Some(expansion) = Pending::hanja(point)
+                {
+                    self.pending = expansion;
+                    continue;
+                }
                 let (primary, trail) = if reorder == Some(Tailoring::JAPANESE)
                     && let Some(rank) = jis(point)
                 {
@@ -132,7 +143,7 @@ impl<'a> Weights<'a> {
             let elements = ELEMENTS
                 .get(usize::from(node.id)..usize::from(node.end))
                 .ok_or(Fault::InvalidState)?;
-            self.pending = Pending::Elements(elements);
+            self.pending = Pending::Elements(elements, 0);
         }
     }
 
@@ -198,6 +209,9 @@ impl Weight {
             Some(Tailoring::ARABIC | Tailoring::COMPAT) => {
                 (ANCHORS.latin, ANCHORS.arabic..ANCHORS.syriac, 0..0)
             }
+            Some(Tailoring::KOREAN) => {
+                (ANCHORS.latin, ANCHORS.hangul..ANCHORS.kana, 0xfb40..0xfbc0)
+            }
             _ => return Self(0, value, None),
         };
         let group = if value < before {
@@ -214,9 +228,24 @@ impl Weight {
 }
 
 enum Pending<'a> {
-    Elements(&'static [[u8; 6]]),
+    Elements(&'static [[u8; 6]], u8),
     Trail(u16),
     Digits(&'a [u16]),
+}
+
+impl Pending<'_> {
+    /// Share one Hangul expansion for each reading. Its Hanja follow
+    /// the reading in CLDR order at the final secondary weight only.
+    fn hanja(point: CodePoint) -> Option<Self> {
+        let point = u16::try_from(point.value()).ok()?;
+        let index = HANJA
+            .binary_search_by_key(&point, |&[a, b, ..]| u16::from_le_bytes([a, b]))
+            .ok()?;
+        let &[_, _, a, b, len, after] = HANJA.get(index)?;
+        let start = usize::from(u16::from_le_bytes([a, b]));
+        let elements = ELEMENTS.get(start..)?.get(..usize::from(len))?;
+        Some(Self::Elements(elements, after))
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

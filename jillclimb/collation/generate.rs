@@ -267,6 +267,54 @@ impl Table {
         (local, bytes)
     }
 
+    /// The Hanja in each Korean relation have identical Hangul primary
+    /// expansions and differ only at the last syllable's secondary weight.
+    fn hanja(&self, xml: &str, elements: &mut Vec<Element>) -> Vec<u8> {
+        let mut standard = rules(xml, "\"standard\"")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+        assert_eq!(standard.next(), Some("[reorder Hang Hani]"));
+        assert!(standard.next().unwrap().starts_with("[optimize ["));
+        let mut order = BTreeMap::new();
+        let mut syllables = BTreeSet::new();
+        for line in standard {
+            let (reset, relation) = line.strip_prefix('&').unwrap().split_once("<<").unwrap();
+            let mut chars = reset.chars();
+            let syllable = chars.next().unwrap();
+            assert!(('\u{ac00}'..='\u{d7a3}').contains(&syllable) && chars.next().is_none());
+            assert!(syllables.insert(syllable));
+            let weights = self.expand(self, &nfd(reset));
+            let start = u16::try_from(elements.len()).unwrap();
+            let len = u8::try_from(weights.len()).unwrap();
+            assert!((2..=3).contains(&len));
+            for e in &weights {
+                assert_ne!(e.primary, Rank::default());
+                assert_eq!(e.secondary, COMMON_SECONDARY);
+                assert_eq!(e.tertiary, COMMON_TERTIARY);
+            }
+            elements.extend(weights);
+            assert!(relation.starts_with('*') || relation.chars().count() == 1);
+            let list = relation.strip_prefix('*').unwrap_or(relation);
+            for (i, c) in list.chars().enumerate() {
+                let point = u32::from(c);
+                assert!((0x4e00..=0x9fff).contains(&point));
+                assert!(!self.entries.contains_key(&[point][..]));
+                let rank = u8::try_from(i + 1).unwrap();
+                let point = u16::try_from(point).unwrap();
+                assert!(order.insert(point, (start, len, rank)).is_none());
+            }
+        }
+        assert_eq!((syllables.len(), order.len()), (477, 7476));
+        let mut bytes = Vec::new();
+        for (point, (start, len, rank)) in order {
+            bytes.extend(point.to_le_bytes());
+            bytes.extend(start.to_le_bytes());
+            bytes.extend([len, rank]);
+        }
+        bytes
+    }
+
     /// Insert the script after the digit group and before Latin. Preserve
     /// all internal primary differences, including newly tailored letters.
     fn reorder(&mut self, range: RangeInclusive<u16>, before: u16) {
@@ -543,7 +591,8 @@ fn main() {
         assert!(xml.insert(language.to_owned(), data).is_none());
     }
     let table = Table::parse(&allkeys);
-    let search = table.tailor(rules(&xml["root"], "\"search\""));
+    let search_rules = rules(&xml["root"], "\"search\"");
+    let search = table.tailor(search_rules);
     let emoji = table.tailor(rules(&xml["root"], "'emoji'"));
     let eor = table.tailor(rules(&xml["root"], "\"eor\""));
     let phonebook = table.tailor(rules(&xml["de"], "\"phonebook\""));
@@ -588,6 +637,7 @@ fn main() {
         ("devanagari", 0x950, 0x2f49),
         ("sinhala", 0xd85, 0x31c4),
         ("meetei", 0xabc0, 0x3212),
+        ("hangul", 0x1100, 0x484b),
         ("kana", 0x3041, 0x49b0),
         ("bopomofo", 0x3105, 0x4b04),
     ];
@@ -635,6 +685,21 @@ fn main() {
 
     let mut edges = BTreeMap::new();
     let mut elements = Vec::new();
+    let hanja = table.hanja(&xml["ko"], &mut elements);
+    fs::write(directory.join("hanja.bin"), hanja).unwrap();
+    // Some archaic Jamo reset to a modern Jamo changed by root search.
+    // Resolve the import first, then share every inherited subtree.
+    let local = rules(&xml["ko"], "\"search\"")
+        .trim_start()
+        .strip_prefix("[import und-u-co-search]")
+        .unwrap();
+    let mut korean_search = table.tailor(&format!("{search_rules}\n{local}"));
+    for (key, weights) in &search.entries {
+        assert!(korean_search.entries.remove(key).as_ref() == Some(weights));
+    }
+    for key in korean_search.entries.keys() {
+        assert!(!search.entries.contains_key(&key[..1]));
+    }
     let tables = [
         (Tailoring::ROOT, table),
         (Tailoring::SEARCH, search),
@@ -654,6 +719,7 @@ fn main() {
         (Tailoring::DICTIONARY, dictionary),
         (Tailoring::ARABIC, arabic),
         (Tailoring::COMPAT, compat),
+        (Tailoring::KOREAN_SEARCH, korean_search),
     ];
     let mut roots = BTreeSet::new();
     for (root, table) in tables {
