@@ -2,10 +2,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use access::Get;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{Builtin, FunctionMethod, WellKnownSymbol};
+use intrinsic::{Builtin, FunctionMethod, ReflectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, PropertyKey, Value};
 
@@ -20,6 +19,7 @@ pub struct Resume(Phase);
 enum Phase {
     Method { target: ObjectId, value: Value },
     Prototype(ObjectId),
+    Parent(ObjectId),
     Result,
 }
 
@@ -79,6 +79,8 @@ where
     H: HeapHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
+    let (Ok(value) | Err(value)) = result;
+    heap.check_value(value)?;
     let input = match result {
         Ok(input) => input,
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
@@ -88,6 +90,19 @@ where
             check(host, budget, heap, target, value, Check::Method(input))
         }
         Phase::Prototype(object) => contains(host, budget, heap, object, input),
+        Phase::Parent(prototype) => {
+            if let Value::Object(next) = input {
+                if next == prototype {
+                    Ok(boolean(true))
+                } else {
+                    contains(host, budget, heap, next, Value::Object(prototype))
+                }
+            } else if matches!(input, Value::Null) {
+                Ok(boolean(false))
+            } else {
+                Err(Fault::InvalidState)
+            }
+        }
         Phase::Result => Ok(boolean(coerce::to_boolean(heap, input)?)),
     }
 }
@@ -109,17 +124,12 @@ where
         let handler = match operation {
             Check::Operator => {
                 let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::HasInstance)?);
-                match access::get(host, budget, heap, target, key)? {
-                    Get::Getter(callee) => {
-                        return Ok(CallStep::Call {
-                            callee,
-                            receiver: Value::Object(target),
-                            args: Arguments::None,
-                            resume: Resume(Phase::Method { target, value }),
-                        });
-                    }
-                    Get::Value(method) => Some(method),
-                }
+                let step =
+                    proxy_trap::read_key(host, budget, heap, target, key, Value::Object(target))?;
+                let CallStep::Complete(BuiltinStep::Return(method)) = step else {
+                    return Ok(step.map_resume(|()| Resume(Phase::Method { target, value })));
+                };
+                Some(method)
             }
             Check::Method(method) => Some(method),
             Check::Ordinary => None,
@@ -173,14 +183,18 @@ where
     let Some(prototype) = heap.find(host, budget, &b"prototype".map(u16::from))? else {
         return Ok(TYPE_ERROR);
     };
-    match access::get(host, budget, heap, target, PropertyKey::String(prototype))? {
-        Get::Getter(callee) => Ok(CallStep::Call {
-            callee,
-            receiver: Value::Object(target),
-            args: Arguments::None,
-            resume: Resume(Phase::Prototype(object)),
-        }),
-        Get::Value(prototype) => contains(host, budget, heap, object, prototype),
+    let step = proxy_trap::read_key(
+        host,
+        budget,
+        heap,
+        target,
+        PropertyKey::String(prototype),
+        Value::Object(target),
+    )?;
+    if let CallStep::Complete(BuiltinStep::Return(prototype)) = step {
+        contains(host, budget, heap, object, prototype)
+    } else {
+        Ok(step.map_resume(|()| Resume(Phase::Prototype(object))))
     }
 }
 
@@ -197,14 +211,27 @@ where
     let Value::Object(prototype) = prototype else {
         return Ok(TYPE_ERROR);
     };
-    while let Some(next) = heap.prototype(object)? {
+    // Ordinary prototypes form an acyclic chain. Reset the structural
+    // bound after each callback because guest code may mutate the chain.
+    for _ in 0..heap.slot_count()? {
         budget.charge(host, Resource::Fuel, 1)?;
+        if matches!(heap.kind(object)?, ObjectKind::Proxy { .. }) {
+            return proxy_trap::reflect(
+                heap,
+                ReflectMethod::GetPrototypeOf,
+                Arguments::One(Value::Object(object)),
+                Resume(Phase::Parent(prototype)),
+            );
+        }
+        let Some(next) = heap.prototype(object)? else {
+            return Ok(boolean(false));
+        };
         if next == prototype {
             return Ok(boolean(true));
         }
         object = next;
     }
-    Ok(boolean(false))
+    Err(Fault::InvalidState)
 }
 
 const fn boolean(value: bool) -> CallStep<Resume> {

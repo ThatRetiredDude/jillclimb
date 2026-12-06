@@ -288,3 +288,75 @@ fn bound_delegation() {
     assert_eq!(args.as_ref(), [value]);
     assert_eq!(done(realm.resume(resume, Ok(value))), returned(true));
 }
+
+/// A proxy may supply both the instance method and constructor prototype.
+/// Walking the left operand's chain can itself need a guest callback.
+#[test]
+fn intercepted_checks() {
+    let mut realm = Realm::new();
+    let target = realm.obj(
+        ObjectKind::Proxy {
+            kind: heap::ProxyKind::Constructor,
+            slots: None,
+        },
+        None,
+    );
+    let parent = realm.obj(
+        ObjectKind::Proxy {
+            kind: heap::ProxyKind::Object,
+            slots: None,
+        },
+        None,
+    );
+    let instance = realm.obj(ObjectKind::Ordinary, Some(parent));
+    let symbol = Value::Symbol(realm.heap.well_known(WellKnownSymbol::HasInstance).unwrap());
+    let name = Value::String(
+        realm
+            .heap
+            .find(&Local, &mut realm.budget, &b"prototype".map(u16::from))
+            .unwrap()
+            .unwrap(),
+    );
+    let ctor = Value::Object(target);
+    let get = realm.intrinsic(Intrinsic::ReflectGet);
+    let proto = realm.intrinsic(Intrinsic::ReflectGetPrototypeOf);
+    let callback = |step: CallStep<Resume>, expected, parameters: &[Value]| {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = step
+        else {
+            panic!("expected internal method")
+        };
+        assert_eq!(callee, expected);
+        assert_eq!(receiver, Value::Undefined);
+        assert_eq!(args.as_ref(), parameters);
+        resume
+    };
+    let step = realm.op(Value::Object(instance), ctor);
+    let next = callback(step, get, &[ctor, symbol, ctor]);
+    let step = realm.resume(next, Ok(Value::Null));
+    let next = callback(step, get, &[ctor, name, ctor]);
+    let searched = realm.intrinsic(Intrinsic::ObjectPrototype);
+    let step = realm.resume(next, Ok(Value::Object(searched)));
+    let next = callback(step, proto, &[Value::Object(parent)]);
+    assert_eq!(
+        done(realm.resume(next, Err(ctor))),
+        BuiltinStep::Throw(ctor)
+    );
+    assert_eq!(done(realm.resume(next, Ok(Value::Null))), returned(false));
+    assert_eq!(
+        done(realm.resume(next, Ok(Value::Object(searched)))),
+        returned(true)
+    );
+    // Returning an earlier object is legal until a later callback ends the search.
+    let step = realm.resume(next, Ok(Value::Object(instance)));
+    let next = callback(step, proto, &[Value::Object(parent)]);
+    let inserted = realm.obj(ObjectKind::Ordinary, Some(searched));
+    assert_eq!(
+        done(realm.resume(next, Ok(Value::Object(inserted)))),
+        returned(true)
+    );
+}
