@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::to_string;
 use heap::{Heap, HeapHost, ObjectKind};
@@ -39,16 +41,16 @@ where
     let Some(target) = species(host, budget, heap, receiver)? else {
         return Ok(Constructed::Abrupt(TYPE_ERROR));
     };
-    let result = get_flags(host, budget, heap, receiver).await?;
+    let result = pin!(get_flags(host, budget, heap, receiver)).await?;
     let BuiltinStep::Return(raw) = result else {
         return Ok(Constructed::Abrupt(result));
     };
-    let Some(mut flags) = to_string(host, budget, heap, raw).await? else {
+    let Some(mut flags) = pin!(to_string(host, budget, heap, raw)).await? else {
         return Ok(Constructed::Abrupt(TYPE_ERROR));
     };
     let modes = Modes::scan(host, budget, heap.string(flags)?)?;
     if force_sticky && !modes.sticky {
-        flags = with_sticky(host, budget, heap, flags).await?;
+        flags = pin!(with_sticky(host, budget, heap, flags)).await?;
     }
     // TODO(anp) invoke other constructors through the VM's guest call path.
     if !matches!(
@@ -63,14 +65,14 @@ where
         new_target: Some(target),
         args: &args,
     };
-    match constructor(host, budget, heap, call).await? {
+    match pin!(constructor(host, budget, heap, call)).await? {
         BuiltinStep::Return(Value::Object(matcher)) => Ok(Constructed::Matcher(matcher, modes)),
         BuiltinStep::Return(_) => Err(Fault::InvalidState),
         abrupt @ (BuiltinStep::Error(_) | BuiltinStep::Throw(_)) => Ok(Constructed::Abrupt(abrupt)),
     }
 }
 
-fn species<H>(
+pub fn species<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -123,7 +125,7 @@ where
     Ok(None)
 }
 
-async fn with_sticky<H>(
+pub async fn with_sticky<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
@@ -137,7 +139,7 @@ where
         .len()
         .checked_add(1)
         .ok_or(Fault::Overflow)?;
-    heap.reserve(host, budget, 1, len).await?;
+    pin!(heap.reserve(host, budget, 1, len)).await?;
     heap.create_string(host, budget, len, |strings, output, budget| {
         let input = strings.get(flags).ok_or(Fault::InvalidState)?;
         let (last, rest) = output.split_last_mut().ok_or(Fault::Capacity)?;
