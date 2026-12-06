@@ -31,6 +31,7 @@ use vm_reference::{Binding, Name, Property, Resolved};
 pub enum Action<'a> {
     Direct(Step<Infallible>),
     Park,
+    Await(Value),
     Enter,
     EnterBody(bool),
     Leave,
@@ -51,6 +52,7 @@ impl<'a> Action<'a> {
         B: AsRef<[u8]>,
     {
         let action = match instruction {
+            Instruction::Await { src, .. } => Self::Await(read(slots, src)?),
             Instruction::GeneratorStart
             | Instruction::Yield { .. }
             | Instruction::YieldResult { .. } => Self::Park,
@@ -63,8 +65,7 @@ impl<'a> Action<'a> {
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::AsyncFromSync { .. }
             | Instruction::EnterWith { .. }
-            | Instruction::ImportMeta { .. }
-            | Instruction::Await { .. } => return Err(Fault::Unsupported),
+            | Instruction::ImportMeta { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
                 return Self::closure(slots, dst, function, None);
             }

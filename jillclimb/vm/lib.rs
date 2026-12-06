@@ -32,7 +32,7 @@ use regexp_host::PatternHost;
 use snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use suspension::{SuspensionHost, Suspensions};
 use value::{BigIntId, ObjectId, StringId, Value};
-use vm_call::{Activation, CallArgs, Calls, Flow, Generator};
+use vm_call::{Activation, Async, CallArgs, Calls, Flow, Generator};
 use vm_dynamic::DynamicHost;
 use vm_flow::{Step, write};
 use vm_step::Action;
@@ -521,6 +521,17 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     *dirty = true;
                     pin!(calls.start(&mut stack, target, CallArgs::from(&input))).await?
                 }
+                Flow::Async(action) => {
+                    *dirty = true;
+                    let mut functions = vm_async::Functions {
+                        host,
+                        heap: stores.heap.as_mut().ok_or(Fault::InvalidState)?,
+                        jobs: stores.jobs,
+                        programs: stores.programs,
+                        suspensions: &mut state.suspensions,
+                    };
+                    pin!(functions.run(&mut stack, action)).await?
+                }
                 Flow::Generator(action) => {
                     *dirty = true;
                     let mut generators = vm_generator::Generators {
@@ -565,13 +576,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     } else if let Some(reason) =
                         stores.complete_guest(host, root, &mut view, dst, result)?
                     {
-                        if matches!(view.context,Activation::Guest(context) if context.generator.is_some())
-                        {
-                            Flow::Generator(Generator::Finish(Err(reason)))
-                        } else {
-                            stack.pop()?;
-                            Flow::Complete(None, Err(reason))
-                        }
+                        finish_guest(&mut stack, Err(reason))?
                     } else {
                         Flow::Run
                     }
@@ -612,6 +617,13 @@ impl<'h, H: Runtime> Realm<'h, H> {
             let step = match action {
                 Action::Direct(step) => step.into(),
                 Action::Park => return Ok(Flow::Generator(Generator::Park)),
+                Action::Await(value) => {
+                    if context.async_body.is_none() {
+                        // TODO(anp) Resume top-level module evaluation via its linking state.
+                        return Err(Fault::Unsupported);
+                    }
+                    return Ok(Flow::Async(Async::Value(value)));
+                }
                 Action::Enter => {
                     pin!(context.enter(host, budget, environments)).await?;
                     *dirty = true;
@@ -696,14 +708,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
                 Step::Error(kind) => Flow::Error(kind),
                 Step::Throw(reason) => Flow::Complete(None, Err(reason)),
-                Step::Return(value) if context.generator.is_some() => {
-                    Flow::Generator(Generator::Finish(Ok(value)))
-                }
-                Step::Return(value) => {
-                    let result = Flow::Complete(context.destination, Ok(context.returned(value)));
-                    stack.pop()?;
-                    result
-                }
+                Step::Return(value) => finish_guest(stack, Ok(value))?,
                 Step::Call(target, args) => {
                     return Flow::call(host, stack, heap.as_ref(), instruction, target, args);
                 }
@@ -1168,4 +1173,28 @@ where
     } else {
         root.and_then(Program::borrowed).ok_or(Fault::InvalidState)
     }
+}
+
+/// Only an uncaught throw or a return completes an activation.
+fn finish_guest<H>(
+    stack: &mut Stack<'_, H, Activation>,
+    result: Result<Value, Value>,
+) -> Result<Flow, Fault<H::Error>>
+where
+    H: Runtime,
+{
+    let Activation::Guest(cursor) = *stack.top()?.context else {
+        return Err(Fault::InvalidState);
+    };
+    if cursor.async_body.is_some() {
+        return Ok(Flow::Async(Async::Finish(result)));
+    }
+    if cursor.generator.is_some() {
+        return Ok(Flow::Generator(Generator::Finish(result)));
+    }
+    stack.pop()?;
+    Ok(match result {
+        Ok(value) => Flow::Complete(cursor.destination, Ok(cursor.returned(value))),
+        Err(reason) => Flow::Complete(None, Err(reason)),
+    })
 }

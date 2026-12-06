@@ -67,6 +67,7 @@ impl Native {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
+    Async(AfterAsync),
     Method(Method),
     Copy(copy_properties::Resume),
     Work {
@@ -110,7 +111,50 @@ pub enum Generator {
     Finish(Result<Value, Value>),
 }
 
+pub enum Async {
+    Start,
+    Value(Value),
+    Park(ObjectId),
+    Resume(ObjectId, Value),
+    Finish(Result<Value, Value>),
+}
+
+/// Delivery after intrinsic Promise resolution or completion of an async body.
+#[derive(Clone, Copy, Debug)]
+pub enum AfterAsync {
+    Await,
+    Return(Option<ObjectId>),
+}
+
+impl AfterAsync {
+    fn complete<H>(
+        self,
+        stack: &mut Stack<'_, H, Activation>,
+        result: Result<Value, Value>,
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: FrameHost<Activation>,
+    {
+        let Activation::Native(native) = stack.pop()? else {
+            return Err(Fault::InvalidState);
+        };
+        match self {
+            Self::Await => match result {
+                Ok(Value::Object(source)) => Ok(Flow::Async(Async::Park(source))),
+                Ok(_) => Err(Fault::InvalidState),
+                Err(reason) => Ok(Flow::Complete(None, Err(reason))),
+            },
+            Self::Return(promise) => {
+                result.map_err(|_| Fault::InvalidState)?;
+                let value = promise.map_or(Value::Undefined, Value::Object);
+                Ok(Flow::Complete(native.destination, Ok(value)))
+            }
+        }
+    }
+}
+
 pub enum Flow {
+    Async(Async),
     Generator(Generator),
     Run,
     Invoke(Invocation, Input),
@@ -409,8 +453,8 @@ where
             .ok_or(Fault::InvalidState)?
             .function(function)
             .ok_or(Fault::InvalidState)?;
-        // TODO(anp) Replace this guard when async entry and completion are available.
-        if meta.kind.is_async() && target.new_target.is_none() {
+        // TODO(anp) Remove this guard when async generators can queue requests.
+        if meta.kind.is_async() && meta.kind.is_generator() {
             return Err(Fault::Unsupported);
         }
         let environment = self.environments.environment(environment)?;
@@ -433,6 +477,9 @@ where
         };
         let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
         pin!(stack.push(host, Activation::Guest(context), registers, args)).await?;
+        if meta.kind.is_async() {
+            return Ok(Flow::Async(Async::Start));
+        }
         Ok(Flow::Run)
     }
 
@@ -461,6 +508,9 @@ where
             let sent = view.arguments.first().copied().unwrap_or(Value::Undefined);
             stack.pop()?;
             return Ok(Flow::Generator(Generator::Resume(method, target, sent)));
+        }
+        if let ObjectKind::Await { .. } = kind {
+            return Self::resume_await(stack, target.callee);
         }
         pin!(self.dispatch(stack, kind, target)).await
     }
@@ -600,6 +650,34 @@ where
         advance(host, stack, output?.map_resume(Resume::Method))
     }
 
+    fn resume_await(
+        stack: &mut Stack<'_, H, Activation>,
+        handler: ObjectId,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let sent = stack
+            .top()?
+            .arguments
+            .first()
+            .copied()
+            .unwrap_or(Value::Undefined);
+        stack.pop()?;
+        // The intrinsic reaction has no public entry point. Require a
+        // Promise job to be the direct caller of an await handler.
+        if stack.is_empty()
+            || !matches!(
+                stack.top()?.context,
+                Activation::Native(Native {
+                    target: None,
+                    resume: Some(Resume::Method(Method::Promise(_))),
+                    ..
+                })
+            )
+        {
+            return Ok(Flow::Error(ErrorKind::Type));
+        }
+        Ok(Flow::Async(Async::Resume(handler, sent)))
+    }
+
     pub async fn job(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
@@ -638,6 +716,7 @@ where
         let host = self.host;
         let mut output = Err(Fault::InvalidState);
         match native.resume.take().ok_or(Fault::InvalidState)? {
+            Resume::Async(next) => return next.complete(stack, result),
             Resume::Work { next, prepared } => {
                 return pin!(self.work(stack, Work::Resume(next, result), prepared)).await;
             }
