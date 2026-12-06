@@ -11,8 +11,8 @@ use std::task::{Context, Poll, Waker};
 use host::{Local, run};
 use jillclimb::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostResult, Limit, Policy, Program, Realm, RealmSetup, Resource, Value,
-    compile,
+    HostBinding, HostCall, HostResult, Limit, Policy, Program, Realm, RealmSetup, Resource,
+    Timeout, Value, compile,
 };
 
 macro_rules! storage {
@@ -43,6 +43,7 @@ struct Services {
     pause: Cell<bool>,
     cancelled: Cell<bool>,
     revoked: Cell<bool>,
+    clock: Cell<Option<i64>>,
 }
 
 impl Services {
@@ -62,6 +63,10 @@ impl Host for Services {
 
     fn cancelled(&self) -> bool {
         self.cancelled.get()
+    }
+
+    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
+        Ok(self.clock.get())
     }
 
     fn allow_secondary_realms(&self) -> bool {
@@ -620,5 +625,55 @@ fn tail_calls_restore_the_remaining_caller() {
             result && local(70) === globalThis && Object.getPrototypeOf([]) === Array.prototype
         "#,
         );
+    }
+}
+
+/// Notify and timeout settle a foreign wait in its resolver's realm. A
+/// handler revoked only after settlement keeps the target's realm.
+#[test]
+fn atomic_wait_reaction_realms() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        host.clock.set(Some(0));
+        let realm = host.start(&policy);
+        check(
+            &realm,
+            r"
+            const other = create();
+            const view = new Int32Array(new SharedArrayBuffer(4));
+            const early = Proxy.revocable(() => 0, {});
+            const late = Proxy.revocable(() => 0, {});
+            let trace = '';
+            function watch(wait) {
+                const p = wait.value;
+                p.then(x => { trace += x });
+                p.then(early.proxy).catch(e => {
+                    trace += Object.getPrototypeOf(e) === other.TypeError.prototype ? 'F' : '?';
+                });
+                p.then(late.proxy).catch(e => {
+                    trace += Object.getPrototypeOf(e) === TypeError.prototype ? 'L' : '?';
+                });
+                return wait.async && Object.getPrototypeOf(wait) === other.Object.prototype &&
+                    Object.getPrototypeOf(p) === other.Promise.prototype;
+            }
+            const first = watch(other.Atomics.waitAsync(view, 0, 0));
+            const second = watch(other.Atomics.waitAsync(view, 0, 0, 1));
+            early.revoke();
+            first && second && Atomics.notify(view, 0, 1) === 1
+            ",
+        );
+        assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::PendingAt(1));
+        host.clock.set(Some(1));
+        assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
+        check(&realm, "late.revoke(); trace === ''");
+        for _ in 0..6 {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        check(&realm, "trace === 'oktimed-out'");
+        for _ in 0..4 {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        check(&realm, "trace === 'oktimed-outFLFL'");
+        assert!(!run(realm.run_next_job()).unwrap());
     }
 }
