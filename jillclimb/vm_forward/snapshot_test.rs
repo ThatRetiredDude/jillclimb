@@ -138,3 +138,37 @@ fn bound_integers() {
         }
     }
 }
+
+/// A bound constructor used as the alternate new.target escapes through a
+/// lexical arrow. Restore must validate its private target chain.
+#[test]
+fn escaped_bound_target() {
+    let policy = Policy::default();
+    let compile_script =
+        |text: &str| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+    let init = compile_script(
+        r#"
+        function Target() {}
+        function Factory() { this.read = () => new.target; }
+        const alternate = Target.bind(null).bind(null);
+        const saved = Reflect.construct(Factory, [], alternate);
+        "#,
+    );
+    let check = compile_script("saved.read() === alternate");
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let original = Realm::new(&Local, &policy);
+        run(original.execute(&init)).unwrap();
+        let mut output = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut output).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        for realm in [&original, &restored] {
+            assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+        }
+    }
+}
