@@ -147,3 +147,28 @@ fn scratch_limits() {
         );
     }
 }
+
+/// Growth preserves the prefix outside a nonzero offset and the newly
+/// created suffix. The sort only writes positions it originally read.
+#[test]
+fn growth_during_sort() {
+    check(
+        "var b = new ArrayBuffer(6, { maxByteLength: 10 }); \
+         var a = new Uint16Array(b, 2), whole = new Uint16Array(b); \
+         whole.set([17, 9, 3]); \
+         a.sort(function(x,y) { b.resize(10); whole[4] = 12; return x-y; }); \
+         whole[0] === 17 && a[0] === 3 && a[1] === 9 && a[2] === 0 && a[3] === 12",
+    );
+}
+
+/// Empty and singleton input never invokes a valid comparator, and
+/// a copying sort always returns a distinct view and buffer.
+#[test]
+fn trivial_lengths() {
+    check(
+        "function no(){throw 17;} \
+         var a = new Int8Array(0), b = a.toSorted(no), c = new Float16Array([-0]); \
+         a.sort(no) === a && b !== a && b.buffer !== a.buffer && b.length === 0 && \
+         c.sort(no) === c && Object.is(c.toSorted(no)[0], -0)",
+    );
+}
