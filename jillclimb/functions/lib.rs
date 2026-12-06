@@ -18,10 +18,10 @@ use value::{ObjectId, PropertyKey, StringId, Value};
 // Function object, length and name properties, their keys and the empty name.
 const PLAIN_SLOTS: usize = 6;
 const PLAIN_UNITS: usize = "length".len() + "name".len();
-// Generator methods also have a prototype object, property and key.
-pub const METHOD_SLOTS: usize = PLAIN_SLOTS + 3;
-pub const METHOD_UNITS: usize = PLAIN_UNITS + "prototype".len();
-const CONSTRUCTOR_UNITS: usize = METHOD_UNITS + "constructor".len();
+// Generators and constructors have a prototype object, property and key.
+const PROTOTYPE_SLOTS: usize = PLAIN_SLOTS + 3;
+const PROTOTYPE_UNITS: usize = PLAIN_UNITS + "prototype".len();
+const CONSTRUCTOR_UNITS: usize = PROTOTYPE_UNITS + "constructor".len();
 
 /// A retained code reference and the lexical environment at creation.
 #[derive(Clone, Copy, Debug)]
@@ -67,8 +67,8 @@ impl Closure {
     pub fn capacity<E>(meta: Function) -> Result<(usize, usize), Fault<E>> {
         Ok(match Prototypes::for_kind(meta.kind)? {
             Prototypes::Plain => (PLAIN_SLOTS, PLAIN_UNITS),
-            Prototypes::Generator => (METHOD_SLOTS, METHOD_UNITS),
-            Prototypes::Constructor => (METHOD_SLOTS + 2, CONSTRUCTOR_UNITS),
+            Prototypes::Generator => (PROTOTYPE_SLOTS, PROTOTYPE_UNITS),
+            Prototypes::Constructor => (PROTOTYPE_SLOTS + 2, CONSTRUCTOR_UNITS),
         })
     }
 
@@ -226,9 +226,12 @@ enum Prototypes {
 
 impl Prototypes {
     const fn for_kind<E>(kind: FunctionKind) -> Result<Self, Fault<E>> {
-        if matches!(kind, FunctionKind::Normal | FunctionKind::Class) {
+        if kind.is_constructor() {
             Ok(Self::Constructor)
-        } else if matches!(kind, FunctionKind::Method | FunctionKind::Arrow) {
+        } else if matches!(
+            kind,
+            FunctionKind::Method | FunctionKind::Arrow | FunctionKind::Initializer
+        ) {
             Ok(Self::Plain)
         } else if matches!(
             kind,

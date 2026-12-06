@@ -340,3 +340,50 @@ fn generator_prototypes() {
         );
     }
 }
+
+/// A field initializer uses the exact instance receiver. It cannot
+/// construct objects and does not introduce its own prototype property.
+#[test]
+fn initializer() {
+    let (mut heap, mut budget) = setup();
+    let mut scopes = Environments::new();
+    let meta = Function {
+        kind: FunctionKind::Initializer,
+        strict: true,
+        length: 0,
+        ..FUNCTION
+    };
+    let f = ready(CLOSURE.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+    assert!(get(&heap, &mut budget, f, "prototype").is_none());
+    let receiver = Value::Object(heap.intrinsic(Intrinsic::ObjectPrototype).unwrap());
+    let mut invocation = call(f, receiver);
+    let cursor = ready(CLOSURE.enter(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut scopes,
+        meta,
+        invocation,
+    ))
+    .unwrap()
+    .unwrap();
+    let binding = scopes
+        .this(&Local, &mut budget, cursor.base)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.this, receiver);
+    assert_eq!(binding.new_target, None);
+    invocation.new_target = Some(f);
+    assert!(
+        ready(CLOSURE.enter(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut scopes,
+            meta,
+            invocation
+        ))
+        .unwrap()
+        .is_none()
+    );
+}
