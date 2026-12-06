@@ -108,10 +108,10 @@ fn failure_atomicity() {
     let mut heap = Heap::new();
     let mut budget = Budget::new(&Policy::permissive());
     assert!(matches!(
-        ready(ascii_string(&Local, &mut budget, &mut heap, &[65, 255])),
+        ready(ascii_string(&Local, &mut budget, &mut heap, &[65, 66, 255])),
         Err(Fault::InvalidState)
     ));
-    assert_eq!(heap.find(&Local, &mut budget, &[65]).unwrap(), None);
+    assert_eq!(heap.find(&Local, &mut budget, &[65, 66]).unwrap(), None);
     let id = ready(ascii_string(&Local, &mut budget, &mut heap, b"123")).unwrap();
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, Limit::Finite(1));
