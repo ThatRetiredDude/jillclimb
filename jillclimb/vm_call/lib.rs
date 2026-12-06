@@ -8,7 +8,7 @@ use core::pin::pin;
 use bigint_store::{BigIntHost, BigInts};
 use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
-use bytecode::{FunctionId, Instruction, Register, UnaryOp};
+use bytecode::{CallKind, FunctionId, Instruction, Register, UnaryOp};
 use call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
 use collection::{CollectionHost, Collections};
 use cursor::Cursor;
@@ -126,30 +126,44 @@ impl Flow {
     /// An identifier named eval is direct only when the resolved callee
     /// is the original intrinsic. Shadowed calls keep their normal receiver.
     pub fn call<H>(
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        heap: Option<&Heap<H>>,
         instruction: Instruction,
         target: Invocation,
         args: Input,
-        caller: &Cursor,
-        slots: &[Value],
-        heap: Option<&Heap<H>>,
     ) -> Result<Self, Fault<H::Error>>
     where
-        H: HeapHost,
+        H: FrameHost<Activation> + HeapHost,
     {
-        let Instruction::CallEval { strict, .. } = instruction else {
+        let strict = if let Instruction::CallEval { strict, .. } = instruction {
+            strict
+        } else if let Instruction::CallList {
+            kind: kind @ (CallKind::Eval | CallKind::StrictEval),
+            ..
+        } = instruction
+        {
+            kind == CallKind::StrictEval
+        } else {
             return Ok(Self::Invoke(target, args));
         };
         let heap = heap.ok_or(Fault::InvalidState)?;
         if target.callee != heap.intrinsic(Intrinsic::Eval)? {
             return Ok(Self::Invoke(target, args));
         }
-        let Input::Registers { first, count } = args else {
+        let view = stack.top()?;
+        let Activation::Guest(caller) = view.context else {
             return Err(Fault::InvalidState);
         };
-        let source = if count == 0 {
-            Value::Undefined
-        } else {
-            *slots.get(first).ok_or(Fault::InvalidState)?
+        // ArgumentListEvaluation finishes before eval examines its first
+        // argument, including all iterator steps and later argument effects.
+        let source = match args {
+            Input::Registers { count: 0, .. } => Value::Undefined,
+            Input::Registers { first, .. } => {
+                *view.registers.get(first).ok_or(Fault::InvalidState)?
+            }
+            Input::List(list) => heap.first_argument(host, view.budget, list)?,
+            Input::Native(_) => return Err(Fault::InvalidState),
         };
         let request = Eval::direct(source, target.destination, caller, strict);
         Ok(Self::Dynamic(Dynamic::Eval(request)))

@@ -64,6 +64,31 @@ fn eval_identity() {
     );
 }
 
+/// Spread evaluates the complete argument list before reading the source.
+/// Intrinsic identity and lexical strictness are shared with ordinary calls.
+#[test]
+fn eval_spread() {
+    for source in [
+        "function f(){let x=3;return eval(...['x'],x=42)} f()===42",
+        "function f(){let x=17;return (eval)(...[],...['x'])} f()===17",
+        "function f(eval){return eval(...[40,2])} f((a,b)=>a+b)===42",
+        "let x=3;function f(){let x=17;return eval?.(...['x'])} f()===3",
+        "let x=3;function f(){let x=17;return (0,eval)(...['x'])} f()===3",
+        "function f(){'use strict';eval(...['var q=7']);return typeof q==='undefined'} f()",
+        "function f(){eval(...['var q=7']); return q===7 && delete q} f()",
+        "let failed=false;try{eval('return',...null)}catch(e){failed=e instanceof TypeError} failed",
+    ] {
+        let realm = Realm::new(&Local, &Policy::default());
+        assert_eq!(eval(&realm, source), Value::Boolean(true), "{source}");
+    }
+    let realm = Realm::new(&Denied, &Policy::permissive());
+    let source = "eval(...[])===undefined && eval(...[1,'source'])===1";
+    assert_eq!(
+        run(realm.execute(&code(source))).unwrap(),
+        Value::Boolean(true)
+    );
+}
+
 /// Sloppy eval may create deletable caller variables. Strict eval and all
 /// lexical declarations stay local. A closure can retain the resulting scope.
 #[test]

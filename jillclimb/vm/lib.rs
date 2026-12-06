@@ -698,7 +698,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     result
                 }
                 Step::Call(target, args) => {
-                    Flow::call(instruction, target, args, context, slots, heap.as_ref())?
+                    Flow::call(host, stack, heap.as_ref(), instruction, target, args)?
                 }
                 Step::Suspend(dst, step) => pin!(vm_call::suspend(host, stack, dst, step)).await?,
             });
