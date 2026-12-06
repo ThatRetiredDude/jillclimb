@@ -122,6 +122,64 @@ fn thai() {
     check(base, "ำ", "าํ", Ordering::Equal);
 }
 
+/// Locale rules apply to both default sorting and search. Importing
+/// search preserves disjoint root rules such as Korean Jamo equivalence.
+#[test]
+fn latin_letters() {
+    for (locale, pairs) in [
+        (Locale::Spanish, [("n", "ñ"), ("Ñ", "o"), ("ch", "cz")]),
+        (Locale::Swedish, [("z", "å"), ("å", "ä"), ("ä", "ö")]),
+        (Locale::Turkish, [("ç", "d"), ("ı", "i"), ("ş", "t")]),
+    ] {
+        for order in [Order::sort(locale), Order::search(locale)] {
+            let settings = Settings {
+                order,
+                sensitivity: Sensitivity::Base,
+                ..Settings::default()
+            };
+            for (left, right) in pairs {
+                check(settings, left, right, Ordering::Less);
+            }
+            if order.usage() == Usage::Search {
+                check(settings, "각", "가ᄀ", Ordering::Equal);
+                check(settings, "l", "l·", Ordering::Less);
+            }
+        }
+    }
+    let turkish = Settings {
+        order: Order::sort(Locale::Turkish),
+        sensitivity: Sensitivity::Base,
+        ..Settings::default()
+    };
+    check(turkish, "I", "ı", Ordering::Equal);
+    check(turkish, "İ", "i", Ordering::Equal);
+    check(turkish, "I\u{323}\u{307}", "İ", Ordering::Equal);
+    check(turkish, "I\u{300}\u{307}", "İ", Ordering::Less);
+}
+
+/// Traditional Spanish contracts CH and LL. Swedish extends thorn
+/// with H and gives V and W the same primary only in traditional order.
+#[test]
+fn traditional() {
+    let trad = Usage::Locale(Collation::Traditional);
+    let mut settings = Settings {
+        order: Order::new(Locale::Spanish, trad).unwrap(),
+        sensitivity: Sensitivity::Base,
+        ..Settings::default()
+    };
+    check(settings, "ch", "cz", Ordering::Greater);
+    check(settings, "Ch", "CH", Ordering::Equal);
+    check(settings, "ll", "lz", Ordering::Greater);
+    check(settings, "cH", "cz", Ordering::Less);
+    settings.order = Order::new(Locale::Swedish, trad).unwrap();
+    check(settings, "W", "v", Ordering::Equal);
+    check(settings, "þ", "th", Ordering::Equal);
+    check(settings, "Þ", "TH", Ordering::Equal);
+    settings.order = Order::sort(Locale::Swedish);
+    check(settings, "W", "v", Ordering::Greater);
+    assert!(Order::new(Locale::German, trad).is_none());
+}
+
 /// Every adjacent pair must have the same order, including ties, as the keys in
 /// both CLDR 49 inventories. ECMA-402 stops before the fourth level.
 #[test]

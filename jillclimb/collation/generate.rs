@@ -8,14 +8,9 @@ use std::fs;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
+use collator_style::Tailoring;
 use normalize::{Form, combining_class};
 
-const ROOT: u16 = u16::MAX;
-const SEARCH: u16 = ROOT - 1;
-const EMOJI: u16 = ROOT - 2;
-const EOR: u16 = ROOT - 3;
-const PHONEBOOK: u16 = ROOT - 4;
-const THAI: u16 = ROOT - 5;
 const COMMON_SECONDARY: Rank = Rank(0x20, 0);
 const COMMON_TERTIARY: Rank = Rank(2, 0);
 
@@ -96,6 +91,7 @@ impl Table {
                 let rest = text.strip_prefix(op).unwrap();
                 let each = rest.starts_with('*');
                 let rest = rest.strip_prefix('*').unwrap_or(rest).trim_start();
+                let literal = rest.starts_with('\'');
                 let (value, rest) = if let Some(quoted) = rest.strip_prefix('\'') {
                     quoted.split_once('\'').unwrap()
                 } else {
@@ -108,10 +104,18 @@ impl Table {
                     weights = self.anchor(&table, value);
                     continue;
                 }
+                let (value, extension) =
+                    if !literal && let Some((key, extra)) = value.split_once('/') {
+                        assert!(!each && !key.is_empty() && !extra.is_empty());
+                        (key, self.expand(&table, &nfd(extra)))
+                    } else {
+                        (value, Vec::new())
+                    };
                 let mut insert = |key: Vec<u32>| {
                     weights.last_mut().unwrap().advance(op, &mut table);
                     let mut tailored = weights.clone();
                     self.assign_case(&key, &mut tailored);
+                    tailored.extend_from_slice(&extension);
                     // A later rule can replace a previous mapping.
                     table.entries.insert(key, tailored);
                 };
@@ -267,7 +271,7 @@ impl Table {
 
     fn insert(
         self,
-        root: u16,
+        root: Tailoring,
         edges: &mut BTreeMap<(u16, u32), Node>,
         elements: &mut Vec<Element>,
         digits: &BTreeMap<u32, u8>,
@@ -281,10 +285,10 @@ impl Table {
                 if let Some(&n) = digits.get(&point) {
                     digit = n;
                 }
-                root
+                root.root()
             } else {
                 let previous = edges.get_mut(paths.get(prefix).unwrap()).unwrap();
-                assert!(previous.digit == u8::MAX || root == EMOJI);
+                assert!(previous.digit == u8::MAX || root == Tailoring::EMOJI);
                 previous.extends = true;
                 previous.id
             };
@@ -292,11 +296,10 @@ impl Table {
             elements.extend(weights);
             let end = u16::try_from(elements.len()).unwrap();
             if id == end {
-                assert!(root == EMOJI && !prefix.is_empty());
+                assert!(root == Tailoring::EMOJI && !prefix.is_empty());
                 // Keep the empty span's id unique for outgoing edges.
                 elements.push(Element::default());
             }
-            assert!(elements.len() <= usize::from(THAI));
             let node = Node {
                 id,
                 end,
@@ -376,26 +379,45 @@ fn main() {
     let mut args = env::args_os().skip(1);
     let allkeys = fs::read_to_string(args.next().unwrap()).unwrap();
     let unicode = fs::read_to_string(args.next().unwrap()).unwrap();
-    let xml = fs::read_to_string(args.next().unwrap()).unwrap();
-    let german = fs::read_to_string(args.next().unwrap()).unwrap();
-    let thai = fs::read_to_string(args.next().unwrap()).unwrap();
     let directory = PathBuf::from(args.next().unwrap());
-    let table = Table::parse(&allkeys);
-    let search = table.tailor(rules(&xml, "\"search\""));
-    let emoji = table.tailor(rules(&xml, "'emoji'"));
-    let eor = table.tailor(rules(&xml, "\"eor\""));
-    let phonebook = table.tailor(rules(&german, "\"phonebook\""));
-    // These two imports have disjoint first-point trees. German search
-    // can consult them in precedence order without copying either one.
-    let imports = rules(&german, "\"search\"")
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'));
-    assert!(imports.eq(["[import und-u-co-search]", "[import de-u-co-phonebk]"]));
-    for key in phonebook.entries.keys() {
-        assert!(!search.entries.contains_key(&key[..1]));
+    let mut xml = BTreeMap::new();
+    for path in args.map(PathBuf::from) {
+        let language = path.file_stem().unwrap().to_str().unwrap();
+        let data = fs::read_to_string(&path).unwrap();
+        assert!(xml.insert(language.to_owned(), data).is_none());
     }
-    let thai = rules(&thai, "\"standard\"");
+    let table = Table::parse(&allkeys);
+    let search = table.tailor(rules(&xml["root"], "\"search\""));
+    let emoji = table.tailor(rules(&xml["root"], "'emoji'"));
+    let eor = table.tailor(rules(&xml["root"], "\"eor\""));
+    let phonebook = table.tailor(rules(&xml["de"], "\"phonebook\""));
+    let spanish_rules = rules(&xml["es"], "\"standard\"");
+    let spanish = table.tailor(spanish_rules);
+    let traditional_es = table.tailor(rules(&xml["es"], "\"traditional\""));
+    let swedish = table.tailor(rules(&xml["sv"], "\"standard\""));
+    let traditional_sv = table.tailor(rules(&xml["sv"], "\"traditional\""));
+    let turkish = table.tailor(rules(&xml["tr"], "\"standard\""));
+    // These imports have disjoint first-point trees. Search can consult
+    // them in precedence order without copying either one.
+    for (language, delta, local) in [
+        ("de", "[import de-u-co-phonebk]", &phonebook),
+        ("es", spanish_rules.trim(), &spanish),
+        ("sv", "[import sv-u-co-standard]", &swedish),
+        ("tr", "[import tr-u-co-standard]", &turkish),
+    ] {
+        let imports = rules(&xml[language], "\"search\"")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+        assert!(imports.eq(["[import und-u-co-search]", delta]));
+        for key in local.entries.keys() {
+            assert!(!search.entries.contains_key(&key[..1]));
+        }
+    }
+    for language in ["fr", "it"] {
+        assert!(!xml[language].contains("<collations"));
+    }
+    let thai = rules(&xml["th"], "\"standard\"");
     assert!(thai.contains("[alternate shifted]") && thai.contains("[reorder Thai]"));
     let thai = table.tailor(thai);
 
@@ -416,12 +438,25 @@ fn main() {
 
     let mut edges = BTreeMap::new();
     let mut elements = Vec::new();
-    table.insert(ROOT, &mut edges, &mut elements, &digits);
-    search.insert(SEARCH, &mut edges, &mut elements, &digits);
-    emoji.insert(EMOJI, &mut edges, &mut elements, &digits);
-    eor.insert(EOR, &mut edges, &mut elements, &digits);
-    phonebook.insert(PHONEBOOK, &mut edges, &mut elements, &digits);
-    thai.insert(THAI, &mut edges, &mut elements, &digits);
+    let tables = [
+        (Tailoring::ROOT, table),
+        (Tailoring::SEARCH, search),
+        (Tailoring::EMOJI, emoji),
+        (Tailoring::EOR, eor),
+        (Tailoring::PHONEBOOK, phonebook),
+        (Tailoring::THAI, thai),
+        (Tailoring::SPANISH, spanish),
+        (Tailoring::TRADITIONAL_SPANISH, traditional_es),
+        (Tailoring::SWEDISH, swedish),
+        (Tailoring::TRADITIONAL_SWEDISH, traditional_sv),
+        (Tailoring::TURKISH, turkish),
+    ];
+    let mut roots = BTreeSet::new();
+    for (root, table) in tables {
+        assert!(roots.insert(root.root()));
+        table.insert(root, &mut edges, &mut elements, &digits);
+    }
+    assert!(elements.len() <= usize::from(*roots.first().unwrap()));
     let mut nodes = Vec::new();
     for ((parent, point), node) in edges {
         nodes.extend(parent.to_le_bytes());

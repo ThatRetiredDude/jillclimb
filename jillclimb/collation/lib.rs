@@ -5,7 +5,9 @@
 
 use core::cmp::Ordering;
 
-use collator_style::{CaseFirst, Collation, Locale, Order, Sensitivity, Settings, Usage};
+use collator_style::{
+    CaseFirst, Collation, Locale, Order, Sensitivity, Settings, Tailoring, Usage,
+};
 use normalize::{Form, combining_class};
 use policy::Fault;
 use utf16::CodePoint;
@@ -13,12 +15,6 @@ use utf16::CodePoint;
 const NODES: &[[u8; 12]] = include_bytes!("nodes.bin").as_chunks::<12>().0;
 const ELEMENTS: &[[u8; 6]] = include_bytes!("elements.bin").as_chunks::<6>().0;
 const NUMERIC: u16 = u16::from_le_bytes(*include_bytes!("numeric.bin"));
-const ROOT: u16 = u16::MAX;
-const SEARCH: u16 = ROOT - 1;
-const EMOJI: u16 = ROOT - 2;
-const EOR: u16 = ROOT - 3;
-const PHONEBOOK: u16 = ROOT - 4;
-const THAI: u16 = ROOT - 5;
 
 struct Weights<'a> {
     units: &'a [u16],
@@ -196,22 +192,35 @@ struct Node {
 
 impl Node {
     fn first(point: CodePoint, order: Order) -> Option<Self> {
-        let root = match order.usage() {
-            Usage::Sort if order.locale() == Locale::Thai => THAI,
-            Usage::Sort => return Self::get(ROOT, point),
-            Usage::Search => {
-                if order.locale() == Locale::German
-                    && let Some(node) = Self::get(PHONEBOOK, point)
-                {
-                    return Some(node);
+        let search = order.usage() == Usage::Search;
+        let selected = match order.usage() {
+            Usage::Sort | Usage::Search => match order.locale() {
+                Locale::German => search.then_some(Tailoring::PHONEBOOK),
+                Locale::Thai => (!search).then_some(Tailoring::THAI),
+                Locale::Spanish => Some(Tailoring::SPANISH),
+                Locale::Swedish => Some(Tailoring::SWEDISH),
+                Locale::Turkish => Some(Tailoring::TURKISH),
+                Locale::English | Locale::French | Locale::Italian => None,
+            },
+            Usage::SortBy(ordering) | Usage::Locale(ordering) => Some(match ordering {
+                Collation::Emoji => Tailoring::EMOJI,
+                Collation::Eor => Tailoring::EOR,
+                Collation::Phonebook => Tailoring::PHONEBOOK,
+                Collation::Traditional if order.locale() == Locale::Spanish => {
+                    Tailoring::TRADITIONAL_SPANISH
                 }
-                SEARCH
-            }
-            Usage::SortBy(Collation::Emoji) | Usage::Locale(Collation::Emoji) => EMOJI,
-            Usage::SortBy(Collation::Eor) | Usage::Locale(Collation::Eor) => EOR,
-            Usage::SortBy(Collation::Phonebook) | Usage::Locale(Collation::Phonebook) => PHONEBOOK,
+                Collation::Traditional => Tailoring::TRADITIONAL_SWEDISH,
+            }),
         };
-        Self::get(root, point).or_else(|| Self::get(ROOT, point))
+        if let Some(table) = selected
+            && let Some(node) = Self::get(table.root(), point)
+        {
+            return Some(node);
+        }
+        if search && let Some(node) = Self::get(Tailoring::SEARCH.root(), point) {
+            return Some(node);
+        }
+        Self::get(Tailoring::ROOT.root(), point)
     }
 
     /// An incomplete prefix consumes nothing until a mapped descendant
@@ -255,7 +264,7 @@ impl Node {
     }
 
     fn digit(point: CodePoint) -> Option<u8> {
-        let digit = Self::get(ROOT, point)?.digit;
+        let digit = Self::get(Tailoring::ROOT.root(), point)?.digit;
         (digit < 10).then_some(digit)
     }
 }

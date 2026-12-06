@@ -17,7 +17,7 @@ use snapshot_examples::{Encoding, Output};
 fn isolated_comparators() {
     let source = String::from(
         r"
-        const a = Intl.Collator(['fr', 'EN-us-u-kn-kf-upper'], { numeric: true });
+        const a = Intl.Collator(['qfz', 'EN-us-u-kn-kf-upper'], { numeric: true });
         const b = new Intl.Collator('en-u-kn-kf-upper', {
             numeric: false, caseFirst: 'lower', ignorePunctuation: true
         });
@@ -82,15 +82,50 @@ fn supported_collations() {
         const first = Intl.supportedValuesOf(key);
         first[0] = null;
         const orders = Intl.supportedValuesOf('collation');
-        count === 1 && first !== orders && orders.length === 3 &&
+        count === 1 && first !== orders && orders.length === 4 &&
             orders[0] === 'emoji' && orders[1] === 'eor' && orders[2] === 'phonebk' &&
+            orders[3] === 'trad' &&
             Intl.Collator('en', { collation: orders[0] }).resolvedOptions().collation === orders[0] &&
             Intl.Collator('en', { collation: orders[1] }).resolvedOptions().collation === orders[1] &&
-            Intl.Collator('de', { collation: orders[2] }).resolvedOptions().collation === orders[2];
+            Intl.Collator('de', { collation: orders[2] }).resolvedOptions().collation === orders[2] &&
+            Intl.Collator('es', { collation: orders[3] }).resolvedOptions().collation === orders[3];
     ";
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Each recognized language keeps its own default and search order.
+/// The two traditional specializations have different contraction rules.
+#[test]
+fn latin_collators() {
+    let source = r"
+        const tags = ['es-MX','fr','it','sv','tr','ES-mx'];
+        const spanish = Intl.Collator('es-MX-u-co-trad', { collation:'phonebk' });
+        const swedish = Intl.Collator('sv', { collation:'trad', sensitivity:'base' });
+        const turkish = Intl.Collator('tr', { usage:'search', sensitivity:'base' });
+        Intl.Collator.supportedLocalesOf(tags).join() === 'es-MX,fr,it,sv,tr' &&
+            new Intl.Locale('sv').getCollations().join() === 'emoji,eor,trad' &&
+            new Intl.Locale('es').getCollations().join() === 'emoji,eor,trad' &&
+            spanish.resolvedOptions().locale === 'es-u-co-trad' &&
+            spanish.compare('ll','lz') > 0 && 'll'.localeCompare('lz','es') < 0 &&
+            swedish.resolvedOptions().locale === 'sv' && swedish.compare('v','W') === 0 &&
+            swedish.compare('ä','z') > 0 && 'ä'.localeCompare('z','fr') < 0 &&
+            Intl.Collator(['it','tr']).resolvedOptions().locale === 'it' &&
+            turkish.compare('I','ı') === 0 && turkish.compare('i','İ') === 0 &&
+            turkish.compare('I','i') < 0;
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
 }
 
 /// Static locale lists, specialization inventories and resolved options
@@ -342,6 +377,8 @@ fn restored_comparator() {
             var de = Intl.Collator('de-u-co-phonebk-kf-upper-kn-false');
             var german = de.compare;
             var th = Intl.Collator('th');
+            var es = Intl.Collator('es-u-co-trad');
+            var sv = Intl.Collator('sv', {collation:'trad', sensitivity:'base'});
         ",
         CompileOptions::default(),
         &policy,
@@ -356,6 +393,8 @@ fn restored_comparator() {
                 de.resolvedOptions().locale === 'de-u-co-phonebk-kf-upper-kn-false' &&
                 german === de.compare && german('Ä','AE') > 0 &&
                 th.resolvedOptions().locale === 'th' && th.compare('ฯ', '') === 0 &&
+                es.resolvedOptions().locale === 'es-u-co-trad' && es.compare('ch','cz') > 0 &&
+                sv.resolvedOptions().collation === 'trad' && sv.compare('w','v') === 0 &&
                 cmp('🏳️‍🌈', '🏳‍🌈') === 0 &&
                 cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
         ",

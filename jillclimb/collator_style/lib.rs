@@ -36,8 +36,19 @@ pub const COLLATIONS: &[&str] = &[
     Collation::Emoji.name(),
     Collation::Eor.name(),
     Collation::Phonebook.name(),
+    Collation::Traditional.name(),
 ];
 const ROOT_COLLATIONS: &[&str] = &[Collation::Emoji.name(), Collation::Eor.name()];
+const PHONEBOOK: &[&str] = &[
+    Collation::Emoji.name(),
+    Collation::Eor.name(),
+    Collation::Phonebook.name(),
+];
+const TRADITIONAL: &[&str] = &[
+    Collation::Emoji.name(),
+    Collation::Eor.name(),
+    Collation::Traditional.name(),
+];
 
 /// Keywords from the selected locale remain in its spelling only when the
 /// corresponding settings were not overridden. Derive their values from
@@ -131,13 +142,21 @@ pub enum Locale {
     English,
     German,
     Thai,
+    Spanish,
+    French,
+    Italian,
+    Swedish,
+    Turkish,
 }
 
 impl Locale {
     pub const fn collations(self) -> &'static [&'static str] {
         match self {
-            Self::English | Self::Thai => ROOT_COLLATIONS,
-            Self::German => COLLATIONS,
+            Self::English | Self::Thai | Self::French | Self::Italian | Self::Turkish => {
+                ROOT_COLLATIONS
+            }
+            Self::German => PHONEBOOK,
+            Self::Spanish | Self::Swedish => TRADITIONAL,
         }
     }
 }
@@ -146,6 +165,11 @@ choices!(Locale {
     0 English "en";
     1 German "de";
     2 Thai "th";
+    3 Spanish "es";
+    4 French "fr";
+    5 Italian "it";
+    6 Swedish "sv";
+    7 Turkish "tr";
 });
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -184,6 +208,8 @@ impl Usage {
             Self::Locale(Collation::Eor) => 5,
             Self::SortBy(Collation::Phonebook) => 6,
             Self::Locale(Collation::Phonebook) => 7,
+            Self::SortBy(Collation::Traditional) => 8,
+            Self::Locale(Collation::Traditional) => 9,
         }
     }
 
@@ -197,6 +223,8 @@ impl Usage {
             5 => Some(Self::Locale(Collation::Eor)),
             6 => Some(Self::SortBy(Collation::Phonebook)),
             7 => Some(Self::Locale(Collation::Phonebook)),
+            8 => Some(Self::SortBy(Collation::Traditional)),
+            9 => Some(Self::Locale(Collation::Traditional)),
             _ => None,
         }
     }
@@ -207,6 +235,7 @@ pub enum Collation {
     Emoji,
     Eor,
     Phonebook,
+    Traditional,
 }
 
 impl Collation {
@@ -215,12 +244,13 @@ impl Collation {
             Self::Emoji => "emoji",
             Self::Eor => "eor",
             Self::Phonebook => "phonebk",
+            Self::Traditional => "trad",
         }
     }
 
     pub fn parse(units: &[u16]) -> Option<Self> {
         // CanonicalizeUValue lowercases ASCII before matching.
-        for order in [Self::Emoji, Self::Eor, Self::Phonebook] {
+        for order in [Self::Emoji, Self::Eor, Self::Phonebook, Self::Traditional] {
             let lower = units.iter().map(|&unit| {
                 if (0x41..=0x5a).contains(&unit) {
                     unit | 0x20
@@ -233,6 +263,29 @@ impl Collation {
             }
         }
         None
+    }
+}
+
+/// Internal root identifiers shared by the CLDR table builder and reader.
+/// The builder keeps all ordinary trie edges below the smallest root.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Tailoring(u16);
+
+impl Tailoring {
+    pub const ROOT: Self = Self(u16::MAX);
+    pub const SEARCH: Self = Self(u16::MAX - 1);
+    pub const EMOJI: Self = Self(u16::MAX - 2);
+    pub const EOR: Self = Self(u16::MAX - 3);
+    pub const PHONEBOOK: Self = Self(u16::MAX - 4);
+    pub const THAI: Self = Self(u16::MAX - 5);
+    pub const SPANISH: Self = Self(u16::MAX - 6);
+    pub const TRADITIONAL_SPANISH: Self = Self(u16::MAX - 7);
+    pub const SWEDISH: Self = Self(u16::MAX - 8);
+    pub const TRADITIONAL_SWEDISH: Self = Self(u16::MAX - 9);
+    pub const TURKISH: Self = Self(u16::MAX - 10);
+
+    pub const fn root(self) -> u16 {
+        self.0
     }
 }
 

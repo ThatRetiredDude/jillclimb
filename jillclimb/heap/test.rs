@@ -1847,7 +1847,16 @@ fn localized_collator() {
         let start = packet.0.iter().position(|a| *a == Atom::U8(52)).unwrap();
         assert_eq!(packet.0[start + 2], Atom::U8(0x87));
         assert_eq!(packet.0[start + 3], Atom::U8(1));
-        for (offset, token) in [(2, 7), (2, 0xff), (3, 0), (3, 2), (3, 0xff)] {
+        for (offset, token) in [
+            (2, 7),
+            (2, 0x89),
+            (2, 0xff),
+            (3, 0),
+            (3, 2),
+            (3, 3),
+            (3, 6),
+            (3, 0xff),
+        ] {
             let mut data = packet.clone();
             data.0[start + offset] = Atom::U8(token);
             let (mut input, mut staging) =
