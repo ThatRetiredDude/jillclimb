@@ -288,6 +288,82 @@ fn global_attributes() {
     assert!(!b.delete(name).unwrap());
 }
 
+/// Namespace aliases and imports see a single live cell. A write to
+/// an import is immutable even before its target leaves the TDZ.
+#[test]
+fn live_module_bindings() {
+    for limits in [Policy::default(), Policy::permissive()] {
+        for kind in [BindingKind::Mutable, BindingKind::Immutable] {
+            let mut budget = Budget::new(&limits);
+            let mut env = Environments::new();
+            run(env.reserve(&READY, &mut budget, 6)).unwrap();
+            let module = env.nest_module(&READY, &mut budget).unwrap();
+            let caller = env.nest_module(&READY, &mut budget).unwrap();
+            let mut heap = Heap::new();
+            run(heap.reserve(&READY, &mut budget, 4, 12)).unwrap();
+            let name = heap.intern_str(&READY, &mut budget, "cell").unwrap();
+            let target = env.create(&READY, &mut budget, module, name, kind).unwrap();
+            let alias = env
+                .create(
+                    &READY,
+                    &mut budget,
+                    caller,
+                    name,
+                    BindingKind::Import(target),
+                )
+                .unwrap();
+            let mut batch = heap.batch();
+            let cell = batch
+                .create_export(
+                    &READY,
+                    &mut budget,
+                    target.index(),
+                    env.get(target).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                env.link_export(&READY, &mut budget, alias, cell),
+                Err(Fault::InvalidState)
+            );
+            env.link_export(&READY, &mut budget, target, cell).unwrap();
+            batch.commit();
+            assert_eq!(env.export(target).unwrap(), Some(cell));
+            assert_eq!(env.export(alias).unwrap(), None);
+            let mut b = Bindings {
+                host: &READY,
+                budget: &mut budget,
+                heap: &mut heap,
+                env: &mut env,
+                scope: caller,
+            };
+            let immutable = Access::Error(ErrorKind::Type);
+            let uninitialized = Access::Error(ErrorKind::Reference);
+            assert_eq!(b.load(name, true).unwrap(), uninitialized);
+            assert_eq!(run(b.store(name, Value::Null, true)).unwrap(), immutable);
+            assert_eq!(b.initialize(name, Value::Null), Err(Fault::InvalidState));
+            b.scope = module;
+            assert_eq!(
+                run(b.store(name, Value::Null, true)).unwrap(),
+                uninitialized
+            );
+            b.initialize(name, Value::Undefined).unwrap();
+            assert_eq!(b.initialize(name, Value::Null), Err(Fault::InvalidState));
+            let write = run(b.store(name, Value::Number(9.0), true)).unwrap();
+            let current = if kind == BindingKind::Mutable {
+                assert_eq!(write, Access::Value(Value::Number(9.0)));
+                Value::Number(9.0)
+            } else {
+                assert_eq!(write, immutable);
+                Value::Undefined
+            };
+            b.scope = caller;
+            assert_eq!(b.load(name, false).unwrap(), Access::Value(current));
+            assert_eq!(b.heap.export(cell).unwrap(), Some(current));
+            assert_eq!(run(b.store(name, Value::Null, false)).unwrap(), immutable);
+        }
+    }
+}
+
 /// One class evaluation creates fresh private identities. A redeclaration
 /// rolls back the whole group without shadowing an enclosing identity.
 #[test]

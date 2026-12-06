@@ -8,7 +8,7 @@ use core::num::NonZeroU32;
 
 use policy::{Budget, Fault, Host, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, ParameterId, PrivateId, StringId, Value};
+use value::{ExportId, ObjectId, ParameterId, PrivateId, StringId, Value};
 
 /// Buffers must be exclusive and both views must expose the same storage.
 pub trait EnvironmentHost: Host {
@@ -547,7 +547,7 @@ impl<H: EnvironmentHost> Environments<H> {
             budget.charge(host, Resource::Fuel, 2)?;
             if let Record::Binding(b) = slot.0
                 && b.owner == scope
-                && b.parameter.is_some()
+                && b.shared.is_some()
             {
                 return Err(Fault::InvalidState);
             }
@@ -564,7 +564,7 @@ impl<H: EnvironmentHost> Environments<H> {
                         return Err(Fault::InvalidState);
                     }
                     parameters = parameters.checked_add(1).ok_or(Fault::Overflow)?;
-                    b.parameter = Some(id);
+                    b.shared = Some(Shared::Parameter(id));
                 }
             }
             budget.check(host)
@@ -572,12 +572,12 @@ impl<H: EnvironmentHost> Environments<H> {
         for slot in slots {
             if let Record::Binding(b) = &mut slot.0
                 && b.owner == scope
-                && b.parameter.is_some()
+                && b.shared.is_some()
             {
                 if result.is_ok() {
                     b.value = None;
                 } else {
-                    b.parameter = None;
+                    b.shared = None;
                 }
             }
         }
@@ -594,7 +594,52 @@ impl<H: EnvironmentHost> Environments<H> {
 
     /// Mapped bindings read and write the heap's live parameter cell.
     pub fn parameter(&self, id: BindingId) -> Result<Option<ParameterId>, Fault<H::Error>> {
-        Ok(self.binding(id)?.parameter)
+        Ok(match self.binding(id)?.shared {
+            Some(Shared::Parameter(parameter)) => Some(parameter),
+            Some(Shared::Export(_)) | None => None,
+        })
+    }
+
+    pub fn binding_kind(&self, id: BindingId) -> Result<BindingKind, Fault<H::Error>> {
+        Ok(self.binding(id)?.kind)
+    }
+
+    /// Only a direct module binding can own a live namespace cell.
+    pub fn export(&self, id: BindingId) -> Result<Option<ExportId>, Fault<H::Error>> {
+        Ok(match self.binding(id)?.shared {
+            Some(Shared::Export(export)) => Some(export),
+            Some(Shared::Parameter(_)) | None => None,
+        })
+    }
+
+    /// The caller stages a heap cell with this binding's current value,
+    /// then commits that batch immediately after this check succeeds.
+    pub fn link_export(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: BindingId,
+        export: ExportId,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let owner = self.binding(id)?.owner;
+        if !matches!(
+            self.scope(owner)?.kind,
+            ScopeKind::Function(FunctionBinding { callee: None, .. })
+        ) {
+            return Err(Fault::InvalidState);
+        }
+        let binding = self.binding_mut(id)?;
+        budget.check(host)?;
+        if binding.owner != owner
+            || binding.shared.is_some()
+            || !matches!(binding.kind, BindingKind::Mutable | BindingKind::Immutable)
+        {
+            return Err(Fault::InvalidState);
+        }
+        binding.shared = Some(Shared::Export(export));
+        binding.value = None;
+        Ok(())
     }
 
     pub fn initialize(
@@ -607,7 +652,7 @@ impl<H: EnvironmentHost> Environments<H> {
         let binding = self.binding_mut(id)?;
         budget.check(host)?;
         if binding.value.is_some()
-            || binding.parameter.is_some()
+            || binding.shared.is_some()
             || matches!(binding.kind, BindingKind::Import(_) | BindingKind::EvalVar)
         {
             return Err(Fault::InvalidState);
@@ -623,7 +668,7 @@ impl<H: EnvironmentHost> Environments<H> {
         if let BindingKind::Import(target) = binding.kind {
             binding = self.binding(target)?;
         }
-        if binding.parameter.is_some() || binding.deleted() {
+        if binding.shared.is_some() || binding.deleted() {
             return Err(Fault::InvalidState);
         }
         Ok(binding.value)
@@ -639,7 +684,7 @@ impl<H: EnvironmentHost> Environments<H> {
     ) -> Result<Assignment, Fault<H::Error>> {
         let binding = self.binding_mut(id)?;
         budget.check(host)?;
-        if binding.parameter.is_some() || binding.deleted() {
+        if binding.shared.is_some() || binding.deleted() {
             return Err(Fault::InvalidState);
         }
         // The indirect binding itself is initialized even when its target
@@ -756,7 +801,11 @@ impl<H: EnvironmentHost> Environments<H> {
                     out.u32(name.index())?;
                 }
                 Record::Binding(binding) => {
-                    if let Some(parameter) = binding.parameter {
+                    // TODO(anp) Encode exports when both stores verify ownership.
+                    if matches!(binding.shared, Some(Shared::Export(_))) {
+                        return Err(Fault::Unsupported.into());
+                    }
+                    if let Some(Shared::Parameter(parameter)) = binding.shared {
                         out.u8(6)?;
                         out.u32(binding.owner.index())?;
                         out.u32(binding.name.index())?;
@@ -946,7 +995,8 @@ impl<H: EnvironmentHost> Environments<H> {
                     let prior = env.slots.as_ref().ok_or(Fault::Capacity)?.as_ref();
                     for slot in prior.get(..env.len).ok_or(Fault::Capacity)? {
                         input.work(1)?;
-                        if matches!(slot.0, Record::Binding(b) if b.parameter == Some(id)) {
+                        if matches!(slot.0, Record::Binding(b) if b.shared == Some(Shared::Parameter(id)))
+                        {
                             return Err(SnapshotError::Invalid);
                         }
                     }
@@ -977,8 +1027,8 @@ impl<H: EnvironmentHost> Environments<H> {
                 }
                 Err(e) => return Err(e),
                 Ok(Some(id)) => {
-                    if parameter.is_some() {
-                        batch.env.binding_mut(id)?.parameter = parameter;
+                    if let Some(parameter) = parameter {
+                        batch.env.binding_mut(id)?.shared = Some(Shared::Parameter(parameter));
                     }
                     batch.commit(host, &mut guard)?;
                 }
@@ -1156,7 +1206,7 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         let mut chain = self.chain(kind);
         let (index, len) = self.env.stage(Record::Binding(Binding {
             owner: chain.scope,
-            parameter: None,
+            shared: None,
             previous: chain.head,
             name,
             kind,
@@ -1443,7 +1493,7 @@ impl ScopeKind {
 #[derive(Clone, Copy)]
 struct Binding {
     owner: EnvironmentId,
-    parameter: Option<ParameterId>,
+    shared: Option<Shared>,
     previous: Option<BindingId>,
     name: StringId,
     kind: BindingKind,
@@ -1454,6 +1504,12 @@ impl Binding {
     fn deleted(&self) -> bool {
         self.kind == BindingKind::EvalVar && self.value.is_none()
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Shared {
+    Parameter(ParameterId),
+    Export(ExportId),
 }
 
 #[derive(Clone, Copy)]

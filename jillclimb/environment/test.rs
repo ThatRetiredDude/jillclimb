@@ -1193,6 +1193,60 @@ fn reject_impossible_module_scope() {
     }
 }
 
+/// Failed promotion retains the original local value. Successful
+/// promotion revokes all local writes and cannot run twice.
+#[test]
+fn link_module_export() {
+    let cell = value::ExportId::new(100).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 5)).unwrap();
+        let module = env.nest_module(&host, &mut budget).unwrap();
+        let inner = env.nest_checked(&host, &mut budget, module).unwrap();
+        for scope in [GLOBAL, inner] {
+            let id = env
+                .create(&host, &mut budget, scope, X, BindingKind::Mutable)
+                .unwrap();
+            assert_eq!(
+                env.link_export(&host, &mut budget, id, cell),
+                Err(Fault::InvalidState)
+            );
+        }
+        let id = env
+            .create(&host, &mut budget, module, X, BindingKind::Mutable)
+            .unwrap();
+        env.initialize(&host, &mut budget, id, Value::Null).unwrap();
+        let mut stopped = Budget::new(&policy);
+        host.views.set(Some(1));
+        assert_eq!(
+            env.link_export(&host, &mut stopped, id, cell),
+            Err(Fault::Cancelled)
+        );
+        host.views.set(None);
+        assert_eq!(stopped.check(&host), Err(Fault::Cancelled));
+        assert_eq!(env.export(id), Ok(None));
+        assert_eq!(env.get(id), Ok(Some(Value::Null)));
+        env.link_export(&host, &mut budget, id, cell).unwrap();
+        assert_eq!(env.get(id), Err(Fault::InvalidState));
+        assert_eq!(
+            env.initialize(&host, &mut budget, id, Value::Undefined),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            env.set(&host, &mut budget, id, Value::Undefined, true),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            env.link_export(&host, &mut budget, id, cell),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(env.parameter(id), Ok(None));
+        assert_eq!(env.export(id), Ok(Some(cell)));
+    }
+}
+
 /// Only a fresh, unexposed lexical scope can be rolled back. Retry
 /// reuses its slot while retaining the capacity and its live charge.
 #[test]

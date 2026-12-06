@@ -13,7 +13,7 @@ use environment::{
 use heap::{Heap, HeapHost};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
-use value::{ObjectId, PrivateId, PropertyKey, StringId, Value};
+use value::{ExportId, ObjectId, PrivateId, PropertyKey, StringId, Value};
 
 pub struct Bindings<'a, H: HeapHost + EnvironmentHost> {
     pub host: &'a H,
@@ -220,6 +220,12 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
             .env
             .own(self.host, self.budget, self.scope, name)?
             .ok_or(Fault::InvalidState)?;
+        if let Some(export) = self.export(id)? {
+            if self.heap.export(export)?.is_some() {
+                return Err(Fault::InvalidState);
+            }
+            return self.heap.set_export(self.host, self.budget, export, value);
+        }
         self.env.initialize(self.host, self.budget, id, value)
     }
 
@@ -399,10 +405,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                 return Ok(Access::Error(ErrorKind::Reference));
             }
             Location::Binding(binding) => {
-                if let Some(parameter) = self.env.parameter(binding)? {
-                    return Ok(Access::Value(self.heap.parameter(parameter)?));
-                }
-                return Ok(match self.env.get(binding)? {
+                return Ok(match self.read_binding(binding)? {
                     Some(value) => Access::Value(value),
                     None => Access::Error(ErrorKind::Reference),
                 });
@@ -418,6 +421,57 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                 None => Access::Value(Value::Undefined),
             },
         )
+    }
+
+    fn export(&self, binding: BindingId) -> Result<Option<ExportId>, Fault<H::Error>> {
+        let cell = self.env.export(binding)?;
+        if let Some(id) = cell
+            && self.heap.export_owner(id)? != binding.index()
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(cell)
+    }
+
+    fn read_binding(&self, binding: BindingId) -> Result<Option<Value>, Fault<H::Error>> {
+        if let Some(id) = self.env.parameter(binding)? {
+            return Ok(Some(self.heap.parameter(id)?));
+        }
+        let direct = if let BindingKind::Import(target) = self.env.binding_kind(binding)? {
+            target
+        } else {
+            binding
+        };
+        if let Some(id) = self.export(direct)? {
+            self.heap.export(id)
+        } else {
+            self.env.get(direct)
+        }
+    }
+
+    fn write_binding(
+        &mut self,
+        binding: BindingId,
+        value: Value,
+        strict: bool,
+    ) -> Result<Assignment, Fault<H::Error>> {
+        if let Some(id) = self.env.parameter(binding)? {
+            self.heap.set_parameter(self.host, self.budget, id, value)?;
+            return Ok(Assignment::Done);
+        }
+        // Imports are immutable even while their target is uninitialized.
+        // Only the direct binding can authorize a write to the live cell.
+        if let Some(id) = self.export(binding)? {
+            if self.heap.export(id)?.is_none() {
+                return Ok(Assignment::Uninitialized);
+            }
+            if self.env.binding_kind(binding)? != BindingKind::Mutable {
+                return Ok(Assignment::Immutable);
+            }
+            self.heap.set_export(self.host, self.budget, id, value)?;
+            return Ok(Assignment::Done);
+        }
+        self.env.set(self.host, self.budget, binding, value, strict)
     }
 
     pub async fn store(
@@ -459,21 +513,11 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                 return Ok(Access::Value(value));
             }
             Location::Binding(binding) => {
-                if let Some(parameter) = self.env.parameter(binding)? {
-                    self.heap
-                        .set_parameter(self.host, self.budget, parameter, value)?;
-                    return Ok(Access::Value(value));
-                }
-                return Ok(
-                    match self
-                        .env
-                        .set(self.host, self.budget, binding, value, strict)?
-                    {
-                        Assignment::Done => Access::Value(value),
-                        Assignment::Uninitialized => Access::Error(ErrorKind::Reference),
-                        Assignment::Immutable => Access::Error(ErrorKind::Type),
-                    },
-                );
+                return Ok(match self.write_binding(binding, value, strict)? {
+                    Assignment::Done => Access::Value(value),
+                    Assignment::Uninitialized => Access::Error(ErrorKind::Reference),
+                    Assignment::Immutable => Access::Error(ErrorKind::Type),
+                });
             }
             Location::Object(receiver) => receiver,
         };
