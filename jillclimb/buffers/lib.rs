@@ -15,6 +15,11 @@ use typed_array::{Buffer, Transfer};
 /// Storage for one agent. Neither service can provide externally shared
 /// mutable memory. Slots own independent, stable, initialized byte blocks.
 pub trait BufferHost: Host {
+    /// Largest contiguous data block this host can represent, in bytes.
+    /// Supply a smaller value only for a permanent addressing constraint.
+    /// Optional quotas belong to the policy. Allocation can still fail.
+    const ADDRESSABLE_BYTES: usize = usize::MAX;
+
     type BufferBytes: AsRef<[u8]> + AsMut<[u8]>;
     type BufferSlots: AsRef<[BufferSlot<Self::BufferBytes>]>
         + AsMut<[BufferSlot<Self::BufferBytes>]>;
@@ -42,6 +47,12 @@ impl<H: BufferHost> Buffers<H> {
         }
     }
 
+    /// A growable block must be addressable up to its declared maximum.
+    /// Detached buffers keep historical view bounds but own no data block.
+    pub const fn addressable(shape: Buffer) -> bool {
+        shape.max_byte_length() <= H::ADDRESSABLE_BYTES
+    }
+
     /// Stage a new identity and a zeroed block, charging peak usage across
     /// both host requests. Dropping the result aborts the creation.
     pub async fn prepare<'a>(
@@ -50,6 +61,10 @@ impl<H: BufferHost> Buffers<H> {
         budget: &'a mut Budget,
         shape: Buffer,
     ) -> Result<Prepared<'a, H>, Fault<H::Error>> {
+        if !Self::addressable(shape) {
+            budget.check(host)?;
+            return Err(Fault::Overflow);
+        }
         let id = BufferId(u32::try_from(self.count).map_err(|_| Fault::Overflow)?);
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
         let growth = if self.count == self.slots.capacity() {
@@ -227,6 +242,10 @@ impl<H: BufferHost> Buffers<H> {
         Self::initialize_slots(host, &mut memory, &mut slots)?;
         for index in 0..count {
             let shape = Buffer::read_snapshot(input)?;
+            if !Self::addressable(shape) {
+                memory.check(host)?;
+                return Err(Fault::Overflow.into());
+            }
             headers = headers
                 .checked_sub(Buffer::MIN_SNAPSHOT_BYTES)
                 .ok_or(Fault::Overflow)?;

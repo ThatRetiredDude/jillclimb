@@ -47,6 +47,17 @@ host_test(
 )
 
 host_test(
+    name = "addressability_test",
+    size = "small",
+    src = "addressability.rs",
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
+        "//jillclimb",
+    ],
+)
+
+host_test(
     name = "immutable_test",
     size = "small",
     src = "immutable.rs",

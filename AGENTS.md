@@ -63,6 +63,13 @@
   buffers during replacement. Keep guards until storage is dropped, or
   transfer the charge with `keep` and release it when storage is freed.
   Never replace a budget through a guard.
+- Reserve `BufferHost::ADDRESSABLE_BYTES` for a permanent representation
+  bound on one contiguous byte block. It defaults to `usize::MAX`. Check
+  the requested maximum after constructor prototype lookup and recheck
+  live blocks against the destination host when restoring. Impossible
+  lengths raise a guest `RangeError` at construction and a terminal
+  `Fault::Overflow` on restore. Use `Resource::MemoryBytes` for quotas.
+  Exhaustion and fallible storage errors remain terminal.
 - Add each new runtime storage purpose to the test host inventory and
   exercise it through the public API in `//jillclimb/policy/integration:storage`.
   Each observed request, including growth, must support interruption and safe

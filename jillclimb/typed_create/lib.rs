@@ -8,7 +8,7 @@ use access::Get;
 use bigint_store::{BigIntHost, BigInts};
 use binary::{ElementType, Numeric};
 use buffer_builtin::{Backing, Failure, Inputs};
-use buffers::BufferHost;
+use buffers::{BufferHost, Buffers};
 use call::{Call, ErrorKind};
 use heap::{HeapHost, ObjectKind, index_units};
 use intrinsic::{ArrayMethod, Builtin, Intrinsic, Role, TypedArrayMethod, WellKnownSymbol};
@@ -131,6 +131,10 @@ impl Creation<'_> {
         };
         let bytes = length.checked_mul(element.size()).ok_or(Fault::Overflow)?;
         let shape = Buffer::new(bytes, None)?;
+        if !Buffers::<H>::addressable(shape) {
+            state.budget.check(host)?;
+            return Err(Failure::Guest(ErrorKind::Range));
+        }
         let view = TypedArray::new(element, shape, 0, Some(length))?;
         let base = state.heap.intrinsic(Intrinsic::ArrayBufferPrototype)?;
         let pending = pin!(state.buffers.prepare(host, state.budget, shape)).await?;
