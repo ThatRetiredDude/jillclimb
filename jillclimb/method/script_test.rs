@@ -88,3 +88,88 @@ fn computed_names() {
     ",
     );
 }
+
+/// Every computed key is evaluated once before any initializer. Static
+/// fields and blocks then run in source order and can call later methods.
+#[test]
+fn static_order() {
+    expect(
+        "
+        let n=0;
+        class C {
+            static [++n] = ++n;
+            static { n += this[1] }
+            static [++n] = this.later();
+            [++n]() {}
+            static later() { return n }
+        }
+        n === 8 && C[1] === 4 && C[2] === 8 && C.prototype[3].name === '3'
+    ",
+    );
+    expect(
+        "
+        let k=Symbol();
+        class C { static [k] = 9; static value; static seen = this.value === undefined }
+        C[k] === 9 && C.seen
+    ",
+    );
+}
+
+/// Static initializers see the inner class binding, their own receiver
+/// and an undefined new.target. Variables in separate blocks stay isolated.
+#[test]
+fn static_scope() {
+    expect(
+        "
+        class C {
+            static f = () => this === C && new.target === undefined;
+            static anonymous = class {};
+            static { var block = 3; this.get = () => block }
+            static { var block = 7; this.next = () => block }
+        }
+        let Original = C; C = null;
+        Original.f() && Original.f.name === 'f' && Original.anonymous.name === 'anonymous' &&
+        Original.get() === 3 && Original.next() === 7 && typeof block === 'undefined'
+    ",
+    );
+}
+
+/// An abrupt key skips all initializers. An abrupt block skips later
+/// initializers without suppressing earlier key effects.
+#[test]
+fn static_abrupt() {
+    expect(
+        "
+        let n=0;
+        try {
+            class C {
+                static a = ++n;
+                static [C] = ++n;
+            }
+        } catch(e) { if (e.name === 'ReferenceError') n += 10 }
+        n === 10
+    ",
+    );
+    expect(
+        "
+        let n=0;
+        try {
+            class C {
+                static [++n] = ++n;
+                static { throw n }
+                static [++n] = ++n;
+            }
+        } catch(e) { n += e }
+        n === 6
+    ",
+    );
+    expect(
+        "
+        let n = 0;
+        try {
+            class C { static ['prototype'] = ++n; static [++n] = ++n }
+        } catch(e) { if(e.name === 'TypeError') n += 10 }
+        n === 12
+    ",
+    );
+}
