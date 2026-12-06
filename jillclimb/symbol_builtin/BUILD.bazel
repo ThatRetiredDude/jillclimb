@@ -1,5 +1,15 @@
 load("//build:rust.bzl", "host_test", "interpreter_library")
 
+host_test(
+    name = "embedding_test",
+    size = "small",
+    src = "embedding_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
+
 interpreter_library(
     name = "symbol_builtin",
     src = "lib.rs",
