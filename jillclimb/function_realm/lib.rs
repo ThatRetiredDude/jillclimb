@@ -19,14 +19,49 @@ pub fn get<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
-    mut target: ObjectId,
-    mut check: RealmCheck,
+    target: ObjectId,
+    check: RealmCheck,
 ) -> Result<Option<RealmId>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    walk(heap, target, check, || {
+        budget.charge(host, Resource::Fuel, 1)
+    })
+}
+
+/// Enqueue and restore use the same callback selection with different
+/// work meters. Revocation erases the target's identity, so only the
+/// caller at enqueue time can choose the fallback realm.
+pub fn job<H, E>(
+    heap: &Heap<H>,
+    source: ObjectId,
+    handler: Option<ObjectId>,
+    mut work: impl FnMut() -> Result<(), E>,
+) -> Result<Option<RealmId>, E>
+where
+    H: HeapHost,
+    E: From<Fault<H::Error>>,
+{
+    let Some(handler) = handler else {
+        work()?;
+        return Ok(Some(heap.realm_of(source)?));
+    };
+    walk(heap, handler, RealmCheck::Always, work)
+}
+
+fn walk<H, E>(
+    heap: &Heap<H>,
+    mut target: ObjectId,
+    mut check: RealmCheck,
+    mut work: impl FnMut() -> Result<(), E>,
+) -> Result<Option<RealmId>, E>
+where
+    H: HeapHost,
+    E: From<Fault<H::Error>>,
+{
     loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        work()?;
         let kind = heap.kind(target)?;
         let next = if let ObjectKind::BoundFunction { target, .. } = kind {
             target
@@ -44,7 +79,7 @@ where
         };
         // Neither binding nor proxy creation can refer to a later object.
         if next.index() >= target.index() {
-            return Err(Fault::InvalidState);
+            return Err(Fault::InvalidState.into());
         }
         target = next;
     }

@@ -937,9 +937,12 @@ impl<H: JobHost> Restore<'_, H> {
         &mut self,
         source: &mut Promise,
         reactions: Reactions,
-        ready: bool,
+        realm: Option<RealmId>,
     ) -> Result<(), SnapshotError<H::Error, C>> {
-        if !source.handled || self.jobs.free.is_none() || source.result().is_some() != ready {
+        if !source.handled
+            || self.jobs.free.is_none()
+            || source.result().is_some() != realm.is_some()
+        {
             return Err(SnapshotError::Invalid);
         }
         let job = Job::Reaction {
@@ -955,7 +958,7 @@ impl<H: JobHost> Restore<'_, H> {
             self.budget,
             Payload::Job(Queued {
                 job,
-                realm: RealmId::PRIMARY,
+                realm: realm.unwrap_or(RealmId::PRIMARY),
             }),
             list,
         )?;
@@ -966,7 +969,7 @@ impl<H: JobHost> Restore<'_, H> {
         &mut self,
         source: &mut Promise,
         thenable: ObjectId,
-        then: ObjectId,
+        then: Callback,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         let State::Pending { phase, .. } = &mut source.state else {
             return Err(SnapshotError::Invalid);
@@ -982,9 +985,9 @@ impl<H: JobHost> Restore<'_, H> {
                 job: Job::Thenable {
                     resolver: source.pair,
                     thenable,
-                    then,
+                    then: then.function,
                 },
-                realm: RealmId::PRIMARY,
+                realm: then.realm,
             }),
             None,
         )?;

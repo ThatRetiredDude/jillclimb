@@ -6,12 +6,17 @@
 
 use heap::{Heap, HeapHost, ObjectKind};
 use jobs::{
-    Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Restore, Settlement,
+    Callback, Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Restore,
+    Settlement,
 };
-use policy::{Budget, Fault, Host};
+use policy::{Budget, Host};
 use promise_elements::{Element, Kind, Link};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{BigIntId, ObjectId, RealmId, Value};
+
+/// Precedes a ready job tag only for a non-primary realm. Dormant
+/// reactions have no captured realm until the promise settles.
+const REALM_PREFIX: u8 = 255;
 
 /// A group owns each link exclusively. A strictly decreasing traversal
 /// cannot visit a link twice. Equal totals exclude disconnected records
@@ -107,10 +112,9 @@ where
     let mut ready = jobs.ready_jobs();
     out.u32(ready.count())?;
     while let Some(queued) = ready.next(jobs)? {
-        // TODO(anp) Encode and verify the captured realm when snapshots
-        // admit more than the primary global and its intrinsic table.
         if queued.realm != RealmId::PRIMARY {
-            return Err(Fault::Unsupported.into());
+            out.u8(REALM_PREFIX)?;
+            out.u32(queued.realm.index())?;
         }
         match queued.job {
             Job::Reaction { promise, reactions } => {
@@ -195,7 +199,7 @@ where
                         .ok_or(SnapshotError::Invalid)?;
                     input.require_remaining(min_bytes)?;
                     for _ in 0..count {
-                        jobs.reaction(&mut promise, read_reactions(input, heap)?, false)?;
+                        jobs.reaction(&mut promise, read_reactions(input, heap)?, None)?;
                     }
                     heap.set_kind(id, ObjectKind::Promise(promise))?;
                 }
@@ -285,22 +289,61 @@ where
     H: HeapHost + JobHost,
     R: Reader,
 {
-    let tag = input.u8()?;
+    let mut tag = input.u8()?;
+    let realm = if tag == REALM_PREFIX {
+        let realm = RealmId::new(input.u32()?);
+        if realm == RealmId::PRIMARY {
+            return Err(SnapshotError::Invalid);
+        }
+        heap.global_scope(realm).map_err(SnapshotError::link)?;
+        tag = input.u8()?;
+        realm
+    } else {
+        RealmId::PRIMARY
+    };
     let id = ObjectId::new(input.u32()?);
     let mut promise = source(heap, id)?;
     match tag {
-        0 => jobs.reaction(&mut promise, read_reactions(input, heap)?, true),
+        0 => {
+            let result = promise.result().ok_or(SnapshotError::Invalid)?;
+            let reactions = read_reactions(input, heap)?;
+            let (handler, _) = reactions.selected(result);
+            check_capture(input, heap, realm, id, handler)?;
+            jobs.reaction(&mut promise, reactions, Some(realm))
+        }
         1 => {
             let thenable = ObjectId::new(input.u32()?);
             heap.check_value(Value::Object(thenable))
                 .map_err(SnapshotError::link)?;
-            let then = read_callable(input, heap)?;
+            let function = read_callable(input, heap)?;
+            check_capture(input, heap, realm, id, Some(function))?;
+            let then = Callback { function, realm };
             jobs.thenable(&mut promise, thenable, then)?;
             heap.set_kind(id, ObjectKind::Promise(promise))?;
             Ok(())
         }
         _ => Err(SnapshotError::Invalid),
     }
+}
+
+/// A live chain has one possible realm. Revocation can erase its target
+/// before or after enqueueing, so only the realm link remains verifiable.
+fn check_capture<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    heap: &Heap<H>,
+    captured: RealmId,
+    source: ObjectId,
+    handler: Option<ObjectId>,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost,
+    R: Reader,
+{
+    let expected = function_realm::job(heap, source, handler, || input.work(1))?;
+    if expected.is_some_and(|realm| realm != captured) {
+        return Err(SnapshotError::Invalid);
+    }
+    Ok(())
 }
 
 fn read_reactions<H, R>(

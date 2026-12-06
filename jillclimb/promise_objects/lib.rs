@@ -258,17 +258,9 @@ pub fn job_realm<H>(
 where
     H: HeapHost,
 {
-    let Some(handler) = handler else {
-        budget.charge(host, Resource::Fuel, 1)?;
-        return heap.realm_of(source);
-    };
-    let realm = function_realm::get(
-        host,
-        budget,
-        heap,
-        handler,
-        function_realm::RealmCheck::Always,
-    )?;
+    let realm = function_realm::job(heap, source, handler, || {
+        budget.charge(host, Resource::Fuel, 1)
+    })?;
     Ok(realm.unwrap_or_else(|| heap.realm()))
 }
 
