@@ -123,6 +123,7 @@ fn forwarded_construction() {
     )
     .unwrap();
     for source in [
+        "Reflect.construct(null, list)",
         "Reflect.construct(arrow, list)",
         "Reflect.construct(C, list, arrow)",
         "Reflect.construct(C, list, undefined)",

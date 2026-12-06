@@ -141,6 +141,13 @@ fn descriptor_observation_order() {
 fn key_list_effects() {
     check(
         &[
+            "let target = Object.freeze({ x: 1 });
+             let r = Proxy.revocable(target, {
+                 get ownKeys() { r.revoke(); return () => ['x'] }
+             });
+             let keys = Reflect.ownKeys(r.proxy);
+             try { Reflect.ownKeys(r.proxy); false }
+             catch (e) { e instanceof TypeError && keys.length === 1 && keys[0] === 'x' }",
             "let sentinel = {}, caught;
          let p = new Proxy({}, {ownKeys() {
              return {length:3, 0:'a', 1:'a', get 2() {throw sentinel}}
