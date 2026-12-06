@@ -4,16 +4,27 @@
 
 use core::pin::pin;
 
-use call::{BuiltinStep, Call};
+use call::{BuiltinStep, Call, CallStep};
 use heap::{Heap, HeapHost};
 use intrinsic::RegExpMethod;
 use policy::{Budget, Fault, Resource};
+use value::Value;
 
 pub use regexp_exec::{MatchFrame, MatchHost};
 pub use regexp_instance::create;
 
-/// Pin each child in the parent future. In debug builds, awaiting each
-/// handler by value can reserve native stack for all branches at once.
+/// The VM retains the selected continuation on its guest frame stack.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Next);
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    Instance(regexp_instance::Resume),
+    Exec(regexp_exec::Resume),
+    Get(regexp_get::Resume),
+}
+
+/// Single-step entry point for direct callers without a guest call stack.
 pub async fn dispatch<H>(
     host: &H,
     budget: &mut Budget,
@@ -24,28 +35,62 @@ pub async fn dispatch<H>(
 where
     H: HeapHost + MatchHost,
 {
+    regexp_get::immediate(pin!(begin(host, budget, heap, method, call)).await?)
+}
+
+/// The VM routes symbol protocols that need a variable number of private
+/// registers through its work handler. Direct callers can run inert protocols.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: RegExpMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
     budget.charge(host, Resource::Fuel, 1)?;
-    match method {
-        RegExpMethod::Constructor => {
-            pin!(regexp_instance::constructor(host, budget, heap, call)).await
+    let mut output = Err(Fault::InvalidState);
+    let done = match method {
+        RegExpMethod::Constructor | RegExpMethod::Compile => {
+            pin!(call::wrap(
+                pin!(regexp_instance::begin(host, budget, heap, method, call)),
+                |state| Resume(Next::Instance(state)),
+                &mut output
+            ))
+            .await;
+            return output;
         }
-        RegExpMethod::Compile => pin!(regexp_instance::compile(host, budget, heap, call)).await,
         RegExpMethod::Exec | RegExpMethod::Test => {
-            pin!(regexp_exec::call(host, budget, heap, method, call)).await
+            pin!(call::wrap(
+                pin!(regexp_exec::method(host, budget, heap, method, call)),
+                |state| Resume(Next::Exec(state)),
+                &mut output
+            ))
+            .await;
+            return output;
+        }
+        RegExpMethod::Flags | RegExpMethod::ToString => {
+            pin!(call::wrap(
+                pin!(regexp_get::begin(host, budget, heap, method, call.receiver)),
+                |state| Resume(Next::Get(state)),
+                &mut output
+            ))
+            .await;
+            return output;
         }
         RegExpMethod::Match
         | RegExpMethod::Search
         | RegExpMethod::MatchAll
-        | RegExpMethod::Next => pin!(regexp_symbols::call(host, budget, heap, method, call)).await,
-        RegExpMethod::Replace => pin!(regexp_replace::call(host, budget, heap, call)).await,
-        RegExpMethod::Split => pin!(regexp_split::call(host, budget, heap, call)).await,
-        RegExpMethod::Escape => pin!(regexp_get::escape(host, budget, heap, call.arg(0))).await,
-        RegExpMethod::Species => Ok(BuiltinStep::Return(call.receiver)),
-        RegExpMethod::Source => pin!(regexp_get::source(host, budget, heap, call.receiver)).await,
-        RegExpMethod::Flags => pin!(regexp_get::flags(host, budget, heap, call.receiver)).await,
-        RegExpMethod::ToString => {
-            pin!(regexp_get::to_string(host, budget, heap, call.receiver)).await
+        | RegExpMethod::Next => {
+            pin!(regexp_symbols::call(host, budget, heap, method, call)).await?
         }
+        RegExpMethod::Replace => pin!(regexp_replace::call(host, budget, heap, call)).await?,
+        RegExpMethod::Split => pin!(regexp_split::call(host, budget, heap, call)).await?,
+        RegExpMethod::Escape => pin!(regexp_get::escape(host, budget, heap, call.arg(0))).await?,
+        RegExpMethod::Species => BuiltinStep::Return(call.receiver),
+        RegExpMethod::Source => pin!(regexp_get::source(host, budget, heap, call.receiver)).await?,
         RegExpMethod::HasIndices
         | RegExpMethod::Global
         | RegExpMethod::IgnoreCase
@@ -53,6 +98,47 @@ where
         | RegExpMethod::DotAll
         | RegExpMethod::Unicode
         | RegExpMethod::UnicodeSets
-        | RegExpMethod::Sticky => regexp_get::has_flag(heap, call.receiver, method),
+        | RegExpMethod::Sticky => regexp_get::has_flag(heap, call.receiver, method)?,
+    };
+    Ok(CallStep::Complete(done))
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
+    let mut output = Err(Fault::InvalidState);
+    match resume.0 {
+        Next::Instance(state) => {
+            pin!(call::wrap(
+                pin!(regexp_instance::resume(host, budget, heap, state, result)),
+                |state| Resume(Next::Instance(state)),
+                &mut output
+            ))
+            .await
+        }
+        Next::Exec(state) => {
+            pin!(call::wrap(
+                pin!(regexp_exec::resume(host, budget, heap, state, result)),
+                |state| Resume(Next::Exec(state)),
+                &mut output
+            ))
+            .await
+        }
+        Next::Get(state) => {
+            pin!(call::wrap(
+                pin!(regexp_get::resume(host, budget, heap, state, result)),
+                |state| Resume(Next::Get(state)),
+                &mut output
+            ))
+            .await
+        }
     }
+    output
 }
