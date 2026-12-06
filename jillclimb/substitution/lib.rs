@@ -7,6 +7,7 @@ use core::ops::Range;
 
 /// Tracks positions without borrowing heap storage while the caller looks up
 /// named captures. Each match starts a fresh scan of the replacement template.
+#[derive(Clone, Copy, Debug)]
 pub struct Template {
     at: usize,
     captures: usize,

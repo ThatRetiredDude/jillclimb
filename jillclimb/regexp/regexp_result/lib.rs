@@ -86,6 +86,53 @@ impl<'p, 'w> Captures<'p, 'w> {
         &self.whole
     }
 
+    /// Includes the whole match, every capture, the position and input,
+    /// and a final groups object only for named captures.
+    pub fn argument_count(&self) -> Option<usize> {
+        let count = usize::try_from(self.layout.length).ok()?;
+        count.checked_add(if self.layout.named { 3 } else { 2 })
+    }
+
+    /// Stage callable replacement arguments in the caller's private work
+    /// registers. Their contents are valid only after the batch commits.
+    /// Neither a result array nor indices are observable to the replacer.
+    pub fn arguments<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        batch: &mut Batch<'_, H>,
+        registers: &mut [Value],
+    ) -> Result<usize, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.check(host)?;
+        let count = self.argument_count().ok_or(Fault::Overflow)?;
+        let registers = registers.get_mut(..count).ok_or(Fault::Capacity)?;
+        let mut next = registers.iter_mut();
+        let prototype = batch.intrinsic(Intrinsic::ArrayPrototype)?;
+        let mut builder = Builder {
+            host,
+            budget,
+            heap: batch,
+            prototype,
+        };
+        let groups = builder.groups(&self.layout)?;
+        for i in 0..self.layout.length {
+            builder.budget.charge(host, Resource::Fuel, 1)?;
+            let (name, value) = builder.member(self.input, self.pattern, &self.matched, i)?;
+            builder.named(groups, name, value)?;
+            *next.next().ok_or(Fault::Capacity)? = value;
+        }
+        *next.next().ok_or(Fault::Capacity)? = number(self.whole.start)?;
+        *next.next().ok_or(Fault::Capacity)? = Value::String(self.input);
+        if let Some(groups) = groups {
+            *next.next().ok_or(Fault::Capacity)? = Value::Object(groups);
+        }
+        budget.check(host)?;
+        Ok(count)
+    }
+
     /// Write into pre-reserved, unpublished storage. The caller may stage
     /// an iterator result in the same transaction before releasing scratch.
     pub fn write<H>(
@@ -400,15 +447,18 @@ where
 
     fn record(&mut self, layout: &Layout) -> Result<Record, Fault<H::Error>> {
         let array = self.array(layout.length)?;
-        let groups = if layout.named {
-            Some(
-                self.heap
-                    .create_object(self.host, self.budget, ObjectKind::Ordinary, None)?,
-            )
-        } else {
-            None
-        };
+        let groups = self.groups(layout)?;
         Ok(Record { array, groups })
+    }
+
+    fn groups(&mut self, layout: &Layout) -> Result<Option<ObjectId>, Fault<H::Error>> {
+        if !layout.named {
+            return Ok(None);
+        }
+        let groups = self
+            .heap
+            .create_object(self.host, self.budget, ObjectKind::Ordinary, None)?;
+        Ok(Some(groups))
     }
 
     fn define(
@@ -447,8 +497,17 @@ where
         value: Value,
     ) -> Result<(), Fault<H::Error>> {
         self.define(record.array, index, value)?;
+        self.named(record.groups, name, value)
+    }
+
+    fn named(
+        &mut self,
+        groups: Option<ObjectId>,
+        name: Option<StringId>,
+        value: Value,
+    ) -> Result<(), Fault<H::Error>> {
         if let Some(name) = name {
-            let groups = record.groups.ok_or(Fault::InvalidState)?;
+            let groups = groups.ok_or(Fault::InvalidState)?;
             // Disjoint alternatives may reuse a name. Create the property
             // at the first occurrence without ever losing a participating one.
             if !matches!(value, Value::Undefined)
@@ -521,6 +580,26 @@ where
         )
     }
 
+    fn member(
+        &mut self,
+        input: StringId,
+        pattern: Pattern<'_>,
+        matched: &Match<'_>,
+        i: u32,
+    ) -> Result<(Option<StringId>, Value), Fault<H::Error>> {
+        let name = if let Some(id) = pattern.name(i) {
+            Some(self.name(pattern.letters(id).ok_or(Fault::InvalidState)?)?)
+        } else {
+            None
+        };
+        let value = if let Some(range) = matched.capture(i) {
+            Value::String(self.substring(Subject::Stored(input), range)?)
+        } else {
+            Value::Undefined
+        };
+        Ok((name, value))
+    }
+
     fn build(
         &mut self,
         input: StringId,
@@ -553,22 +632,12 @@ where
         };
         for i in 0..layout.length {
             let index = self.heap.intern_index(self.host, self.budget, i)?;
-            let name = if let Some(id) = pattern.name(i) {
-                Some(self.name(pattern.letters(id).ok_or(Fault::InvalidState)?)?)
-            } else {
-                None
-            };
-            let range = matched.capture(i);
-            let value = if let Some(range) = &range {
-                Value::String(self.substring(Subject::Stored(input), range.clone())?)
-            } else {
-                Value::Undefined
-            };
+            let (name, value) = self.member(input, pattern, matched, i)?;
             self.capture(result, index, name, value)?;
             if let Some((record, keys)) = indices {
                 // Each numbered pair is distinct. Its corresponding named
                 // entry aliases the same object, even when ranges coincide.
-                let pair = if let Some(range) = range {
+                let pair = if let Some(range) = matched.capture(i) {
                     Value::Object(self.pair(range, keys)?)
                 } else {
                     Value::Undefined

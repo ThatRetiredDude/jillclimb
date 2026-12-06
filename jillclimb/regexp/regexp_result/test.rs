@@ -344,3 +344,84 @@ fn substring_lists() {
     assert!(f.text(id, "3").is_empty());
     assert_eq!(f.text(id, "4"), &[0xdc00]);
 }
+
+/// Replacers receive captures before the UTF-16 offset and input. Named
+/// groups share capture values and do not expose an indices array.
+#[test]
+fn replacement_arguments() {
+    for (text, named) in [("(?:(?<x>a)|(?<x>b))()", true), ("(?:(a)|(b))()", false)] {
+        let mut f = Fixture::new(&units("🐛b"), &Policy::default());
+        let mut slots = vec![Slot::default(); capacity(text.len()).unwrap()];
+        let step = || Ok::<(), Infallible>(());
+        let pattern = parse(
+            &units(text),
+            Flags::parse(&units("du")).unwrap(),
+            &mut slots,
+            step,
+        )
+        .unwrap();
+        let mut frames = vec![Frame::default(); 64];
+        let count = if named { 7 } else { 6 };
+        for capacity in [count - 1, count + 1] {
+            let mut matcher = Matcher::new(pattern, f.heap.string(f.input).unwrap(), 0);
+            let Outcome::Matched(found) = matcher.run(&mut frames, step).unwrap() else {
+                panic!()
+            };
+            let caps = regexp_result::Captures::measure(
+                &Local,
+                &mut f.budget,
+                &f.heap,
+                f.input,
+                pattern,
+                found,
+            )
+            .unwrap();
+            assert_eq!(caps.argument_count(), Some(count));
+            ready(
+                f.heap
+                    .reserve(&Local, &mut f.budget, caps.slots(), caps.units()),
+            )
+            .unwrap();
+            let mut registers = vec![Value::Null; capacity];
+            let start = f.heap.slot_count().unwrap();
+            let mut batch = f.heap.batch();
+            let written = caps.arguments(&Local, &mut f.budget, &mut batch, &mut registers);
+            if capacity < count {
+                assert!(matches!(written, Err(Fault::Capacity)));
+                assert_eq!(batch.slot_count().unwrap(), start);
+                assert!(registers.iter().all(|&v| v == Value::Null));
+                continue;
+            }
+            assert_eq!(written.unwrap(), count);
+            batch.commit();
+            let Value::String(b) = registers[0] else {
+                panic!()
+            };
+            assert_eq!(f.heap.string(b).unwrap(), units("b"));
+            assert_eq!(registers[1], Value::Undefined);
+            assert_eq!(registers[2], Value::String(b));
+            let Value::String(empty) = registers[3] else {
+                panic!()
+            };
+            assert!(f.heap.string(empty).unwrap().is_empty());
+            assert_eq!(registers[4], Value::Number(2.0));
+            assert_eq!(registers[5], Value::String(f.input));
+            if named {
+                let Value::Object(groups) = registers[6] else {
+                    panic!()
+                };
+                assert_eq!(f.heap.prototype(groups).unwrap(), None);
+                assert_eq!(f.get(groups, "x"), Value::String(b));
+            }
+            assert_eq!(registers[count], Value::Null);
+            let mut objects = 0;
+            for i in start..f.heap.slot_count().unwrap() {
+                if let Some(kind) = f.heap.object_at(i).unwrap() {
+                    assert_eq!(kind, ObjectKind::Ordinary);
+                    objects += 1;
+                }
+            }
+            assert_eq!(objects, usize::from(named));
+        }
+    }
+}
