@@ -275,15 +275,32 @@ impl<H: EnvironmentHost> Environments<H> {
         id: EnvironmentId,
         name: StringId,
     ) -> Result<Option<BindingId>, Fault<H::Error>> {
-        self.find(self.scope(id)?.head, name, || {
+        self.find(self.scope(id)?.head, name, false, || {
             budget.charge(host, Resource::Fuel, 1)
         })
+    }
+
+    /// A saved local reference can outlive a deletable variable. Its
+    /// original name must still occur in the scope's retained records.
+    pub fn known_binding(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: EnvironmentId,
+        name: StringId,
+    ) -> Result<bool, Fault<H::Error>> {
+        Ok(self
+            .find(self.scope(id)?.head, name, true, || {
+                budget.charge(host, Resource::Fuel, 1)
+            })?
+            .is_some())
     }
 
     fn find<E>(
         &self,
         mut next: Option<BindingId>,
         name: StringId,
+        include_deleted: bool,
         mut work: impl FnMut() -> Result<(), E>,
     ) -> Result<Option<BindingId>, E>
     where
@@ -293,7 +310,7 @@ impl<H: EnvironmentHost> Environments<H> {
         while let Some(index) = next {
             work()?;
             let binding = self.binding(index)?;
-            if binding.name == name && !binding.deleted() {
+            if binding.name == name && (include_deleted || !binding.deleted()) {
                 return Ok(Some(index));
             }
             next = binding.previous;
@@ -846,7 +863,7 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
     ) -> Result<bool, Fault<H::Error>> {
         Ok(self
             .env
-            .find(self.lexical.head, name, || {
+            .find(self.lexical.head, name, false, || {
                 budget.charge(host, Resource::Fuel, 1)
             })?
             .is_some())
@@ -904,7 +921,7 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         if kind == BindingKind::EvalVar && chain.scope == EnvironmentId::GLOBAL {
             return Err(Fault::InvalidState.into());
         }
-        if self.env.find(chain.head, name, work)?.is_some() {
+        if self.env.find(chain.head, name, false, work)?.is_some() {
             return Ok(None);
         }
         if let BindingKind::Import(target) = kind

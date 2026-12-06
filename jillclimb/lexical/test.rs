@@ -767,3 +767,200 @@ fn block_function_arguments_in_separate_body() {
     assert!(b.delete(name).unwrap());
     assert_eq!(b.load(name, false).unwrap(), Access::Value(Value::Null));
 }
+
+/// An initially missing strict reference remains an error after a
+/// right-hand side creates the name. A sloppy assignment sets the object.
+#[test]
+fn unresolved_reference_retains_its_base() {
+    use lexical::Candidate;
+    let (mut heap, mut env, mut budget) = global();
+    let name = heap.intern_str(&READY, &mut budget, "m").unwrap();
+    let mut b = Bindings {
+        host: &READY,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: EnvironmentId::GLOBAL,
+    };
+    let Candidate::Done(r) = b.resolve_from(b.scope, name).unwrap() else {
+        panic!()
+    };
+    assert_eq!(r.name(), name);
+    assert_eq!(r.target(), None);
+    run(b.store(name, Value::Number(4.0), false)).unwrap();
+    let saved = b.reference(r.name(), None).unwrap();
+    assert_eq!(
+        run(b.put_resolved(saved, Value::Number(2.0), true)).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+    assert_eq!(
+        b.load(name, true).unwrap(),
+        Access::Value(Value::Number(4.0))
+    );
+    assert_eq!(
+        b.get_resolved(saved, true, false).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+    assert_eq!(
+        b.get_resolved(saved, true, true).unwrap(),
+        Access::Value(Value::Undefined)
+    );
+    run(b.instantiate(
+        &prologue(&[(b'm', bytecode::Declaration::Let)]),
+        bytecode::Target(0),
+    ))
+    .unwrap()
+    .unwrap();
+    b.initialize(name, Value::Null).unwrap();
+    run(b.put_resolved(saved, Value::Number(2.0), false)).unwrap();
+    assert_eq!(b.load(name, false).unwrap(), Access::Value(Value::Null));
+    let object = b.heap.intrinsic(Intrinsic::Global).unwrap();
+    assert!(matches!(
+        b.heap
+            .own(b.host, b.budget, object, PropertyKey::String(name))
+            .unwrap()
+            .unwrap()
+            .kind,
+        Kind::Data {
+            value: Value::Number(2.0),
+            ..
+        }
+    ));
+}
+
+/// Introducing a local variable preserves an earlier outer reference.
+/// Deleting the local allows only a sloppy write to recreate that binding.
+#[test]
+fn reference_survives_nested_declarations() {
+    use lexical::Candidate;
+    let (mut heap, mut env, mut budget) = global();
+    let name = heap.intern_str(&READY, &mut budget, "x").unwrap();
+    run(env.reserve(&READY, &mut budget, 6)).unwrap();
+    let parent = env
+        .nest_checked(&READY, &mut budget, EnvironmentId::GLOBAL)
+        .unwrap();
+    let sibling = env.nest_checked(&READY, &mut budget, parent).unwrap();
+    let child = env.nest_checked(&READY, &mut budget, parent).unwrap();
+    let mut b = Bindings {
+        host: &READY,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: child,
+    };
+    let value = Value::Boolean(true);
+    run(b.store(name, Value::Null, false)).unwrap();
+    let Candidate::Done(outer) = b.resolve_from(child, name).unwrap() else {
+        panic!()
+    };
+    assert_eq!(outer.target(), Some(EnvironmentId::GLOBAL));
+    for id in [parent.index(), sibling.index(), u32::MAX] {
+        assert_eq!(b.reference(name, Some(id)), Err(Fault::InvalidState));
+    }
+    assert_eq!(b.resolve_from(sibling, name), Err(Fault::InvalidState));
+    let bad = value::StringId::new(100_000);
+    assert_eq!(b.reference(bad, None), Err(Fault::InvalidState));
+    let mut decl = b.env.declarations(parent).unwrap();
+    decl.create(
+        b.host,
+        b.budget,
+        name,
+        BindingKind::EvalVar,
+        Some(Value::Null),
+    )
+    .unwrap()
+    .unwrap();
+    decl.commit(b.host, b.budget).unwrap();
+    run(b.put_resolved(outer, value, false)).unwrap();
+    assert_eq!(b.load(name, false).unwrap(), Access::Value(Value::Null));
+    let Candidate::Done(inner) = b.resolve_from(child, name).unwrap() else {
+        panic!()
+    };
+    assert_eq!(inner.target(), Some(parent));
+    assert!(b.delete_resolved(inner).unwrap());
+    assert_eq!(b.load(name, false).unwrap(), Access::Value(value));
+    let stale = b.reference(name, Some(parent.index())).unwrap();
+    assert_eq!(
+        run(b.put_resolved(stale, Value::Null, true)).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+    run(b.put_resolved(stale, Value::Null, false)).unwrap();
+    assert_eq!(b.load(name, false).unwrap(), Access::Value(Value::Null));
+    assert_eq!(
+        b.get_resolved(outer, false, false).unwrap(),
+        Access::Value(value)
+    );
+}
+
+/// An object environment supplies a receiver. Blocked names resume in
+/// the outer scope, and a selected property is rechecked after deletion.
+#[test]
+fn with_candidate_and_fallback() {
+    use lexical::Candidate;
+    let (mut heap, mut env, mut budget) = global();
+    let name = heap.intern_str(&READY, &mut budget, "x").unwrap();
+    let object = heap
+        .create_object(&READY, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let key = PropertyKey::String(name);
+    assert!(
+        heap.define(
+            &READY,
+            &mut budget,
+            object,
+            key,
+            Descriptor::data(Value::Null).into()
+        )
+        .unwrap()
+    );
+    run(env.reserve(&READY, &mut budget, 2)).unwrap();
+    let parent = EnvironmentId::GLOBAL;
+    let with = env.nest_with(&READY, &mut budget, parent, object).unwrap();
+    let child = env.nest_checked(&READY, &mut budget, with).unwrap();
+    let mut b = Bindings {
+        host: &READY,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: parent,
+    };
+    run(b.store(name, Value::Number(8.0), false)).unwrap();
+    b.scope = child;
+    let Candidate::With(r, o) = b.resolve_from(child, name).unwrap() else {
+        panic!()
+    };
+    assert_eq!(o, object);
+    assert_eq!(b.with_base(r), Ok(Value::Object(object)));
+    let Candidate::Done(outer) = b.resolve_from(parent, name).unwrap() else {
+        panic!()
+    };
+    assert_eq!(b.with_base(outer), Ok(Value::Undefined));
+    assert_eq!(
+        b.get_resolved(outer, true, false),
+        Ok(Access::Value(Value::Number(8.0)))
+    );
+    assert_eq!(
+        b.get_resolved(r, true, false),
+        Ok(Access::Value(Value::Null))
+    );
+    assert!(b.delete_resolved(r).unwrap());
+    assert_eq!(
+        b.get_resolved(r, true, true),
+        Ok(Access::Error(ErrorKind::Reference))
+    );
+    assert_eq!(
+        b.get_resolved(r, false, false),
+        Ok(Access::Value(Value::Undefined))
+    );
+    assert_eq!(b.resolve_from(child, name).unwrap(), Candidate::Done(outer));
+    let stale = b.reference(name, Some(with.index())).unwrap();
+    assert_eq!(
+        run(b.put_resolved(stale, Value::Null, true)).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+    run(b.put_resolved(stale, Value::Null, false)).unwrap();
+    assert_eq!(
+        b.resolve_from(child, name).unwrap(),
+        Candidate::With(r, object)
+    );
+}

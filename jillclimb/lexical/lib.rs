@@ -2,10 +2,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use access::{Get, Set};
 use bytecode::{Constant, ConstantId, Declaration, Goal, Instruction, Program, Target, Text};
 use call::ErrorKind;
-use environment::{Assignment, BindingKind, EnvironmentHost, EnvironmentId, Environments};
+use environment::{
+    Assignment, BindingId, BindingKind, EnvironmentHost, EnvironmentId, Environments,
+};
 use heap::{Heap, HeapHost};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
@@ -208,26 +212,161 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         self.env.initialize(self.host, self.budget, id, value)
     }
 
-    /// Only typeof may tolerate an unresolvable name. A binding still
-    /// awaiting its initializer throws in either mode.
-    pub fn load(&mut self, name: StringId, allow_missing: bool) -> Result<Access, Fault<H::Error>> {
-        if let Some(binding) = self.env.resolve(self.host, self.budget, self.scope, name)? {
-            if let Some(parameter) = self.env.parameter(binding)? {
-                return Ok(Access::Value(self.heap.parameter(parameter)?));
+    /// Decode a private VM slot. A stale or unrelated scope cannot serve
+    /// as a base, even if the numerical identifier is in range.
+    pub fn reference(
+        &mut self,
+        name: StringId,
+        index: Option<u32>,
+    ) -> Result<Reference, Fault<H::Error>> {
+        self.heap.string(name)?;
+        self.budget.check(self.host)?;
+        let target = if let Some(index) = index {
+            let id = self.env.environment(index)?;
+            self.check_ancestor(id)?;
+            if id != EnvironmentId::GLOBAL
+                && self.env.with_object(id)?.is_none()
+                && !self.env.known_binding(self.host, self.budget, id, name)?
+            {
+                return Err(Fault::InvalidState);
             }
-            return Ok(match self.env.get(binding)? {
-                Some(value) => Access::Value(value),
-                None => Access::Error(ErrorKind::Reference),
-            });
+            Some(id)
+        } else {
+            None
+        };
+        Ok(Reference { name, target })
+    }
+
+    fn check_ancestor(&mut self, target: EnvironmentId) -> Result<(), Fault<H::Error>> {
+        let mut scope = self.scope;
+        while scope != target {
+            self.budget.charge(self.host, Resource::Fuel, 1)?;
+            scope = self.env.outer(scope)?.ok_or(Fault::InvalidState)?;
         }
-        let receiver = self.heap.intrinsic(Intrinsic::Global)?;
-        let key = PropertyKey::String(name);
+        Ok(())
+    }
+
+    /// Stop at a matching with-object so the VM can evaluate
+    /// Symbol.unscopables. If blocked, resume at its outer environment.
+    pub fn resolve_from(
+        &mut self,
+        start: EnvironmentId,
+        name: StringId,
+    ) -> Result<Candidate, Fault<H::Error>> {
+        self.heap.string(name)?;
+        self.check_ancestor(start)?;
+        let mut scope = start;
+        loop {
+            let r = Reference {
+                name,
+                target: Some(scope),
+            };
+            if let Some(object) = self.env.with_object(scope)? {
+                if self
+                    .heap
+                    .lookup(self.host, self.budget, object, PropertyKey::String(name))?
+                    .is_some()
+                {
+                    return Ok(Candidate::With(r, object));
+                }
+            } else if self.env.own(self.host, self.budget, scope, name)?.is_some() {
+                return Ok(Candidate::Done(r));
+            }
+            if scope == EnvironmentId::GLOBAL {
+                let object = self.heap.intrinsic(Intrinsic::Global)?;
+                let found = self
+                    .heap
+                    .lookup(self.host, self.budget, object, PropertyKey::String(name))?
+                    .is_some();
+                return Ok(Candidate::Done(Reference {
+                    name,
+                    target: found.then_some(scope),
+                }));
+            }
+            scope = self.env.outer(scope)?.ok_or(Fault::InvalidState)?;
+        }
+    }
+
+    fn resolve(&mut self, name: StringId) -> Result<Reference, Fault<H::Error>> {
+        match self.resolve_from(self.scope, name)? {
+            Candidate::Done(r) => Ok(r),
+            // Only the VM can run an unscopables getter.
+            Candidate::With(..) => Err(Fault::Unsupported),
+        }
+    }
+
+    /// Only an object environment introduced by with supplies a receiver
+    /// to a plain identifier call.
+    pub fn with_base(&mut self, reference: Reference) -> Result<Value, Fault<H::Error>> {
+        self.budget.check(self.host)?;
+        if let Some(target) = reference.target
+            && let Some(id) = self.env.with_object(target)?
+        {
+            Ok(Value::Object(id))
+        } else {
+            Ok(Value::Undefined)
+        }
+    }
+
+    /// Recheck the name in its original environment. A binding or
+    /// property can change while the right-hand side is evaluated.
+    fn location(&mut self, reference: Reference) -> Result<Location, Fault<H::Error>> {
+        self.budget.check(self.host)?;
+        let Some(target) = reference.target else {
+            return Ok(Location::Unresolvable);
+        };
+        if let Some(object) = self.env.with_object(target)? {
+            return Ok(Location::Object(object));
+        }
+        if let Some(binding) = self
+            .env
+            .own(self.host, self.budget, target, reference.name)?
+        {
+            return Ok(Location::Binding(binding));
+        }
+        Ok(if target == EnvironmentId::GLOBAL {
+            Location::Object(self.heap.intrinsic(Intrinsic::Global)?)
+        } else {
+            Location::Deleted(target)
+        })
+    }
+
+    pub fn load(&mut self, name: StringId, allow_missing: bool) -> Result<Access, Fault<H::Error>> {
+        let r = self.resolve(name)?;
+        self.get_resolved(r, false, allow_missing)
+    }
+
+    /// Only typeof tolerates an unresolvable name. A binding awaiting
+    /// initialization throws even in that context.
+    pub fn get_resolved(
+        &mut self,
+        reference: Reference,
+        strict: bool,
+        allow_missing: bool,
+    ) -> Result<Access, Fault<H::Error>> {
+        let receiver = match self.location(reference)? {
+            Location::Unresolvable if allow_missing => return Ok(Access::Value(Value::Undefined)),
+            Location::Unresolvable | Location::Deleted(_) => {
+                return Ok(Access::Error(ErrorKind::Reference));
+            }
+            Location::Binding(binding) => {
+                if let Some(parameter) = self.env.parameter(binding)? {
+                    return Ok(Access::Value(self.heap.parameter(parameter)?));
+                }
+                return Ok(match self.env.get(binding)? {
+                    Some(value) => Access::Value(value),
+                    None => Access::Error(ErrorKind::Reference),
+                });
+            }
+            Location::Object(receiver) => receiver,
+        };
+        let key = PropertyKey::String(reference.name);
         Ok(
             match access::lookup(self.host, self.budget, self.heap, receiver, key)? {
                 Some(Get::Value(value)) => Access::Value(value),
                 Some(Get::Getter(function)) => Access::Call { function, receiver },
-                None if allow_missing => Access::Value(Value::Undefined),
-                None => Access::Error(ErrorKind::Reference),
+                None if strict => Access::Error(ErrorKind::Reference),
+                None => Access::Value(Value::Undefined),
             },
         )
     }
@@ -238,24 +377,57 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         value: Value,
         strict: bool,
     ) -> Result<Access, Fault<H::Error>> {
-        if let Some(binding) = self.env.resolve(self.host, self.budget, self.scope, name)? {
-            if let Some(parameter) = self.env.parameter(binding)? {
-                self.heap
-                    .set_parameter(self.host, self.budget, parameter, value)?;
+        let r = self.resolve(name)?;
+        pin!(self.put_resolved(r, value, strict)).await
+    }
+
+    pub async fn put_resolved(
+        &mut self,
+        reference: Reference,
+        value: Value,
+        strict: bool,
+    ) -> Result<Access, Fault<H::Error>> {
+        let name = reference.name;
+        let receiver = match self.location(reference)? {
+            Location::Unresolvable | Location::Deleted(_) if strict => {
+                return Ok(Access::Error(ErrorKind::Reference));
+            }
+            Location::Unresolvable => self.heap.intrinsic(Intrinsic::Global)?,
+            Location::Deleted(scope) => {
+                // SetMutableBinding can recreate a deleted local variable.
+                pin!(self.env.reserve(self.host, self.budget, 1)).await?;
+                let mut group = self.env.declarations(scope)?;
+                group
+                    .create(
+                        self.host,
+                        self.budget,
+                        name,
+                        BindingKind::EvalVar,
+                        Some(value),
+                    )?
+                    .ok_or(Fault::InvalidState)?;
+                group.commit(self.host, self.budget)?;
                 return Ok(Access::Value(value));
             }
-            return Ok(
-                match self
-                    .env
-                    .set(self.host, self.budget, binding, value, strict)?
-                {
-                    Assignment::Done => Access::Value(value),
-                    Assignment::Uninitialized => Access::Error(ErrorKind::Reference),
-                    Assignment::Immutable => Access::Error(ErrorKind::Type),
-                },
-            );
-        }
-        let receiver = self.heap.intrinsic(Intrinsic::Global)?;
+            Location::Binding(binding) => {
+                if let Some(parameter) = self.env.parameter(binding)? {
+                    self.heap
+                        .set_parameter(self.host, self.budget, parameter, value)?;
+                    return Ok(Access::Value(value));
+                }
+                return Ok(
+                    match self
+                        .env
+                        .set(self.host, self.budget, binding, value, strict)?
+                    {
+                        Assignment::Done => Access::Value(value),
+                        Assignment::Uninitialized => Access::Error(ErrorKind::Reference),
+                        Assignment::Immutable => Access::Error(ErrorKind::Type),
+                    },
+                );
+            }
+            Location::Object(receiver) => receiver,
+        };
         let key = PropertyKey::String(name);
         if strict
             && self
@@ -282,7 +454,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                 create,
             } => {
                 if create {
-                    self.heap.reserve(self.host, self.budget, 1, 0).await?;
+                    pin!(self.heap.reserve(self.host, self.budget, 1, 0)).await?;
                 }
                 self.heap
                     .define(self.host, self.budget, object, key, descriptor)?
@@ -323,40 +495,66 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
             {
                 return Ok(Access::Value(value));
             }
-        } else if self
-            .env
-            .own(self.host, self.budget, self.scope, name)?
-            .is_none()
-        {
-            // SetMutableBinding creates a missing name here. Eval may
-            // have deleted it, or a function prologue omitted arguments.
-            self.env.reserve(self.host, self.budget, 1).await?;
-            let mut group = self.env.declarations(self.scope)?;
-            group.create(
-                self.host,
-                self.budget,
-                name,
-                BindingKind::EvalVar,
-                Some(value),
-            )?;
-            group.commit(self.host, self.budget)?;
-            return Ok(Access::Value(value));
         }
-        self.store(name, value, false).await
+        let r = Reference {
+            name,
+            target: Some(self.scope),
+        };
+        pin!(self.put_resolved(r, value, false)).await
     }
 
     /// Sloppy identifier deletion. Lexical bindings are non-deletable.
     pub fn delete(&mut self, name: StringId) -> Result<bool, Fault<H::Error>> {
-        if let Some(binding) = self.env.resolve(self.host, self.budget, self.scope, name)? {
-            return self.env.delete(self.host, self.budget, binding);
+        let r = self.resolve(name)?;
+        self.delete_resolved(r)
+    }
+
+    pub fn delete_resolved(&mut self, reference: Reference) -> Result<bool, Fault<H::Error>> {
+        match self.location(reference)? {
+            Location::Unresolvable | Location::Deleted(_) => Ok(true),
+            Location::Binding(binding) => self.env.delete(self.host, self.budget, binding),
+            Location::Object(receiver) => self.heap.delete(
+                self.host,
+                self.budget,
+                receiver,
+                PropertyKey::String(reference.name),
+            ),
         }
-        let global = self.heap.intrinsic(Intrinsic::Global)?;
-        self.heap
-            .delete(self.host, self.budget, global, PropertyKey::String(name))
     }
 }
 
-/// A getter or setter runs on the explicit VM stack with the global
+/// ECMA-262 name reference. A missing base remains unresolvable even if
+/// evaluating the right-hand side subsequently introduces that name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Reference {
+    name: StringId,
+    target: Option<EnvironmentId>,
+}
+
+impl Reference {
+    pub const fn name(self) -> StringId {
+        self.name
+    }
+    pub const fn target(self) -> Option<EnvironmentId> {
+        self.target
+    }
+}
+
+/// A with candidate must pass the Symbol.unscopables check before use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Candidate {
+    Done(Reference),
+    With(Reference, ObjectId),
+}
+
+enum Location {
+    Unresolvable,
+    Deleted(EnvironmentId),
+    Binding(BindingId),
+    Object(ObjectId),
+}
+
+/// A getter or setter runs on the explicit VM stack with the binding
 /// object as receiver. The setter receives the assigned value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Access {
