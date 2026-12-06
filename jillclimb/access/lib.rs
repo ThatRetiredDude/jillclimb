@@ -74,6 +74,22 @@ where
         .map(Get::from_descriptor))
 }
 
+/// Look up an integer name, preserving absence and inherited getters.
+pub fn indexed<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    index: usize,
+) -> Result<Option<Get>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let mut digits = [0; 20];
+    let name = heap::index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
+    lookup_named(host, budget, heap, target, name)
+}
+
 pub fn named<H>(
     host: &H,
     budget: &mut Budget,

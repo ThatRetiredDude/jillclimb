@@ -9,7 +9,7 @@ use array_like::{array_with_prototype, list_capacity};
 use array_species::array_create;
 use binary::to_integer_saturating;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{Heap, HeapHost, ObjectKind, index_units};
+use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{ArrayMethod, Builtin, Intrinsic};
 use length::{Length, array_length};
 use policy::{Budget, Fault, Resource};
@@ -28,6 +28,7 @@ pub struct Resume(Phase);
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Prototype,
+    Deque(array_deque::Resume),
     Length(Search, array_length::Resume),
     Index(Search, Length, primitive::Resume),
     Element(Cursor),
@@ -149,9 +150,7 @@ impl Cursor {
             let value = if let Some(value) = result.take() {
                 Some(value)
             } else {
-                let mut digits = [0; 20];
-                let name = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
-                match access::lookup_named(host, budget, heap, object, name)? {
+                match access::indexed(host, budget, heap, object, index)? {
                     Some(Get::Getter(callee)) => {
                         return Ok(Step::Call {
                             callee,
@@ -245,6 +244,25 @@ where
             let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
             return pin!(list(host, budget, heap, call, prototype)).await;
         }
+        ArrayMethod::Push => {
+            return pin!(deque(host, budget, heap, array_deque::Method::Push, call)).await;
+        }
+        ArrayMethod::Pop => {
+            return pin!(deque(host, budget, heap, array_deque::Method::Pop, call)).await;
+        }
+        ArrayMethod::Shift => {
+            return pin!(deque(host, budget, heap, array_deque::Method::Shift, call)).await;
+        }
+        ArrayMethod::Unshift => {
+            return pin!(deque(
+                host,
+                budget,
+                heap,
+                array_deque::Method::Unshift,
+                call
+            ))
+            .await;
+        }
         ArrayMethod::At => Method::At,
         ArrayMethod::Includes => Method::Includes,
         ArrayMethod::IndexOf => Method::IndexOf,
@@ -268,12 +286,9 @@ where
         | ArrayMethod::Join
         | ArrayMethod::Keys
         | ArrayMethod::Map
-        | ArrayMethod::Pop
-        | ArrayMethod::Push
         | ArrayMethod::Reduce
         | ArrayMethod::ReduceRight
         | ArrayMethod::Reverse
-        | ArrayMethod::Shift
         | ArrayMethod::Slice
         | ArrayMethod::Some
         | ArrayMethod::Sort
@@ -283,7 +298,6 @@ where
         | ArrayMethod::ToSorted
         | ArrayMethod::ToSpliced
         | ArrayMethod::ToString
-        | ArrayMethod::Unshift
         | ArrayMethod::Values
         | ArrayMethod::With
         | ArrayMethod::Next => return Err(Fault::Unsupported),
@@ -316,6 +330,16 @@ where
     };
     heap.check_value(value)?;
     match resume.0 {
+        Phase::Deque(next) => Ok(pin!(array_deque::resume(
+            host,
+            budget,
+            heap,
+            next,
+            call,
+            Ok(value)
+        ))
+        .await?
+        .map_resume(|next| Resume(Phase::Deque(next)))),
         Phase::Prototype => pin!(construct(host, budget, heap, call, value)).await,
         Phase::Length(search, next) => {
             let step = pin!(array_length::resume(host, budget, heap, next, Ok(value))).await?;
@@ -327,6 +351,21 @@ where
         }
         Phase::Element(cursor) => cursor.scan(host, budget, heap, call.arg(0), Some(value)),
     }
+}
+
+async fn deque<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: array_deque::Method,
+    call: Call<'_>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(pin!(array_deque::begin(host, budget, heap, method, call))
+        .await?
+        .map_resume(|next| Resume(Phase::Deque(next))))
 }
 
 async fn construct<H>(
