@@ -161,7 +161,7 @@ impl<B: AsRef<[u8]>> Program<B> {
             .await?;
         let depth = flow::depth(
             &self.image,
-            self.buffer.as_ref(),
+            self.bytes().ok_or(Fault::Capacity)?,
             slots.as_mut(),
             at,
             |units| input.work(units),
@@ -174,7 +174,7 @@ impl<B: AsRef<[u8]>> Program<B> {
     /// Uniform view for frames executing borrowed or realm-retained code.
     pub fn borrowed(&self) -> Option<Program<&[u8]>> {
         Some(Program {
-            buffer: self.buffer.as_ref().get(..self.byte_len())?,
+            buffer: self.bytes()?,
             image: self.image,
             options: self.options,
         })
@@ -196,7 +196,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         let (mut buffer, mut guard) = budget
             .storage(host, bytes, || host.bytecode_buffer(bytes))
             .await?;
-        let original = self.buffer.as_ref().get(..bytes).ok_or(Fault::Capacity)?;
+        let original = self.bytes().ok_or(Fault::Capacity)?;
         copy_bytes(host, &mut guard, buffer.as_mut(), original)?;
         let program = Program {
             buffer,
@@ -230,8 +230,12 @@ impl<B: AsRef<[u8]>> Program<B> {
         self.image.work
     }
 
+    fn bytes(&self) -> Option<&[u8]> {
+        self.image.view(self.buffer.as_ref())
+    }
+
     pub fn source_bytes(&self) -> Option<&[u8]> {
-        self.buffer.as_ref().get(..self.source_len())
+        self.bytes()?.get(..self.source_len())
     }
 
     pub fn source(&self) -> Option<&str> {
@@ -241,7 +245,7 @@ impl<B: AsRef<[u8]>> Program<B> {
     /// Decoded UTF-16, preserving unpaired surrogates. Charge guest work
     /// for iteration and materialization in the running realm.
     pub fn text(&self, text: Text) -> Option<impl ExactSizeIterator<Item = u16> + Clone + '_> {
-        let bytes = self.buffer.as_ref().get(self.image.text(text)?)?;
+        let bytes = self.bytes()?.get(self.image.text(text)?)?;
         Some(
             bytes
                 .as_chunks::<2>()
@@ -254,7 +258,7 @@ impl<B: AsRef<[u8]>> Program<B> {
 
     /// Canonical nonnegative magnitude, least-significant limb first.
     pub fn limbs(&self, limbs: Limbs) -> Option<impl ExactSizeIterator<Item = u32> + Clone + '_> {
-        let bytes = self.buffer.as_ref().get(self.image.limbs(limbs)?)?;
+        let bytes = self.bytes()?.get(self.image.limbs(limbs)?)?;
         Some(
             bytes
                 .as_chunks::<4>()
@@ -267,17 +271,17 @@ impl<B: AsRef<[u8]>> Program<B> {
 
     pub fn constant(&self, id: ConstantId) -> Option<Constant> {
         let slot = self.image.constant(id)?;
-        Constant::decode(self.buffer.as_ref().get(slot)?)
+        Constant::decode(self.bytes()?.get(slot)?)
     }
 
     pub fn module_entry(&self, id: ModuleEntryId) -> Option<ModuleEntry> {
         let slot = self.image.module_entry(id)?;
-        ModuleEntry::decode(self.buffer.as_ref().get(slot)?)
+        ModuleEntry::decode(self.bytes()?.get(slot)?)
     }
 
     pub fn function(&self, id: FunctionId) -> Option<Function> {
         let slot = self.image.function(id)?;
-        Function::decode(self.buffer.as_ref().get(slot)?)
+        Function::decode(self.bytes()?.get(slot)?)
     }
 
     /// The top-level body comes first, then one disjoint region per function.
@@ -296,14 +300,14 @@ impl<B: AsRef<[u8]>> Program<B> {
 
     pub fn instruction(&self, target: Target) -> Option<Instruction> {
         let slot = self.image.instruction(target)?;
-        Instruction::decode(self.buffer.as_ref().get(slot)?)
+        Instruction::decode(self.bytes()?.get(slot)?)
     }
 }
 
 /// A fixed-size emission pass. It never exposes partially written code.
-pub struct Builder<B> {
+pub struct Builder<H: CodeHost> {
     image: Image,
-    buffer: B,
+    buffer: H::BytecodeBuffer,
     options: CompileOptions,
     functions: u32,
     module_entries: u32,
@@ -312,33 +316,27 @@ pub struct Builder<B> {
     instructions: u32,
 }
 
-impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
+impl<H: CodeHost> Builder<H> {
     /// Lowering's last allocation, after its sizing pass. The source limit was
     /// charged by the parser. Importers must charge it themselves.
-    pub async fn new<'a, H>(
+    pub async fn new<'a>(
         host: &H,
         budget: &'a mut Budget,
         source: &str,
         options: CompileOptions,
         layout: Layout,
-    ) -> Result<(Self, Reservation<'a>), Fault<H::Error>>
-    where
-        H: CodeHost<BytecodeBuffer = B>,
-    {
+    ) -> Result<(Self, Reservation<'a>), Fault<H::Error>> {
         Self::with_sections(host, budget, source, options, layout, Sections::default()).await
     }
 
-    pub async fn with_text<'a, H>(
+    pub async fn with_text<'a>(
         host: &H,
         budget: &'a mut Budget,
         source: &str,
         options: CompileOptions,
         layout: Layout,
         units: u32,
-    ) -> Result<(Self, Reservation<'a>), Fault<H::Error>>
-    where
-        H: CodeHost<BytecodeBuffer = B>,
-    {
+    ) -> Result<(Self, Reservation<'a>), Fault<H::Error>> {
         let sections = Sections {
             text_units: units,
             ..Sections::default()
@@ -346,17 +344,14 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         Self::with_sections(host, budget, source, options, layout, sections).await
     }
 
-    pub async fn with_sections<'a, H>(
+    pub async fn with_sections<'a>(
         host: &H,
         budget: &'a mut Budget,
         source: &str,
         options: CompileOptions,
         layout: Layout,
         sections: Sections,
-    ) -> Result<(Self, Reservation<'a>), Fault<H::Error>>
-    where
-        H: CodeHost<BytecodeBuffer = B>,
-    {
+    ) -> Result<(Self, Reservation<'a>), Fault<H::Error>> {
         budget.check(host)?;
         let image = Image::new(source.len(), layout, sections).ok_or(Fault::Overflow)?;
         if !image.valid_for(options.goal) {
@@ -367,10 +362,11 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         let (mut buffer, mut budget) = budget
             .storage(host, image.bytes, || host.bytecode_buffer(image.bytes))
             .await?;
-        let dest = buffer
-            .as_mut()
+        let dest = image
+            .view_mut(buffer.as_mut())
+            .ok_or(Fault::Capacity)?
             .get_mut(..image.source)
-            .ok_or(Fault::Capacity)?;
+            .ok_or(Fault::InvalidState)?;
         copy_bytes(host, &mut budget, dest, source.as_bytes())?;
         let builder = Self {
             image,
@@ -385,29 +381,43 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         Ok((builder, budget))
     }
 
-    pub fn unit(&mut self, unit: u16) -> Option<()> {
-        let slot = self.image.text(Text {
+    fn slot(&mut self, range: Range<usize>) -> Result<&mut [u8], Fault<H::Error>> {
+        self.image
+            .view_mut(self.buffer.as_mut())
+            .ok_or(Fault::Capacity)?
+            .get_mut(range)
+            .ok_or(Fault::InvalidState)
+    }
+
+    fn store(
+        &mut self,
+        range: Option<Range<usize>>,
+        record: impl Encoding,
+    ) -> Result<(), Fault<H::Error>> {
+        let bytes = self.slot(range.ok_or(Fault::InvalidState)?)?;
+        record.encode(bytes).ok_or(Fault::InvalidState)
+    }
+
+    pub fn unit(&mut self, unit: u16) -> Result<(), Fault<H::Error>> {
+        let range = self.image.text(Text {
             start: self.units,
             len: 1,
-        })?;
-        let out = self.buffer.as_mut().get_mut(slot)?;
-        *out.first_chunk_mut()? = unit.to_le_bytes();
-        self.units = self.units.checked_add(1)?;
-        Some(())
+        });
+        let out = self.slot(range.ok_or(Fault::InvalidState)?)?;
+        *out.first_chunk_mut().ok_or(Fault::InvalidState)? = unit.to_le_bytes();
+        self.units = self.units.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(())
     }
 
     /// Emit a magnitude directly into its planned reservation. Initialize the
     /// whole span so padding exported in the pool never exposes stale bytes.
-    pub fn limbs<H>(
+    pub fn limbs(
         &mut self,
         host: &H,
         budget: &mut Budget,
         capacity: u32,
         write: impl FnOnce(&mut [u8], &mut Budget) -> Result<usize, Fault<H::Error>>,
-    ) -> Result<Limbs, Fault<H::Error>>
-    where
-        H: Host,
-    {
+    ) -> Result<Limbs, Fault<H::Error>> {
         let start = self.units;
         let units = capacity.checked_mul(2).ok_or(Fault::Overflow)?;
         let end = start.checked_add(units).ok_or(Fault::Overflow)?;
@@ -420,7 +430,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
             Resource::CompileWork,
             usize::try_from(capacity).map_err(|_| Fault::Overflow)?,
         )?;
-        let bytes = self.buffer.as_mut().get_mut(slot).ok_or(Fault::Capacity)?;
+        let bytes = self.slot(slot)?;
         for chunk in bytes.chunks_mut(1024) {
             budget.check(host)?;
             chunk.fill(0);
@@ -434,50 +444,46 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         Ok(Limbs { start, len })
     }
 
-    pub fn constant(&mut self, value: Constant) -> Option<ConstantId> {
+    pub fn constant(&mut self, value: Constant) -> Result<ConstantId, Fault<H::Error>> {
         let id = ConstantId(self.constants);
-        let slot = self.image.constant(id)?;
-        value.encode(self.buffer.as_mut().get_mut(slot)?)?;
-        self.constants = self.constants.checked_add(1)?;
-        Some(id)
+        self.store(self.image.constant(id), value)?;
+        self.constants = self.constants.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(id)
     }
 
-    pub fn module_entry(&mut self, value: ModuleEntry) -> Option<ModuleEntryId> {
+    pub fn module_entry(&mut self, value: ModuleEntry) -> Result<ModuleEntryId, Fault<H::Error>> {
         let id = ModuleEntryId(self.module_entries);
-        let slot = self.image.module_entry(id)?;
-        value.encode(self.buffer.as_mut().get_mut(slot)?)?;
-        self.module_entries = self.module_entries.checked_add(1)?;
-        Some(id)
+        self.store(self.image.module_entry(id), value)?;
+        self.module_entries = self.module_entries.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(id)
     }
 
-    pub fn function(&mut self, value: Function) -> Option<FunctionId> {
+    pub fn function(&mut self, value: Function) -> Result<FunctionId, Fault<H::Error>> {
         let id = FunctionId(self.functions);
-        let slot = self.image.function(id)?;
-        value.encode(self.buffer.as_mut().get_mut(slot)?)?;
-        self.functions = self.functions.checked_add(1)?;
-        Some(id)
+        self.store(self.image.function(id), value)?;
+        self.functions = self.functions.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(id)
     }
 
     pub const fn current(&self) -> Target {
         Target(self.instructions)
     }
 
-    pub fn emit(&mut self, instruction: Instruction) -> Option<Target> {
+    pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<H::Error>> {
         let target = self.current();
-        let slot = self.image.instruction(target)?;
-        instruction.encode(self.buffer.as_mut().get_mut(slot)?)?;
-        self.instructions = self.instructions.checked_add(1)?;
-        Some(target)
+        self.store(self.image.instruction(target), instruction)?;
+        self.instructions = self.instructions.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(target)
     }
 
     /// Resolve a forward branch. The final verifier checks even unpatched targets.
-    pub fn patch(&mut self, from: Target, to: Target) -> Option<()> {
+    pub fn patch(&mut self, from: Target, to: Target) -> Result<(), Fault<H::Error>> {
         if from.0 >= self.instructions {
-            return None;
+            return Err(Fault::InvalidState);
         }
-        let slot = self.image.instruction(from)?;
-        let bytes = self.buffer.as_mut().get_mut(slot)?;
-        let mut instruction = Instruction::decode(bytes)?;
+        let slot = self.image.instruction(from).ok_or(Fault::InvalidState)?;
+        let bytes = self.slot(slot)?;
+        let mut instruction = Instruction::decode(bytes).ok_or(Fault::InvalidState)?;
         let (Instruction::Jump { target }
         | Instruction::Branch { target, .. }
         | Instruction::Yield {
@@ -488,21 +494,18 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         }
         | Instruction::Handler { target, .. }) = &mut instruction
         else {
-            return None;
+            return Err(Fault::InvalidState);
         };
         *target = to;
-        instruction.encode(bytes)
+        instruction.encode(bytes).ok_or(Fault::InvalidState)
     }
 
     /// Verify the entire final image, including unreachable instructions.
-    pub async fn finish<H>(
+    pub async fn finish(
         self,
         host: &H,
         budget: &mut Budget,
-    ) -> Result<Program<B>, Fault<H::Error>>
-    where
-        H: CodeHost,
-    {
+    ) -> Result<Program<H::BytecodeBuffer>, Fault<H::Error>> {
         budget.check(host)?;
         let layout = self.image.layout;
         if self.units != self.image.sections.text_units
@@ -534,6 +537,7 @@ where
     H: CodeHost,
 {
     let before = budget.used(Resource::VerifyWork);
+    let bytes = image.view(bytes).ok_or(Fault::Capacity)?;
     let needs = verify(image, host, budget, bytes, options)?;
     if needs.depths {
         let count = usize::try_from(image.layout.instructions).map_err(|_| Fault::Overflow)?;

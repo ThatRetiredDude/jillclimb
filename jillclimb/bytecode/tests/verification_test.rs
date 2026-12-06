@@ -25,6 +25,7 @@ struct Storage {
     cancelled: Cell<bool>,
     token: Rc<()>,
     requests: Cell<usize>,
+    visible: Rc<Cell<Option<usize>>>,
 }
 
 impl Storage {
@@ -32,7 +33,7 @@ impl Storage {
         &self,
         budget: &'a mut Budget,
         layout: Layout,
-    ) -> Result<(Builder<Buffer>, Reservation<'a>), Fault<io::Error>> {
+    ) -> Result<(Builder<Self>, Reservation<'a>), Fault<io::Error>> {
         Builder::new(self, budget, "", CompileOptions::default(), layout).await
     }
 
@@ -91,12 +92,11 @@ impl CodeHost for Storage {
             return Err(io::ErrorKind::QuotaExceeded.into());
         }
         assert!(bytes <= 1_048_576, "unexpected request of {bytes} bytes");
+        let end = bytes + usize::from(matches!(self.mode, Mode::Oversized | Mode::Offset));
         let buffer = Buffer {
-            bytes: vec![
-                0xff;
-                bytes
-                    + usize::from(self.mode == Mode::Oversized || self.mode == Mode::Offset)
-            ],
+            // Reserve one extra byte so a later view can grow in place.
+            bytes: vec![0xff; end + 1],
+            visible: Rc::clone(&self.visible),
             read_start: usize::from(self.mode == Mode::ShortRead || self.mode == Mode::Offset),
             write_trim: usize::from(self.mode == Mode::ShortWrite || self.mode == Mode::Offset),
             _token: Rc::clone(&self.token),
@@ -125,17 +125,24 @@ struct Buffer {
     read_start: usize,
     write_trim: usize,
     _token: Rc<()>,
+    visible: Rc<Cell<Option<usize>>>,
+}
+
+impl Buffer {
+    fn end(&self) -> usize {
+        self.visible.get().unwrap_or(self.bytes.len() - 1)
+    }
 }
 
 impl AsRef<[u8]> for Buffer {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes[self.read_start..]
+        &self.bytes[self.read_start..self.end()]
     }
 }
 
 impl AsMut<[u8]> for Buffer {
     fn as_mut(&mut self) -> &mut [u8] {
-        let len = self.bytes.len() - self.write_trim;
+        let len = self.end() - self.write_trim;
         &mut self.bytes[..len]
     }
 }
@@ -262,7 +269,10 @@ fn jump_bounds() {
             target: Target(index),
         })
         .unwrap();
-        assert!(code.patch(Target(1), Target(0)).is_none());
+        assert!(matches!(
+            code.patch(Target(1), Target(0)),
+            Err(Fault::InvalidState)
+        ));
         assert_eq!(ready(code.finish(&host, &mut guard)).is_ok(), index == 0);
     }
 }
@@ -865,4 +875,73 @@ fn private_declaration_edges() {
         RETURN,
     ];
     assert!(private_program(&script, kind, &[RETURN]).is_err());
+}
+
+/// A visible prefix never authorizes emission, verification or reuse
+/// of an image with a changed extent, even if the requested slot fits.
+#[test]
+fn changed_image_extent() {
+    let source = "42";
+    let layout = layout(1, 1, 2);
+    let size = layout.byte_len(source.len(), Sections::default()).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let target = Storage::default();
+        for end in [size - 1, size + 1] {
+            let mut budget = Budget::new(&policy);
+            for invalidate_finish in [true, false] {
+                let (mut code, mut guard) = ready(Builder::new(
+                    &host,
+                    &mut budget,
+                    source,
+                    CompileOptions::default(),
+                    layout,
+                ))
+                .unwrap();
+                host.visible.set(Some(end));
+                assert!(matches!(
+                    code.constant(Constant::Number(81.0)),
+                    Err(Fault::Capacity)
+                ));
+                assert!(matches!(code.emit(RETURN), Err(Fault::Capacity)));
+                assert_eq!(code.current(), Target(0));
+                host.visible.set(None);
+                let id = code.constant(Constant::Number(42.0)).unwrap();
+                let load = Instruction::LoadConstant {
+                    dst: Register(0),
+                    constant: id,
+                };
+                code.emit(load).unwrap();
+                code.emit(RETURN).unwrap();
+                if invalidate_finish {
+                    host.visible.set(Some(end));
+                    assert!(matches!(
+                        ready(code.finish(&host, &mut guard)),
+                        Err(Fault::Capacity)
+                    ));
+                } else {
+                    let program = ready(code.finish(&host, &mut guard)).unwrap();
+                    host.visible.set(Some(end));
+                    assert!(program.source().is_none());
+                    assert!(program.constant(id).is_none());
+                    assert!(program.instruction(Target(0)).is_none());
+                    assert!(program.borrowed().is_none());
+                    let mut other = Budget::new(&policy);
+                    assert!(matches!(
+                        ready(program.duplicate(&target, &mut other)),
+                        Err(Fault::Capacity)
+                    ));
+                    target.assert_released(&other);
+                    host.visible.set(None);
+                    let body = program.borrowed().unwrap();
+                    assert_eq!(body.source(), Some(source));
+                    assert_eq!(body.constant(id), Some(Constant::Number(42.0)));
+                    assert_eq!(body.instruction(Target(0)), Some(load));
+                }
+                host.visible.set(None);
+                drop(guard);
+                host.assert_released(&budget);
+            }
+        }
+    }
 }

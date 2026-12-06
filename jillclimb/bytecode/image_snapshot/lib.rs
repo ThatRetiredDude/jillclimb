@@ -73,9 +73,7 @@ impl Header {
         H: Host,
         R: Reader,
     {
-        if bytes.len() != self.image.bytes {
-            return Err(Fault::Capacity.into());
-        }
+        let bytes = self.image.view_mut(bytes).ok_or(Fault::Capacity)?;
         for byte in &mut *bytes {
             *byte = decoder.u8()?;
         }
@@ -106,9 +104,7 @@ where
     H: Host,
     W: Writer,
 {
-    if bytes.len() != image.bytes {
-        return Err(Fault::Capacity.into());
-    }
+    let bytes = image.view(bytes).ok_or(Fault::Capacity)?;
     encoder.u32(version)?;
     encoder.u8(match options.goal {
         Goal::Script => 0,

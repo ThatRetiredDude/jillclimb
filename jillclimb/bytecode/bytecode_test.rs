@@ -115,7 +115,10 @@ fn module(
     for &entry in entries {
         builder.module_entry(entry).unwrap();
     }
-    assert!(builder.module_entry(ModuleEntry::ExportStar).is_none());
+    assert!(matches!(
+        builder.module_entry(ModuleEntry::ExportStar),
+        Err(Fault::InvalidState)
+    ));
     for _ in 0..2 {
         builder
             .emit(Instruction::Return { src: Register(0) })
@@ -372,8 +375,14 @@ fn round_trip() {
     for instruction in instructions {
         builder.emit(instruction).unwrap();
     }
-    assert!(builder.constant(Constant::Undefined).is_none());
-    assert!(builder.emit(Instruction::Return { src: first }).is_none());
+    assert!(matches!(
+        builder.constant(Constant::Undefined),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        builder.emit(Instruction::Return { src: first }),
+        Err(Fault::InvalidState)
+    ));
     let program = ready(builder.finish(&Storage, &mut memory)).unwrap();
     memory.keep();
     assert_eq!(program.layout(), layout);
@@ -419,7 +428,10 @@ fn branch_targets() {
             })
             .unwrap();
         let end = builder.emit(Instruction::Throw { src: test }).unwrap();
-        assert!(builder.patch(end, target).is_none());
+        assert!(matches!(
+            builder.patch(end, target),
+            Err(Fault::InvalidState)
+        ));
         builder.patch(from, target).unwrap();
         let result = ready(builder.finish(&Storage, &mut memory));
         if target == end {
@@ -456,7 +468,7 @@ fn text_pool() {
     .unwrap();
     code.unit(97).unwrap();
     code.unit(0xd812).unwrap();
-    assert!(code.unit(0).is_none());
+    assert!(matches!(code.unit(0), Err(Fault::InvalidState)));
     let name = code
         .constant(Constant::String(Text { start: 0, len: 1 }))
         .unwrap();

@@ -30,7 +30,7 @@ pub struct Pass<'a, H: CodeHost, F: Slot<Task>> {
     function_registers: Option<u32>,
     active_cursors: u32,
     reserved_cursors: u32,
-    builder: Option<&'a mut Builder<H::BytecodeBuffer>>,
+    builder: Option<&'a mut Builder<H>>,
 }
 
 impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
@@ -40,7 +40,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         source: &'a str,
         nodes: &'a [Node],
         frames: &'a mut [F],
-        builder: Option<&'a mut Builder<H::BytecodeBuffer>>,
+        builder: Option<&'a mut Builder<H>>,
     ) -> Self {
         Self {
             host,
@@ -196,7 +196,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             .checked_add(1)
             .ok_or(Fault::Overflow)?;
         if let Some(builder) = &mut self.builder {
-            builder.module_entry(entry).ok_or(Fault::InvalidState)?;
+            builder.module_entry(entry)?;
         }
         Ok(())
     }
@@ -207,7 +207,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         }
         function.registers = self.function_registers.take().ok_or(Fault::InvalidState)?;
         if let Some(builder) = &mut self.builder {
-            builder.function(function).ok_or(Fault::InvalidState)?;
+            builder.function(function)?;
         }
         self.completed = self.completed.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(())
@@ -345,7 +345,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             .checked_add(1)
             .ok_or(Fault::Overflow)?;
         if let Some(builder) = &mut self.builder {
-            builder.emit(instruction).ok_or(Fault::InvalidState)?;
+            builder.emit(instruction)?;
         }
         Ok(target)
     }
@@ -353,7 +353,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     /// Patch a branch to an already known instruction boundary.
     pub fn patch(&mut self, from: Target, to: Target) -> Result<(), Fault<H::Error>> {
         if let Some(builder) = &mut self.builder {
-            builder.patch(from, to).ok_or(Fault::InvalidState)?;
+            builder.patch(from, to)?;
         }
         Ok(())
     }
@@ -366,7 +366,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             .checked_add(1)
             .ok_or(Fault::Overflow)?;
         if let Some(builder) = &mut self.builder {
-            builder.constant(value).ok_or(Fault::InvalidState)?;
+            builder.constant(value)?;
         }
         Ok(constant)
     }
@@ -400,7 +400,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
                 .checked_add(1)
                 .ok_or(Fault::Overflow)?;
             if let Some(builder) = &mut self.builder {
-                builder.unit(unit).ok_or(Fault::InvalidState)?;
+                builder.unit(unit)?;
             }
         }
         let len = self

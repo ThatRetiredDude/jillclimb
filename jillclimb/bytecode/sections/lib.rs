@@ -98,6 +98,19 @@ impl Image {
         })
     }
 
+    /// A slot from this image is meaningful only in the full admitted view.
+    pub const fn view<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        if bytes.len() != self.bytes {
+            return None;
+        }
+        Some(bytes)
+    }
+
+    pub fn view_mut<'a>(&self, bytes: &'a mut [u8]) -> Option<&'a mut [u8]> {
+        self.view(bytes)?;
+        Some(bytes)
+    }
+
     /// A program has a nonempty entry region and one region per function.
     pub const fn valid_for(&self, goal: Goal) -> bool {
         self.layout.registers != 0

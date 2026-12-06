@@ -100,8 +100,8 @@ impl<H: Error + 'static, R: Error + 'static> Error for CacheError<H, R> {
     }
 }
 
-struct Export<'a, B> {
-    program: &'a Program<B>,
+struct Export<'a> {
+    program: Option<Program<&'a [u8]>>,
     header: Option<CacheHeader>,
     source: bool,
     units: Range<u32>,
@@ -111,11 +111,11 @@ struct Export<'a, B> {
     instructions: Range<u32>,
 }
 
-impl<B: AsRef<[u8]>> CacheReader for Export<'_, B> {
+impl CacheReader for Export<'_> {
     type Error = Fault<Infallible>;
 
     fn next_record(&mut self) -> Result<Option<CacheRecord<'_>>, Self::Error> {
-        let program = self.program;
+        let program = self.program.as_ref().ok_or(Fault::Capacity)?;
         let record = if let Some(header) = self.header.take() {
             CacheRecord::Header(header)
         } else if self.source {
@@ -243,37 +243,37 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         &mut self,
         budget: &mut Budget,
         header: CacheHeader,
-        builder: &mut Builder<H::BytecodeBuffer>,
+        builder: &mut Builder<H>,
     ) -> Result<(), CacheError<H::Error, R::Error>> {
         for _ in 0..header.sections.text_units {
             let Some(CacheRecord::Unit(unit)) = self.next(budget)? else {
                 return Err(CacheError::Malformed);
             };
-            builder.unit(unit).ok_or(Fault::Capacity)?;
+            builder.unit(unit)?;
         }
         for _ in 0..header.layout.constants {
             let Some(CacheRecord::Constant(value)) = self.next(budget)? else {
                 return Err(CacheError::Malformed);
             };
-            builder.constant(value).ok_or(Fault::Capacity)?;
+            builder.constant(value)?;
         }
         for _ in 0..header.sections.functions {
             let Some(CacheRecord::Function(function)) = self.next(budget)? else {
                 return Err(CacheError::Malformed);
             };
-            builder.function(function).ok_or(Fault::Capacity)?;
+            builder.function(function)?;
         }
         for _ in 0..header.sections.module_entries {
             let Some(CacheRecord::ModuleEntry(entry)) = self.next(budget)? else {
                 return Err(CacheError::Malformed);
             };
-            builder.module_entry(entry).ok_or(Fault::Capacity)?;
+            builder.module_entry(entry)?;
         }
         for _ in 0..header.layout.instructions {
             let Some(CacheRecord::Instruction(instruction)) = self.next(budget)? else {
                 return Err(CacheError::Malformed);
             };
-            builder.emit(instruction).ok_or(Fault::Capacity)?;
+            builder.emit(instruction)?;
         }
         if self.next(budget)?.is_some() {
             return Err(CacheError::Malformed);
@@ -291,7 +291,7 @@ where
     let layout = program.layout();
     let sections = program.sections();
     Export {
-        program,
+        program: program.borrowed(),
         header: Some(CacheHeader {
             version: BYTECODE_VERSION,
             options: program.options(),
