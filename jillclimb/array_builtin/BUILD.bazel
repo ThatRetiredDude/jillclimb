@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/access",
         "//jillclimb/array_concat",
         "//jillclimb/array_deque",
+        "//jillclimb/array_edit",
         "//jillclimb/array_length",
         "//jillclimb/array_like",
         "//jillclimb/array_slice",

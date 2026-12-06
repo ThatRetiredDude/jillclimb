@@ -43,6 +43,7 @@ enum Phase {
     Prototype(ObjectId),
     Concat(array_concat::Resume),
     Deque(array_deque::Resume),
+    Edit(array_edit::Resume),
     Slice(array_slice::Resume),
     Splice(array_splice::Resume),
     Length(Search, array_length::Resume),
@@ -276,6 +277,9 @@ where
                 array_splice::begin(host, budget, heap, method, call)
             );
         }
+        ArrayMethod::CopyWithin | ArrayMethod::Fill | ArrayMethod::Reverse => {
+            return invoke!(Edit, array_edit::begin(host, budget, heap, method, call));
+        }
         ArrayMethod::Push => {
             return pin!(deque(host, budget, heap, array_deque::Method::Push, call)).await;
         }
@@ -302,10 +306,8 @@ where
         // TODO(anp) extend with more intrinsic Array operations.
         ArrayMethod::From
         | ArrayMethod::FromAsync
-        | ArrayMethod::CopyWithin
         | ArrayMethod::Entries
         | ArrayMethod::Every
-        | ArrayMethod::Fill
         | ArrayMethod::Filter
         | ArrayMethod::Find
         | ArrayMethod::FindIndex
@@ -319,7 +321,6 @@ where
         | ArrayMethod::Map
         | ArrayMethod::Reduce
         | ArrayMethod::ReduceRight
-        | ArrayMethod::Reverse
         | ArrayMethod::Some
         | ArrayMethod::Sort
         | ArrayMethod::ToLocaleString
@@ -369,6 +370,10 @@ where
         Phase::Slice(next) => invoke!(
             Slice,
             array_slice::resume(host, budget, heap, next, call, value)
+        ),
+        Phase::Edit(next) => invoke!(
+            Edit,
+            array_edit::resume(host, budget, heap, next, call, value)
         ),
         Phase::Deque(next) => invoke!(
             Deque,

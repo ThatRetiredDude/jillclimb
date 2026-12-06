@@ -93,6 +93,7 @@ pub enum Method {
     RegExp(RegExpMethod),
     CompareDurations,
     From(ArrayMethod),
+    Dense(ArrayMethod),
     Flat,
     Sort(ArrayMethod),
     TypedSort(TypedArrayMethod),
@@ -116,6 +117,7 @@ pub enum Resume {
     RegExp(RegExpResume),
     CompareDurations(temporal_compare::Resume),
     From(array_from::Resume),
+    Dense(array_dense::Resume),
     Flat(array_flat::Resume),
     Sort(array_sort::Resume),
     Typed(TypedResume),
@@ -371,6 +373,9 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
     if let Builtin::Array(method @ (ArrayMethod::From | ArrayMethod::Of)) = builtin {
         return Some(Method::From(method));
     }
+    if let Builtin::Array(method @ (ArrayMethod::With | ArrayMethod::ToReversed)) = builtin {
+        return Some(Method::Dense(method));
+    }
     if let Builtin::Array(ArrayMethod::Flat) = builtin {
         return Some(Method::Flat);
     }
@@ -507,6 +512,11 @@ where
             ))
             .await
         }
+        Method::Dense(method) => invoke!(
+            output,
+            Resume::Dense,
+            array_dense::begin(host, budget, heap, method, call)
+        ),
         Method::Flat => invoke!(
             output,
             Resume::Flat,
@@ -642,6 +652,11 @@ where
             ))
             .await
         }
+        Resume::Dense(next) => invoke!(
+            output,
+            Resume::Dense,
+            array_dense::resume(host, budget, heap, call, registers, next, result)
+        ),
         Resume::Flat(next) => invoke!(
             output,
             Resume::Flat,
