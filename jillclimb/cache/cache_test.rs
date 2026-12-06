@@ -9,8 +9,8 @@ use std::slice::Iter;
 use cache::import_with_budget;
 use host::{Local, run};
 use jillclimb::bytecode::{
-    BYTECODE_VERSION, Constant, ConstantId, Instruction, Layout, ModuleEntry, Register, Sections,
-    Target, Text,
+    BYTECODE_VERSION, Constant, ConstantId, Cursor, Declaration, Instruction, Layout, ModuleEntry,
+    Register, Sections, Target, Text,
 };
 use jillclimb::{
     Budget, CacheError, CacheHeader, CacheReader, CacheRecord, Capability, CompileOptions,
@@ -429,6 +429,73 @@ fn quotas() {
                 }
                 assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            }
+        }
+    }
+}
+
+/// Structural bounds do not establish that a saved binding was initialized
+/// or is still in scope. Each use must check both before touching guest state.
+#[test]
+fn saved_reference_lifetime() {
+    let mut info = header("");
+    info.layout = Layout {
+        registers: 3,
+        constants: 1,
+        instructions: 7,
+    };
+    info.sections.text_units = 1;
+    let dst = Register(0);
+    let name = ConstantId(0);
+    let reference = Cursor(0);
+    for op in [
+        Instruction::GetResolved { dst, reference },
+        Instruction::WithBase { dst, reference },
+        Instruction::PutResolved {
+            reference,
+            value: dst,
+            strict: false,
+        },
+    ] {
+        let resolve = Instruction::ResolveName {
+            dst: reference,
+            name,
+        };
+        let leave = Instruction::LeaveScope;
+        let omit = Instruction::Move { dst, src: dst };
+        for policy in [Policy::default(), Policy::permissive()] {
+            let execute = |[first, second, third]: [Instruction; 3]| {
+                let records = [
+                    CacheRecord::Header(info),
+                    CacheRecord::Unit(u16::from(b'x')),
+                    CacheRecord::Constant(Constant::String(Text { start: 0, len: 1 })),
+                    CacheRecord::Instruction(Instruction::EnterScope),
+                    CacheRecord::Instruction(Instruction::Declare {
+                        name,
+                        kind: Declaration::Let,
+                    }),
+                    CacheRecord::Instruction(Instruction::Initialize { name, src: dst }),
+                    CacheRecord::Instruction(first),
+                    CacheRecord::Instruction(second),
+                    CacheRecord::Instruction(third),
+                    RETURN,
+                ];
+                let program = run(import_cache(
+                    &Local,
+                    "",
+                    info.options,
+                    &policy,
+                    &mut Tape::new(&records),
+                ))
+                .unwrap();
+                run(Realm::new(&Local, &policy).execute(&program))
+            };
+            assert_eq!(execute([resolve, op, leave]).unwrap(), Value::Undefined);
+            for invalid in [[omit, op, leave], [resolve, leave, op]] {
+                assert!(matches!(
+                    execute(invalid),
+                    Err(ExecutionError::Fault(Fault::InvalidState))
+                ));
             }
         }
     }

@@ -5,6 +5,7 @@
 use host::{Local, run};
 use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Policy, Program, Realm, Value, compile,
+    export_cache, import_cache,
 };
 
 fn program(source: &str) -> Program<Vec<u8>> {
@@ -102,6 +103,45 @@ fn abrupt_accessor_does_not_commit_outer_write() {
         for policy in [Policy::default(), Policy::permissive()] {
             let realm = Realm::new(&Local, &policy);
             assert_eq!(run(realm.execute(&test)).unwrap(), Value::Boolean(true));
+        }
+    }
+}
+
+/// A cached program resolves names in the executing realm. Suspension
+/// preserves an unresolvable strict base across a later script's effects.
+#[test]
+fn suspended_reference_is_realm_local() {
+    let source = "'use strict';
+        function* write() { return missing = yield 1; }
+        let iterator = write();
+        iterator.next().value";
+    let start = program(source);
+    let import = run(import_cache(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+        &mut export_cache(&start),
+    ))
+    .unwrap();
+    let existing = program("globalThis.missing = 0");
+    let resume = program("globalThis.missing = 4; iterator.next(2).value");
+    let observe = program("missing");
+    for policy in [Policy::default(), Policy::permissive()] {
+        for compiled in [&start, &import] {
+            let left = Realm::new(&Local, &policy);
+            let right = Realm::new(&Local, &policy);
+            run(right.execute(&existing)).unwrap();
+            for realm in [&left, &right] {
+                assert_eq!(run(realm.execute(compiled)).unwrap(), Value::Number(1.0));
+            }
+            let Err(ExecutionError::Exception(error)) = run(left.execute(&resume)) else {
+                panic!("reference was unresolvable at suspension");
+            };
+            assert_eq!(left.error_kind(error).unwrap(), Some(ErrorKind::Reference));
+            assert_eq!(run(left.execute(&observe)).unwrap(), Value::Number(4.0));
+            assert_eq!(run(right.execute(&resume)).unwrap(), Value::Number(2.0));
+            assert_eq!(run(right.execute(&observe)).unwrap(), Value::Number(2.0));
         }
     }
 }
