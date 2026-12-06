@@ -1537,13 +1537,7 @@ impl<H: HeapHost> Heap<H> {
                     parameter: Some(_), ..
                 }) => return Err(Fault::Unsupported.into()),
                 Entry::Root(root) => Record::Root(root),
-                // TODO(anp) Enable external integers once checked against the restored store.
-                Entry::BoundArgument(value) => {
-                    if matches!(value, Value::BigInt(_)) {
-                        return Err(Fault::Unsupported.into());
-                    }
-                    Record::BoundArgument(value)
-                }
+                Entry::BoundArgument(value) => Record::BoundArgument(value),
                 Entry::String { end, .. } => Record::String { end },
                 Entry::Symbol(id) => Record::Symbol(id),
                 Entry::RegisteredSymbol(name) => Record::RegisteredSymbol(name),
@@ -1689,7 +1683,7 @@ impl<H: HeapHost> Heap<H> {
             let entry = match record {
                 Record::BoundArgument(value) => {
                     if matches!(value, Value::Object(id) if offset(id.index())? >= binding.start)
-                        || matches!(value, Value::BigInt(_))
+                        || matches!(value, Value::BigInt(id) if !external(ObjectKind::BigInt(id)))
                     {
                         return Err(SnapshotError::Invalid);
                     }

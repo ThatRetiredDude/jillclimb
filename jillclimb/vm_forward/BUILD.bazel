@@ -33,3 +33,14 @@ host_test(
         "//jillclimb/programs",
     ],
 )
+
+host_test(
+    name = "snapshot_test",
+    size = "small",
+    src = "snapshot_test.rs",
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
+        "//jillclimb",
+    ],
+)

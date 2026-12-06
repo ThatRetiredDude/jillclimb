@@ -971,6 +971,12 @@ fn hostile_heap_records() {
             bound(0, 0),
             Record::BoundArgument(Value::String(StringId::new(0))),
         ],
+        vec![
+            callable(),
+            bound(0, 1),
+            receiver(),
+            Record::BoundArgument(Value::BigInt(BigIntId::new(u32::MAX))),
+        ],
         vec![object(Some(1)), Record::ForIn(None)],
         vec![object(None), cursor()],
         vec![
