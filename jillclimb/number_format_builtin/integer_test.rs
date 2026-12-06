@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::task::{Context, Waker};
 
 use bigint_store::{BigIntHost, BigInts};
-use call::BuiltinStep;
+use call::{BuiltinStep, ErrorKind};
 use heap::{Heap, HeapHost, HeapSlot};
 use heap_test_host::{Local, ready};
 use number_format_builtin::{Output, Values, format_with_integers};
@@ -20,7 +20,7 @@ use number_style::{
 };
 use numbering_system::System;
 use policy::{Budget, Fault, Host, Policy, Resource};
-use value::Value;
+use value::{SymbolId, Value};
 
 struct Fixture {
     budget: Budget,
@@ -122,15 +122,19 @@ impl HeapHost for Provider {
     }
 
     async fn string_units(&self, count: usize) -> Result<Units, fmt::Error> {
-        let (size, flag) = match self.reply.replace(Reply::Ready) {
-            Reply::Ready => (count, None),
+        let (size, later, flag) = match self.reply.replace(Reply::Ready) {
+            Reply::Ready => (count, None, None),
             Reply::Refuse => return Err(fmt::Error),
-            Reply::Short => (0, None),
+            Reply::Short => (0, None, None),
+            Reply::Shrink => (count, Some(count.checked_sub(1).unwrap()), None),
+            Reply::Grow => (count, Some(count.checked_add(1).unwrap()), None),
             Reply::Pending => return pending().await,
-            Reply::CancelOnDrop => (count, Some(Rc::clone(&self.cancelled))),
+            Reply::CancelOnDrop => (count, None, Some(Rc::clone(&self.cancelled))),
         };
         Ok(Units {
             storage: vec![u16::MAX; size],
+            later,
+            checked: false,
             flag,
         })
     }
@@ -142,12 +146,16 @@ enum Reply {
     Ready,
     Refuse,
     Short,
+    Shrink,
+    Grow,
     Pending,
     CancelOnDrop,
 }
 
 struct Units {
     storage: Vec<u16>,
+    later: Option<usize>,
+    checked: bool,
     flag: Option<Rc<Cell<bool>>>,
 }
 
@@ -159,6 +167,12 @@ impl AsRef<[u16]> for Units {
 
 impl AsMut<[u16]> for Units {
     fn as_mut(&mut self) -> &mut [u16] {
+        if self.checked
+            && let Some(size) = self.later.take()
+        {
+            self.storage.resize(size, u16::MAX);
+        }
+        self.checked = true;
         &mut self.storage
     }
 }
@@ -327,6 +341,8 @@ fn scratch_lifetime() {
         for (reply, expected) in [
             (Reply::Refuse, Fault::Host(fmt::Error)),
             (Reply::Short, Fault::Capacity),
+            (Reply::Shrink, Fault::Capacity),
+            (Reply::Grow, Fault::Capacity),
         ] {
             host.reply.set(reply);
             assert_eq!(
@@ -341,6 +357,9 @@ fn scratch_lifetime() {
                 )),
                 Err(expected)
             );
+            assert_eq!(heap.slot_count().unwrap(), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert_eq!(budget.used(Resource::MemoryBytes), bytes);
         }
         host.reply.set(Reply::Pending);
         {
@@ -398,5 +417,55 @@ fn scratch_lifetime() {
         assert_eq!(budget.used(Resource::HostOperations), 0);
         host.cancelled.set(false);
         assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+    }
+}
+
+/// Releasing integer scratch can cancel even a range that has an invalid endpoint.
+/// Such cancellation must stay terminal through guest error conversion and retry.
+#[test]
+fn cancelled_invalid_range() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (bad, error) in [
+            (Value::Number(f64::NAN), ErrorKind::Range),
+            (Value::Symbol(SymbolId::new(0)), ErrorKind::Type),
+        ] {
+            for integer_first in [false, true] {
+                let host = Provider::default();
+                let mut budget = Budget::new(&policy);
+                let mut heap = Heap::new();
+                let mut integers = BigInts::new();
+                let id = ready(integers.intern64(&host, &mut budget, 7, false)).unwrap();
+                let good = Value::BigInt(id);
+                let values = if integer_first {
+                    Values::Range(good, bad)
+                } else {
+                    Values::Range(bad, good)
+                };
+                let bytes = budget.used(Resource::MemoryBytes);
+                for (reply, expected) in [
+                    (Reply::Ready, Ok(BuiltinStep::Error(error))),
+                    (Reply::CancelOnDrop, Err(Fault::Cancelled)),
+                ] {
+                    host.reply.set(reply);
+                    assert_eq!(
+                        ready(format_with_integers(
+                            &host,
+                            &mut budget,
+                            &mut heap,
+                            &integers,
+                            Options::default(),
+                            values,
+                            Output::Text,
+                        )),
+                        expected
+                    );
+                    assert_eq!(heap.slot_count().unwrap(), 0);
+                    assert_eq!(budget.used(Resource::HostOperations), 0);
+                    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+                }
+                host.cancelled.set(false);
+                assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+            }
+        }
     }
 }

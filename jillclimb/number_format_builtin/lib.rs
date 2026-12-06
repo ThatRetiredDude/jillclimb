@@ -295,6 +295,12 @@ where
     } else {
         Some(pin!(guard.extend_storage(host, len, || host.string_units(len))).await?)
     };
+    // Returning host storage can signal cancellation. Check before publishing
+    // anything to the guest, including a catchable exception.
+    let release = |storage, budget: &mut Budget| {
+        drop(storage);
+        budget.check(host)
+    };
     let scratch = if let Some(buffer) = &mut storage {
         buffer.as_mut()
     } else {
@@ -310,15 +316,18 @@ where
     let mut first = [0; WIDTH];
     let mut last = [0; WIDTH];
     let Some(start) = start.localized(host, &mut guard, heap, options, &mut first, left)? else {
+        release(storage, &mut guard)?;
         return Ok(TYPE_ERROR);
     };
     let other;
     let pattern = if let Some(end) = end {
         let Some(value) = end.localized(host, &mut guard, heap, options, &mut last, right)? else {
+            release(storage, &mut guard)?;
             return Ok(TYPE_ERROR);
         };
         other = value;
         if start.is_nan() || other.is_nan() {
+            release(storage, &mut guard)?;
             return Ok(BuiltinStep::Error(ErrorKind::Range));
         }
         if start.same_display(&other, || guard.charge(host, Resource::Fuel, 1))? {
@@ -347,9 +356,7 @@ where
             pin!(intl_render::stage(host, &mut guard, heap, &pattern, mode)).await?
         }
     };
-    // Drop caller storage before the last cancellation check and publication.
-    drop(storage);
-    guard.check(host)?;
+    release(storage, &mut guard)?;
     batch.commit();
     Ok(BuiltinStep::Return(value))
 }
