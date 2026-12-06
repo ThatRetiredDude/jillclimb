@@ -577,3 +577,95 @@ fn cancelled_native_work() {
     drop(stack);
     clean(&host, &budget);
 }
+
+/// Growth preserves the native prefix and the caller's argument alias
+/// even across failed requests. Reused registers are initialized again.
+#[test]
+fn extend_native_registers() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut stack = Stack::new(&mut budget);
+        assert!(matches!(
+            ready(stack.grow(&host, 1)),
+            Err(Fault::InvalidState)
+        ));
+        ready(stack.push(&host, 1, 1, NONE)).unwrap();
+        stack.top().unwrap().registers[0] = Value::Null;
+        ready(stack.push(&host, 2, 6, NONE)).unwrap();
+        stack.top().unwrap().registers.fill(Value::Boolean(true));
+        stack.pop().unwrap();
+        ready(stack.push(&host, 3, 0, Arguments::Registers { first: 0, count: 1 })).unwrap();
+        ready(stack.prepare(&host, 1)).unwrap();
+        stack.top().unwrap().registers[0] = Value::Number(-0.0);
+        let requests = host.requests.get();
+        ready(stack.grow(&host, 5)).unwrap();
+        let top = stack.top().unwrap();
+        assert_eq!(top.registers[1..], [Value::Undefined; 4]);
+        top.registers[4] = Value::Boolean(false);
+        let bytes = top.budget.used(Resource::MemoryBytes);
+        for invalid in [0, 4, 5] {
+            assert!(matches!(
+                ready(stack.grow(&host, invalid)),
+                Err(Fault::InvalidState)
+            ));
+        }
+        assert!(matches!(
+            ready(stack.grow(&host, usize::MAX)),
+            Err(Fault::Overflow)
+        ));
+        assert_eq!(host.requests.get(), requests);
+        host.inject.set(Some((Request::Registers, Failure::Refuse)));
+        assert!(matches!(ready(stack.grow(&host, 12)), Err(Fault::Host(_))));
+        assert_eq!(stack.top().unwrap().registers.len(), 5);
+        assert_eq!(stack.budget().used(Resource::MemoryBytes), bytes);
+        host.inject.set(None);
+        ready(stack.grow(&host, 12)).unwrap();
+        let top = stack.top().unwrap();
+        assert!(top.registers[0].same_value(Value::Number(-0.0)));
+        assert_eq!(top.registers[4], Value::Boolean(false));
+        assert_eq!(top.registers[5..], [Value::Undefined; 7]);
+        assert_eq!(top.arguments, [Value::Null]);
+        assert_eq!(top.budget.used(Resource::Frames), 2);
+        assert_eq!(stack.pop().unwrap(), 3);
+        assert_eq!(stack.top().unwrap().registers, [Value::Null]);
+        drop(stack);
+        clean(&host, &budget);
+    }
+}
+
+/// Budget the old and replacement together. Copying the active
+/// prefix also costs fuel, even though its contents are unchanged.
+#[test]
+fn growth_boundaries() {
+    for (resource, unit) in [
+        (Resource::MemoryBytes, size_of::<Value>()),
+        (Resource::Fuel, 1),
+    ] {
+        for slots in [4, 5] {
+            let host = TestHost::default();
+            let mut policy = Policy::permissive();
+            policy.set(resource, Limit::Finite(slots * unit));
+            let mut budget = Budget::new(&policy);
+            let mut stack = Stack::new(&mut budget);
+            ready(stack.push(&host, 1, 2, NONE)).unwrap();
+            stack.top().unwrap().registers[1] = Value::Null;
+            let result = ready(stack.grow(&host, 3));
+            if slots == 5 {
+                result.unwrap();
+                assert_eq!(
+                    stack.top().unwrap().registers,
+                    [Value::Undefined, Value::Null, Value::Undefined]
+                );
+            } else {
+                assert!(matches!(result, Err(Fault::Exhausted(r)) if r == resource));
+                assert_eq!(
+                    stack.top().unwrap().registers,
+                    [Value::Undefined, Value::Null]
+                );
+            }
+            drop(stack);
+            clean(&host, &budget);
+        }
+    }
+}

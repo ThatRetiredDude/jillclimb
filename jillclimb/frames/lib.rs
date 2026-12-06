@@ -213,14 +213,42 @@ where
 
     /// Prepare a native operation's work window once its size is known.
     /// Call depth, arguments and suspended frames remain unchanged.
-    pub async fn prepare(&mut self, host: &H, registers: usize) -> Result<(), Fault<H::Error>> {
+    pub fn prepare(
+        &mut self,
+        host: &H,
+        registers: usize,
+    ) -> impl Future<Output = Result<(), Fault<H::Error>>> {
+        self.expand(host, Expansion::Prepare(registers))
+    }
+
+    /// Extend a native work window to a strictly larger total size,
+    /// preserving earlier registers and initializing only the added suffix.
+    pub fn grow(
+        &mut self,
+        host: &H,
+        registers: usize,
+    ) -> impl Future<Output = Result<(), Fault<H::Error>>> {
+        self.expand(host, Expansion::Grow(registers))
+    }
+
+    async fn expand(&mut self, host: &H, request: Expansion) -> Result<(), Fault<H::Error>> {
         self.budget.check(host)?;
         let start = self.active.end;
-        if self.active.context.is_none() || start != self.active.start {
+        if self.active.context.is_none() {
             return Err(Fault::InvalidState);
         }
-        let end = start.checked_add(registers).ok_or(Fault::Overflow)?;
-        self.budget.charge(host, Resource::Fuel, registers)?;
+        let current = start
+            .checked_sub(self.active.start)
+            .ok_or(Fault::InvalidState)?;
+        let added = match request {
+            Expansion::Prepare(size) if current == 0 => size,
+            Expansion::Grow(size) if size > current => {
+                size.checked_sub(current).ok_or(Fault::Overflow)?
+            }
+            Expansion::Prepare(_) | Expansion::Grow(_) => return Err(Fault::InvalidState),
+        };
+        let end = start.checked_add(added).ok_or(Fault::Overflow)?;
+        self.budget.charge(host, Resource::Fuel, added)?;
         let capacity = self
             .budget
             .growth::<Value, _>(self.values.capacity, end, usize::MAX)?;
@@ -483,4 +511,9 @@ impl<B> Storage<B> {
 enum Window<'a> {
     New(Arguments<'a>),
     Resumed(usize),
+}
+
+enum Expansion {
+    Prepare(usize),
+    Grow(usize),
 }
