@@ -7,7 +7,8 @@ use std::io::Write;
 
 use host::run;
 use jillclimb::{
-    CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy, Realm, Value, compile,
+    CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Kind, Node, Policy, Realm, Value,
+    compile, parse,
 };
 
 use Identity::{Function, Getter};
@@ -322,6 +323,62 @@ host::implement_storage!(Probe);
 /// line iterator handles LF and CRLF. Split any remaining lone CR too.
 pub fn frontmatter_lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().flat_map(|line| line.split('\r'))
+}
+
+/// Some positive tests put every assertion in one optional branch. In
+/// this pin the compared globals are the same with and without the
+/// prelude. Probe only the condition, apart from the unchanged subject.
+pub fn skipped_guard(body: &str) -> Result<Option<String>, Box<dyn Error>> {
+    if !body.trim_start().starts_with("if") || !body.contains("typeof") || !body.contains("assert")
+    {
+        return Ok(None);
+    }
+    let policy = Policy::default();
+    let options = CompileOptions::default();
+    let tree = run(parse(&Probe, body, options, &policy))?;
+    let nodes = tree.nodes().ok_or("missing prerequisite syntax tree")?;
+    let Some(condition) = guarded_condition(body, nodes) else {
+        return Ok(None);
+    };
+    let probe = format!("if ({condition}) true; else false;");
+    let code = run(compile(&Probe, &probe, options, &policy))?;
+    let realm = Realm::new(&Probe, &policy);
+    match run(realm.execute(&code))? {
+        Value::Boolean(true) => Ok(None),
+        Value::Boolean(false) => Ok(Some(format!("guard[{}]", condition.escape_debug()))),
+        _ => Err("missing boolean guard result".into()),
+    }
+}
+
+fn guarded_condition<'a>(body: &'a str, nodes: &[Node]) -> Option<&'a str> {
+    let branch = nodes.get(nodes.last()?.first_child?.index())?;
+    if branch.kind != Kind::If || branch.next.is_some() {
+        return None;
+    }
+    let condition = nodes.get(branch.first_child?.index())?;
+    let block = nodes.get(condition.next?.index())?;
+    if block.kind != Kind::Block || block.next.is_some() || condition.kind != Kind::Binary {
+        return None;
+    }
+    let left = nodes.get(condition.first_child?.index())?;
+    let right = nodes.get(left.next?.index())?;
+    if !matches!(condition.token.text(body)?, "===" | "!==" | "==" | "!=")
+        || left.kind != Kind::Unary
+        || left.token.text(body)? != "typeof"
+        || nodes.get(left.first_child?.index())?.kind != Kind::Identifier
+        || right.kind != Kind::String
+    {
+        return None;
+    }
+    for node in nodes {
+        if node.kind == Kind::Identifier
+            && node.span.start >= block.span.start
+            && node.token.text(body)? == "assert"
+        {
+            return condition.span.text(body);
+        }
+    }
+    None
 }
 
 fn language_probe(

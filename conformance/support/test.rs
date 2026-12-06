@@ -7,7 +7,7 @@ use std::io;
 
 use host::{Local, run};
 use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
-use support::{Support, frontmatter_lines};
+use support::{Support, frontmatter_lines, skipped_guard};
 
 /// Exact features, dotted clauses and prototype sections all reflect
 /// the same public observations. A similar prefix is not a requirement.
@@ -115,6 +115,45 @@ fn line_breaks() {
         assert!(frontmatter_lines(&text).eq(fields));
     }
     assert!(frontmatter_lines("a\rb\r\n\nc").eq(["a", "b", "", "c"]));
+}
+
+/// A false prerequisite can skip all checks while returning normally.
+/// Veto both guard polarities without mistaking other branches for skips.
+#[test]
+fn guarded_assertions() -> Result<(), Box<dyn Error>> {
+    for condition in [
+        "typeof absent === \"function\"",
+        "typeof absent != 'undefined'",
+        "typeof absent == 'function'",
+        "typeof Intl !== 'object'",
+    ] {
+        let subject = format!("if ({condition})\n{{ assert.sameValue(0, 1); }}");
+        let policy = Policy::default();
+        let realm = Realm::new(&Local, &policy);
+        let code = run(compile(
+            &Local,
+            &subject,
+            CompileOptions::default(),
+            &policy,
+        ))?;
+        assert_eq!(run(realm.execute(&code))?, Value::Undefined);
+        assert_eq!(
+            skipped_guard(&subject)?,
+            Some(format!("guard[{}]", condition.escape_debug()))
+        );
+    }
+    for subject in [
+        "if (typeof Math === 'object') { assert(true); }",
+        "if (typeof Object != 'undefined') { assert(true); }",
+        "if (typeof absent !== 'object') { assert(true); }",
+        "if (typeof absent === 'function') { assert(false); } else { assert(true); }",
+        "if (typeof absent === 'function') { assert(false); } assert(true);",
+        "if (typeof absent === 'function') { throw 'assert'; }",
+        "if (typeof absent === 'function' || true) { assert(true); }",
+    ] {
+        assert_eq!(skipped_guard(subject)?, None, "{subject}");
+    }
+    Ok(())
 }
 
 /// Direct requests for each language must reproduce both columns. Only

@@ -9,12 +9,13 @@ use std::iter::Peekable;
 use std::path::Path;
 
 use harness::{Ordered, Result};
-use support::{Support, frontmatter_lines};
+use support::{Support, frontmatter_lines, skipped_guard};
 
 type Files = BTreeMap<String, Vec<u8>>;
 
 struct Metadata<'a> {
     frontmatter: &'a str,
+    body: &'a str,
     esid: &'a str,
     features: Vec<&'a str>,
     locales: Vec<&'a str>,
@@ -28,9 +29,10 @@ impl<'a> Metadata<'a> {
     /// tests are excluded based on their features, locales or directory.
     fn parse(source: &'a str) -> Result<Self> {
         let (_, rest) = source.split_once("/*---").ok_or("missing frontmatter")?;
-        let (frontmatter, _) = rest.split_once("---*/").ok_or("unterminated frontmatter")?;
+        let (frontmatter, body) = rest.split_once("---*/").ok_or("unterminated frontmatter")?;
         let mut meta = Self {
             frontmatter,
+            body,
             esid: "",
             features: Vec::new(),
             locales: Vec::new(),
@@ -147,7 +149,11 @@ fn execute(
     fixtures: Option<&Files>,
 ) -> Result<()> {
     let meta = Metadata::parse(source)?;
-    let missing = support.missing_in(meta.esid, &meta.features, &meta.locales, meta.frontmatter)?;
+    let mut missing =
+        support.missing_in(meta.esid, &meta.features, &meta.locales, meta.frontmatter)?;
+    if missing.is_none() && meta.expected == "ok" {
+        missing = skipped_guard(meta.body)?;
+    }
     let asynchronous = meta.flags.contains(&"async");
     let mode = match (meta.flags.contains(&"module"), asynchronous) {
         (true, true) => "async-module",
