@@ -534,6 +534,40 @@ fn call_windows() {
     let callee = Register(1);
     for (instruction, valid) in [
         (
+            Instruction::CopyDataProperties {
+                dst,
+                src: callee,
+                count: 1,
+            },
+            true,
+        ),
+        (
+            Instruction::CopyDataProperties {
+                dst,
+                src: callee,
+                count: u32::MAX,
+            },
+            false,
+        ),
+        (
+            Instruction::CallEval {
+                dst,
+                callee,
+                count: 0,
+                strict: false,
+            },
+            true,
+        ),
+        (
+            Instruction::CallEval {
+                dst,
+                callee,
+                count: 1,
+                strict: true,
+            },
+            false,
+        ),
+        (
             Instruction::Call {
                 dst,
                 callee,
@@ -841,7 +875,7 @@ fn method_kinds() {
     let layout = Layout {
         registers: 1,
         constants: 0,
-        instructions: 3,
+        instructions: 4,
     };
     for (body, kind, strict, valid) in [
         (FunctionKind::Normal, MethodKind::ObjectMethod, false, false),
@@ -891,6 +925,11 @@ fn method_kinds() {
         };
         code.emit(instruction).unwrap();
         code.emit(Instruction::Return { src }).unwrap();
+        if body.is_generator() {
+            code.emit(Instruction::GeneratorStart).unwrap();
+        } else {
+            code.emit(Instruction::This { dst: src }).unwrap();
+        }
         code.emit(Instruction::Return { src }).unwrap();
         let program = code.finish(&Storage, &mut guard);
         if valid {
@@ -965,6 +1004,117 @@ fn arguments_prologue() {
             assert_eq!(result.unwrap().instruction(Target(2)), Some(arguments));
         } else {
             assert!(matches!(result, Err(Fault::InvalidState)));
+        }
+    }
+}
+
+/// Control flow cannot skip generator creation or replay it on resume.
+#[test]
+fn generator_phases() {
+    let dst = Register(0);
+    let ret = Instruction::Return { src: dst };
+    let start = Instruction::GeneratorStart;
+    let suspend = Instruction::Yield {
+        dst,
+        src: dst,
+        returned: Target(4),
+    };
+    let wait = Instruction::Await { dst, src: dst };
+    let jump = |pc| Instruction::Jump { target: Target(pc) };
+    let generator = FunctionKind::Generator;
+    let layout = Layout {
+        registers: 1,
+        constants: 0,
+        instructions: 5,
+    };
+    let sections = Sections {
+        functions: 1,
+        ..Sections::default()
+    };
+    for (kind, body, valid) in [
+        (generator, [jump(2), start, suspend], true),
+        (generator, [jump(3), start, suspend], false),
+        (generator, [jump(2), start, jump(2)], false),
+        (generator, [ret, start, suspend], false),
+        (generator, [suspend, start, ret], false),
+        (generator, [start, start, suspend], false),
+        (generator, [jump(2), ret, ret], false),
+        (generator, [jump(2), start, wait], false),
+        (FunctionKind::AsyncGenerator, [jump(2), start, wait], true),
+        (FunctionKind::Normal, [jump(2), start, suspend], false),
+        (FunctionKind::Async, [jump(2), wait, ret], true),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let (mut code, mut guard) = ready(Builder::with_sections(
+            &Storage,
+            &mut budget,
+            "",
+            CompileOptions::default(),
+            layout,
+            sections,
+        ))
+        .unwrap();
+        code.function(Function {
+            entry: Target(1),
+            registers: 1,
+            kind,
+            strict: false,
+            length: 0,
+            name: None,
+            source_start: 0,
+            source_end: 0,
+        })
+        .unwrap();
+        code.emit(ret).unwrap();
+        for op in body {
+            code.emit(op).unwrap();
+        }
+        code.emit(ret).unwrap();
+        assert_eq!(
+            code.finish(&Storage, &mut guard).is_ok(),
+            valid,
+            "{kind:?} {body:?}"
+        );
+    }
+}
+
+/// Tagged templates need a nonempty checked list of cooked/raw pairs.
+/// Invalid escapes are permitted only in the cooked position.
+#[test]
+fn template_pairs() {
+    let dst = Register(0);
+    let layout = Layout {
+        registers: 1,
+        constants: 2,
+        instructions: 2,
+    };
+    let text = Constant::String(Text { start: 0, len: 0 });
+    for (cooked, raw, count, valid) in [
+        (text, text, 1, true),
+        (Constant::Undefined, text, 1, true),
+        (text, Constant::Undefined, 1, false),
+        (Constant::Null, text, 1, false),
+        (text, text, 0, false),
+        (text, text, u32::MAX, false),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let (mut code, mut guard) = ready(Builder::new(
+            &Storage,
+            &mut budget,
+            "",
+            CompileOptions::default(),
+            layout,
+        ))
+        .unwrap();
+        let first = code.constant(cooked).unwrap();
+        code.constant(raw).unwrap();
+        code.emit(Instruction::Template { dst, first, count })
+            .unwrap();
+        code.emit(Instruction::Return { src: dst }).unwrap();
+        let result = code.finish(&Storage, &mut guard);
+        assert_eq!(result.is_ok(), valid);
+        if let Ok(program) = result {
+            assert_eq!(program.verify_work(), 7);
         }
     }
 }

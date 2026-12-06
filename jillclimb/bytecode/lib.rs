@@ -372,6 +372,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         let mut instruction = Instruction::decode(bytes)?;
         let (Instruction::Jump { target }
         | Instruction::Branch { target, .. }
+        | Instruction::Yield {
+            returned: target, ..
+        }
         | Instruction::Handler { target, .. }) = &mut instruction
         else {
             return None;

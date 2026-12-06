@@ -8,7 +8,7 @@ use module_rows::verify as verify_module;
 use policy::{Budget, Fault, Host, Resource};
 use records::{
     CONSTANT_BYTES, Constant, ConstantId, Declaration, Encoding, FUNCTION_BYTES, Function,
-    FunctionKind, INSTRUCTION_BYTES, Instruction, MethodKind, Register, Target,
+    FunctionId, FunctionKind, INSTRUCTION_BYTES, Instruction, MethodKind, Register, Target,
 };
 use sections::{CompileOptions, Goal, Image, Layout};
 
@@ -26,6 +26,9 @@ struct Verifier<'a> {
     functions: u32,
     region: Range<u32>,
     strict: bool,
+    kind: Option<FunctionKind>,
+    module: bool,
+    generator_start: Option<u32>,
     prologue: Prologue,
     arguments: Option<u32>,
     var_prefix: u32,
@@ -53,14 +56,73 @@ impl Verifier<'_> {
         self.layout.registers = registers;
         self.var_prefix = 0;
         self.prologue = Prologue::Entry;
+        self.generator_start = if self.kind.is_some_and(FunctionKind::is_generator) {
+            Some(self.find_start(host, budget)?)
+        } else {
+            None
+        };
         for index in start..end {
             budget.check(host)?;
-            let slot = self
-                .code
-                .get(usize::try_from(index).map_err(|_| Fault::Overflow)?)
-                .ok_or(Fault::InvalidState)?;
-            let instruction = Instruction::decode(slot).ok_or(Fault::InvalidState)?;
+            let instruction = self.instruction(index).ok_or(Fault::InvalidState)?;
+            if let Instruction::Template { first, count, .. } = instruction {
+                self.template(host, budget, first, count)?;
+            }
             if !self.valid(instruction, index, index.checked_add(1) == Some(end)) {
+                return Err(Fault::InvalidState);
+            }
+        }
+        Ok(())
+    }
+
+    fn instruction(&self, index: u32) -> Option<Instruction> {
+        Instruction::decode(self.code.get(usize::try_from(index).ok()?)?)
+    }
+
+    fn function(&self, id: FunctionId) -> Option<Function> {
+        Function::decode(self.headers.get(usize::try_from(id.0).ok()?)?)
+    }
+
+    fn find_start<H>(&self, host: &H, budget: &mut Budget) -> Result<u32, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        for index in self.region.clone() {
+            budget.charge(host, Resource::VerifyWork, 1)?;
+            if self.instruction(index) == Some(Instruction::GeneratorStart) {
+                return Ok(index);
+            }
+        }
+        Err(Fault::InvalidState)
+    }
+
+    fn template<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        first: ConstantId,
+        count: u32,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        if count == 0 {
+            return Err(Fault::InvalidState);
+        }
+        let start = usize::try_from(first.0).map_err(|_| Fault::Overflow)?;
+        let end = count
+            .checked_mul(2)
+            .and_then(|size| first.0.checked_add(size))
+            .ok_or(Fault::InvalidState)?;
+        let end = usize::try_from(end).map_err(|_| Fault::Overflow)?;
+        let slots = self.constants.get(start..end).ok_or(Fault::InvalidState)?;
+        budget.charge(host, Resource::VerifyWork, slots.len())?;
+        for [cooked, raw] in slots.as_chunks::<2>().0 {
+            budget.check(host)?;
+            if !matches!(
+                Constant::decode(cooked),
+                Some(Constant::String(_) | Constant::Undefined)
+            ) || !matches!(Constant::decode(raw), Some(Constant::String(_)))
+            {
                 return Err(Fault::InvalidState);
             }
         }
@@ -77,6 +139,12 @@ impl Verifier<'_> {
             return false;
         }
         if let Instruction::Declare { kind, .. } = instruction {
+            if self.module
+                && self.kind.is_none()
+                && (self.prologue == Prologue::Entry || kind == Declaration::Var)
+            {
+                return false;
+            }
             // Mapped arguments address a prefix of Var declarations in reverse
             // formal order. Check the prefix once, independent of claimed arity.
             if kind == Declaration::Var
@@ -115,10 +183,12 @@ impl Verifier<'_> {
             Instruction::Binary {
                 dst, left, right, ..
             } => register(dst) && register(left) && register(right),
-            Instruction::RequireObject { src }
-            | Instruction::Return { src }
-            | Instruction::Throw { src } => register(src),
+            Instruction::RequireObject { src } | Instruction::Throw { src } => register(src),
+            Instruction::Return { src } => {
+                register(src) && self.generator_start.is_none_or(|start| index > start)
+            }
             Instruction::NewObject { dst }
+            | Instruction::Template { dst, .. }
             | Instruction::NewArray { dst }
             | Instruction::IteratorKey { dst }
             | Instruction::This { dst } => register(dst),
@@ -129,16 +199,31 @@ impl Verifier<'_> {
                 function,
                 kind,
             } => {
-                let Ok(id) = usize::try_from(function.0) else {
-                    return false;
-                };
                 register(object)
                     && register(key)
                     && self
-                        .headers
-                        .get(id)
-                        .and_then(|slot| Function::decode(slot))
+                        .function(function)
                         .is_some_and(|body| accepts_method(kind, body))
+            }
+            Instruction::NamedClosure { dst, key, function } => {
+                register(dst)
+                    && register(key)
+                    && self
+                        .function(function)
+                        .is_some_and(|body| body.name.is_none() && !body.kind.is_method())
+            }
+            Instruction::GeneratorStart => self.generator_start == Some(index),
+            Instruction::Yield { dst, src, returned } => {
+                register(dst)
+                    && register(src)
+                    && self.generator_start.is_some_and(|start| index > start)
+                    && self.branch(index, returned)
+            }
+            Instruction::Await { dst, src } => {
+                register(dst)
+                    && register(src)
+                    && self.kind.map_or(self.module, FunctionKind::is_async)
+                    && self.generator_start.is_none_or(|start| index > start)
             }
             Instruction::RegExp {
                 dst,
@@ -176,8 +261,15 @@ impl Verifier<'_> {
                 register(object) && register(key) && register(value)
             }
             Instruction::Call { dst, callee, count }
+            | Instruction::CallEval {
+                dst, callee, count, ..
+            }
             | Instruction::Construct { dst, callee, count } => {
-                let receiver = u32::from(matches!(instruction, Instruction::Call { .. }));
+                if self.strict && matches!(instruction, Instruction::CallEval { strict: false, .. })
+                {
+                    return false;
+                }
+                let receiver = u32::from(!matches!(instruction, Instruction::Construct { .. }));
                 let last = callee
                     .0
                     .checked_add(receiver)
@@ -190,14 +282,16 @@ impl Verifier<'_> {
                 scopes,
             } => {
                 register(dst)
-                    && self.branch(target)
+                    && self.branch(index, target)
                     && index < target.0
                     && index
                         .checked_sub(self.region.start)
                         .is_some_and(|depth| scopes <= depth)
             }
-            Instruction::Jump { target } => self.branch(target),
-            Instruction::Branch { test, target, .. } => register(test) && self.branch(target),
+            Instruction::Jump { target } => self.branch(index, target),
+            Instruction::Branch { test, target, .. } => {
+                register(test) && self.branch(index, target)
+            }
             Instruction::Declare { name, .. } => self.name(name),
             Instruction::Initialize { name, src } | Instruction::StoreName { name, src, .. } => {
                 self.name(name) && register(src)
@@ -221,19 +315,21 @@ impl Verifier<'_> {
         matches!(Constant::decode(slot), Some(Constant::String(_)))
     }
 
-    fn branch(&self, target: Target) -> bool {
+    fn branch(&self, index: u32, target: Target) -> bool {
         if !self.region.contains(&target.0) {
             return false;
         }
-        let Ok(i) = usize::try_from(target.0) else {
+        // Only suspending at GeneratorStart may pass from instantiation to
+        // the body. A resumed body cannot rerun the prelude or the marker.
+        if self
+            .generator_start
+            .is_some_and(|start| (index > start) != (target.0 > start))
+        {
             return false;
-        };
-        let Some(slot) = self.code.get(i) else {
-            return false;
-        };
+        }
         // Declarations run together on entry and must not be replayed individually.
         !matches!(
-            Instruction::decode(slot),
+            self.instruction(target.0),
             None | Some(Instruction::Declare { .. })
         )
     }
@@ -289,6 +385,9 @@ where
         functions: image.sections.functions,
         region: 0..0,
         strict: options.strict || options.goal == Goal::Module,
+        kind: None,
+        generator_start: None,
+        module: options.goal == Goal::Module,
         prologue: Prologue::Entry,
         arguments: None,
         var_prefix: 0,
@@ -309,14 +408,8 @@ where
         let work = usize::try_from(function.registers).map_err(|_| Fault::Overflow)?;
         budget.charge(host, Resource::VerifyWork, work)?;
         verifier.region(host, budget, function.entry.0, registers)?;
-        verifier.arguments = if matches!(
-            function.kind,
-            FunctionKind::Arrow | FunctionKind::AsyncArrow
-        ) {
-            None
-        } else {
-            Some(function.length)
-        };
+        verifier.arguments = (!function.kind.is_arrow()).then_some(function.length);
+        verifier.kind = Some(function.kind);
         verifier.strict = function.strict;
         registers = function.registers;
     }
@@ -343,6 +436,7 @@ fn valid_span(function: Function, source: &[u8]) -> bool {
         && boundary(function.source_start)
         && boundary(function.source_end)
 }
+
 fn accepts_method(kind: MethodKind, function: Function) -> bool {
     if matches!(
         kind,
@@ -352,13 +446,7 @@ fn accepts_method(kind: MethodKind, function: Function) -> bool {
         return false;
     }
     match kind {
-        MethodKind::ObjectMethod | MethodKind::ClassMethod => matches!(
-            function.kind,
-            FunctionKind::Method
-                | FunctionKind::GeneratorMethod
-                | FunctionKind::AsyncMethod
-                | FunctionKind::AsyncGeneratorMethod
-        ),
+        MethodKind::ObjectMethod | MethodKind::ClassMethod => function.kind.is_method(),
         MethodKind::ObjectGetter | MethodKind::ClassGetter => {
             function.kind == FunctionKind::Method && function.length == 0
         }

@@ -35,52 +35,93 @@ macro_rules! records {
     (@encode $ty:ident, $field:ident) => { $field.0 };
     (@decode u32, $word:expr) => { $word };
     (@decode $ty:ident, $word:expr) => { $ty($word) };
+    // Patterns and values use the same padding, including the absent selector.
+    (@selector) => { 0 };
+    (@selector $extra:ident) => { $extra };
+    (@words) => { [0, 0, 0] };
+    (@words $a:ident) => { [$a, 0, 0] };
+    (@words $a:ident $b:ident) => { [$a, $b, 0] };
+    (@words $a:ident $b:ident $c:ident) => { [$a, $b, $c] };
     ($(#[$doc:meta])* $kind:ident, $width:ident, $($tag:literal => $name:ident $({
         $($field:ident: $ty:ident),* $(; $extra:ident: $selector:ident)?
     })?,)+) => {
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[derive(Clone, Copy, Eq, PartialEq)]
         #[non_exhaustive]
         $(#[$doc])*
         pub enum $kind {
             $( $name $( { $( $field: $ty, )* $( $extra: $selector, )? } )?, )+
         }
 
+        // Format one record at a time to bound the stack across opcode additions.
+        impl core::fmt::Debug for $kind {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                match self {
+                    $( Self::$name $( { $($field,)* $($extra,)? } )? => {
+                        fn display(
+                            f: &mut core::fmt::Formatter<'_>,
+                            $( $( $field: &$ty, )* $( $extra: &$selector, )? )?
+                        ) -> core::fmt::Result {
+                            f.debug_struct(stringify!($name))
+                                $(
+                                    $( .field(stringify!($field), $field) )*
+                                    $( .field(stringify!($extra), $extra) )?
+                                )?
+                                .finish()
+                        }
+                        display(f, $( $( $field, )* $( $extra, )? )?)
+                    }, )+
+                }
+            }
+        }
+
         impl Encoding for $kind {
             fn encode(self, slot: &mut [u8]) -> Option<()> {
                 let slot = slot.first_chunk_mut::<$width>()?;
-                let ([opcode, selector], payload) = slot.split_first_chunk_mut::<2>()?;
-                let mut words = payload.as_chunks_mut::<4>().0.iter_mut();
-                *selector = 0;
-                match self {
+                let (opcode, selector, words) = match self {
                     $( Self::$name $( { $($field,)* $($extra,)? } )? => {
-                        *opcode = $tag;
                         $(
-                            $( *words.next()? = records!(@encode $ty, $field).to_le_bytes(); )*
-                            $( *selector = $extra.encode(); )?
+                            $( let $field = records!(@encode $ty, $field); )*
+                            $( let $extra = $extra.encode(); )?
                         )?
+                        (
+                            $tag,
+                            records!(@selector $( $($extra)? )?),
+                            records!(@words $( $($field)* )?),
+                        )
                     }, )+
+                };
+                let (header, payload) = slot.split_first_chunk_mut::<2>()?;
+                let (dest, []) = payload.as_chunks_mut::<4>() else { return None; };
+                let (values, unused) = words.split_at_checked(dest.len())?;
+                if unused.iter().any(|word| *word != 0) {
+                    return None;
                 }
-                for unused in words {
-                    *unused = [0; 4];
+                *header = [opcode, selector];
+                for (place, word) in dest.iter_mut().zip(values) {
+                    *place = word.to_le_bytes();
                 }
                 Some(())
             }
 
             fn decode(slot: &[u8]) -> Option<Self> {
                 let slot = slot.first_chunk::<$width>()?;
-                let (&[opcode, mut selector], payload) = slot.split_first_chunk::<2>()?;
-                let mut words = payload.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
-                let instruction = match opcode {
-                    $( $tag => Self::$name $( {
-                        $( $field: records!(@decode $ty, words.next()?), )*
-                        $( $extra: $selector::decode(core::mem::take(&mut selector))?, )?
-                    } )?, )+
-                    _ => return None,
-                };
-                if selector != 0 || words.any(|unused| unused != 0) {
-                    return None;
+                let (&[opcode, selector], payload) = slot.split_first_chunk::<2>()?;
+                let (src, []) = payload.as_chunks::<4>() else { return None; };
+                let mut words = [0; 3];
+                for (place, bytes) in words.get_mut(..src.len())?.iter_mut().zip(src) {
+                    *place = u32::from_le_bytes(*bytes);
                 }
-                Some(instruction)
+                match (opcode, selector, words) {
+                    $( (
+                        $tag,
+                        records!(@selector $( $($extra)? )?),
+                        records!(@words $( $($field)* )?),
+                    ) => Some(Self::$name $( {
+                        $( $field: records!(@decode $ty, $field), )*
+                        $( $extra: $selector::decode($extra)?, )?
+                    } )?), )+
+                    _ => None,
+                }
             }
         }
     };
@@ -164,6 +205,14 @@ records! {
     40 => Arguments { dst: Register; mapped: bool },
     // Source followed by count excluded property keys. The result is a preallocated object.
     41 => CopyDataProperties { dst: Register, src: Register, count: u32 },
+    // Caller tests intrinsic identity before treating this as direct eval.
+    42 => CallEval { dst: Register, callee: Register, count: u32; strict: bool },
+    // One cooked/raw pair per template string. The instruction identifies the site.
+    43 => Template { dst: Register, first: ConstantId, count: u32 },
+    44 => NamedClosure { dst: Register, function: FunctionId, key: Register },
+    45 => GeneratorStart,
+    46 => Yield { dst: Register, src: Register, returned: Target },
+    47 => Await { dst: Register, src: Register },
 }
 
 trait Selector: Sized {
@@ -275,6 +324,40 @@ operators!(FunctionKind {
     AsyncArrow = 5, Generator = 6, GeneratorMethod = 7, AsyncGenerator = 8,
     AsyncGeneratorMethod = 9, Class = 10,
 });
+
+impl FunctionKind {
+    pub const fn is_generator(self) -> bool {
+        matches!(
+            self,
+            Self::Generator
+                | Self::GeneratorMethod
+                | Self::AsyncGenerator
+                | Self::AsyncGeneratorMethod
+        )
+    }
+
+    pub const fn is_async(self) -> bool {
+        matches!(
+            self,
+            Self::Async
+                | Self::AsyncMethod
+                | Self::AsyncArrow
+                | Self::AsyncGenerator
+                | Self::AsyncGeneratorMethod
+        )
+    }
+
+    pub const fn is_arrow(self) -> bool {
+        matches!(self, Self::Arrow | Self::AsyncArrow)
+    }
+
+    pub const fn is_method(self) -> bool {
+        matches!(
+            self,
+            Self::Method | Self::GeneratorMethod | Self::AsyncMethod | Self::AsyncGeneratorMethod
+        )
+    }
+}
 
 operators!(MethodKind {
     ObjectMethod = 0, ObjectGetter = 1, ObjectSetter = 2,
