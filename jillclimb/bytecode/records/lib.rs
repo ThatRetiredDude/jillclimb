@@ -256,6 +256,7 @@ records! {
     68 => SetPrivate { object: Register, name: ConstantId, value: Register },
     69 => HasPrivate { dst: Register, object: Register, name: ConstantId },
     70 => AddPrivate { object: Register, name: ConstantId, value: Register },
+    71 => ImportMeta { dst: Register },
 }
 
 trait Selector: Sized {

@@ -380,6 +380,7 @@ impl Verifier<'_> {
             Instruction::NewTarget { dst } => {
                 (self.kind.is_some() || self.goal == Goal::Eval) && register(dst)
             }
+            Instruction::ImportMeta { dst } => self.goal == Goal::Module && register(dst),
             Instruction::DeleteName { dst, name } => {
                 !self.strict && register(dst) && self.name(name)
             }

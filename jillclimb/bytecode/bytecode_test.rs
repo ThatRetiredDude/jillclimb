@@ -1704,3 +1704,35 @@ fn argument_lists() {
     };
     verify_regions(module, &[result, ret], &[]).unwrap();
 }
+
+/// A nested function inherits its module goal. No script or eval region
+/// may access import.meta, including code after an unconditional return.
+#[test]
+fn import_meta_is_module_local() {
+    let src = Register(0);
+    let meta = Instruction::ImportMeta { dst: src };
+    let ret = Instruction::Return { src };
+    let module = CompileOptions {
+        goal: Goal::Module,
+        strict: false,
+    };
+    let code = [meta, ret];
+    let program = verify_regions(module, &code, &code).unwrap();
+    for target in [Target(0), Target(2)] {
+        assert_eq!(program.instruction(target), Some(meta));
+    }
+    for goal in [Goal::Script, Goal::Eval] {
+        let options = CompileOptions { goal, ..module };
+        assert!(verify_regions(options, &code, &[]).is_err());
+        assert!(verify_regions(options, &[ret], &[ret, meta, ret]).is_err());
+    }
+    for dst in [Register(3), Register(4), Register(u32::MAX)] {
+        let invalid = [
+            Instruction::StartList { list: Cursor(0) },
+            Instruction::ImportMeta { dst },
+            ret,
+        ];
+        assert!(verify_regions(module, &invalid, &[]).is_err());
+        assert!(verify_regions(module, &[ret], &invalid).is_err());
+    }
+}
