@@ -242,6 +242,77 @@ impl<H: ProgramHost> Default for Programs<H> {
     }
 }
 
+/// Unpublished dynamic programs waiting for a guest callback. This stack
+/// belongs to one evaluation. Its entries cannot be addressed by closures
+/// or included in a realm snapshot.
+pub struct Pending<H: ProgramHost>(Programs<H>);
+
+impl<H: ProgramHost> Pending<H> {
+    pub const fn new() -> Self {
+        Self(Programs::new())
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.0.count == 0
+    }
+
+    pub async fn push(
+        &mut self,
+        host: &H,
+        code: Program<H::BytecodeBuffer>,
+        memory: Reservation<'_>,
+    ) -> Result<PendingId, Fault<H::Error>> {
+        if code.options().goal != Goal::Eval {
+            return Err(Fault::InvalidState);
+        }
+        let id = pin!(self.0.adopt(host, code, memory)).await?;
+        Ok(PendingId(id.0))
+    }
+
+    /// Return the last program and transfer its live charge to an empty
+    /// storage guard. Release all temporary table capacity at depth zero.
+    pub fn pop(
+        &mut self,
+        host: &H,
+        memory: &mut Reservation<'_>,
+        id: PendingId,
+    ) -> Result<Program<H::BytecodeBuffer>, Fault<H::Error>> {
+        let table = &mut self.0;
+        if table.count.checked_sub(1) != Some(id.0) || memory.storage_bytes() != Some(0) {
+            return Err(Fault::InvalidState);
+        }
+        let index = usize::try_from(id.0).map_err(|_| Fault::Overflow)?;
+        let buffer = table.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
+        if buffer.len() != table.capacity {
+            return Err(Fault::Capacity);
+        }
+        let bytes = size_of_val(buffer);
+        let slot = buffer.get_mut(index).ok_or(Fault::Capacity)?;
+        let program = slot.0.as_ref().ok_or(Fault::InvalidState)?;
+        memory.charge(host, Resource::Fuel, 1)?;
+        memory.reclaim_storage(program.byte_len())?;
+        let code = slot.0.take().ok_or(Fault::InvalidState)?;
+        table.count = id.0;
+        if table.count == 0 {
+            drop(table.slots.take());
+            table.capacity = 0;
+            memory.release(Resource::MemoryBytes, bytes)?;
+            memory.check(host)?;
+        }
+        Ok(code)
+    }
+}
+
+impl<H: ProgramHost> Default for Pending<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A position on the current evaluation's pending stack.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingId(u32);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CodeId(pub u32);
 

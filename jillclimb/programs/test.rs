@@ -13,7 +13,7 @@ use bytecode::{
     Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Register, Sections, Target, Text,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use programs::{CodeId, ProgramHost, ProgramSlot, Programs};
+use programs::{CodeId, Pending, ProgramHost, ProgramSlot, Programs};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 
 #[derive(Default)]
@@ -133,6 +133,10 @@ where
 }
 
 fn code() -> Program<Vec<u8>> {
+    code_with_goal(Goal::Script)
+}
+
+fn code_with_goal(goal: Goal) -> Program<Vec<u8>> {
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
     let layout = Layout {
@@ -148,7 +152,10 @@ fn code() -> Program<Vec<u8>> {
         &host,
         &mut budget,
         "()=>{}",
-        CompileOptions::default(),
+        CompileOptions {
+            goal,
+            ..CompileOptions::default()
+        },
         layout,
         sections,
     ))
@@ -730,4 +737,94 @@ fn module_count() {
         restore(&host, &atoms, &checkpoint, &policy),
         Err(SnapshotError::Invalid)
     ));
+}
+
+/// Suspended constructors can only retrieve their own topmost image.
+/// Returning or discarding each image releases the temporary table in full.
+#[test]
+fn nested_pending_images() {
+    let original = code_with_goal(Goal::Eval);
+    let script = code();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut pending = Pending::new();
+        let mut table = Programs::new();
+        let (wrong, memory) = ready(script.duplicate(&host, &mut budget)).unwrap();
+        assert!(matches!(
+            ready(pending.push(&host, wrong, memory)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        let mut tokens = Vec::new();
+        for _ in 0..12 {
+            let (copy, memory) = ready(original.duplicate(&host, &mut budget)).unwrap();
+            tokens.push(ready(pending.push(&host, copy, memory)).unwrap());
+        }
+        let before = budget.used(Resource::MemoryBytes);
+        {
+            let mut memory = budget.reserve(&host, Resource::MemoryBytes, 0).unwrap();
+            assert!(matches!(
+                pending.pop(&host, &mut memory, tokens[0]),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(memory.storage_bytes(), Some(0));
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+        while let Some(token) = tokens.pop() {
+            let mut memory = budget.reserve(&host, Resource::MemoryBytes, 0).unwrap();
+            let copy = pending.pop(&host, &mut memory, token).unwrap();
+            assert_eq!(copy.source(), original.source());
+            assert_eq!(memory.storage_bytes(), Some(copy.byte_len()));
+            if tokens.is_empty() {
+                assert_eq!(memory.used(Resource::MemoryBytes), copy.byte_len());
+                assert!(pending.is_empty());
+                let id = ready(table.adopt(&host, copy, memory)).unwrap();
+                assert_eq!(id, CodeId(0));
+            }
+        }
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            original.byte_len() + size_of::<ProgramSlot<Vec<u8>>>()
+        );
+    }
+}
+
+/// Failed growth and abandoned requests leave the prefix and its charge
+/// intact under either preset. A later successful push may reuse the ID.
+#[test]
+fn pending_growth_faults() {
+    let original = code_with_goal(Goal::Eval);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut pending = Pending::new();
+        let (copy, memory) = ready(original.duplicate(&host, &mut budget)).unwrap();
+        let token = ready(pending.push(&host, copy, memory)).unwrap();
+        let before = budget.used(Resource::MemoryBytes);
+        for mode in [Mode::Refuse, Mode::Short, Mode::Long, Mode::Pending] {
+            host.slots.set(mode);
+            let (copy, memory) = ready(original.duplicate(&host, &mut budget)).unwrap();
+            {
+                let mut task = pin!(pending.push(&host, copy, memory));
+                let result = task.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                assert!(matches!(
+                    (mode, result),
+                    (Mode::Pending, Poll::Pending)
+                        | (Mode::Refuse, Poll::Ready(Err(Fault::Host(_))))
+                        | (Mode::Short | Mode::Long, Poll::Ready(Err(Fault::Capacity)))
+                ));
+            }
+            assert_eq!(budget.used(Resource::MemoryBytes), before);
+        }
+        host.slots.set(Mode::Success);
+        let (copy, memory) = ready(original.duplicate(&host, &mut budget)).unwrap();
+        let second = ready(pending.push(&host, copy, memory)).unwrap();
+        for token in [second, token] {
+            let mut memory = budget.reserve(&host, Resource::MemoryBytes, 0).unwrap();
+            drop(pending.pop(&host, &mut memory, token).unwrap());
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert!(pending.is_empty());
+    }
 }
