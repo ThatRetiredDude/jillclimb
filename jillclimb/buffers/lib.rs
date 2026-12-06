@@ -117,6 +117,33 @@ impl<H: BufferHost> Buffers<H> {
         Ok(())
     }
 
+    /// Stage a bulk write. Source views see the original bytes, including
+    /// when source and destination overlap. A fault discards the replacement.
+    pub async fn update<T>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: BufferId,
+        write: impl FnOnce(&Self, &mut [u8], &mut Budget) -> Result<T, Fault<H::Error>>,
+    ) -> Result<T, Fault<H::Error>> {
+        let original = self.get(id)?.0;
+        if original.is_detached() {
+            return Err(Fault::InvalidState);
+        }
+        budget.charge(host, Resource::Fuel, original.byte_length())?;
+        let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
+        let mut replacement = Self::allocate(host, &mut memory, original).await?;
+        let bytes = replacement.bytes_mut()?;
+        copy_and_zero(host, &mut memory, self.get(id)?.1, bytes)?;
+        let result = write(self, bytes, &mut memory)?;
+        let old = self.entry_mut(id)?;
+        memory.check(host)?;
+        memory.release(Resource::MemoryBytes, original.byte_length())?;
+        *old = replacement;
+        memory.keep();
+        Ok(result)
+    }
+
     pub fn detach(
         &mut self,
         host: &H,

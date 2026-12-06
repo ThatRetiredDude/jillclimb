@@ -746,3 +746,62 @@ fn forged_capacities_are_rejected_before_reservation() {
         other.check(&live, 0);
     }
 }
+
+/// A bulk write reads old bytes on overlap. Cancellation, invalid capacity
+/// and a dropped storage request leave every alias and charge unchanged.
+#[test]
+fn staged_writes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for cutoff in 0..45 {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut store = Buffers::new();
+            let shape = Buffer::shared(4, Some(8)).unwrap();
+            let id = finish(store.prepare(&host, &mut budget, shape))
+                .unwrap()
+                .commit()
+                .unwrap();
+            store.get_mut(id).unwrap().1.copy_from_slice(&[1, 2, 3, 4]);
+            let write = |store: &Buffers<TestHost>, dest: &mut [u8], budget: &mut Budget| {
+                assert_eq!(budget.used(Resource::MemoryBytes), SLOT + 8);
+                let raw = store.get(id)?.1;
+                for (i, byte) in raw.iter().take(3).enumerate() {
+                    budget.charge(&host, Resource::Fuel, 1)?;
+                    dest[i + 1] = *byte;
+                }
+                Ok(())
+            };
+            for action in [Action::Reject, Action::Short, Action::Long, Action::Wait] {
+                host.action.set(Some((Service::Bytes, action)));
+                {
+                    let mut f = pin!(store.update(&host, &mut budget, id, write));
+                    let result = f.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                    match action {
+                        Action::Reject => {
+                            assert!(matches!(result, Poll::Ready(Err(Fault::Host(Refused)))))
+                        }
+                        Action::Short | Action::Long => {
+                            assert!(matches!(result, Poll::Ready(Err(Fault::Capacity))))
+                        }
+                        Action::Wait => assert!(result.is_pending()),
+                    }
+                }
+                host.check(&budget, SLOT + 4);
+                assert_eq!(store.get(id).unwrap().1, [1, 2, 3, 4]);
+            }
+            host.action.set(None);
+            host.cancel_after.set(Some(cutoff));
+            let result = finish(store.update(&host, &mut budget, id, write));
+            let expected = match result {
+                Ok(()) => [1, 1, 2, 3],
+                Err(Fault::Cancelled) => [1, 2, 3, 4],
+                other => panic!("{other:?}"),
+            };
+            if cutoff == 44 {
+                assert_eq!(expected, [1, 1, 2, 3]);
+            }
+            host.check(&budget, SLOT + 4);
+            assert_eq!(store.get(id).unwrap(), (shape, &expected[..]));
+        }
+    }
+}
