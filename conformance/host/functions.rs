@@ -152,3 +152,47 @@ fn promise_rejection() {
     assert!(!run(realm.run_next_job()).unwrap());
     assert_eq!(eval(&realm, "result;"), Value::Boolean(true));
 }
+
+/// Native forwarding can enter another native function and resume a guest
+/// without losing the receiver or reading beyond the argument window.
+#[test]
+fn forwarded_call() {
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(
+        eval(
+            &realm,
+            r#"
+        function read(x, y) { 'use strict'; return this.base+x+y; }
+        const object={base:6};
+        const has = Object.prototype.hasOwnProperty;
+        if (!has.call(object,'base')) throw 1;
+        read.call.call(read,object,10,18);
+    "#
+        ),
+        Value::Number(34.0)
+    );
+}
+
+/// A guest throw through a native array callback keeps its identity.
+/// Mutations and early exits occur in index order, including nested calls.
+#[test]
+fn native_callbacks() {
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(
+        eval(
+            &realm,
+            r#"
+        let order = 0;
+        let sentinel = {};
+        const values = [1,2,3];
+        if (!values.some(v=> {order=order*10+v;return v===2;})) throw 1;
+        try {
+            values.every(v => [3].some(w => {order = order*10+w;throw sentinel;}));
+            throw 2;
+        } catch(x) {if(x!==sentinel)throw 3;}
+        order;
+    "#
+        ),
+        Value::Number(123.0)
+    );
+}

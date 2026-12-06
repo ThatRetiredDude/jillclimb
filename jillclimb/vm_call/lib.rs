@@ -45,6 +45,7 @@ impl Native {
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
     Promise(promise_builtin::Resume),
+    Builtin(builtin::Resume),
 }
 
 pub enum Flow {
@@ -150,16 +151,9 @@ where
             .await?
             .map_resume(Resume::Promise)
         } else if let ObjectKind::Builtin(builtin) = kind {
-            CallStep::Complete(
-                pin!(builtin::dispatch(
-                    host,
-                    view.budget,
-                    self.heap,
-                    builtin,
-                    call
-                ))
-                .await?,
-            )
+            pin!(builtin::begin(host, view.budget, self.heap, builtin, call))
+                .await?
+                .map_resume(Resume::Builtin)
         } else {
             return Err(Fault::Unsupported);
         };
@@ -198,6 +192,24 @@ where
             return Err(Fault::InvalidState);
         };
         let step = match native.resume.take().ok_or(Fault::InvalidState)? {
+            Resume::Builtin(next) => {
+                let target = native.target.ok_or(Fault::InvalidState)?;
+                let call = Call {
+                    receiver: target.receiver,
+                    new_target: target.new_target,
+                    args: view.arguments,
+                };
+                pin!(builtin::resume(
+                    self.host,
+                    view.budget,
+                    self.heap,
+                    next,
+                    call,
+                    result
+                ))
+                .await?
+                .map_resume(Resume::Builtin)
+            }
             Resume::Promise(next) => pin!(promise_builtin::resume(
                 self.host,
                 view.budget,
