@@ -1727,6 +1727,43 @@ fn argument_lists() {
     verify_regions(module, &[result, ret], &[]).unwrap();
 }
 
+/// Dynamic imports are valid in all goals. No operand, even one in an
+/// unreachable function body, may address a private or nonexistent slot.
+#[test]
+fn import_call_registers() {
+    let src = Register(0);
+    let start = Instruction::StartList { list: Cursor(0) };
+    let ret = Instruction::Return { src };
+    let import = |dst, specifier, options| Instruction::ImportCall {
+        dst,
+        specifier,
+        options,
+    };
+    for goal in [Goal::Script, Goal::Module, Goal::Eval] {
+        let options = CompileOptions {
+            goal,
+            strict: false,
+        };
+        let valid = import(src, Register(1), Register(2));
+        let code = [start, valid, ret];
+        let program = verify_regions(options, &code, &code).unwrap();
+        for pc in [Target(1), Target(4)] {
+            assert_eq!(program.instruction(pc), Some(valid));
+        }
+        for invalid in [Register(3), Register(4), Register(u32::MAX)] {
+            for op in [
+                import(invalid, src, src),
+                import(src, invalid, src),
+                import(src, src, invalid),
+            ] {
+                let code = [start, ret, op, ret];
+                assert!(verify_regions(options, &code, &[]).is_err());
+                assert!(verify_regions(options, &[ret], &code).is_err());
+            }
+        }
+    }
+}
+
 /// A nested function inherits its module goal. No script or eval region
 /// may access import.meta, including code after an unconditional return.
 #[test]

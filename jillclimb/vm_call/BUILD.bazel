@@ -29,6 +29,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
         "//jillclimb/json_builtin",
+        "//jillclimb/module_import",
         "//jillclimb/numeric_call",
         "//jillclimb/operand",
         "//jillclimb/policy",

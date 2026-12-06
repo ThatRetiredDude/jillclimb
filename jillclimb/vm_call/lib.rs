@@ -201,10 +201,17 @@ impl From<Method> for Resume {
     }
 }
 
+impl From<module_import::Resume> for Resume {
+    fn from(next: module_import::Resume) -> Self {
+        Self::Method(Method::Import(next))
+    }
+}
+
 /// Handlers that resume within a native call instead of forwarding control
 /// to another activation. Polling them separately bounds dispatch stack use.
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
+    Import(module_import::Resume),
     Enumerate(enumerate::Resume),
     Temporal(temporal_builtin::Resume),
     Buffer(view_vm::Resume),
@@ -1181,6 +1188,11 @@ where
                 output,
                 Method::Enumerate,
                 enumerate::resume(host, view.budget, self.heap, next, result)
+            ),
+            Method::Import(next) => invoke!(
+                output,
+                Method::Import,
+                module_import::resume(host, view.budget, self.heap, self.integers, next, result)
             ),
             Method::Buffer(next) => invoke!(
                 output,

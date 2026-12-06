@@ -34,6 +34,30 @@ where
     if node.kind == Kind::Sequence {
         return pass.push(dst, Task::Statements(first()?));
     }
+    if node.kind == Kind::ImportCall {
+        let first = first()?;
+        let second = pass.node(first)?.next;
+        let next = pass.after(dst)?;
+        let (specifier, options) = if second.is_some() {
+            (dst, next)
+        } else {
+            // Keep the missing option below the first expression's scratch.
+            pass.load(dst, Constant::Undefined)?;
+            (next, dst)
+        };
+        pass.push(
+            dst,
+            Task::Emit(Instruction::ImportCall {
+                dst,
+                specifier,
+                options,
+            }),
+        )?;
+        if let Some(id) = second {
+            pass.push(options, Task::Node(id))?;
+        }
+        return pass.push(specifier, Task::Node(first));
+    }
     if node.kind == Kind::Await {
         pass.push(dst, Task::Emit(Instruction::Await { dst, src: dst }))?;
         return pass.push(dst, Task::Node(first()?));

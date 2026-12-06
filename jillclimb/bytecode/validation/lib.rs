@@ -211,6 +211,11 @@ impl Verifier<'_> {
             Instruction::Binary {
                 dst, left, right, ..
             }
+            | Instruction::ImportCall {
+                dst,
+                specifier: left,
+                options: right,
+            }
             | Instruction::SuppressedError {
                 dst,
                 error: left,

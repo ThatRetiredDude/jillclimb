@@ -266,10 +266,6 @@ impl<'a> Action<'a> {
                 read(slots, object)?,
                 read(slots, value)?,
             )),
-            Instruction::ToString { dst, src } => Self::Heap(HeapAction::Expression(
-                dst,
-                Expression::String(read(slots, src)?),
-            )),
             Instruction::Call { dst, callee, count }
             | Instruction::CallEval {
                 dst, callee, count, ..
@@ -298,35 +294,59 @@ impl<'a> Action<'a> {
                 let value = program.constant(constant).ok_or(Fault::InvalidState)?;
                 return Self::constant(dst, value);
             }
-            Instruction::Unary { dst, op, src } => {
-                let arg = read(slots, src)?;
-                if op == UnaryOp::Typeof || heap.is_some() {
-                    Self::Heap(HeapAction::Expression(dst, Expression::Unary(op, arg)))
-                } else {
-                    Self::Direct(Step::Write(dst, unary(op, arg)?))
-                }
-            }
-            Instruction::Binary {
-                dst,
-                op,
-                left,
-                right,
-            } => {
-                let left = read(slots, left)?;
-                let right = read(slots, right)?;
-                if heap.is_some() || matches!(op, BinaryOp::In | BinaryOp::InstanceOf) {
-                    Self::Heap(HeapAction::Expression(
-                        dst,
-                        Expression::Binary(op, left, right),
-                    ))
-                } else {
-                    Self::Direct(Step::Write(dst, binary(op, left, right)?))
-                }
+            Instruction::Unary { .. }
+            | Instruction::Binary { .. }
+            | Instruction::ImportCall { .. }
+            | Instruction::ToString { .. } => {
+                return Self::expression(instruction, slots, heap.is_some());
             }
             Instruction::Return { src } => Self::Direct(Step::Return(read(slots, src)?)),
             _ => return Err(Fault::InvalidState),
         };
         Ok(action)
+    }
+
+    fn expression<E>(
+        instruction: Instruction,
+        slots: &[Value],
+        has_heap: bool,
+    ) -> Result<Self, Fault<E>> {
+        let (dst, expression) = if let Instruction::Unary { dst, op, src } = instruction {
+            let arg = read(slots, src)?;
+            if !has_heap && op != UnaryOp::Typeof {
+                return Ok(Self::Direct(Step::Write(dst, unary(op, arg)?)));
+            }
+            (dst, Expression::Unary(op, arg))
+        } else if let Instruction::Binary {
+            dst,
+            op,
+            left,
+            right,
+        } = instruction
+        {
+            let left = read(slots, left)?;
+            let right = read(slots, right)?;
+            if !has_heap && !matches!(op, BinaryOp::In | BinaryOp::InstanceOf) {
+                return Ok(Self::Direct(Step::Write(dst, binary(op, left, right)?)));
+            }
+            (dst, Expression::Binary(op, left, right))
+        } else if let Instruction::ImportCall {
+            dst,
+            specifier,
+            options,
+        } = instruction
+        {
+            return Ok(Self::Heap(HeapAction::Import(
+                dst,
+                read(slots, specifier)?,
+                read(slots, options)?,
+            )));
+        } else if let Instruction::ToString { dst, src } = instruction {
+            (dst, Expression::String(read(slots, src)?))
+        } else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(Self::Heap(HeapAction::Expression(dst, expression)))
     }
 
     fn protocol<H>(
@@ -666,6 +686,7 @@ pub enum HeapAction<'a> {
     Declare,
     Binding(Binding<'a>),
     Property(Property),
+    Import(Register, Value, Value),
     Expression(Register, Expression),
     Literal(Register, Literal),
     This(Register),
@@ -748,6 +769,12 @@ impl HeapAction<'_> {
                     return pin!(op.run(host, budget, heap, integers, buffers)).await;
                 }
                 Step::Error(ErrorKind::Type)
+            }
+            Self::Import(dst, specifier, options) => {
+                return pin!(import(
+                    host, budget, heap, integers, dst, specifier, options
+                ))
+                .await;
             }
             Self::Expression(dst, op) => {
                 return pin!(op.run(host, budget, heap, integers, dst)).await;
@@ -1050,4 +1077,24 @@ fn invoke<E>(
         destination: Some(dst),
     };
     Ok(Step::Call(target, input))
+}
+
+/// Keep dynamic import's callback state out of the shared expression frame.
+async fn import<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &mut BigInts<H>,
+    dst: Register,
+    specifier: Value,
+    options: Value,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    let step = pin!(module_import::begin(
+        host, budget, heap, integers, specifier, options
+    ))
+    .await?;
+    Ok(Step::operation(Some(dst), step.map_resume(Resume::from)))
 }

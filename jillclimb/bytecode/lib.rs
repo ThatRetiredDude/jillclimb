@@ -24,7 +24,7 @@ pub use validation::accepts_private_method;
 
 /// Compatibility version of the typed instruction set and cache metadata.
 /// Bump for incompatible changes, including changes in opcode semantics.
-pub const BYTECODE_VERSION: u32 = 11;
+pub const BYTECODE_VERSION: u32 = 12;
 
 /// The two slice views must refer to the same exclusively owned, stable bytes.
 /// Dropping the buffer or a pending allocation must release its reservation.
