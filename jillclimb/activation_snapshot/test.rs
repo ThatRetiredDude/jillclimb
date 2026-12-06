@@ -750,3 +750,124 @@ fn resolved_symbol_key_survives_restore() {
         ],
     );
 }
+
+/// A saved index belongs to one invocation and its exact formal parameter.
+/// Equal values do not authorize swapping cells or reattaching a deleted index.
+#[test]
+fn malformed_arguments() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        execute(
+            &realm,
+            "
+            function f(x,y){ return {args:arguments, read:()=>x+'|'+y}; }
+            const a=f(17,17), b=f(17,17);
+            delete a.args[0];
+        ",
+        );
+        let mut stream = Stream::default();
+        let checkpoint = realm.snapshot(&mut stream).unwrap();
+        let cells: Vec<_> = stream.atoms.windows(5).enumerate().filter_map(|(at, row)| {
+            matches!(row, [Atom::U8(6 | 11), Atom::U32(_), Atom::U32(_), Atom::U8(4), Atom::U64(bits)] if *bits == 17_f64.to_bits()).then_some(at)
+        }).collect();
+        let &[a, other, b, _] = cells.as_slice() else {
+            panic!("expected four cells")
+        };
+        assert_eq!(stream.atoms[a + 2], stream.atoms[other + 2]);
+        assert_ne!(stream.atoms[a + 2], stream.atoms[b + 2]);
+        let deleted = *cells
+            .iter()
+            .find(|&&at| stream.atoms[at] == Atom::U8(6))
+            .unwrap();
+        let bindings: Vec<_> = stream.atoms.windows(4).enumerate().filter_map(|(at, row)| {
+            matches!(row, [Atom::U8(6), scope, Atom::U32(_), Atom::U32(_)] if *scope == stream.atoms[b+2]).then_some(at + 3)
+        }).collect();
+        let &[x, y] = bindings.as_slice() else {
+            panic!("expected two mappings")
+        };
+
+        let reject = |mut bad: Stream| {
+            assert!(matches!(
+                run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+                Err(SnapshotError::Invalid)
+            ))
+        };
+        for (at, field) in [
+            (deleted, Atom::U8(11)),            // absent descriptor
+            (a + 1, stream.atoms[b + 1]),       // forward link
+            (b + 1, stream.atoms[deleted + 1]), // unrelated owner
+            (a + 2, Atom::U32(0)),              // global scope
+            (b + 2, stream.atoms[a + 2]),       // wrong invocation
+            (b + 4, Atom::U64(0)),              // descriptor/value disagreement
+            (x, stream.atoms[y]),               // duplicate binding
+            (y, stream.atoms[b + 1]),           // property used as a cell
+        ] {
+            let mut bad = stream.clone();
+            bad.atoms[at] = field;
+            reject(bad);
+        }
+        let mut swapped = stream.clone();
+        swapped.atoms.swap(x, y);
+        reject(swapped);
+
+        let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+        assert_eq!(
+            execute(
+                &restored,
+                "a.args[0]=1; a.args[1]=2; b.args[0]=3; a.read()==='17|2' && b.read()==='3|17'"
+            ),
+            Value::Boolean(true)
+        );
+    }
+}
+
+/// Unmapped arguments must retain their own permanent poison accessor.
+/// Two equal callable handles cannot replace the intrinsic thrower.
+#[test]
+fn malformed_unmapped_callee() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let Value::Object(f) = execute(
+        &realm,
+        "function f(){'use strict';return arguments} const args=f(); f",
+    ) else {
+        panic!()
+    };
+    let Value::Object(args) = execute(&realm, "args") else {
+        panic!()
+    };
+    let mut stream = Stream::default();
+    let checkpoint = realm.snapshot(&mut stream).unwrap();
+    let at = stream
+        .atoms
+        .windows(12)
+        .position(|w| {
+            matches!(w, [
+        Atom::U8(5), Atom::U32(id), Atom::U8(5), Atom::U32(_),
+        Atom::U8(1), Atom::U8(0), Atom::U8(0), Atom::U8(1),
+        Atom::U8(1), Atom::U32(get), Atom::U8(1), Atom::U32(set),
+    ] if *id==args.index() && get==set)
+        })
+        .unwrap();
+    for offset in [5, 6, 9] {
+        let mut bad = stream.clone();
+        if offset == 9 {
+            bad.atoms[at + 9] = Atom::U32(f.index());
+            bad.atoms[at + 11] = Atom::U32(f.index());
+        } else {
+            bad.atoms[at + offset] = Atom::U8(1);
+        }
+        assert!(matches!(
+            run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+            Err(SnapshotError::Invalid)
+        ));
+    }
+    let copy = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+    assert_eq!(
+        execute(
+            &copy,
+            "try { args.callee; false } catch(e) {e instanceof TypeError}"
+        ),
+        Value::Boolean(true)
+    );
+}
