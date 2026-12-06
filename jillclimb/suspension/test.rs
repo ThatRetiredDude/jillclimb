@@ -2,6 +2,8 @@
 #![cfg(test)]
 
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::future::{Future, pending};
 use std::io;
 use std::pin::pin;
@@ -11,6 +13,7 @@ use std::thread;
 
 use frames::{Arguments, Frame, FrameHost, Stack};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use suspension::{Saved, Slot, SuspensionHost, Suspensions};
 use value::{ObjectId, Value};
 
@@ -131,6 +134,24 @@ impl<T> Drop for Buffer<T> {
         self.state
             .live
             .set(self.state.live.get() - std::mem::size_of_val(self.data.as_slice()));
+    }
+}
+
+#[derive(Clone, Default)]
+struct Tape(VecDeque<Atom>);
+
+impl Writer for Tape {
+    type Error = Infallible;
+    fn write(&mut self, atom: Atom) -> Result<(), Infallible> {
+        self.0.push_back(atom);
+        Ok(())
+    }
+}
+
+impl Reader for Tape {
+    type Error = Infallible;
+    fn read(&mut self) -> Result<Option<Atom>, Infallible> {
+        Ok(self.0.pop_front())
     }
 }
 
@@ -375,4 +396,183 @@ fn bounded_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+fn packet(
+    host: &Storage,
+    budget: &Budget,
+    parked: &Suspensions<Storage, u32>,
+) -> (Tape, Checkpoint) {
+    let mut tape = Tape::default();
+    let mut out = Encoder::with_suspensions(host, &mut tape, budget, 1, parked.len()).unwrap();
+    parked
+        .write_snapshot(&mut out, |out, saved| out.u32(saved.context))
+        .unwrap();
+    let checkpoint = out.finish().unwrap();
+    (tape, checkpoint)
+}
+
+async fn decode(
+    host: &Storage,
+    budget: &mut Budget,
+    input: &mut Decoder<'_, Storage, Tape>,
+) -> Result<Suspensions<Storage, u32>, SnapshotError<io::Error, Infallible>> {
+    Suspensions::read_snapshot(
+        host,
+        budget,
+        input,
+        |input, owner, registers| {
+            let context = input.u32()?;
+            if context != owner.index() || registers != 1 {
+                return Err(SnapshotError::Invalid);
+            }
+            Ok(context)
+        },
+        |input, saved| {
+            input.work(1)?;
+            let expected = image(saved.owner);
+            if expected.arguments != saved.arguments || expected.registers != saved.registers {
+                return Err(SnapshotError::Invalid);
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Deleting a parked frame can leave spare capacity and reorder survivors.
+/// Restore reproduces their order, charges and future discard costs exactly.
+#[test]
+fn snapshot_table() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut source = Suspensions::new();
+        let third = ObjectId::new(3);
+        for id in [FIRST, SECOND, third] {
+            run(source.restore(&host, &mut budget, image(id))).unwrap();
+        }
+        source.discard(&host, &mut budget, FIRST).unwrap();
+        let (mut tape, checkpoint) = packet(&host, &budget, &source);
+        let saved = tape.clone();
+        let mut ceiling = policy.clone();
+        ceiling.set(Resource::Frames, Limit::Finite(2));
+        let (mut input, mut imported) =
+            Decoder::new(&host, &mut tape, &checkpoint, &ceiling, 1).unwrap();
+        let mut restored = run(decode(&host, &mut imported, &mut input)).unwrap();
+        input.finish().unwrap();
+        assert_eq!(packet(&host, &imported, &restored).0.0, saved.0);
+        for (table, meter) in [(&mut source, &mut budget), (&mut restored, &mut imported)] {
+            assert_eq!(table.entry(0).unwrap().owner, third);
+            table.discard(&host, meter, SECOND).unwrap();
+            table.discard(&host, meter, third).unwrap();
+        }
+        for &resource in Resource::ALL {
+            assert_eq!(budget.used(resource), imported.used(resource));
+        }
+        assert_eq!(host.state.live.get(), 0);
+    }
+}
+
+fn two_frames(policy: &Policy) -> (Tape, Checkpoint) {
+    let host = Storage::default();
+    let mut budget = Budget::new(policy);
+    let mut parked = Suspensions::new();
+    for owner in [FIRST, SECOND] {
+        run(parked.restore(&host, &mut budget, image(owner))).unwrap();
+    }
+    packet(&host, &budget, &parked)
+}
+
+/// Duplicate owners, invalid cursors, wrong lengths and malformed contents
+/// cannot leave an earlier frame, memory or host operation charged.
+#[test]
+fn invalid_parked_records() {
+    let policy = Policy::permissive();
+    let (tape, checkpoint) = two_frames(&policy);
+    assert_eq!(tape.0[10], Atom::U32(SECOND.index()));
+    for (index, atom) in [
+        (1, Atom::U64(1)),
+        (1, Atom::U64(u64::MAX)),
+        (2, Atom::U64(1)),
+        (10, Atom::U32(FIRST.index())),
+        (11, Atom::U64(u64::MAX)),
+        (12, Atom::U64(0)),
+        (13, Atom::U32(0)),
+        (14, Atom::U8(2)),
+        (16, Atom::U64(0)),
+    ] {
+        let host = Storage::default();
+        let mut bad = tape.clone();
+        bad.0[index] = atom;
+        let (mut input, mut budget) =
+            Decoder::new(&host, &mut bad, &checkpoint, &policy, 1).unwrap();
+        assert!(matches!(
+            run(decode(&host, &mut budget, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        assert_eq!(host.state.live.get(), 0);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::Frames), 0);
+    }
+    for limit in [0, 1] {
+        let host = Storage::default();
+        let mut tape = tape.clone();
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Frames, Limit::Finite(limit));
+        let (mut input, mut budget) =
+            Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+        assert!(matches!(
+            run(decode(&host, &mut budget, &mut input)),
+            Err(SnapshotError::Fault(Fault::Exhausted(Resource::Frames)))
+        ));
+        assert_eq!(host.requests.get(), 0);
+    }
+}
+
+/// Each table and register request can fail or suspend. Dropping the
+/// future discards all earlier entries and permits a clean retry.
+#[test]
+fn snapshot_storage_boundaries() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (tape, checkpoint) = two_frames(&policy);
+        for request in 1..=3 {
+            for failure in [
+                Failure::Refuse,
+                Failure::Short,
+                Failure::Long,
+                Failure::Cancel,
+                Failure::Drop,
+            ] {
+                let host = Storage::default();
+                host.failure.set(Some((request, failure)));
+                let mut data = tape.clone();
+                let (mut input, mut budget) =
+                    Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+                injected(&host, failure, async {
+                    match decode(&host, &mut budget, &mut input).await {
+                        Err(SnapshotError::Fault(error)) => Err(error),
+                        Err(error) => panic!("unexpected snapshot error {error}"),
+                        Ok(table) => Ok(table),
+                    }
+                });
+                assert_eq!(host.state.live.get(), 0);
+                for resource in [
+                    Resource::Frames,
+                    Resource::HostOperations,
+                    Resource::MemoryBytes,
+                ] {
+                    assert_eq!(budget.used(resource), 0);
+                }
+                host.state.cancelled.set(false);
+                host.failure.set(None);
+                let mut retry = tape.clone();
+                let (mut input, mut budget) =
+                    Decoder::new(&host, &mut retry, &checkpoint, &policy, 1).unwrap();
+                let restored = run(decode(&host, &mut budget, &mut input)).unwrap();
+                input.finish().unwrap();
+                assert_eq!(packet(&host, &budget, &restored).0.0, tape.0);
+            }
+        }
+    }
 }

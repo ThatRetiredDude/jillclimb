@@ -36,7 +36,8 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     /// Recover metadata from trusted storage. This authorizes the policy and
-    /// spent counters in `budget`. Never pass counters from the guest stream.
+    /// spent counters in `budget`. Recorded frames must all belong to idle
+    /// suspensions. Never pass counters from the guest stream.
     pub fn from_trusted_parts<H>(
         host: &H,
         budget: &Budget,
@@ -46,7 +47,7 @@ impl Checkpoint {
         H: Host,
     {
         budget.status()?;
-        if budget.used(Resource::Frames) != 0 || budget.used(Resource::HostOperations) != 0 {
+        if budget.used(Resource::HostOperations) != 0 {
             return Err(Fault::InvalidState);
         }
         let mut saved = Budget::new(budget.policy());
@@ -106,8 +107,20 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
         live: &'a Budget,
         version: u32,
     ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
+        Self::with_suspensions(host, writer, live, version, 0)
+    }
+
+    /// The realm holds its exclusive lease and accounts for every live
+    /// frame in the suspension table. Active host calls still block export.
+    pub fn with_suspensions(
+        host: &'a H,
+        writer: &'a mut W,
+        live: &'a Budget,
+        version: u32,
+        parked: usize,
+    ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
         live.status()?;
-        if live.used(Resource::Frames) != 0 || live.used(Resource::HostOperations) != 0 {
+        if live.used(Resource::Frames) != parked || live.used(Resource::HostOperations) != 0 {
             return Err(SnapshotError::Busy);
         }
         let mut stream = Self {

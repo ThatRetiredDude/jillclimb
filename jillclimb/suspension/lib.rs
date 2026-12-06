@@ -8,6 +8,7 @@ use core::pin::pin;
 
 use frames::{FrameHost, Stack};
 use policy::{Budget, Fault, Resource};
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, Value};
 
 /// Both views must expose the same stable, exclusively owned slots.
@@ -337,6 +338,153 @@ where
         }
         self.len = len;
         Ok(())
+    }
+}
+
+impl<H, C> Suspensions<H, C>
+where
+    H: SuspensionHost<C>,
+    C: Copy,
+{
+    /// Preserve order and retained capacity. The VM supplies the codec for
+    /// the guest cursor and checks which activation kinds may be parked.
+    pub fn write_snapshot<W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+        context: impl Fn(
+            &mut Encoder<'_, H, W>,
+            &Saved<'_, C>,
+        ) -> Result<(), SnapshotError<H::Error, W::Error>>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        W: Writer,
+    {
+        out.size(self.capacity)?;
+        out.size(self.len)?;
+        for index in 0..self.len {
+            let saved = self.entry(index)?;
+            out.u32(saved.owner.index())?;
+            out.size(saved.arguments.len())?;
+            out.size(saved.registers.len())?;
+            context(out, &saved)?;
+            for &value in saved.arguments.iter().chain(saved.registers) {
+                out.value(value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconstruct the table directly. Hold every reservation until all
+    /// owners, cursors and register contents have passed the caller's checks.
+    pub async fn read_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        context: impl Fn(
+            &mut Decoder<'_, H, R>,
+            ObjectId,
+            usize,
+        ) -> Result<C, SnapshotError<H::Error, R::Error>>,
+        validate: impl Fn(
+            &mut Decoder<'_, H, R>,
+            &Saved<'_, C>,
+        ) -> Result<(), SnapshotError<H::Error, R::Error>>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let capacity = input.size()?;
+        let len = input.size()?;
+        if capacity < len
+            || (len == 0 && capacity != 0)
+            || budget.used(Resource::Frames) != 0
+            || input.expected(Resource::Frames) != len
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        if len == 0 {
+            return Ok(Self::new());
+        }
+        // Each frame needs an owner and two lengths before its cursor and values.
+        input.require_remaining(len.checked_mul(20).ok_or(SnapshotError::Invalid)?)?;
+        input.require_memory(
+            budget,
+            capacity
+                .checked_mul(size_of::<Slot<C, H::Registers>>())
+                .ok_or(SnapshotError::Invalid)?,
+        )?;
+        let mut frames = budget.reserve(host, Resource::Frames, len)?;
+        input.work(capacity)?;
+        let (mut slots, mut memory) =
+            pin!(frames.storage(host, capacity, || host.suspensions(capacity))).await?;
+        let table = slots.as_mut();
+        if table.len() != capacity {
+            return Err(Fault::Capacity.into());
+        }
+        for slot in &mut *table {
+            memory.check(host)?;
+            slot.0 = None;
+        }
+        for index in 0..len {
+            let owner = ObjectId::new(input.u32()?);
+            let (earlier, tail) = table.split_at_mut_checked(index).ok_or(Fault::Capacity)?;
+            for slot in earlier {
+                input.work(1)?;
+                if slot.0.as_ref().ok_or(Fault::InvalidState)?.owner == owner {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
+            let arguments = input.size()?;
+            let registers = input.size()?;
+            let context = context(input, owner, registers)?;
+            let total = arguments
+                .checked_add(registers)
+                .ok_or(SnapshotError::Invalid)?;
+            input.require_remaining(total)?;
+            input.require_memory(
+                &memory,
+                total
+                    .checked_mul(size_of::<Value>())
+                    .ok_or(SnapshotError::Invalid)?,
+            )?;
+            let mut values =
+                pin!(memory.extend_storage(host, total, || host.registers(total))).await?;
+            let target = values.as_mut();
+            if target.len() != total {
+                return Err(Fault::Capacity.into());
+            }
+            for value in &mut *target {
+                *value = input.value()?;
+            }
+            let (args, regs) = target
+                .split_at_checked(arguments)
+                .ok_or(Fault::InvalidState)?;
+            validate(
+                input,
+                &Saved {
+                    owner,
+                    context,
+                    arguments: args,
+                    registers: regs,
+                },
+            )?;
+            memory.check(host)?;
+            tail.first_mut().ok_or(Fault::Capacity)?.0 = Some(Entry {
+                owner,
+                context,
+                arguments,
+                total,
+                values,
+            });
+        }
+        memory.check(host)?;
+        memory.keep();
+        frames.keep();
+        Ok(Self {
+            slots: Some(slots),
+            capacity,
+            len,
+        })
     }
 }
 

@@ -255,7 +255,7 @@ fn rejects_malformed() {
     assert_eq!(input.finish(), Err(SnapshotError::Trailing));
 }
 
-/// Suspended frames and host calls block export. Codec errors keep their
+/// Unaccounted frames and host calls block export. Codec errors keep their
 /// type, and cancellation is polled even in the permissive preset.
 #[test]
 fn busy_refusal_and_cancellation() {
@@ -305,4 +305,36 @@ fn busy_refusal_and_cancellation() {
         input.finish(),
         Err(SnapshotError::Fault(Fault::Cancelled))
     ));
+}
+
+/// Only the exact number of parked frames can be captured. Any active
+/// host service prevents export even when the number of frames matches.
+#[test]
+fn parked_frames() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut tape = Fields::default();
+    budget.charge(&host, Resource::Frames, 2).unwrap();
+    for count in [0, 1, 3] {
+        assert!(matches!(
+            Encoder::with_suspensions(&host, &mut tape, &budget, VERSION, count),
+            Err(SnapshotError::Busy)
+        ));
+    }
+    let service = budget.reserve(&host, Resource::HostOperations, 1).unwrap();
+    assert!(matches!(
+        Encoder::with_suspensions(&host, &mut tape, &service, VERSION, 2),
+        Err(SnapshotError::Busy)
+    ));
+    drop(service);
+    assert!(tape.0.is_empty());
+    let checkpoint = Encoder::with_suspensions(&host, &mut tape, &budget, VERSION, 2)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let (input, state) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
+    assert_eq!(input.expected(Resource::Frames), 2);
+    assert_eq!(state.used(Resource::Frames), 0);
+    input.finish().unwrap();
 }
