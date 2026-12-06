@@ -3,14 +3,20 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::future::pending;
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
-use intrinsic::{Intrinsic, RegExpMethod, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, RegExpMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use value::{ObjectId, StringId, Value};
+use property::{Descriptor, Kind, Partial};
+use regexp_builtin::{MatchFrame, MatchHost};
+use regexp_host::{PatternHost, PatternSlot};
+use regexp_instance::LastIndex;
+use value::{ObjectId, PropertyKey, StringId, Value};
 
 struct Realm {
     host: Provider,
@@ -31,6 +37,31 @@ impl Realm {
             .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
             .unwrap();
         heap.install_intrinsic(Intrinsic::RegExpPrototype, prototype)
+            .unwrap();
+        let ctor = heap
+            .create_object(
+                &host,
+                &mut budget,
+                ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor)),
+                None,
+            )
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::RegExp, ctor).unwrap();
+        let array = heap
+            .create_object(
+                &host,
+                &mut budget,
+                ObjectKind::Array {
+                    length: 0,
+                    writable: true,
+                },
+                None,
+            )
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::ArrayPrototype, array)
+            .unwrap();
+        let matcher = heap.create_symbol(&host, &mut budget, None).unwrap();
+        heap.install_symbol(WellKnownSymbol::Match, matcher)
             .unwrap();
         Self {
             host,
@@ -70,13 +101,51 @@ impl Realm {
             args,
             new_target: None,
         };
-        run(regexp_builtin::call(
+        run(regexp_builtin::dispatch(
             &self.host,
             &mut self.budget,
             &mut self.heap,
             method,
             call,
         ))
+    }
+
+    fn regexp(&mut self, source: &str, flags: &str) -> ObjectId {
+        let args = [
+            Value::String(self.string(source)),
+            Value::String(self.string(flags)),
+        ];
+        let BuiltinStep::Return(Value::Object(id)) = self
+            .invoke(RegExpMethod::Constructor, Value::Undefined, &args)
+            .unwrap()
+        else {
+            panic!("expected instance")
+        };
+        id
+    }
+
+    fn last_index(&mut self, id: ObjectId) -> LastIndex {
+        LastIndex::get(&self.host, &mut self.budget, &self.heap, id).unwrap()
+    }
+
+    fn define(&mut self, id: ObjectId, key: PropertyKey, change: Partial) {
+        run(self.heap.reserve(&self.host, &mut self.budget, 1, 0)).unwrap();
+        assert!(
+            self.heap
+                .define(&self.host, &mut self.budget, id, key, change)
+                .unwrap()
+        );
+    }
+
+    fn field(&mut self, id: ObjectId, name: &str) -> Value {
+        regexp_instance::read(
+            &self.host,
+            &mut self.budget,
+            &self.heap,
+            id,
+            &name.encode_utf16().collect::<Vec<_>>(),
+        )
+        .unwrap()
     }
 
     fn text(&self, result: BuiltinStep) -> String {
@@ -89,7 +158,12 @@ impl Realm {
 
 #[derive(Default)]
 struct Provider {
-    cancelled: Cell<bool>,
+    cancelled: Rc<Cell<bool>>,
+    cancel_on_release: Cell<bool>,
+    match_requests: Cell<usize>,
+    failure: Cell<Option<(usize, Mode)>>,
+    pattern_requests: Cell<usize>,
+    refuse_pattern: Cell<bool>,
 }
 
 impl Host for Provider {
@@ -108,6 +182,76 @@ impl HeapHost for Provider {
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
         Ok(vec![0xffff; count])
     }
+}
+
+impl PatternHost for Provider {
+    type PatternBuffer = Scratch;
+    async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
+        self.pattern_requests.set(self.pattern_requests.get() + 1);
+        if self.refuse_pattern.get() {
+            return Err(fmt::Error);
+        }
+        Ok(Scratch {
+            units: vec![PatternSlot::default(); count],
+            cancel: self
+                .cancel_on_release
+                .get()
+                .then(|| Rc::clone(&self.cancelled)),
+        })
+    }
+}
+
+impl MatchHost for Provider {
+    type MatchBuffer = Vec<MatchFrame>;
+    type MatchResults = Vec<ObjectId>;
+
+    async fn regexp_match(&self, count: usize) -> Result<Self::MatchBuffer, Self::Error> {
+        let request = self.match_requests.get() + 1;
+        self.match_requests.set(request);
+        if let Some((at, mode)) = self.failure.get()
+            && at == request
+        {
+            match mode {
+                Mode::Refuse => return Err(fmt::Error),
+                Mode::Short => return Ok(vec![MatchFrame::default(); count - 1]),
+                Mode::Suspend => pending::<()>().await,
+            }
+        }
+        Ok(vec![MatchFrame::default(); count])
+    }
+
+    async fn match_results(&self, count: usize) -> Result<Self::MatchResults, Self::Error> {
+        Ok(vec![ObjectId::new(0); count])
+    }
+}
+
+struct Scratch {
+    units: Vec<PatternSlot>,
+    cancel: Option<Rc<Cell<bool>>>,
+}
+impl AsRef<[PatternSlot]> for Scratch {
+    fn as_ref(&self) -> &[PatternSlot] {
+        &self.units
+    }
+}
+impl AsMut<[PatternSlot]> for Scratch {
+    fn as_mut(&mut self) -> &mut [PatternSlot] {
+        &mut self.units
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.set(true);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Refuse,
+    Short,
+    Suspend,
 }
 
 fn run<T>(future: impl Future<Output = T>) -> T {
@@ -201,4 +345,455 @@ fn meter_text_generation() {
         realm.invoke(RegExpMethod::Escape, Value::Null, &[input]),
         Err(Fault::Cancelled)
     );
+}
+
+/// Calling with an existing regular expression may preserve identity.
+/// Construction and bytecode literals always allocate a fresh instance.
+#[test]
+fn instance_identity() {
+    let mut realm = Realm::new(&Policy::default());
+    let ctor = realm.heap.intrinsic(Intrinsic::RegExp).unwrap();
+    let key = PropertyKey::String(realm.string("constructor"));
+    realm.define(
+        realm.prototype,
+        key,
+        Descriptor::data(Value::Object(ctor)).into(),
+    );
+    let id = realm.regexp(r"\d+", "gy");
+    let original = Value::Object(id);
+    let args = &[original];
+    assert_eq!(
+        realm.invoke(RegExpMethod::Constructor, Value::Undefined, args),
+        Ok(BuiltinStep::Return(original))
+    );
+    let result = run(regexp_builtin::dispatch(
+        &realm.host,
+        &mut realm.budget,
+        &mut realm.heap,
+        RegExpMethod::Constructor,
+        Call {
+            receiver: Value::Undefined,
+            args,
+            new_target: Some(ctor),
+        },
+    ))
+    .unwrap();
+    let BuiltinStep::Return(Value::Object(fresh)) = result else {
+        panic!("{result:?}")
+    };
+    assert_ne!(fresh, id);
+    let kind = realm.heap.kind(id).unwrap();
+    assert_eq!(realm.heap.kind(fresh).unwrap(), kind);
+    let ObjectKind::RegExp { source, flags } = kind else {
+        panic!()
+    };
+    let literal = run(regexp_builtin::create(
+        &realm.host,
+        &mut realm.budget,
+        &mut realm.heap,
+        source,
+        flags,
+    ))
+    .unwrap();
+    let BuiltinStep::Return(Value::Object(literal)) = literal else {
+        panic!()
+    };
+    assert_ne!(literal, fresh);
+    assert_eq!(realm.heap.kind(literal).unwrap(), kind);
+    assert!(
+        realm
+            .last_index(literal)
+            .value
+            .same_value(Value::Number(0.0))
+    );
+    let key = PropertyKey::Symbol(realm.heap.well_known(WellKnownSymbol::Match).unwrap());
+    realm.define(id, key, Descriptor::data(Value::Boolean(false)).into());
+    assert_ne!(
+        realm
+            .invoke(RegExpMethod::Constructor, Value::Undefined, args)
+            .unwrap(),
+        BuiltinStep::Return(original)
+    );
+}
+
+/// Syntax errors, including duplicate and conflicting flags, precede publication.
+/// Host failures propagate separately and release pattern scratch for retry.
+#[test]
+fn constructor_failures() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut realm = Realm::new(&policy);
+        for (pattern, flags) in [
+            ("x", "uv"),
+            ("x", "gg"),
+            ("(?", ""),
+            ("(?<x>a)(?<x>b)", "u"),
+        ] {
+            let args = [
+                Value::String(realm.string(pattern)),
+                Value::String(realm.string(flags)),
+            ];
+            let used = realm.budget.used(Resource::MemoryBytes);
+            assert_eq!(
+                realm.invoke(RegExpMethod::Constructor, Value::Undefined, &args),
+                Ok(BuiltinStep::Error(ErrorKind::Syntax))
+            );
+            assert_eq!(realm.budget.used(Resource::MemoryBytes), used);
+        }
+        assert_eq!(realm.host.pattern_requests.get(), 2);
+        let used = realm.budget.used(Resource::MemoryBytes);
+        realm.host.refuse_pattern.set(true);
+        assert_eq!(
+            realm.invoke(
+                RegExpMethod::Constructor,
+                Value::Null,
+                &[Value::Number(3.0)]
+            ),
+            Err(Fault::Host(fmt::Error))
+        );
+        assert_eq!(realm.budget.used(Resource::MemoryBytes), used);
+        realm.host.refuse_pattern.set(false);
+        let result = realm
+            .invoke(
+                RegExpMethod::Constructor,
+                Value::Null,
+                &[Value::Number(3.0)],
+            )
+            .unwrap();
+        let BuiltinStep::Return(instance) = result else {
+            panic!()
+        };
+        let source = realm.invoke(RegExpMethod::Source, instance, &[]).unwrap();
+        assert_eq!(realm.text(source), "3");
+    }
+}
+
+/// A failed parse leaves the old instance intact. A successful recompile
+/// changes slots before a non-writable `lastIndex` raises a guest `TypeError`.
+#[test]
+fn recompile_order() {
+    let mut realm = Realm::new(&Policy::default());
+    let id = realm.regexp("old", "g");
+    let last = realm.last_index(id);
+    realm.define(id, last.key, Partial::value(Value::Number(4.0)));
+    let original = realm.heap.kind(id).unwrap();
+    let invalid = [Value::String(realm.string("["))];
+    assert_eq!(
+        realm.invoke(RegExpMethod::Compile, Value::Object(id), &invalid),
+        Ok(BuiltinStep::Error(ErrorKind::Syntax))
+    );
+    assert_eq!(realm.heap.kind(id).unwrap(), original);
+    assert_eq!(realm.last_index(id).value, Value::Number(4.0));
+    let new = [Value::String(realm.string("fresh"))];
+    assert_eq!(
+        realm.invoke(RegExpMethod::Compile, Value::Object(id), &new),
+        Ok(BuiltinStep::Return(Value::Object(id)))
+    );
+    assert!(realm.last_index(id).value.same_value(Value::Number(0.0)));
+    realm.define(
+        id,
+        last.key,
+        Descriptor {
+            configurable: false,
+            enumerable: false,
+            kind: Kind::Data {
+                value: Value::Number(8.0),
+                writable: false,
+            },
+        }
+        .into(),
+    );
+    let args = [Value::String(realm.string("changed"))];
+    assert_eq!(
+        realm.invoke(RegExpMethod::Compile, Value::Object(id), &args),
+        Ok(BuiltinStep::Error(ErrorKind::Type))
+    );
+    assert_eq!(realm.last_index(id).value, Value::Number(8.0));
+    let source = realm
+        .invoke(RegExpMethod::Source, Value::Object(id), &[])
+        .unwrap();
+    assert_eq!(realm.text(source), "changed");
+}
+
+/// The flags getter observes own overrides in canonical order, while
+/// individual accessors read the immutable original flag set.
+#[test]
+fn dynamic_flags_and_text() {
+    let mut realm = Realm::new(&Policy::default());
+    for (name, method) in [
+        ("hasIndices", RegExpMethod::HasIndices),
+        ("global", RegExpMethod::Global),
+        ("ignoreCase", RegExpMethod::IgnoreCase),
+        ("multiline", RegExpMethod::Multiline),
+        ("dotAll", RegExpMethod::DotAll),
+        ("unicode", RegExpMethod::Unicode),
+        ("unicodeSets", RegExpMethod::UnicodeSets),
+        ("sticky", RegExpMethod::Sticky),
+        ("flags", RegExpMethod::Flags),
+        ("source", RegExpMethod::Source),
+    ] {
+        let key = PropertyKey::String(realm.string(name));
+        let Value::Object(get) = realm.object(ObjectKind::Builtin(Builtin::RegExp(method))) else {
+            panic!()
+        };
+        realm.define(
+            realm.prototype,
+            key,
+            Descriptor {
+                configurable: true,
+                enumerable: false,
+                kind: Kind::Accessor {
+                    get: Some(get),
+                    set: None,
+                },
+            }
+            .into(),
+        );
+    }
+    let id = realm.regexp("a/b", "ymgd");
+    let obj = Value::Object(id);
+    let result = realm.invoke(RegExpMethod::ToString, obj, &[]).unwrap();
+    assert_eq!(realm.text(result), r"/a\/b/dgmy");
+    for (name, value) in [
+        ("unicode", Value::Number(1.0)),
+        ("unicodeSets", Value::Boolean(true)),
+        ("global", Value::Null),
+        ("multiline", Value::Boolean(false)),
+    ] {
+        let key = PropertyKey::String(realm.string(name));
+        realm.define(id, key, Descriptor::data(value).into());
+    }
+    let result = realm.invoke(RegExpMethod::Flags, obj, &[]).unwrap();
+    assert_eq!(realm.text(result), "duvy");
+    assert_eq!(
+        realm.invoke(RegExpMethod::Global, obj, &[]),
+        Ok(BuiltinStep::Return(Value::Boolean(true)))
+    );
+    let key = PropertyKey::String(realm.string("flags"));
+    realm.define(id, key, Descriptor::data(Value::Number(42.0)).into());
+    let result = realm.invoke(RegExpMethod::ToString, obj, &[]).unwrap();
+    assert_eq!(realm.text(result), r"/a\/b/42");
+    let key = PropertyKey::String(realm.string("source"));
+    realm.define(id, key, Descriptor::data(Value::Null).into());
+    let result = realm.invoke(RegExpMethod::ToString, obj, &[]).unwrap();
+    assert_eq!(realm.text(result), "/null/42");
+}
+
+/// Index coercion truncates toward zero and saturates at the maximum
+/// safe integer. Symbol values request a guest error, including without g/y.
+#[test]
+fn index_coercion() {
+    let mut realm = Realm::new(&Policy::default());
+    let id = realm.regexp("a", "");
+    for (value, expected) in [
+        (Value::Number(f64::INFINITY), Some(9_007_199_254_740_991)),
+        (Value::Number(f64::NAN), Some(0)),
+        (Value::Number(-12.7), Some(0)),
+        (Value::Number(3.1), Some(3)),
+        (Value::String(realm.string("17")), Some(17)),
+        (
+            Value::Symbol(realm.heap.well_known(WellKnownSymbol::Match).unwrap()),
+            None,
+        ),
+    ] {
+        let last = realm.last_index(id);
+        assert!(
+            last.set(&realm.host, &mut realm.budget, &mut realm.heap, id, value)
+                .unwrap()
+        );
+        let last = realm.last_index(id);
+        assert_eq!(
+            last.length(&realm.host, &mut realm.budget, &realm.heap),
+            Ok(expected)
+        );
+    }
+}
+
+/// Native exec uses internal slots and publishes real capture arrays.
+/// A subject's positions count UTF-16 units even in Unicode mode.
+#[test]
+fn match_arrays() {
+    let mut realm = Realm::new(&Policy::default());
+    let id = realm.regexp(r"(?<bug>🐛)(x)?", "dgu");
+    let input = Value::String(realm.string("a🐛b"));
+    let result = realm
+        .invoke(RegExpMethod::Exec, Value::Object(id), &[input])
+        .unwrap();
+    let BuiltinStep::Return(Value::Object(array)) = result else {
+        panic!()
+    };
+    assert_eq!(realm.field(array, "index"), Value::Number(1.0));
+    assert_eq!(realm.field(array, "input"), input);
+    assert_eq!(realm.field(array, "2"), Value::Undefined);
+    assert_eq!(realm.last_index(id).value, Value::Number(3.0));
+    let Value::Object(groups) = realm.field(array, "groups") else {
+        panic!()
+    };
+    let bug = realm.field(groups, "bug");
+    assert_eq!(bug, Value::String(realm.string("🐛")));
+    let Value::Object(indices) = realm.field(array, "indices") else {
+        panic!()
+    };
+    let Value::Object(named) = realm.field(indices, "groups") else {
+        panic!()
+    };
+    assert_eq!(realm.field(named, "bug"), realm.field(indices, "1"));
+    assert_eq!(
+        realm.invoke(RegExpMethod::Exec, Value::Object(id), &[input]),
+        Ok(BuiltinStep::Return(Value::Null))
+    );
+    assert!(realm.last_index(id).value.same_value(Value::Number(0.0)));
+}
+
+/// Test falls back to native exec for a non-callable override, but cannot
+/// silently bypass a callable one. Read-only lastIndex always rejects writes.
+#[test]
+fn test_and_exec_lookup() {
+    let mut realm = Realm::new(&Policy::default());
+    let id = realm.regexp("a", "y");
+    let receiver = Value::Object(id);
+    let input = [Value::String(realm.string("aa"))];
+    let key = PropertyKey::String(realm.string("exec"));
+    realm.define(id, key, Descriptor::data(Value::Null).into());
+    assert_eq!(
+        realm.invoke(RegExpMethod::Test, receiver, &input),
+        Ok(BuiltinStep::Return(Value::Boolean(true)))
+    );
+    assert_eq!(realm.last_index(id).value, Value::Number(1.0));
+    let custom = realm.object(ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Test)));
+    realm.define(id, key, Partial::value(custom));
+    assert_eq!(
+        realm.invoke(RegExpMethod::Test, receiver, &input),
+        Err(Fault::Unsupported)
+    );
+    assert!(matches!(
+        realm.invoke(RegExpMethod::Exec, receiver, &input),
+        Ok(BuiltinStep::Return(Value::Object(_)))
+    ));
+    let last = realm.last_index(id);
+    assert_eq!(last.value, Value::Number(2.0));
+    realm.define(
+        id,
+        last.key,
+        Descriptor {
+            configurable: false,
+            enumerable: false,
+            kind: Kind::Data {
+                value: Value::Number(0.0),
+                writable: false,
+            },
+        }
+        .into(),
+    );
+    let absent = [Value::String(realm.string("b"))];
+    for args in [input, absent] {
+        assert_eq!(
+            realm.invoke(RegExpMethod::Exec, receiver, &args),
+            Ok(BuiltinStep::Error(ErrorKind::Type))
+        );
+    }
+}
+
+/// A storage destructor may signal cancellation. No catchable syntax
+/// error or successful update may mask that signal.
+#[test]
+fn cancel_on_scratch_release() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut realm = Realm::new(&policy);
+        let invalid = [Value::String(realm.string("("))];
+        realm.host.cancel_on_release.set(true);
+        assert_eq!(
+            realm.invoke(RegExpMethod::Constructor, Value::Undefined, &invalid),
+            Err(Fault::Cancelled)
+        );
+        for method in [RegExpMethod::Exec, RegExpMethod::Test] {
+            let mut realm = Realm::new(&policy);
+            let id = realm.regexp("b", "g");
+            let arg = [Value::String(realm.string("ab"))];
+            realm.host.cancel_on_release.set(true);
+            assert_eq!(
+                realm.invoke(method, Value::Object(id), &arg),
+                Err(Fault::Cancelled)
+            );
+            assert_eq!(realm.budget.used(Resource::HostOperations), 0);
+            realm.host.cancelled.set(false);
+            assert_eq!(realm.budget.check(&realm.host), Err(Fault::Cancelled));
+            let mut inspect = Budget::new(&policy);
+            let last = LastIndex::get(&realm.host, &mut inspect, &realm.heap, id).unwrap();
+            assert!(last.value.same_value(Value::Number(0.0)));
+            assert!(
+                realm
+                    .heap
+                    .find(&realm.host, &mut inspect, &b"groups".map(u16::from))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+/// Refusal, invalid capacity and suspension at each growth release
+/// all scratch and preserve `lastIndex`. Spent fuel is never refunded.
+#[test]
+fn fault_at_every_growth() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut realm = Realm::new(&policy);
+        let id = realm.regexp("(a|abc)+d", "g");
+        let receiver = Value::Object(id);
+        let args = [Value::String(realm.string("abcad"))];
+        let ok = Ok(BuiltinStep::Return(Value::Boolean(true)));
+        let memory = realm.budget.used(Resource::MemoryBytes);
+        assert_eq!(realm.invoke(RegExpMethod::Test, receiver, &args), ok);
+        let requests = realm.host.match_requests.get();
+        assert!(requests > 1);
+        let key = realm.last_index(id).key;
+        assert!(
+            realm
+                .heap
+                .define(
+                    &realm.host,
+                    &mut realm.budget,
+                    id,
+                    key,
+                    Partial::value(Value::Number(-0.0))
+                )
+                .unwrap()
+        );
+        for step in 1..=requests {
+            for mode in [Mode::Refuse, Mode::Short, Mode::Suspend] {
+                realm.host.match_requests.set(0);
+                realm.host.failure.set(Some((step, mode)));
+                let before = realm.budget.used(Resource::Fuel);
+                {
+                    let call = Call {
+                        receiver,
+                        new_target: None,
+                        args: &args,
+                    };
+                    let future = regexp_builtin::dispatch(
+                        &realm.host,
+                        &mut realm.budget,
+                        &mut realm.heap,
+                        RegExpMethod::Test,
+                        call,
+                    );
+                    assert!(size_of_val(&future) <= 8192);
+                    let result = pin!(future).poll(&mut Context::from_waker(Waker::noop()));
+                    match mode {
+                        Mode::Refuse => {
+                            assert_eq!(result, Poll::Ready(Err(Fault::Host(fmt::Error))))
+                        }
+                        Mode::Short => assert_eq!(result, Poll::Ready(Err(Fault::Capacity))),
+                        Mode::Suspend => assert_eq!(result, Poll::Pending),
+                    }
+                }
+                assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
+                assert_eq!(realm.budget.used(Resource::HostOperations), 0);
+                assert!(realm.budget.used(Resource::Fuel) > before);
+                assert!(realm.last_index(id).value.same_value(Value::Number(-0.0)));
+            }
+        }
+        realm.host.failure.set(None);
+        assert_eq!(realm.invoke(RegExpMethod::Test, receiver, &args), ok);
+        assert_eq!(realm.last_index(id).value, Value::Number(5.0));
+    }
 }

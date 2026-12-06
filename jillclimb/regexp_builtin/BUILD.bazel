@@ -9,8 +9,9 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
-        "//jillclimb/regexp/regexp_escape",
-        "//jillclimb/value",
+        "//jillclimb/regexp/regexp_exec",
+        "//jillclimb/regexp/regexp_get",
+        "//jillclimb/regexp/regexp_instance",
     ],
 )
 
@@ -24,6 +25,9 @@ host_test(
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/regexp/regexp_host",
+        "//jillclimb/regexp/regexp_instance",
         "//jillclimb/value",
     ],
 )
