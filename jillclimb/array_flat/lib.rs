@@ -372,28 +372,23 @@ impl Source {
     }
 
     fn decode<E>(slots: &[Value; WIDTH]) -> Result<Self, Fault<E>> {
-        let [
+        if let [
             Value::Object(object),
             Value::Number(length),
             Value::Number(index),
         ] = *slots
-        else {
-            return Err(Fault::InvalidState);
-        };
-        let pos = Length::from_number(index);
-        let source = Self {
-            object,
-            length: Length::from_number(length),
-            index: pos.get(),
-        };
-        if source.index > source.length.get()
-            || source.index == 0
-            || source.length.number().to_bits() != length.to_bits()
-            || pos.number().to_bits() != index.to_bits()
+            && let Some(length) = Length::from_exact(length)
+            && let Some(index) = Length::from_exact(index)
+            && index.get() > 0
+            && index.get() <= length.get()
         {
-            return Err(Fault::InvalidState);
+            return Ok(Self {
+                object,
+                length,
+                index: index.get(),
+            });
         }
-        Ok(source)
+        Err(Fault::InvalidState)
     }
 }
 

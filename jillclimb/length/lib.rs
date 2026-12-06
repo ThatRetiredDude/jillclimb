@@ -33,6 +33,13 @@ impl Length {
         Self::new(usize::try_from(to_integer_saturating(value)).ok()?)
     }
 
+    /// Decode a saved length or offset. Only the exact Number emitted by
+    /// `number` is valid, including positive zero for an empty length.
+    pub fn from_exact(value: f64) -> Option<Self> {
+        let length = Self::from_number(value);
+        (length.number().to_bits() == value.to_bits()).then_some(length)
+    }
+
     pub const fn get(self) -> usize {
         self.0
     }

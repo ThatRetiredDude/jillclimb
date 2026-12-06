@@ -282,12 +282,10 @@ impl Capture {
 
 /// Frame offsets and capture counts must round-trip exactly.
 fn index<E>(value: Value) -> Result<usize, Fault<E>> {
-    let Value::Number(n) = value else {
-        return Err(Fault::InvalidState);
-    };
-    let length = Length::from_number(n);
-    if length.number().to_bits() != n.to_bits() {
-        return Err(Fault::InvalidState);
+    if let Value::Number(n) = value
+        && let Some(length) = Length::from_exact(n)
+    {
+        return Ok(length.get());
     }
-    Ok(length.get())
+    Err(Fault::InvalidState)
 }
