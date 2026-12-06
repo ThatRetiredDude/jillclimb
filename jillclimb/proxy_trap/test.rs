@@ -2,14 +2,15 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use call::{Arguments, BuiltinStep, CallStep};
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, ReflectMethod, WellKnownSymbol};
-use policy::{Budget, Fault, Policy};
+use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use proxy_trap::{
-    Method, descriptor, lookup, method, read_key, read_named, read_named_as, reflect,
+    Method, descriptor, lookup, method, read_key, read_key_v, read_named, read_named_as,
+    read_named_v, reflect,
 };
 use value::{BigIntId, PropertyKey, Value};
 
@@ -359,4 +360,91 @@ fn named_primitive_receiver() {
             CallStep::Call {receiver, args:Arguments::None, ..} if receiver==original)
         );
     }
+}
+
+/// Virtual string properties shadow proxy ancestors. A wrapper cannot
+/// escape through a callback, including after any failed fuel charge.
+#[test]
+fn temporary_wrapper() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 6, 8)).unwrap();
+    let prototype = heap.intrinsic(Intrinsic::StringPrototype).unwrap();
+    let proxy = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        heap.set_prototype(&Local, &mut budget, prototype, Some(proxy))
+            .unwrap()
+    );
+    let text = Value::String(heap.intern(&Local, &mut budget, &[0xd800, 0x61]).unwrap());
+    let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
+    let key = PropertyKey::Symbol(symbol);
+    let count = heap.slot_count().unwrap();
+
+    for value in [Value::Null, Value::Undefined] {
+        assert!(matches!(
+            ready(read_key_v(&Local, &mut budget, &mut heap, value, key)).unwrap(),
+            CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+        ));
+        assert!(matches!(
+            ready(read_named_v(&Local, &mut budget, &mut heap, value, &[])).unwrap(),
+            CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+        ));
+    }
+    let step = ready(read_named_v(&Local, &mut budget, &mut heap, text, &[0x30])).unwrap();
+    let CallStep::Complete(BuiltinStep::Return(Value::String(unit))) = step else {
+        panic!("missing string index")
+    };
+    assert_eq!(heap.string(unit).unwrap(), [0xd800]);
+    let before = budget.used(Resource::Fuel);
+    let step = ready(read_key_v(&Local, &mut budget, &mut heap, text, key)).unwrap();
+    let spent = budget.used(Resource::Fuel) - before;
+    let CallStep::Call { args, .. } = step else {
+        panic!("missing symbol read")
+    };
+    assert_eq!(
+        args.as_ref(),
+        [Value::Object(proxy), Value::Symbol(symbol), text]
+    );
+    assert_eq!(heap.slot_count().unwrap(), count);
+    assert!(spent > 0);
+    for fuel in 0..=spent {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let result = ready(read_key_v(
+            &Local,
+            &mut Budget::new(&policy),
+            &mut heap,
+            text,
+            key,
+        ));
+        if fuel == spent {
+            assert!(matches!(result, Ok(CallStep::Call { .. })));
+        } else {
+            assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+        }
+        assert_eq!(heap.slot_count().unwrap(), count);
+    }
+    let name = [0xdc00, 0xd800];
+    let step = ready(read_named_v(&Local, &mut budget, &mut heap, text, &name)).unwrap();
+    let CallStep::Call {
+        args: Arguments::Three([owner, Value::String(id), receiver]),
+        ..
+    } = step
+    else {
+        panic!("missing named read")
+    };
+    assert_eq!(owner, Value::Object(proxy));
+    assert_eq!(receiver, text);
+    assert_eq!(heap.string(id).unwrap(), name);
+    assert_eq!(heap.slot_count().unwrap(), count + 1);
 }

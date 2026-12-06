@@ -222,6 +222,39 @@ where
     .await
 }
 
+/// Select a stored key and discard any temporary primitive wrapper.
+/// Only an existing prototype can intercept lookup through a wrapper.
+pub fn select_v<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: Value,
+    key: PropertyKey,
+) -> impl Future<Output = Result<Option<Selection>, Fault<H::Error>>>
+where
+    H: HeapHost,
+{
+    with_target(host, budget, heap, receiver, move |budget, heap, id| {
+        select(host, budget, heap, id, key)
+    })
+}
+
+/// Select a UTF-16 name without publishing a key or a wrapper object.
+pub fn select_named_v<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: Value,
+    name: &[u16],
+) -> impl Future<Output = Result<Option<Selection>, Fault<H::Error>>>
+where
+    H: HeapHost,
+{
+    with_target(host, budget, heap, receiver, move |budget, heap, id| {
+        select_named(host, budget, heap, id, name)
+    })
+}
+
 /// Primitive receivers can invoke inherited setters, but cannot acquire
 /// data properties on the temporary lookup target.
 pub async fn prepare_set_v<H>(

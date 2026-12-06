@@ -5,12 +5,14 @@
 use core::pin::pin;
 
 use access::{Get, Selection};
-use call::{Arguments, BuiltinStep, CallStep};
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind, ProxySlots};
 use intrinsic::{Builtin, ReflectMethod};
 use policy::{Budget, Fault};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, Value};
+
+const TYPE_ERROR: CallStep<()> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
 
 /// The three outcomes of `GetMethod` after reading the handler property.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,7 +24,7 @@ pub enum Method {
 
 enum Read {
     Ordinary(CallStep<()>),
-    Intercepted(ObjectId),
+    Get(ObjectId, Value),
 }
 
 impl Read {
@@ -31,7 +33,7 @@ impl Read {
             Selection::Absent => Get::Value(Value::Undefined),
             Selection::Own(desc) => Get::from_descriptor(desc),
             Selection::Proxy(owner) | Selection::Indexed(owner, _) => {
-                return Self::Intercepted(owner);
+                return Self::Get(owner, receiver);
             }
         };
         Self::Ordinary(match get {
@@ -43,6 +45,50 @@ impl Read {
                 resume: (),
             },
         })
+    }
+
+    fn key<H>(self, heap: &Heap<H>, key: PropertyKey) -> Result<CallStep<()>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let name = match key {
+            PropertyKey::String(id) => Value::String(id),
+            PropertyKey::Symbol(id) => Value::Symbol(id),
+        };
+        match self {
+            Self::Ordinary(step) => Ok(step),
+            Self::Get(owner, receiver) => reflect(
+                heap,
+                ReflectMethod::Get,
+                Arguments::Three([Value::Object(owner), name, receiver]),
+                (),
+            ),
+        }
+    }
+
+    async fn named<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        units: &[u16],
+    ) -> Result<CallStep<()>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let Self::Ordinary(step) = self {
+            return Ok(step);
+        }
+        if let Some(id) = heap.find(host, budget, units)? {
+            return self.key(heap, PropertyKey::String(id));
+        }
+        pin!(heap.reserve(host, budget, 1, units.len())).await?;
+        let mut batch = heap.batch();
+        let id = batch.intern(host, budget, units)?;
+        let step = self.key(&batch, PropertyKey::String(id))?;
+        budget.check(host)?;
+        batch.commit();
+        Ok(step)
     }
 }
 
@@ -83,10 +129,7 @@ where
 {
     heap.check_value(receiver)?;
     let selection = access::select(host, budget, heap, target, key)?;
-    match Read::selected(selection, receiver) {
-        Read::Ordinary(step) => Ok(step),
-        Read::Intercepted(owner) => intercepted(heap, owner, key, receiver),
-    }
+    Read::selected(selection, receiver).key(heap, key)
 }
 
 /// Read a named property with its original receiver. Inherited exotic
@@ -120,20 +163,44 @@ where
 {
     heap.check_value(receiver)?;
     let selection = access::select_named(host, budget, heap, target, units)?;
-    let owner = match Read::selected(selection, receiver) {
-        Read::Ordinary(step) => return Ok(step),
-        Read::Intercepted(owner) => owner,
+    pin!(Read::selected(selection, receiver).named(host, budget, heap, units)).await
+}
+
+/// Apply `GetV` to a string or symbol key. Each getter and protected
+/// read receives the original value. The temporary wrapper cannot escape.
+pub async fn read_key_v<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: Value,
+    key: PropertyKey,
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some(selection) = pin!(access::select_v(host, budget, heap, receiver, key)).await? else {
+        return Ok(TYPE_ERROR);
     };
-    if let Some(id) = heap.find(host, budget, units)? {
-        return intercepted(heap, owner, PropertyKey::String(id), receiver);
-    }
-    pin!(heap.reserve(host, budget, 1, units.len())).await?;
-    let mut batch = heap.batch();
-    let id = batch.intern(host, budget, units)?;
-    let step = intercepted(&batch, owner, PropertyKey::String(id), receiver)?;
-    budget.check(host)?;
-    batch.commit();
-    Ok(step)
+    Read::selected(selection, receiver).key(heap, key)
+}
+
+/// Apply `GetV` to a name. Even on an intercepted lookup the temporary
+/// wrapper is gone before a new key is committed or a call is requested.
+pub async fn read_named_v<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: Value,
+    units: &[u16],
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some(selection) = pin!(access::select_named_v(host, budget, heap, receiver, units)).await?
+    else {
+        return Ok(TYPE_ERROR);
+    };
+    pin!(Read::selected(selection, receiver).named(host, budget, heap, units)).await
 }
 
 pub fn method<H>(heap: &Heap<H>, value: Value) -> Result<Method, Fault<H::Error>>
@@ -235,27 +302,6 @@ where
         enumerable,
         configurable,
     }))
-}
-
-fn intercepted<H>(
-    heap: &Heap<H>,
-    owner: ObjectId,
-    key: PropertyKey,
-    receiver: Value,
-) -> Result<CallStep<()>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let name = match key {
-        PropertyKey::String(id) => Value::String(id),
-        PropertyKey::Symbol(id) => Value::Symbol(id),
-    };
-    reflect(
-        heap,
-        ReflectMethod::Get,
-        Arguments::Three([Value::Object(owner), name, receiver]),
-        (),
-    )
 }
 
 fn accessor<H>(heap: &Heap<H>, value: Value) -> Result<Option<ObjectId>, Fault<H::Error>>
