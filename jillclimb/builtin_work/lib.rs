@@ -105,11 +105,7 @@ pub enum Method {
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
     Aggregate(aggregate_builtin::Resume),
-    ToArray(iterator_list::Resume),
-    IteratorJoin(iterator_join::Resume),
-    Joint(iterator_joint::Resume),
-    JointStep(iterator_joint_step::Resume),
-    Buffered(iterator_buffered::Resume),
+    Iterator(IteratorResume),
     Join(array_join::Resume),
     Locales(locale_array::Resume),
     ListFormat(list_format_call::Resume),
@@ -123,6 +119,62 @@ pub enum Resume {
     Typed(TypedResume),
     String(string_arguments::Resume),
     Replace(string_call::Resume),
+}
+
+/// A suspended iterator operation retains its own progress and uses the
+/// register window from the same guest frame after each callback.
+#[derive(Clone, Copy, Debug)]
+pub enum IteratorResume {
+    ToArray(iterator_list::Resume),
+    Join(iterator_join::Resume),
+    Joint(iterator_joint::Resume),
+    JointStep(iterator_joint_step::Resume),
+    Buffered(iterator_buffered::Resume),
+}
+
+impl IteratorResume {
+    async fn resume<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        call: Call<'_>,
+        registers: &mut [Value],
+        result: Result<Value, Value>,
+    ) -> Result<WorkStep<Self>, Fault<H::Error>>
+    where
+        H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+    {
+        let mut output = Err(Fault::InvalidState);
+        match self {
+            Self::Buffered(next) => invoke!(
+                output,
+                Self::Buffered,
+                next.resume(host, budget, heap, call, registers, result)
+            ),
+            Self::Joint(next) => invoke!(
+                output,
+                Self::Joint,
+                next.resume(host, budget, heap, call, registers, result)
+            ),
+            Self::JointStep(next) => invoke!(
+                output,
+                Self::JointStep,
+                next.resume(host, budget, heap, registers, result)
+            ),
+            Self::ToArray(next) => invoke!(
+                output,
+                Self::ToArray,
+                next.resume_array(host, budget, heap, registers, result)
+            ),
+            Self::Join(next) => invoke!(
+                output,
+                Self::Join,
+                next.resume(host, budget, heap, registers, result)
+            ),
+        }
+        output
+    }
 }
 
 /// Resume against the current buffers, including any guest resize, after
@@ -439,26 +491,26 @@ where
         ),
         Method::Buffered(method) => invoke!(
             output,
-            Resume::Buffered,
+            |next| Resume::Iterator(IteratorResume::Buffered(next)),
             iterator_buffered::begin(host, budget, heap, method, call)
         ),
         Method::Joint(method) => invoke!(
             output,
-            Resume::Joint,
+            |next| Resume::Iterator(IteratorResume::Joint(next)),
             iterator_joint::begin(host, budget, heap, method, call)
         ),
         Method::JointStep(method) => invoke!(
             output,
-            Resume::JointStep,
+            |next| Resume::Iterator(IteratorResume::JointStep(next)),
             iterator_joint_step::begin(host, budget, heap, method, call)
         ),
         Method::ToArray => {
             let step = iterator_list::to_array(host, budget, heap, call)?;
-            return Ok(step.map_resume(Resume::ToArray));
+            return Ok(step.map_resume(|next| Resume::Iterator(IteratorResume::ToArray(next))));
         }
         Method::IteratorJoin => invoke!(
             output,
-            Resume::IteratorJoin,
+            |next| Resume::Iterator(IteratorResume::Join(next)),
             iterator_join::begin(host, budget, heap, call)
         ),
         Method::Join(method) => invoke!(
@@ -589,30 +641,10 @@ where
             Resume::Aggregate,
             aggregate_builtin::resume(host, budget, heap, call, registers, next, result)
         ),
-        Resume::Buffered(next) => invoke!(
+        Resume::Iterator(next) => invoke!(
             output,
-            Resume::Buffered,
+            Resume::Iterator,
             next.resume(host, budget, heap, call, registers, result)
-        ),
-        Resume::Joint(next) => invoke!(
-            output,
-            Resume::Joint,
-            next.resume(host, budget, heap, call, registers, result)
-        ),
-        Resume::JointStep(next) => invoke!(
-            output,
-            Resume::JointStep,
-            next.resume(host, budget, heap, registers, result)
-        ),
-        Resume::ToArray(next) => invoke!(
-            output,
-            Resume::ToArray,
-            next.resume_array(host, budget, heap, registers, result)
-        ),
-        Resume::IteratorJoin(next) => invoke!(
-            output,
-            Resume::IteratorJoin,
-            next.resume(host, budget, heap, registers, result)
         ),
         Resume::Join(next) => invoke!(
             output,
