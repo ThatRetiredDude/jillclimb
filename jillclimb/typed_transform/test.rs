@@ -123,3 +123,21 @@ fn nested_filters() {
                  a.filter(f)[1]===2 && n===0"]);
     }).unwrap().join().unwrap();
 }
+
+/// Mapping checks content types before invoking any callback. Once
+/// admitted, even an aliased write coerces its result before checking bounds.
+#[test]
+fn aliased_map_rechecks_bounds_after_conversion() {
+    cases(&[
+        "var a=new BigInt64Array(1), o={}, calls=0; a.constructor=o; \
+         o[Symbol.species]=Uint8Array; \
+         try{a.map(()=>{calls++;return 1});false} \
+         catch(e){e instanceof TypeError && calls===0}",
+        "var b=new ArrayBuffer(4,{ maxByteLength: 4 }), a=new Uint8Array(b,1), o={}, log=''; \
+         a[0]=1; a[1]=2; a.constructor=o; o[Symbol.species]=function(){return a}; \
+         var r=a.map(function(x,i){ \
+            log+='m'+x; if(i===1)b.resize(1); \
+            return {valueOf(){log+='v'+i; if(i===2)b.resize(4); return 7+i}} \
+         }); r===a && r[1]===0 && r[2]===9 && log==='m1v0m2v1mundefinedv2'",
+    ]);
+}
