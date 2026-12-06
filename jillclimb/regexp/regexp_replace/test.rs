@@ -27,6 +27,16 @@ impl Realm {
             .unwrap();
         heap.install_intrinsic(Intrinsic::RegExpPrototype, proto)
             .unwrap();
+        let ctor = heap
+            .create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor)),
+                None,
+            )
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::RegExp, ctor).unwrap();
+        heap.initialize_regexp(&Local, &mut budget).unwrap();
         Self { budget, heap }
     }
 
@@ -368,8 +378,9 @@ fn callback_plan() {
         assert_eq!(sequence.count, 3);
         assert_eq!(sequence.arguments, 5);
         assert_eq!(sequence.first, 0);
-        let (owner, _, index) = sequence.update.unwrap();
-        assert_eq!((owner, index), (id, 0));
+        let (_, index) = sequence.update.unwrap();
+        assert_eq!(sequence.last_match, 2);
+        assert_eq!((sequence.object, index), (id, 0));
         assert_eq!(r.index(id), Value::Number(23.0));
         assert_eq!(r.heap.slot_count().unwrap(), slots);
     }

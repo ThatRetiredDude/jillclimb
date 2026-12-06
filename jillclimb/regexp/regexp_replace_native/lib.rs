@@ -9,6 +9,7 @@ use coerce::Text;
 use heap::{Heap, HeapHost};
 use policy::{Budget, Fault, Resource};
 use regexp_exec::{MatchHost, MatchStack};
+use regexp_history::Tracking;
 use regexp_instance::PatternSource;
 use regexp_replace::Sequence;
 use regexp_result::Captures;
@@ -67,6 +68,7 @@ impl Cursor {
         let original =
             PatternSource::new(heap.string(sequence.source)?, heap.string(sequence.flags)?)
                 .ok_or(Fault::InvalidState)?;
+        let mut history = None;
         let batch = {
             let (mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
             let pattern = original
@@ -75,9 +77,31 @@ impl Cursor {
             let text = Text::new(self.input)?.ok_or(Fault::InvalidState)?;
             let input = text.units(heap.strings()?)?;
             let mut stack = MatchStack::empty();
-            let matched = pin!(stack.run(host, &mut live, input, pattern, sequence.first))
+            // All exec calls precede the first replacer. Replay the final
+            // success under the same budget so guest frames need not retain
+            // an extra array of captures. Later callbacks preserve re-entry.
+            let replay = self.filled == 0 && sequence.count > 1;
+            let start = if replay {
+                usize::try_from(sequence.last_match).map_err(|_| Fault::Overflow)?
+            } else {
+                sequence.first
+            };
+            let mut matched = pin!(stack.run(host, &mut live, input, pattern, start))
                 .await?
                 .ok_or(Fault::InvalidState)?;
+            if self.filled == 0 {
+                history = Tracking::receiver(heap, sequence.object, self.input)?.matched(
+                    host,
+                    &mut live,
+                    pattern.captures(),
+                    &matched,
+                )?;
+            }
+            if replay {
+                matched = pin!(stack.run(host, &mut live, input, pattern, sequence.first))
+                    .await?
+                    .ok_or(Fault::InvalidState)?;
+            }
             let captures =
                 Captures::primitive(host, &mut live, heap, self.input, pattern, matched)?;
             let range = captures.range();
@@ -106,11 +130,11 @@ impl Cursor {
         };
         // Scratch release can itself request cancellation.
         budget.check(host)?;
-        if let Some((object, key, index)) = sequence.update.take() {
-            batch.commit_set(host, budget, object, key, Value::Number(f64::from(index)))?;
-        } else {
-            batch.commit();
-        }
+        let write = sequence
+            .update
+            .take()
+            .map(|(key, index)| (sequence.object, key, Value::Number(f64::from(index))));
+        batch.commit_regexp(host, budget, history.as_ref(), write, None)?;
         Ok(WorkStep::Run(CallStep::Forward {
             callee: self.callee,
             receiver: Value::Undefined,

@@ -12,6 +12,7 @@ use intrinsic::Intrinsic;
 use length::Length;
 use policy::{Budget, Fault, Resource};
 use regexp_exec::{MatchHost, MatchStack, native_exec};
+use regexp_history::Tracking;
 use regexp_index::{Modes, advance};
 use regexp_instance::{LastIndex, PatternSource, read};
 use regexp_result::Captures;
@@ -175,7 +176,16 @@ where
     let mut update = track.then_some(0);
     let mut need_slots = iterator_result::SLOTS;
     let mut need_units = iterator_result::UNITS;
+    let mut history = None;
     let captures = if let Some(matched) = matched {
+        if last.writable || !track {
+            history = Tracking::receiver(heap, regexp, Value::String(input))?.matched(
+                host,
+                &mut guard,
+                pattern.captures(),
+                &matched,
+            )?;
+        }
         let captures = Captures::measure(host, &mut guard, heap, input, pattern, matched)?;
         need_slots = need_slots
             .checked_add(captures.slots())
@@ -196,7 +206,10 @@ where
     };
     if update.is_some() && !last.writable {
         drop((stack, slots, guard));
-        budget.check(host)?;
+        // With a non-global matcher, exec may have succeeded before
+        // the iterator's own empty-match advancement throws.
+        heap.batch()
+            .commit_regexp(host, budget, history.as_ref(), None, None)?;
         return Ok(TYPE_ERROR);
     }
     let missed = captures.is_none();
@@ -211,26 +224,20 @@ where
     let result = iterator_result::create(host, &mut guard, &mut batch, value, missed)?;
     drop((stack, slots, guard));
     budget.check(host)?;
-    let complete = ObjectKind::RegExpStringIterator {
-        regexp,
-        input,
-        global,
-        unicode,
-        done: true,
-    };
-    if let Some(end) = update {
+    let write = if let Some(end) = update {
         let value = Value::Number(binary::from_int64(
             i64::try_from(end).map_err(|_| Fault::Overflow)?,
         ));
-        if finished {
-            batch.commit_set_kind(host, budget, (regexp, last.key, value), id, complete)?;
-        } else {
-            batch.commit_set(host, budget, regexp, last.key, value)?;
-        }
-    } else if finished {
-        batch.commit_kind(host, budget, id, complete)?;
+        Some((regexp, last.key, value))
     } else {
-        batch.commit();
-    }
+        None
+    };
+    batch.commit_regexp(
+        host,
+        budget,
+        history.as_ref(),
+        write,
+        finished.then_some(id),
+    )?;
     Ok(BuiltinStep::Return(Value::Object(result)))
 }

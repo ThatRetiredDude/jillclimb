@@ -7,11 +7,12 @@ use core::pin::pin;
 
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::Text;
-use heap::{Batch, Heap, HeapHost, ObjectKind};
-use intrinsic::{Builtin, RegExpMethod};
+use heap::{Batch, Heap, HeapHost};
+use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
 use regexp_exec::{MatchHost, MatchStack, native_exec};
+use regexp_history::{History, Tracking};
 use regexp_index::advance;
 use regexp_instance::{PatternSource, clone_arguments};
 use regexp_result::List;
@@ -27,13 +28,15 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 struct Split<'n> {
     pattern: Pattern<'n>,
     limit: u32,
+    tracking: Tracking,
+    history: Option<History>,
 }
 
 impl Split<'_> {
     /// Retain reusable match frames during both inert passes. Publish only
     /// once the frame buffer and the outer pattern storage have been freed.
     async fn prepare<'h, H>(
-        &self,
+        &mut self,
         host: &H,
         guard: &mut Reservation<'_>,
         heap: &'h mut Heap<H>,
@@ -43,11 +46,11 @@ impl Split<'_> {
         H: HeapHost + MatchHost,
     {
         let mut stack = MatchStack::empty();
-        pin!(self.collect(host, guard, heap, &mut stack, &mut size)).await?;
+        pin!(self.collect(host, guard, heap, &mut stack, &mut size, false)).await?;
         pin!(size.reserve(host, guard, heap)).await?;
         let mut batch = heap.batch();
         let (mut writer, array) = size.write(host, guard, &mut batch)?;
-        pin!(self.collect(host, guard, &mut batch, &mut stack, &mut writer)).await?;
+        pin!(self.collect(host, guard, &mut batch, &mut stack, &mut writer, true)).await?;
         if writer.length() != size.length() {
             return Err(Fault::InvalidState);
         }
@@ -55,12 +58,13 @@ impl Split<'_> {
     }
 
     async fn collect<H>(
-        &self,
+        &mut self,
         host: &H,
         guard: &mut Reservation<'_>,
         heap: &mut Heap<H>,
         stack: &mut MatchStack<H>,
         list: &mut List,
+        writing: bool,
     ) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost + MatchHost,
@@ -75,6 +79,13 @@ impl Split<'_> {
             guard.charge(host, Resource::Fuel, 1)?;
             let found =
                 pin!(stack.run(host, guard, list.subject(heap)?, self.pattern, search,)).await?;
+            // A successful empty match is visible even when split does
+            // not append a substring, including on an empty subject.
+            if writing && let Some(matched) = &found {
+                self.history =
+                    self.tracking
+                        .matched(host, guard, self.pattern.captures(), matched)?;
+            }
             if size == 0 {
                 if found.is_none() {
                     list.push(host, guard, heap, Some(0..0))?;
@@ -134,10 +145,7 @@ where
     let mut flags = [0; FLAGS];
     let sticky = sticky_flags(observed.units(heap)?, &mut flags);
     // Custom species and exec suspend through regexp_split_call::begin.
-    if !matches!(
-        heap.kind(target)?,
-        ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor))
-    ) {
+    if target != heap.intrinsic(Intrinsic::RegExp)? {
         return Err(Fault::Unsupported);
     }
     let (prototype, source) = clone_arguments(host, budget, heap, receiver, target)?;
@@ -174,6 +182,7 @@ where
         };
         binary::to_uint32(n)
     };
+    let mut history = None;
     let (batch, id) = if limit == 0 {
         pin!(array.reserve(host, &mut guard, heap)).await?;
         let mut batch = heap.batch();
@@ -183,12 +192,19 @@ where
         // Only lastIndex is an own property of the fresh internal matcher.
         // If execution is intrinsic, no guest can observe this object.
         native_exec(host, &mut guard, heap, prototype)?;
-        let scan = Split { pattern, limit };
-        pin!(scan.prepare(host, &mut guard, heap, array)).await?
+        let tracking = Tracking::intrinsic(call.arg(0))?;
+        let mut scan = Split {
+            pattern,
+            limit,
+            tracking,
+            history: None,
+        };
+        let result = pin!(scan.prepare(host, &mut guard, heap, array)).await?;
+        history = scan.history;
+        result
     };
     drop((slots, guard));
-    budget.check(host)?;
-    batch.commit();
+    batch.commit_regexp(host, budget, history.as_ref(), None, None)?;
     Ok(BuiltinStep::Return(Value::Object(id)))
 }
 

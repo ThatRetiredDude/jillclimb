@@ -11,6 +11,7 @@ use intrinsic::RegExpMethod;
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
 use regexp_exec::{MatchHost, MatchStack, native_exec};
+use regexp_history::{History, Tracking};
 use regexp_index::{Modes, advance};
 use regexp_instance::{LastIndex, PatternSource, read, reset};
 use regexp_result::List;
@@ -34,6 +35,7 @@ impl Operation {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         receiver: ObjectId,
+        input: Value,
         mut size: List,
     ) -> Result<BuiltinStep, Fault<H::Error>>
     where
@@ -64,25 +66,35 @@ impl Operation {
             .parse(host, &mut guard, slots.as_mut())?
             .ok_or(Fault::InvalidState)?;
         let mut stack = MatchStack::empty();
+        let tracking = Tracking::receiver(heap, receiver, input)?;
         let Self::Collect { unicode } = self else {
             let found = pin!(stack.run(host, &mut guard, size.subject(heap)?, pattern, 0,)).await?;
+            // A native g or y exec writes lastIndex on a miss as well as a hit.
+            if !last.writable && (pattern.flags().global() || pattern.flags().sticky()) {
+                drop((stack, slots, guard));
+                budget.check(host)?;
+                return Ok(TYPE_ERROR);
+            }
+            let mut history = None;
             let position = if let Some(found) = found {
                 let index = found.capture(0).ok_or(Fault::InvalidState)?.start;
+                history = tracking.matched(host, &mut guard, pattern.captures(), &found)?;
                 f64::from(u32::try_from(index).map_err(|_| Fault::Overflow)?)
             } else {
                 -1.0
             };
-            // A native g or y exec writes lastIndex on a miss as well as a hit.
-            let rejected = !last.writable && (pattern.flags().global() || pattern.flags().sticky());
             drop((stack, slots, guard));
-            budget.check(host)?;
-            if rejected {
-                return Ok(TYPE_ERROR);
-            }
+            heap.batch()
+                .commit_regexp(host, budget, history.as_ref(), None, None)?;
             return Ok(BuiltinStep::Return(Value::Number(position)));
         };
-        let scan = Collection { unicode, pattern };
-        pin!(scan.run(host, &mut guard, heap, &mut stack, &mut size)).await?;
+        let mut scan = Collection {
+            unicode,
+            pattern,
+            tracking,
+            history: None,
+        };
+        pin!(scan.run(host, &mut guard, heap, &mut stack, &mut size, 0)).await?;
         if size.length() == 0 {
             drop((stack, slots, guard));
             if !last.set(host, budget, heap, receiver, ZERO)? {
@@ -93,13 +105,27 @@ impl Operation {
         pin!(size.reserve(host, &mut guard, heap)).await?;
         let mut batch = heap.batch();
         let (mut writer, array) = size.write(host, &mut guard, &mut batch)?;
-        pin!(scan.run(host, &mut guard, &mut batch, &mut stack, &mut writer)).await?;
+        pin!(scan.run(
+            host,
+            &mut guard,
+            &mut batch,
+            &mut stack,
+            &mut writer,
+            size.length()
+        ))
+        .await?;
         if size.length() != writer.length() {
             return Err(Fault::InvalidState);
         }
+        let history = scan.history;
         drop((stack, slots, guard));
-        budget.check(host)?;
-        batch.commit_set(host, budget, receiver, last.key, ZERO)?;
+        batch.commit_regexp(
+            host,
+            budget,
+            history.as_ref(),
+            Some((receiver, last.key, ZERO)),
+            None,
+        )?;
         Ok(BuiltinStep::Return(Value::Object(array)))
     }
 }
@@ -107,18 +133,21 @@ impl Operation {
 struct Collection<'a> {
     unicode: bool,
     pattern: Pattern<'a>,
+    tracking: Tracking,
+    history: Option<History>,
 }
 
 impl Collection<'_> {
     /// Observable flags decide how to advance after an empty match.
     /// Native matching itself uses only the internal flags.
     async fn run<H>(
-        &self,
+        &mut self,
         host: &H,
         guard: &mut Reservation<'_>,
         heap: &mut Heap<H>,
         stack: &mut MatchStack<H>,
         list: &mut List,
+        total: u32,
     ) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost + MatchHost,
@@ -138,6 +167,11 @@ impl Collection<'_> {
                 index = advance(list.subject(heap)?, index, self.unicode).ok_or(Fault::Overflow)?;
             }
             list.push(host, guard, heap, Some(whole))?;
+            if list.length() == total {
+                self.history =
+                    self.tracking
+                        .matched(host, guard, self.pattern.captures(), &matched)?;
+            }
         }
     }
 }
@@ -161,7 +195,7 @@ where
     }
     let subject = List::primitive(input)?.ok_or(Fault::InvalidState)?;
     let operation = Operation::Collect { unicode };
-    pin!(operation.run(host, budget, heap, receiver, subject)).await
+    pin!(operation.run(host, budget, heap, receiver, input, subject)).await
 }
 
 pub async fn call<H>(
@@ -206,5 +240,5 @@ where
     } else {
         return Err(Fault::InvalidState);
     };
-    pin!(operation.run(host, budget, heap, id, subject)).await
+    pin!(operation.run(host, budget, heap, id, input, subject)).await
 }

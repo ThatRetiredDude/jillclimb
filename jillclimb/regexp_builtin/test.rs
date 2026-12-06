@@ -1007,6 +1007,7 @@ fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Cha
             matches!(result, Ok(BuiltinStep::Return(_))),
             "{method:?} {result:?}"
         );
+        assert_ne!(realm.heap.regexp_history().unwrap(), history);
         return realm.host.views.count.get();
     };
     let expected = match change {
@@ -1028,6 +1029,7 @@ fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Cha
             realm.invoke(method, receiver, &args),
             Ok(BuiltinStep::Return(_))
         ));
+        assert_ne!(realm.heap.regexp_history().unwrap(), history);
     }
     at
 }

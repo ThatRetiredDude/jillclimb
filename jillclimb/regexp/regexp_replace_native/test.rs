@@ -35,6 +35,16 @@ impl Run {
             .unwrap();
         heap.install_intrinsic(Intrinsic::RegExpPrototype, proto)
             .unwrap();
+        let ctor = heap
+            .create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor)),
+                None,
+            )
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::RegExp, ctor).unwrap();
+        heap.initialize_regexp(&Local, &mut budget).unwrap();
         let callee = heap
             .create_object(
                 &Local,
@@ -243,7 +253,10 @@ fn first_callback_atomicity() {
     for mut policy in [Policy::default(), Policy::permissive()] {
         let mut r = Run::new(&policy);
         let start = r.budget.used(Resource::Fuel);
+        let original = r.heap.regexp_history().unwrap();
         r.send(r.first, Ok(Value::Undefined)).unwrap();
+        let updated = r.heap.regexp_history().unwrap();
+        assert_ne!(original, updated);
         let cost = r.budget.used(Resource::Fuel);
         assert!(cost > start);
         for limit in start..=cost {
@@ -255,10 +268,12 @@ fn first_callback_atomicity() {
             assert_eq!(r.budget.used(Resource::HostOperations), 0);
             assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
             if limit == cost {
+                assert_eq!(r.heap.regexp_history().unwrap(), updated);
                 assert!(matches!(step, Ok(WorkStep::Run(CallStep::Forward { .. }))));
                 assert_eq!(r.index().value, Value::Number(0.0));
             } else {
                 assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                assert_eq!(r.heap.regexp_history().unwrap(), original);
                 assert_eq!(r.index().value, Value::Number(77.0));
                 assert_eq!(r.heap.slot_count().unwrap(), slots);
             }

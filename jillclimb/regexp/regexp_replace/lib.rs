@@ -12,6 +12,7 @@ use heap::{Heap, HeapHost, ObjectKind, Strings};
 use policy::{Budget, Fault, Host, Resource};
 use regexp::Pattern;
 use regexp_exec::{MatchFrame, MatchHost, MatchStack};
+use regexp_history::{History, Tracking};
 use regexp_index::{Modes, advance};
 use regexp_instance::{LastIndex, PatternSource, fault};
 use regexp_match::{Match, Matcher, Outcome};
@@ -27,7 +28,8 @@ pub enum Plan {
 }
 
 /// Capture the original pattern before guest code can recompile it. The
-/// first callback publishes the final index with its arguments.
+/// first callback publishes the final index and legacy match with its
+/// arguments. Only the final match's start crosses the work reservation.
 #[derive(Clone, Copy, Debug)]
 pub struct Sequence {
     pub source: StringId,
@@ -36,7 +38,9 @@ pub struct Sequence {
     pub unicode: bool,
     pub count: usize,
     pub arguments: usize,
-    pub update: Option<(ObjectId, PropertyKey, u32)>,
+    pub object: ObjectId,
+    pub last_match: u32,
+    pub update: Option<(PropertyKey, u32)>,
 }
 
 struct Instance {
@@ -69,6 +73,7 @@ impl Instance {
         } = self;
         let original = PatternSource::new(heap.string(source)?, heap.string(flags)?)
             .ok_or(Fault::InvalidState)?;
+        let mut history = None;
         let (batch, result, next) = {
             let (mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
             let pattern = original
@@ -92,6 +97,7 @@ impl Instance {
             let replacement = Replacement {
                 pattern,
                 args,
+                tracking: Tracking::receiver(heap, id, args.subject)?,
                 named,
                 modes,
                 first,
@@ -100,7 +106,7 @@ impl Instance {
             let mut pass = replacement.start(heap.strings()?)?;
             let size = loop {
                 let frames = stack.frames(host, &mut live)?;
-                match pass.run(host, &mut live, frames, None)? {
+                match pass.run(host, &mut live, frames, None, &mut history, 0)? {
                     Progress::Grow(need) => {
                         pin!(stack.grow(host, &mut live, need)).await?;
                     }
@@ -120,7 +126,9 @@ impl Instance {
                     unicode: modes.unicode,
                     count: size.matches,
                     arguments,
-                    update: update.then_some((id, last.key, next)),
+                    object: id,
+                    last_match: size.last_match,
+                    update: update.then_some((last.key, next)),
                 };
                 drop(stack);
                 drop(slots);
@@ -128,7 +136,7 @@ impl Instance {
                 budget.check(host)?;
                 return Ok(Plan::Matches(sequence));
             }
-            if size.matches != 0 || !args.stored {
+            if size.matches != 0 || !matches!(args.subject, Value::String(_)) {
                 pin!(heap.reserve(host, &mut live, 1, size.len)).await?;
             }
             let mut batch = heap.batch();
@@ -136,7 +144,14 @@ impl Instance {
                 let frames = stack.frames(host, &mut live)?;
                 batch.create_string(host, &mut live, size.len, |strings, output, budget| {
                     let mut pass = replacement.start(strings)?;
-                    match pass.run(host, budget, frames, Some(output))? {
+                    match pass.run(
+                        host,
+                        budget,
+                        frames,
+                        Some(output),
+                        &mut history,
+                        size.matches,
+                    )? {
                         Progress::Done(actual) if actual == size => Ok(size.len),
                         Progress::Done(_) => Err(Fault::InvalidState),
                         Progress::Grow(_) => Err(Fault::Capacity),
@@ -149,19 +164,20 @@ impl Instance {
         };
         // Releasing scratch can itself trigger cancellation.
         budget.check(host)?;
-        if let Some(next) = next {
+        let write = if let Some(next) = next {
             let next = u32::try_from(next).map_err(|_| Fault::Overflow)?;
-            batch.commit_set(host, budget, id, last.key, Value::Number(f64::from(next)))?;
+            Some((id, last.key, Value::Number(f64::from(next))))
         } else {
-            batch.commit();
-        }
+            None
+        };
+        batch.commit_regexp(host, budget, history.as_ref(), write, None)?;
         Ok(Plan::Done(BuiltinStep::Return(Value::String(result))))
     }
 }
 
 struct Arguments {
     input: Text,
-    stored: bool,
+    subject: Value,
     template: Option<Text>,
 }
 
@@ -190,10 +206,9 @@ impl Arguments {
             };
             Some(text)
         };
-        let stored = matches!(subject, Value::String(_));
         Ok(Some(Self {
             input,
-            stored,
+            subject,
             template,
         }))
     }
@@ -202,6 +217,7 @@ impl Arguments {
 struct Replacement<'a> {
     pattern: Pattern<'a>,
     args: &'a Arguments,
+    tracking: Tracking,
     named: bool,
     modes: Modes,
     first: usize,
@@ -245,6 +261,8 @@ impl Pass<'_> {
         budget: &mut Budget,
         frames: &mut [MatchFrame],
         mut output: Option<&mut [u16]>,
+        history: &mut Option<History>,
+        total: usize,
     ) -> Result<Progress, Fault<H::Error>>
     where
         H: Host,
@@ -266,6 +284,15 @@ impl Pass<'_> {
             };
             self.result.matches = self.result.matches.checked_add(1).ok_or(Fault::Overflow)?;
             let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
+            self.result.last_match = u32::try_from(whole.start).map_err(|_| Fault::Overflow)?;
+            if self.result.matches == total {
+                *history = replacement.tracking.matched(
+                    host,
+                    budget,
+                    replacement.pattern.captures(),
+                    &matched,
+                )?;
+            }
             if self.template.is_some() && whole.start >= self.end {
                 self.emit(host, budget, &mut output, &matched, &whole)?;
                 self.end = whole.end;
@@ -328,6 +355,7 @@ impl Pass<'_> {
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Size {
     matches: usize,
+    last_match: u32,
     len: usize,
     next: usize,
 }

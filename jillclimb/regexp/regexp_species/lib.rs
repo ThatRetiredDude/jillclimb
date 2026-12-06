@@ -324,10 +324,7 @@ where
         flags = pin!(with_sticky(host, budget, heap, flags)).await?;
     }
     // Direct callers handle only the intrinsic. Other requests use forward.
-    if !matches!(
-        heap.kind(target)?,
-        ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor))
-    ) {
+    if target != heap.intrinsic(Intrinsic::RegExp)? {
         return Err(Fault::Unsupported);
     }
     let args = [Value::Object(receiver), Value::String(flags)];
