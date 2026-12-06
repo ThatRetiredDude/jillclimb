@@ -21,7 +21,7 @@ use heap::{ArgumentList, Heap, HeapHost, ObjectKind};
 use intrinsic::{
     ArrayMethod, AsyncFunctionMethod, Builtin, FunctionMethod, GeneratorMethod, Intrinsic,
 };
-use jobs::{JobHost, Jobs};
+use jobs::{Callbacks, JobHost, Jobs, Resumption};
 use policy::{Budget, Fault, Resource};
 use programs::{CodeId, Pending, ProgramHost, Programs};
 use value::{ObjectId, Value};
@@ -67,6 +67,26 @@ impl Native {
         })
     }
 
+    /// Keep the request's promise below the generator until it yields
+    /// control. A receiver with the wrong brand still gets this promise.
+    pub fn generator_receiver<E>(&mut self, promise: ObjectId) -> Result<Value, Fault<E>> {
+        let target = self.target.ok_or(Fault::InvalidState)?;
+        if self.resume.is_some() || target.new_target.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        self.resume = Some(Resume::Async(AfterAsync::Return(Some(promise))));
+        Ok(target.receiver)
+    }
+
+    /// A completed generator still awaits the argument of a return
+    /// request. No guest instruction or lexical environment remains.
+    pub const fn awaiting_return(owner: ObjectId) -> Self {
+        Self {
+            resume: Some(Resume::Async(AfterAsync::Returned(owner))),
+            ..Self::new(None)
+        }
+    }
+
     /// An internal await frame has no consumer register of its own.
     /// A native builtin that returns a promise may take its destination
     /// and expose the promise only at its first successful suspension.
@@ -77,7 +97,10 @@ impl Native {
             };
             return Ok((target.destination.take(), state.take_output()));
         }
-        if self.resume.is_none() || self.target.is_some() || self.destination.is_some() {
+        if !matches!(self.resume, Some(Resume::Async(AfterAsync::Returned(_))))
+            || self.target.is_some()
+            || self.destination.is_some()
+        {
             return Err(Fault::InvalidState);
         }
         Ok((None, Value::Undefined))
@@ -135,6 +158,7 @@ pub enum Generator {
 }
 
 pub enum Async {
+    Generator(Pull),
     Start,
     Value(Value),
     Park(ObjectId),
@@ -142,14 +166,43 @@ pub enum Async {
     Finish(Result<Value, Value>),
 }
 
+/// Steps of an async generator that may enter guest code through a
+/// resolving function or a delayed return argument.
+pub enum Pull {
+    Call(Resumption),
+    Yield(ObjectId, Value),
+    Finish(ObjectId, Result<Value, Value>),
+    More(ObjectId),
+    Returned(ObjectId, Result<Value, Value>),
+}
+
 /// Delivery after intrinsic Promise resolution or completion of an async body.
 #[derive(Clone, Copy, Debug)]
 pub enum AfterAsync {
     Await,
     Return(Option<ObjectId>),
+    More(ObjectId),
+    Returned(ObjectId),
 }
 
 impl AfterAsync {
+    pub const fn settle(
+        self,
+        callbacks: Callbacks,
+        result: Result<Value, Value>,
+    ) -> CallStep<Resume> {
+        let (callee, value) = match result {
+            Ok(value) => (callbacks.resolve, value),
+            Err(reason) => (callbacks.reject, reason),
+        };
+        CallStep::Call {
+            callee,
+            receiver: Value::Undefined,
+            args: call::Arguments::One(value),
+            resume: Resume::Async(self),
+        }
+    }
+
     fn complete<H>(
         self,
         stack: &mut Stack<'_, H, Activation>,
@@ -170,7 +223,17 @@ impl AfterAsync {
             Self::Return(promise) => {
                 result.map_err(|_| Fault::InvalidState)?;
                 let value = promise.map_or(Value::Undefined, Value::Object);
-                Ok(Flow::Complete(native.destination, Ok(value)))
+                let dst = native
+                    .target
+                    .map_or(native.destination, |target| target.destination);
+                Ok(Flow::Complete(dst, Ok(value)))
+            }
+            Self::More(owner) => {
+                result.map_err(|_| Fault::InvalidState)?;
+                Ok(Flow::Async(Async::Generator(Pull::More(owner))))
+            }
+            Self::Returned(owner) => {
+                Ok(Flow::Async(Async::Generator(Pull::Returned(owner, result))))
             }
         }
     }
@@ -580,10 +643,6 @@ where
             .ok_or(Fault::InvalidState)?
             .function(function)
             .ok_or(Fault::InvalidState)?;
-        // TODO(anp) Remove this guard when async generators can queue requests.
-        if meta.kind.is_async() && meta.kind.is_generator() {
-            return Err(Fault::Unsupported);
-        }
         let environment = self.environments.environment(environment)?;
         let closure = Closure {
             code,
@@ -604,7 +663,7 @@ where
         };
         let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
         pin!(stack.push(host, Activation::Guest(context), registers, args)).await?;
-        if meta.kind.is_async() {
+        if meta.kind.is_async() && !meta.kind.is_generator() {
             return Ok(Flow::Async(Async::Start));
         }
         Ok(Flow::Run)
@@ -635,6 +694,25 @@ where
             let sent = view.arguments.first().copied().unwrap_or(Value::Undefined);
             stack.pop()?;
             return Ok(Flow::Generator(Generator::Resume(method, target, sent)));
+        }
+        if let ObjectKind::Builtin(Builtin::AsyncFunction(method)) = kind {
+            let sent = stack
+                .top()?
+                .arguments
+                .first()
+                .copied()
+                .unwrap_or(Value::Undefined);
+            let completion = match method {
+                AsyncFunctionMethod::Next => Some(Resumption::Next(sent)),
+                AsyncFunctionMethod::Throw => Some(Resumption::Throw(sent)),
+                AsyncFunctionMethod::Return => Some(Resumption::Return(sent)),
+                AsyncFunctionMethod::Constructor | AsyncFunctionMethod::GeneratorConstructor => {
+                    None
+                }
+            };
+            if let Some(request) = completion {
+                return Ok(Flow::Async(Async::Generator(Pull::Call(request))));
+            }
         }
         if let ObjectKind::Await { .. } = kind {
             return Self::resume_await(stack, target.callee);

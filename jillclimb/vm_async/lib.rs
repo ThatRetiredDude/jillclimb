@@ -4,13 +4,14 @@
 
 use core::pin::pin;
 
-use bytecode::{Instruction, Register};
+use activation_site::{Site, site};
+use bytecode::{Register, Target};
 use call::{Arguments, CallStep};
 use cursor::{AsyncBody, Cursor};
 use frames::Stack;
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
-use jobs::{JobHost, Jobs, Reactions};
+use jobs::{JobHost, Jobs, Reactions, Resumption};
 use policy::Fault;
 use programs::{ProgramHost, Programs};
 use suspension::{SuspensionHost, Suspensions};
@@ -39,6 +40,16 @@ where
         action: Async,
     ) -> Result<Flow, Fault<H::Error>> {
         match action {
+            Async::Generator(step) => {
+                let mut generators = vm_async_generator::Generators {
+                    host: self.host,
+                    heap: self.heap,
+                    jobs: self.jobs,
+                    programs: self.programs,
+                    suspensions: self.suspensions,
+                };
+                pin!(generators.run(stack, step)).await
+            }
             Async::Start => pin!(self.start(stack)).await,
             Async::Value(value) => {
                 let step = CallStep::Call {
@@ -56,16 +67,7 @@ where
                     return Err(Fault::InvalidState);
                 };
                 let body = cursor.async_body.ok_or(Fault::InvalidState)?;
-                let (callee, argument) = match result {
-                    Ok(value) => (body.callbacks.resolve, value),
-                    Err(reason) => (body.callbacks.reject, reason),
-                };
-                let step = CallStep::Call {
-                    callee,
-                    receiver: Value::Undefined,
-                    args: Arguments::One(argument),
-                    resume: Resume::Async(AfterAsync::Return(body.promise)),
-                };
+                let step = AfterAsync::Return(body.promise).settle(body.callbacks, result);
                 pin!(vm_call::suspend(self.host, stack, cursor.destination, step)).await
             }
         }
@@ -77,7 +79,12 @@ where
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
     ) -> Result<Flow, Fault<H::Error>> {
-        pin!(self.heap.reserve(self.host, stack.budget(), 10, 10)).await?;
+        let cap = pin!(promise_objects::Capability::intrinsic(
+            self.host,
+            stack.budget(),
+            self.heap
+        ))
+        .await?;
         let view = stack.top()?;
         let Activation::Guest(cursor) = view.context else {
             return Err(Fault::InvalidState);
@@ -85,10 +92,7 @@ where
         if cursor.async_body.is_some() || cursor.generator.is_some() || cursor.construct.is_some() {
             return Err(Fault::InvalidState);
         }
-        let mut batch = self.heap.batch();
-        let cap = promise_objects::new_capability(self.host, view.budget, &mut batch)?;
         view.budget.check(self.host)?;
-        batch.commit();
         cursor.async_body = Some(AsyncBody {
             promise: Some(cap.promise),
             callbacks: cap.callbacks,
@@ -111,6 +115,10 @@ where
         let view = stack.top()?;
         let (dst, result) = match view.context {
             Activation::Native(native) => native.park_output()?,
+            Activation::Guest(cursor) if cursor.generator.is_some() => {
+                self.destination(*cursor, view.registers.len())?;
+                (None, Value::Undefined)
+            }
             Activation::Guest(cursor) => {
                 let body = cursor.async_body.as_mut().ok_or(Fault::InvalidState)?;
                 let value = body.promise.take().map_or(Value::Undefined, Value::Object);
@@ -173,25 +181,67 @@ where
             let result = if rejected { Err(sent) } else { Ok(sent) };
             return Ok(Flow::Complete(None, result));
         };
-        let body = cursor.async_body.ok_or(Fault::InvalidState)?;
-        if body.promise.is_some() || cursor.destination.is_some() {
-            return Err(Fault::InvalidState);
-        }
-        let dst = self.destination(cursor)?;
+        let (dst, returned) = self.destination(*cursor, view.registers.len())?;
         if rejected {
             // An injected rejection unwinds at the pending await.
             return Ok(Flow::Complete(None, Err(sent)));
         }
         write(view.registers, dst, sent)?;
-        cursor.advance()?;
+        if let Some(target) = returned {
+            cursor.pc = target;
+        } else {
+            cursor.advance()?;
+        }
         Ok(Flow::Run)
     }
 
-    fn destination(&self, cursor: &Cursor) -> Result<Register, Fault<H::Error>> {
-        let code = cursor.code.ok_or(Fault::InvalidState)?;
-        let program = self.programs.get(code).ok_or(Fault::InvalidState)?;
-        if let Some(Instruction::Await { dst, .. }) = program.instruction(cursor.pc) {
-            Ok(dst)
+    /// A return at an async yield awaits the sent value, unwinding
+    /// at the yield on rejection or entering its return path on success.
+    fn destination(
+        &self,
+        cursor: Cursor,
+        registers: usize,
+    ) -> Result<(Register, Option<Target>), Fault<H::Error>> {
+        if cursor.destination.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        let instruction = site(self.heap, self.programs, cursor, registers)?;
+        if let Some(body) = cursor.async_body {
+            if cursor.generator.is_none()
+                && body.promise.is_none()
+                && let Site::Await {
+                    generator: false,
+                    dst,
+                } = instruction
+            {
+                return Ok((dst, None));
+            }
+            return Err(Fault::InvalidState);
+        }
+        let owner = cursor.generator.ok_or(Fault::InvalidState)?;
+        let ObjectKind::AsyncGenerator(AsyncGenerator::Executing(queue)) = self.heap.kind(owner)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let request = self
+            .jobs
+            .first_request(owner, queue)?
+            .ok_or(Fault::InvalidState)?;
+        if let Site::Await {
+            generator: true,
+            dst,
+        } = instruction
+        {
+            Ok((dst, None))
+        } else if let Site::Yield {
+            asynchronous: true,
+            dst,
+            returned,
+            ..
+        } = instruction
+            && matches!(request.completion, Resumption::Return(_))
+        {
+            Ok((dst, Some(returned)))
         } else {
             Err(Fault::InvalidState)
         }

@@ -5,7 +5,7 @@
 use buffers::BufferId;
 use collection::{CollectionId, CollectionIterator};
 use intrinsic::Builtin;
-use jobs::{Function, Promise};
+use jobs::{Function, Promise, Requests};
 use typed_array::{DataView, TypedArray};
 use value::{BigIntId, ObjectId, StringId, SymbolId};
 
@@ -145,6 +145,7 @@ pub enum ObjectKind {
         rejected: bool,
     },
     Generator(GeneratorState),
+    AsyncGenerator(AsyncGenerator),
     Promise(Promise),
     PromiseFunction(Function),
 }
@@ -206,6 +207,16 @@ impl ExtensionId {
     pub const fn index(self) -> u32 {
         self.0
     }
+}
+
+/// A suspended or completed generator cannot have queued requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AsyncGenerator {
+    SuspendedStart,
+    SuspendedYield,
+    Executing(Requests),
+    Draining(Requests),
+    Completed,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

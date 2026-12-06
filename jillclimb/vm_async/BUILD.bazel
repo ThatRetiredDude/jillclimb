@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/activation_site",
         "//jillclimb/bytecode",
         "//jillclimb/call",
         "//jillclimb/cursor",
@@ -17,6 +18,7 @@ interpreter_library(
         "//jillclimb/promise_objects",
         "//jillclimb/suspension",
         "//jillclimb/value",
+        "//jillclimb/vm_async_generator",
         "//jillclimb/vm_call",
         "//jillclimb/vm_flow",
     ],

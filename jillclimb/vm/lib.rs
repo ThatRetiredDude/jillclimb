@@ -648,7 +648,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
                 Action::Park => return Ok(Flow::Generator(Generator::Park)),
                 Action::Await(value) => {
-                    if context.async_body.is_none() {
+                    if context.async_body.is_none() && context.generator.is_none() {
                         // TODO(anp) Resume top-level module evaluation via its linking state.
                         return Err(Fault::Unsupported);
                     }

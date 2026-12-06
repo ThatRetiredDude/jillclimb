@@ -1,4 +1,4 @@
-//! Synchronous ECMAScript generators on the ordinary guest frame stack.
+//! Generator activation, suspension and synchronous requests on the guest stack.
 #![forbid(unsafe_code)]
 #![no_std]
 
@@ -9,14 +9,14 @@ use call::ErrorKind;
 use cursor::Cursor;
 use frames::Stack;
 use functions::Invocation;
-use heap::{GeneratorState, Heap, HeapHost, ObjectKind};
+use heap::{AsyncGenerator, GeneratorState, Heap, HeapHost, ObjectKind};
 use intrinsic::{GeneratorMethod, Intrinsic};
-use policy::{Budget, Fault};
+use policy::Fault;
 use programs::{ProgramHost, Programs};
 use suspension::{SuspensionHost, Suspensions};
 use to_object::get_prototype_from_constructor;
 use value::{ObjectId, Value};
-use vm_call::{Activation, Flow, Generator};
+use vm_call::{Activation, Async, Flow, Generator, Pull};
 use vm_flow::{read, write};
 
 pub struct Generators<'a, H>
@@ -49,13 +49,32 @@ where
                 let Activation::Guest(cursor) = stack.pop()? else {
                     return Err(Fault::InvalidState);
                 };
-                let owner = self.executing(cursor)?;
+                let owner = cursor.generator.ok_or(Fault::InvalidState)?;
+                let kind = self.heap.kind(owner)?;
+                if matches!(
+                    kind,
+                    ObjectKind::AsyncGenerator(AsyncGenerator::Executing(_))
+                ) {
+                    return Ok(Flow::Async(Async::Generator(Pull::Finish(
+                        owner, completion,
+                    ))));
+                }
+                if kind != ObjectKind::Generator(GeneratorState::Executing) {
+                    return Err(Fault::InvalidState);
+                }
                 self.heap
                     .transition(self.host, stack.budget(), owner, |_| {
                         Ok(ObjectKind::Generator(GeneratorState::Completed))
                     })?;
                 let result = match completion {
-                    Ok(value) => Ok(pin!(self.result(stack.budget(), value, true)).await?),
+                    Ok(value) => Ok(pin!(iterator_result::result(
+                        self.host,
+                        stack.budget(),
+                        self.heap,
+                        value,
+                        true
+                    ))
+                    .await?),
                     Err(reason) => Err(reason),
                 };
                 Ok(Flow::Complete(cursor.destination, result))
@@ -73,27 +92,33 @@ where
         };
         let instruction = site(self.heap, self.programs, cursor, view.registers.len())?;
         let (owner, result) = match instruction {
-            Site::Start {
-                asynchronous: false,
-            } => {
-                if cursor.generator.is_some() {
+            Site::Start { asynchronous } => {
+                if cursor.generator.is_some() || cursor.async_body.is_some() {
                     return Err(Fault::InvalidState);
                 }
+                let (root, kind) = if asynchronous {
+                    (
+                        Intrinsic::AsyncGeneratorPrototype,
+                        ObjectKind::AsyncGenerator(AsyncGenerator::SuspendedStart),
+                    )
+                } else {
+                    (
+                        Intrinsic::GeneratorPrototype,
+                        ObjectKind::Generator(GeneratorState::SuspendedStart),
+                    )
+                };
                 let budget = stack.budget();
                 let parent = get_prototype_from_constructor(
                     self.host,
                     budget,
                     self.heap,
                     cursor.callee.ok_or(Fault::InvalidState)?,
-                    Intrinsic::GeneratorPrototype,
+                    root,
                 )?;
                 pin!(self.heap.reserve(self.host, budget, 1, 0)).await?;
-                let owner = self.heap.create_object(
-                    self.host,
-                    budget,
-                    ObjectKind::Generator(GeneratorState::SuspendedStart),
-                    Some(parent),
-                )?;
+                let owner = self
+                    .heap
+                    .create_object(self.host, budget, kind, Some(parent))?;
                 cursor.generator = Some(owner);
                 (owner, Value::Object(owner))
             }
@@ -106,7 +131,14 @@ where
                 let result = match src {
                     YieldSource::Value(src) => {
                         let value = read(view.registers, src)?;
-                        pin!(self.result(stack.budget(), value, false)).await?
+                        pin!(iterator_result::result(
+                            self.host,
+                            stack.budget(),
+                            self.heap,
+                            value,
+                            false
+                        ))
+                        .await?
                     }
                     YieldSource::IteratorResult(src) => {
                         let result = read(view.registers, src)?;
@@ -123,9 +155,19 @@ where
                     })?;
                 (owner, result)
             }
-            Site::Start { asynchronous: true }
-            | Site::Yield {
-                asynchronous: true, ..
+            Site::Yield {
+                asynchronous: true,
+                src: YieldSource::Value(src),
+                ..
+            } => {
+                let owner = cursor.generator.ok_or(Fault::InvalidState)?;
+                let value = read(view.registers, src)?;
+                return Ok(Flow::Async(Async::Generator(Pull::Yield(owner, value))));
+            }
+            Site::Yield {
+                asynchronous: true,
+                src: YieldSource::IteratorResult(_),
+                ..
             }
             | Site::Await { .. } => return Err(Fault::InvalidState),
         };
@@ -169,7 +211,14 @@ where
                 GeneratorMethod::Throw => return Ok(Flow::Complete(None, Err(sent))),
                 GeneratorMethod::Constructor => return Err(Fault::InvalidState),
             };
-            let result = pin!(self.result(stack.budget(), value, true)).await?;
+            let result = pin!(iterator_result::result(
+                self.host,
+                stack.budget(),
+                self.heap,
+                value,
+                true
+            ))
+            .await?;
             return Ok(Flow::Complete(target.destination, Ok(result)));
         }
         pin!(self.suspensions.resume(self.host, stack, owner)).await?;
@@ -214,22 +263,5 @@ where
             return Err(Fault::InvalidState);
         }
         Ok(owner)
-    }
-
-    async fn result(
-        &mut self,
-        budget: &mut Budget,
-        value: Value,
-        done: bool,
-    ) -> Result<Value, Fault<H::Error>> {
-        pin!(self.heap.reserve(
-            self.host,
-            budget,
-            iterator_result::SLOTS,
-            iterator_result::UNITS
-        ))
-        .await?;
-        let result = iterator_result::create(self.host, budget, self.heap, value, done)?;
-        Ok(Value::Object(result))
     }
 }

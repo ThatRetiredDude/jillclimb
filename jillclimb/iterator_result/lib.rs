@@ -1,7 +1,9 @@
-//! ECMAScript iterator result construction in pre-reserved heap storage.
+//! ECMAScript iterator result construction.
 
 #![forbid(unsafe_code)]
 #![no_std]
+
+use core::pin::pin;
 
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
@@ -13,6 +15,21 @@ use value::{ObjectId, PropertyKey, Value};
 pub const SLOTS: usize = 5;
 /// UTF-16 units for "value" and "done".
 pub const UNITS: usize = 9;
+
+/// Create a standalone result when there is no outer batch.
+pub async fn result<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    value: Value,
+    done: bool,
+) -> Result<Value, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    pin!(heap.reserve(host, budget, SLOTS, UNITS)).await?;
+    Ok(Value::Object(create(host, budget, heap, value, done)?))
+}
 
 /// `CreateIteratorResultObject`, with rollback on failure. A caller can
 /// include both the result and its payload in an outer heap transaction.
@@ -37,6 +54,7 @@ where
             return Err(Fault::InvalidState);
         }
     }
+    budget.check(host)?;
     batch.commit();
     Ok(result)
 }
