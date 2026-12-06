@@ -11,7 +11,6 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::SystemTime;
 
 const WORKERS: usize = 4;
-const SHARDS: usize = 4;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -44,7 +43,7 @@ impl Suite {
         let mut workers = Vec::with_capacity(count);
         for lane in 0..count {
             let (first, stride) = match shard {
-                Some(shard) => (1 + shard.index + SHARDS * lane, SHARDS * count),
+                Some(shard) => (1 + shard.index + shard.total * lane, shard.total * count),
                 None => (1 + lane, count),
             };
             workers.push(Worker::start(first, stride)?);
@@ -127,10 +126,10 @@ impl Suite {
         let digest = digest(&self.seen);
         let expected = env::var("CASE_COUNT")?.parse::<usize>()?;
         let recorded = self.passed + self.xfailed + self.xpassed + self.failed;
-        let (scope, assigned) = if let Some(Shard { index }) = self.shard {
-            let assigned = expected / SHARDS + usize::from(index < expected % SHARDS);
+        let (scope, assigned) = if let Some(Shard { index, total }) = self.shard {
+            let assigned = expected / total + usize::from(index < expected % total);
             let scope = format!(
-                "shard {index}/{SHARDS}, inventory={count} ({digest}), assigned={assigned} recorded={recorded}"
+                "shard {index}/{total}, inventory={count} ({digest}), assigned={assigned} recorded={recorded}"
             );
             (scope, assigned)
         } else {
@@ -178,9 +177,9 @@ impl Ordered {
     }
 
     /// Fail closed if Bazel omits or alters the fixed shard configuration.
-    /// Each action walks the same inputs and executes every fourth request.
-    pub fn sharded() -> Result<Self> {
-        Self::workers(Some(Shard::required()?))
+    /// Every action audits all IDs. Global ordinals select the action and lane.
+    pub fn sharded(total: u8) -> Result<Self> {
+        Self::workers(Some(Shard::required(usize::from(total))?))
     }
 
     fn workers(shard: Option<Shard>) -> Result<Self> {
@@ -230,7 +229,7 @@ impl Ordered {
         let ordinal = self.submitted;
         self.submitted = ordinal.checked_add(1).ok_or("request ordinal overflow")?;
         if let Some(shard) = self.suite.shard
-            && ordinal % SHARDS != shard.index
+            && ordinal % shard.total != shard.index
         {
             self.suite.expect(&id)?;
             return Ok(());
@@ -292,14 +291,15 @@ impl Ordered {
 #[derive(Clone, Copy)]
 struct Shard {
     index: usize,
+    total: usize,
 }
 
 impl Shard {
-    fn required() -> Result<Self> {
-        let total = env::var("TEST_TOTAL_SHARDS")?;
+    fn required(total: usize) -> Result<Self> {
+        let declared = env::var("TEST_TOTAL_SHARDS")?;
         let label = env::var("TEST_SHARD_INDEX")?;
         let index: usize = label.parse()?;
-        if total != SHARDS.to_string() || index >= SHARDS || label != index.to_string() {
+        if declared != total.to_string() || index >= total || label != index.to_string() {
             return Err("invalid Bazel shard configuration".into());
         }
         // Bazel requires a status file to acknowledge sharding support.
@@ -308,7 +308,7 @@ impl Shard {
             .append(true)
             .open(env::var_os("TEST_SHARD_STATUS_FILE").ok_or("missing shard status path")?)?
             .set_modified(SystemTime::now())?;
-        Ok(Self { index })
+        Ok(Self { index, total })
     }
 }
 

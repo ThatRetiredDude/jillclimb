@@ -239,7 +239,7 @@ fn run() -> Result<()> {
         fs::File::create(Path::new(&dir).join("support.tsv"))?,
         fs::File::create(Path::new(&dir).join("languages.tsv"))?,
     )?;
-    let mut suite = Ordered::sharded()?;
+    let mut suite = Ordered::sharded(16)?;
     for path in programs {
         let (dir, _) = path.rsplit_once('/').ok_or("missing test directory")?;
         let source = fs::read_to_string(test.join(&path))?;

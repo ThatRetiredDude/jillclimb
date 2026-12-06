@@ -34,5 +34,5 @@ def suite(name, src, count, digest, paths = {}, data = [], compile_data = [], kn
         # Each ordered test action runs four interpreter processes.
         tags = ["cpu:4"] if name in ("promises", "test262") else None,
         # Ordered::sharded verifies this count and audits every ID on each shard.
-        shard_count = 4 if name == "test262" else None,
+        shard_count = {"test262": 16, "promises": 4}.get(name),
     )

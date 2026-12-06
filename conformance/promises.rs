@@ -33,7 +33,7 @@ const SECTIONS: [(&str, usize); 13] = [
 fn run() -> Result<()> {
     let license = env::var("LICENSE")?;
     let root = Path::new(&license).with_file_name("lib").join("tests");
-    let mut suite = Ordered::start()?;
+    let mut suite = Ordered::sharded(4)?;
     let mut source = String::from(include_str!("promises.js"));
     for helper in ["testThreeCases", "reasons", "thenables"] {
         let module = fs::read_to_string(root.join("helpers").join(format!("{helper}.js")))?;

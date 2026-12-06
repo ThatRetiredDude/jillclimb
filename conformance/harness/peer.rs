@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
-        Some("--probe-shard") => return probe(args.next().as_deref()),
+        Some("--probe-shard") => {
+            let total = args.next().ok_or("missing shard count")?.parse()?;
+            return probe(total, args.next().as_deref());
+        }
         Some("--conformance") => {}
         _ => return Err("unknown peer mode".into()),
     }
@@ -70,9 +73,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 // Run in a child so the test can supply each shard environment without
 // changing the environment or output directory of the parent test.
-fn probe(control: Option<&str>) -> harness::Result<()> {
-    let mut suite = harness::Ordered::sharded()?;
-    for ordinal in 1..=33 {
+fn probe(total: u8, control: Option<&str>) -> harness::Result<()> {
+    let mut suite = harness::Ordered::sharded(total)?;
+    let count = if control == Some("tiny") {
+        1
+    } else {
+        usize::from(total) * 8 + 1
+    };
+    for ordinal in 1..=count {
+        if ordinal == count && control == Some("skipped") {
+            continue;
+        }
         if control == Some("prerequisites") {
             let (mode, expected, missing) = match ordinal {
                 1 => ("success", "ok", Some("Missing")),
