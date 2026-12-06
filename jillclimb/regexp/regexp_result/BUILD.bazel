@@ -1,0 +1,33 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_result",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/regexp",
+        "//jillclimb/regexp/regexp_match",
+        "//jillclimb/utf16",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "regexp_result_test",
+    src = "test.rs",
+    deps = [
+        ":regexp_result",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/regexp",
+        "//jillclimb/regexp/regexp_match",
+        "//jillclimb/value",
+    ],
+)

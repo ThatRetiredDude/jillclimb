@@ -1,0 +1,244 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::collections::TryReserveError;
+use std::convert::Infallible;
+
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Intrinsic, WellKnownSymbol};
+use policy::{Budget, Fault, Limit, Policy, Resource};
+use property::{Descriptor, Kind};
+use regexp::{Flags, Slot, capacity, parse};
+use regexp_match::{Frame, Matcher, Outcome};
+use regexp_result::create;
+use value::{ObjectId, PropertyKey, StringId, Value};
+
+struct Fixture {
+    heap: Heap<Local>,
+    budget: Budget,
+    input: StringId,
+    receiver: ObjectId,
+    last_index: PropertyKey,
+}
+
+impl Fixture {
+    fn new(text: &[u16], policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
+        let mut heap = Heap::new();
+        let nroots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+        ready(heap.reserve(&Local, &mut budget, nroots + 5, text.len() + 9)).unwrap();
+        heap.initialize_roots(&Local, &mut budget).unwrap();
+        let prototype = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::ArrayPrototype, prototype)
+            .unwrap();
+        let receiver = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let last_index =
+            PropertyKey::String(heap.intern_str(&Local, &mut budget, "lastIndex").unwrap());
+        let mut descriptor = Descriptor::data(Value::Number(0.0));
+        descriptor.enumerable = false;
+        descriptor.configurable = false;
+        assert!(
+            heap.define(&Local, &mut budget, receiver, last_index, descriptor.into())
+                .unwrap()
+        );
+        let input = heap.intern(&Local, &mut budget, text).unwrap();
+        Self {
+            heap,
+            budget,
+            input,
+            receiver,
+            last_index,
+        }
+    }
+
+    fn matched(&mut self, source: &str, flags: &str) -> Result<ObjectId, Fault<TryReserveError>> {
+        let text = units(source);
+        let flags = Flags::parse(&units(flags)).unwrap();
+        let mut slots = vec![Slot::default(); capacity(text.len()).unwrap()];
+        let step = || Ok::<(), Infallible>(());
+        let pattern = parse(&text, flags, &mut slots, step).unwrap();
+        let mut matcher = Matcher::new(pattern, self.heap.string(self.input).unwrap(), 0);
+        let mut frames = vec![Frame::default(); 128];
+        let Outcome::Matched(found) = matcher.run(&mut frames, step).unwrap() else {
+            panic!("expected successful match")
+        };
+        let update = (flags.sticky() || flags.global()).then_some((self.receiver, self.last_index));
+        ready(create(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            self.input,
+            pattern,
+            found,
+            update,
+        ))
+    }
+
+    fn descriptor(&self, id: ObjectId, key: &str) -> Option<Descriptor> {
+        // Observation must also work after a terminal budget failure.
+        let mut observer = Budget::new(&Policy::default());
+        let key = self
+            .heap
+            .find(&Local, &mut observer, &units(key))
+            .unwrap()?;
+        self.heap
+            .own(&Local, &mut observer, id, PropertyKey::String(key))
+            .unwrap()
+    }
+
+    fn get(&self, id: ObjectId, key: &str) -> Value {
+        let descriptor = self.descriptor(id, key).unwrap();
+        assert_eq!(descriptor.enumerable, key != "lastIndex");
+        assert_eq!(descriptor.configurable, key != "lastIndex");
+        let Kind::Data {
+            value,
+            writable: true,
+        } = descriptor.kind
+        else {
+            panic!("expected writable data property")
+        };
+        value
+    }
+
+    fn object(&self, id: ObjectId, key: &str) -> ObjectId {
+        let Value::Object(object) = self.get(id, key) else {
+            panic!("expected object")
+        };
+        object
+    }
+
+    fn text(&self, id: ObjectId, key: &str) -> &[u16] {
+        let Value::String(text) = self.get(id, key) else {
+            panic!("expected string")
+        };
+        self.heap.string(text).unwrap()
+    }
+
+    fn array(&self, id: ObjectId, length: u32) {
+        assert_eq!(
+            self.heap.kind(id).unwrap(),
+            ObjectKind::Array {
+                length,
+                writable: true
+            }
+        );
+        let proto = self.heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
+        assert_eq!(self.heap.prototype(id).unwrap(), Some(proto));
+    }
+}
+
+fn units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+/// Array fields are own data properties. An unmatched group is present with
+/// the value undefined, and indices are absent without d.
+#[test]
+fn ordinary_match() {
+    let mut f = Fixture::new(&units("ab"), &Policy::default());
+    let id = f.matched("(z)?b", "").unwrap();
+    f.array(id, 2);
+    assert_eq!(f.text(id, "0"), units("b"));
+    assert_eq!(f.get(id, "1"), Value::Undefined);
+    assert_eq!(f.get(id, "input"), Value::String(f.input));
+    assert_eq!(f.get(id, "index"), Value::Number(1.0));
+    assert_eq!(f.get(id, "groups"), Value::Undefined);
+    assert!(f.descriptor(id, "indices").is_none());
+    assert_eq!(f.get(f.receiver, "lastIndex"), Value::Number(0.0));
+}
+
+/// Each numbered range is a fresh array. Named indices alias the right pair,
+/// and both groups objects have null prototypes even for "__proto__".
+#[test]
+fn indices_and_names() {
+    let mut f = Fixture::new(&units("😀x"), &Policy::permissive());
+    let id = f.matched("(?<__proto__>(.))(?<miss>q)?", "dgu").unwrap();
+    f.array(id, 4);
+    let groups = f.object(id, "groups");
+    assert_eq!(f.heap.prototype(groups).unwrap(), None);
+    assert_eq!(f.text(groups, "__proto__"), units("😀"));
+    assert_eq!(f.get(groups, "miss"), Value::Undefined);
+    let indices = f.object(id, "indices");
+    f.array(indices, 4);
+    let names = f.object(indices, "groups");
+    assert_ne!(groups, names);
+    assert_eq!(f.heap.prototype(names).unwrap(), None);
+    let pair = f.object(indices, "1");
+    f.array(pair, 2);
+    assert_eq!(pair, f.object(names, "__proto__"));
+    assert_ne!(pair, f.object(indices, "0"));
+    assert_ne!(pair, f.object(indices, "2"));
+    assert_eq!(f.get(pair, "0"), Value::Number(0.0));
+    assert_eq!(f.get(pair, "1"), Value::Number(2.0));
+    assert_eq!(f.get(indices, "3"), Value::Undefined);
+    assert_eq!(f.get(names, "miss"), Value::Undefined);
+    assert_eq!(f.get(f.receiver, "lastIndex"), Value::Number(2.0));
+}
+
+/// The participating alternative wins regardless of which duplicate came first.
+#[test]
+fn duplicate_names() {
+    for (text, index) in [("a", "1"), ("b", "2")] {
+        let mut f = Fixture::new(&units(text), &Policy::default());
+        let id = f.matched(r"(?<n>a)|(?<\u006E>b)", "d").unwrap();
+        let groups = f.object(id, "groups");
+        let indices = f.object(id, "indices");
+        let names = f.object(indices, "groups");
+        assert_eq!(f.text(groups, "n"), units(text));
+        assert_eq!(f.get(names, "n"), f.get(indices, index));
+    }
+}
+
+/// Names are decoded to UTF-16. Substrings preserve lone surrogates, and
+/// lookbehind can capture text outside the whole match.
+#[test]
+fn capture_extents() {
+    let mut f = Fixture::new(&[0xd800, 97], &Policy::default());
+    let id = f.matched(r"(?<=(?<\u{10400}>.))a", "du").unwrap();
+    assert_eq!(f.get(id, "index"), Value::Number(1.0));
+    assert_eq!(f.text(f.object(id, "groups"), "𐐀"), &[0xd800]);
+    assert_eq!(f.text(id, "0"), &[97]);
+    let indices = f.object(id, "indices");
+    let pair = f.object(indices, "1");
+    assert_eq!(f.get(pair, "0"), Value::Number(0.0));
+    assert_eq!(f.get(pair, "1"), Value::Number(1.0));
+}
+
+/// Exhaustion at every fuel boundary, including the final property update,
+/// leaves the original `lastIndex` and no published result or strings.
+#[test]
+fn atomic_exhaustion() {
+    let input = units("za");
+    let mut f = Fixture::new(&input, &Policy::default());
+    let initial = f.budget.used(Resource::Fuel);
+    let memory = f.budget.used(Resource::MemoryBytes);
+    let _result = f.matched("(?<name>a)", "dg").unwrap();
+    let required = f.budget.used(Resource::Fuel);
+    for (resource, limit) in (initial..required)
+        .map(|n| (Resource::Fuel, n))
+        .chain([(Resource::MemoryBytes, memory)])
+    {
+        let mut policy = Policy::permissive();
+        policy.set(resource, Limit::Finite(limit));
+        let mut f = Fixture::new(&input, &policy);
+        assert!(matches!(f.matched("(?<name>a)","dg"),Err(Fault::Exhausted(r)) if r==resource));
+        assert_eq!(f.get(f.receiver, "lastIndex"), Value::Number(0.0));
+        let mut observer = Budget::new(&Policy::default());
+        assert!(
+            f.heap
+                .find(&Local, &mut observer, &units("index"))
+                .unwrap()
+                .is_none()
+        );
+    }
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(required));
+    let mut f = Fixture::new(&input, &policy);
+    f.matched("(?<name>a)", "dg").unwrap();
+    assert_eq!(f.get(f.receiver, "lastIndex"), Value::Number(2.0));
+}

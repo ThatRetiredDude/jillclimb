@@ -1,0 +1,347 @@
+//! Result arrays for `RegExpBuiltinExec` and `MakeMatchIndicesIndexPairArray`.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::ops::Range;
+
+use heap::{Heap, HeapHost, ObjectKind};
+use intrinsic::Intrinsic;
+use policy::{Budget, Fault, Resource};
+use property::Descriptor;
+use regexp::{Pattern, Slot};
+use regexp_match::Match;
+use utf16::CodePoint;
+use value::{ObjectId, PropertyKey, StringId, Value};
+
+/// Upper bound before heap interning. Each capture contributes an array key
+/// and property, even when it did not participate in the match.
+struct Layout {
+    length: u32,
+    named: bool,
+    slots: usize,
+    units: usize,
+}
+
+impl Layout {
+    fn measure<H>(
+        host: &H,
+        budget: &mut Budget,
+        input_len: usize,
+        pattern: Pattern<'_>,
+        matched: &Match<'_>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let length = pattern.captures().checked_add(1).ok_or(Fault::Overflow)?;
+        let indices = pattern.flags().indices();
+        // Result array. Each named array property needs a key and a slot.
+        let mut layout = Self {
+            length,
+            named: false,
+            slots: 1,
+            units: 0,
+        };
+        for label in ["index", "input", "groups"] {
+            layout.add(2, label.len())?;
+        }
+        if indices {
+            layout.add(2, "indices".len())?;
+            layout.add(2, "groups".len())?;
+            // Indices array and the two keys shared by all index pairs.
+            layout.add(3, 2)?;
+        }
+        for i in 0..length {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let digits =
+                usize::try_from(i.checked_ilog10().unwrap_or(0)).map_err(|_| Fault::Overflow)?;
+            layout.add(if indices { 3 } else { 2 }, digits.saturating_add(1))?;
+            if let Some(range) = matched.capture(i) {
+                if range.start > range.end || range.end > input_len {
+                    return Err(Fault::InvalidState);
+                }
+                if range != (0..input_len) {
+                    layout.add(1, range.len())?;
+                }
+                if indices {
+                    // Pair array and two properties.
+                    layout.add(3, 0)?;
+                }
+            }
+            if let Some(id) = pattern.name(i) {
+                let letters = pattern.letters(id).ok_or(Fault::InvalidState)?;
+                layout.named = true;
+                layout.add(if indices { 3 } else { 2 }, name_capacity(letters)?)?;
+            }
+        }
+        if layout.named {
+            layout.add(if indices { 2 } else { 1 }, 0)?;
+        }
+        Ok(layout)
+    }
+
+    fn add<E>(&mut self, slots: usize, units: usize) -> Result<(), Fault<E>> {
+        self.slots = self.slots.checked_add(slots).ok_or(Fault::Overflow)?;
+        self.units = self.units.checked_add(units).ok_or(Fault::Overflow)?;
+        Ok(())
+    }
+}
+
+struct Builder<'a, H: HeapHost> {
+    host: &'a H,
+    budget: &'a mut Budget,
+    heap: &'a mut Heap<H>,
+    prototype: ObjectId,
+}
+
+impl<H> Builder<'_, H>
+where
+    H: HeapHost,
+{
+    fn array(&mut self, length: u32) -> Result<ObjectId, Fault<H::Error>> {
+        self.heap.create_object(
+            self.host,
+            self.budget,
+            ObjectKind::Array {
+                length,
+                writable: true,
+            },
+            Some(self.prototype),
+        )
+    }
+
+    fn record(&mut self, layout: &Layout) -> Result<Record, Fault<H::Error>> {
+        let array = self.array(layout.length)?;
+        let groups = if layout.named {
+            Some(
+                self.heap
+                    .create_object(self.host, self.budget, ObjectKind::Ordinary, None)?,
+            )
+        } else {
+            None
+        };
+        Ok(Record { array, groups })
+    }
+
+    fn define(
+        &mut self,
+        object: ObjectId,
+        key: StringId,
+        value: Value,
+    ) -> Result<(), Fault<H::Error>> {
+        if !self.heap.define(
+            self.host,
+            self.budget,
+            object,
+            PropertyKey::String(key),
+            Descriptor::data(value).into(),
+        )? {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
+    fn field(
+        &mut self,
+        object: ObjectId,
+        field: &str,
+        value: Value,
+    ) -> Result<(), Fault<H::Error>> {
+        let key = self.heap.intern_str(self.host, self.budget, field)?;
+        self.define(object, key, value)
+    }
+
+    fn capture(
+        &mut self,
+        record: Record,
+        index: StringId,
+        name: Option<StringId>,
+        value: Value,
+    ) -> Result<(), Fault<H::Error>> {
+        self.define(record.array, index, value)?;
+        if let Some(name) = name {
+            let groups = record.groups.ok_or(Fault::InvalidState)?;
+            // Disjoint alternatives may reuse a name. Create the property
+            // at the first occurrence without ever losing a participating one.
+            if !matches!(value, Value::Undefined)
+                || self
+                    .heap
+                    .own(self.host, self.budget, groups, PropertyKey::String(name))?
+                    .is_none()
+            {
+                self.define(groups, name, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn pair(
+        &mut self,
+        range: Range<usize>,
+        [zero, one]: [StringId; 2],
+    ) -> Result<ObjectId, Fault<H::Error>> {
+        let pair = self.array(2)?;
+        self.define(pair, zero, number(range.start)?)?;
+        self.define(pair, one, number(range.end)?)?;
+        Ok(pair)
+    }
+
+    fn substring(
+        &mut self,
+        input: StringId,
+        range: Range<usize>,
+    ) -> Result<StringId, Fault<H::Error>> {
+        if range == (0..self.heap.string(input)?.len()) {
+            return Ok(input);
+        }
+        let host = self.host;
+        self.heap
+            .create_string(host, self.budget, range.len(), |strings, output, budget| {
+                let source = strings
+                    .get(input)
+                    .and_then(|s| s.get(range))
+                    .ok_or(Fault::InvalidState)?;
+                for (&unit, dest) in source.iter().zip(output) {
+                    budget.charge(host, Resource::Fuel, 1)?;
+                    *dest = unit;
+                }
+                Ok(source.len())
+            })
+    }
+
+    fn name(&mut self, letters: &[Slot]) -> Result<StringId, Fault<H::Error>> {
+        let host = self.host;
+        self.heap.create_string(
+            host,
+            self.budget,
+            name_capacity(letters)?,
+            |_, output, budget| {
+                let mut rest = output.iter_mut();
+                let mut buffer = [0; 2];
+                for letter in letters {
+                    budget.charge(host, Resource::Fuel, 1)?;
+                    let cp = letter
+                        .letter()
+                        .and_then(CodePoint::new)
+                        .ok_or(Fault::InvalidState)?;
+                    for &unit in cp.encode(&mut buffer) {
+                        *rest.next().ok_or(Fault::Capacity)? = unit;
+                    }
+                }
+                let unused = rest.len();
+                output.len().checked_sub(unused).ok_or(Fault::InvalidState)
+            },
+        )
+    }
+
+    fn build(
+        &mut self,
+        input: StringId,
+        pattern: Pattern<'_>,
+        matched: &Match<'_>,
+        layout: &Layout,
+        start: usize,
+    ) -> Result<ObjectId, Fault<H::Error>> {
+        let result = self.record(layout)?;
+        self.field(result.array, "index", number(start)?)?;
+        self.field(result.array, "input", Value::String(input))?;
+        self.field(
+            result.array,
+            "groups",
+            result.groups.map_or(Value::Undefined, Value::Object),
+        )?;
+        let indices = if pattern.flags().indices() {
+            let record = self.record(layout)?;
+            self.field(
+                record.array,
+                "groups",
+                record.groups.map_or(Value::Undefined, Value::Object),
+            )?;
+            self.field(result.array, "indices", Value::Object(record.array))?;
+            let zero = self.heap.intern_index(self.host, self.budget, 0)?;
+            let one = self.heap.intern_index(self.host, self.budget, 1)?;
+            Some((record, [zero, one]))
+        } else {
+            None
+        };
+        for i in 0..layout.length {
+            let index = self.heap.intern_index(self.host, self.budget, i)?;
+            let name = if let Some(id) = pattern.name(i) {
+                Some(self.name(pattern.letters(id).ok_or(Fault::InvalidState)?)?)
+            } else {
+                None
+            };
+            let range = matched.capture(i);
+            let value = if let Some(range) = &range {
+                Value::String(self.substring(input, range.clone())?)
+            } else {
+                Value::Undefined
+            };
+            self.capture(result, index, name, value)?;
+            if let Some((record, keys)) = indices {
+                // Each numbered pair is distinct. Its corresponding named
+                // entry aliases the same object, even when ranges coincide.
+                let pair = if let Some(range) = range {
+                    Value::Object(self.pair(range, keys)?)
+                } else {
+                    Value::Undefined
+                };
+                self.capture(record, index, name, pair)?;
+            }
+        }
+        Ok(result.array)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Record {
+    array: ObjectId,
+    groups: Option<ObjectId>,
+}
+
+/// Create all guest-visible results of a match in one transaction. For a
+/// global or sticky pattern, the caller supplies the previously checked own
+/// writable `lastIndex` data property to update as part of publication.
+pub async fn create<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    input: StringId,
+    pattern: Pattern<'_>,
+    matched: Match<'_>,
+    update: Option<(ObjectId, PropertyKey)>,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
+    let layout = Layout::measure(host, budget, heap.string(input)?.len(), pattern, &matched)?;
+    let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
+    heap.reserve(host, budget, layout.slots, layout.units)
+        .await?;
+    let mut batch = heap.batch();
+    let mut builder = Builder {
+        host,
+        budget,
+        heap: &mut batch,
+        prototype,
+    };
+    let result = builder.build(input, pattern, &matched, &layout, whole.start)?;
+    budget.check(host)?;
+    if let Some((id, key)) = update {
+        batch.commit_set(host, budget, id, key, number(whole.end)?)?;
+    } else {
+        batch.commit();
+    }
+    Ok(result)
+}
+
+fn number<E>(index: usize) -> Result<Value, Fault<E>> {
+    let index = u32::try_from(index).map_err(|_| Fault::Overflow)?;
+    Ok(Value::Number(f64::from(index)))
+}
+
+fn name_capacity<E>(letters: &[Slot]) -> Result<usize, Fault<E>> {
+    letters.len().checked_mul(2).ok_or(Fault::Overflow)
+}
