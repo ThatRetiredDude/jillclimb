@@ -257,3 +257,145 @@ fn work_windows() {
         );
     }
 }
+
+/// Revoked arrays fail at the first array identity check. Callability
+/// takes precedence over that check when classifying a replacer.
+#[test]
+fn revoked_containers() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const closed = Proxy.revocable([], {});
+            const open = new Proxy(closed.proxy, {});
+            closed.revoke();
+            let trace = "";
+            const space = new Number(0);
+            space.valueOf = function() { trace += "S"; return 0; };
+            try { JSON.stringify(null, open, space); }
+            catch (e) { if (!(e instanceof TypeError)) throw e; trace += "K"; }
+            try {
+                JSON.parse('[1,2]', function(k, v) {
+                    trace += k;
+                    this[1] = open;
+                    return v;
+                });
+            } catch (e) { if (!(e instanceof TypeError)) throw e; trace += "P"; }
+            const fn = Proxy.revocable(function(){}, {});
+            fn.revoke();
+            try { JSON.stringify(null, fn.proxy, space); }
+            catch (e) { if (!(e instanceof TypeError)) throw e; trace += "F"; }
+            trace === "K0PSF" && JSON.stringify([3]) === "[3]";
+            "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// Record all proxy descriptors before the first live value. Nested
+/// throws preserve the active list and replacements of Reflect are ignored.
+#[test]
+fn proxy_enumeration_and_reentry() {
+    assert_eq!(
+        evaluate(
+            r#"
+            let log = "";
+            const marker = {};
+            const nested = new Proxy({}, {
+                ownKeys() { return ["x"]; },
+                getOwnPropertyDescriptor() { throw marker; }
+            });
+            const proxy = new Proxy({}, {
+                ownKeys() { log += "K"; return ["2", Symbol(), "skip", "1"]; },
+                getOwnPropertyDescriptor(target, key) {
+                    log += "D" + key;
+                    if (key === "2") {
+                        try { JSON.stringify(nested); }
+                        catch (e) { if (e !== marker) throw e; log += "!"; }
+                    }
+                    return {configurable: true, enumerable: key !== "skip", value: -1};
+                },
+                get(target, key, receiver) {
+                    if (receiver !== wrapper) throw 1;
+                    log += "G" + key;
+                    if (key === "toJSON") return;
+                    return key + "!";
+                }
+            });
+            const wrapper = new Proxy(proxy, {});
+            function poison() { throw 2; }
+            Reflect.ownKeys = poison;
+            Reflect.getOwnPropertyDescriptor = poison;
+            Reflect.get = poison;
+            JSON.stringify({obj:wrapper}) === '{"obj":{"2":"2!","1":"1!"}}' &&
+                log === "GtoJSONKD2!DskipD1G2G1";
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// A proxy inserted by an earlier reviver sees real define and delete
+/// traps. A false result does not throw, and a new path has no source.
+#[test]
+fn proxy_reviver_effects() {
+    assert_eq!(
+        evaluate(
+            r#"
+            let trace = "";
+            const proxy = new Proxy({d:1, w:2}, {
+                deleteProperty(t,k) { trace += "D" + k; return false; },
+                defineProperty(t,k,p) {
+                    if (!p.configurable || !p.writable || !p.enumerable) throw 1;
+                    trace += "W" + k + p.value;
+                    return false;
+                }
+            });
+            Reflect.deleteProperty = Reflect.defineProperty = function() { throw 2; };
+            const result = JSON.parse('{"a":0,"b":{"d":1,"w":2}}',
+                function(k,v,c) {
+                    if (k === "a") this.b = proxy;
+                    if (this === proxy) {
+                        if (c.source !== undefined) throw 3;
+                        if (k === "d") return undefined;
+                        return 7;
+                    }
+                    return v;
+                });
+            trace === "DdWw7" && result.b === proxy && result.b.d === 1 && result.b.w === 2;
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// Array proxies coerce length once. Revoking the list during spacing
+/// leaves the already collected names in force.
+#[test]
+fn proxy_array_length_and_spacing() {
+    assert_eq!(
+        evaluate(
+            r#"
+            let order = "";
+            const list = Proxy.revocable([], {
+                get(t,k) {
+                    order += k;
+                    if (k === "length") return {valueOf() { order += "V"; return 2.9; }};
+                    return k === "0" ? "y" : "x";
+                }
+            });
+            const space = new Number(0);
+            space.valueOf = function() { order += "S"; list.revoke(); return 0; };
+            const data = new Proxy([], {
+                get(t,k) {
+                    order += k;
+                    if (k === "length") return 2;
+                    if (k === "1") return {x: 1, z: 3, y: 2};
+                }
+            });
+            JSON.stringify(data, list.proxy, space) === '[null,{"y":2,"x":1}]' &&
+                order === "lengthV01StoJSONlength01";
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}

@@ -232,10 +232,7 @@ where
     H: JsonHost,
 {
     let key = PropertyKey::String(visit.name);
-    if matches!(
-        heap.kind(visit.holder)?,
-        ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
-    ) {
+    if descriptor_value::requires_dispatch(heap.kind(visit.holder)?) {
         let step = if let Value::Undefined = value {
             proxy_trap::reflect(
                 heap,

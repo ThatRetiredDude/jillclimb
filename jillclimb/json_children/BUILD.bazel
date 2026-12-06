@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/array_length",
         "//jillclimb/array_like",
         "//jillclimb/call",
+        "//jillclimb/descriptor_value",
         "//jillclimb/heap",
         "//jillclimb/json_output",
         "//jillclimb/json_work",

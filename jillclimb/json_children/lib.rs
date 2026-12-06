@@ -102,10 +102,7 @@ where
     }
     let names = if let Some(list) = list {
         list
-    } else if matches!(
-        kind,
-        ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
-    ) {
+    } else if descriptor_value::requires_dispatch(kind) {
         let step = pin!(own_properties::begin(
             host,
             budget,
