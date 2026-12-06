@@ -9,6 +9,7 @@ use core::mem::size_of_val;
 
 use bigint::{BigInt, Error};
 use policy::{Budget, Fault, Host, Resource};
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::BigIntId;
 
 /// Maximum total number of retained limbs addressable by packed end offsets.
@@ -186,6 +187,102 @@ impl<H: BigIntHost> BigInts<H> {
         self.used = used;
         guard.keep();
         Ok(BigIntId::new(last))
+    }
+
+    /// Emit all nonzero integers in ID order, without exposing packed offsets.
+    pub fn write_snapshot<W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        W: Writer,
+    {
+        out.u32(self.last)?;
+        out.size(self.used)?;
+        for index in 1..=self.last {
+            let value = self.get(BigIntId::new(index))?;
+            out.flag(value.negative())?;
+            out.size(value.limbs().len())?;
+            for &word in value.limbs() {
+                out.u32(word)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore into one isolated reservation. Validate lengths, canonical
+    /// magnitudes and uniqueness before publishing IDs for cross-references.
+    pub async fn read_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let last = input.u32()?;
+        let count = usize::try_from(last).map_err(|_| SnapshotError::Invalid)?;
+        let used = input.size()?;
+        if used < count || used > MAX_LIMBS || (count == 0 && used != 0) {
+            return Err(SnapshotError::Invalid);
+        }
+        if count == 0 {
+            return Ok(Self::new());
+        }
+        let descriptors = count.checked_mul(9).ok_or(Fault::Overflow)?;
+        let payload = used.checked_mul(4).ok_or(Fault::Overflow)?;
+        input.require_remaining(descriptors.checked_add(payload).ok_or(Fault::Overflow)?)?;
+        let size = count.checked_add(used).ok_or(Fault::Overflow)?;
+        input.require_memory(
+            budget,
+            size.checked_mul(size_of::<u32>()).ok_or(Fault::Overflow)?,
+        )?;
+        let (mut buffer, mut guard) = budget
+            .storage(host, size, || host.bigint_buffer(size))
+            .await?;
+        let (ends, mut remaining) = buffer
+            .as_mut()
+            .split_at_mut_checked(count)
+            .ok_or(Fault::Capacity)?;
+        for end in ends {
+            let negative = input.flag()?;
+            let len = input.size()?;
+            if len == 0 {
+                return Err(SnapshotError::Invalid);
+            }
+            let (words, tail) = remaining
+                .split_at_mut_checked(len)
+                .ok_or(SnapshotError::Invalid)?;
+            for word in &mut *words {
+                *word = input.u32()?;
+            }
+            BigInt::new(negative, words).ok_or(SnapshotError::Invalid)?;
+            *end = encode(
+                used.checked_sub(tail.len()).ok_or(Fault::Capacity)?,
+                negative,
+            )?;
+            remaining = tail;
+        }
+        if !remaining.is_empty() {
+            return Err(SnapshotError::Invalid);
+        }
+        let store = Self {
+            words: Some(buffer),
+            last,
+            used,
+        };
+        for index in 2..=last {
+            let value = store.get(BigIntId::new(index))?;
+            if store
+                .find(index.saturating_sub(1), value, &mut || input.work(1))?
+                .is_some()
+            {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        guard.check(host)?;
+        guard.keep();
+        Ok(store)
     }
 
     fn find<E>(

@@ -2,6 +2,7 @@
 #![cfg(test)]
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::pin;
@@ -10,6 +11,7 @@ use std::task::{Context, Poll, Waker};
 use bigint::{Arithmetic, BigInt, Error};
 use bigint_store::{BigIntHost, BigInts};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::BigIntId;
 
 #[derive(Default)]
@@ -67,6 +69,27 @@ enum Failure {
     Long,
     Refuse,
     Pause,
+}
+
+#[derive(Clone, Default)]
+struct Stream(VecDeque<Atom>);
+
+impl Writer for Stream {
+    type Error = fmt::Error;
+
+    fn write(&mut self, atom: Atom) -> Result<(), fmt::Error> {
+        self.0.try_reserve(1).map_err(|_| fmt::Error)?;
+        self.0.push_back(atom);
+        Ok(())
+    }
+}
+
+impl Reader for Stream {
+    type Error = fmt::Error;
+
+    fn read(&mut self) -> Result<Option<Atom>, fmt::Error> {
+        Ok(self.0.pop_front())
+    }
 }
 
 fn finish<F>(future: F) -> F::Output
@@ -260,4 +283,165 @@ fn binary_views() {
         table.bits64(BigIntId::new(u32::MAX)),
         Err(Fault::InvalidState)
     );
+}
+
+fn save(host: &TestHost, budget: &Budget, table: &BigInts<TestHost>) -> (Stream, Checkpoint) {
+    let mut stream = Stream::default();
+    let mut encoder = Encoder::new(host, &mut stream, budget, 1).unwrap();
+    table.write_snapshot(&mut encoder).unwrap();
+    let checkpoint = encoder.finish().unwrap();
+    (stream, checkpoint)
+}
+
+/// Restoration preserves IDs, spent budget, memory charge and the fuel
+/// consumed by later calculations. Empty storage requires no host call.
+#[test]
+fn restore() {
+    let (host, mut budget, mut table) = populated(&Policy::default());
+    let wide = BigInt::new(true, &[0, 1, 42]).unwrap();
+    let id = finish(table.intern(&host, &mut budget, wide)).unwrap();
+    let (mut stream, checkpoint) = save(&host, &budget, &table);
+    let (mut input, mut copied) =
+        Decoder::new(&host, &mut stream, &checkpoint, &Policy::permissive(), 1).unwrap();
+    let mut restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
+    input.finish().unwrap();
+    let value = restored.get(id).unwrap();
+    assert!(value.negative());
+    assert_eq!(value.limbs(), wide.limbs());
+    assert_eq!(
+        finish(double(&mut table, &host, &mut budget)),
+        finish(double(&mut restored, &host, &mut copied))
+    );
+    for &resource in Resource::ALL {
+        assert_eq!(budget.used(resource), copied.used(resource));
+    }
+
+    let host = TestHost::default();
+    let (mut stream, checkpoint) = save(&host, &Budget::new(&Policy::default()), &BigInts::new());
+    let (mut input, mut copied) =
+        Decoder::new(&host, &mut stream, &checkpoint, &Policy::default(), 1).unwrap();
+    let empty = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
+    input.finish().unwrap();
+    assert!(!empty.contains(BigIntId::new(1)));
+    assert_eq!(host.calls.get(), 0);
+}
+
+/// Duplicate IDs, padded or empty magnitudes, forged signs and oversized
+/// records are rejected without retaining a reservation.
+#[test]
+fn reject_forged_snapshot() {
+    let (host, mut budget, mut table) = populated(&Policy::permissive());
+    finish(table.intern(&host, &mut budget, BigInt::NEG_ONE)).unwrap();
+    let (stream, checkpoint) = save(&host, &budget, &table);
+    for (index, atom) in [
+        (1, Atom::U32(u32::MAX)),
+        (2, Atom::U64(u64::MAX)),
+        (3, Atom::U8(2)),
+        (4, Atom::U64(0)),
+        (5, Atom::U32(0)),
+        (6, Atom::U8(0)),
+        (7, Atom::U64(2)),
+        (8, Atom::U32(0)),
+    ] {
+        let mut input = stream.clone();
+        input.0[index] = atom;
+        let (mut decoder, mut budget) =
+            Decoder::new(&host, &mut input, &checkpoint, &Policy::permissive(), 1).unwrap();
+        assert!(matches!(
+            finish(BigInts::read_snapshot(&host, &mut budget, &mut decoder)),
+            Err(SnapshotError::Invalid)
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+    // This would fit in the remaining byte stream but exceeds the
+    // trusted original storage charge.
+    let mut input = stream;
+    input.0[1] = Atom::U32(1);
+    input.0[2] = Atom::U64(4);
+    let calls = host.calls.get();
+    let (mut decoder, mut budget) =
+        Decoder::new(&host, &mut input, &checkpoint, &Policy::permissive(), 1).unwrap();
+    assert!(matches!(
+        finish(BigInts::read_snapshot(&host, &mut budget, &mut decoder)),
+        Err(SnapshotError::Invalid)
+    ));
+    assert_eq!(host.calls.get(), calls);
+}
+
+/// Restoring distinct signs requires one comparison after reading all
+/// fields. Charge snapshot work and preserve the live realm's fuel.
+#[test]
+fn restore_quota() {
+    let (host, mut budget, mut table) = populated(&Policy::permissive());
+    finish(table.intern(&host, &mut budget, BigInt::NEG_ONE)).unwrap();
+    let (stream, checkpoint) = save(&host, &budget, &table);
+    for (resource, bound) in [
+        (Resource::MemoryBytes, 16),
+        (Resource::SnapshotWork, stream.0.len() + 1),
+    ] {
+        for limit in [bound - 1, bound] {
+            let mut policy = Policy::permissive();
+            policy.set(resource, Limit::Finite(limit));
+            let mut copy = stream.clone();
+            let (mut input, mut restored) =
+                Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
+            let result = finish(BigInts::read_snapshot(&host, &mut restored, &mut input));
+            if limit < bound {
+                assert!(
+                    matches!(result,Err(SnapshotError::Fault(Fault::Exhausted(actual))) if actual == resource)
+                );
+                assert_eq!(restored.used(Resource::MemoryBytes), 0);
+            } else {
+                result.unwrap();
+                input.finish().unwrap();
+                assert_eq!(restored.used(Resource::MemoryBytes), 16);
+            }
+            assert_eq!(restored.used(Resource::Fuel), budget.used(Resource::Fuel));
+        }
+    }
+}
+
+/// The sole restore allocation has the same refusal, capacity, suspension
+/// and cancellation guarantees as scratch and realm storage.
+#[test]
+fn restore_failures() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (host, budget, table) = populated(&policy);
+        let (stream, checkpoint) = save(&host, &budget, &table);
+        for failure in [
+            Failure::Refuse,
+            Failure::Short,
+            Failure::Long,
+            Failure::Pause,
+        ] {
+            host.failure.set(Some((host.calls.get(), failure)));
+            let mut copy = stream.clone();
+            let (mut input, mut restored) =
+                Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
+            {
+                let mut context = Context::from_waker(Waker::noop());
+                let mut future = pin!(BigInts::read_snapshot(&host, &mut restored, &mut input));
+                let expected = match failure {
+                    Failure::Short | Failure::Long => Fault::Capacity,
+                    Failure::Refuse => Fault::Host(fmt::Error),
+                    Failure::Pause => {
+                        assert!(future.as_mut().poll(&mut context).is_pending());
+                        host.cancelled.set(true);
+                        Fault::Cancelled
+                    }
+                };
+                assert!(
+                    matches!(future.poll(&mut context), Poll::Ready(Err(SnapshotError::Fault(error))) if error == expected)
+                );
+            }
+            host.cancelled.set(false);
+            assert_eq!(restored.used(Resource::MemoryBytes), 0);
+            assert_eq!(restored.used(Resource::HostOperations), 0);
+        }
+        let mut copy = stream;
+        let (mut input, mut restored) =
+            Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
+        let table = finish(BigInts::read_snapshot(&host, &mut restored, &mut input)).unwrap();
+        retained(&table, &restored);
+    }
 }
