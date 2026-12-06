@@ -246,3 +246,28 @@ fn failed_selection() {
         Err(Fault::Cancelled)
     ));
 }
+
+/// Polish distinguishes integral, fractional and teen forms. Both Serbian
+/// scripts classify the rounded fraction and retain independent affixes.
+#[test]
+fn slavic_cardinals() {
+    for (locale, value, expected) in [
+        (Locale::Polish, -1.0, "1 miesiąc temu"),
+        (Locale::Polish, -2.0, "2 miesiące temu"),
+        (Locale::Polish, -12.0, "12 miesięcy temu"),
+        (Locale::Polish, -22.0, "22 miesiące temu"),
+        (Locale::Polish, -0.0, "0 miesięcy temu"),
+        (Locale::Polish, -1.125, "1,125 miesiąca temu"),
+        (Locale::Polish, -1000.0, "1000 miesięcy temu"),
+        (Locale::Serbian, -2.0, "пре 2 месеца"),
+        (Locale::Serbian, -12.0, "пре 12 месеци"),
+        (Locale::LatinSerbian, -2.0001, "pre 2 meseca"),
+        (Locale::LatinSerbian, -1.125, "pre 1,125 meseci"),
+    ] {
+        let options = Options {
+            locale,
+            ..Options::default()
+        };
+        assert_eq!(text(value, "month", options), expected);
+    }
+}
