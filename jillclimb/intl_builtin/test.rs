@@ -128,13 +128,13 @@ impl Fixture {
     }
 
     fn get(&mut self, object: Value, name: &'static str) -> Value {
-        ready(locale_list::get(
+        locale_list::get_option(
             &self.host,
             &mut self.budget,
-            &mut self.heap,
+            &self.heap,
             id(object),
-            name,
-        ))
+            &name.encode_utf16().collect::<Vec<_>>(),
+        )
         .unwrap()
     }
 
@@ -405,7 +405,7 @@ fn limited_result() {
     }
 }
 
-/// Thousands of absent locale indices reuse the same temporary slot.
+/// Thousands of absent locale indices consume no guest string storage.
 #[test]
 fn sparse_locales() {
     let mut js = Fixture::new(&Policy::default());
@@ -704,4 +704,63 @@ fn supported_values() {
         assert_eq!(js.get(calendars, "1"), js.text("iso8601"));
         assert_eq!(js.method(method, Value::Null, &[]).unwrap(), RANGE_ERROR);
     }
+}
+
+/// A genuine Locale is a singleton even with a misleading length.
+/// Indexed Locale elements use their internal tag and deduplicate strings.
+#[test]
+fn locale_objects() {
+    let mut js = Fixture::new(&Policy::default());
+    let tag = js.text("en-GB-u-nu-latn");
+    let Value::String(text) = tag else {
+        panic!("string")
+    };
+    let object = js.object(&[
+        ("length", Value::Number(2.0)),
+        ("0", Value::Null),
+        ("toString", Value::Null),
+    ]);
+    js.heap
+        .set_kind(id(object), ObjectKind::Locale(text))
+        .unwrap();
+    let list = js.object(&[("length", Value::Number(2.0)), ("0", object), ("1", tag)]);
+    for argument in [object, list] {
+        let supported = js.invoke(IntlMethod::SupportedLocalesOf, Value::Null, &[argument]);
+        assert_eq!(js.get(supported, "length"), Value::Number(1.0));
+        assert_eq!(js.get(supported, "0"), tag);
+    }
+}
+
+/// A boxed primitive can inherit an indexed locale and a matcher. Its
+/// temporary wrappers disappear when validation fails.
+#[test]
+fn inherited_primitive() {
+    let mut js = Fixture::new(&Policy::default());
+    let requested = js.text("en");
+    let props = js.object(&[
+        ("length", Value::Number(1.0)),
+        ("0", requested),
+        ("localeMatcher", Value::Null),
+    ]);
+    let prototype = js.heap.intrinsic(Intrinsic::BooleanPrototype).unwrap();
+    assert!(
+        js.heap
+            .set_prototype(&js.host, &mut js.budget, prototype, Some(id(props)))
+            .unwrap()
+    );
+    let value = Value::Boolean(true);
+    let all = js.invoke(IntlMethod::GetCanonicalLocales, Value::Null, &[value]);
+    assert_eq!(js.get(all, "0"), requested);
+    ready(js.heap.reserve(&js.host, &mut js.budget, 1, 0)).unwrap();
+    let expected = js
+        .heap
+        .batch()
+        .create_object(&js.host, &mut js.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    assert_eq!(
+        js.method(IntlMethod::SupportedLocalesOf, Value::Null, &[value, value])
+            .unwrap(),
+        RANGE_ERROR
+    );
+    assert!(matches!(js.heap.kind(expected), Err(Fault::InvalidState)));
 }

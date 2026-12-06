@@ -8,14 +8,11 @@ use array_like::{array_from_list, create_index, length_of, list_capacity};
 use call::{BuiltinStep, ErrorKind};
 use canonical_tag::{Error, canonicalize};
 use coerce::Text;
-use heap::{Heap, HeapHost, index_units};
+use heap::{Heap, HeapHost, ObjectKind, index_units};
 use language_tag::LanguageTag;
 use policy::{Budget, Fault, Resource};
-use to_object::to_object;
+use to_object::to_object_in;
 use value::{ObjectId, PropertyKey, StringId, Value};
-
-// The largest array-like index, 2^53 - 2, has 16 decimal digits.
-const INDEX_UNITS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Matcher {
@@ -52,11 +49,21 @@ impl List {
         if matches!(locales, Value::Undefined) {
             return Ok(Ok(Self::Empty));
         }
-        if let Value::String(tag) = locales {
+        if let Some(tag) = locale(heap, locales)? {
             return Ok(Ok(Self::Single(tag)));
         }
-        let Some(object) = to_object(host, budget, heap, locales).await? else {
+        let object = if let Value::Object(object) = locales {
+            object
+        } else if matches!(locales, Value::Null) {
             return Ok(Err(ErrorKind::Type));
+        } else {
+            // Strings were handled as singleton lists. Other primitive
+            // wrappers can only inherit length and indexed data properties.
+            heap.reserve(host, budget, 1, 0).await?;
+            let mut scratch = heap.batch();
+            let wrapper =
+                to_object_in(host, budget, &mut scratch, locales)?.ok_or(Fault::InvalidState)?;
+            scratch.prototype(wrapper)?.ok_or(Fault::InvalidState)?
         };
         let Some(length) = length_of(host, budget, heap, object).await? else {
             return Ok(Err(ErrorKind::Type));
@@ -65,7 +72,6 @@ impl List {
         if length == 0 {
             return Ok(Ok(Self::Empty));
         }
-        heap.reserve(host, budget, 1, INDEX_UNITS).await?;
         Ok(Ok(Self::Indexed { object, length }))
     }
 
@@ -81,7 +87,7 @@ impl List {
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
+        heap: &Heap<H>,
         index: usize,
     ) -> Result<Result<Option<StringId>, ErrorKind>, Fault<H::Error>>
     where
@@ -93,26 +99,20 @@ impl List {
             Self::Single(tag) => return Ok(Ok(Some(tag))),
             Self::Indexed { object, .. } => object,
         };
-        // Reuse the same space for missing index names. Existing properties
-        // already reference interned names. No guest code runs in this batch.
         let mut digits = [0; 20];
         let text = index_units(index, &mut digits).ok_or(Fault::Overflow)?;
-        let mut scratch = heap.batch();
-        let key = scratch.intern(host, budget, text)?;
-        let Some(element) = lookup(host, budget, &scratch, object, key)? else {
+        let Some(entry) = access::lookup_named(host, budget, heap, object, text)? else {
             return Ok(Ok(None));
         };
+        let element = data(entry)?;
+        if let Some(tag) = locale(heap, element)? {
+            return Ok(Ok(Some(tag)));
+        }
         // TODO(anp) resume object-valued locale coercion in a guest frame.
         if matches!(element, Value::Object(_)) {
             return Err(Fault::Unsupported);
         }
-        let Value::String(tag) = element else {
-            return Ok(Err(ErrorKind::Type));
-        };
-        // A property value must survive rollback of the temporary name.
-        drop(scratch);
-        heap.string(tag)?;
-        Ok(Ok(Some(tag)))
+        Ok(Err(ErrorKind::Type))
     }
 
     /// Validate in property order before reading options or publishing
@@ -121,7 +121,7 @@ impl List {
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
+        heap: &Heap<H>,
         goal: Goal,
     ) -> Result<Result<Size, ErrorKind>, Fault<H::Error>>
     where
@@ -156,10 +156,6 @@ impl List {
             let (slots, units) = list_capacity(size.slots).ok_or(Fault::Overflow)?;
             size.slots = size.slots.checked_add(slots).ok_or(Fault::Overflow)?;
             size.units = size.units.checked_add(units).ok_or(Fault::Overflow)?;
-            if matches!(self, Self::Indexed { .. }) {
-                size.slots = size.slots.checked_add(1).ok_or(Fault::Overflow)?;
-                size.units = size.units.checked_add(INDEX_UNITS).ok_or(Fault::Overflow)?;
-            }
         }
         Ok(Ok(size))
     }
@@ -187,7 +183,9 @@ impl List {
                 let key = batch
                     .find_index(host, budget, prior)?
                     .ok_or(Fault::InvalidState)?;
-                if lookup(host, budget, &batch, object, key)? == Some(value) {
+                if access::get(host, budget, &batch, object, PropertyKey::String(key))?
+                    == Get::Value(value)
+                {
                     present = true;
                     break;
                 }
@@ -365,10 +363,18 @@ where
     if let Locales::Supported(options) = kind
         && !matches!(options, Value::Undefined)
     {
-        let Some(object) = to_object(host, budget, heap, options).await? else {
+        let Some(entry) = access::named_v(
+            host,
+            budget,
+            heap,
+            options,
+            &b"localeMatcher".map(u16::from),
+        )
+        .await?
+        else {
             return Ok(BuiltinStep::Error(ErrorKind::Type));
         };
-        if let Err(error) = matcher(host, budget, heap, object)? {
+        if let Err(error) = parse_matcher(host, budget, heap, data(entry)?)? {
             return Ok(BuiltinStep::Error(error));
         }
     }
@@ -394,6 +400,18 @@ where
         options,
         &b"localeMatcher".map(u16::from),
     )?;
+    parse_matcher(host, budget, heap, value)
+}
+
+fn parse_matcher<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    value: Value,
+) -> Result<Result<Matcher, ErrorKind>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     if matches!(value, Value::Undefined) {
         return Ok(Ok(Matcher::BestFit));
     }
@@ -411,9 +429,8 @@ where
     }
 }
 
-/// Look up an ordinary Intl option by its UTF-16 name. Ordinary
-/// properties already have interned names. Use `get` for virtual
-/// properties such as an array's length and a string wrapper's indices.
+/// Read an Intl option by its UTF-16 name, including inherited and
+/// virtual data properties. Missing keys consume no string storage.
 pub fn get_option<H>(
     host: &H,
     budget: &mut Budget,
@@ -424,50 +441,30 @@ pub fn get_option<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
-    heap.check_value(Value::Object(object))?;
-    let Some(key) = heap.find(host, budget, name)? else {
-        return Ok(Value::Undefined);
-    };
-    Ok(lookup(host, budget, heap, object, key)?.unwrap_or(Value::Undefined))
+    data(access::named(host, budget, heap, object, name)?)
 }
 
-/// Read a named property, including a virtual property with no interned name.
-pub async fn get<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    object: ObjectId,
-    name: &'static str,
-) -> Result<Value, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    heap.reserve(host, budget, 1, name.len()).await?;
-    let mut scratch = heap.batch();
-    let key = scratch.intern_str(host, budget, name)?;
-    let value = lookup(host, budget, &scratch, object, key)?.unwrap_or(Value::Undefined);
-    drop(scratch);
-    heap.check_value(value)?;
-    Ok(value)
-}
-
-fn lookup<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    object: ObjectId,
-    key: StringId,
-) -> Result<Option<Value>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    match access::lookup(host, budget, heap, object, PropertyKey::String(key))? {
-        None => Ok(None),
-        Some(Get::Value(value)) => Ok(Some(value)),
+const fn data<E>(entry: Get) -> Result<Value, Fault<E>> {
+    match entry {
+        Get::Value(value) => Ok(value),
         // TODO(anp) resume the operation after invoking the getter in a guest frame.
-        Some(Get::Getter(_)) => Err(Fault::Unsupported),
+        Get::Getter(_) => Err(Fault::Unsupported),
     }
+}
+
+fn locale<H>(heap: &Heap<H>, value: Value) -> Result<Option<StringId>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Value::String(tag) = value {
+        return Ok(Some(tag));
+    }
+    if let Value::Object(id) = value
+        && let ObjectKind::Locale(tag) = heap.kind(id)?
+    {
+        return Ok(Some(tag));
+    }
+    Ok(None)
 }
 
 fn write_tag<H>(
