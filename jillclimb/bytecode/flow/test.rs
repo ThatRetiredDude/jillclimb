@@ -530,3 +530,140 @@ fn nested_stack() {
         .join()
         .unwrap();
 }
+
+/// A syntactically valid yield beyond every return has no resumable depth.
+/// Both return and ordinary resume edges carry the original lexical depth.
+#[test]
+fn verified_resume_depths() {
+    let host = Storage::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let suspend = |pc| Instruction::Yield {
+        dst: R,
+        src: R,
+        returned: Target(pc),
+    };
+    let ops = [
+        RET,
+        Instruction::GeneratorStart,
+        ENTER,
+        suspend(5),
+        RET,
+        LEAVE,
+        RET,
+        suspend(9),
+        RET,
+        RET,
+    ];
+    let code = ready(host.assemble(&mut budget, &ops, Some(FunctionKind::Generator))).unwrap();
+    let mut stream = Stream(Vec::new());
+    let checkpoint = Encoder::new(&host, &mut stream, &budget, 1)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let mut reader = Input(stream.0.iter());
+    let (mut input, mut isolated) =
+        Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
+    for (pc, expected) in [(1, 0), (2, 0), (3, 1), (4, 1), (5, 1), (6, 0)] {
+        let observed =
+            ready(code.snapshot_depth(&host, &mut isolated, &mut input, Target(pc))).unwrap();
+        assert_eq!(observed, expected);
+        host.released(&isolated);
+    }
+    for pc in [7, 8, 9, 10, u32::MAX] {
+        assert!(matches!(
+            ready(code.snapshot_depth(&host, &mut isolated, &mut input, Target(pc))),
+            Err(SnapshotError::Invalid)
+        ));
+        host.released(&isolated);
+    }
+    input.finish().unwrap();
+}
+
+/// Verifying a restored cursor uses the original policy and actual scratch
+/// capacity. No successful, refused or interrupted check leaves a live charge.
+#[test]
+fn metered_resume_depths() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut original = Budget::new(&policy);
+        let program = ready(host.assemble(&mut original, &BLOCK, None)).unwrap();
+        let mut stream = Stream(Vec::new());
+        let checkpoint = Encoder::new(&host, &mut stream, &original, 1)
+            .unwrap()
+            .finish()
+            .unwrap();
+        for (resource, units) in [
+            (
+                Resource::MemoryBytes,
+                BLOCK.len() * size_of::<VerificationSlot>(),
+            ),
+            (Resource::SnapshotWork, 1 + BLOCK.len() * 2),
+            (Resource::HostOperations, 1),
+        ] {
+            for limit in [units - 1, units, units + 1] {
+                let mut ceiling = policy.clone();
+                ceiling.set(resource, Limit::Finite(limit));
+                let mut reader = Input(stream.0.iter());
+                let (mut input, mut budget) =
+                    Decoder::new(&host, &mut reader, &checkpoint, &ceiling, 1).unwrap();
+                let result =
+                    ready(program.snapshot_depth(&host, &mut budget, &mut input, Target(1)));
+                if limit < units {
+                    assert!(
+                        matches!(result,Err(SnapshotError::Fault(Fault::Exhausted(r))) if r==resource)
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), 1);
+                    input.finish().unwrap();
+                }
+                host.released(&budget);
+            }
+        }
+        for mode in [
+            Mode::Refuse,
+            Mode::Short,
+            Mode::Long,
+            Mode::Offset,
+            Mode::CancelOnDrop,
+        ] {
+            host.mode.set(mode);
+            let mut reader = Input(stream.0.iter());
+            let (mut input, mut budget) =
+                Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
+            let result = ready(program.snapshot_depth(&host, &mut budget, &mut input, Target(1)));
+            if mode == Mode::Refuse {
+                assert!(
+                    matches!(result,Err(SnapshotError::Fault(Fault::Host(error))) if error.kind()==io::ErrorKind::PermissionDenied)
+                );
+            } else if mode == Mode::CancelOnDrop {
+                assert!(matches!(
+                    result,
+                    Err(SnapshotError::Fault(Fault::Cancelled))
+                ));
+                host.cancelled.set(false);
+            } else {
+                assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))));
+            }
+            host.released(&budget);
+        }
+        host.mode.set(Mode::Pause);
+        let mut reader = Input(stream.0.iter());
+        let (mut input, mut budget) =
+            Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
+        {
+            let task = pin!(program.snapshot_depth(&host, &mut budget, &mut input, Target(1)));
+            assert!(
+                task.poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        host.released(&budget);
+        host.mode.set(Mode::Normal);
+        assert_eq!(
+            ready(program.snapshot_depth(&host, &mut budget, &mut input, Target(1))).unwrap(),
+            1
+        );
+        host.released(&budget);
+    }
+}

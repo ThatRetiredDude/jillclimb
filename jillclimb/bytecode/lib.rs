@@ -34,8 +34,8 @@ pub trait CodeHost: Host {
         bytes: usize,
     ) -> impl Future<Output = Result<Self::BytecodeBuffer, Self::Error>>;
 
-    /// Temporary worklist for checking frame boundaries. A program that
-    /// always stays at its frame base needs no scratch storage.
+    /// Temporary worklist for scope and reachability checks. Compilation
+    /// can omit this allocation when every instruction preserves depth zero.
     fn verification_slots(
         &self,
         count: usize,
@@ -130,6 +130,42 @@ impl<B: AsRef<[u8]>> Program<B> {
             },
             memory,
         ))
+    }
+
+    /// Derive the lexical depth at a reachable instruction in verified
+    /// code. The caller checks the frame's function, site and actual scopes.
+    /// No result from the snapshot or an instance cache is trusted here.
+    pub async fn snapshot_depth<H, R>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        pc: Target,
+    ) -> Result<u32, SnapshotError<H::Error, R::Error>>
+    where
+        H: CodeHost,
+        R: Reader,
+    {
+        budget.check(host)?;
+        let count = usize::try_from(self.image.layout.instructions).map_err(|_| Fault::Overflow)?;
+        let at = usize::try_from(pc.0).map_err(|_| SnapshotError::Invalid)?;
+        if at >= count {
+            return Err(SnapshotError::Invalid);
+        }
+        input.work(count)?;
+        let (mut slots, mut scratch) = budget
+            .storage(host, count, || host.verification_slots(count))
+            .await?;
+        let depth = flow::depth(
+            &self.image,
+            self.buffer.as_ref(),
+            slots.as_mut(),
+            at,
+            |units| input.work(units),
+        );
+        drop(slots);
+        scratch.check(host)?;
+        depth?.ok_or(SnapshotError::Invalid)
     }
 
     /// Uniform view for frames executing borrowed or realm-retained code.

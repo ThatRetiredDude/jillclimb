@@ -47,22 +47,22 @@ impl Flow<'_> {
     /// The active handler is the last preceding one whose target is ahead,
     /// even on paths that skipped the handler instruction. Its own slot
     /// links to the preceding handler. Pop each expired region at most once.
-    fn initialize<H>(&mut self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>>
+    fn initialize<E, F>(&mut self, work: &mut impl FnMut(usize) -> Result<(), F>) -> Result<(), F>
     where
-        H: Host,
+        F: From<Fault<E>>,
     {
         let mut handler = NONE;
         let mut end = 0;
         for (i, bytes) in self.code.iter().enumerate() {
-            budget.check(host)?;
+            work(0)?;
             let at = u32::try_from(i).map_err(|_| Fault::Overflow)?;
             while handler != NONE && at >= end {
-                budget.charge(host, Resource::VerifyWork, 1)?;
+                work(1)?;
                 handler = self.slot(handler).ok_or(Fault::InvalidState)?.handler;
                 if handler != NONE {
                     let Some(Instruction::Handler { target, .. }) = self.instruction(handler)
                     else {
-                        return Err(Fault::InvalidState);
+                        return Err(Fault::InvalidState.into());
                     };
                     end = target.0;
                 }
@@ -183,35 +183,72 @@ pub fn verify<H>(
 where
     H: Host,
 {
+    walk(image, bytes, slots, |units| {
+        if units == 0 {
+            budget.check(host)
+        } else {
+            budget.charge(host, Resource::VerifyWork, units)
+        }
+    })
+}
+
+/// Use the same reachable edges to check a parked frame at import time.
+/// An unreachable instruction has no depth, even in a scope-free program.
+pub fn depth<E, F>(
+    image: &Image,
+    bytes: &[u8],
+    slots: &mut [VerificationSlot],
+    at: usize,
+    work: impl FnMut(usize) -> Result<(), F>,
+) -> Result<Option<u32>, F>
+where
+    F: From<Fault<E>>,
+{
+    walk(image, bytes, slots, work)?;
+    let slot = slots.get(at).ok_or(Fault::InvalidState)?;
+    Ok((slot.depth != NONE).then_some(slot.depth))
+}
+
+// Both callers charge the worklist length before allocating. Poll for
+// cancellation throughout initialization and charge each additional step.
+fn walk<E, F>(
+    image: &Image,
+    bytes: &[u8],
+    slots: &mut [VerificationSlot],
+    mut work: impl FnMut(usize) -> Result<(), F>,
+) -> Result<(), F>
+where
+    F: From<Fault<E>>,
+{
     let (code, []) = bytes
         .get(image.instructions())
         .ok_or(Fault::Capacity)?
         .as_chunks::<INSTRUCTION_BYTES>()
     else {
-        return Err(Fault::InvalidState);
+        return Err(Fault::InvalidState.into());
     };
     if code.len() != slots.len() {
-        return Err(Fault::Capacity);
+        return Err(Fault::Capacity.into());
     }
     let mut flow = Flow {
         code,
         slots,
         pending: NONE,
     };
-    flow.initialize(host, budget)?;
+    flow.initialize(&mut work)?;
     flow.reach(0, 0).ok_or(Fault::InvalidState)?;
     for id in 0..image.sections.functions {
-        budget.charge(host, Resource::VerifyWork, 1)?;
+        work(1)?;
         let range = image.function(FunctionId(id)).ok_or(Fault::InvalidState)?;
         let function = Function::decode(bytes.get(range).ok_or(Fault::Capacity)?)
             .ok_or(Fault::InvalidState)?;
         flow.reach(function.entry.0, 0).ok_or(Fault::InvalidState)?;
     }
     while flow.pending != NONE {
-        budget.charge(host, Resource::VerifyWork, 1)?;
+        work(1)?;
         flow.step().ok_or(Fault::InvalidState)?;
     }
-    budget.check(host)
+    work(0)
 }
 
 /// Abrupt exits can unwind scopes before transferring control. The ensuing
