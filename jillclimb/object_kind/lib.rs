@@ -124,6 +124,7 @@ pub enum ObjectKind {
         bound: Option<ObjectId>,
     },
     PluralRules(number_style::PluralOptions),
+    RelativeTimeFormat(relative_style::Options),
     FormatFunction(ObjectId),
     ListFormat(list_style::Format),
     Segmenter {

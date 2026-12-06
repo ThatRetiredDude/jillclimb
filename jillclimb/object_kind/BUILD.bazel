@@ -17,6 +17,7 @@ interpreter_library(
         "//jillclimb/jobs",
         "//jillclimb/list_style",
         "//jillclimb/number_style",
+        "//jillclimb/relative_style",
         "//jillclimb/temporal",
         "//jillclimb/typed_array",
         "//jillclimb/value",

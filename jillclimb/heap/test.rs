@@ -1228,6 +1228,50 @@ fn enumeration_storage_faults() {
     }
 }
 
+/// Relative time slots roundtrip without heap links. Invalid style tags,
+/// flags and noncanonical digit names abort restore without leaking storage.
+#[test]
+fn restored_relative_time_format() {
+    use numbering_system::System;
+    use relative_style::{Numeric, Options, Style};
+
+    let kind = ObjectKind::RelativeTimeFormat(Options {
+        style: Style::Narrow,
+        numeric: Numeric::Auto,
+        system: System::Mathbold,
+        extension: true,
+    });
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        let id = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+        let mut packet = saved.clone();
+        let (mut input, mut staging) =
+            Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
+        let heap = finish(Heap::read_snapshot(&host, &mut staging, &mut input)).unwrap();
+        input.finish().unwrap();
+        assert_eq!(heap.kind(id).unwrap(), kind);
+        assert_eq!(Packet::capture(&host, &staging, &heap).0.0, saved.0);
+        drop(heap);
+
+        let start = saved.0.iter().position(|a| *a == Atom::U8(79)).unwrap();
+        for (index, byte) in [(1, 3), (2, 2), (3, 2), (4, 0), (4, 9), (5, b'M'), (5, b'?')] {
+            let mut packet = saved.clone();
+            packet.0[start + index] = Atom::U8(byte);
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
+            let error = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
+            assert!(matches!(error, Err(SnapshotError::Invalid)));
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
+    }
+}
+
 /// Restored duration formats must be valid, already-resolved styles.
 /// Reject corrupt tags and inconsistent neighboring units without leaks.
 #[test]

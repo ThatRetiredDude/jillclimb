@@ -53,6 +53,7 @@ host_test(
         "//jillclimb/numbering_system",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/relative_style",
         "//jillclimb/snapshot",
         "//jillclimb/temporal",
         "//jillclimb/value",

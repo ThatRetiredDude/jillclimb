@@ -518,6 +518,13 @@ where
             out.u8(format.kind().tag())?;
             out.u8(format.style().tag())
         }
+        ObjectKind::RelativeTimeFormat(options) => {
+            out.u8(79)?;
+            out.u8(options.style.tag())?;
+            out.flag(options.numeric == relative_style::Numeric::Auto)?;
+            out.flag(options.extension)?;
+            number_record::write_system(out, options.system)
+        }
         ObjectKind::FormatFunction(formatter) => {
             out.u8(25)?;
             out.u32(formatter.index())
@@ -767,6 +774,16 @@ where
             list_style::Type::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
             list_style::Style::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
         )),
+        79 => ObjectKind::RelativeTimeFormat(relative_style::Options {
+            style: relative_style::Style::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
+            numeric: if input.flag()? {
+                relative_style::Numeric::Auto
+            } else {
+                relative_style::Numeric::Always
+            },
+            extension: input.flag()?,
+            system: number_record::read_system(input)?,
+        }),
         25 => ObjectKind::FormatFunction(ObjectId::new(input.u32()?)),
         26 => ObjectKind::NumberFormat {
             locale: StringId::new(input.u32()?),

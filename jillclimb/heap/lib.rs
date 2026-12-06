@@ -3466,6 +3466,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Temporal(_)
             | ObjectKind::IteratorUnwrap(_)
             | ObjectKind::DurationFormat(_)
+            | ObjectKind::RelativeTimeFormat(_)
             | ObjectKind::Date(_)
             | ObjectKind::DisplayNames(_)
             | ObjectKind::ListFormat(_)
