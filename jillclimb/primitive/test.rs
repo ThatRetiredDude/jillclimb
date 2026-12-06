@@ -225,6 +225,27 @@ fn ordinary_order() {
     );
 }
 
+/// A non-callable result from an inherited getter is skipped. The
+/// following getter observes any changes and keeps the original receiver.
+#[test]
+fn ordinary_getters() {
+    let mut f = Fixture::new();
+    f.define(f.to_string, getter(f.first));
+    let step = f.start(Hint::String);
+    let (args, state) = f.called(step, f.first);
+    assert!(args.as_ref().is_empty());
+    f.define(f.value_of, getter(f.second));
+    let step = f.resume(state, Ok(Value::Boolean(false)));
+    let (_, state) = f.called(step, f.second);
+    let step = f.resume(state, Ok(Value::Object(f.first)));
+    let (args, state) = f.called(step, f.first);
+    assert!(args.as_ref().is_empty());
+    assert_eq!(
+        done(f.resume(state, Ok(Value::Boolean(true)))),
+        BuiltinStep::Return(Value::Boolean(true))
+    );
+}
+
 /// A resumed conversion cannot turn exhausted fuel into a guest throw.
 #[test]
 fn fuel_on_resume() {

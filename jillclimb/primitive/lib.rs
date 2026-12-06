@@ -2,11 +2,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
+use access::Get;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use intrinsic::WellKnownSymbol;
 use policy::{Budget, Fault, Resource};
-use property::Kind;
 use value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -61,28 +63,28 @@ enum Method {
 }
 
 impl Method {
-    fn key<H>(
+    fn get<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
-    ) -> Result<Option<PropertyKey>, Fault<H::Error>>
+        object: ObjectId,
+    ) -> Result<Get, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let name = match self {
+        match self {
             Self::Exotic(_) => {
                 let symbol = heap.well_known(WellKnownSymbol::ToPrimitive)?;
-                return Ok(Some(PropertyKey::Symbol(symbol)));
+                access::get(host, budget, heap, object, PropertyKey::Symbol(symbol))
             }
             Self::ValueOfFirst | Self::ValueOfLast => {
-                heap.find(host, budget, &b"valueOf".map(u16::from))?
+                access::named(host, budget, heap, object, &b"valueOf".map(u16::from))
             }
             Self::ToStringFirst | Self::ToStringLast => {
-                heap.find(host, budget, &b"toString".map(u16::from))?
+                access::named(host, budget, heap, object, &b"toString".map(u16::from))
             }
-        };
-        Ok(name.map(PropertyKey::String))
+        }
     }
 
     const fn fallback(self) -> Option<Self> {
@@ -108,7 +110,8 @@ where
     let Value::Object(object) = value else {
         return Ok(CallStep::Complete(BuiltinStep::Return(value)));
     };
-    advance(host, budget, heap, object, Method::Exotic(hint), None).await
+    let method = Method::Exotic(hint);
+    pin!(advance(host, budget, heap, object, method, None)).await
 }
 
 /// Bypass the exotic hook. A missing hint uses number order.
@@ -122,7 +125,8 @@ pub async fn ordinary<H>(
 where
     H: HeapHost,
 {
-    advance(host, budget, heap, object, hint.ordinary(), None).await
+    let method = hint.ordinary();
+    pin!(advance(host, budget, heap, object, method, None)).await
 }
 
 /// Only guest completions can resume a conversion. Terminal failures
@@ -154,7 +158,7 @@ where
             (next, None)
         }
     };
-    advance(host, budget, heap, resume.object, method, got).await
+    pin!(advance(host, budget, heap, resume.object, method, got)).await
 }
 
 async fn advance<H>(
@@ -172,15 +176,10 @@ where
         budget.charge(host, Resource::Fuel, 1)?;
         let value = if let Some(value) = got.take() {
             value
-        } else if let Some(key) = method.key(host, budget, heap)?
-            && let Some(descriptor) = heap.lookup(host, budget, object, key)?
-        {
-            match descriptor.kind {
-                Kind::Data { value, .. } => value,
-                Kind::Accessor { get: None, .. } => Value::Undefined,
-                Kind::Accessor {
-                    get: Some(callee), ..
-                } => {
+        } else {
+            match method.get(host, budget, heap, object)? {
+                Get::Value(value) => value,
+                Get::Getter(callee) => {
                     return Ok(CallStep::Call {
                         callee,
                         receiver: Value::Object(object),
@@ -193,14 +192,12 @@ where
                     });
                 }
             }
-        } else {
-            Value::Undefined
         };
         if let Value::Object(callee) = value
             && heap.kind(callee)?.is_callable()
         {
             let args = if let Method::Exotic(hint) = method {
-                heap.reserve(host, budget, 1, hint.name().len()).await?;
+                pin!(heap.reserve(host, budget, 1, hint.name().len())).await?;
                 let name = heap.intern_str(host, budget, hint.name())?;
                 Arguments::One(Value::String(name))
             } else {
