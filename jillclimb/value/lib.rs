@@ -59,6 +59,23 @@ impl ObjectId {
     }
 }
 
+/// The start of one realm's table of original objects in an instance.
+/// This is internal metadata, never a guest value or a host grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RealmId(u32);
+
+impl RealmId {
+    pub const PRIMARY: Self = Self(0);
+
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
 /// One live module binding shared with namespace objects. Its heap cell
 /// follows the binding's name and cannot occupy slot zero.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

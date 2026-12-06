@@ -2,7 +2,9 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use bootstrap::{Pristine, guest_error, initialize};
+use core::num::NonZeroU32;
+
+use bootstrap::{Pristine, additional_capacity, guest_error, initialize, populate};
 use call::ErrorKind;
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
@@ -12,7 +14,7 @@ use intrinsic::{
 };
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
-use value::{ObjectId, PropertyKey, Value};
+use value::{ObjectId, PropertyKey, RealmId, Value};
 
 fn key(heap: &Heap<Local>, budget: &mut Budget, key: Key) -> PropertyKey {
     match key {
@@ -42,6 +44,83 @@ fn object(descriptor: Descriptor) -> ObjectId {
     };
     assert!(!descriptor.enumerable);
     object
+}
+
+/// Additional realms own distinct original objects but share all well-known
+/// symbols. Both Object prototypes stay immutable across realm boundaries.
+#[test]
+fn additional_realm() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let (slots, units) = additional_capacity().unwrap();
+    ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();
+    let mut batch = heap.batch();
+    let realm = populate(&Local, &mut budget, &mut batch, NonZeroU32::MIN).unwrap();
+    assert_eq!(batch.realm(), realm);
+    batch.commit();
+    assert_eq!(heap.global_scope(realm).unwrap(), 1);
+    for &name in Intrinsic::ALL {
+        let first = heap.intrinsic_in(RealmId::PRIMARY, name).unwrap();
+        let next = heap.intrinsic(name).unwrap();
+        assert_ne!(first, next);
+        assert_eq!(heap.realm_of(first).unwrap(), RealmId::PRIMARY);
+        assert_eq!(heap.realm_of(next).unwrap(), realm);
+    }
+    for &symbol in WellKnownSymbol::ALL {
+        let Kind::Data { value, .. } = own(
+            &heap,
+            &mut budget,
+            Intrinsic::Symbol,
+            Key::String(symbol.key()),
+        )
+        .kind
+        else {
+            panic!("missing symbol");
+        };
+        assert_eq!(value, Value::Symbol(heap.well_known(symbol).unwrap()));
+    }
+    let first = heap
+        .intrinsic_in(RealmId::PRIMARY, Intrinsic::ObjectPrototype)
+        .unwrap();
+    let next = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    assert!(
+        !heap
+            .set_prototype(&Local, &mut budget, first, Some(next))
+            .unwrap()
+    );
+    heap.enter_realm(RealmId::PRIMARY).unwrap();
+    assert!(
+        !heap
+            .set_prototype(&Local, &mut budget, next, Some(first))
+            .unwrap()
+    );
+}
+
+/// Fuel exhaustion while staging a secondary realm retracts all new
+/// identities and restores the caller's table.
+#[test]
+fn interrupted_realm_installation() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let (slots, units) = additional_capacity().unwrap();
+    ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();
+    let before = heap.slot_count().unwrap();
+    let global = heap.intrinsic(Intrinsic::Global).unwrap();
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(2000));
+    let mut tight = Budget::new(&policy);
+    let mut batch = heap.batch();
+    assert!(matches!(
+        populate(&Local, &mut tight, &mut batch, NonZeroU32::MIN),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+    let staged = batch.realm();
+    assert_ne!(staged, RealmId::PRIMARY);
+    drop(batch);
+    assert_eq!(heap.slot_count().unwrap(), before);
+    assert!(matches!(heap.enter_realm(staged), Err(Fault::InvalidState)));
+    assert_eq!(heap.realm(), RealmId::PRIMARY);
+    assert_eq!(heap.intrinsic(Intrinsic::Global).unwrap(), global);
 }
 
 /// Built-in aliases preserve identity. Constructors and accessors keep their required attributes.

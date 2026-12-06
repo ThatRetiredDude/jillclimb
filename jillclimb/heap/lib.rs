@@ -20,7 +20,9 @@ use property_index::Links;
 use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use string_index::{Index, Placement};
-use value::{ExportId, ObjectId, ParameterId, PrivateId, PropertyKey, StringId, SymbolId, Value};
+use value::{
+    ExportId, ObjectId, ParameterId, PrivateId, PropertyKey, RealmId, StringId, SymbolId, Value,
+};
 use weak_cell::{Cell, Target};
 
 pub use for_in::{ForIn, ForInId, ForInKey, ForInKeyId, ForInList};
@@ -90,6 +92,7 @@ impl<H: HeapHost> Heap<H> {
             units: Storage::empty(),
             work: Work::new(),
             cursor: Cursor {
+                realm: RealmId::PRIMARY,
                 slots: 0,
                 replacements: 0,
                 units: 0,
@@ -327,10 +330,12 @@ impl<H: HeapHost> Heap<H> {
         id: ObjectId,
     ) -> Result<(), Fault<H::Error>> {
         let object = self.object(id)?;
-        if name == Intrinsic::ObjectPrototype && object.prototype.is_some() {
+        if object.realm != self.realm()
+            || (name == Intrinsic::ObjectPrototype && object.prototype.is_some())
+        {
             return Err(Fault::InvalidState);
         }
-        self.install(name.index(), id.index())
+        self.install(root_index(self.realm(), name)?, id.index())
     }
 
     pub fn install_symbol(
@@ -343,10 +348,47 @@ impl<H: HeapHost> Heap<H> {
     }
 
     pub fn intrinsic(&self, name: Intrinsic) -> Result<ObjectId, Fault<H::Error>> {
-        let Entry::Root(Some(id)) = self.slot(encode(name.index())?)? else {
+        self.intrinsic_in(self.realm(), name)
+    }
+
+    /// Original objects follow the executing function's realm. Well-known
+    /// symbols and the symbol registry belong to the entire instance.
+    pub fn intrinsic_in(
+        &self,
+        realm: RealmId,
+        name: Intrinsic,
+    ) -> Result<ObjectId, Fault<H::Error>> {
+        self.global_scope(realm)?;
+        let Entry::Root(Some(id)) = self.slot(encode(root_index(realm, name)?)?)? else {
             return Err(Fault::InvalidState);
         };
         Ok(ObjectId::new(id))
+    }
+
+    pub const fn realm(&self) -> RealmId {
+        self.cursor.realm
+    }
+
+    pub fn realm_of(&self, object: ObjectId) -> Result<RealmId, Fault<H::Error>> {
+        Ok(self.object(object)?.realm)
+    }
+
+    /// The primary realm starts at index zero in both stores. Every
+    /// additional table immediately follows its global environment link.
+    pub fn global_scope(&self, realm: RealmId) -> Result<u32, Fault<H::Error>> {
+        let Some(index) = realm.index().checked_sub(1) else {
+            return Ok(0);
+        };
+        let Entry::Realm(scope) = self.slot(index)? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(scope.get())
+    }
+
+    pub fn enter_realm(&mut self, realm: RealmId) -> Result<(), Fault<H::Error>> {
+        self.global_scope(realm)?;
+        self.cursor.realm = realm;
+        Ok(())
     }
 
     pub fn well_known(&self, name: WellKnownSymbol) -> Result<SymbolId, Fault<H::Error>> {
@@ -385,6 +427,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::JointItem(_)
             | Entry::Pending(..)
             | Entry::Root(_)
+            | Entry::Realm(_)
             | Entry::Template { .. }
             | Entry::String { .. }
             | Entry::Resource { .. }
@@ -547,6 +590,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::JointItem(_)
             | Entry::Pending(..)
             | Entry::Root(_)
+            | Entry::Realm(_)
             | Entry::Template { .. }
             | Entry::String { .. }
             | Entry::Resource { .. }
@@ -872,7 +916,9 @@ impl<H: HeapHost> Heap<H> {
         budget: &mut Budget,
         site: TemplateSite,
     ) -> Result<Option<ObjectId>, Fault<H::Error>> {
-        let object = self.find_template(site, || budget.charge(host, Resource::Fuel, 1))?;
+        let object = self.find_template(site, self.realm(), || {
+            budget.charge(host, Resource::Fuel, 1)
+        })?;
         budget.check(host)?;
         Ok(object)
     }
@@ -880,6 +926,7 @@ impl<H: HeapHost> Heap<H> {
     fn find_template<E>(
         &self,
         site: TemplateSite,
+        realm: RealmId,
         mut work: impl FnMut() -> Result<(), E>,
     ) -> Result<Option<ObjectId>, E>
     where
@@ -899,7 +946,7 @@ impl<H: HeapHost> Heap<H> {
             if value.index() >= index || previous.is_some_and(|p| p >= index) {
                 return Err(Fault::InvalidState.into());
             }
-            if current == site {
+            if current == site && self.realm_of(value)? == realm {
                 return Ok(Some(value));
             }
             next = previous;
@@ -919,6 +966,7 @@ impl<H: HeapHost> Heap<H> {
             self.object(id)?;
         }
         let object = Object {
+            realm: self.realm(),
             kind,
             prototype,
             extensible: true,
@@ -1725,7 +1773,9 @@ impl<H: HeapHost> Heap<H> {
         if object.prototype == prototype {
             return Ok(true);
         }
-        let root = self.slots()?.get(Intrinsic::ObjectPrototype.index());
+        let root = self
+            .slots()?
+            .get(root_index(object.realm, Intrinsic::ObjectPrototype)?);
         if !object.extensible
             || matches!(root,Some(HeapSlot(Entry::Root(Some(i)))) if *i==id.index())
         {
@@ -2721,6 +2771,8 @@ impl<H: HeapHost> Heap<H> {
                 },
                 // TODO(anp) Encode live bindings once restore can verify environment owners.
                 Entry::Export { .. }
+                // TODO(anp) Encode secondary realms with their validated global links.
+                | Entry::Realm(_)
                 | Entry::Namespace(_)
                 | Entry::Parameter(_)
                 | Entry::Property(Property {
@@ -3019,7 +3071,9 @@ impl<H: HeapHost> Heap<H> {
                             .cursor
                             .last_template
                             .is_some_and(|prev| prev >= cooked.index())
-                        || self.find_template(site, || input.work(1))?.is_some()
+                        || self
+                            .find_template(site, self.realm_of(cooked)?, || input.work(1))?
+                            .is_some()
                     {
                         return Err(SnapshotError::Invalid);
                     }
@@ -3064,6 +3118,7 @@ impl<H: HeapHost> Heap<H> {
                     prototype,
                     extensible,
                 } => Entry::Object(Object {
+                    realm: RealmId::PRIMARY,
                     kind,
                     prototype,
                     extensible,
@@ -3178,6 +3233,7 @@ impl<H: HeapHost> Heap<H> {
                     }
                 },
                 Entry::Empty
+                | Entry::Realm(_)
                 | Entry::Pending(..)
                 | Entry::Parameter(_)
                 | Entry::Export { .. }
@@ -3422,8 +3478,9 @@ impl<H: HeapHost> Heap<H> {
                 return Err(SnapshotError::Invalid);
             }
             let raw_array = self.object(raw)?;
-            let prototype = Some(self.intrinsic(Intrinsic::ArrayPrototype)?);
+            let prototype = Some(self.intrinsic_in(cooked_array.realm, Intrinsic::ArrayPrototype)?);
             if length == 0
+                || cooked_array.realm != raw_array.realm
                 || cooked_array.kind != raw_array.kind
                 || cooked_array.prototype != prototype
                 || raw_array.prototype != prototype
@@ -4661,6 +4718,35 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         Ok(())
     }
 
+    /// Select an unpublished table for bootstrap. Rollback restores both
+    /// the previous active realm and the heap's logical extent.
+    pub fn append_roots(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        scope: NonZeroU32,
+    ) -> Result<RealmId, Fault<H::Error>> {
+        self.intrinsic(Intrinsic::Global)?;
+        let index = self.heap.cursor.slots;
+        let start = index.checked_add(1).ok_or(Fault::Overflow)?;
+        let end = start
+            .checked_add(Intrinsic::ALL.len())
+            .ok_or(Fault::Overflow)?;
+        let realm = RealmId::new(encode(start)?);
+        let slots = self
+            .heap
+            .available_slots()?
+            .get_mut(index..end)
+            .ok_or(Fault::Capacity)?;
+        budget.charge(host, Resource::Fuel, slots.len())?;
+        let (header, roots) = slots.split_first_mut().ok_or(Fault::InvalidState)?;
+        header.0 = Entry::Realm(scope);
+        roots.fill(HeapSlot(Entry::Root(None)));
+        self.heap.cursor.slots = end;
+        self.heap.cursor.realm = realm;
+        Ok(realm)
+    }
+
     /// Publish only after the owner has accepted this link. Dropping the
     /// batch before commit leaves the previous binding and heap intact.
     pub fn create_export(
@@ -5029,7 +5115,8 @@ impl<'a, H: HeapHost> Batch<'a, H> {
     ) -> Result<(), Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         self.heap.writable(offset(value.index())?)?;
-        if self.heap.template(host, budget, site)?.is_some()
+        if self.heap.realm_of(value)? != self.heap.realm()
+            || self.heap.template(host, budget, site)?.is_some()
             || !matches!(self.heap.kind(value)?, ObjectKind::Array { .. })
             || !self
                 .heap
@@ -5252,6 +5339,7 @@ impl<H: HeapHost> DerefMut for GlobalBatch<'_, H> {
 
 #[derive(Clone, Copy)]
 struct Cursor {
+    realm: RealmId,
     slots: usize,
     replacements: usize,
     units: usize,
@@ -5281,6 +5369,7 @@ enum Entry {
     // Only permitted in Work, never in the copied or serialized heap.
     Pending(PropertyKey, Option<Partial>),
     Root(Option<u32>),
+    Realm(NonZeroU32),
     BoundArgument(Value),
     JointItem(JointItem),
     Argument {
@@ -5326,6 +5415,7 @@ enum Entry {
 
 #[derive(Clone, Copy)]
 struct Object {
+    realm: RealmId,
     kind: ObjectKind,
     prototype: Option<ObjectId>,
     extensible: bool,
@@ -5887,6 +5977,12 @@ fn offset<E>(index: u32) -> Result<usize, Fault<E>> {
 
 fn encode<E>(index: usize) -> Result<u32, Fault<E>> {
     u32::try_from(index).map_err(|_| Fault::Overflow)
+}
+
+fn root_index<E>(realm: RealmId, name: Intrinsic) -> Result<usize, Fault<E>> {
+    offset(realm.index())?
+        .checked_add(name.index())
+        .ok_or(Fault::Overflow)
 }
 
 fn symbol_index<E>(symbol: WellKnownSymbol) -> Result<usize, Fault<E>> {

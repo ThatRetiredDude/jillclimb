@@ -3,10 +3,11 @@
 #![forbid(unsafe_code)]
 
 use core::f64::consts;
+use core::num::NonZeroU32;
 use core::pin::pin;
 
 use call::ErrorKind;
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::{
     ArrayMethod, Builtin, CollectionMethod, DateMethod, DisposableMethod, FunctionMethod,
     Intrinsic, IteratorField, Key, NumberMethod, Role, StringMethod, TypedArrayMethod,
@@ -14,7 +15,7 @@ use intrinsic::{
 };
 use policy::{Budget, Fault, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
-use value::{ObjectId, PropertyKey, StringId, Value};
+use value::{ObjectId, PropertyKey, RealmId, StringId, Value};
 
 const GLOBALS: &[(Intrinsic, &str)] = &[
     (Intrinsic::Global, "globalThis"),
@@ -301,7 +302,9 @@ impl<'a, H: HeapHost> Installer<'a, H> {
         budget: &'a mut Budget,
         heap: &'a mut Heap<H>,
     ) -> Result<Self, Fault<H::Error>> {
-        heap.initialize_roots(host, budget)?;
+        if heap.realm() == RealmId::PRIMARY {
+            heap.initialize_roots(host, budget)?;
+        }
         let length = PropertyKey::String(heap.intern_str(host, budget, "length")?);
         let name = PropertyKey::String(heap.intern_str(host, budget, "name")?);
         let prototype = PropertyKey::String(heap.intern_str(host, budget, "prototype")?);
@@ -353,13 +356,16 @@ impl<'a, H: HeapHost> Installer<'a, H> {
             self.heap.install_intrinsic(root, object)?;
         }
         for &key in WellKnownSymbol::ALL {
-            let description = self
-                .heap
-                .intern_str(self.host, self.budget, key.description())?;
-            let symbol = self
-                .heap
-                .create_symbol(self.host, self.budget, Some(description))?;
-            self.heap.install_symbol(key, symbol)?;
+            if self.heap.realm() == RealmId::PRIMARY {
+                let description =
+                    self.heap
+                        .intern_str(self.host, self.budget, key.description())?;
+                let symbol = self
+                    .heap
+                    .create_symbol(self.host, self.budget, Some(description))?;
+                self.heap.install_symbol(key, symbol)?;
+            }
+            let symbol = self.heap.well_known(key)?;
             self.data(
                 Intrinsic::Symbol,
                 Key::String(key.key()),
@@ -674,6 +680,29 @@ impl Capacity {
         self.units = self.units.checked_add(units)?;
         Some(())
     }
+}
+
+/// Bound the table, objects and strings for another realm in this heap.
+pub fn additional_capacity() -> Option<(usize, usize)> {
+    let capacity = Capacity::realm()?;
+    Some((capacity.slots.checked_add(1)?, capacity.units))
+}
+
+/// Install a pristine realm in an unpublished batch. The caller can add
+/// explicit bindings before restoring the caller realm and committing.
+pub fn populate<H>(
+    host: &H,
+    budget: &mut Budget,
+    batch: &mut Batch<'_, H>,
+    scope: NonZeroU32,
+) -> Result<RealmId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let realm = batch.append_roots(host, budget, scope)?;
+    Installer::new(host, budget, batch)?.populate()?;
+    budget.check(host)?;
+    Ok(realm)
 }
 
 /// Return the entire populated heap or release both buffers and their charges.
