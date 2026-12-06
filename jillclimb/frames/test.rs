@@ -1,0 +1,335 @@
+//! Guest stack storage and suspension invariants.
+
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::future::Future;
+use std::io;
+use std::pin::pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+use std::thread;
+
+use frames::{Arguments, Frame, FrameHost, Stack};
+use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use value::Value;
+
+const NONE: Arguments<'static> = Arguments::Values(&[]);
+
+#[derive(Default)]
+struct TestHost {
+    inject: Cell<Option<(Request, Failure)>>,
+    cancelled: Cell<bool>,
+    requests: Cell<usize>,
+    live: Rc<Cell<usize>>,
+}
+
+impl TestHost {
+    async fn request<T>(&self, kind: Request, slots: usize, initial: T) -> io::Result<Buffer<T>>
+    where
+        T: Copy,
+    {
+        self.requests.set(self.requests.get() + 1);
+        let failure = self
+            .inject
+            .get()
+            .filter(|(wanted, _)| *wanted == kind)
+            .map(|(_, failure)| failure);
+        let len = match failure {
+            Some(Failure::Refuse) => return Err(io::ErrorKind::OutOfMemory.into()),
+            Some(Failure::Short) => slots - 1,
+            Some(Failure::Long) => slots + 1,
+            _ => slots,
+        };
+        self.live.set(self.live.get() + 1);
+        let buffer = Buffer {
+            data: vec![initial; len],
+            live: Rc::clone(&self.live),
+        };
+        if matches!(failure, Some(Failure::Pending)) {
+            std::future::pending::<()>().await;
+        }
+        Ok(buffer)
+    }
+}
+
+impl Host for TestHost {
+    type Error = io::Error;
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+impl FrameHost<usize> for TestHost {
+    type Frames = Buffer<Frame<usize>>;
+    type Registers = Buffer<Value>;
+
+    async fn frames(&self, slots: usize) -> io::Result<Self::Frames> {
+        self.request(Request::Frames, slots, Frame::default()).await
+    }
+
+    async fn registers(&self, slots: usize) -> io::Result<Self::Registers> {
+        self.request(Request::Registers, slots, Value::Null).await
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Request {
+    Frames,
+    Registers,
+}
+
+#[derive(Clone, Copy)]
+enum Failure {
+    Refuse,
+    Short,
+    Long,
+    Pending,
+}
+
+struct Buffer<T> {
+    data: Vec<T>,
+    live: Rc<Cell<usize>>,
+}
+
+impl<T> AsRef<[T]> for Buffer<T> {
+    fn as_ref(&self) -> &[T] {
+        &self.data
+    }
+}
+
+impl<T> AsMut<[T]> for Buffer<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+}
+
+impl<T> Drop for Buffer<T> {
+    fn drop(&mut self) {
+        self.live.set(self.live.get() - 1);
+    }
+}
+
+fn ready<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    let Poll::Ready(value) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("unexpected suspension");
+    };
+    value
+}
+
+fn clean(host: &TestHost, budget: &Budget) {
+    assert_eq!(host.live.get(), 0);
+    for resource in [
+        Resource::Frames,
+        Resource::MemoryBytes,
+        Resource::HostOperations,
+    ] {
+        assert_eq!(budget.used(resource), 0);
+    }
+}
+
+/// Suspended argument lists survive growth. A returned frame's cursor and
+/// registers are restored and reused register slots start as undefined.
+#[test]
+fn call_windows() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut stack = Stack::new(&mut budget);
+    ready(stack.push(&host, 10, 3, NONE)).unwrap();
+    let top = stack.top().unwrap();
+    assert_eq!(top.registers, [Value::Undefined; 3]);
+    *top.context = 11;
+    top.registers[1] = Value::Number(7.0);
+    let args = Arguments::Registers { first: 1, count: 2 };
+    ready(stack.push(&host, 20, 1, args)).unwrap();
+    stack.top().unwrap().registers[0] = Value::Boolean(true);
+    let inline = [Value::Boolean(false)];
+    ready(stack.push(&host, 30, 4, Arguments::Values(&inline))).unwrap();
+    assert_eq!(stack.top().unwrap().arguments, inline);
+    assert_eq!(stack.pop().unwrap(), 30);
+    let top = stack.top().unwrap();
+    assert_eq!(top.arguments, [Value::Number(7.0), Value::Undefined]);
+    assert_eq!(top.registers, [Value::Boolean(true)]);
+    assert_eq!(stack.pop().unwrap(), 20);
+    assert_eq!(stack.top().unwrap().registers[1], Value::Number(7.0));
+    ready(stack.push(&host, 21, 1, args)).unwrap();
+    assert_eq!(stack.top().unwrap().registers, [Value::Undefined]);
+    assert_eq!(stack.pop().unwrap(), 21);
+    assert_eq!(stack.pop().unwrap(), 11);
+    assert!(stack.is_empty());
+    assert!(matches!(stack.pop(), Err(Fault::InvalidState)));
+    drop(stack);
+    clean(&host, &budget);
+}
+
+/// Rejected and dropped growth requests at either storage boundary refund
+/// both buffers. A retry sees the intact parent and cannot reclaim work.
+#[test]
+fn retry_after_failed_growth() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for kind in [Request::Frames, Request::Registers] {
+            for failure in [
+                Failure::Short,
+                Failure::Long,
+                Failure::Refuse,
+                Failure::Pending,
+            ] {
+                let host = TestHost::default();
+                let mut budget = Budget::new(&policy);
+                let mut stack = Stack::new(&mut budget);
+                ready(stack.push(&host, 1, 1, NONE)).unwrap();
+                stack.top().unwrap().registers[0] = Value::Boolean(true);
+                host.inject.set(Some((kind, failure)));
+                {
+                    let mut push = pin!(stack.push(&host, 2, 1, NONE));
+                    let result = push.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                    match failure {
+                        Failure::Short | Failure::Long => {
+                            assert!(matches!(result, Poll::Ready(Err(Fault::Capacity))))
+                        }
+                        Failure::Refuse => assert!(
+                            matches!(result, Poll::Ready(Err(Fault::Host(e))) if e.kind() == io::ErrorKind::OutOfMemory)
+                        ),
+                        Failure::Pending => assert!(result.is_pending()),
+                    }
+                }
+                assert_eq!(host.live.get(), 1);
+                let top = stack.top().unwrap();
+                assert_eq!(top.budget.used(Resource::Frames), 1);
+                assert_eq!(top.budget.used(Resource::MemoryBytes), size_of::<Value>());
+                assert_eq!(top.budget.used(Resource::HostOperations), 0);
+                assert!(top.budget.used(Resource::Fuel) >= 2);
+                assert_eq!(top.registers, [Value::Boolean(true)]);
+                host.inject.set(None);
+                ready(stack.push(&host, 2, 1, NONE)).unwrap();
+                assert_eq!(stack.pop().unwrap(), 2);
+                assert_eq!(stack.pop().unwrap(), 1);
+                drop(stack);
+                clean(&host, &budget);
+            }
+        }
+    }
+}
+
+/// Cancellation during either host request latches with both presets.
+/// Dropping the stopped stack releases all live storage and frame charges.
+#[test]
+fn cancellation_at_suspension() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for kind in [Request::Frames, Request::Registers] {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut stack = Stack::new(&mut budget);
+            ready(stack.push(&host, 1, 1, NONE)).unwrap();
+            host.inject.set(Some((kind, Failure::Pending)));
+            {
+                let mut push = pin!(stack.push(&host, 2, 1, NONE));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(push.as_mut().poll(&mut cx).is_pending());
+                host.cancelled.set(true);
+                assert!(matches!(
+                    push.as_mut().poll(&mut cx),
+                    Poll::Ready(Err(Fault::Cancelled))
+                ));
+            }
+            assert_eq!(stack.budget().used(Resource::Frames), 1);
+            drop(stack);
+            clean(&host, &budget);
+            host.cancelled.set(false);
+            assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+        }
+    }
+}
+
+/// Both the original and replacement buffers count against the peak.
+/// Re-enabling one quota can stop a call before any guest frame changes.
+#[test]
+fn quota_boundaries() {
+    let peak = size_of::<Frame<usize>>() + 3 * size_of::<Value>();
+    for (kind, required) in [
+        (Resource::Fuel, 3),
+        (Resource::Frames, 2),
+        (Resource::MemoryBytes, peak),
+        (Resource::HostOperations, 1),
+    ] {
+        for limit in [0, required - 1, required] {
+            let host = TestHost::default();
+            let mut policy = Policy::permissive();
+            policy.set(kind, Limit::Finite(limit));
+            let mut budget = Budget::new(&policy);
+            let mut stack = Stack::new(&mut budget);
+            let result = ready(stack.push(&host, 1, 1, NONE))
+                .and_then(|()| ready(stack.push(&host, 2, 1, NONE)));
+            if limit < required {
+                assert!(matches!(result, Err(Fault::Exhausted(r)) if r == kind));
+                if limit == 0 {
+                    assert_eq!(host.requests.get(), 0);
+                }
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    stack.budget().used(Resource::MemoryBytes),
+                    peak - size_of::<Value>()
+                );
+            }
+            drop(stack);
+            clean(&host, &budget);
+        }
+    }
+}
+
+/// Argument ranges cannot reach neighboring frames or wrap the machine word.
+/// Empty frames need no register buffer and have empty argument views.
+#[test]
+fn invalid_ranges() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut stack = Stack::new(&mut budget);
+    ready(stack.push(&host, 1, 0, NONE)).unwrap();
+    assert!(stack.top().unwrap().arguments.is_empty());
+    let outside = Arguments::Registers { first: 0, count: 1 };
+    assert!(matches!(
+        ready(stack.push(&host, 2, 0, outside)),
+        Err(Fault::InvalidState)
+    ));
+    let overflow = Arguments::Registers {
+        first: usize::MAX,
+        count: 1,
+    };
+    assert!(matches!(
+        ready(stack.push(&host, 2, 0, overflow)),
+        Err(Fault::Overflow)
+    ));
+    assert_eq!(host.requests.get(), 0);
+    drop(stack);
+    clean(&host, &budget);
+}
+
+/// Deep calls, returns and destruction require constant native stack space.
+/// Exceeding the default frame limit works with the permissive policy.
+#[test]
+fn deep_stack() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&Policy::permissive());
+            let mut stack = Stack::new(&mut budget);
+            for i in 0..20_000 {
+                ready(stack.push(&host, i, 1, NONE)).unwrap();
+            }
+            for i in (10_000..20_000).rev() {
+                assert_eq!(stack.pop().unwrap(), i);
+            }
+            drop(stack);
+            clean(&host, &budget);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

@@ -1,0 +1,335 @@
+//! Explicit guest call stack. Suspended callers hold flat, copyable cursors.
+
+#![forbid(unsafe_code)]
+#![no_std]
+
+use core::convert::Infallible;
+use core::future::Future;
+
+use policy::{Budget, Fault, Host, Reservation, Resource};
+use value::Value;
+
+/// Provide exact, exclusive, stable storage for the VM's cursor type.
+/// Initial contents are ignored. The VM initializes every slot before use.
+pub trait FrameHost<C>: Host
+where
+    C: Copy,
+{
+    type Frames: AsRef<[Frame<C>]> + AsMut<[Frame<C>]>;
+    type Registers: AsRef<[Value]> + AsMut<[Value]>;
+
+    fn frames(&self, slots: usize) -> impl Future<Output = Result<Self::Frames, Self::Error>>;
+    fn registers(&self, slots: usize)
+    -> impl Future<Output = Result<Self::Registers, Self::Error>>;
+}
+
+/// Stack of one evaluation. The active frame is inline. Deeper calls use
+/// two flat buffers for suspended callers and guest values.
+pub struct Stack<'a, H, C>
+where
+    H: FrameHost<C>,
+    C: Copy,
+{
+    budget: &'a mut Budget,
+    active: Frame<C>,
+    depth: usize,
+    saved: Storage<H::Frames>,
+    values: Storage<H::Registers>,
+}
+
+impl<'a, H, C> Stack<'a, H, C>
+where
+    H: FrameHost<C>,
+    C: Copy,
+{
+    pub fn new(budget: &'a mut Budget) -> Self {
+        Self {
+            budget,
+            active: Frame::default(),
+            depth: 0,
+            saved: Storage::new(),
+            values: Storage::new(),
+        }
+    }
+
+    pub const fn budget(&mut self) -> &mut Budget {
+        self.budget
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.depth == 0
+    }
+
+    /// Push a guest function or a resumable builtin. All growth is charged
+    /// while old buffers remain live. Until both requests succeed, the
+    /// suspended callers and active frame are unchanged.
+    pub async fn push(
+        &mut self,
+        host: &H,
+        context: C,
+        registers: usize,
+        args: Arguments<'_>,
+    ) -> Result<(), Fault<H::Error>> {
+        let next = self.active.child(context, registers, args)?;
+        let depth = self.depth.checked_add(1).ok_or(Fault::Overflow)?;
+        let mut frame = self.budget.reserve(host, Resource::Frames, 1)?;
+        let added = next
+            .end
+            .checked_sub(self.active.end)
+            .ok_or(Fault::InvalidState)?;
+        frame.charge(host, Resource::Fuel, added)?;
+
+        let saved_len = self.depth.saturating_sub(1);
+        let (mut saved, mut saved_bytes) = self
+            .saved
+            .prepare(host, &mut frame, saved_len, self.depth, |n| host.frames(n))
+            .await?;
+        let (mut values, mut value_bytes) = self
+            .values
+            .prepare(host, &mut saved_bytes, self.active.end, next.end, |n| {
+                host.registers(n)
+            })
+            .await?;
+
+        let buffer = values.as_mut().unwrap_or(&mut self.values).slots_mut()?;
+        if let Arguments::Values(inputs) = args {
+            let target = buffer
+                .get_mut(next.args_start..next.args_end)
+                .ok_or(Fault::Capacity)?;
+            for (dst, src) in target.iter_mut().zip(inputs) {
+                value_bytes.check(host)?;
+                *dst = *src;
+            }
+        }
+        for register in buffer
+            .get_mut(next.start..next.end)
+            .ok_or(Fault::Capacity)?
+        {
+            value_bytes.check(host)?;
+            *register = Value::Undefined;
+        }
+        value_bytes.check(host)?;
+        if self.depth != 0 {
+            let slots = saved.as_mut().unwrap_or(&mut self.saved).slots_mut()?;
+            *slots.get_mut(saved_len).ok_or(Fault::Capacity)? = self.active;
+        }
+
+        value_bytes.keep();
+        saved_bytes.keep();
+        frame.keep();
+        self.active = next;
+        self.depth = depth;
+        let saved_release = self.saved.replace(saved);
+        let value_release = self.values.replace(values);
+        self.budget.release(Resource::MemoryBytes, saved_release)?;
+        self.budget.release(Resource::MemoryBytes, value_release)
+    }
+
+    /// Borrow only this frame's registers and read-only arguments.
+    pub fn top(&mut self) -> Result<View<'_, C>, Fault<H::Error>> {
+        let active = &mut self.active;
+        let context = active.context.as_mut().ok_or(Fault::InvalidState)?;
+        let slots = self.values.slots_mut()?;
+        let (earlier, registers) = slots
+            .get_mut(..active.end)
+            .and_then(|live| live.split_at_mut_checked(active.start))
+            .ok_or(Fault::Capacity)?;
+        let arguments = earlier
+            .get(active.args_start..active.args_end)
+            .ok_or(Fault::Capacity)?;
+        Ok(View {
+            budget: self.budget,
+            context,
+            registers,
+            arguments,
+        })
+    }
+
+    /// Restore the caller and return the completed cursor. Retain charged
+    /// buffer capacity for subsequent calls until the evaluation ends.
+    pub fn pop(&mut self) -> Result<C, Fault<H::Error>> {
+        let context = self.active.context.ok_or(Fault::InvalidState)?;
+        let depth = self.depth.checked_sub(1).ok_or(Fault::InvalidState)?;
+        let parent = if let Some(slot) = depth.checked_sub(1) {
+            let caller = self.saved.slots_mut()?.get(slot).ok_or(Fault::Capacity)?;
+            if caller.context.is_none() || caller.end > self.active.start {
+                return Err(Fault::InvalidState);
+            }
+            *caller
+        } else {
+            Frame::default()
+        };
+        self.budget.release(Resource::Frames, 1)?;
+        self.depth = depth;
+        self.active = parent;
+        Ok(context)
+    }
+}
+
+impl<H, C> Drop for Stack<'_, H, C>
+where
+    H: FrameHost<C>,
+    C: Copy,
+{
+    fn drop(&mut self) {
+        // Budget latches invalid releases. Cleanup attempts every refund,
+        // including if execution stopped or the owning future was dropped.
+        let _frames = self
+            .budget
+            .release::<Infallible>(Resource::Frames, self.depth);
+        let _saved = self
+            .budget
+            .release::<Infallible>(Resource::MemoryBytes, self.saved.bytes);
+        let _values = self
+            .budget
+            .release::<Infallible>(Resource::MemoryBytes, self.values.bytes);
+    }
+}
+
+pub struct View<'a, C> {
+    pub budget: &'a mut Budget,
+    pub context: &'a mut C,
+    pub registers: &'a mut [Value],
+    pub arguments: &'a [Value],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Arguments<'a> {
+    /// Copy externally supplied arguments into the guest stack.
+    Values(&'a [Value]),
+    /// Borrow consecutive registers of the suspended caller.
+    Registers { first: usize, count: usize },
+}
+
+/// Opaque host storage slot. Offsets remain valid as the stack grows.
+#[derive(Clone, Copy)]
+pub struct Frame<C> {
+    context: Option<C>,
+    args_start: usize,
+    args_end: usize,
+    start: usize,
+    end: usize,
+}
+
+impl<C> Frame<C> {
+    fn child<E>(
+        &self,
+        context: C,
+        registers: usize,
+        args: Arguments<'_>,
+    ) -> Result<Self, Fault<E>> {
+        let (args_start, args_end, start) = match args {
+            Arguments::Values(values) => {
+                let end = self.end.checked_add(values.len()).ok_or(Fault::Overflow)?;
+                (self.end, end, end)
+            }
+            Arguments::Registers { first, count } => {
+                let begin = self.start.checked_add(first).ok_or(Fault::Overflow)?;
+                let end = begin.checked_add(count).ok_or(Fault::Overflow)?;
+                if self.context.is_none() || end > self.end {
+                    return Err(Fault::InvalidState);
+                }
+                (begin, end, self.end)
+            }
+        };
+        let end = start.checked_add(registers).ok_or(Fault::Overflow)?;
+        Ok(Self {
+            context: Some(context),
+            args_start,
+            args_end,
+            start,
+            end,
+        })
+    }
+}
+
+impl<C> Default for Frame<C> {
+    fn default() -> Self {
+        Self {
+            context: None,
+            args_start: 0,
+            args_end: 0,
+            start: 0,
+            end: 0,
+        }
+    }
+}
+
+struct Storage<B> {
+    buffer: Option<B>,
+    capacity: usize,
+    bytes: usize,
+}
+
+impl<B> Storage<B> {
+    const fn new() -> Self {
+        Self {
+            buffer: None,
+            capacity: 0,
+            bytes: 0,
+        }
+    }
+
+    fn slots_mut<T, E>(&mut self) -> Result<&mut [T], Fault<E>>
+    where
+        B: AsMut<[T]>,
+    {
+        let slots = if let Some(buffer) = &mut self.buffer {
+            buffer.as_mut()
+        } else {
+            &mut []
+        };
+        if slots.len() != self.capacity {
+            return Err(Fault::Capacity);
+        }
+        Ok(slots)
+    }
+
+    async fn prepare<'a, H, T, F>(
+        &mut self,
+        host: &H,
+        budget: &'a mut Budget,
+        live: usize,
+        needed: usize,
+        request: impl FnOnce(usize) -> F,
+    ) -> Result<(Option<Self>, Reservation<'a>), Fault<H::Error>>
+    where
+        H: Host,
+        T: Copy,
+        B: AsRef<[T]> + AsMut<[T]>,
+        F: Future<Output = Result<B, H::Error>>,
+    {
+        if needed <= self.capacity {
+            return Ok((None, budget.reserve(host, Resource::MemoryBytes, 0)?));
+        }
+        // Geometric growth bounds copying over arbitrarily deep calls.
+        let capacity = needed.max(self.capacity.saturating_mul(2));
+        budget.charge(host, Resource::Fuel, live)?;
+        let (buffer, mut charge) = budget.storage(host, capacity, || request(capacity)).await?;
+        let bytes = capacity
+            .checked_mul(size_of::<T>())
+            .ok_or(Fault::Overflow)?;
+        let mut next = Self {
+            buffer: Some(buffer),
+            capacity,
+            bytes,
+        };
+        let source = self.slots_mut()?.get(..live).ok_or(Fault::Capacity)?;
+        let target = next.slots_mut()?.get_mut(..live).ok_or(Fault::Capacity)?;
+        for (dst, src) in target.iter_mut().zip(source) {
+            charge.check(host)?;
+            *dst = *src;
+        }
+        Ok((Some(next), charge))
+    }
+
+    fn replace(&mut self, next: Option<Self>) -> usize {
+        if let Some(next) = next {
+            let released = self.bytes;
+            *self = next;
+            released
+        } else {
+            0
+        }
+    }
+}
