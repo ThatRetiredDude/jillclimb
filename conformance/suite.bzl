@@ -31,4 +31,6 @@ def suite(name, src, count, digest, paths = {}, data = [], compile_data = [], kn
         deps = ["//conformance/harness"],
         env = env,
         size = "large" if count > 100000 else "medium",
+        # Ordered::start runs four interpreters concurrently in these suites.
+        tags = ["cpu:4"] if name in ("promises", "test262") else None,
     )
