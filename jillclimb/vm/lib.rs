@@ -797,16 +797,35 @@ impl<H: Runtime> State<H> {
     {
         let (mut input, budget) = Decoder::new(host, reader, checkpoint, policy, SNAPSHOT_VERSION)?;
         self.budget = budget;
-        self.programs = pin!(Programs::read_snapshot(host, &mut self.budget, &mut input)).await?;
+        pin!(self.restore_stores(host, &mut input)).await?;
+        for &resource in Resource::ALL {
+            if self.budget.used(resource) != checkpoint.budget().used(resource) {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        input.finish()
+    }
+
+    /// Keep header and checkpoint accounting off the decoder's polling frame.
+    async fn restore_stores<R>(
+        &mut self,
+        host: &H,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: PatternHost,
+        R: Reader,
+    {
+        self.programs = pin!(Programs::read_snapshot(host, &mut self.budget, input)).await?;
         let programs = &self.programs;
-        self.integers = pin!(BigInts::read_snapshot(host, &mut self.budget, &mut input)).await?;
-        self.buffers = pin!(Buffers::read_snapshot(host, &mut self.budget, &mut input)).await?;
+        self.integers = pin!(BigInts::read_snapshot(host, &mut self.budget, input)).await?;
+        self.buffers = pin!(Buffers::read_snapshot(host, &mut self.budget, input)).await?;
         let valid_bigint = |id| self.integers.contains(id);
         if input.flag()? {
             let mut heap = pin!(Heap::stage_snapshot(
                 host,
                 &mut self.budget,
-                &mut input,
+                input,
                 |kind| {
                     if buffer_snapshot::external(kind) {
                         return true;
@@ -829,12 +848,12 @@ impl<H: Runtime> State<H> {
                 }
             ))
             .await?;
-            heap.check_realm(&mut input)?;
-            buffer_snapshot::validate(&mut input, &heap, &self.buffers)?;
+            heap.check_realm(input)?;
+            buffer_snapshot::validate(input, &heap, &self.buffers)?;
             self.jobs = pin!(job_snapshot::read_snapshot(
                 host,
                 &mut self.budget,
-                &mut input,
+                input,
                 &mut heap,
                 valid_bigint,
                 |input, heap, id| vm_forward::is_constructor_with(heap, &self.programs, id, || {
@@ -857,7 +876,7 @@ impl<H: Runtime> State<H> {
         self.environments = pin!(Environments::read_mapped_snapshot(
             host,
             &mut self.budget,
-            &mut input,
+            input,
             valid_value,
             |input, id| {
                 let heap = heap.ok_or(SnapshotError::Invalid)?;
@@ -903,7 +922,7 @@ impl<H: Runtime> State<H> {
                     pin!(regexp_snapshot::check(
                         host,
                         &mut self.budget,
-                        &mut input,
+                        input,
                         heap.string(source)?,
                         heap.string(flags)?,
                     ))
@@ -915,7 +934,7 @@ impl<H: Runtime> State<H> {
                         .map_err(|_| SnapshotError::Invalid)?;
                 }
             }
-            heap.check_fields(&mut input, |field, ordinal| {
+            heap.check_fields(input, |field, ordinal| {
                 let Some(code) = programs.get(CodeId(field.program)) else {
                     return false;
                 };
@@ -927,12 +946,7 @@ impl<H: Runtime> State<H> {
                 )
             })?;
         }
-        for &resource in Resource::ALL {
-            if self.budget.used(resource) != checkpoint.budget().used(resource) {
-                return Err(SnapshotError::Invalid);
-            }
-        }
-        input.finish()
+        Ok(())
     }
 
     fn finish(
