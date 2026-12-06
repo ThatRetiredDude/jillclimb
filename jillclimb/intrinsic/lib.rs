@@ -97,6 +97,23 @@ macro_rules! builtins {
                 matches!(self.definition().role, Role::Constructor { .. })
             }
 
+            /// Realm creation and snapshot restore agree on the unchanging
+            /// identities of function objects held in the original-object table.
+            pub const fn original(self) -> Option<Intrinsic> {
+                match self.definition().role {
+                    Role::Constructor { function, .. } => Some(function),
+                    Role::FunctionPrototype => Some(Intrinsic::FunctionPrototype),
+                    Role::ThrowTypeError => Some(Intrinsic::ThrowTypeError),
+                    Role::Method if matches!(self, Self::Array(ArrayMethod::Values)) => {
+                        Some(Intrinsic::ArrayValues)
+                    }
+                    Role::Method if matches!(self, Self::Function(FunctionMethod::Eval)) => {
+                        Some(Intrinsic::Eval)
+                    }
+                    Role::Method | Role::Getter | Role::Setter => None,
+                }
+            }
+
             pub const fn definition(self) -> Definition {
                 match self {
                     $($($(Self::$family($method::$variant) => const {

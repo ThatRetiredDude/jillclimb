@@ -209,6 +209,41 @@ impl Mapped {
     }
 }
 
+/// Restored realm roots retain native identity even for functions installed
+/// as ordinary methods. Substituting another token or dropping a brand fails.
+#[test]
+fn restored_originals() {
+    let host = Provider::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let source = finish(bootstrap::initialize(&host, &mut budget)).unwrap();
+    let (mut data, checkpoint) = Packet::capture(&host, &budget, &source);
+    let (mut input, mut resumed) = Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+    let mut heap = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    heap.check_realm(&mut input).unwrap();
+    let other = heap
+        .kind(heap.intrinsic(Intrinsic::FunctionPrototype).unwrap())
+        .unwrap();
+    for name in [
+        Intrinsic::ArrayValues,
+        Intrinsic::Eval,
+        Intrinsic::ThrowTypeError,
+    ] {
+        let id = heap.intrinsic(name).unwrap();
+        let original = heap.kind(id).unwrap();
+        for replacement in [other, ObjectKind::Ordinary] {
+            heap.set_kind(id, replacement).unwrap();
+            assert!(matches!(
+                heap.check_realm(&mut input),
+                Err(SnapshotError::Invalid)
+            ));
+        }
+        heap.set_kind(id, original).unwrap();
+    }
+    heap.check_realm(&mut input).unwrap();
+    input.finish().unwrap();
+}
+
 /// Object identities, deleted properties, registry symbols and future
 /// growth costs survive restore. Spare host capacity is never disclosed.
 #[test]

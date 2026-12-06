@@ -357,19 +357,7 @@ impl<'a, H: HeapHost> Installer<'a, H> {
 
     fn install(&mut self, builtin: Builtin) -> Result<(), Fault<H::Error>> {
         let def = builtin.definition();
-        let root = match def.role {
-            Role::Constructor { function, .. } => Some(function),
-            Role::FunctionPrototype => Some(Intrinsic::FunctionPrototype),
-            Role::ThrowTypeError => Some(Intrinsic::ThrowTypeError),
-            Role::Method if builtin == Builtin::Array(ArrayMethod::Values) => {
-                Some(Intrinsic::ArrayValues)
-            }
-            Role::Method if builtin == Builtin::Function(FunctionMethod::Eval) => {
-                Some(Intrinsic::Eval)
-            }
-            Role::Method | Role::Getter | Role::Setter => None,
-        };
-        let id = if let Some(root) = root {
+        let id = if let Some(root) = builtin.original() {
             let id = self.heap.intrinsic(root)?;
             self.heap.set_kind(id, ObjectKind::Builtin(builtin))?;
             id

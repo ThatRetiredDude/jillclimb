@@ -24,6 +24,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":heap",
+        "//jillclimb/bootstrap",
         "//jillclimb/heap_record",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",

@@ -6,7 +6,7 @@
 use core::ops::{Deref, DerefMut};
 
 use heap_record::Record;
-use intrinsic::{Builtin, Intrinsic, Role, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use property::{Change, Descriptor, Kind, Partial, array_index};
 use segment::{Granularity, Segments};
@@ -1451,11 +1451,8 @@ impl<H: HeapHost> Heap<H> {
             } else if name == Intrinsic::NumberPrototype {
                 matches!(kind,ObjectKind::Number(n) if n.to_bits()==0)
             } else if let ObjectKind::Builtin(b) = kind {
-                match b.definition().role {
-                    Role::Constructor { function, .. } => function == name,
-                    Role::FunctionPrototype => name == Intrinsic::FunctionPrototype,
-                    Role::Method | Role::Getter | Role::Setter => false,
-                }
+                b.original() == Some(name)
+                    && (name != Intrinsic::ThrowTypeError || !self.extensible(id)?)
             } else {
                 matches!(kind, ObjectKind::Ordinary)
             };
@@ -1465,10 +1462,8 @@ impl<H: HeapHost> Heap<H> {
         }
         for &builtin in Builtin::ALL {
             input.work(1)?;
-            let name = match builtin.definition().role {
-                Role::Constructor { function, .. } => function,
-                Role::FunctionPrototype => Intrinsic::FunctionPrototype,
-                Role::Method | Role::Getter | Role::Setter => continue,
+            let Some(name) = builtin.original() else {
+                continue;
             };
             if self.kind(self.intrinsic(name)?)? != ObjectKind::Builtin(builtin) {
                 return Err(SnapshotError::Invalid);
