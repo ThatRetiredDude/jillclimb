@@ -7,7 +7,6 @@ interpreter_library(
     deps = [
         "//jillclimb/bigint_builtin",
         "//jillclimb/bigint_store",
-        "//jillclimb/buffer_builtin",
         "//jillclimb/buffers",
         "//jillclimb/builtin",
         "//jillclimb/builtin_work",
@@ -34,8 +33,8 @@ interpreter_library(
         "//jillclimb/to_object",
         "//jillclimb/value",
         "//jillclimb/view_access",
-        "//jillclimb/view_builtin",
         "//jillclimb/view_reference",
+        "//jillclimb/view_vm",
         "//jillclimb/vm_dynamic",
         "//jillclimb/vm_forward",
     ],

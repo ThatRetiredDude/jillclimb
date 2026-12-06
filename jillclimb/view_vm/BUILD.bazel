@@ -1,0 +1,31 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "view_vm",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/atomics_builtin",
+        "//jillclimb/bigint_store",
+        "//jillclimb/buffer_builtin",
+        "//jillclimb/buffers",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/uint8_builtin",
+        "//jillclimb/value",
+        "//jillclimb/view_access",
+        "//jillclimb/view_builtin",
+    ],
+)
+
+host_test(
+    name = "dispatch_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

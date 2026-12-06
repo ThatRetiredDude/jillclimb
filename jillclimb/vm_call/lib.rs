@@ -87,6 +87,7 @@ pub enum Resume {
 /// to another activation. Polling them separately bounds dispatch stack use.
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
+    Buffer(view_vm::Resume),
     Promise(promise_builtin::Resume),
     Builtin(builtin::Resume),
     Json(json_builtin::Resume),
@@ -261,38 +262,6 @@ where
             buffers: self.buffers,
             integers: self.integers,
         }
-    }
-
-    async fn buffer(
-        &mut self,
-        budget: &mut Budget,
-        method: Builtin,
-        call: Call<'_>,
-    ) -> Result<BuiltinStep, Fault<H::Error>> {
-        if matches!(
-            method,
-            Builtin::ArrayBuffer(_) | Builtin::SharedArrayBuffer(_)
-        ) {
-            return pin!(buffer_builtin::call(
-                self.host,
-                budget,
-                self.heap,
-                self.buffers,
-                method,
-                call
-            ))
-            .await;
-        }
-        pin!(view_builtin::call(
-            self.host,
-            budget,
-            self.heap,
-            self.buffers,
-            self.integers,
-            method,
-            call
-        ))
-        .await
     }
 
     pub async fn start(
@@ -557,10 +526,13 @@ where
                 bigint_builtin::begin(host, view.budget, self.heap, self.integers, method, call)
             );
         } else if let ObjectKind::Builtin(method) = kind
-            && view_builtin::handles(self.heap, method, call.receiver)?
+            && view_vm::handles(self.heap, method, call)?
         {
-            let done = pin!(self.buffer(view.budget, method, call)).await?;
-            output = Ok(CallStep::Complete(done));
+            invoke!(
+                output,
+                Method::Buffer,
+                view_vm::begin(&mut self.views(view.budget), method, call)
+            );
         } else if let ObjectKind::Builtin(Builtin::Json(method)) = kind {
             builtin::check_call(host, view.budget, self.heap, call)?;
             let context = json_builtin::Context::new(host, self.integers.view()?);
@@ -712,6 +684,11 @@ where
         };
         let mut output = Err(Fault::InvalidState);
         match method {
+            Method::Buffer(next) => invoke!(
+                output,
+                Method::Buffer,
+                view_vm::resume(&mut self.views(view.budget), next, result)
+            ),
             Method::Builtin(next) => {
                 let call = native.call(view.arguments)?;
                 invoke!(
