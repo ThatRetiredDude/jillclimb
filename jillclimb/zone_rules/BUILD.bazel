@@ -1,0 +1,38 @@
+load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+    deps = [
+        "//jillclimb/gregorian",
+        "//jillclimb/time_zone",
+    ],
+)
+
+genrule(
+    name = "tables",
+    srcs = ["//jillclimb/time_zone:zones"],
+    outs = [
+        "changes.bin",
+        "tables.in",
+    ],
+    cmd = "$(location :generate) $(@D)/changes.bin $(locations //jillclimb/time_zone:zones) > $(@D)/tables.in",
+    tools = [":generate"],
+)
+
+interpreter_library(
+    name = "zone_rules",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/time_zone"],
+)
+
+host_test(
+    name = "zone_rules_test",
+    src = "test.rs",
+    deps = [
+        ":zone_rules",
+        "//jillclimb/time_zone",
+    ],
+)
