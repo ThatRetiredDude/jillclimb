@@ -4,11 +4,18 @@ interpreter_library(
     name = "temporal_format",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/temporal",
+        "//jillclimb/utf16",
+    ],
 )
 
 host_test(
     name = "temporal_format_test",
     size = "small",
     src = "test.rs",
-    deps = [":temporal_format"],
+    deps = [
+        ":temporal_format",
+        "//jillclimb/temporal",
+    ],
 )
