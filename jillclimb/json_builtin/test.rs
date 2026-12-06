@@ -19,6 +19,7 @@ use value::{ObjectId, PropertyKey, StringId, Value};
 #[derive(Default)]
 struct TestHost {
     request: Cell<Request>,
+    skip: Cell<usize>,
     cancelled: Cell<bool>,
 }
 
@@ -47,7 +48,13 @@ impl JsonHost for TestHost {
     type JsonBuffer = Vec<JsonRecord>;
 
     async fn json_buffer(&self, count: usize) -> Result<Self::JsonBuffer, Refusal> {
-        let count = match self.request.get() {
+        let mode = if self.skip.get() > 0 {
+            self.skip.set(self.skip.get() - 1);
+            Request::Exact
+        } else {
+            self.request.get()
+        };
+        let count = match mode {
             Request::Exact => count,
             Request::Refuse => return Err(Refusal),
             Request::Short => count - 1,
@@ -166,6 +173,16 @@ impl Fixture {
             .own(&self.host, &mut self.budget, id, PropertyKey::String(key))
             .unwrap()
             .unwrap()
+    }
+
+    fn define(&mut self, id: ObjectId, name: &str, descriptor: Descriptor) {
+        let key = PropertyKey::String(self.source(name));
+        ready(self.heap.reserve(&self.host, &mut self.budget, 1, 0)).unwrap();
+        assert!(
+            self.heap
+                .define(&self.host, &mut self.budget, id, key, descriptor.into())
+                .unwrap()
+        );
     }
 
     fn data(&mut self, id: ObjectId, name: &str) -> Value {
@@ -449,4 +466,266 @@ fn primitive_input_coercion() {
             Ok(BuiltinStep::Error(ErrorKind::Type))
         );
     }
+}
+
+/// Numeric keys come first in ascending order; redefined properties keep
+/// their positions. Nonenumerable and undefined members are omitted.
+#[test]
+fn ordinary_serialization() {
+    let mut test = Fixture::new(&Policy::default());
+    let value =
+        test.parse(r#"{"z":1,"2":false,"1":true,"0x2":"x","1":false,"a":[{},[]],"z":"last"}"#);
+    test.define(object(value), "skip", Descriptor::data(Value::Undefined));
+    let mut hidden = Descriptor::data(Value::Boolean(false));
+    hidden.enumerable = false;
+    test.define(object(value), "hidden", hidden);
+    assert_eq!(
+        stringify(&mut test, &[value]),
+        r#"{"1":false,"2":false,"z":"last","0x2":"x","a":[{},[]]}"#
+            .encode_utf16()
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Array holes use inherited values where present; missing or unrepresentable
+/// entries serialize as null. String keys besides array indices are ignored.
+#[test]
+fn sparse_array_serialization() {
+    let mut test = Fixture::new(&Policy::default());
+    let value = test.parse("[]");
+    let array = object(value);
+    let prototype = test.heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
+    test.define(prototype, "1", Descriptor::data(Value::Boolean(true)));
+    test.define(array, "3", Descriptor::data(Value::Undefined));
+    test.define(array, "ignored", Descriptor::data(value));
+    assert_eq!(
+        stringify(&mut test, &[value]),
+        "[null,true,null,null]".encode_utf16().collect::<Vec<_>>()
+    );
+}
+
+/// The replacer list deduplicates after coercing numbers, preserves supplied
+/// order, and includes selected inherited and nonenumerable values.
+#[test]
+fn replacer_array_is_an_ordered_property_list() {
+    let mut test = Fixture::new(&Policy::default());
+    let value = test.parse(r#"{"b":{"x":1},"1":2,"x":3,"drop":"a"}"#);
+    let list = test.parse(r#"["b","x",1,"1",true,null,"hidden","inherited"]"#);
+    let mut hidden = Descriptor::data(Value::Boolean(true));
+    hidden.enumerable = false;
+    test.define(object(value), "hidden", hidden);
+    let prototype = test.heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    test.define(prototype, "inherited", Descriptor::data(Value::Number(4.0)));
+    assert_eq!(
+        stringify(&mut test, &[value, list]),
+        r#"{"b":{"x":1,"inherited":4},"x":3,"1":2,"hidden":true,"inherited":4}"#
+            .encode_utf16()
+            .collect::<Vec<_>>()
+    );
+    let empty = test.parse("[]");
+    assert_eq!(stringify(&mut test, &[value, empty]), [123, 125]);
+}
+
+/// Numeric indentation truncates; string indentation takes up to ten UTF-16
+/// code units even if that splits a valid surrogate pair.
+#[test]
+fn pretty_printing() {
+    let mut test = Fixture::new(&Policy::default());
+    let value = test.parse(r#"{"s":[null,{}],"empty":[]}"#);
+    assert_eq!(
+        stringify(&mut test, &[value, Value::Undefined, Value::Number(2.9)]),
+        "{\n  \"s\": [\n    null,\n    {}\n  ],\n  \"empty\": []\n}"
+            .encode_utf16()
+            .collect::<Vec<_>>()
+    );
+    let value = test.parse("[1]");
+    let space = Value::String(test.source("123456789𝄞"));
+    let mut expected: Vec<_> = "[\n123456789".encode_utf16().collect();
+    expected.extend([0xd834, 49, 10, 93]);
+    assert_eq!(
+        stringify(&mut test, &[value, Value::Undefined, space]),
+        expected
+    );
+    assert_eq!(
+        stringify(
+            &mut test,
+            &[value, Value::Undefined, Value::Number(f64::INFINITY)]
+        ),
+        "[\n          1\n]".encode_utf16().collect::<Vec<_>>()
+    );
+}
+
+/// A repeated reference outside the active ancestor chain is harmless.
+#[test]
+fn shared_references_and_cycles() {
+    let mut test = Fixture::new(&Policy::default());
+    let root = test.parse("[{}]");
+    let child = test.data(object(root), "0");
+    test.define(object(root), "1", Descriptor::data(child));
+    assert_eq!(
+        stringify(&mut test, &[root]),
+        "[{},{}]".encode_utf16().collect::<Vec<_>>()
+    );
+    test.define(object(child), "parent", Descriptor::data(root));
+    let memory = test.budget.used(Resource::MemoryBytes);
+    assert_eq!(
+        test.invoke(JsonMethod::Stringify, &[root]),
+        Ok(BuiltinStep::Error(ErrorKind::Type))
+    );
+    assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
+    let omit = test.parse("[]");
+    assert_eq!(
+        stringify(&mut test, &[root, omit]),
+        "[{},{}]".encode_utf16().collect::<Vec<_>>()
+    );
+}
+
+/// Interrupting a growth request releases the old and prospective buffers
+/// without changing the graph. A subsequent host-authorized retry succeeds.
+#[test]
+fn scratch_growth_is_fallible() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut test = Fixture::new(&policy);
+        let args = [test.parse("[0,[1],2]")];
+        let memory = test.budget.used(Resource::MemoryBytes);
+        for (mode, error) in [
+            (Request::Refuse, Fault::Host(Refusal)),
+            (Request::Short, Fault::Capacity),
+            (Request::Long, Fault::Capacity),
+        ] {
+            test.host.skip.set(2);
+            test.host.request.set(mode);
+            assert_eq!(test.invoke(JsonMethod::Stringify, &args), Err(error));
+            assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
+            assert_eq!(test.budget.used(Resource::HostOperations), 0);
+        }
+        test.host.skip.set(2);
+        test.host.request.set(Request::Suspend);
+        {
+            let future = call(
+                &test.host,
+                &mut test.budget,
+                &mut test.heap,
+                JsonMethod::Stringify,
+                arguments(&args),
+            );
+            assert!(
+                pin!(future)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
+        test.host.request.set(Request::Exact);
+        assert_eq!(
+            stringify(&mut test, &args),
+            "[0,[1],2]".encode_utf16().collect::<Vec<_>>()
+        );
+    }
+}
+
+/// The native stack stays independent of the number of nested arrays in
+/// both directions, including materialization and serialization.
+#[test]
+fn deep_round_trip_on_small_native_stack() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let mut test = Fixture::new(&Policy::default());
+            let mut text = "[".repeat(2048);
+            text.push('1');
+            text.push_str(&"]".repeat(2048));
+            let root = test.parse(&text);
+            assert_eq!(
+                stringify(&mut test, &[root]),
+                text.encode_utf16().collect::<Vec<_>>()
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Interrupted sparse reads must not leave temporary index names behind.
+#[test]
+fn interrupted_sparse_walk() {
+    let mut test = Fixture::new(&Policy::default());
+    let root = test.parse("[]");
+    test.define(object(root), "20", Descriptor::data(Value::Null));
+    assert!(
+        test.heap
+            .find_index(&test.host, &mut test.budget, 10)
+            .unwrap()
+            .is_none()
+    );
+    test.host.skip.set(5);
+    test.host.request.set(Request::Refuse);
+    assert_eq!(
+        test.invoke(JsonMethod::Stringify, &[root]),
+        Err(Fault::Host(Refusal))
+    );
+    assert!(
+        test.heap
+            .find_index(&test.host, &mut test.budget, 10)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A numeric property list must not publish a name before a refused
+/// serialization request, even if no object could use that name.
+#[test]
+fn interrupted_numeric_replacer() {
+    let mut test = Fixture::new(&Policy::permissive());
+    let list = test.parse("[99]");
+    assert!(
+        test.heap
+            .find_index(&test.host, &mut test.budget, 99)
+            .unwrap()
+            .is_none()
+    );
+    test.host.request.set(Request::Refuse);
+    assert_eq!(
+        test.invoke(JsonMethod::Stringify, &[Value::Null, list]),
+        Err(Fault::Host(Refusal))
+    );
+    assert!(
+        test.heap
+            .find_index(&test.host, &mut test.budget, 99)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A numeric replacer reads inherited virtual string indices without
+/// publishing their temporary names in the realm.
+#[test]
+fn inherited_virtual_index() {
+    let mut test = Fixture::new(&Policy::default());
+    let list = test.parse("[12,12]");
+    let text = test.source("abcdefghijklM");
+    ready(test.heap.reserve(&test.host, &mut test.budget, 2, 0)).unwrap();
+    let parent = test
+        .heap
+        .create_object(&test.host, &mut test.budget, ObjectKind::String(text), None)
+        .unwrap();
+    let child = test
+        .heap
+        .create_object(
+            &test.host,
+            &mut test.budget,
+            ObjectKind::Ordinary,
+            Some(parent),
+        )
+        .unwrap();
+    assert_eq!(
+        stringify(&mut test, &[Value::Object(child), list]),
+        r#"{"12":"M"}"#.encode_utf16().collect::<Vec<_>>()
+    );
+    assert!(
+        test.heap
+            .find_index(&test.host, &mut test.budget, 12)
+            .unwrap()
+            .is_none()
+    );
 }

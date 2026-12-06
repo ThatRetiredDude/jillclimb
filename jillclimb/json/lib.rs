@@ -8,6 +8,11 @@ use core::error::Error;
 use core::fmt;
 use core::ops::Range;
 
+/// An initialized parse record may share its slot type with other JSON work.
+pub trait Slot<T>: From<Record<T>> {
+    fn parsed_mut(&mut self) -> Option<&mut Record<T>>;
+}
+
 /// One value in source order, including overwritten duplicate properties.
 /// `T` reserves space beside the parse record for the corresponding guest value.
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,6 +37,12 @@ impl<T> Record<T> {
     /// and for the source property of a reviver's context.
     pub const fn span(&self) -> Range<usize> {
         self.start..self.end
+    }
+}
+
+impl<T> Slot<T> for Record<T> {
+    fn parsed_mut(&mut self) -> Option<&mut Self> {
+        Some(self)
     }
 }
 
@@ -143,7 +154,7 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
         }
     }
 
-    fn parse<T>(&mut self, records: &mut [Record<T>]) -> Result<usize, ParseError<E>>
+    fn parse<T>(&mut self, records: &mut [impl Slot<T>]) -> Result<usize, ParseError<E>>
     where
         T: Default,
     {
@@ -152,7 +163,10 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
         loop {
             self.space()?;
             let member = if let Some(index) = parent {
-                let container = records.get_mut(index).ok_or(ParseError::Capacity)?;
+                let container = records
+                    .get_mut(index)
+                    .and_then(Slot::parsed_mut)
+                    .ok_or(ParseError::Capacity)?;
                 let close = if container.kind == Kind::Object {
                     b'}'
                 } else {
@@ -200,7 +214,8 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
                 start,
                 end: self.at,
                 value: T::default(),
-            };
+            }
+            .into();
             count = count.checked_add(1).ok_or(ParseError::Overflow)?;
         }
     }
@@ -401,7 +416,7 @@ pub fn measure<E>(
 /// is charged once in each pass, including string decoding.
 pub fn parse<T, E>(
     source: &[u16],
-    records: &mut [Record<T>],
+    records: &mut [impl Slot<T>],
     charge: impl FnMut() -> Result<(), E>,
 ) -> Result<usize, ParseError<E>>
 where

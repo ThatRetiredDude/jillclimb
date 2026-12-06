@@ -4,27 +4,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::future::Future;
-
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, JsonMethod};
-use json::{Kind, Member, ParseError, Record, Text};
+use json::{Kind, Member, ParseError, Slot, Text};
 use policy::{Budget, Fault, Resource};
 use property::Descriptor;
 use value::{PropertyKey, StringId, Value};
 
-/// Storage for JSON parse records, live only for the duration of the call.
-pub trait JsonHost: HeapHost {
-    type JsonBuffer: AsRef<[JsonRecord]> + AsMut<[JsonRecord]>;
-
-    fn json_buffer(
-        &self,
-        count: usize,
-    ) -> impl Future<Output = Result<Self::JsonBuffer, Self::Error>>;
-}
-
-pub type JsonRecord = Record<Value>;
+pub use json_stringify::{JsonHost, JsonRecord};
 
 /// Reserve the upper bound before beginning the batch. Interned strings and
 /// duplicate property names may share already existing slots.
@@ -50,7 +38,8 @@ impl Layout {
         H: HeapHost,
     {
         let mut layout = Self::default();
-        for record in records {
+        for slot in records {
+            let record = slot.parsed().ok_or(Fault::InvalidState)?;
             budget.charge(host, Resource::Fuel, 1)?;
             match record.kind() {
                 Kind::Array(_) | Kind::Object => layout.add(1, 0)?,
@@ -165,7 +154,10 @@ where
 {
     for position in 0..records.len() {
         budget.charge(host, Resource::Fuel, 1)?;
-        let record = records.get_mut(position).ok_or(Fault::InvalidState)?;
+        let record = records
+            .get_mut(position)
+            .and_then(Slot::parsed_mut)
+            .ok_or(Fault::InvalidState)?;
         let value = match record.kind() {
             Kind::Null => Value::Null,
             Kind::Boolean(boolean) => Value::Boolean(boolean),
@@ -204,7 +196,12 @@ where
             Member::Property { parent, key } => (parent, decode(host, budget, heap, source, key)?),
             Member::Element { parent, index } => (parent, heap.intern_index(host, budget, index)?),
         };
-        let Value::Object(object) = records.get(parent).ok_or(Fault::InvalidState)?.value else {
+        let Value::Object(object) = records
+            .get(parent)
+            .and_then(JsonRecord::parsed)
+            .ok_or(Fault::InvalidState)?
+            .value
+        else {
             return Err(Fault::InvalidState);
         };
         // Even "__proto__" denotes an own data property. Redefinition keeps
@@ -219,7 +216,11 @@ where
             return Err(Fault::InvalidState);
         }
     }
-    Ok(records.first().ok_or(Fault::InvalidState)?.value)
+    Ok(records
+        .first()
+        .and_then(JsonRecord::parsed)
+        .ok_or(Fault::InvalidState)?
+        .value)
 }
 
 fn decode<H>(
