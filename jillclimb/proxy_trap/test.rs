@@ -2,6 +2,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use binary::ElementType;
+use buffers::Buffers;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
@@ -9,9 +11,10 @@ use intrinsic::{Intrinsic, ReflectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use proxy_trap::{
-    Method, descriptor, lookup, method, read_key, read_key_v, read_named, read_named_as,
-    read_named_v, reflect,
+    Method, descriptor, has_key, has_named, lookup, method, read_key, read_key_v, read_named,
+    read_named_as, read_named_v, reflect,
 };
+use typed_array::{Buffer, TypedArray};
 use value::{BigIntId, PropertyKey, Value};
 
 /// Own properties precede exotic ancestors. An inherited getter or
@@ -447,4 +450,90 @@ fn temporary_wrapper() {
     assert_eq!(receiver, text);
     assert_eq!(heap.string(id).unwrap(), name);
     assert_eq!(heap.slot_count().unwrap(), count + 1);
+}
+
+/// Presence ignores getters and preserves symbol identity. Integer indices
+/// stop at the typed array, even when a proxy follows it on the chain.
+#[test]
+fn inherited_presence() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 8, 16)).unwrap();
+    let proxy = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: None,
+            },
+            None,
+        )
+        .unwrap();
+    let shape = Buffer::new(1, None).unwrap();
+    let mut buffers = Buffers::new();
+    let id = ready(buffers.prepare(&Local, &mut budget, shape))
+        .unwrap()
+        .commit()
+        .unwrap();
+    let buffer = heap
+        .create_object(&Local, &mut budget, ObjectKind::ArrayBuffer(id), None)
+        .unwrap();
+    let view = TypedArray::new(ElementType::Uint8, shape, 0, None).unwrap();
+    let kind = ObjectKind::TypedArray { buffer, view };
+    let array = heap
+        .create_object(&Local, &mut budget, kind, Some(proxy))
+        .unwrap();
+    let child = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(array))
+        .unwrap();
+    let has = heap.intrinsic(Intrinsic::ReflectHas).unwrap();
+    let count = heap.slot_count().unwrap();
+    for name in ["-0", "-1", "NaN", "Infinity", "0.25"] {
+        let units: Vec<_> = name.encode_utf16().collect();
+        assert!(matches!(
+            ready(has_named(&Local, &mut budget, &mut heap, child, &units)).unwrap(),
+            CallStep::Complete(BuiltinStep::Return(Value::Boolean(false)))
+        ));
+    }
+    assert_eq!(heap.slot_count().unwrap(), count);
+    for (name, expected) in [("0", array), ("01", proxy)] {
+        let units: Vec<_> = name.encode_utf16().collect();
+        let step = ready(has_named(&Local, &mut budget, &mut heap, child, &units)).unwrap();
+        let CallStep::Call {
+            callee,
+            args: Arguments::Two([owner, Value::String(key)]),
+            ..
+        } = step
+        else {
+            panic!("expected protected presence check")
+        };
+        assert_eq!(callee, has);
+        assert_eq!(owner, Value::Object(expected));
+        assert_eq!(heap.string(key).unwrap(), units);
+    }
+    let symbol = heap.well_known(WellKnownSymbol::ToPrimitive).unwrap();
+    let key = PropertyKey::Symbol(symbol);
+    let step = has_key(&Local, &mut budget, &heap, child, key).unwrap();
+    let CallStep::Call { callee, args, .. } = step else {
+        panic!("missing protected Has")
+    };
+    assert_eq!(callee, has);
+    assert_eq!(args.as_ref(), [Value::Object(proxy), Value::Symbol(symbol)]);
+    let desc = Descriptor {
+        kind: Kind::Accessor {
+            get: Some(callee),
+            set: None,
+        },
+        enumerable: false,
+        configurable: true,
+    };
+    assert!(
+        heap.define(&Local, &mut budget, array, key, desc.into())
+            .unwrap()
+    );
+    assert!(matches!(
+        has_key(&Local, &mut budget, &heap, child, key).unwrap(),
+        CallStep::Complete(BuiltinStep::Return(Value::Boolean(true)))
+    ));
 }

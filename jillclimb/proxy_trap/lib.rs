@@ -10,6 +10,7 @@ use heap::{Heap, HeapHost, ObjectKind, ProxySlots};
 use intrinsic::{Builtin, ReflectMethod};
 use policy::{Budget, Fault};
 use property::{Descriptor, Kind};
+use typed_index::Index;
 use value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: CallStep<()> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -25,6 +26,7 @@ pub enum Method {
 enum Read {
     Ordinary(CallStep<()>),
     Get(ObjectId, Value),
+    Has(ObjectId),
 }
 
 impl Read {
@@ -47,6 +49,19 @@ impl Read {
         })
     }
 
+    const fn presence(selection: Selection) -> Self {
+        let found = match selection {
+            Selection::Absent | Selection::Indexed(_, Index::Invalid) => false,
+            Selection::Own(_) => true,
+            Selection::Proxy(owner) | Selection::Indexed(owner, Index::At(_)) => {
+                return Self::Has(owner);
+            }
+        };
+        Self::Ordinary(CallStep::Complete(BuiltinStep::Return(Value::Boolean(
+            found,
+        ))))
+    }
+
     fn key<H>(self, heap: &Heap<H>, key: PropertyKey) -> Result<CallStep<()>, Fault<H::Error>>
     where
         H: HeapHost,
@@ -61,6 +76,12 @@ impl Read {
                 heap,
                 ReflectMethod::Get,
                 Arguments::Three([Value::Object(owner), name, receiver]),
+                (),
+            ),
+            Self::Has(owner) => reflect(
+                heap,
+                ReflectMethod::Has,
+                Arguments::Two([Value::Object(owner), name]),
                 (),
             ),
         }
@@ -201,6 +222,38 @@ where
         return Ok(TYPE_ERROR);
     };
     pin!(Read::selected(selection, receiver).named(host, budget, heap, units)).await
+}
+
+/// Test presence without invoking getters. An indexed hit needs a fresh
+/// buffer witness. The VM obtains it through the original `Reflect.has`.
+pub fn has_key<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    key: PropertyKey,
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let selection = access::select(host, budget, heap, target, key)?;
+    Read::presence(selection).key(heap, key)
+}
+
+/// Test presence by UTF-16 spelling. Ordinary hits, misses and invalid
+/// integer indices require no key storage and never consult a getter.
+pub async fn has_named<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    target: ObjectId,
+    units: &[u16],
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let selection = access::select_named(host, budget, heap, target, units)?;
+    pin!(Read::presence(selection).named(host, budget, heap, units)).await
 }
 
 pub fn method<H>(heap: &Heap<H>, value: Value) -> Result<Method, Fault<H::Error>>

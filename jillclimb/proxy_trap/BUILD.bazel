@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/typed_index",
         "//jillclimb/value",
     ],
 )
@@ -21,7 +22,9 @@ host_test(
     src = "test.rs",
     deps = [
         ":proxy_trap",
+        "//jillclimb/binary",
         "//jillclimb/bootstrap",
+        "//jillclimb/buffers",
         "//jillclimb/call",
         "//jillclimb/descriptor_value",
         "//jillclimb/heap",
@@ -29,6 +32,7 @@ host_test(
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/typed_array",
         "//jillclimb/value",
     ],
 )
