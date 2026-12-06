@@ -112,7 +112,7 @@ where
     };
     pin!(
         tables.reserve_with_object(host, budget, entries, async |meter| {
-            heap.reserve(host, meter, slots, units).await
+            pin!(heap.reserve(host, meter, slots, units)).await
         })
     )
     .await?;

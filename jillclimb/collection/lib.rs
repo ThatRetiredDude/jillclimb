@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use core::num::NonZeroU32;
+use core::pin::pin;
 
 use heap_storage::Storage;
 use policy::{Budget, Fault, Host, Resource};
@@ -43,8 +44,7 @@ impl<H: CollectionHost> Collections<H> {
         budget: &mut Budget,
         additional: usize,
     ) -> Result<(), Fault<H::Error>> {
-        self.reserve_with_object(host, budget, additional, async |_| Ok(()))
-            .await
+        pin!(self.reserve_with_object(host, budget, additional, async |_| Ok(()))).await
     }
 
     /// Keep replacement collection storage provisional until the owning
@@ -61,7 +61,7 @@ impl<H: CollectionHost> Collections<H> {
         let needed = self.used.checked_add(additional).ok_or(Fault::Overflow)?;
         let old = self.buffer.capacity();
         if needed <= old {
-            reserve_object(budget).await?;
+            pin!(reserve_object(budget)).await?;
             return budget.check(host);
         }
         let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
@@ -69,9 +69,8 @@ impl<H: CollectionHost> Collections<H> {
         let old_bytes = old
             .checked_mul(size_of::<CollectionSlot>())
             .ok_or(Fault::Overflow)?;
-        let (buffer, mut guard) = budget
-            .storage(host, count, || host.collection_buffer(count))
-            .await?;
+        let (buffer, mut guard) =
+            pin!(budget.storage(host, count, || host.collection_buffer(count))).await?;
         let mut slots = Storage::accepted(buffer, count);
         let source = self
             .buffer
@@ -80,7 +79,7 @@ impl<H: CollectionHost> Collections<H> {
             .ok_or(Fault::Capacity)?;
         heap_storage::copy(host, &mut guard, source, slots.write()?)?;
         guard.check(host)?;
-        reserve_object(&mut guard).await?;
+        pin!(reserve_object(&mut guard)).await?;
         guard.check(host)?;
         // Retiring the old host buffer can itself trigger cancellation.
         // Both buffers stay charged through its drop.
@@ -225,7 +224,7 @@ impl<H: CollectionHost> Collections<H> {
             return Err(Fault::InvalidState);
         }
         if found.value().is_none() {
-            self.reserve(host, budget, 1).await?;
+            pin!(self.reserve(host, budget, 1)).await?;
         }
         self.put(host, budget, id, &found, key, value)
     }
@@ -395,9 +394,8 @@ impl<H: CollectionHost> Collections<H> {
         if capacity == 0 {
             return Ok(Self::new());
         }
-        let (slots, mut guard) = budget
-            .storage(host, capacity, || host.collection_buffer(capacity))
-            .await?;
+        let (slots, mut guard) =
+            pin!(budget.storage(host, capacity, || host.collection_buffer(capacity))).await?;
         let mut result = Self {
             buffer: Storage::accepted(slots, capacity),
             used: 0,
