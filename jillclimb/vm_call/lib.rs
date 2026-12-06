@@ -91,6 +91,7 @@ pub enum Method {
     Temporal(temporal_builtin::Resume),
     Buffer(view_vm::Resume),
     Promise(promise_builtin::Resume),
+    ProxyCall(proxy_call::Resume),
     Builtin(builtin::Resume),
     Json(json_builtin::Resume),
     Numeric(numeric_call::Resume),
@@ -512,6 +513,34 @@ where
         if let ObjectKind::Await { .. } = kind {
             return Self::resume_await(stack, target.callee);
         }
+        // Proxy creation and revocation never invoke guest code.
+        if matches!(kind, ObjectKind::ProxyRevoker(_)) {
+            self.heap
+                .revoke_proxy(host, stack.budget(), target.callee)?;
+            return advance(
+                host,
+                stack,
+                CallStep::Complete(BuiltinStep::Return(Value::Undefined)),
+            );
+        }
+        if let ObjectKind::Builtin(Builtin::Proxy(method)) = kind {
+            let view = stack.top()?;
+            let call = Call {
+                receiver: target.receiver,
+                new_target: target.new_target,
+                args: view.arguments,
+            };
+            let done = pin!(proxy_builtin::create(
+                host,
+                view.budget,
+                self.heap,
+                self.programs,
+                method,
+                call
+            ))
+            .await?;
+            return advance(host, stack, CallStep::Complete(done));
+        }
         pin!(self.dispatch(stack, kind, target)).await
     }
 
@@ -577,6 +606,12 @@ where
             ))
             .await?;
             output = Ok(CallStep::Complete(done));
+        } else if let ObjectKind::Proxy { slots, .. } = kind {
+            invoke!(
+                output,
+                Method::ProxyCall,
+                proxy_call::begin(host, view.budget, self.heap, slots, call)
+            );
         } else if let ObjectKind::HostFunction(service) | ObjectKind::HtmlDda(service) = kind {
             let response = pin!(extension::invoke(
                 host,
@@ -902,6 +937,14 @@ where
                         call,
                         result
                     )
+                );
+            }
+            Method::ProxyCall(next) => {
+                let call = native.call(view.arguments)?;
+                invoke!(
+                    output,
+                    Method::ProxyCall,
+                    proxy_call::resume(host, view.budget, self.heap, next, call, result)
                 );
             }
         }

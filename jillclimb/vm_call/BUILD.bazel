@@ -29,6 +29,8 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/programs",
         "//jillclimb/promise_builtin",
+        "//jillclimb/proxy_builtin",
+        "//jillclimb/proxy_call",
         "//jillclimb/temporal_builtin",
         "//jillclimb/to_object",
         "//jillclimb/value",
