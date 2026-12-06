@@ -25,6 +25,7 @@ enum Next {
     Write(access_vm::Resume),
     Wrap(iterator_wrap::Resume),
     Visit(iterator_visit::Resume),
+    Lazy(iterator_lazy::Resume),
 }
 
 pub async fn begin<H>(
@@ -83,6 +84,19 @@ where
     }
     if matches!(
         method,
+        IteratorMethod::Map
+            | IteratorMethod::Filter
+            | IteratorMethod::FlatMap
+            | IteratorMethod::Take
+            | IteratorMethod::Drop
+            | IteratorMethod::HelperNext
+            | IteratorMethod::HelperReturn
+    ) {
+        let step = pin!(iterator_lazy::begin(host, budget, heap, method, call)).await?;
+        return Ok(step.map_resume(|r| Resume(Next::Lazy(r))));
+    }
+    if matches!(
+        method,
         IteratorMethod::SetConstructor | IteratorMethod::SetToStringTag
     ) {
         return pin!(set(host, budget, heap, method, call)).await;
@@ -92,7 +106,7 @@ where
     } else if method == IteratorMethod::GetToStringTag {
         Value::String(pin!(coerce::ascii_string(host, budget, heap, b"Iterator")).await?)
     } else {
-        // TODO(anp) Dispatch lazy helpers when their slots land.
+        // TODO(anp) Dispatch buffered helpers when their storage lands.
         return Err(Fault::Unsupported);
     };
     Ok(Step::Complete(BuiltinStep::Return(value)))
@@ -110,6 +124,10 @@ where
 {
     budget.charge(host, Resource::Fuel, 1)?;
     match next.0 {
+        Next::Lazy(next) => {
+            let step = pin!(next.resume(host, budget, heap, result)).await?;
+            Ok(step.map_resume(|r| Resume(Next::Lazy(r))))
+        }
         Next::Visit(next) => {
             let step = next.resume(host, budget, heap, result)?;
             Ok(step.map_resume(|r| Resume(Next::Visit(r))))

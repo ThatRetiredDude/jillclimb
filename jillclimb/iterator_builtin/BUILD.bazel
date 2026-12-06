@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/iterator_lazy",
         "//jillclimb/iterator_visit",
         "//jillclimb/iterator_wrap",
         "//jillclimb/policy",
