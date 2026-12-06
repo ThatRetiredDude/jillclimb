@@ -7,6 +7,7 @@ use core::future::Future;
 use core::num::NonZeroU32;
 
 use policy::{Budget, Fault, Host, Resource};
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, StringId, Value};
 
 /// Buffers must be exclusive and both views must expose the same storage.
@@ -203,19 +204,23 @@ impl<H: EnvironmentHost> Environments<H> {
         id: EnvironmentId,
         name: StringId,
     ) -> Result<Option<BindingId>, Fault<H::Error>> {
-        self.find(host, budget, self.scope(id)?.head, name)
+        self.find(self.scope(id)?.head, name, || {
+            budget.charge(host, Resource::Fuel, 1)
+        })
     }
 
-    fn find(
+    fn find<E>(
         &self,
-        host: &H,
-        budget: &mut Budget,
         mut next: Option<BindingId>,
         name: StringId,
-    ) -> Result<Option<BindingId>, Fault<H::Error>> {
-        budget.charge(host, Resource::Fuel, 1)?;
+        mut work: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<BindingId>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
+        work()?;
         while let Some(index) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
+            work()?;
             let binding = self.binding(index)?;
             if binding.name == name {
                 return Ok(Some(index));
@@ -373,6 +378,151 @@ impl<H: EnvironmentHost> Environments<H> {
     }
 }
 
+impl<H: EnvironmentHost> Environments<H> {
+    /// Keep stable scope and binding IDs, but derive declaration list links
+    /// from their owners on import.
+    pub fn write_snapshot<W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        W: Writer,
+    {
+        out.u32(u32::try_from(self.capacity).map_err(|_| Fault::Overflow)?)?;
+        out.u32(u32::try_from(self.len).map_err(|_| Fault::Overflow)?)?;
+        let slots: &[EnvironmentSlot] = self.slots.as_ref().map_or(&[], AsRef::as_ref);
+        for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
+            match slot.0 {
+                Record::Vacant => return Err(Fault::InvalidState.into()),
+                Record::Scope(scope) => {
+                    out.u8(0)?;
+                    out.u32(scope.outer.ok_or(Fault::InvalidState)?.index())?;
+                    out.flag(scope.this.is_some())?;
+                    if let Some(binding) = scope.this {
+                        out.value(binding.this)?;
+                        out.flag(binding.new_target.is_some())?;
+                        if let Some(target) = binding.new_target {
+                            out.u32(target.index())?;
+                        }
+                    }
+                }
+                Record::Binding(binding) => {
+                    out.u8(match binding.kind {
+                        BindingKind::Mutable => 1,
+                        BindingKind::Immutable => 2,
+                        BindingKind::FunctionName => 3,
+                        BindingKind::Import(_) => 4,
+                    })?;
+                    out.u32(binding.owner.index())?;
+                    out.u32(binding.name.index())?;
+                    if let BindingKind::Import(id) = binding.kind {
+                        out.u32(id.index())?;
+                    }
+                    out.flag(binding.value.is_some())?;
+                    if let Some(v) = binding.value {
+                        out.value(v)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore in creation order. Only previously verified scopes and
+    /// direct binding cells can be referenced by a later row.
+    pub async fn read_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        valid_value: impl Fn(Value) -> bool,
+        is_constructor: impl Fn(ObjectId) -> bool,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let capacity = usize::try_from(input.u32()?).map_err(|_| SnapshotError::Invalid)?;
+        let len = usize::try_from(input.u32()?).map_err(|_| SnapshotError::Invalid)?;
+        if len > capacity {
+            return Err(SnapshotError::Invalid);
+        }
+        input.require_remaining(len.checked_mul(6).ok_or(SnapshotError::Invalid)?)?;
+        let bytes = capacity
+            .checked_mul(size_of::<EnvironmentSlot>())
+            .ok_or(SnapshotError::Invalid)?;
+        input.require_memory(budget, bytes)?;
+        let mut env = Self::new();
+        if capacity == 0 {
+            return Ok(env);
+        }
+        let (slots, mut guard) = budget
+            .storage(host, capacity, || host.environment_buffer(capacity))
+            .await?;
+        env.slots = Some(slots);
+        env.capacity = capacity;
+        for _ in 0..len {
+            let tag = input.u8()?;
+            let parent = env
+                .environment(input.u32()?)
+                .map_err(|_| SnapshotError::Invalid)?;
+            if tag == 0 {
+                let binding = if input.flag()? {
+                    let this = input.value()?;
+                    if !valid_value(this) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    let new_target = if input.flag()? {
+                        let target = ObjectId::new(input.u32()?);
+                        if !valid_value(Value::Object(target)) || !is_constructor(target) {
+                            return Err(SnapshotError::Invalid);
+                        }
+                        Some(target)
+                    } else {
+                        None
+                    };
+                    Some(FunctionBinding { this, new_target })
+                } else {
+                    None
+                };
+                env.push_scope(parent, binding)?;
+                continue;
+            }
+            let name = StringId::new(input.u32()?);
+            if !valid_value(Value::String(name)) {
+                return Err(SnapshotError::Invalid);
+            }
+            let kind = match tag {
+                1 => BindingKind::Mutable,
+                2 => BindingKind::Immutable,
+                3 => BindingKind::FunctionName,
+                4 => BindingKind::Import(BindingId(
+                    NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
+                )),
+                _ => return Err(SnapshotError::Invalid),
+            };
+            let value = if input.flag()? {
+                let v = input.value()?;
+                if !valid_value(v) {
+                    return Err(SnapshotError::Invalid);
+                }
+                Some(v)
+            } else {
+                None
+            };
+            let mut batch = env.declarations(parent)?;
+            match batch.create_with(name, kind, value, || input.work(1)) {
+                Ok(None) | Err(SnapshotError::Fault(Fault::InvalidState)) => {
+                    return Err(SnapshotError::Invalid);
+                }
+                Err(e) => return Err(e),
+                Ok(Some(_)) => batch.commit()?,
+            }
+        }
+        guard.check(host)?;
+        guard.keep();
+        Ok(env)
+    }
+}
+
 impl<H: EnvironmentHost> Default for Environments<H> {
     fn default() -> Self {
         Self::new()
@@ -395,7 +545,10 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         budget: &mut Budget,
         name: StringId,
     ) -> Result<bool, Fault<H::Error>> {
-        Ok(self.env.find(host, budget, self.head, name)?.is_some())
+        Ok(self
+            .env
+            .find(self.head, name, || budget.charge(host, Resource::Fuel, 1))?
+            .is_some())
     }
 
     /// Return None on a duplicate. A staged ID may only be retained once
@@ -408,15 +561,28 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         kind: BindingKind,
         value: Option<Value>,
     ) -> Result<Option<BindingId>, Fault<H::Error>> {
-        if self.contains(host, budget, name)? {
+        self.create_with(name, kind, value, || budget.charge(host, Resource::Fuel, 1))
+    }
+
+    fn create_with<E>(
+        &mut self,
+        name: StringId,
+        kind: BindingKind,
+        value: Option<Value>,
+        work: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<BindingId>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
+        if self.env.find(self.head, name, work)?.is_some() {
             return Ok(None);
         }
         if let BindingKind::Import(target) = kind
             && (value.is_some() || matches!(self.env.binding(target)?.kind, BindingKind::Import(_)))
         {
-            return Err(Fault::InvalidState);
+            return Err(Fault::InvalidState.into());
         }
-        self.append(name, kind, value).map(Some)
+        Ok(Some(self.append(name, kind, value)?))
     }
 
     fn append(
@@ -426,6 +592,7 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         value: Option<Value>,
     ) -> Result<BindingId, Fault<H::Error>> {
         let (index, len) = self.env.stage(Record::Binding(Binding {
+            owner: self.scope,
             previous: self.head,
             name,
             kind,
@@ -522,6 +689,7 @@ struct Scope {
 
 #[derive(Clone, Copy)]
 struct Binding {
+    owner: EnvironmentId,
     previous: Option<BindingId>,
     name: StringId,
     kind: BindingKind,

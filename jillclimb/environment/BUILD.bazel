@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/policy",
+        "//jillclimb/snapshot",
         "//jillclimb/value",
     ],
 )
@@ -16,6 +17,7 @@ host_test(
     deps = [
         ":environment",
         "//jillclimb/policy",
+        "//jillclimb/snapshot",
         "//jillclimb/value",
     ],
 )

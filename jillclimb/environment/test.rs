@@ -2,6 +2,8 @@
 #![cfg(test)]
 
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, pending};
 use std::pin::pin;
@@ -11,7 +13,8 @@ use environment::{
     Assignment, BindingKind, EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use value::{StringId, Value};
+use snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
+use value::{ObjectId, StringId, Value};
 
 const GLOBAL: EnvironmentId = EnvironmentId::GLOBAL;
 const X: StringId = StringId::new(0);
@@ -60,6 +63,177 @@ enum Response {
     Long,
     Refused,
     Pending,
+}
+
+#[derive(Default, Clone)]
+struct Tape(VecDeque<Atom>);
+
+impl Writer for Tape {
+    type Error = Infallible;
+
+    fn write(&mut self, atom: Atom) -> Result<(), Infallible> {
+        self.0.push_back(atom);
+        Ok(())
+    }
+}
+
+impl Reader for Tape {
+    type Error = Infallible;
+
+    fn read(&mut self) -> Result<Option<Atom>, Infallible> {
+        Ok(self.0.pop_front())
+    }
+}
+
+/// A restored closure reads the same live import and inherited function
+/// receiver. The original and restored cells are independently mutable.
+#[test]
+fn restore_capture_and_alias() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 8)).unwrap();
+    let cell = env
+        .create(&host, &mut budget, GLOBAL, X, BindingKind::Mutable)
+        .unwrap();
+    let target = ObjectId::new(7);
+    let outer = env
+        .nest_function(GLOBAL, Value::Number(-0.0), Some(target))
+        .unwrap();
+    let alias = env
+        .create(&host, &mut budget, outer, Y, BindingKind::Import(cell))
+        .unwrap();
+    let child = env.nest(outer).unwrap();
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    env.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+
+    for (accept_values, accept_ctor) in [(false, true), (true, false)] {
+        let mut data = tape.clone();
+        let (mut input, mut restored) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let result = done(Environments::read_snapshot(
+            &host,
+            &mut restored,
+            &mut input,
+            |_| accept_values,
+            |_| accept_ctor,
+        ));
+        assert!(matches!(result, Err(SnapshotError::Invalid)));
+        assert_eq!(restored.used(Resource::MemoryBytes), 0);
+    }
+    let (mut input, mut restored) =
+        Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+    let mut copy = done(Environments::read_snapshot(
+        &host,
+        &mut restored,
+        &mut input,
+        |_| true,
+        |id| id == target,
+    ))
+    .unwrap();
+    input.finish().unwrap();
+    for &resource in Resource::ALL {
+        assert_eq!(restored.used(resource), budget.used(resource));
+    }
+    assert_eq!(
+        copy.resolve(&host, &mut restored, child, Y).unwrap(),
+        Some(alias)
+    );
+    assert_eq!(copy.get(alias).unwrap(), None);
+    copy.initialize(cell, Value::Number(8.0)).unwrap();
+    assert_eq!(copy.get(alias).unwrap(), Some(Value::Number(8.0)));
+    assert_eq!(env.get(cell).unwrap(), None);
+    let bound = copy.this(&host, &mut restored, child).unwrap().unwrap();
+    assert_eq!(bound.new_target, Some(target));
+    assert!(bound.this.same_value(Value::Number(-0.0)));
+}
+
+/// Malformed binding owners and targets fail before publication. Refusal,
+/// cancellation and abandoned allocations release all live gauges.
+#[test]
+fn restore_rejects_malformed_and_releases_partial_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut env = Environments::new();
+        let mut budget = Budget::new(&policy);
+        done(env.reserve(&host, &mut budget, 2)).unwrap();
+        let cell = env
+            .create(&host, &mut budget, GLOBAL, X, BindingKind::Mutable)
+            .unwrap();
+        env.create(&host, &mut budget, GLOBAL, Y, BindingKind::Import(cell))
+            .unwrap();
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        // capacity, first owner, alias owner, duplicate name, zero / self target
+        for (pos, n) in [(1, u32::MAX), (4, 1), (8, 1), (9, 0), (10, 0), (10, 2)] {
+            let mut data = tape.clone();
+            data.0[pos] = Atom::U32(n);
+            let (mut input, mut staged) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            let result = done(Environments::read_snapshot(
+                &host,
+                &mut staged,
+                &mut input,
+                |_| true,
+                |_| false,
+            ));
+            assert!(matches!(result, Err(SnapshotError::Invalid)));
+            assert_eq!(staged.used(Resource::MemoryBytes), 0);
+        }
+        for (response, cancel) in [
+            (Response::Short, false),
+            (Response::Long, false),
+            (Response::Refused, false),
+            (Response::Pending, false),
+            (Response::Pending, true),
+        ] {
+            let mut data = tape.clone();
+            let (mut input, mut staged) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            host.response.set(response);
+            {
+                let mut task = pin!(Environments::read_snapshot(
+                    &host,
+                    &mut staged,
+                    &mut input,
+                    |_| true,
+                    |_| false
+                ));
+                let mut cx = Context::from_waker(Waker::noop());
+                let result = task.as_mut().poll(&mut cx);
+                match response {
+                    Response::Short | Response::Long => assert!(matches!(
+                        result,
+                        Poll::Ready(Err(SnapshotError::Fault(Fault::Capacity)))
+                    )),
+                    Response::Refused => assert!(matches!(
+                        result,
+                        Poll::Ready(Err(SnapshotError::Fault(Fault::Host(_))))
+                    )),
+                    Response::Pending => {
+                        assert!(result.is_pending());
+                        if cancel {
+                            host.cancelled.set(true);
+                            assert!(matches!(
+                                task.poll(&mut cx),
+                                Poll::Ready(Err(SnapshotError::Fault(Fault::Cancelled)))
+                            ));
+                            host.cancelled.set(false);
+                        }
+                    }
+                    Response::Ready => unreachable!(),
+                }
+            }
+            host.response.set(Response::Ready);
+            assert_eq!(staged.used(Resource::MemoryBytes), 0);
+            assert_eq!(staged.used(Resource::HostOperations), 0);
+        }
+    }
 }
 
 fn done<T>(future: impl Future<Output = T>) -> T {
