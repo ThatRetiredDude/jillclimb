@@ -210,6 +210,38 @@ intrinsics! {
     49 Intl => ObjectPrototype;
     50 SegmentsPrototype => ObjectPrototype;
     51 Reflect => ObjectPrototype;
+    52 ArrayBuffer => FunctionPrototype;
+    53 ArrayBufferPrototype => ObjectPrototype;
+    54 SharedArrayBuffer => FunctionPrototype;
+    55 SharedArrayBufferPrototype => ObjectPrototype;
+    56 DataView => FunctionPrototype;
+    57 DataViewPrototype => ObjectPrototype;
+    58 TypedArray => FunctionPrototype;
+    59 TypedArrayPrototype => ObjectPrototype;
+    60 Int8Array => TypedArray;
+    61 Int8ArrayPrototype => TypedArrayPrototype;
+    62 Uint8Array => TypedArray;
+    63 Uint8ArrayPrototype => TypedArrayPrototype;
+    64 Uint8ClampedArray => TypedArray;
+    65 Uint8ClampedArrayPrototype => TypedArrayPrototype;
+    66 Int16Array => TypedArray;
+    67 Int16ArrayPrototype => TypedArrayPrototype;
+    68 Uint16Array => TypedArray;
+    69 Uint16ArrayPrototype => TypedArrayPrototype;
+    70 Int32Array => TypedArray;
+    71 Int32ArrayPrototype => TypedArrayPrototype;
+    72 Uint32Array => TypedArray;
+    73 Uint32ArrayPrototype => TypedArrayPrototype;
+    74 BigInt64Array => TypedArray;
+    75 BigInt64ArrayPrototype => TypedArrayPrototype;
+    76 BigUint64Array => TypedArray;
+    77 BigUint64ArrayPrototype => TypedArrayPrototype;
+    78 Float16Array => TypedArray;
+    79 Float16ArrayPrototype => TypedArrayPrototype;
+    80 Float32Array => TypedArray;
+    81 Float32ArrayPrototype => TypedArrayPrototype;
+    82 Float64Array => TypedArray;
+    83 Float64ArrayPrototype => TypedArrayPrototype;
 }
 
 symbols! {
@@ -701,6 +733,141 @@ builtins! {
             1710 PreventExtensions(1, "preventExtensions");
             1711 Set(3, "set");
             1712 SetPrototypeOf(2, "setPrototypeOf");
+        }
+    }
+    ArrayBuffer(ArrayBufferMethod) {
+        Global {
+            1800 Constructor(1, "ArrayBuffer", ArrayBuffer, ArrayBufferPrototype);
+        }
+        ArrayBuffer {
+            1801 IsView(1, "isView");
+            1802 Species(0, get [Species]);
+        }
+        ArrayBufferPrototype {
+            1803 ByteLength(0, get "byteLength");
+            1804 Detached(0, get "detached");
+            1805 MaxByteLength(0, get "maxByteLength");
+            1806 Resizable(0, get "resizable");
+            1807 Resize(1, "resize");
+            1808 Slice(2, "slice");
+            1809 Transfer(0, "transfer");
+            1810 TransferToFixedLength(0, "transferToFixedLength");
+        }
+    }
+    SharedArrayBuffer(SharedArrayBufferMethod) {
+        Global {
+            1900 Constructor(1, "SharedArrayBuffer", SharedArrayBuffer, SharedArrayBufferPrototype);
+        }
+        SharedArrayBuffer {
+            1901 Species(0, get [Species]);
+        }
+        SharedArrayBufferPrototype {
+            1902 ByteLength(0, get "byteLength");
+            1903 Grow(1, "grow");
+            1904 Growable(0, get "growable");
+            1905 MaxByteLength(0, get "maxByteLength");
+            1906 Slice(2, "slice");
+        }
+    }
+    DataView(DataViewMethod) {
+        Global {
+            2000 Constructor(1, "DataView", DataView, DataViewPrototype);
+        }
+        DataViewPrototype {
+            2001 Buffer(0, get "buffer");
+            2002 ByteLength(0, get "byteLength");
+            2003 ByteOffset(0, get "byteOffset");
+            2004 GetInt8(1, "getInt8");
+            2005 GetUint8(1, "getUint8");
+            2006 GetInt16(1, "getInt16");
+            2007 GetUint16(1, "getUint16");
+            2008 GetInt32(1, "getInt32");
+            2009 GetUint32(1, "getUint32");
+            2010 GetBigInt64(1, "getBigInt64");
+            2011 GetBigUint64(1, "getBigUint64");
+            2012 GetFloat16(1, "getFloat16");
+            2013 GetFloat32(1, "getFloat32");
+            2014 GetFloat64(1, "getFloat64");
+            2015 SetInt8(2, "setInt8");
+            2016 SetUint8(2, "setUint8");
+            2017 SetInt16(2, "setInt16");
+            2018 SetUint16(2, "setUint16");
+            2019 SetInt32(2, "setInt32");
+            2020 SetUint32(2, "setUint32");
+            2021 SetBigInt64(2, "setBigInt64");
+            2022 SetBigUint64(2, "setBigUint64");
+            2023 SetFloat16(2, "setFloat16");
+            2024 SetFloat32(2, "setFloat32");
+            2025 SetFloat64(2, "setFloat64");
+        }
+    }
+    TypedArray(TypedArrayMethod) {
+        TypedArray {
+            2100 Constructor(0, "TypedArray", TypedArray, TypedArrayPrototype);
+            2101 From(1, "from");
+            2102 Of(0, "of");
+            2103 Species(0, get [Species]);
+        }
+        Global {
+            2104 Int8Array(3, "Int8Array", Int8Array, Int8ArrayPrototype);
+            2105 Uint8Array(3, "Uint8Array", Uint8Array, Uint8ArrayPrototype);
+            2106 Uint8ClampedArray(3, "Uint8ClampedArray", Uint8ClampedArray, Uint8ClampedArrayPrototype);
+            2107 Int16Array(3, "Int16Array", Int16Array, Int16ArrayPrototype);
+            2108 Uint16Array(3, "Uint16Array", Uint16Array, Uint16ArrayPrototype);
+            2109 Int32Array(3, "Int32Array", Int32Array, Int32ArrayPrototype);
+            2110 Uint32Array(3, "Uint32Array", Uint32Array, Uint32ArrayPrototype);
+            2111 BigInt64Array(3, "BigInt64Array", BigInt64Array, BigInt64ArrayPrototype);
+            2112 BigUint64Array(3, "BigUint64Array", BigUint64Array, BigUint64ArrayPrototype);
+            2113 Float16Array(3, "Float16Array", Float16Array, Float16ArrayPrototype);
+            2114 Float32Array(3, "Float32Array", Float32Array, Float32ArrayPrototype);
+            2115 Float64Array(3, "Float64Array", Float64Array, Float64ArrayPrototype);
+        }
+        TypedArrayPrototype {
+            2116 At(1, "at");
+            2117 Buffer(0, get "buffer");
+            2118 ByteLength(0, get "byteLength");
+            2119 ByteOffset(0, get "byteOffset");
+            2120 CopyWithin(2, "copyWithin");
+            2121 Entries(0, "entries");
+            2122 Every(1, "every");
+            2123 Fill(1, "fill");
+            2124 Filter(1, "filter");
+            2125 Find(1, "find");
+            2126 FindIndex(1, "findIndex");
+            2127 FindLast(1, "findLast");
+            2128 FindLastIndex(1, "findLastIndex");
+            2129 ForEach(1, "forEach");
+            2130 Includes(1, "includes");
+            2131 IndexOf(1, "indexOf");
+            2132 Join(1, "join");
+            2133 Keys(0, "keys");
+            2134 LastIndexOf(1, "lastIndexOf");
+            2135 Length(0, get "length");
+            2136 Map(1, "map");
+            2137 Reduce(1, "reduce");
+            2138 ReduceRight(1, "reduceRight");
+            2139 Reverse(0, "reverse");
+            2140 Set(1, "set");
+            2141 Slice(2, "slice");
+            2142 Some(1, "some");
+            2143 Sort(1, "sort");
+            2144 Subarray(2, "subarray");
+            2145 ToLocaleString(0, "toLocaleString");
+            2146 ToReversed(0, "toReversed");
+            2147 ToSorted(1, "toSorted");
+            2148 Values(0, "values");
+            2149 With(2, "with");
+            2150 ToStringTag(0, get [ToStringTag]);
+        }
+        Uint8Array {
+            2151 FromBase64(1, "fromBase64");
+            2152 FromHex(1, "fromHex");
+        }
+        Uint8ArrayPrototype {
+            2153 SetFromBase64(1, "setFromBase64");
+            2154 SetFromHex(1, "setFromHex");
+            2155 ToBase64(0, "toBase64");
+            2156 ToHex(0, "toHex");
         }
     }
 }

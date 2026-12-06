@@ -2,7 +2,9 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use intrinsic::{BigIntMethod, Builtin, Intrinsic, NumberMethod, Role, WellKnownSymbol};
+use intrinsic::{
+    BigIntMethod, Builtin, Intrinsic, NumberMethod, Role, TypedArrayMethod, WellKnownSymbol,
+};
 
 /// The original-object table can be populated without recursion or forward links.
 #[test]
@@ -74,4 +76,31 @@ fn radix_method_lengths() {
         Builtin::Number(NumberMethod::ToString).definition().length,
         1
     );
+}
+
+/// Only concrete typed array constructors have global bindings. Both
+/// inheritance chains lead back to the shared typed array intrinsics.
+#[test]
+fn typed_array_families() {
+    let base = Builtin::TypedArray(TypedArrayMethod::Constructor);
+    assert_eq!(base.definition().owner, Intrinsic::TypedArray);
+    let mut count = 0;
+    for &builtin in Builtin::ALL {
+        if builtin == base || !matches!(builtin, Builtin::TypedArray(_)) {
+            continue;
+        }
+        let definition = builtin.definition();
+        if let Role::Constructor {
+            function,
+            prototype,
+        } = definition.role
+        {
+            assert_eq!(definition.owner, Intrinsic::Global);
+            assert_eq!(definition.length, 3);
+            assert_eq!(function.parent(), Some(Intrinsic::TypedArray));
+            assert_eq!(prototype.parent(), Some(Intrinsic::TypedArrayPrototype));
+            count += 1;
+        }
+    }
+    assert_eq!(count, 12);
 }
