@@ -892,6 +892,13 @@ fn intl_service_properties() {
             0,
             &[("format", 1), ("formatToParts", 1)][..],
         ),
+        (
+            "ListFormat",
+            Intrinsic::ListFormat,
+            Intrinsic::ListFormatPrototype,
+            0,
+            &[("format", 1), ("formatToParts", 1)][..],
+        ),
     ] {
         let binding = key(&heap, &mut budget, Key::String(name));
         assert!(

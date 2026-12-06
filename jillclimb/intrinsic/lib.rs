@@ -374,6 +374,8 @@ intrinsics! {
     165 DurationFormatPrototype => ObjectPrototype;
     166 AbstractModuleSource => FunctionPrototype;
     167 AbstractModuleSourcePrototype => ObjectPrototype;
+    168 ListFormat => FunctionPrototype;
+    169 ListFormatPrototype => ObjectPrototype;
 }
 
 symbols! {
@@ -1259,6 +1261,19 @@ builtins! {
             4502 ResolvedOptions(0, "resolvedOptions");
             4503 Format(1, "format");
             4504 FormatToParts(1, "formatToParts");
+        }
+    }
+    ListFormat(ListFormatMethod) {
+        Intl {
+            4700 Constructor(0, "ListFormat", ListFormat, ListFormatPrototype);
+        }
+        ListFormat {
+            4701 SupportedLocalesOf(1, "supportedLocalesOf");
+        }
+        ListFormatPrototype {
+            4702 ResolvedOptions(0, "resolvedOptions");
+            4703 Format(1, "format");
+            4704 FormatToParts(1, "formatToParts");
         }
     }
     Locale(LocaleMethod) {
