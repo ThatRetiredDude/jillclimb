@@ -21,6 +21,22 @@ pub enum Value {
     BigInt(BigIntId),
 }
 
+impl Value {
+    /// ECMAScript `SameValue`. String and `BigInt` IDs must be interned in
+    /// the same instance. This operation distinguishes the two zeros.
+    pub fn same_value(self, other: Self) -> bool {
+        if let (Self::Number(left), Self::Number(right)) = (self, other) {
+            return left.to_bits() == right.to_bits() || left.is_nan() && right.is_nan();
+        }
+        self == other
+    }
+
+    /// ECMAScript `SameValueZero`, subject to the same interning requirement.
+    pub fn same_value_zero(self, other: Self) -> bool {
+        self == other || self.same_value(other)
+    }
+}
+
 /// The two ECMAScript property key types.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PropertyKey {

@@ -22,3 +22,20 @@ fn negative_zero() {
     };
     assert_eq!(copy.to_bits(), (-0.0_f64).to_bits());
 }
+
+/// Descriptor equality and keyed collection equality must agree on all
+/// NaNs, including different payloads, but disagree on signed zero.
+#[test]
+fn equality_relations() {
+    let nan = Value::Number(f64::NAN);
+    let payload = Value::Number(f64::from_bits(0xfff8_0000_0000_0001));
+    assert_ne!(nan, payload);
+    assert!(nan.same_value(payload));
+    assert!(nan.same_value_zero(payload));
+    let zero = Value::Number(0.0);
+    let negative = Value::Number(-0.0);
+    assert_eq!(zero, negative);
+    assert!(!zero.same_value(negative));
+    assert!(zero.same_value_zero(negative));
+    assert!(!Value::Null.same_value_zero(Value::Undefined));
+}
