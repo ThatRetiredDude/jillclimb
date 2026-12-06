@@ -24,3 +24,13 @@ host_test(
         "//jillclimb/bytecode",
     ],
 )
+
+host_test(
+    name = "execute_test",
+    size = "small",
+    src = "execute_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

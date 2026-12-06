@@ -1,0 +1,79 @@
+//! Public execution regressions for function declaration instantiation.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use host::{Local, run};
+use jillclimb::{CompileOptions, ErrorKind, ExecutionError, Policy, Realm, Value, compile};
+
+fn value(source: &str) -> Value {
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy))
+        .unwrap_or_else(|error| panic!("compiling {source} failed with {error}"));
+    let realm = Realm::new(&Local, &policy);
+    run(realm.execute(&program))
+        .unwrap_or_else(|error| panic!("executing {source} failed with {error}"))
+}
+
+/// Defaults capture parameter cells. Overlapping body variables initially
+/// copy their values and subsequent writes change only the body cells.
+#[test]
+fn parameter_closures() {
+    for directive in ["", "'use strict';"] {
+        let source = format!(
+            "{directive}
+            function f(x=1, get=()=>x) {{ var x; x += 1; return 10*get()+x; }}
+            f()"
+        );
+        assert_eq!(value(&source), Value::Number(12.0));
+    }
+    assert_eq!(
+        value("let y=9; function f(get=()=>y) { var y=3; return 10*get()+y; } f()"),
+        Value::Number(93.0)
+    );
+    assert_eq!(
+        value("const f = (x=2, get=()=>x) => x+get(); f()"),
+        Value::Number(4.0)
+    );
+}
+
+/// A repeated name takes the last value even if the final argument is
+/// absent. Pattern parameters and rest values can also share a body variable.
+#[test]
+fn shared_parameters() {
+    assert_eq!(
+        value("function f(x,x) { var x; return x; } f(1)"),
+        Value::Undefined
+    );
+    assert_eq!(
+        value("function f({x},...args) { var x; return x + args[0]; } f({x:1}, 4)"),
+        Value::Number(5.0)
+    );
+}
+
+/// Hoisted functions capture body lexicals. A caught exception restores
+/// the body's environment, including its parameters and variables.
+#[test]
+fn captured_body_lexicals() {
+    let source = "function f(x=3) {
+        var x;
+        function g(){ return y; }
+        let y=x;
+        try { let y=99; throw 4; }
+        catch (e) { return g()+y+e; }
+    } f()";
+    assert_eq!(value(source), Value::Number(10.0));
+}
+
+/// An initializer cannot read a later parameter before its binding is
+/// initialized, even when a global of the same name exists.
+#[test]
+fn parameter_temporal_dead_zone() {
+    let source = "let b=9; function f(a=b, b=1) { return a; } f()";
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    let Err(ExecutionError::Exception(error)) = run(realm.execute(&program)) else {
+        panic!("missing parameter reference error");
+    };
+    assert_eq!(realm.error_kind(error).unwrap(), Some(ErrorKind::Reference));
+}
