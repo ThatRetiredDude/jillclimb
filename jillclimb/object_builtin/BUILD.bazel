@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/access",
         "//jillclimb/call",
+        "//jillclimb/copy_properties",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/object_definitions",

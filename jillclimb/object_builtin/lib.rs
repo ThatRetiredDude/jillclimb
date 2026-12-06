@@ -44,6 +44,7 @@ impl Resume {
             Action::Value(_) | Action::Property(_) => Ok(()),
             Action::Definitions(next) => next.abandon(budget, heap),
             Action::Enumerable(next) => next.abandon(budget, heap),
+            Action::Assign(next) => next.copy.abandon(budget, heap),
         }
     }
 }
@@ -54,6 +55,13 @@ enum Action {
     Property(object_property::Resume),
     Definitions(object_definitions::Resume),
     Enumerable(own_properties::Resume),
+    Assign(Assignment),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Assignment {
+    next: usize,
+    copy: copy_properties::Resume,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +74,7 @@ enum Returned {
 
 enum Operation {
     Construct,
+    Assign,
     Property,
     Done(BuiltinStep),
     Immediate(Immediate),
@@ -115,6 +124,7 @@ where
 {
     match prepare(host, budget, heap, method, call)? {
         Operation::Construct => pin!(construct(host, budget, heap, call)).await,
+        Operation::Assign => invoke!(Assign, assign(host, budget, heap, call, None)),
         Operation::Property => invoke!(
             Property,
             object_property::begin(host, budget, heap, method, call)
@@ -249,8 +259,9 @@ where
         ObjectMethod::Keys => return Ok(Operation::Immediate(Immediate::List(Properties::Keys))),
         ObjectMethod::Entries => return Ok(Operation::Enumerable(Properties::Entries)),
         ObjectMethod::Values => return Ok(Operation::Enumerable(Properties::Values)),
-        // TODO(anp) route shared iterable and assignment operations.
-        ObjectMethod::Assign | ObjectMethod::FromEntries | ObjectMethod::GroupBy => {
+        ObjectMethod::Assign => return Ok(Operation::Assign),
+        // TODO(anp) route shared iterable operations.
+        ObjectMethod::FromEntries | ObjectMethod::GroupBy => {
             return Err(Fault::Unsupported);
         }
     };
@@ -311,6 +322,12 @@ where
     H: HeapHost,
 {
     let use_value = match state.0 {
+        Action::Assign(next) => {
+            return invoke!(
+                Assign,
+                assign(host, budget, heap, call, Some((next, result)))
+            );
+        }
         Action::Property(next) => {
             return invoke!(
                 Property,
@@ -348,6 +365,43 @@ where
         Returned::Return => Ok(Complete(Return(value))),
         Returned::InvokeToString => invoke(heap, value, call.receiver),
         Returned::Tag(fallback) => pin!(tag_string(host, budget, heap, value, fallback)).await,
+    }
+}
+
+/// Box the destination once. Capture a source's own keys only after all
+/// effects of the preceding source have completed.
+async fn assign<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+    resumed: Option<(Assignment, Result<Value, Value>)>,
+) -> Result<CallStep<Assignment>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let (mut next, mut step) = if let Some((state, returned)) = resumed {
+        let step = pin!(copy_properties::resume(
+            host, budget, heap, state.copy, returned
+        ))
+        .await?;
+        (state.next, step)
+    } else {
+        let Some(target) = pin!(to_object(host, budget, heap, call.arg(0))).await? else {
+            return Ok(Complete(TYPE_ERROR));
+        };
+        (1, Complete(Return(Value::Object(target))))
+    };
+    loop {
+        let Complete(Return(target)) = step else {
+            return Ok(step.map_resume(|copy| Assignment { next, copy }));
+        };
+        let Some(source) = call.args.get(next) else {
+            return Ok(Complete(Return(target)));
+        };
+        budget.charge(host, Resource::Fuel, 1)?;
+        next = next.checked_add(1).ok_or(Fault::Overflow)?;
+        step = pin!(copy_properties::assign(host, budget, heap, target, *source)).await?;
     }
 }
 

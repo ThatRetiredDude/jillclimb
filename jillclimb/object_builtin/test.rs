@@ -645,6 +645,93 @@ fn enumerable_getters() {
     assert!(!realm.heap.has_work());
 }
 
+/// Assign collects later keys only after previous getters have finished.
+/// A getter throw stops the remaining copies without undoing earlier writes.
+#[test]
+fn assign_sources() {
+    let mut realm = Realm::new();
+    let first = realm.object(Value::Null);
+    let second = realm.object(Value::Null);
+    let target = realm.object(Value::Null);
+    realm.put(first, "earlier", Value::Boolean(true));
+    realm.put(second, "later", Value::Number(9.0));
+    let getter = Value::Object(realm.heap.intrinsic(Intrinsic::Object).unwrap());
+    let name = realm.text("x");
+    assert_eq!(
+        realm.call(
+            ObjectMethod::DefineGetter,
+            Value::Object(first),
+            &[name, getter]
+        ),
+        Return(Value::Undefined)
+    );
+    let args = [
+        Value::Object(target),
+        Value::Object(first),
+        Value::Null,
+        Value::Undefined,
+        Value::Object(second),
+    ];
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &args,
+    };
+    let CallStep::Call { resume, .. } = realm.begin(ObjectMethod::Assign, call) else {
+        panic!()
+    };
+    let CallStep::Complete(step) = realm.resume(resume, call, Err(Value::Object(first))) else {
+        panic!()
+    };
+    assert_eq!(step, BuiltinStep::Throw(Value::Object(first)));
+    assert!(!realm.heap.has_work());
+    assert!(realm.descriptor(target, "earlier").is_some());
+    assert!(realm.descriptor(target, "later").is_none());
+    let CallStep::Call { resume, .. } = realm.begin(ObjectMethod::Assign, call) else {
+        panic!()
+    };
+    realm.put(second, "x", Value::Boolean(false));
+    let CallStep::Complete(step) = realm.resume(resume, call, Ok(Value::Number(5.0))) else {
+        panic!()
+    };
+    assert_eq!(step, Return(Value::Object(target)));
+    assert!(!realm.heap.has_work());
+    let key = realm.key("x");
+    assert_eq!(realm.read(target, key), Value::Boolean(false));
+    assert!(realm.descriptor(target, "later").is_some());
+    assert_eq!(
+        realm.call(ObjectMethod::Assign, Value::Undefined, &[]),
+        TYPE_ERROR
+    );
+    let Return(Value::Object(boxed)) = realm.call(
+        ObjectMethod::Assign,
+        Value::Undefined,
+        &[
+            Value::Number(42.0),
+            Value::Object(second),
+            Value::Object(target),
+        ],
+    ) else {
+        panic!()
+    };
+    assert!(matches!(
+        realm.heap.kind(boxed).unwrap(),
+        ObjectKind::Number(42.0)
+    ));
+    assert_eq!(realm.read(boxed, key), Value::Boolean(false));
+    assert!(matches!(
+        ready(object_builtin::call(
+            &Local,
+            &mut realm.budget,
+            &mut realm.heap,
+            ObjectMethod::Assign,
+            call
+        )),
+        Err(Fault::Unsupported)
+    ));
+    assert!(!realm.heap.has_work());
+}
+
 /// The @@toStringTag getter receives a boxed object. A non-string result
 /// uses the original built-in tag and an abrupt completion propagates.
 #[test]

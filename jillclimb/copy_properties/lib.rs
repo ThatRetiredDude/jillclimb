@@ -20,6 +20,16 @@ pub struct Resume {
     access: access_vm::Resume,
 }
 
+impl Resume {
+    /// Release the active list when a caller cannot schedule a guest frame.
+    pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.cursor.keys.release(budget, heap)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Cursor {
     keys: Keys,
