@@ -147,3 +147,47 @@ fn time_intervals() {
         ",
     );
 }
+
+/// Flexible periods follow English morning and noon at the displayed
+/// precision. An undisplayed minute cannot split a noon interval.
+#[test]
+fn day_period_precision() {
+    exercise(
+        r"
+        var f = Intl.DateTimeFormat('en', {dayPeriod:'long'});
+        var g = Intl.DateTimeFormat('en', {
+            hour:'numeric', minute:'numeric', dayPeriod:'narrow'
+        });
+        var noon = 43200000, later = noon + 61000;
+        var shared = f.formatRangeToParts(noon, later);
+        var distinct = g.formatRangeToParts(noon, later);
+        f.format(0) === 'in the morning' && f.format(-1) === 'at night' &&
+            f.format(later) === 'noon' && f.format(64800000) === 'in the evening' &&
+            shared.length === 1 && shared[0].type === 'dayPeriod' &&
+            shared[0].value === 'noon' && shared[0].source === 'shared' &&
+            g.format(noon+59999) === '12:00 n' && g.format(later) === '12:01 in the afternoon' &&
+            distinct[4].value === 'n' && distinct[4].source === 'startRange' &&
+            distinct[distinct.length-1].source === 'endRange';
+        ",
+    );
+}
+
+/// Twenty-four-hour patterns omit the day period. Single minute and second
+/// widths and the combined clock width agree with their resolved options.
+#[test]
+fn clock_components() {
+    exercise(
+        r"
+        var f = Intl.DateTimeFormat('en', {hour:'numeric', dayPeriod:'long', hourCycle:'h24'});
+        var short = Intl.DateTimeFormat('en', {minute:'2-digit'});
+        var clock = Intl.DateTimeFormat('en', {minute:'numeric', second:'numeric'});
+        var precise = Intl.DateTimeFormat('en', {second:'2-digit', fractionalSecondDigits:3});
+        var t = 62004;
+        f.format(t) === '24' && f.formatToParts(t).length === 1 &&
+            f.resolvedOptions().dayPeriod === undefined &&
+            short.format(t) === '1' && short.resolvedOptions().minute === 'numeric' &&
+            clock.format(t) === '01:02' && clock.resolvedOptions().minute === '2-digit' &&
+            precise.format(t) === '2.004' && precise.resolvedOptions().second === 'numeric';
+        ",
+    );
+}

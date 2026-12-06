@@ -145,9 +145,7 @@ impl<'a> Pattern<'a> {
         let a = self.local;
         let b = other.local;
         let f = options.fields();
-        if let Some(width) = f.day_period
-            && day_period(a, width) != day_period(b, width)
-        {
+        if day_period(a, f) != day_period(b, f) {
             return false;
         }
         let mut relevant = false;
@@ -366,8 +364,7 @@ impl Buffer {
                 }
             }
         }
-        if let Some(width) = f.day_period {
-            let period = day_period(c, width);
+        if let Some(period) = day_period(c, f) {
             self.separator(
                 if f.hour.is_none()
                     && f.minute.is_none()
@@ -553,19 +550,17 @@ impl Part {
     }
 }
 
-/// The same localized day period is used for rendering and range collapse.
-fn day_period(c: Components, width: Name) -> &'static str {
-    match c.hour {
-        6..=11 => "in the morning",
-        12 if c.minute == 0 && c.second == 0 && c.millisecond == 0 => {
-            if width == Name::Narrow {
-                "n"
-            } else {
-                "noon"
-            }
-        }
+/// English flexible periods use the visible minute and second to distinguish
+/// noon. Use the same label for single dates and for range comparisons.
+fn day_period(c: Components, f: Fields) -> Option<&'static str> {
+    let width = f.day_period?;
+    let at_hour = (f.minute.is_none() || c.minute == 0) && (f.second.is_none() || c.second == 0);
+    Some(match c.hour {
+        0..=11 => "in the morning",
+        12 if at_hour && width == Name::Narrow => "n",
+        12 if at_hour => "noon",
         12..=17 => "in the afternoon",
         18..=20 => "in the evening",
         _ => "at night",
-    }
+    })
 }

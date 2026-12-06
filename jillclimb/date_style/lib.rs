@@ -298,12 +298,20 @@ impl Fields {
     fn match_widths(&mut self, cycle: HourCycle, calendar: Calendar) {
         if self.hour.is_some() && !cycle.is_twelve_hour() {
             self.hour = Some(Digits::Two);
+            self.day_period = None;
         }
-        if self.minute.is_some() && self.hour.is_some() {
-            self.minute = Some(Digits::Two);
+        // English single-field patterns use unpadded minutes and seconds.
+        // A clock with multiple fields pads both, including the mm:ss pattern.
+        let width = if self.hour.is_some() || (self.minute.is_some() && self.second.is_some()) {
+            Digits::Two
+        } else {
+            Digits::Numeric
+        };
+        if self.minute.is_some() {
+            self.minute = Some(width);
         }
-        if self.second.is_some() && (self.minute.is_some() || self.hour.is_some()) {
-            self.second = Some(Digits::Two);
+        if self.second.is_some() {
+            self.second = Some(width);
         }
         match calendar {
             Calendar::Gregory => {}
