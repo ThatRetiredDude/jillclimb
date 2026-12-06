@@ -3,10 +3,10 @@
 
 use bigint_store::BigInts;
 use bytecode::{BinaryOp, UnaryOp};
-use call::{BuiltinStep, CallStep, ErrorKind};
-use heap::{Heap, ObjectKind};
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use heap::{Heap, ObjectKind, ProxyKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, ObjectMethod, ReflectMethod, WellKnownSymbol};
 use operand::{Resume, begin_binary, begin_unary, resume};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Partial;
@@ -384,4 +384,106 @@ fn membership_cutoffs() {
         }
         assert_eq!(r.heap.slot_count().unwrap(), slots);
     }
+}
+
+/// Only a scheduled presence check can retain a formatted integer key.
+/// Callback throws and terminal failures remain distinct on resumption.
+#[test]
+fn intercepted_membership() {
+    let mut r = Realm::new();
+    let proxy = r
+        .heap
+        .create_object(
+            &Local,
+            &mut r.budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: None,
+            },
+            None,
+        )
+        .unwrap();
+    let target = Value::Object(
+        r.heap
+            .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, Some(proxy))
+            .unwrap(),
+    );
+    let input = r.object(WellKnownSymbol::ToPrimitive);
+    let number = r.integer("-9007199254740993");
+    let count = r.heap.slot_count().unwrap();
+    assert!(matches!(
+        ready(begin_binary(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            &mut r.integers,
+            BinaryOp::In,
+            number,
+            target
+        )),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(r.heap.slot_count().unwrap(), count);
+
+    let has = r
+        .heap
+        .create_object(
+            &Local,
+            &mut r.budget,
+            ObjectKind::Builtin(Builtin::Reflect(ReflectMethod::Has)),
+            None,
+        )
+        .unwrap();
+    r.heap
+        .install_intrinsic(Intrinsic::ReflectHas, has)
+        .unwrap();
+    let step = r.binary(BinaryOp::In, input, target);
+    let state = r.hook(step, input, "string");
+    let count = r.heap.slot_count().unwrap();
+    let step = r.resume(state, Ok(number));
+    let CallStep::Call {
+        callee,
+        args: Arguments::Two([owner, Value::String(key)]),
+        resume: next,
+        ..
+    } = step
+    else {
+        panic!("missing protected Has")
+    };
+    assert_eq!(callee, has);
+    assert_eq!(owner, Value::Object(proxy));
+    assert_eq!(r.heap.slot_count().unwrap(), count + 1);
+    assert_eq!(
+        r.heap.string(key).unwrap(),
+        b"-9007199254740993".map(u16::from)
+    );
+    assert_eq!(
+        done(r.resume(next, Ok(Value::Boolean(false)))),
+        boolean(false)
+    );
+    assert_eq!(done(r.resume(next, Err(input))), BuiltinStep::Throw(input));
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            &mut r.integers,
+            next,
+            Ok(Value::Undefined)
+        )),
+        Err(Fault::InvalidState)
+    ));
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut Budget::new(&policy),
+            &mut r.heap,
+            &mut r.integers,
+            next,
+            Err(input)
+        )),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
 }

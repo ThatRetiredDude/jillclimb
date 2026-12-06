@@ -17,6 +17,7 @@ interpreter_library(
         "//jillclimb/operators",
         "//jillclimb/policy",
         "//jillclimb/primitive",
+        "//jillclimb/proxy_trap",
         "//jillclimb/value",
     ],
 )

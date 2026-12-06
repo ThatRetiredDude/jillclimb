@@ -12,9 +12,9 @@ use bigint_store::{BigIntHost, BigInts};
 use bytecode::{BinaryOp, UnaryOp};
 use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
-use policy::{Budget, Fault};
+use policy::{Budget, Fault, Resource};
 use primitive::Hint;
-use value::{BigIntId, ObjectId, Value};
+use value::{BigIntId, ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -25,6 +25,7 @@ pub struct Resume(Continuation);
 #[derive(Clone, Copy, Debug)]
 enum Continuation {
     Instance(instanceof::Resume),
+    Has,
     Convert(Target, primitive::Resume),
 }
 
@@ -134,6 +135,18 @@ where
             let step = instanceof::resume(host, budget, heap, resume, result)?;
             Ok(step.map_resume(|next| Resume(Continuation::Instance(next))))
         }
+        Continuation::Has => {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let result = match result {
+                Ok(value @ Value::Boolean(_)) => BuiltinStep::Return(value),
+                Ok(_) => return Err(Fault::InvalidState),
+                Err(error) => {
+                    heap.check_value(error)?;
+                    BuiltinStep::Throw(error)
+                }
+            };
+            Ok(CallStep::Complete(result))
+        }
         Continuation::Convert(target, resume) => {
             let step = pin!(primitive::resume(host, budget, heap, resume, result)).await?;
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
@@ -188,20 +201,8 @@ where
                 }
             }
             Target::In(object) => {
-                if let Value::BigInt(id) = value
-                    && id != BigIntId::new(0)
-                {
-                    // Arbitrary integer names require scratch space. The
-                    // result never retains the key, even on a successful lookup.
-                    let n = integers.get(id)?;
-                    let size = bigint_format::capacity(n, 10)?;
-                    pin!(heap.reserve(host, budget, 1, size)).await?;
-                    let mut scratch = heap.batch();
-                    let id = bigint_format::format_in(host, budget, &mut scratch, n, 10)?;
-                    expressions::has_property(host, budget, &scratch, object, Value::String(id))?
-                } else {
-                    expressions::has_property(host, budget, heap, object, value)?
-                }
+                let step = pin!(membership(host, budget, heap, integers, object, value)).await?;
+                return Ok(step.map_resume(|()| Resume(Continuation::Has)));
             }
             Target::Left(op, right) => {
                 // Numeric operators convert the left operand completely before
@@ -225,6 +226,53 @@ where
             }
         };
         return Ok(CallStep::Complete(result));
+    }
+}
+
+async fn membership<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &BigInts<H>,
+    object: ObjectId,
+    value: Value,
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    match value {
+        Value::String(id) => {
+            proxy_trap::has_key(host, budget, heap, object, PropertyKey::String(id))
+        }
+        Value::Symbol(id) => {
+            proxy_trap::has_key(host, budget, heap, object, PropertyKey::Symbol(id))
+        }
+        Value::BigInt(id) if id != BigIntId::new(0) => {
+            let n = integers.get(id)?;
+            let size = bigint_format::capacity(n, 10)?;
+            pin!(heap.reserve(host, budget, 1, size)).await?;
+            let mut scratch = heap.batch();
+            let id = bigint_format::format_in(host, budget, &mut scratch, n, 10)?;
+            let step =
+                proxy_trap::has_key(host, budget, &scratch, object, PropertyKey::String(id))?;
+            budget.check(host)?;
+            // Only an intercepted request can retain the formatted key.
+            if !matches!(step, CallStep::Complete(_)) {
+                scratch.commit();
+            }
+            Ok(step)
+        }
+        Value::Object(_) => Err(Fault::InvalidState),
+        Value::Null
+        | Value::Undefined
+        | Value::Boolean(_)
+        | Value::Number(_)
+        | Value::BigInt(_) => {
+            let text = coerce::Text::new(value)?.ok_or(Fault::InvalidState)?;
+            let units = text.inline().ok_or(Fault::InvalidState)?;
+            pin!(proxy_trap::has_named(host, budget, heap, object, units)).await
+        }
     }
 }
 
