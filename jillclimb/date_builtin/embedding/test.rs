@@ -40,18 +40,18 @@ fn parse_integer() {
     );
 }
 
-/// All locale entries precede the first option. A getter can mutate
-/// the Date, but this call formats the captured instant.
+/// All locale entries precede the first option. Both the first matching
+/// locale and a later fallback format the instant captured before mutation.
 #[test]
 fn captured_date() {
     exercise(
         r"
-        var date = new Date(0), log = '';
+        var date = new Date(0), log = '', first = 'fr';
         var locales = {length: 2};
         Object.defineProperty(locales, '0', {get: function(){
             log += 'a';
             locales[1] = { toString(){ log += 'b'; return 'eng-US-u-hc-h24'; } };
-            return 'fr';
+            return first;
         }});
         var options = {
             get localeMatcher(){ log += 'c'; date.setTime(3000); return 'lookup'; },
@@ -63,8 +63,13 @@ fn captured_date() {
             },
             hour: 'numeric', minute: 'numeric', second: 'numeric'
         };
-        var result = date.toLocaleTimeString(locales, options);
-        date.getTime() === 3000 && log === 'abcdefghi' && result === '7:00:00.0 PM';
+        var french = date.toLocaleTimeString(locales, options);
+        var matched = date.getTime() === 3000 && log === 'abcdefghi' && french === '7:00:00,0 PM';
+        date.setTime(0);
+        log = '';
+        first = 'qaa';
+        var fallback = date.toLocaleTimeString(locales, options);
+        matched && date.getTime() === 3000 && log === 'abcdefghi' && fallback === '7:00:00.0 PM';
     ",
     );
 }
