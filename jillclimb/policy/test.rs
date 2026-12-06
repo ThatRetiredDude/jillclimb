@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::{Future, pending, poll_fn, ready};
 use std::pin::pin;
 use std::str::ParseBoolError;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -21,13 +21,13 @@ impl Host for TestHost {
     }
 }
 
-struct Cancellable(Cell<bool>);
+struct Cancellable(AtomicBool);
 
 impl Host for Cancellable {
     type Error = ParseBoolError;
 
     fn cancelled(&self) -> bool {
-        self.0.get()
+        self.0.load(Relaxed)
     }
 }
 
@@ -51,37 +51,37 @@ impl AsMut<[u8]> for Disjoint {
 
 #[derive(Debug)]
 struct CancelView<'a> {
-    cancel: &'a Cell<bool>,
+    cancel: &'a AtomicBool,
     on_read: bool,
     slot: [u8; 1],
 }
 
 impl AsRef<[u8]> for CancelView<'_> {
     fn as_ref(&self) -> &[u8] {
-        self.cancel.set(self.on_read);
+        self.cancel.store(self.on_read, Relaxed);
         &self.slot
     }
 }
 
 impl AsMut<[u8]> for CancelView<'_> {
     fn as_mut(&mut self) -> &mut [u8] {
-        assert!(!self.cancel.get());
-        self.cancel.set(true);
+        assert!(!self.cancel.load(Relaxed));
+        self.cancel.store(true, Relaxed);
         &mut self.slot
     }
 }
 
-struct CancelOnDrop<'a>(&'a Cell<bool>);
+struct CancelOnDrop<'a>(&'a AtomicBool);
 
 impl CancelOnDrop<'_> {
     fn cancelled(&self) -> bool {
-        self.0.get()
+        self.0.load(Relaxed)
     }
 }
 
 impl Drop for CancelOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.set(true);
+        self.0.store(true, Relaxed);
     }
 }
 
@@ -228,7 +228,7 @@ fn nested_reservations() {
 /// A retry only charges for the accepted storage.
 #[test]
 fn refused_or_invalid_storage() {
-    let host = Cancellable(Cell::new(false));
+    let host = Cancellable(AtomicBool::new(false));
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         let error = finish(budget.storage(&host, 1, || {
@@ -264,9 +264,9 @@ fn refused_or_invalid_storage() {
 #[test]
 fn denial_precedes_host_effects() {
     let host = TestHost(false);
-    let calls = Cell::new(0);
+    let calls = AtomicUsize::new(0);
     let start = || {
-        calls.set(calls.get() + 1);
+        calls.fetch_add(1, Relaxed);
         ready(Ok([0_u32]))
     };
     for resource in [Resource::MemoryBytes, Resource::HostOperations] {
@@ -282,7 +282,7 @@ fn denial_precedes_host_effects() {
         finish(budget.storage(&host, usize::MAX, start)).unwrap_err(),
         Fault::Overflow
     );
-    assert_eq!(calls.get(), 0);
+    assert_eq!(calls.load(Relaxed), 0);
 }
 
 /// Dropping a suspended request refunds all live reservations, never spent work.
@@ -313,7 +313,7 @@ fn drop_during_storage() {
 fn cancel_during_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
         for suspend in [true, false] {
-            let host = Cancellable(Cell::new(false));
+            let host = Cancellable(AtomicBool::new(false));
             let mut budget = Budget::new(&policy);
             {
                 let mut request = pin!(budget.storage(&host, 1, || poll_fn(|_| {
@@ -321,14 +321,14 @@ fn cancel_during_storage() {
                     if suspend {
                         Poll::Pending
                     } else {
-                        host.0.set(true);
+                        host.0.store(true, Relaxed);
                         Poll::Ready(Ok([1_u8]))
                     }
                 })));
                 let mut cx = Context::from_waker(Waker::noop());
                 if suspend {
                     assert!(request.as_mut().poll(&mut cx).is_pending());
-                    host.0.set(true);
+                    host.0.store(true, Relaxed);
                 }
                 assert!(matches!(
                     request.as_mut().poll(&mut cx),
@@ -337,7 +337,7 @@ fn cancel_during_storage() {
             }
             assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            host.0.set(false);
+            host.0.store(false, Relaxed);
             assert_eq!(budget.check(&host), Err(Fault::Cancelled));
         }
     }
@@ -551,7 +551,7 @@ fn no_ambient_services() {
 fn cancellation_in_storage_views() {
     for policy in [Policy::default(), Policy::permissive()] {
         for on_read in [true, false] {
-            let host = Cancellable(Cell::new(false));
+            let host = Cancellable(AtomicBool::new(false));
             let mut budget = Budget::new(&policy);
             let error = finish(budget.storage(&host, 1, || {
                 ready(Ok(CancelView {
@@ -571,19 +571,19 @@ fn cancellation_in_storage_views() {
 /// A ready request can still cancel the operation in its destructor.
 #[test]
 fn cancellation_on_completion() {
-    let host = Cancellable(Cell::new(false));
+    let host = Cancellable(AtomicBool::new(false));
     let mut budget = Budget::new(&Policy::permissive());
-    let polled = Cell::new(false);
+    let polled = AtomicBool::new(false);
     let result = finish(budget.host_call(&host, || {
         let marker = CancelOnDrop(&host.0);
         let polled = &polled;
         poll_fn(move |_| {
-            polled.set(true);
+            polled.store(true, Relaxed);
             assert!(!marker.cancelled());
             Poll::Ready(Ok(()))
         })
     }));
-    assert!(polled.get());
+    assert!(polled.load(Relaxed));
     assert_eq!(result, Err(Fault::Cancelled));
     assert_eq!(budget.used(Resource::HostOperations), 0);
 }

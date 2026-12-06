@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::RefCell;
 use std::collections::TryReserveError;
+use std::sync::Mutex;
 
 use host::{Local, run};
 use jillclimb::{
@@ -16,7 +16,7 @@ use snapshot_examples::{Encoding, Output};
 
 #[derive(Default)]
 struct Loader {
-    requests: RefCell<Vec<Request>>,
+    requests: Mutex<Vec<Request>>,
 }
 
 impl ModuleLoader for Loader {
@@ -60,7 +60,7 @@ impl ModuleLoader for Loader {
         } else {
             ModuleResolution::Denied
         };
-        self.requests.borrow_mut().push(Request {
+        self.requests.lock().unwrap().push(Request {
             referrer,
             specifier,
             attributes,
@@ -129,7 +129,7 @@ fn live_imports() {
     drop(sources);
     assert_eq!(script(&realm, "step()"), Value::Number(42.0));
     assert_eq!(script(&realm, "read()"), Value::Number(42.0));
-    assert_eq!(loader.requests.borrow().len(), 2);
+    assert_eq!(loader.requests.lock().unwrap().len(), 2);
 }
 
 /// A cycle observes hoisted functions before their module runs. Dependencies
@@ -148,7 +148,7 @@ fn cyclic_order() {
     let loader = Loader::default();
     run(realm.execute_module(ModuleKey(0), &sources, &loader)).unwrap();
     assert_eq!(script(&realm, "order"), Value::Number(1234.0));
-    let requests = loader.requests.borrow();
+    let requests = loader.requests.lock().unwrap();
     let observed: Vec<_> = requests
         .iter()
         .map(|r| (r.referrer.0, r.specifier.as_str()))
@@ -254,7 +254,7 @@ fn attributes() {
     assert_eq!(names, ["1", "1", "1"]);
     let loader = Loader::default();
     run(realm.execute_module(ModuleKey(0), &sources, &loader)).unwrap();
-    let requests = loader.requests.borrow();
+    let requests = loader.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     for (request, value) in requests.iter().zip(["first", "other"]) {
         assert_eq!(

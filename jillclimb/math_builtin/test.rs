@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
 use std::future::pending;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
@@ -19,19 +19,19 @@ use value::{ObjectId, PropertyKey, Value};
 struct Entropy {
     bits: u64,
     suspend: bool,
-    cancel: Cell<bool>,
-    requests: Cell<usize>,
+    cancel: AtomicBool,
+    requests: AtomicUsize,
 }
 
 impl Host for Entropy {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.cancel.get()
+        self.cancel.load(Relaxed)
     }
 
     async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
-        self.requests.set(self.requests.get() + 1);
+        self.requests.fetch_add(1, Relaxed);
         if self.suspend {
             pending::<()>().await;
         }
@@ -293,7 +293,7 @@ fn random_capability() {
             call(&[]),
         ));
         check(result.unwrap(), expected);
-        assert_eq!(host.requests.get(), 1);
+        assert_eq!(host.requests.load(Relaxed), 1);
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
@@ -320,7 +320,7 @@ fn random_reservations() {
         refused,
         Err(Fault::Exhausted(Resource::HostOperations))
     ));
-    assert_eq!(host.requests.get(), 0);
+    assert_eq!(host.requests.load(Relaxed), 0);
 
     let mut budget = Budget::new(&Policy::permissive());
     for cancel in [false, true] {
@@ -335,7 +335,7 @@ fn random_reservations() {
             let mut context = Context::from_waker(Waker::noop());
             assert!(task.as_mut().poll(&mut context).is_pending());
             if cancel {
-                host.cancel.set(true);
+                host.cancel.store(true, Relaxed);
                 assert!(matches!(
                     task.as_mut().poll(&mut context),
                     Poll::Ready(Err(Fault::Cancelled))
@@ -403,7 +403,7 @@ fn cancelled_conversion() {
     let CallStep::Call { resume, .. } = c.begin(MathMethod::Abs, &args) else {
         panic!()
     };
-    c.host.cancel.set(true);
+    c.host.cancel.store(true, Relaxed);
     let result = ready(math_builtin::resume(
         &c.host,
         &mut c.budget,

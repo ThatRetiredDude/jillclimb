@@ -3,11 +3,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
@@ -58,14 +58,14 @@ enum Mode {
 
 #[derive(Default)]
 struct Probe {
-    live: Rc<Cell<usize>>,
-    cancelled: Rc<Cell<bool>>,
-    clock: Cell<Option<i64>>,
-    trace: RefCell<Vec<(&'static str, usize)>>,
+    live: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
+    clock: Mutex<Option<i64>>,
+    trace: Mutex<Vec<(&'static str, usize)>>,
     target: usize,
     mode: Mode,
     short_job_link: usize,
-    heap_read: Rc<HeapRead>,
+    heap_read: Arc<HeapRead>,
 }
 
 impl Probe {
@@ -81,9 +81,16 @@ impl Probe {
     where
         T: Default,
     {
-        assert!(!self.cancelled.get(), "host called after cancellation");
-        let index = self.trace.borrow().len();
-        self.trace.borrow_mut().push((name, count));
+        assert!(
+            !self.cancelled.load(Relaxed),
+            "host called after cancellation"
+        );
+        let index = {
+            let mut trace = self.trace.lock().unwrap();
+            let index = trace.len();
+            trace.push((name, count));
+            index
+        };
         let mode = if index == self.target {
             self.mode
         } else {
@@ -103,14 +110,14 @@ impl Probe {
         } else {
             Vec::new()
         };
-        self.live.set(self.live.get() + 1);
+        self.live.fetch_add(1, Relaxed);
         if name == "job_buffer" {
-            self.heap_read.remaining.set(self.short_job_link);
+            self.heap_read.remaining.store(self.short_job_link, Relaxed);
         }
         let buffer = Buffer {
-            live: Rc::clone(&self.live),
-            cancelled: Rc::clone(&self.cancelled),
-            heap_read: (name == "heap_slots").then(|| Rc::clone(&self.heap_read)),
+            live: Arc::clone(&self.live),
+            cancelled: Arc::clone(&self.cancelled),
+            heap_read: (name == "heap_slots").then(|| Arc::clone(&self.heap_read)),
             mode,
             data,
             other,
@@ -118,7 +125,10 @@ impl Probe {
         if matches!(mode, Mode::Resume | Mode::Drop | Mode::CancelPending) {
             let mut first = true;
             poll_fn(|cx| {
-                assert!(!self.cancelled.get(), "host poll after cancellation");
+                assert!(
+                    !self.cancelled.load(Relaxed),
+                    "host poll after cancellation"
+                );
                 if first {
                     first = false;
                     cx.waker().wake_by_ref();
@@ -130,7 +140,7 @@ impl Probe {
             .await;
         }
         if mode == Mode::CancelReady {
-            self.cancelled.set(true);
+            self.cancelled.store(true, Relaxed);
         }
         Ok(buffer)
     }
@@ -154,7 +164,7 @@ impl Probe {
             return None;
         }
         if self.mode == Mode::CancelPending {
-            self.cancelled.set(true);
+            self.cancelled.store(true, Relaxed);
         }
         let Poll::Ready(output) = pinned.as_mut().poll(&mut cx) else {
             panic!("stuck pending")
@@ -186,20 +196,20 @@ impl Probe {
         } else {
             self.target + 1
         };
-        assert_eq!(self.trace.borrow().as_slice(), &baseline[..length]);
+        assert_eq!(self.trace.lock().unwrap().as_slice(), &baseline[..length]);
     }
 }
 
 #[derive(Default)]
 struct HeapRead {
-    remaining: Cell<usize>,
-    cancel: Cell<bool>,
+    remaining: AtomicUsize,
+    cancel: AtomicBool,
 }
 
 struct Buffer<T> {
-    live: Rc<Cell<usize>>,
-    cancelled: Rc<Cell<bool>>,
-    heap_read: Option<Rc<HeapRead>>,
+    live: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
+    heap_read: Option<Arc<HeapRead>>,
     data: Vec<T>,
     other: Vec<T>,
     mode: Mode,
@@ -207,26 +217,26 @@ struct Buffer<T> {
 
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
-        self.live.set(self.live.get() - 1);
+        self.live.fetch_sub(1, Relaxed);
     }
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
     fn as_ref(&self) -> &[T] {
         if self.mode == Mode::CancelRead {
-            self.cancelled.set(true);
+            self.cancelled.store(true, Relaxed);
         }
         if let Some(read) = &self.heap_read
-            && let Some(left) = read.remaining.get().checked_sub(1)
+            && read
+                .remaining
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                == Ok(1)
         {
-            read.remaining.set(left);
-            if left == 0 {
-                if read.cancel.get() {
-                    self.cancelled.set(true);
-                    return &self.data;
-                }
-                return &self.data[..self.data.len() - 1];
+            if read.cancel.load(Relaxed) {
+                self.cancelled.store(true, Relaxed);
+                return &self.data;
             }
+            return &self.data[..self.data.len() - 1];
         }
         &self.data
     }
@@ -235,7 +245,7 @@ impl<T> AsRef<[T]> for Buffer<T> {
 impl<T> AsMut<[T]> for Buffer<T> {
     fn as_mut(&mut self) -> &mut [T] {
         if self.mode == Mode::CancelWrite {
-            self.cancelled.set(true);
+            self.cancelled.store(true, Relaxed);
         }
         if self.mode == Mode::Disjoint {
             &mut self.other
@@ -249,7 +259,7 @@ impl Host for Probe {
     type Error = io::Error;
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        Ok(self.clock.get())
+        Ok(*self.clock.lock().unwrap())
     }
 
     fn allow_string_compilation(&self) -> bool {
@@ -257,7 +267,7 @@ impl Host for Probe {
     }
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -269,8 +279,8 @@ type Trial = Option<Result<(), Fault<io::Error>>>;
 fn exercise(preset: &str, label: &str, purposes: &[&str], trial: impl Fn(&Probe) -> Trial) {
     let probe = Probe::default();
     trial(&probe).unwrap().unwrap();
-    assert_eq!(probe.live.get(), 0);
-    let trace = probe.trace.into_inner();
+    assert_eq!(probe.live.load(Relaxed), 0);
+    let trace = probe.trace.into_inner().unwrap();
     for &required in purposes {
         assert!(
             trace.iter().any(|(name, _)| *name == required),
@@ -282,13 +292,13 @@ fn exercise(preset: &str, label: &str, purposes: &[&str], trial: impl Fn(&Probe)
             let mut probe = Probe::new(target, mode);
             let result = trial(&probe);
             probe.verify(result, &trace);
-            assert_eq!(probe.live.get(), 0);
-            probe.cancelled.set(false);
+            assert_eq!(probe.live.load(Relaxed), 0);
+            probe.cancelled.store(false, Relaxed);
             probe.mode = Mode::Exact;
-            probe.trace.get_mut().clear();
+            probe.trace.get_mut().unwrap().clear();
             trial(&probe).unwrap().unwrap();
-            assert_eq!(probe.live.get(), 0);
-            assert_eq!(probe.trace.into_inner(), trace);
+            assert_eq!(probe.live.load(Relaxed), 0);
+            assert_eq!(probe.trace.into_inner().unwrap(), trace);
         }
     }
     if let Some(dir) = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
@@ -474,7 +484,7 @@ fn inspection_excludes_reentry() {
             Some(jillclimb::ErrorKind::Syntax)
         );
         drop(realm);
-        assert_eq!(host.live.get(), 0);
+        assert_eq!(host.live.load(Relaxed), 0);
     }
 }
 
@@ -558,7 +568,7 @@ fn execution_storage() {
             });
         }
         drop(template);
-        assert_eq!(owner.live.get(), 0);
+        assert_eq!(owner.live.load(Relaxed), 0);
     }
 }
 
@@ -629,7 +639,7 @@ fn restored_job_links() {
                     matches!(error, SnapshotError::Fault(Fault::Capacity)),
                     "{error:?}"
                 );
-                assert_eq!(host.live.get(), 0);
+                assert_eq!(host.live.load(Relaxed), 0);
             }
             host.short_job_link = 0;
             let copy = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
@@ -716,17 +726,17 @@ fn cancelled_timer_scan() {
         .unwrap();
         run(realm.execute(&code)).unwrap();
         let remaining = &host.heap_read.remaining;
-        remaining.set(usize::MAX);
+        remaining.store(usize::MAX, Relaxed);
         assert_eq!(run(realm.poll_timeout()).unwrap(), jillclimb::Timeout::Idle);
-        let reads = usize::MAX - remaining.get();
+        let reads = usize::MAX - remaining.load(Relaxed);
         assert_ne!(reads, 0);
-        host.heap_read.cancel.set(true);
-        remaining.set(reads);
+        host.heap_read.cancel.store(true, Relaxed);
+        remaining.store(reads, Relaxed);
         assert!(matches!(
             run(realm.poll_timeout()),
             Err(ExecutionError::Fault(Fault::Cancelled))
         ));
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert!(matches!(
             run(realm.run_next_job()),
             Err(ExecutionError::Fault(Fault::Cancelled))
@@ -759,17 +769,17 @@ fn finite_wait_storage() {
             &["buffer_bytes", "job_buffer", "frames"],
             |host| {
                 let realm = Realm::from_template(host, &policy, &template);
-                host.clock.set(Some(0));
+                *host.clock.lock().unwrap() = Some(0);
                 let trial = async {
                     pin!(realm.execute(&code)).await?;
-                    host.clock.set(Some(1));
-                    let start = host.trace.borrow().len();
+                    *host.clock.lock().unwrap() = Some(1);
+                    let start = host.trace.lock().unwrap().len();
                     assert!(matches!(
                         pin!(realm.poll_timeout()).await?,
                         jillclimb::Timeout::Fired
                     ));
                     assert!(
-                        host.trace.borrow()[start..]
+                        host.trace.lock().unwrap()[start..]
                             .iter()
                             .any(|(name, _)| *name == "string_units")
                     );

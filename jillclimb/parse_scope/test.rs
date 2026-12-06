@@ -3,22 +3,22 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use parse_core::ParseError;
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use syntax::{Id, Kind, Node, Span};
 
-struct CancelAfter(Cell<usize>);
+struct CancelAfter(AtomicUsize);
 
 impl Host for CancelAfter {
     type Error = Infallible;
 
     fn cancelled(&self) -> bool {
-        let left = self.0.get();
-        self.0.set(left.saturating_sub(1));
-        left == 0
+        self.0
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_err()
     }
 }
 
@@ -60,7 +60,7 @@ fn pair() -> [Node; 8] {
 /// A hash collision does not imply equality. Escaped equal names conflict.
 #[test]
 fn decoded_names() {
-    let host = CancelAfter(Cell::new(usize::MAX));
+    let host = CancelAfter(AtomicUsize::new(usize::MAX));
     let mut budget = Budget::new(&Policy::default());
     let mut nodes = pair();
     parse_scope::check(&host, &mut budget, r"a \u0069", &mut nodes).unwrap();
@@ -74,15 +74,15 @@ fn decoded_names() {
 #[test]
 fn all_stops() {
     let mut policy = Policy::permissive();
-    let host = CancelAfter(Cell::new(usize::MAX));
+    let host = CancelAfter(AtomicUsize::new(usize::MAX));
     let mut nodes = pair();
     let mut budget = Budget::new(&policy);
     let source = r"a \u0069";
     parse_scope::check(&host, &mut budget, source, &mut nodes).unwrap();
-    let polls = usize::MAX - host.0.get();
+    let polls = usize::MAX - host.0.load(Relaxed);
     let work = budget.used(Resource::ParseWork);
     for left in 0..polls {
-        let cancel = CancelAfter(Cell::new(left));
+        let cancel = CancelAfter(AtomicUsize::new(left));
         let result = parse_scope::check(&cancel, &mut Budget::new(&policy), source, &mut nodes);
         assert!(matches!(result, Err(ParseError::Fault(Fault::Cancelled))));
         assert_eq!(nodes, pair());
@@ -123,13 +123,13 @@ fn cancelled_function_bindings() {
         (tree, r"a \u0061"),
         (globals, r"a \u0061"),
     ] {
-        let host = CancelAfter(Cell::new(usize::MAX));
+        let host = CancelAfter(AtomicUsize::new(usize::MAX));
         let mut budget = Budget::new(&Policy::permissive());
         let mut nodes = tree;
         parse_scope::check(&host, &mut budget, source, &mut nodes).unwrap();
         assert_ne!(nodes, tree);
-        for polls in 0..usize::MAX - host.0.get() {
-            let host = CancelAfter(Cell::new(polls));
+        for polls in 0..usize::MAX - host.0.load(Relaxed) {
+            let host = CancelAfter(AtomicUsize::new(polls));
             let mut nodes = tree;
             let result = parse_scope::check(&host, &mut budget, source, &mut nodes);
             assert_eq!(result, Err(ParseError::Fault(Fault::Cancelled)));
@@ -143,7 +143,7 @@ fn cancelled_function_bindings() {
 fn cycle() {
     let mut nodes = pair();
     nodes[1].parent = Id::new(1);
-    let host = CancelAfter(Cell::new(usize::MAX));
+    let host = CancelAfter(AtomicUsize::new(usize::MAX));
     let mut budget = Budget::new(&Policy::permissive());
     let result = parse_scope::check(&host, &mut budget, r"a \u0069", &mut nodes);
     assert!(matches!(

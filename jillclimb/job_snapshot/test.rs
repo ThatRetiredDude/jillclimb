@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::pending;
 use std::io;
 use std::num::NonZeroU32;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
@@ -33,15 +33,15 @@ const CTOR: ObjectId = ObjectId::new(5);
 
 #[derive(Default)]
 struct Store {
-    mode: Rc<Cell<Mode>>,
-    cancel: Cell<bool>,
+    mode: Arc<Mutex<Mode>>,
+    cancel: AtomicBool,
 }
 
 impl Host for Store {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancel.get() || matches!(self.mode.get(), Mode::Cancelled)
+        self.cancel.load(Relaxed) || matches!(*self.mode.lock().unwrap(), Mode::Cancelled)
     }
 }
 
@@ -62,7 +62,8 @@ impl JobHost for Store {
     type JobBuffer = Buffer;
 
     async fn job_buffer(&self, n: usize) -> io::Result<Buffer> {
-        let slots = match self.mode.get() {
+        let mode = *self.mode.lock().unwrap();
+        let slots = match mode {
             Mode::Short => n - 1,
             Mode::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
             Mode::Pending => pending().await,
@@ -73,7 +74,7 @@ impl JobHost for Store {
                 .job_buffer(slots + 1)
                 .await
                 .map_err(io::Error::other)?,
-            mode: Rc::clone(&self.mode),
+            mode: Arc::clone(&self.mode),
             checked: false,
         })
     }
@@ -94,14 +95,14 @@ enum Mode {
 
 struct Buffer {
     slots: Vec<JobSlot>,
-    mode: Rc<Cell<Mode>>,
+    mode: Arc<Mutex<Mode>>,
     checked: bool,
 }
 
 impl AsRef<[JobSlot]> for Buffer {
     fn as_ref(&self) -> &[JobSlot] {
         let mut len = self.slots.len() - 1;
-        if self.checked && matches!(self.mode.get(), Mode::ShortRead) {
+        if self.checked && matches!(*self.mode.lock().unwrap(), Mode::ShortRead) {
             len -= 1;
         }
         &self.slots[..len]
@@ -111,7 +112,7 @@ impl AsRef<[JobSlot]> for Buffer {
 impl AsMut<[JobSlot]> for Buffer {
     fn as_mut(&mut self) -> &mut [JobSlot] {
         let mut len = self.slots.len() - 1;
-        if self.checked && matches!(self.mode.get(), Mode::LongWrite) {
+        if self.checked && matches!(*self.mode.lock().unwrap(), Mode::LongWrite) {
             len += 1;
         }
         self.checked = true;
@@ -121,8 +122,9 @@ impl AsMut<[JobSlot]> for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        if matches!(self.mode.get(), Mode::CancelOnDrop) {
-            self.mode.set(Mode::Cancelled);
+        let mut mode = self.mode.lock().unwrap();
+        if matches!(*mode, Mode::CancelOnDrop) {
+            *mode = Mode::Cancelled;
         }
     }
 }
@@ -301,7 +303,7 @@ impl Instance {
             match request.as_mut().poll(&mut cx) {
                 Poll::Ready(value) => value,
                 Poll::Pending => {
-                    host.cancel.set(true);
+                    host.cancel.store(true, Relaxed);
                     let Poll::Ready(result) = request.as_mut().poll(&mut cx) else {
                         panic!("cancelled restore did not complete")
                     };
@@ -472,7 +474,7 @@ fn failed_and_cancelled_restore() {
         let host = Store::default();
         let (checkpoint, tape) = Instance::example(&host, &policy).write(&host);
         for mode in [Mode::Refuse, Mode::Short, Mode::LongWrite, Mode::Pending] {
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             let result = Instance::restore(&host, tape.clone(), &checkpoint, &policy);
             match mode {
                 Mode::Short | Mode::LongWrite => {
@@ -487,9 +489,9 @@ fn failed_and_cancelled_restore() {
                 )),
                 _ => unreachable!(),
             }
-            host.cancel.set(false);
+            host.cancel.store(false, Relaxed);
         }
-        host.mode.set(Mode::Exact);
+        *host.mode.lock().unwrap() = Mode::Exact;
         Instance::restore(&host, tape, &checkpoint, &policy).unwrap();
     }
 }
@@ -505,7 +507,7 @@ fn changed_views_preserve_queue_and_charges() {
         let mut control = Instance::restore(&host, tape, &checkpoint, &policy).unwrap();
         let capacity = instance.jobs.capacity();
         for mode in [Mode::ShortRead, Mode::LongWrite] {
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             assert_eq!(instance.jobs.capacity(), capacity);
             let error = if matches!(mode, Mode::ShortRead) {
                 instance.jobs.peek().unwrap_err()
@@ -528,7 +530,7 @@ fn changed_views_preserve_queue_and_charges() {
                 );
             }
         }
-        host.mode.set(Mode::Exact);
+        *host.mode.lock().unwrap() = Mode::Exact;
         ready(instance.jobs.reserve(&host, &mut instance.budget)).unwrap();
         assert_eq!(instance.settle(&host), control.settle(&host));
     }
@@ -543,7 +545,7 @@ fn cancellation_during_job_buffer_retirement() {
         let mut instance = Instance::example(&host, &policy);
         let previous = instance.jobs.capacity();
         let memory = instance.budget.used(Resource::MemoryBytes);
-        host.mode.set(Mode::CancelOnDrop);
+        *host.mode.lock().unwrap() = Mode::CancelOnDrop;
         assert!(matches!(
             ready(instance.jobs.reserve(&host, &mut instance.budget)),
             Err(Fault::Cancelled)
@@ -556,7 +558,7 @@ fn cancellation_during_job_buffer_retirement() {
             instance.budget.used(Resource::MemoryBytes),
             memory + added * size_of::<JobSlot>()
         );
-        host.mode.set(Mode::Exact);
+        *host.mode.lock().unwrap() = Mode::Exact;
         assert!(matches!(
             instance.jobs.pop(&host, &mut instance.budget),
             Err(Fault::Cancelled)
@@ -843,23 +845,23 @@ fn changed_views_during_realm_capture() {
         .unwrap();
         assert!(promise.claim(pair));
         let outcome = Settlement::Fulfilled(Value::Null);
-        host.mode.set(Mode::LongWrite);
+        *host.mode.lock().unwrap() = Mode::LongWrite;
         assert!(matches!(
             jobs.prepare_settlement(promise, pair, outcome, |_| unreachable!()),
             Err(Fault::Capacity)
         ));
-        host.mode.set(Mode::Exact);
+        *host.mode.lock().unwrap() = Mode::Exact;
         let plan = jobs
             .prepare_settlement(promise, pair, outcome, |_| Ok(RealmId::new(2)))
             .unwrap();
-        host.mode.set(Mode::LongWrite);
+        *host.mode.lock().unwrap() = Mode::LongWrite;
         assert!(matches!(
             plan.commit(&host, &mut budget),
             Err(Fault::Capacity)
         ));
         assert_eq!(budget.used(Resource::Jobs), 0);
         assert_eq!(jobs.ready(), 0);
-        host.mode.set(Mode::Exact);
+        *host.mode.lock().unwrap() = Mode::Exact;
         let plan = jobs
             .prepare_settlement(promise, pair, outcome, |_| Ok(RealmId::PRIMARY))
             .unwrap();

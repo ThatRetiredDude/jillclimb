@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::future::{Future, pending};
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jobs::{
@@ -17,16 +17,16 @@ use value::{ObjectId, RealmId, Value};
 
 #[derive(Default)]
 struct Store {
-    mode: Cell<Mode>,
-    shorten: Rc<Cell<bool>>,
-    cancel: Cell<bool>,
+    mode: Mutex<Mode>,
+    shorten: Arc<AtomicBool>,
+    cancel: AtomicBool,
 }
 
 impl Host for Store {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancel.get()
+        self.cancel.load(Relaxed)
     }
 }
 
@@ -34,39 +34,40 @@ impl JobHost for Store {
     type JobBuffer = Slots;
 
     async fn job_buffer(&self, slots: usize) -> io::Result<Slots> {
-        let count = match self.mode.get() {
+        let mode = *self.mode.lock().unwrap();
+        let count = match mode {
             Mode::Exact => slots,
             Mode::Short => slots - 1,
             Mode::Long => slots + 1,
             Mode::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
             Mode::Suspend => pending().await,
             Mode::Cancel => {
-                self.cancel.set(true);
+                self.cancel.store(true, Relaxed);
                 slots
             }
         };
         Ok(Slots {
             data: vec![JobSlot::default(); count],
-            shorten: Rc::clone(&self.shorten),
+            shorten: Arc::clone(&self.shorten),
         })
     }
 }
 
 struct Slots {
     data: Vec<JobSlot>,
-    shorten: Rc<Cell<bool>>,
+    shorten: Arc<AtomicBool>,
 }
 
 impl AsRef<[JobSlot]> for Slots {
     fn as_ref(&self) -> &[JobSlot] {
-        let length = self.data.len() - usize::from(self.shorten.get());
+        let length = self.data.len() - usize::from(self.shorten.load(Relaxed));
         &self.data[..length]
     }
 }
 
 impl AsMut<[JobSlot]> for Slots {
     fn as_mut(&mut self) -> &mut [JobSlot] {
-        let length = self.data.len() - usize::from(self.shorten.get());
+        let length = self.data.len() - usize::from(self.shorten.load(Relaxed));
         &mut self.data[..length]
     }
 }
@@ -150,7 +151,7 @@ fn reactions_keep_order_through_growth_and_reuse() {
         assert!(!target.claim(pair));
     }
     assert_eq!(budget.used(Resource::Jobs), 8);
-    host.mode.set(Mode::Refuse);
+    *host.mode.lock().unwrap() = Mode::Refuse;
     for i in [1, 3, 5, 7, 0, 2, 4, 6, 8] {
         let promise = if i % 2 == 0 {
             first.promise()
@@ -290,7 +291,7 @@ fn failed_growth_retains_old_queue() {
         jobs.push_request(&host, &mut budget, owner, &mut requests, request(1))
             .unwrap();
         for mode in [Mode::Short, Mode::Long, Mode::Refuse, Mode::Suspend] {
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             let result = poll(jobs.reserve(&host, &mut budget));
             match mode {
                 Mode::Short | Mode::Long => {
@@ -310,7 +311,7 @@ fn failed_growth_retains_old_queue() {
                 Some(request(1))
             );
         }
-        host.mode.set(Mode::Exact);
+        *host.mode.lock().unwrap() = Mode::Exact;
         reserve(&mut jobs, &host, &mut budget).unwrap();
         assert_eq!(
             jobs.pop_request(&host, &mut budget, owner, &mut requests)
@@ -342,7 +343,7 @@ fn failed_growth_retains_old_queue() {
 fn cancellation_after_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Store::default();
-        host.mode.set(Mode::Cancel);
+        *host.mode.lock().unwrap() = Mode::Cancel;
         let mut budget = Budget::new(&policy);
         let mut jobs = Jobs::new();
         assert!(matches!(
@@ -360,14 +361,14 @@ fn cancellation_after_storage() {
 fn cancel_while_suspended() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Store::default();
-        host.mode.set(Mode::Suspend);
+        *host.mode.lock().unwrap() = Mode::Suspend;
         let mut budget = Budget::new(&policy);
         let mut jobs = Jobs::new();
         {
             let mut request = pin!(jobs.reserve(&host, &mut budget));
             let mut context = Context::from_waker(Waker::noop());
             assert!(request.as_mut().poll(&mut context).is_pending());
-            host.cancel.set(true);
+            host.cancel.store(true, Relaxed);
             assert!(matches!(
                 request.as_mut().poll(&mut context),
                 Poll::Ready(Err(Fault::Cancelled))
@@ -496,7 +497,7 @@ fn independent_requests() {
             Err(Fault::InvalidState)
         ));
         assert_eq!(budget.used(Resource::Jobs), 36);
-        host.mode.set(Mode::Refuse);
+        *host.mode.lock().unwrap() = Mode::Refuse;
         for i in 0..12 {
             assert_eq!(one.count(), 12 - i);
             assert_eq!(
@@ -578,7 +579,7 @@ fn later_queue_capacity() {
         }
         let before = requests;
         let capacity = jobs.capacity();
-        host.shorten.set(true);
+        host.shorten.store(true, Relaxed);
         assert_eq!(jobs.capacity(), capacity);
         assert!(matches!(
             jobs.first_request(owner, requests),
@@ -594,7 +595,7 @@ fn later_queue_capacity() {
             budget.used(Resource::MemoryBytes),
             capacity * size_of::<JobSlot>()
         );
-        host.shorten.set(false);
+        host.shorten.store(false, Relaxed);
         for i in 0..2 {
             assert_eq!(
                 jobs.pop_request(&host, &mut budget, owner, &mut requests)
@@ -678,12 +679,12 @@ fn interrupted_realm_selection() {
         let captured = jobs
             .prepare_settlement(promise, pair, fulfilled, |_| Ok(RealmId::new(99)))
             .unwrap();
-        host.cancel.set(true);
+        host.cancel.store(true, Relaxed);
         assert!(matches!(
             captured.commit(&host, &mut budget),
             Err(Fault::Cancelled)
         ));
-        host.cancel.set(false);
+        host.cancel.store(false, Relaxed);
         assert!(jobs.peek().unwrap().is_none());
         assert_eq!(budget.used(Resource::Jobs), 0);
         assert_eq!(promise.dormant().count(), 1);

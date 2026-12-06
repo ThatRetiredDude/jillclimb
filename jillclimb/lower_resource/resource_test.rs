@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread;
 
 use host::{Local, implement_storage, run};
@@ -12,7 +12,7 @@ use jillclimb::{
 };
 
 struct Counter {
-    checks: Cell<usize>,
+    checks: AtomicUsize,
     stop: usize,
 }
 
@@ -20,8 +20,7 @@ impl Host for Counter {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        let count = self.checks.get();
-        self.checks.set(count + 1);
+        let count = self.checks.fetch_add(1, Relaxed);
         count >= self.stop
     }
 }
@@ -256,7 +255,7 @@ fn terminal_during_disposal() {
     let mut policy = Policy::permissive();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let counter = Counter {
-        checks: Cell::new(0),
+        checks: AtomicUsize::new(0),
         stop: usize::MAX,
     };
     let short = run(compile(
@@ -268,13 +267,13 @@ fn terminal_during_disposal() {
     .unwrap();
     let result = run(Realm::new(&counter, &policy).execute(&short)).unwrap();
     assert_eq!(result, Value::Number(1.0));
-    let start = counter.checks.replace(0);
+    let start = counter.checks.swap(0, Relaxed);
     let result = run(Realm::new(&counter, &policy).execute(&program)).unwrap();
     assert_eq!(result, Value::Number(101.0));
-    let end = counter.checks.get();
+    let end = counter.checks.load(Relaxed);
     assert!(start < end);
     let counter = Counter {
-        checks: Cell::new(0),
+        checks: AtomicUsize::new(0),
         stop: start.midpoint(end),
     };
     assert!(matches!(

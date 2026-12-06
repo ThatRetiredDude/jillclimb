@@ -2,11 +2,11 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::fmt;
 use std::future::pending;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 
 use bigint_store::{BigIntHost, BigInts};
@@ -93,15 +93,15 @@ impl Fixture {
 
 #[derive(Default)]
 struct Provider {
-    reply: Cell<Reply>,
-    cancelled: Rc<Cell<bool>>,
+    reply: Mutex<Reply>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Host for Provider {
     type Error = fmt::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -122,14 +122,15 @@ impl HeapHost for Provider {
     }
 
     async fn string_units(&self, count: usize) -> Result<Units, fmt::Error> {
-        let (size, later, flag) = match self.reply.replace(Reply::Ready) {
+        let reply = core::mem::take(&mut *self.reply.lock().unwrap());
+        let (size, later, flag) = match reply {
             Reply::Ready => (count, None, None),
             Reply::Refuse => return Err(fmt::Error),
             Reply::Short => (0, None, None),
             Reply::Shrink => (count, Some(count.checked_sub(1).unwrap()), None),
             Reply::Grow => (count, Some(count.checked_add(1).unwrap()), None),
             Reply::Pending => return pending().await,
-            Reply::CancelOnDrop => (count, None, Some(Rc::clone(&self.cancelled))),
+            Reply::CancelOnDrop => (count, None, Some(Arc::clone(&self.cancelled))),
         };
         Ok(Units {
             storage: vec![u16::MAX; size],
@@ -156,7 +157,7 @@ struct Units {
     storage: Vec<u16>,
     later: Option<usize>,
     checked: bool,
-    flag: Option<Rc<Cell<bool>>>,
+    flag: Option<Arc<AtomicBool>>,
 }
 
 impl AsRef<[u16]> for Units {
@@ -180,7 +181,7 @@ impl AsMut<[u16]> for Units {
 impl Drop for Units {
     fn drop(&mut self) {
         if let Some(flag) = &self.flag {
-            flag.set(true);
+            flag.store(true, Relaxed);
         }
     }
 }
@@ -344,7 +345,7 @@ fn scratch_lifetime() {
             (Reply::Shrink, Fault::Capacity),
             (Reply::Grow, Fault::Capacity),
         ] {
-            host.reply.set(reply);
+            *host.reply.lock().unwrap() = reply;
             assert_eq!(
                 ready(format_with_integers(
                     &host,
@@ -361,7 +362,7 @@ fn scratch_lifetime() {
             assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(budget.used(Resource::MemoryBytes), bytes);
         }
-        host.reply.set(Reply::Pending);
+        *host.reply.lock().unwrap() = Reply::Pending;
         {
             let request = pin!(format_with_integers(
                 &host,
@@ -395,7 +396,7 @@ fn scratch_lifetime() {
             panic!("{done:?}")
         };
         assert_eq!(heap.string(id).unwrap(), b"123,456".map(u16::from));
-        host.reply.set(Reply::CancelOnDrop);
+        *host.reply.lock().unwrap() = Reply::CancelOnDrop;
         let options = Options {
             grouping: Grouping::Off,
             ..options
@@ -415,7 +416,7 @@ fn scratch_lifetime() {
         assert_eq!(heap.slot_count().unwrap(), 1);
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
         assert_eq!(budget.used(Resource::HostOperations), 0);
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert_eq!(budget.check(&host), Err(Fault::Cancelled));
     }
 }
@@ -446,7 +447,7 @@ fn cancelled_invalid_range() {
                     (Reply::Ready, Ok(BuiltinStep::Error(error))),
                     (Reply::CancelOnDrop, Err(Fault::Cancelled)),
                 ] {
-                    host.reply.set(reply);
+                    *host.reply.lock().unwrap() = reply;
                     assert_eq!(
                         ready(format_with_integers(
                             &host,
@@ -463,7 +464,7 @@ fn cancelled_invalid_range() {
                     assert_eq!(budget.used(Resource::HostOperations), 0);
                     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
                 }
-                host.cancelled.set(false);
+                host.cancelled.store(false, Relaxed);
                 assert_eq!(budget.check(&host), Err(Fault::Cancelled));
             }
         }

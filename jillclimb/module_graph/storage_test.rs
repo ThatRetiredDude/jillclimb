@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
@@ -30,25 +30,26 @@ const ROOT: ModuleKey = ModuleKey(0);
 
 #[derive(Default)]
 struct Loader {
-    pause: Cell<Option<(Boundary, Action)>>,
-    visits: Cell<usize>,
-    cancelled: Cell<bool>,
-    live: Rc<Cell<bool>>,
+    pause: Mutex<Option<(Boundary, Action)>>,
+    visits: AtomicUsize,
+    cancelled: AtomicBool,
+    live: Arc<AtomicBool>,
 }
 
 impl Loader {
     async fn enter(&self, boundary: Boundary) -> io::Result<Action> {
-        self.visits.set(self.visits.get() + 1);
-        let Some((target, action)) = self.pause.get() else {
+        self.visits.fetch_add(1, Relaxed);
+        let pause = self
+            .pause
+            .lock()
+            .unwrap()
+            .take_if(|(target, _)| *target == boundary);
+        let Some((_, action)) = pause else {
             return Ok(Action::Resume);
         };
-        if target != boundary {
-            return Ok(Action::Resume);
-        }
-        self.pause.set(None);
         let mut first = true;
         poll_fn(|cx| {
-            assert!(!self.cancelled.get(), "cancelled request polled");
+            assert!(!self.cancelled.load(Relaxed), "cancelled request polled");
             if first {
                 first = false;
                 cx.waker().wake_by_ref();
@@ -59,7 +60,7 @@ impl Loader {
         })
         .await;
         if action == Action::CancelReady {
-            self.cancelled.set(true);
+            self.cancelled.store(true, Relaxed);
             return Ok(Action::Resume);
         }
         if action == Action::Refuse {
@@ -73,7 +74,7 @@ impl Host for Loader {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -87,11 +88,11 @@ impl ModuleLoader for Loader {
 
     async fn module_buffer(&self, count: usize) -> io::Result<Scratch> {
         let slots = host::storage(count).map_err(io::Error::other)?;
-        assert!(!self.live.replace(true));
+        assert!(!self.live.swap(true, Relaxed));
         let mut scratch = Scratch {
             slots,
             other: None,
-            live: Rc::clone(&self.live),
+            live: Arc::clone(&self.live),
         };
         match self.enter(Boundary::Buffer).await? {
             Action::Short => {
@@ -138,7 +139,7 @@ impl ModuleLoader for Loader {
 struct Scratch {
     slots: Vec<ModuleSlot>,
     other: Option<Vec<ModuleSlot>>,
-    live: Rc<Cell<bool>>,
+    live: Arc<AtomicBool>,
 }
 
 impl AsRef<[ModuleSlot]> for Scratch {
@@ -155,7 +156,7 @@ impl AsMut<[ModuleSlot]> for Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        assert!(self.live.replace(false));
+        assert!(self.live.swap(false, Relaxed));
     }
 }
 
@@ -233,20 +234,20 @@ fn trial(programs: &[Program<Vec<u8>>], policy: &Policy, boundary: Boundary, act
     let host = Loader::default();
     let realm = Realm::new(&host, policy);
     run(realm.execute_module(ROOT, programs, &host)).unwrap();
-    assert_eq!(host.visits.get(), 3);
+    assert_eq!(host.visits.load(Relaxed), 3);
     assert_eq!(
         script(&realm, "let first=read; next()"),
         Value::Number(41.0)
     );
     let mut original = Output::new(Encoding::Fixed);
     let before = realm.snapshot(&mut original).unwrap();
-    host.pause.set(Some((boundary, action)));
+    *host.pause.lock().unwrap() = Some((boundary, action));
     {
         let mut operation = pin!(realm.execute_module(ROOT, programs, &host));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(operation.as_mut().poll(&mut cx).is_pending());
-        assert!(host.live.get());
-        let visits = host.visits.get();
+        assert!(host.live.load(Relaxed));
+        let visits = host.visits.load(Relaxed);
         assert!(matches!(
             realm.snapshot(&mut Output::new(Encoding::Fixed)),
             Err(SnapshotError::Busy)
@@ -255,18 +256,18 @@ fn trial(programs: &[Program<Vec<u8>>], policy: &Policy, boundary: Boundary, act
             run(realm.execute_module(ROOT, programs, &host)),
             Err(ModuleError::Execution(ExecutionError::Busy))
         ));
-        assert_eq!(host.visits.get(), visits);
+        assert_eq!(host.visits.load(Relaxed), visits);
         if action != Action::Drop {
-            host.cancelled.set(action == Action::Cancel);
+            host.cancelled.store(action == Action::Cancel, Relaxed);
             let Poll::Ready(result) = operation.as_mut().poll(&mut cx) else {
                 panic!("loader suspended twice")
             };
             action.check(result);
         }
     }
-    assert!(!host.live.get());
+    assert!(!host.live.load(Relaxed));
     if matches!(action, Action::Cancel | Action::CancelReady) {
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert!(matches!(
             run(realm.execute_module(ROOT, programs, &host)),
             Err(ModuleError::Execution(ExecutionError::Fault(
@@ -310,7 +311,7 @@ fn trial(programs: &[Program<Vec<u8>>], policy: &Policy, boundary: Boundary, act
             Value::Number(4142.0)
         );
     }
-    assert!(!host.live.get());
+    assert!(!host.live.load(Relaxed));
 }
 
 /// Abandoning a suspended request releases its scratch and preserves older
@@ -364,7 +365,7 @@ fn zero_limits() {
                 run(realm.execute_module(ROOT, &programs, &host)),
                 Err(ModuleError::Execution(ExecutionError::Fault(Fault::Exhausted(r)))) if r == resource
             ));
-            assert_eq!(host.visits.get(), 0);
+            assert_eq!(host.visits.load(Relaxed), 0);
         }
     }
 }

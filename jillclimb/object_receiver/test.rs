@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use call::{BuiltinStep::Return, CallStep, CallStep::Complete};
 use heap::{Heap, HeapHost, ObjectKind, ProxyKind, ProxySlots};
@@ -12,15 +12,15 @@ use policy::{Budget, Fault, Host, Policy};
 use property::{Change, Descriptor, Partial};
 use value::{PropertyKey, StringId, Value};
 
-struct Probe(Cell<usize>);
+struct Probe(AtomicUsize);
 
 impl Host for Probe {
     type Error = <Local as Host>::Error;
 
     fn cancelled(&self) -> bool {
-        let left = self.0.get();
-        self.0.set(left.saturating_sub(1));
-        left == 0
+        self.0
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_err()
     }
 }
 
@@ -47,7 +47,7 @@ fn wrapper_publication() {
 }
 
 fn publish(policy: &Policy, left: usize) -> bool {
-    let host = Probe(Cell::new(usize::MAX));
+    let host = Probe(AtomicUsize::new(usize::MAX));
     let mut heap = Heap::new();
     let mut budget = Budget::new(policy);
     let count = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 12;
@@ -94,7 +94,7 @@ fn publish(policy: &Policy, left: usize) -> bool {
     assert_eq!(receiver.value(), subject);
     assert_eq!(heap.slot_count().unwrap(), slots);
 
-    host.0.set(left);
+    host.0.store(left, Relaxed);
     let result = ready(receiver.get(&host, &mut budget, &mut heap, &[112]));
     match result {
         Err(Fault::Cancelled) => {
@@ -114,7 +114,7 @@ fn publish(policy: &Policy, left: usize) -> bool {
         }
         other => panic!("{other:?}"),
     }
-    host.0.set(usize::MAX);
+    host.0.store(usize::MAX, Relaxed);
     let Value::Object(wrapper) = receiver.value() else {
         panic!()
     };
@@ -166,7 +166,7 @@ fn intercepted_wrapper() {
 }
 
 fn intercepted(policy: &Policy, left: usize) -> bool {
-    let host = Probe(Cell::new(usize::MAX));
+    let host = Probe(AtomicUsize::new(usize::MAX));
     let mut heap = Heap::new();
     let mut budget = Budget::new(policy);
     let count = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 12;
@@ -211,9 +211,9 @@ fn intercepted(policy: &Policy, left: usize) -> bool {
     assert_eq!(heap.slot_count().unwrap(), slots);
 
     let name = [65, 0xd800];
-    host.0.set(left);
+    host.0.store(left, Relaxed);
     let step = ready(receiver.get(&host, &mut budget, &mut heap, &name));
-    host.0.set(usize::MAX);
+    host.0.store(usize::MAX, Relaxed);
     let step = match step {
         Ok(step) => step,
         Err(Fault::Cancelled) => {
