@@ -37,6 +37,7 @@ fn retained_sites() {
                 &Local,
                 &mut budget,
                 ObjectKind::Function {
+                    home: None,
                     program: id.0,
                     function: i,
                     environment: 0,
