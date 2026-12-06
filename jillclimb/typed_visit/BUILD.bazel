@@ -1,0 +1,30 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "typed_visit",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/array_visit",
+        "//jillclimb/bigint_store",
+        "//jillclimb/buffers",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/length",
+        "//jillclimb/policy",
+        "//jillclimb/typed_index",
+        "//jillclimb/value",
+        "//jillclimb/view_access",
+    ],
+)
+
+host_test(
+    name = "script_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

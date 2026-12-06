@@ -14,9 +14,16 @@ use policy::Fault;
 use value::Value;
 use view_access::Views;
 
+macro_rules! invoke {
+    ($output:ident, $kind:ident, $handler:expr) => {
+        pin!(call::wrap(pin!($handler), Resume::$kind, &mut $output)).await
+    };
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
     Codec(uint8_builtin::Resume),
+    Visit(typed_visit::Resume),
     Reflect(view_reflect::Resume),
     Atomics(atomics_builtin::Resume),
 }
@@ -41,19 +48,24 @@ pub async fn begin<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
+    let mut output = Err(Fault::InvalidState);
     if let Some(target) = view_reflect::Target::select(state.heap, method, call)? {
-        let step = pin!(target.begin(state, call)).await?;
-        return Ok(step.map_resume(Resume::Reflect));
+        invoke!(output, Reflect, target.begin(state, call));
+        return output;
     }
     if let Builtin::Atomics(m) = method {
-        let step = pin!(atomics_builtin::begin(state, m, call)).await?;
-        return Ok(step.map_resume(Resume::Atomics));
+        invoke!(output, Atomics, atomics_builtin::begin(state, m, call));
+        return output;
     }
-    if let Builtin::TypedArray(m) = method
-        && uint8_builtin::handles(m)
-    {
-        let step = pin!(uint8_builtin::begin(state, m, call)).await?;
-        return Ok(step.map_resume(Resume::Codec));
+    if let Builtin::TypedArray(m) = method {
+        if uint8_builtin::handles(m) {
+            invoke!(output, Codec, uint8_builtin::begin(state, m, call));
+            return output;
+        }
+        if let Some(visit) = typed_visit::Method::select(m) {
+            invoke!(output, Visit, visit.begin(state, call));
+            return output;
+        }
     }
     let done = if matches!(
         method,
@@ -92,15 +104,20 @@ pub async fn resume<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    Ok(match next {
-        Resume::Reflect(next) => pin!(view_reflect::resume(state, next, call, result))
-            .await?
-            .map_resume(Resume::Reflect),
-        Resume::Atomics(next) => pin!(atomics_builtin::resume(state, next, result))
-            .await?
-            .map_resume(Resume::Atomics),
-        Resume::Codec(next) => pin!(uint8_builtin::resume(state, next, result))
-            .await?
-            .map_resume(Resume::Codec),
-    })
+    let mut output = Err(Fault::InvalidState);
+    match next {
+        Resume::Visit(next) => invoke!(output, Visit, next.resume(state, result)),
+        Resume::Reflect(next) => invoke!(
+            output,
+            Reflect,
+            view_reflect::resume(state, next, call, result)
+        ),
+        Resume::Atomics(next) => invoke!(
+            output,
+            Atomics,
+            atomics_builtin::resume(state, next, result)
+        ),
+        Resume::Codec(next) => invoke!(output, Codec, uint8_builtin::resume(state, next, result)),
+    }
+    output
 }

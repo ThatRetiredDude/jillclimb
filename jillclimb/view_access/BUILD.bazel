@@ -24,6 +24,7 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/descriptor_value",
         "//jillclimb/key_list",
+        "//jillclimb/length",
     ],
 )
 

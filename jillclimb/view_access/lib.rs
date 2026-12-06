@@ -11,6 +11,7 @@ use buffer_builtin::{Backing, Failure, Inputs};
 use buffers::{BufferHost, Buffers};
 use call::ErrorKind;
 use heap::{Heap, HeapHost, ObjectKind};
+use length::Length;
 use policy::{Budget, Fault, Resource};
 use property::{Change, Descriptor, Partial};
 use typed_array::TypedArray;
@@ -87,6 +88,18 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         self.budget.check(host)?;
         batch.commit();
         Ok(result)
+    }
+
+    /// After the brand check, distinguish a valid empty view from
+    /// an out-of-bounds view or a detached buffer.
+    pub fn length(&self, source: ObjectId) -> Result<Option<Length>, Fault<H::Error>> {
+        let indexed = self.indexed(source)?;
+        let Ok(bounds) = indexed.view.bounds(indexed.backing.shape) else {
+            return Ok(None);
+        };
+        let size = indexed.view.element().size();
+        let n = bounds.len().checked_div(size).ok_or(Fault::InvalidState)?;
+        Ok(Some(Length::new(n).ok_or(Fault::Overflow)?))
     }
 
     /// Numeric [[Delete]] returns the inverse of this result.

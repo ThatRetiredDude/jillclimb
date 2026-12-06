@@ -82,7 +82,7 @@ where
     };
     if call.new_target.is_some()
         || !matches!(views.heap.kind(source)?, ObjectKind::TypedArray { .. })
-        || length(views, source)?.is_none()
+        || views.length(source)?.is_none()
     {
         return Ok(TYPE_ERROR);
     }
@@ -133,7 +133,7 @@ where
     if call.new_target.is_some() {
         return Ok(Some(TYPE_ERROR));
     }
-    let Some(length) = length(views, source)? else {
+    let Some(length) = views.length(source)? else {
         return Ok(Some(TYPE_ERROR));
     };
     let position = Length::new(index).ok_or(Fault::InvalidState)?;
@@ -184,17 +184,4 @@ where
     };
     publish();
     Ok(Some(BuiltinStep::Return(Value::Object(result))))
-}
-
-fn length<H>(views: &Views<'_, H>, source: ObjectId) -> Result<Option<Length>, Fault<H::Error>>
-where
-    H: HeapHost + BufferHost + BigIntHost,
-{
-    let indexed = views.indexed(source)?;
-    let Ok(bounds) = indexed.view.bounds(indexed.backing.shape) else {
-        return Ok(None);
-    };
-    let size = indexed.view.element().size();
-    let n = bounds.len().checked_div(size).ok_or(Fault::InvalidState)?;
-    Ok(Some(Length::new(n).ok_or(Fault::Overflow)?))
 }
