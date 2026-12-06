@@ -7,7 +7,8 @@ use call::ErrorKind;
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{
-    ArrayMethod, Builtin, FunctionMethod, Intrinsic, Key, ProxyMethod, WellKnownSymbol,
+    ArrayMethod, Builtin, CollatorMethod, FunctionMethod, Intrinsic, Key, ProxyMethod,
+    WellKnownSymbol,
 };
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
@@ -769,4 +770,44 @@ fn disposable_stacks() {
                 .eq(name.encode_utf16())
         );
     }
+}
+
+/// Collator lives on Intl. Its prototype is an ordinary object with a
+/// configurable, getter-only compare property.
+#[test]
+fn collator() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let name = key(&heap, &mut budget, Key::String("Collator"));
+    let global = heap.intrinsic(Intrinsic::Global).unwrap();
+    assert!(
+        heap.own(&Local, &mut budget, global, name)
+            .unwrap()
+            .is_none()
+    );
+    let ctor = object(own(
+        &heap,
+        &mut budget,
+        Intrinsic::Intl,
+        Key::String("Collator"),
+    ));
+    assert_eq!(ctor, heap.intrinsic(Intrinsic::Collator).unwrap());
+    let prototype = Intrinsic::CollatorPrototype;
+    assert_eq!(
+        heap.kind(heap.intrinsic(prototype).unwrap()).unwrap(),
+        ObjectKind::Ordinary
+    );
+    let compare = own(&heap, &mut budget, prototype, Key::String("compare"));
+    assert!(compare.configurable && !compare.enumerable);
+    let Kind::Accessor {
+        get: Some(get),
+        set: None,
+    } = compare.kind
+    else {
+        panic!("missing compare getter")
+    };
+    assert_eq!(
+        heap.kind(get).unwrap(),
+        ObjectKind::Builtin(Builtin::Collator(CollatorMethod::Compare))
+    );
 }

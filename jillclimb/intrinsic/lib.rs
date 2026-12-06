@@ -358,6 +358,8 @@ intrinsics! {
     149 DisposableStackPrototype => ObjectPrototype;
     150 AsyncDisposableStack => FunctionPrototype;
     151 AsyncDisposableStackPrototype => ObjectPrototype;
+    152 Collator => FunctionPrototype;
+    153 CollatorPrototype => ObjectPrototype;
 }
 
 symbols! {
@@ -1155,6 +1157,18 @@ builtins! {
             2501 Next(1, "next");
             2502 Return(1, "return");
             2503 Throw(1, "throw");
+        }
+    }
+    Collator(CollatorMethod) {
+        Intl {
+            4200 Constructor(0, "Collator", Collator, CollatorPrototype);
+        }
+        Collator {
+            4201 SupportedLocalesOf(1, "supportedLocalesOf");
+        }
+        CollatorPrototype {
+            4202 ResolvedOptions(0, "resolvedOptions");
+            4203 Compare(0, get "compare");
         }
     }
     Locale(LocaleMethod) {
