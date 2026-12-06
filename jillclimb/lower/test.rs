@@ -28,6 +28,17 @@ impl Host for Storage {
 
 impl CodeHost for Storage {
     type BytecodeBuffer = Vec<u8>;
+    type VerificationSlots = Vec<bytecode::VerificationSlot>;
+
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count)?;
+        rows.resize_with(count, bytecode::VerificationSlot::default);
+        Ok(rows)
+    }
 
     async fn bytecode_buffer(&self, bytes: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
         if self.pause == Some(Request::Code) {

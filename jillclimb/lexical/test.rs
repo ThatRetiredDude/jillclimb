@@ -38,6 +38,17 @@ impl Host for Local {
 
 impl CodeHost for Local {
     type BytecodeBuffer = Vec<u8>;
+    type VerificationSlots = Vec<bytecode::VerificationSlot>;
+
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count).map_err(|_| fmt::Error)?;
+        rows.resize_with(count, bytecode::VerificationSlot::default);
+        Ok(rows)
+    }
 
     async fn bytecode_buffer(&self, bytes: usize) -> Result<Vec<u8>, Self::Error> {
         Ok(vec![0; bytes])
@@ -110,7 +121,7 @@ fn program(
         code.emit(*instruction).unwrap();
     }
     code.emit(Instruction::Return { src: Register(0) }).unwrap();
-    code.finish(&READY, &mut memory).unwrap()
+    run(code.finish(&READY, &mut memory)).unwrap()
 }
 
 /// Materialization preserves unpaired surrogates and interns identical

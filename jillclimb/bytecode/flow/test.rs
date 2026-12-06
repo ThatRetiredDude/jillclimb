@@ -1,0 +1,532 @@
+//! Exercise structural control-flow checks through real emission and restore.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::convert::Infallible;
+use std::future::poll_fn;
+use std::io;
+use std::pin::pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+
+use bytecode::{
+    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Function, FunctionKind, Instruction,
+    Layout, Program, Register, Sections, Target, VerificationSlot,
+};
+use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
+
+const R: Register = Register(0);
+const ENTER: Instruction = Instruction::EnterScope;
+const LEAVE: Instruction = Instruction::LeaveScope;
+const RET: Instruction = Instruction::Return { src: R };
+const THROW: Instruction = Instruction::Throw { src: R };
+const BLOCK: [Instruction; 3] = [ENTER, LEAVE, RET];
+
+#[derive(Default)]
+struct Storage {
+    cancelled: Rc<Cell<bool>>,
+    requests: Cell<usize>,
+    mode: Cell<Mode>,
+}
+
+impl Storage {
+    async fn assemble(
+        &self,
+        budget: &mut Budget,
+        operations: &[Instruction],
+        function: Option<FunctionKind>,
+    ) -> Result<Program<Vec<u8>>, Fault<io::Error>> {
+        let layout = Layout {
+            registers: 1,
+            constants: 0,
+            instructions: u32::try_from(operations.len()).unwrap(),
+        };
+        let sections = Sections {
+            functions: u32::from(function.is_some()),
+            ..Sections::default()
+        };
+        let (mut code, mut memory) = Builder::with_sections(
+            self,
+            budget,
+            "",
+            CompileOptions::default(),
+            layout,
+            sections,
+        )
+        .await?;
+        if let Some(kind) = function {
+            code.function(Function {
+                entry: Target(1),
+                kind,
+                registers: 1,
+                strict: false,
+                length: 0,
+                name: None,
+                source_start: 0,
+                source_end: 0,
+            })
+            .unwrap();
+        }
+        for &op in operations {
+            code.emit(op).unwrap();
+        }
+        let program = code.finish(self, &mut memory).await?;
+        assert_eq!(memory.used(Resource::HostOperations), 0);
+        assert_eq!(memory.used(Resource::MemoryBytes), program.byte_len());
+        memory.keep();
+        Ok(program)
+    }
+
+    fn released(&self, budget: &Budget) {
+        assert_eq!(Rc::strong_count(&self.cancelled), 1);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+impl Host for Storage {
+    type Error = io::Error;
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+impl CodeHost for Storage {
+    type BytecodeBuffer = Vec<u8>;
+    type VerificationSlots = Slots;
+
+    async fn bytecode_buffer(&self, count: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(count).map_err(io::Error::other)?;
+        bytes.resize(count, 0xff);
+        Ok(bytes)
+    }
+
+    async fn verification_slots(&self, count: usize) -> io::Result<Slots> {
+        self.requests.set(self.requests.get() + 1);
+        let mode = self.mode.get();
+        let len = match mode {
+            Mode::Short => count - 1,
+            Mode::Long | Mode::Offset => count + 1,
+            Mode::Refuse => return Err(io::ErrorKind::PermissionDenied.into()),
+            Mode::Normal | Mode::Pause | Mode::CancelOnDrop => count,
+        };
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(len).map_err(io::Error::other)?;
+        rows.resize_with(len, VerificationSlot::default);
+        let slots = Slots {
+            rows,
+            mode,
+            cancelled: Rc::clone(&self.cancelled),
+        };
+        if mode == Mode::Pause {
+            poll_fn(|_| {
+                if self.mode.get() == Mode::Pause {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+        }
+        Ok(slots)
+    }
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Mode {
+    #[default]
+    Normal,
+    Short,
+    Long,
+    Offset,
+    Refuse,
+    Pause,
+    CancelOnDrop,
+}
+
+struct Slots {
+    rows: Vec<VerificationSlot>,
+    mode: Mode,
+    cancelled: Rc<Cell<bool>>,
+}
+
+impl AsRef<[VerificationSlot]> for Slots {
+    fn as_ref(&self) -> &[VerificationSlot] {
+        &self.rows[usize::from(self.mode == Mode::Offset)..]
+    }
+}
+
+impl AsMut<[VerificationSlot]> for Slots {
+    fn as_mut(&mut self) -> &mut [VerificationSlot] {
+        let end = self.rows.len() - usize::from(self.mode == Mode::Offset);
+        &mut self.rows[..end]
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        if self.mode == Mode::CancelOnDrop {
+            self.cancelled.set(true);
+        }
+    }
+}
+
+struct Stream(Vec<Atom>);
+impl Writer for Stream {
+    type Error = Infallible;
+    fn write(&mut self, atom: Atom) -> Result<(), Infallible> {
+        self.0.push(atom);
+        Ok(())
+    }
+}
+struct Input<'a>(std::slice::Iter<'a, Atom>);
+impl Reader for Input<'_> {
+    type Error = Infallible;
+    fn read(&mut self) -> Result<Option<Atom>, Infallible> {
+        Ok(self.0.next().copied())
+    }
+}
+
+fn ready<T>(future: impl Future<Output = T>) -> T {
+    let Poll::Ready(result) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("unexpected suspension")
+    };
+    result
+}
+
+fn jump(target: u32) -> Instruction {
+    Instruction::Jump {
+        target: Target(target),
+    }
+}
+fn branch(target: u32) -> Instruction {
+    Instruction::Branch {
+        test: R,
+        when: Condition::Truthy,
+        target: Target(target),
+    }
+}
+fn handler(target: u32, scopes: u32) -> Instruction {
+    Instruction::Handler {
+        dst: R,
+        target: Target(target),
+        scopes,
+    }
+}
+
+fn accepts(ops: &[Instruction], function: Option<FunctionKind>) -> bool {
+    let storage = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    match ready(storage.assemble(&mut budget, ops, function)) {
+        Ok(_) => true,
+        Err(Fault::InvalidState) => {
+            storage.released(&budget);
+            false
+        }
+        Err(fault) => panic!("unexpected error {fault}"),
+    }
+}
+
+/// Joins agree on lexical depth, including back edges. A frame may return
+/// with scopes still active, and unreachable cleanup cannot underflow it.
+#[test]
+fn scope_paths() {
+    let clone = Instruction::CloneScope;
+    for ops in [
+        &[ENTER, clone, LEAVE, RET][..],
+        &[ENTER, RET, LEAVE, LEAVE, RET],
+        &[jump(2), LEAVE, RET],
+        &[ENTER, LEAVE, jump(0)],
+        &[branch(3), ENTER, LEAVE, RET],
+    ] {
+        assert!(accepts(ops, None), "{ops:?}");
+    }
+    for ops in [
+        &[LEAVE, RET][..],
+        &[clone, RET],
+        &[ENTER, jump(0)],
+        &[branch(2), ENTER, RET],
+        &[ENTER, LEAVE, branch(1), RET],
+        &[jump(2), ENTER, LEAVE, RET],
+    ] {
+        assert!(!accepts(ops, None), "{ops:?}");
+    }
+}
+
+/// Even a skipped handler protects instructions before its target. The
+/// nearest active handler receives the depth after guest unwinding.
+#[test]
+fn exceptional_edges() {
+    assert!(accepts(
+        &[ENTER, handler(4, 1), ENTER, THROW, LEAVE, RET],
+        None
+    ));
+    assert!(!accepts(
+        &[ENTER, handler(4, 0), ENTER, THROW, LEAVE, RET],
+        None
+    ));
+    assert!(!accepts(&[jump(2), handler(3, 1), THROW, RET], None));
+    assert!(!accepts(&[jump(1), handler(3, 1), THROW, RET], None));
+    assert!(!accepts(
+        &[ENTER, handler(5, 0), branch(5), ENTER, THROW, RET],
+        None
+    ));
+    let enter_with = Instruction::EnterWith { object: R };
+    assert!(accepts(&[handler(3, 0), enter_with, RET, RET], None));
+    assert!(!accepts(
+        &[handler(3, 0), enter_with, RET, LEAVE, RET],
+        None
+    ));
+}
+
+/// After a labelled exit unwinds, finally dispatch compares tags using
+/// strict equality without a guest throw. Coercive comparisons can throw.
+#[test]
+fn abrupt_transfer() {
+    for (op, valid) in [
+        (BinaryOp::StrictEqual, true),
+        (BinaryOp::StrictNotEqual, true),
+        (BinaryOp::Equal, false),
+    ] {
+        let compare = Instruction::Binary {
+            dst: R,
+            left: R,
+            right: R,
+            op,
+        };
+        assert_eq!(
+            accepts(
+                &[ENTER, handler(5, 1), LEAVE, compare, jump(6), RET, RET],
+                None
+            ),
+            valid
+        );
+    }
+}
+
+/// Normal, returned and thrown resumes retain or unwind the same lexical
+/// depth. Each function begins with its own independent frame base.
+#[test]
+fn resumptions() {
+    let body = |parameter_expressions| Instruction::EnterBody {
+        parameter_expressions,
+    };
+    let normal = Some(FunctionKind::Normal);
+    assert!(accepts(&[RET, body(true), LEAVE, RET], normal));
+    assert!(!accepts(&[RET, body(false), LEAVE, RET], normal));
+    let generator = Some(FunctionKind::Generator);
+    let start = Instruction::GeneratorStart;
+    for suspend in [
+        Instruction::Yield {
+            dst: R,
+            src: R,
+            returned: Target(5),
+        },
+        Instruction::YieldResult {
+            dst: R,
+            src: R,
+            returned: Target(5),
+        },
+    ] {
+        assert!(accepts(
+            &[RET, start, ENTER, suspend, RET, LEAVE, RET],
+            generator
+        ));
+        assert!(!accepts(
+            &[RET, start, ENTER, suspend, LEAVE, RET],
+            generator
+        ));
+    }
+}
+
+/// Invalid capacities, disjoint slice views and typed host refusal release
+/// both the program and temporary worklist. An intact budget may retry.
+#[test]
+fn refused_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        for mode in [Mode::Short, Mode::Long, Mode::Offset, Mode::Refuse] {
+            let mut budget = Budget::new(&policy);
+            host.mode.set(mode);
+            let result = ready(host.assemble(&mut budget, &BLOCK, None));
+            if mode == Mode::Refuse {
+                assert!(
+                    matches!(result, Err(Fault::Host(error)) if error.kind()==io::ErrorKind::PermissionDenied)
+                );
+            } else {
+                assert!(matches!(result, Err(Fault::Capacity)));
+            }
+            host.released(&budget);
+            host.mode.set(Mode::Normal);
+            let program = ready(host.assemble(&mut budget, &BLOCK, None)).unwrap();
+            assert_eq!(program.verify_work(), 10);
+            assert_eq!(budget.used(Resource::VerifyWork), 17);
+        }
+    }
+}
+
+/// A pending storage request can resume, be dropped, or observe terminal
+/// cancellation. Dropping completed scratch also gets a cancellation check.
+#[test]
+fn suspended_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut cx = Context::from_waker(Waker::noop());
+        host.mode.set(Mode::Pause);
+        {
+            let mut request = pin!(host.assemble(&mut budget, &BLOCK, None));
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(Rc::strong_count(&host.cancelled), 2);
+        }
+        host.released(&budget);
+        {
+            let mut request = pin!(host.assemble(&mut budget, &BLOCK, None));
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            host.mode.set(Mode::Normal);
+            assert!(matches!(request.poll(&mut cx), Poll::Ready(Ok(_))));
+        }
+        assert_eq!(budget.used(Resource::VerifyWork), 17);
+        let mut budget = Budget::new(&policy);
+        host.mode.set(Mode::Pause);
+        {
+            let mut request = pin!(host.assemble(&mut budget, &BLOCK, None));
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            host.cancelled.set(true);
+            assert!(matches!(
+                request.poll(&mut cx),
+                Poll::Ready(Err(Fault::Cancelled))
+            ));
+        }
+        host.released(&budget);
+        host.cancelled.set(false);
+        assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+        let mut budget = Budget::new(&policy);
+        host.mode.set(Mode::CancelOnDrop);
+        assert!(matches!(
+            ready(host.assemble(&mut budget, &BLOCK, None)),
+            Err(Fault::Cancelled)
+        ));
+        host.released(&budget);
+    }
+}
+
+/// Scope analysis consumes work and temporary memory in both presets.
+/// A narrower executing policy must also admit the recomputed work cost.
+#[test]
+fn scope_quotas() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        ready(host.assemble(&mut Budget::new(&policy), &[jump(0)], None)).unwrap();
+        assert_eq!(host.requests.get(), 0);
+        let program = ready(host.assemble(&mut Budget::new(&policy), &BLOCK, None)).unwrap();
+        assert_eq!(host.requests.get(), 1);
+        let peak = program.byte_len() + BLOCK.len() * size_of::<VerificationSlot>();
+        for (resource, maximum) in [
+            (Resource::VerifyWork, program.verify_work()),
+            (Resource::MemoryBytes, peak),
+        ] {
+            let mut policy = policy.clone();
+            for limit in [0, maximum - 1, maximum, maximum + 1] {
+                policy.set(resource, Limit::Finite(limit));
+                let mut budget = Budget::new(&policy);
+                let result = ready(host.assemble(&mut budget, &BLOCK, None));
+                if limit < maximum {
+                    assert!(matches!(result,Err(Fault::Exhausted(r)) if r==resource));
+                    host.released(&budget);
+                    assert!(matches!(budget.check(&host),Err(Fault::Exhausted(r)) if r==resource));
+                } else {
+                    let code = result.unwrap();
+                    assert_eq!(budget.used(Resource::MemoryBytes), code.byte_len());
+                }
+                if resource == Resource::VerifyWork {
+                    assert_eq!(
+                        program.admit(&host, &mut Budget::new(&policy)).is_ok(),
+                        limit >= maximum
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Restoring a program reserves scratch alongside all live image bytes.
+/// The decoder cannot authorize extra memory or waive structural checks.
+#[test]
+fn restore_worklist() {
+    let host = Storage::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut original = Budget::new(&policy);
+        let program = ready(host.assemble(&mut original, &BLOCK, None)).unwrap();
+        let peak = program.byte_len() + BLOCK.len() * size_of::<VerificationSlot>();
+        let mut stream = Stream(vec![]);
+        let mut out = Encoder::new(&host, &mut stream, &original, 1).unwrap();
+        program.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        for limit in [peak - 1, peak] {
+            let mut policy = policy.clone();
+            policy.set(Resource::MemoryBytes, Limit::Finite(limit));
+            let mut input = Input(stream.0.iter());
+            let (mut decoder, mut budget) =
+                Decoder::new(&host, &mut input, &checkpoint, &policy, 1).unwrap();
+            {
+                let result = ready(Program::read_snapshot(&host, &mut budget, &mut decoder));
+                if limit == peak {
+                    let (code, memory) = result.unwrap();
+                    assert_eq!(code.verify_work(), program.verify_work());
+                    assert_eq!(memory.used(Resource::MemoryBytes), code.byte_len());
+                    decoder.finish().unwrap();
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(SnapshotError::Fault(Fault::Exhausted(
+                            Resource::MemoryBytes
+                        )))
+                    ));
+                }
+            }
+            host.released(&budget);
+        }
+        let mut input = Input(stream.0.iter());
+        let (mut decoder, mut budget) =
+            Decoder::new(&host, &mut input, &checkpoint, &policy, 1).unwrap();
+        host.mode.set(Mode::Pause);
+        {
+            let pending = pin!(Program::read_snapshot(&host, &mut budget, &mut decoder));
+            assert!(
+                pending
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        host.released(&budget);
+        host.mode.set(Mode::Normal);
+    }
+}
+
+/// Thousands of nested handler and scope entries take linear metered work
+/// on the same small native stack as a single entry.
+#[test]
+fn nested_stack() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let n = 16_384;
+            let mut code = Vec::new();
+            for depth in 0..n {
+                code.push(ENTER);
+                code.push(handler(2 * n + 1, depth));
+            }
+            code.extend([THROW, RET]);
+            let host = Storage::default();
+            let program =
+                ready(host.assemble(&mut Budget::new(&Policy::default()), &code, None)).unwrap();
+            assert_eq!(program.verify_work(), 1 + 3 * code.len() + n as usize);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

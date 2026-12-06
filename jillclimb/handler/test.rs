@@ -28,6 +28,17 @@ impl Host for Storage {
 
 impl CodeHost for Storage {
     type BytecodeBuffer = Vec<u8>;
+    type VerificationSlots = Vec<bytecode::VerificationSlot>;
+
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count)?;
+        rows.resize_with(count, bytecode::VerificationSlot::default);
+        Ok(rows)
+    }
 
     async fn bytecode_buffer(&self, bytes: usize) -> Result<Vec<u8>, Self::Error> {
         let mut buffer = Vec::new();
@@ -69,7 +80,12 @@ fn nested() -> Program<Vec<u8>> {
     ] {
         builder.emit(instruction).unwrap();
     }
-    builder.finish(&ACTIVE, &mut memory).unwrap()
+    let future = builder.finish(&ACTIVE, &mut memory);
+    let Poll::Ready(Ok(program)) = pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("expected immediate verification storage");
+    };
+    program
 }
 
 /// A rethrow at catch entry belongs to the outer region.

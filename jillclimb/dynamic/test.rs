@@ -69,6 +69,15 @@ impl DynamicHost for Storage {
 
 impl CodeHost for Storage {
     type BytecodeBuffer = Vec<u8>;
+    type VerificationSlots = Vec<bytecode::VerificationSlot>;
+
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        self.slots(count).await
+    }
+
     async fn bytecode_buffer(&self, bytes: usize) -> io::Result<Vec<u8>> {
         self.slots(bytes).await
     }

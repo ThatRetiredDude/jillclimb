@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::convert::Infallible;
+use std::collections::TryReserveError;
 
 use arguments::create;
 use bytecode::{
@@ -25,7 +25,7 @@ const FUNCTION: FunctionId = FunctionId(0);
 struct Code;
 
 impl Host for Code {
-    type Error = Infallible;
+    type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
         false
@@ -34,9 +34,23 @@ impl Host for Code {
 
 impl CodeHost for Code {
     type BytecodeBuffer = Vec<u8>;
+    type VerificationSlots = Vec<bytecode::VerificationSlot>;
 
-    async fn bytecode_buffer(&self, size: usize) -> Result<Vec<u8>, Infallible> {
-        Ok(vec![0; size])
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(count)?;
+        slots.resize_with(count, bytecode::VerificationSlot::default);
+        Ok(slots)
+    }
+
+    async fn bytecode_buffer(&self, size: usize) -> Result<Vec<u8>, Self::Error> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(size)?;
+        buffer.resize(size, 0);
+        Ok(buffer)
     }
 }
 
@@ -171,7 +185,7 @@ fn program(params: &[&str], mapped: bool) -> Program<Vec<u8>> {
     })
     .unwrap();
     b.emit(ret).unwrap();
-    b.finish(&Code, &mut guard).unwrap()
+    ready(b.finish(&Code, &mut guard)).unwrap()
 }
 
 fn data(descriptor: Descriptor, enumerable: bool) -> Value {

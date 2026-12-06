@@ -115,7 +115,7 @@ where
         ),
         root,
     )?;
-    let program = builder.finish(host, &mut code)?;
+    let program = builder.finish(host, &mut code).await?;
     code.keep();
     Ok(program)
 }

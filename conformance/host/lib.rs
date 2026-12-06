@@ -28,6 +28,11 @@ macro_rules! implement_storage {
 
         impl jillclimb::CodeHost for $host {
             $crate::implement_storage!(BytecodeBuffer, bytecode_buffer, u8);
+            $crate::implement_storage!(
+                VerificationSlots,
+                verification_slots,
+                jillclimb::VerificationSlot
+            );
         }
 
         impl jillclimb::HeapHost for $host {

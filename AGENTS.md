@@ -36,6 +36,12 @@
   source, compilation options, script or module goal and bytecode version.
   Structural verification cannot prove that instructions implement a source.
   The embedder must control cache provenance.
+- Verify every instruction in its function region, including unreachable code.
+  Keep private cursor slots disjoint from public registers and call windows.
+  Derive lexical depths on reachable paths with temporary, metered
+  `CodeHost::verification_slots` storage. Check new control transfers, scope
+  changes and guest throws in that analysis. Retain independent checks at
+  runtime for frame boundaries, handle kinds and capability ownership.
 - Use only core in the interpreter. Obtain storage through fallible runtime
   operations specific to its purpose, such as providing a bytecode buffer or
   allocating a JS object. Use host-defined buffers and handles. Do not expose

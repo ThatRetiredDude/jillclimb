@@ -39,6 +39,14 @@ impl Host for Storage {
 
 impl CodeHost for Storage {
     type BytecodeBuffer = Vec<u8>;
+    type VerificationSlots = Vec<bytecode::VerificationSlot>;
+
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        Mode::Success.allocate(count).await
+    }
 
     async fn bytecode_buffer(&self, size: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
         if let Some(left) = self.skip_code.get().checked_sub(1) {
@@ -162,7 +170,7 @@ fn code() -> Program<Vec<u8>> {
             .emit(Instruction::Return { src: Register(0) })
             .unwrap();
     }
-    builder.finish(&host, &mut memory).unwrap()
+    ready(builder.finish(&host, &mut memory)).unwrap()
 }
 
 /// IDs and function references survive slot moves and caller buffer destruction.
@@ -422,7 +430,7 @@ fn module() -> Program<Vec<u8>> {
     builder
         .emit(Instruction::Return { src: Register(0) })
         .unwrap();
-    builder.finish(&host, &mut memory).unwrap()
+    ready(builder.finish(&host, &mut memory)).unwrap()
 }
 
 /// Restoring an internal eval image retains its goal. A changed goal cannot
@@ -454,7 +462,7 @@ fn restored_eval_goal() {
     builder
         .emit(Instruction::Return { src: Register(0) })
         .unwrap();
-    let program = builder.finish(&host, &mut memory).unwrap();
+    let program = ready(builder.finish(&host, &mut memory)).unwrap();
     let mut programs = Programs::new();
     let id = ready(programs.adopt(&host, program, memory)).unwrap();
     let (mut atoms, saved) = save(&programs, &budget);

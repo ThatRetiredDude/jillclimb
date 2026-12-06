@@ -63,6 +63,11 @@ impl LowerHost for Trigger {
 
 impl CodeHost for Trigger {
     storage!(BytecodeBuffer, u8, bytecode_buffer);
+    storage!(
+        VerificationSlots,
+        jillclimb::VerificationSlot,
+        verification_slots
+    );
 }
 
 impl HeapHost for Trigger {

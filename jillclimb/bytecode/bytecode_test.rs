@@ -25,6 +25,17 @@ impl Host for Storage {
 
 impl CodeHost for Storage {
     type BytecodeBuffer = Vec<u8>;
+    type VerificationSlots = Vec<bytecode::VerificationSlot>;
+
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count)?;
+        rows.resize_with(count, bytecode::VerificationSlot::default);
+        Ok(rows)
+    }
 
     async fn bytecode_buffer(&self, bytes: usize) -> Result<Vec<u8>, Self::Error> {
         let mut buffer = Vec::new();
@@ -99,7 +110,7 @@ fn module(
             .emit(Instruction::Return { src: Register(0) })
             .unwrap();
     }
-    builder.finish(&Storage, &mut memory)
+    ready(builder.finish(&Storage, &mut memory))
 }
 
 /// Forward local references, re-exported imports, function bindings and
@@ -352,7 +363,7 @@ fn round_trip() {
     }
     assert!(builder.constant(Constant::Undefined).is_none());
     assert!(builder.emit(Instruction::Return { src: first }).is_none());
-    let program = builder.finish(&Storage, &mut memory).unwrap();
+    let program = ready(builder.finish(&Storage, &mut memory)).unwrap();
     memory.keep();
     assert_eq!(program.layout(), layout);
     assert_eq!(program.source(), Some("void(-0 + null)"));
@@ -399,7 +410,7 @@ fn branch_targets() {
         let end = builder.emit(Instruction::Throw { src: test }).unwrap();
         assert!(builder.patch(end, target).is_none());
         builder.patch(from, target).unwrap();
-        let result = builder.finish(&Storage, &mut memory);
+        let result = ready(builder.finish(&Storage, &mut memory));
         if target == end {
             let code = result.unwrap();
             assert_eq!(
@@ -454,7 +465,7 @@ fn text_pool() {
     for instruction in instructions {
         code.emit(instruction).unwrap();
     }
-    let program = code.finish(&Storage, &mut guard).unwrap();
+    let program = ready(code.finish(&Storage, &mut guard)).unwrap();
     assert_eq!(program.source(), Some(source));
     assert_eq!(program.constant(constant), Some(Constant::String(literal)));
     assert!(program.text(literal).unwrap().eq([0xd812]));
@@ -515,7 +526,7 @@ fn invalid_declarations() {
             code.emit(instruction).unwrap();
         }
         assert!(matches!(
-            code.finish(&Storage, &mut guard),
+            ready(code.finish(&Storage, &mut guard)),
             Err(Fault::InvalidState)
         ));
     }
@@ -611,7 +622,7 @@ fn call_windows() {
         .unwrap();
         code.emit(instruction).unwrap();
         code.emit(Instruction::Return { src: dst }).unwrap();
-        let result = code.finish(&Storage, &mut guard);
+        let result = ready(code.finish(&Storage, &mut guard));
         if valid {
             assert_eq!(result.unwrap().instruction(Target(0)), Some(instruction));
         } else {
@@ -737,7 +748,7 @@ fn function_regions() {
         code.emit(exit).unwrap();
         code.emit(body).unwrap();
         code.emit(Instruction::Return { src: Register(1) }).unwrap();
-        let result = code.finish(&Storage, &mut guard);
+        let result = ready(code.finish(&Storage, &mut guard));
         if valid {
             let program = result.unwrap();
             assert_eq!(id, FunctionId(0));
@@ -772,7 +783,7 @@ fn retain_verified_code() {
     .unwrap();
     let ret = Instruction::Return { src: Register(0) };
     code.emit(ret).unwrap();
-    let original = code.finish(&Storage, &mut guard).unwrap();
+    let original = ready(code.finish(&Storage, &mut guard)).unwrap();
     guard.keep();
     let bytes = original.byte_len();
     let mut exact = Policy::permissive();
@@ -843,7 +854,7 @@ fn bigint_pool() {
         assert_eq!(limbs, Limbs { start: 1, len: 2 });
         let constant = code.constant(Constant::BigInt(limbs)).unwrap();
         code.emit(Instruction::Return { src: Register(0) }).unwrap();
-        let result = code.finish(&Storage, &mut guard);
+        let result = ready(code.finish(&Storage, &mut guard));
         if high == 0 {
             assert!(matches!(result, Err(Fault::InvalidState)));
         } else {
@@ -931,7 +942,7 @@ fn method_kinds() {
             code.emit(Instruction::This { dst: src }).unwrap();
         }
         code.emit(Instruction::Return { src }).unwrap();
-        let program = code.finish(&Storage, &mut guard);
+        let program = ready(code.finish(&Storage, &mut guard));
         if valid {
             assert_eq!(program.unwrap().instruction(Target(0)), Some(instruction));
         } else {
@@ -999,7 +1010,7 @@ fn arguments_prologue() {
         let arguments = Instruction::Arguments { dst, mapped };
         code.emit(arguments).unwrap();
         code.emit(ret).unwrap();
-        let result = code.finish(&Storage, &mut guard);
+        let result = ready(code.finish(&Storage, &mut guard));
         if valid {
             assert_eq!(result.unwrap().instruction(Target(2)), Some(arguments));
         } else {
@@ -1091,7 +1102,7 @@ fn generator_phases() {
         }
         code.emit(ret).unwrap();
         assert_eq!(
-            code.finish(&Storage, &mut guard).is_ok(),
+            ready(code.finish(&Storage, &mut guard)).is_ok(),
             valid,
             "{kind:?} {body:?}"
         );
@@ -1131,7 +1142,7 @@ fn template_pairs() {
         code.emit(Instruction::Template { dst, first, count })
             .unwrap();
         code.emit(Instruction::Return { src: dst }).unwrap();
-        let result = code.finish(&Storage, &mut guard);
+        let result = ready(code.finish(&Storage, &mut guard));
         assert_eq!(result.is_ok(), valid);
         if let Ok(program) = result {
             assert_eq!(program.verify_work(), 7);
@@ -1180,7 +1191,7 @@ fn verify_regions(
     for &op in script.iter().chain(function) {
         code.emit(op).unwrap();
     }
-    code.finish(&Storage, &mut guard)
+    ready(code.finish(&Storage, &mut guard))
 }
 
 /// Enumeration cursors cannot escape into ordinary operations, including
@@ -1543,7 +1554,7 @@ fn field_class(
         code.emit(op).unwrap();
     }
     code.emit(ret).unwrap();
-    code.finish(&Storage, &mut guard)
+    ready(code.finish(&Storage, &mut guard))
 }
 
 /// Captured public field initializers have strict, anonymous zero-arity

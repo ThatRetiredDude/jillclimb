@@ -11,6 +11,7 @@ use sections::Image;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use validation::verify;
 
+pub use flow::VerificationSlot;
 pub use records::{
     BinaryOp, CallKind, Condition, Constant, ConstantId, Cursor, Declaration, Function, FunctionId,
     FunctionKind, Instruction, Limbs, MethodKind, ModuleEntry, ModuleEntryId, Register, Target,
@@ -20,17 +21,25 @@ pub use sections::{CompileOptions, Goal, Layout, Sections};
 
 /// Compatibility version of the typed instruction set and cache metadata.
 /// Bump for incompatible changes, including changes in opcode semantics.
-pub const BYTECODE_VERSION: u32 = 3;
+pub const BYTECODE_VERSION: u32 = 4;
 
 /// The two slice views must refer to the same exclusively owned, stable bytes.
 /// Dropping the buffer or a pending allocation must release its reservation.
 pub trait CodeHost: Host {
     type BytecodeBuffer: AsRef<[u8]> + AsMut<[u8]>;
+    type VerificationSlots: AsRef<[VerificationSlot]> + AsMut<[VerificationSlot]>;
 
     fn bytecode_buffer(
         &self,
         bytes: usize,
     ) -> impl Future<Output = Result<Self::BytecodeBuffer, Self::Error>>;
+
+    /// Temporary worklist for checking frame boundaries. A program that
+    /// always stays at its frame base needs no scratch storage.
+    fn verification_slots(
+        &self,
+        count: usize,
+    ) -> impl Future<Output = Result<Self::VerificationSlots, Self::Error>>;
 }
 
 /// An immutable, structurally verified program. Only the verifier can create one.
@@ -101,7 +110,9 @@ impl<B: AsRef<[u8]>> Program<B> {
             &mut image,
             buffer.as_ref(),
             options,
-        ) {
+        )
+        .await
+        {
             Err(Fault::InvalidState | Fault::Exhausted(Resource::VerifyWork)) => {
                 return Err(SnapshotError::Invalid);
             }
@@ -445,9 +456,13 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
     }
 
     /// Verify the entire final image, including unreachable instructions.
-    pub fn finish<H>(self, host: &H, budget: &mut Budget) -> Result<Program<B>, Fault<H::Error>>
+    pub async fn finish<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<Program<B>, Fault<H::Error>>
     where
-        H: Host,
+        H: CodeHost,
     {
         budget.check(host)?;
         let layout = self.image.layout;
@@ -460,7 +475,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
             return Err(Fault::InvalidState);
         }
         let mut image = self.image;
-        verify_image(host, budget, &mut image, self.buffer.as_ref(), self.options)?;
+        verify_image(host, budget, &mut image, self.buffer.as_ref(), self.options).await?;
         Ok(Program {
             image,
             buffer: self.buffer,
@@ -469,7 +484,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
     }
 }
 
-fn verify_image<H>(
+async fn verify_image<H>(
     host: &H,
     budget: &mut Budget,
     image: &mut Image,
@@ -477,10 +492,20 @@ fn verify_image<H>(
     options: CompileOptions,
 ) -> Result<(), Fault<H::Error>>
 where
-    H: Host,
+    H: CodeHost,
 {
     let before = budget.used(Resource::VerifyWork);
-    verify(image, host, budget, bytes, options)?;
+    if verify(image, host, budget, bytes, options)? {
+        let count = usize::try_from(image.layout.instructions).map_err(|_| Fault::Overflow)?;
+        budget.charge(host, Resource::VerifyWork, count)?;
+        let (mut slots, mut scratch) = budget
+            .storage(host, count, || host.verification_slots(count))
+            .await?;
+        let result = flow::verify(host, &mut scratch, image, bytes, slots.as_mut());
+        drop(slots);
+        scratch.check(host)?;
+        result?;
+    }
     let extra = budget
         .used(Resource::VerifyWork)
         .checked_sub(before)

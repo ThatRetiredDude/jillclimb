@@ -30,6 +30,7 @@ struct Verifier<'a> {
     kind: Option<FunctionKind>,
     goal: Goal,
     phases: Phases,
+    depths: bool,
     prologue: Prologue,
     arguments: Option<u32>,
     var_prefix: u32,
@@ -65,6 +66,7 @@ impl Verifier<'_> {
         for index in start..end {
             budget.check(host)?;
             let instruction = self.instruction(index).ok_or(Fault::InvalidState)?;
+            self.depths |= flow::needs_depth(instruction);
             if let Instruction::Template { first, count, .. } = instruction {
                 self.template(host, budget, first, count)?;
             }
@@ -512,7 +514,7 @@ pub fn verify<H>(
     budget: &mut Budget,
     bytes: &[u8],
     options: CompileOptions,
-) -> Result<(), Fault<H::Error>>
+) -> Result<bool, Fault<H::Error>>
 where
     H: Host,
 {
@@ -556,6 +558,7 @@ where
         strict: options.strict || options.goal == Goal::Module,
         kind: None,
         phases: Phases::default(),
+        depths: false,
         goal: options.goal,
         prologue: Prologue::Entry,
         arguments: None,
@@ -590,7 +593,8 @@ where
     if image.sections.module_entries != 0 {
         verify_module(host, budget, image, bytes)?;
     }
-    budget.check(host)
+    budget.check(host)?;
+    Ok(verifier.depths)
 }
 
 fn valid_span(function: Function, source: &[u8]) -> bool {

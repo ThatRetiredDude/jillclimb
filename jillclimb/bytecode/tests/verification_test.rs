@@ -39,7 +39,7 @@ impl Storage {
         let layout = Layout { registers, ..TINY };
         let (mut code, mut guard) = ready(self.builder(budget, layout))?;
         code.emit(RETURN).unwrap();
-        let program = code.finish(self, &mut guard)?;
+        let program = ready(code.finish(self, &mut guard))?;
         assert_eq!(guard.used(Resource::MemoryBytes), program.byte_len());
         Ok(program.byte_len())
     }
@@ -61,6 +61,17 @@ impl Host for Storage {
 
 impl CodeHost for Storage {
     type BytecodeBuffer = Buffer;
+    type VerificationSlots = Vec<bytecode::VerificationSlot>;
+
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count).map_err(io::Error::other)?;
+        rows.resize_with(count, bytecode::VerificationSlot::default);
+        Ok(rows)
+    }
 
     async fn bytecode_buffer(&self, bytes: usize) -> Result<Buffer, Self::Error> {
         self.requests.set(self.requests.get() + 1);
@@ -182,7 +193,7 @@ fn operand_bounds() {
             code.emit(RETURN).unwrap();
             code.emit(instruction).unwrap();
             code.emit(RETURN).unwrap();
-            let program = code.finish(&host, &mut guard);
+            let program = ready(code.finish(&host, &mut guard));
             if index == 0 {
                 let program = program.unwrap();
                 assert_eq!(program.instruction(Target(1)), Some(instruction));
@@ -221,7 +232,7 @@ fn incomplete_programs() {
         let mut budget = Budget::new(&Policy::permissive());
         let (mut code, mut guard) = ready(host.builder(&mut budget, layout)).unwrap();
         code.emit(instruction).unwrap();
-        assert!(code.finish(&host, &mut guard).is_err());
+        assert!(ready(code.finish(&host, &mut guard)).is_err());
         drop(guard);
         host.assert_released(&budget);
     }
@@ -240,7 +251,7 @@ fn jump_bounds() {
         })
         .unwrap();
         assert!(code.patch(Target(1), Target(0)).is_none());
-        assert_eq!(code.finish(&host, &mut guard).is_ok(), index == 0);
+        assert_eq!(ready(code.finish(&host, &mut guard)).is_ok(), index == 0);
     }
 }
 

@@ -11,7 +11,7 @@ use parser::ParseError;
 pub use bigint_store::BigIntHost;
 pub use bootstrap::Pristine;
 pub use builtin::{JsonHost, JsonRecord};
-pub use bytecode::{CodeHost, CompileOptions, Goal, Program};
+pub use bytecode::{CodeHost, CompileOptions, Goal, Program, VerificationSlot};
 pub use call::ErrorKind;
 pub use cursor::Cursor;
 pub use environment::{EnvironmentHost, EnvironmentSlot};
