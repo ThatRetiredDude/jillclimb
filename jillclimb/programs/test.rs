@@ -268,3 +268,54 @@ fn peak() {
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
+
+/// Adopting owned code charges its bytes once and never requests another copy.
+#[test]
+fn owned_code() {
+    let host = Storage::default();
+    host.code.set(Mode::Refuse);
+    let mut programs = Programs::new();
+    let code = code();
+    let size = code.byte_len();
+    let mut budget = Budget::new(&Policy::default());
+    let guard = budget.reserve(&host, Resource::MemoryBytes, size).unwrap();
+    let id = ready(programs.adopt(&host, code, guard)).unwrap();
+    assert!(programs.valid_function(id.0, 0));
+    assert_eq!(
+        budget.used(Resource::MemoryBytes),
+        size + size_of::<ProgramSlot<Vec<u8>>>()
+    );
+}
+
+/// An incorrect guard or a lower verification ceiling rejects the transfer
+/// and releases the reservation before publishing any ID.
+#[test]
+fn refused_adoption() {
+    let host = Storage::default();
+    let mut programs = Programs::new();
+    let mut policy = Policy::permissive();
+    for (resource, size) in [
+        (Resource::MemoryBytes, code().byte_len() - 1),
+        (Resource::MemoryBytes, code().byte_len() + 1),
+        (Resource::Frames, code().byte_len()),
+    ] {
+        let mut budget = Budget::new(&policy);
+        let guard = budget.reserve(&host, resource, size).unwrap();
+        assert!(matches!(
+            ready(programs.adopt(&host, code(), guard)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(budget.used(resource), 0);
+    }
+    policy.set(Resource::VerifyWork, Limit::Finite(0));
+    let mut budget = Budget::new(&policy);
+    let guard = budget
+        .reserve(&host, Resource::MemoryBytes, code().byte_len())
+        .unwrap();
+    assert!(matches!(
+        ready(programs.adopt(&host, code(), guard)),
+        Err(Fault::Exhausted(Resource::VerifyWork))
+    ));
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    assert!(programs.get(CodeId(0)).is_none());
+}

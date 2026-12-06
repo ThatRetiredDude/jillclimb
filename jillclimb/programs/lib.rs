@@ -7,7 +7,7 @@ use core::future::Future;
 use core::mem;
 
 use bytecode::{CodeHost, FunctionId, Program};
-use policy::{Budget, Fault, Host, Resource};
+use policy::{Budget, Fault, Host, Reservation, Resource};
 
 /// Return exclusively owned, initialized slots. Both slice views must expose
 /// the same stable storage. A pending request must release storage on drop.
@@ -66,11 +66,26 @@ impl<H: ProgramHost> Programs<H> {
     where
         B: AsRef<[u8]>,
     {
+        let (code, memory) = program.duplicate(host, budget).await?;
+        self.adopt(host, code, memory).await
+    }
+
+    /// Accept owned code and its exact live charge from compilation in this
+    /// realm. A failed or cancelled transfer releases both.
+    pub async fn adopt(
+        &mut self,
+        host: &H,
+        code: Program<H::BytecodeBuffer>,
+        mut memory: Reservation<'_>,
+    ) -> Result<CodeId, Fault<H::Error>> {
+        code.admit(host, &mut memory)?;
+        if memory.storage_bytes() != Some(code.byte_len()) {
+            return Err(Fault::InvalidState);
+        }
         let id = CodeId(self.count);
         let count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
         let size = usize::try_from(count).map_err(|_| Fault::Overflow)?;
         let index = usize::try_from(self.count).map_err(|_| Fault::Overflow)?;
-        let (code, mut memory) = program.duplicate(host, budget).await?;
         if size <= self.capacity {
             let storage = self.slots.as_mut().ok_or(Fault::InvalidState)?;
             let target = storage.as_mut().get_mut(index).ok_or(Fault::Capacity)?;
