@@ -5,6 +5,7 @@
 use core::cell::Cell;
 use core::error::Error;
 use core::fmt;
+use core::pin::pin;
 
 use bootstrap::Pristine;
 use builtin::BuiltinHost;
@@ -127,9 +128,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
     ) -> Result<&'a mut Heap<H>, Fault<H::Error>> {
         if heap.is_none() {
             *heap = Some(if let Some(template) = self.template {
-                template.instantiate(self.host, budget).await?
+                pin!(template.instantiate(self.host, budget)).await?
             } else {
-                bootstrap::initialize(self.host, budget).await?
+                pin!(bootstrap::initialize(self.host, budget)).await?
             });
         }
         heap.as_mut().ok_or(Fault::InvalidState)
@@ -150,7 +151,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         }
         let mut frame = state.budget.reserve(host, Resource::Frames, 1)?;
         frame.charge(host, Resource::Fuel, bytes.len())?;
-        let heap = self.heap(&mut frame, &mut state.heap).await?;
+        let heap = pin!(self.heap(&mut frame, &mut state.heap)).await?;
         let step = if let Ok(text) = str::from_utf8(bytes) {
             heap.reserve(host, &mut frame, 1, text.len()).await?;
             let input = Value::String(heap.intern_str(host, &mut frame, text)?);
@@ -192,8 +193,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
     {
         let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
-        let result = self.drive(state, program, &mut lease.dirty).await;
+        let result = pin!(self.drive(state, program, &mut lease.dirty)).await;
         if matches!(result, Ok(_) | Err(ExecutionError::Exception(_))) {
+            state.budget.check(self.host)?;
             lease.dirty = false;
         }
         result
@@ -238,7 +240,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             let step = match Action::select(instruction, slots, program, heap.as_ref())? {
                 Action::Direct(step) => step,
                 Action::Enter => {
-                    context.enter(host, budget, environments).await?;
+                    pin!(context.enter(host, budget, environments)).await?;
                     *dirty = true;
                     Step::Next
                 }
@@ -257,7 +259,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     Step::Next
                 }
                 Action::Heap(op) => {
-                    let heap = self.heap(budget, heap).await?;
+                    let heap = pin!(self.heap(budget, heap)).await?;
                     *dirty = true;
                     let bindings = Bindings {
                         host,
@@ -266,9 +268,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         env: environments,
                         scope: context.current,
                     };
-                    op.run(bindings, program, slots, context.pc).await?
+                    pin!(op.run(bindings, program, slots, context.pc)).await?
                 }
             };
+            budget.check(host)?;
             match step {
                 Step::Next => context.advance()?,
                 Step::Write(dst, value) => {
@@ -278,8 +281,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Step::Jump(target) => context.pc = target,
                 Step::Throw(_) | Step::Error(_) => {
                     let value = if let Step::Error(kind) = step {
-                        let heap = self.heap(budget, heap).await?;
-                        let exception = bootstrap::guest_error(host, budget, heap, kind).await?;
+                        let heap = pin!(self.heap(budget, heap)).await?;
+                        let exception =
+                            pin!(bootstrap::guest_error(host, budget, heap, kind)).await?;
                         *dirty = true;
                         exception
                     } else if let Step::Throw(value) = step {

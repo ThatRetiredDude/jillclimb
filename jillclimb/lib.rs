@@ -4,6 +4,7 @@
 
 use core::error::Error;
 use core::fmt;
+use core::pin::pin;
 
 use parser::ParseError;
 use policy::Budget;
@@ -76,16 +77,10 @@ where
     H: ParseHost + LowerHost,
 {
     let mut budget = Budget::new(policy);
-    let tree = parser::parse(
-        host,
-        &mut budget,
-        source,
-        options.goal == Goal::Module,
-        options.strict,
-    )
-    .await?;
+    let tree = pin!(checked_parse(host, &mut budget, source, options)).await?;
     let nodes = tree.nodes().ok_or(Fault::Capacity)?;
-    let program = lower::lower(host, &mut budget, source, options, nodes).await?;
+    let program = pin!(lower::lower(host, &mut budget, source, options, nodes)).await?;
+    drop(tree);
     budget.check(host)?;
     Ok(program)
 }
@@ -101,14 +96,30 @@ where
     H: ParseHost,
 {
     let mut budget = Budget::new(policy);
-    let tree = parser::parse(
+    pin!(checked_parse(host, &mut budget, source, options)).await
+}
+
+// A scratch buffer may signal cancellation during destruction. Check after
+// the parser releases its storage and before exposing either guest outcome.
+async fn checked_parse<H>(
+    host: &H,
+    budget: &mut Budget,
+    source: &str,
+    options: CompileOptions,
+) -> Result<Tree<H::ParseNodes>, CompileError<H::Error>>
+where
+    H: ParseHost,
+{
+    let result = pin!(parser::parse(
         host,
-        &mut budget,
+        budget,
         source,
         options.goal == Goal::Module,
         options.strict,
-    )
-    .await?;
-    budget.check(host)?;
-    Ok(tree)
+    ))
+    .await;
+    if !matches!(result, Err(ParseError::Fault(_))) {
+        budget.check(host)?;
+    }
+    Ok(result?)
 }
