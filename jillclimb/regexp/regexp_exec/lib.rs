@@ -2,14 +2,18 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use call::{BuiltinStep, Call, ErrorKind};
+use core::pin::pin;
+
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, RegExpMethod};
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
+use regexp_get::{Get, immediate, lookup};
 use regexp_host::PatternHost;
 use regexp_instance::{LastIndex, PatternSource, fault, read};
 use regexp_match::{Matcher, Outcome};
+use regexp_steps::Op;
 use value::{ObjectId, StringId, Value};
 
 pub use regexp_match::{Frame as MatchFrame, Match};
@@ -27,29 +31,102 @@ pub trait MatchHost: PatternHost {
     ) -> impl Future<Output = Result<Self::MatchBuffer, Self::Error>>;
 }
 
-#[derive(Clone, Copy)]
-enum Output {
-    ResultArray,
-    Boolean,
+/// A guest frame awaiting a getter, an override, or primitive conversion.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(After);
+
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Get(Search),
+    Result(Output),
+    Convert(Conversion, regexp_steps::Resume),
 }
 
-impl Output {
+#[derive(Clone, Copy, Debug)]
+enum Conversion {
+    Input(ObjectId, Output),
+    Index(Search),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Search {
+    id: ObjectId,
+    input: StringId,
+    output: Output,
+}
+
+impl Search {
+    async fn start<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        hook: Get,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost + MatchHost,
+    {
+        let receiver = Value::Object(self.id);
+        match hook {
+            Get::Getter(callee) => {
+                return Ok(CallStep::Call {
+                    callee,
+                    receiver,
+                    args: Arguments::None,
+                    resume: Resume(After::Get(self)),
+                });
+            }
+            Get::Value(value) => {
+                if let Some(callee) = custom(heap, value)? {
+                    return Ok(CallStep::Call {
+                        callee,
+                        receiver,
+                        args: Arguments::One(Value::String(self.input)),
+                        resume: Resume(After::Result(self.output)),
+                    });
+                }
+            }
+        }
+        // A non-callable override falls back to RegExpBuiltinExec.
+        if !matches!(heap.kind(self.id)?, ObjectKind::RegExp { .. }) {
+            return Ok(CallStep::Complete(TYPE_ERROR));
+        }
+        let mut last = LastIndex::get(host, budget, heap, self.id)?;
+        if let Value::Object(_) = last.value {
+            let step = pin!(regexp_steps::begin(
+                host,
+                budget,
+                heap,
+                Op::Number(last.value)
+            ))
+            .await?;
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(
+                    step.map_resume(|state| Resume(After::Convert(Conversion::Index(self), state)))
+                );
+            };
+            last.value = value;
+        }
+        Ok(CallStep::Complete(
+            pin!(self.run(host, budget, heap, last)).await?,
+        ))
+    }
+
     /// Require an actual instance even when "exec" is absent or non-callable.
     async fn run<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        id: ObjectId,
-        input: StringId,
+        last: LastIndex,
     ) -> Result<BuiltinStep, Fault<H::Error>>
     where
         H: HeapHost + MatchHost,
     {
+        let Self { id, input, output } = self;
         let ObjectKind::RegExp { source, flags } = heap.kind(id)? else {
             return Ok(TYPE_ERROR);
         };
-        let last = LastIndex::get(host, budget, heap, id)?;
         // Coercion is observable even if neither g nor y is set.
         let Some(index) = last.length(host, budget, heap)? else {
             return Ok(TYPE_ERROR);
@@ -57,38 +134,38 @@ impl Output {
         let original = PatternSource::new(heap.string(source)?, heap.string(flags)?)
             .ok_or(Fault::InvalidState)?;
         let finished = {
-            let (mut slots, mut guard) = original.reserve(host, budget).await?;
+            let (mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
             let pattern = original
                 .parse(host, &mut guard, slots.as_mut())?
                 .ok_or(Fault::InvalidState)?;
             let update = pattern.flags().global() || pattern.flags().sticky();
             let mut stack = None;
-            let result = run(
+            let result = pin!(run(
                 host,
                 &mut guard,
                 &mut stack,
                 heap.string(input)?,
                 pattern,
                 index,
-            )
+            ))
             .await?;
             match result {
                 _ if update && !last.writable => Finished::ReadOnly,
                 None => {
-                    let value = match self {
-                        Self::ResultArray => Value::Null,
-                        Self::Boolean => Value::Boolean(false),
+                    let value = match output {
+                        Output::ResultArray => Value::Null,
+                        Output::Boolean => Value::Boolean(false),
                     };
                     Finished::Scalar(value, update.then_some(0))
                 }
-                Some(matched) => match self {
-                    Self::Boolean => {
+                Some(matched) => match output {
+                    Output::Boolean => {
                         let end = matched.capture(0).ok_or(Fault::InvalidState)?.end;
                         let end = u32::try_from(end).map_err(|_| Fault::Overflow)?;
                         Finished::Scalar(Value::Boolean(true), update.then_some(end))
                     }
-                    Self::ResultArray => Finished::Pending(
-                        regexp_result::prepare(
+                    Output::ResultArray => Finished::Pending(
+                        pin!(regexp_result::prepare(
                             host,
                             &mut guard,
                             heap,
@@ -96,7 +173,7 @@ impl Output {
                             pattern,
                             matched,
                             update.then_some((id, last.key)),
-                        )
+                        ))
                         .await?,
                     ),
                 },
@@ -123,10 +200,154 @@ impl Output {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Output {
+    ResultArray,
+    Boolean,
+}
+
+impl Output {
+    /// An override is required to return an object or null, including test.
+    const fn result(self, value: Value) -> BuiltinStep {
+        if !matches!(value, Value::Object(_) | Value::Null) {
+            return TYPE_ERROR;
+        }
+        BuiltinStep::Return(match self {
+            Self::ResultArray => value,
+            Self::Boolean => Value::Boolean(matches!(value, Value::Object(_))),
+        })
+    }
+}
+
 enum Finished<'a, H: HeapHost> {
     Pending(regexp_result::Pending<'a, H>),
     Scalar(Value, Option<u32>),
     ReadOnly,
+}
+
+/// ECMA-262 `RegExpExec`. The result must be an object or null,
+/// even when the receiver has no `RegExp` internal slots.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+    input: StringId,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let hook = lookup(host, budget, heap, id, &b"exec".map(u16::from))?;
+    let search = Search {
+        id,
+        input,
+        output: Output::ResultArray,
+    };
+    pin!(search.start(host, budget, heap, hook)).await
+}
+
+/// Start the intrinsic exec or test method.
+pub async fn method<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: RegExpMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let Value::Object(id) = call.receiver else {
+        return Ok(CallStep::Complete(TYPE_ERROR));
+    };
+    let output = if method == RegExpMethod::Test {
+        Output::Boolean
+    } else if method == RegExpMethod::Exec {
+        // The brand check precedes conversion of the input.
+        if !matches!(heap.kind(id)?, ObjectKind::RegExp { .. }) {
+            return Ok(CallStep::Complete(TYPE_ERROR));
+        }
+        Output::ResultArray
+    } else {
+        return Err(Fault::InvalidState);
+    };
+    let value = call.arg(0);
+    let step = pin!(regexp_steps::begin(host, budget, heap, Op::String(value))).await?;
+    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+        return Ok(
+            step.map_resume(|state| Resume(After::Convert(Conversion::Input(id, output), state)))
+        );
+    };
+    pin!(input(host, budget, heap, id, output, value)).await
+}
+
+/// Continue only after a guest return or throw. A callback may replace
+/// "exec", make "lastIndex" read-only or recompile the receiver.
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),
+    };
+    heap.check_value(value)?;
+    match resume.0 {
+        After::Get(search) => pin!(search.start(host, budget, heap, Get::Value(value))).await,
+        After::Result(output) => Ok(CallStep::Complete(output.result(value))),
+        After::Convert(next, state) => {
+            let step = pin!(regexp_steps::resume(host, budget, heap, state, Ok(value))).await?;
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(step.map_resume(|state| Resume(After::Convert(next, state))));
+            };
+            match next {
+                Conversion::Input(id, output) => {
+                    pin!(input(host, budget, heap, id, output, value)).await
+                }
+                Conversion::Index(search) => {
+                    // Use the primitive result of the original read and the
+                    // current writability and matcher. Never reread "exec".
+                    let mut last = LastIndex::get(host, budget, heap, search.id)?;
+                    last.value = value;
+                    Ok(CallStep::Complete(
+                        pin!(search.run(host, budget, heap, last)).await?,
+                    ))
+                }
+            }
+        }
+    }
+}
+
+async fn input<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+    output: Output,
+    value: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
+    let Value::String(input) = value else {
+        return Err(Fault::InvalidState);
+    };
+    // Intrinsic exec never gets the receiver's "exec" property.
+    let hook = match output {
+        Output::Boolean => lookup(host, budget, heap, id, &b"exec".map(u16::from))?,
+        Output::ResultArray => Get::Value(Value::Undefined),
+    };
+    let search = Search { id, input, output };
+    pin!(search.start(host, budget, heap, hook)).await
 }
 
 /// ECMA-262 `RegExpExec` performs a dynamic property lookup.
@@ -140,8 +361,7 @@ pub async fn exec<H>(
 where
     H: HeapHost + MatchHost,
 {
-    native_exec(host, budget, heap, id)?;
-    Output::ResultArray.run(host, budget, heap, id, input).await
+    immediate(pin!(begin(host, budget, heap, id, input)).await?)
 }
 
 /// Native exec checks internal slots before coercion and never looks up "exec".
@@ -150,30 +370,13 @@ pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: RegExpMethod,
+    action: RegExpMethod,
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
     H: HeapHost + MatchHost,
 {
-    let Value::Object(id) = call.receiver else {
-        return Ok(TYPE_ERROR);
-    };
-    if method == RegExpMethod::Exec && !matches!(heap.kind(id)?, ObjectKind::RegExp { .. }) {
-        return Ok(TYPE_ERROR);
-    }
-    let Some(input) = coerce::to_string(host, budget, heap, call.arg(0)).await? else {
-        return Ok(TYPE_ERROR);
-    };
-    let output = if method == RegExpMethod::Test {
-        native_exec(host, budget, heap, id)?;
-        Output::Boolean
-    } else if method == RegExpMethod::Exec {
-        Output::ResultArray
-    } else {
-        return Err(Fault::InvalidState);
-    };
-    output.run(host, budget, heap, id, input).await
+    immediate(pin!(method(host, budget, heap, action, call)).await?)
 }
 
 /// Confirm that dynamic lookup would use native matching. The caller still
@@ -188,19 +391,30 @@ where
     H: HeapHost,
 {
     let value = read(host, budget, heap, id, &b"exec".map(u16::from))?;
-    if let Value::Object(function) = value {
-        let kind = heap.kind(function)?;
-        if kind.is_callable()
-            && !matches!(
-                kind,
-                ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Exec))
-            )
-        {
-            // TODO(anp) Resume guest overrides and validate their return values.
-            return Err(Fault::Unsupported);
-        }
+    if custom(heap, value)?.is_some() {
+        return Err(Fault::Unsupported);
     }
     Ok(())
+}
+
+fn custom<H>(heap: &Heap<H>, value: Value) -> Result<Option<ObjectId>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Value::Object(id) = value else {
+        return Ok(None);
+    };
+    let kind = heap.kind(id)?;
+    if kind.is_callable()
+        && !matches!(
+            kind,
+            ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Exec))
+        )
+    {
+        Ok(Some(id))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Search at a UTF-16 index. The stack may be reused for subsequent searches
@@ -224,7 +438,7 @@ where
             .map_err(fault)?
         {
             Outcome::NeedSpace(need) => {
-                *stack = Some(grow(host, guard, stack.take(), need).await?);
+                *stack = Some(pin!(grow(host, guard, stack.take(), need)).await?);
             }
             Outcome::NoMatch => return Ok(None),
             Outcome::Matched(matched) => break matched.descriptor(),

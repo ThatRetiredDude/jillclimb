@@ -1,4 +1,4 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//build:rust.bzl", "host_test", "interpreter_library")
 
 interpreter_library(
     name = "regexp_exec",
@@ -6,15 +6,34 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/call",
-        "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/regexp",
+        "//jillclimb/regexp/regexp_get",
         "//jillclimb/regexp/regexp_host",
         "//jillclimb/regexp/regexp_instance",
         "//jillclimb/regexp/regexp_match",
         "//jillclimb/regexp/regexp_result",
+        "//jillclimb/regexp/regexp_steps",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "regexp_exec_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":regexp_exec",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/regexp/regexp_instance",
         "//jillclimb/value",
     ],
 )
