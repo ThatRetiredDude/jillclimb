@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/locale_list",
         "//jillclimb/number_localize",
         "//jillclimb/number_options",
+        "//jillclimb/number_parse",
         "//jillclimb/number_round",
         "//jillclimb/number_style",
         "//jillclimb/number_unit",

@@ -284,6 +284,31 @@ fn invalid_range() {
     }
 }
 
+/// Strings retain exact low digits and distinguish an arbitrarily small
+/// positive tail from a half-even tie.
+#[test]
+fn exact_strings() {
+    let mut js = Realm::new();
+    let formatter = js.formatter(&[("maximumFractionDigits", "0"), ("roundingMode", "halfEven")]);
+    for (input, expected) in [
+        ("9007199254740993", "9,007,199,254,740,993"),
+        ("0x20000000000001", "9,007,199,254,740,993"),
+        ("-0.5", "-0"),
+        ("+Infinity", "∞"),
+        ("-1e-4000", "-0"),
+        ("0x1_1", "NaN"),
+    ] {
+        let input = js.text(input);
+        assert_eq!(output(js.invoke(formatter, &[input])), js.text(expected));
+    }
+    let tie = js.text("12.5");
+    let above = js.text(&format!("12.5{}1", "0".repeat(1800)));
+    let range = output(js.call(Method::FormatRange, formatter, &[tie, above]));
+    assert_eq!(range, js.text("12–13"));
+    let high = js.text("1e500");
+    assert_eq!(output(js.invoke(formatter, &[high])), js.text("∞"));
+}
+
 /// Long fraction ranges and a bound getter execute without recursively
 /// growing the native call stack.
 #[test]
@@ -300,6 +325,8 @@ fn small_native_stack() {
                 panic!("missing text")
             };
             assert_eq!(js.heap.string(text).unwrap().len(), 512);
+            let decimal = js.text("1.7976931348623157e308");
+            assert_eq!(output(js.invoke(formatter, &[decimal])), value);
             let record = output(js.call(Method::ResolvedOptions, formatter, &[]));
             assert_eq!(
                 js.get(record, "minimumFractionDigits"),

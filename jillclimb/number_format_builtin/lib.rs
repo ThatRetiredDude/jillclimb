@@ -10,7 +10,8 @@ use intl_record::{Data, Parts, Size, Source};
 use intrinsic::{Intrinsic, NumberFormatMethod};
 use number_localize::Localized;
 use number_options::Name;
-use number_round::WIDTH;
+use number_parse::Intl;
+use number_round::{Magnitude, WIDTH};
 use number_style::{Grouping, Notation, Options, Precision, Style};
 use number_unit::UNIT_WIDTH;
 use policy::{Budget, Fault, Resource};
@@ -277,10 +278,31 @@ where
     H: HeapHost,
 {
     let number = match value {
+        Value::String(id) => {
+            let mut prefix = [0; WIDTH];
+            let parsed = number_parse::intl(heap.string(id)?, &mut prefix, || {
+                budget.charge(host, Resource::Fuel, 1)
+            })?
+            .ok_or(Fault::InvalidState)?;
+            match parsed {
+                Intl::Special(value) => value,
+                Intl::Exact {
+                    digits: input,
+                    exponent,
+                    negative,
+                    sticky,
+                } => {
+                    let value =
+                        Magnitude::new(input, exponent, sticky).map_err(|_| Fault::InvalidState)?;
+                    let amount = Localized::decimal(value, negative, options, digits)
+                        .map_err(|_| Fault::InvalidState)?;
+                    return Ok(Some(amount));
+                }
+            }
+        }
         Value::BigInt(id) if id == BigIntId::new(0) => 0.0,
-        // TODO(anp) Obtain the exact decimal significand from StringIntlMV
-        // and the integer store; converting to Number loses precision.
-        Value::BigInt(_) | Value::String(_) => return Err(Fault::Unsupported),
+        // TODO(anp) Obtain nonzero values from the integer store.
+        Value::BigInt(_) => return Err(Fault::Unsupported),
         Value::Undefined
         | Value::Null
         | Value::Boolean(_)
