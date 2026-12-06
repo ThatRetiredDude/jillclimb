@@ -308,7 +308,7 @@ fn interrupted_relocation() {
         let id = entry
             .initialize(|_, data, _| {
                 data.fill(index);
-                Ok(())
+                Ok::<(), Fault<Refused>>(())
             })
             .unwrap()
             .commit()

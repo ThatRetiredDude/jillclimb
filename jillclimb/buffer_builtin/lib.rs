@@ -54,20 +54,10 @@ impl<H: HeapHost + BufferHost> Inputs<'_, H> {
     }
 
     pub fn property(&mut self, object: ObjectId, name: &[u16]) -> Result<Value, Fault<H::Error>> {
-        let Some(key) = self.heap.find(self.host, self.budget, name)? else {
-            return Ok(Value::Undefined);
-        };
-        let Some(desc) =
-            self.heap
-                .lookup(self.host, self.budget, object, PropertyKey::String(key))?
-        else {
-            return Ok(Value::Undefined);
-        };
-        match desc.kind {
-            Kind::Data { value, .. } => Ok(value),
-            Kind::Accessor { get: None, .. } => Ok(Value::Undefined),
+        match access::named(self.host, self.budget, self.heap, object, name)? {
+            access::Get::Value(value) => Ok(value),
             // TODO(anp) resume this operation after invoking the getter in the VM.
-            Kind::Accessor { get: Some(_), .. } => Err(Fault::Unsupported),
+            access::Get::Getter(_) => Err(Fault::Unsupported),
         }
     }
 

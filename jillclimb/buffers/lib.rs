@@ -309,10 +309,13 @@ impl<H: BufferHost> Prepared<'_, H> {
         &mut self.memory
     }
 
-    pub fn initialize(
+    pub fn initialize<E>(
         mut self,
-        write: impl FnOnce(&Buffers<H>, &mut [u8], &mut Budget) -> Result<(), Fault<H::Error>>,
-    ) -> Result<Self, Fault<H::Error>> {
+        write: impl FnOnce(&Buffers<H>, &mut [u8], &mut Budget) -> Result<(), E>,
+    ) -> Result<Self, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
         write(self.buffers, self.entry.bytes_mut()?, &mut self.memory)?;
         Ok(self)
     }
