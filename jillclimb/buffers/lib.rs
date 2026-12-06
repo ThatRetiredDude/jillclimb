@@ -192,6 +192,10 @@ impl<H: BufferHost> Buffers<H> {
             .ok_or(Fault::Overflow)?;
         input.require_remaining(headers)?;
         let capacity = count.checked_next_power_of_two().ok_or(Fault::Overflow)?;
+        let bytes = capacity
+            .checked_mul(size_of::<BufferSlot<H::BufferBytes>>())
+            .ok_or(Fault::Overflow)?;
+        input.require_memory(budget, bytes)?;
         input.work(capacity)?;
         let (mut slots, mut memory) = budget
             .storage(host, capacity, || host.buffer_slots(capacity))
@@ -210,6 +214,7 @@ impl<H: BufferHost> Buffers<H> {
                     .checked_add(shape.byte_length())
                     .ok_or(Fault::Overflow)?,
             )?;
+            input.require_memory(&memory, shape.byte_length())?;
             let mut entry = Self::allocate(host, &mut memory, shape).await?;
             for byte in entry.bytes_mut()? {
                 *byte = input.u8()?;

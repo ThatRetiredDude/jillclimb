@@ -714,3 +714,35 @@ fn restore_host_failures() {
         }
     }
 }
+
+/// A large remaining payload cannot justify forged allocation sizes,
+/// even when the destination policy disables all optional quotas.
+#[test]
+fn forged_capacities_are_rejected_before_reservation() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut buffers = Buffers::new();
+    finish(buffers.prepare(&host, &mut budget, Buffer::new(1, None).unwrap()))
+        .unwrap()
+        .commit()
+        .unwrap();
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    buffers.write_snapshot(&mut out).unwrap();
+    out.u64(0).unwrap();
+    out.u64(0).unwrap();
+    let saved = out.finish().unwrap();
+    for (service, field) in [(Service::Slots, 1), (Service::Bytes, 3)] {
+        let other = TestHost::default();
+        other.action.set(Some((service, Action::Reject)));
+        let mut data = tape.clone();
+        data.0[field] = Atom::U64(2);
+        let (mut input, mut live) = Decoder::new(&other, &mut data, &saved, &policy, 1).unwrap();
+        assert!(matches!(
+            finish(Buffers::read_snapshot(&other, &mut live, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        other.check(&live, 0);
+    }
+}
