@@ -113,10 +113,12 @@ systems! {
 }
 
 impl System {
+    /// Every supported identifier consists of a single Unicode type subtag.
+    pub const WIDTH: usize = 8;
+
     /// Look up a supported identifier after validating the Unicode type.
-    /// No supported name has more than one eight-character subtag.
     pub fn parse(name: &[u16]) -> Option<Self> {
-        let mut buffer = [0; 8];
+        let mut buffer = [0; Self::WIDTH];
         let lower = buffer.get_mut(..name.len())?;
         for (byte, &unit) in lower.iter_mut().zip(name) {
             *byte = u8::try_from(unit).ok()?.to_ascii_lowercase();

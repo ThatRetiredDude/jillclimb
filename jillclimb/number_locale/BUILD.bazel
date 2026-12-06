@@ -4,10 +4,14 @@ interpreter_library(
     name = "number_locale",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/numbering_system"],
 )
 
 host_test(
     name = "number_locale_test",
     src = "test.rs",
-    deps = [":number_locale"],
+    deps = [
+        ":number_locale",
+        "//jillclimb/numbering_system",
+    ],
 )

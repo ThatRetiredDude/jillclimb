@@ -2,6 +2,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use numbering_system::System;
+
+const KEY: &str = "-u-nu-";
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Locale {
     German,
@@ -35,6 +39,21 @@ impl Locale {
         Self::Taiwan,
     ];
 
+    /// Maximum UTF-16 length of a supported locale with its optional
+    /// numbering-system extension. All identifiers are ASCII.
+    pub const WIDTH: usize = {
+        let mut names = Self::ALL;
+        let mut width = 0;
+        while let Some((locale, rest)) = names.split_first() {
+            let size = locale.name().len();
+            if size > width {
+                width = size;
+            }
+            names = rest;
+        }
+        width + KEY.len() + System::WIDTH
+    };
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::German => "de",
@@ -50,6 +69,28 @@ impl Locale {
             Self::TraditionalChinese => "zh-Hant",
             Self::Taiwan => "zh-TW",
         }
+    }
+
+    /// Include a numbering system only when the requested extension
+    /// survives option resolution.
+    pub fn units(self, extension: Option<System>) -> impl Iterator<Item = u16> {
+        let (key, value) = match extension {
+            Some(system) => (KEY, system.name()),
+            None => ("", ""),
+        };
+        self.name()
+            .encode_utf16()
+            .chain(key.encode_utf16())
+            .chain(value.encode_utf16())
+    }
+
+    /// Write the complete resolved name, leaving short buffers unchanged.
+    pub fn spell(self, extension: Option<System>, out: &mut [u16]) -> Option<&[u16]> {
+        let text = out.get_mut(..self.units(extension).count())?;
+        for (slot, unit) in text.iter_mut().zip(self.units(extension)) {
+            *slot = unit;
+        }
+        Some(text)
     }
 
     /// Accept only an exact canonical spelling. The caller resolves
