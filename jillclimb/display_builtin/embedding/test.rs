@@ -160,3 +160,52 @@ fn restored_names() {
         );
     }
 }
+
+/// A proxy revoked during a prototype trap permits an object result.
+/// Realm fallback for a primitive fails before tag or option conversion.
+#[test]
+fn intercepted_constructors() {
+    let source = r"
+        let log = '';
+        const tag = { toString() { log += 't'; return 'iw'; } };
+        const opts = { get type() { log += 'o'; return 'region'; } };
+        const custom = {};
+        function target(value) {
+            const pair = Proxy.revocable(function() {}, {
+                get(base, key) {
+                    log += key;
+                    pair.revoke();
+                    return value;
+                }
+            });
+            return pair.proxy;
+        }
+        function invoke(C, args) {
+            let caught = false;
+            try { Reflect.construct(C, args, target(0)); }
+            catch (e) { caught = e instanceof TypeError; }
+            if (!caught) throw 1;
+            return Reflect.construct(C, args, target(custom));
+        }
+        Reflect.get = function() { throw 2; };
+        const loc = invoke(Intl.Locale, [tag]);
+        const names = invoke(Intl.DisplayNames, [[tag], opts]);
+        log === 'prototypeprototypetprototypeprototypeto' &&
+            Object.getPrototypeOf(loc) === custom && Object.getPrototypeOf(names) === custom &&
+            Intl.Locale.prototype.toString.call(loc) === 'he' &&
+            Intl.DisplayNames.prototype.of.call(names, 419) === 'Latin America';
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        assert_eq!(
+            run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
+            Value::Boolean(true)
+        );
+    }
+}
