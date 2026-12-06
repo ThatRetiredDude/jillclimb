@@ -20,14 +20,17 @@ pub use regexp_builtin::{MatchFrame, MatchHost};
 // A nested poll returns only unit, avoiding a separate CallStep temporary
 // for every arm on the native stack even in unoptimized builds.
 macro_rules! invoke {
-    ($family:ident, $handler:expr) => {{
-        let mut output = Err(Fault::InvalidState);
+    ($slot:ident, $family:ident, $handler:expr) => {
         pin!(call::wrap(
             pin!($handler),
             |next| Resume(Next::$family(next)),
-            &mut output
+            &mut $slot
         ))
-        .await;
+        .await
+    };
+    ($family:ident, $handler:expr) => {{
+        let mut output = Err(Fault::InvalidState);
+        invoke!(output, $family, $handler);
         output
     }};
 }
@@ -249,93 +252,95 @@ where
     check_call(host, budget, heap, call)?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
+    let mut output = Err(Fault::InvalidState);
     match resume.0 {
-        Next::Forward => Ok(CallStep::Complete(match result {
+        Next::Forward => return Ok(CallStep::Complete(match result {
             Ok(value) => BuiltinStep::Return(value),
             Err(thrown) => BuiltinStep::Throw(thrown),
         })),
-        Next::Symbol(next) => invoke!(
+        Next::Symbol(next) => invoke!(output, 
             Symbol,
             symbol_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::Disposable(next) => invoke!(
+        Next::Disposable(next) => invoke!(output, 
             Disposable,
             disposable_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::Uri(next) => invoke!(Uri, uri_builtin::resume(host, budget, heap, next, result)),
-        Next::Array(next) => invoke!(
+        Next::Uri(next) => invoke!(output, Uri, uri_builtin::resume(host, budget, heap, next, result)),
+        Next::Array(next) => invoke!(output, 
             Array,
             array_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::ArrayCallback(next) => invoke!(
+        Next::ArrayCallback(next) => invoke!(output, 
             ArrayCallback,
             array_callback::resume(host, budget, heap, next, result)
         ),
-        Next::ArrayIterator(next) => invoke!(
+        Next::ArrayIterator(next) => invoke!(output, 
             ArrayIterator,
             array_iterator::resume(host, budget, heap, next, result)
         ),
-        Next::Bind(next) => invoke!(
+        Next::Bind(next) => invoke!(output, 
             Bind,
             function_builtin::resume_bind(host, budget, heap, call, next, result)
         ),
-        Next::Iterator(next) => invoke!(
+        Next::Iterator(next) => invoke!(output, 
             Iterator,
             iterator_builtin::resume(host, budget, heap, next, result)
         ),
         Next::HasInstance(next) => {
             let step = instanceof::resume(host, budget, heap, next, result)?;
-            Ok(step.map_resume(|next| Resume(Next::HasInstance(next))))
+            return Ok(step.map_resume(|next| Resume(Next::HasInstance(next))));
         }
-        Next::Date(next) => invoke!(
+        Next::Date(next) => invoke!(output, 
             Date,
             date_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::DateTimeFormat(next) => invoke!(
+        Next::DateTimeFormat(next) => invoke!(output, 
             DateTimeFormat,
             date_format_call::resume(host, budget, heap, next, call, result)
         ),
-        Next::Collator(next) => invoke!(
+        Next::Collator(next) => invoke!(output, 
             Collator,
             collator_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::Error(next) => invoke!(
+        Next::Error(next) => invoke!(output, 
             Error,
             error_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::RegExp(next) => invoke!(
+        Next::RegExp(next) => invoke!(output, 
             RegExp,
             regexp_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::String(next) => invoke!(
+        Next::String(next) => invoke!(output, 
             String,
             string_call::resume(host, budget, heap, next, call, result)
         ),
-        Next::Boolean(next) => invoke!(
+        Next::Boolean(next) => invoke!(output, 
             Boolean,
             boolean_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::Intl(next) => invoke!(
+        Next::Intl(next) => invoke!(output, 
             Intl,
             intl_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::Locale(next) => invoke!(
+        Next::Locale(next) => invoke!(output, 
             Locale,
             locale_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::Math(next) => invoke!(
+        Next::Math(next) => invoke!(output, 
             Math,
             math_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::Object(next) => invoke!(
+        Next::Object(next) => invoke!(output, 
             Object,
             object_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::Reflect(next) => invoke!(
+        Next::Reflect(next) => invoke!(output, 
             Reflect,
             reflect_builtin::resume(host, budget, heap, next, result)
         ),
     }
+    output
 }
 
 /// Route cached date and comparison functions through their original objects.
