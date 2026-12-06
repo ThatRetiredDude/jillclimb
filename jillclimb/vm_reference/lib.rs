@@ -2,8 +2,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use bytecode::{ConstantId, Program, Register, UnaryOp};
-use environment::EnvironmentHost;
+use environment::{EnvironmentHost, EnvironmentId};
 use heap::{Heap, HeapHost};
 use lexical::{Access, Bindings};
 use policy::{Budget, Fault};
@@ -15,6 +17,7 @@ pub enum Name {
     Typeof(Register),
     Initialize(Value),
     Store(Value, bool),
+    StoreBlockFunction(EnvironmentId, Value),
     Delete(Register),
 }
 
@@ -39,6 +42,10 @@ impl Name {
                 return Ok(Step::Next);
             }
             Self::Store(value, strict) => (bindings.store(name, value, strict).await?, None),
+            Self::StoreBlockFunction(base, value) => (
+                pin!(bindings.store_block_function(base, name, value)).await?,
+                None,
+            ),
             Self::Delete(dst) => {
                 return Ok(Step::Write(dst, Value::Boolean(bindings.delete(name)?)));
             }

@@ -1,4 +1,4 @@
-//! Declaration instantiation through the public compiler.
+//! Declaration instantiation through the embedding API.
 
 #![forbid(unsafe_code)]
 #![cfg(test)]
@@ -222,4 +222,63 @@ fn global_declaration_rollback() {
         panic!("expected a lexical conflict");
     };
     assert_eq!(realm.error_kind(error).unwrap(), Some(ErrorKind::Syntax));
+}
+
+fn check(sources: &[&str]) {
+    let policy = Policy::default();
+    for source in sources {
+        let program = program(source);
+        let value = run(Realm::new(&Local, &policy).execute(&program))
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(value, Value::Boolean(true), "{source}");
+    }
+}
+
+/// Local functions exist at block entry, including selectors and earlier
+/// statements. Ineligible declarations leave the outer scope untouched.
+#[test]
+fn lexical_functions() {
+    check(&[
+        "'use strict'; let r; switch (4) { case f(): r=8; break; default: function f(){return 4} } r===8",
+        "let r; {r=f(); function f(){return 1} function f(){return 2}} r===2 && typeof f==='undefined'",
+        "a: b: function f(){return 3} f()===3",
+        "let r; {r=f(); label: function f(){return 5}} r===5 && typeof f==='undefined'",
+        "let f=6; if(true) function f(){} f===6",
+        "function outer(f){ {function f(){}} return f } outer(7)===7",
+    ]);
+}
+
+/// Hoisting introduces an undefined var. Control flow and the current
+/// value of the block binding determine what goes into that variable.
+#[test]
+fn legacy_functions() {
+    check(&[
+        "let before=f; {function f(){return 1}} before===undefined && f()===1",
+        "if(false) function f(){} f===undefined",
+        "if(false) function f(){} else function f(){return 2} f()===2",
+        "{f=3; function f(){}} f===3",
+        "{function f(){return 4} f=0} f()===4",
+        "L: {break L; function f(){}} f===undefined",
+        "let r; switch (5) {case f(): r=f(); break; default: function f(){return 5}} r===5 && f===undefined",
+        "switch (1) {case 1: case 2: function f(){return 6}} f()===6",
+        "var f=0; try {throw 7} catch (f) { {function f(){return 8}} if(f!==7)throw f } f()===8",
+        "function g(){let r=9; {function f(){return r}} return f} g()()===9",
+        "function g(r=10){{function f(){'use strict';return r}} return f()} g()===10",
+        "var arguments=1; (()=>{let v=arguments; {function arguments(){return 2}} return v===1 && arguments()===2})() && arguments===1",
+        "function g(read=()=>arguments){{function arguments(){return 3}} return arguments()===3 && read().length===0} g()",
+    ]);
+}
+
+/// The same immutable program can project a global in a fresh realm while
+/// preserving another realm's pre-existing global lexical declaration.
+#[test]
+fn global_eligibility_per_realm() {
+    let policy = Policy::default();
+    let code = program("{function f(){return 42}} typeof f==='function' ? f() : f");
+    let left = Realm::new(&Local, &policy);
+    let right = Realm::new(&Local, &policy);
+    run(left.execute(&program("let f=9"))).unwrap();
+    assert_eq!(run(left.execute(&code)).unwrap(), Value::Number(9.0));
+    assert_eq!(run(right.execute(&code)).unwrap(), Value::Number(42.0));
+    assert_eq!(run(left.execute(&code)).unwrap(), Value::Number(9.0));
 }

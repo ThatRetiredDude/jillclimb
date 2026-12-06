@@ -72,7 +72,6 @@ impl Action {
             | Instruction::GeneratorStart
             | Instruction::Yield { .. }
             | Instruction::Await { .. }
-            | Instruction::StoreBlockFunction { .. }
             | Instruction::CopyDataProperties { .. }
             | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
@@ -124,6 +123,9 @@ impl Action {
                 name,
                 Name::Store(read(slots, src)?, strict),
             )),
+            Instruction::StoreBlockFunction { name, src } => {
+                Self::Heap(HeapAction::StoreBlockFunction(name, read(slots, src)?))
+            }
             Instruction::LoadName { name, dst } => {
                 Self::Heap(HeapAction::Name(name, Name::Read(dst)))
             }
@@ -247,6 +249,7 @@ impl Action {
 pub enum HeapAction {
     Declare,
     Name(ConstantId, Name),
+    StoreBlockFunction(ConstantId, Value),
     Property(Property),
     Expression(Register, Expression),
     Literal(Register, Text),
@@ -286,6 +289,16 @@ impl HeapAction {
                 Err(kind) => Step::Error(kind),
             },
             Self::Name(id, op) => pin!(op.run(&mut bindings, program, id)).await?,
+            Self::StoreBlockFunction(id, value) => {
+                // Only a nested lexical scope can project a function. Use
+                // the frame's variable environment without moving its cursor.
+                if context.depth == 0 || context.current == context.variable_scope {
+                    return Err(Fault::InvalidState);
+                }
+                bindings.scope = context.variable_scope;
+                let op = Name::StoreBlockFunction(context.base, value);
+                pin!(op.run(&mut bindings, program, id)).await?
+            }
             Self::Property(op) => pin!(op.run(host, budget, heap)).await?,
             Self::Expression(dst, op) => {
                 return pin!(op.run(host, budget, heap, integers, dst)).await;
