@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use call::BuiltinStep::Return;
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::to_property_key;
@@ -29,7 +31,7 @@ where
     budget.check(host)?;
     let arg = call.arg(0);
     match method {
-        ObjectMethod::Constructor => construct(host, budget, heap, call).await,
+        ObjectMethod::Constructor => pin!(construct(host, budget, heap, call)).await,
         ObjectMethod::Create => {
             let prototype = if let Value::Object(id) = arg {
                 Some(id)
@@ -45,7 +47,7 @@ where
                 // TODO(anp) stage the descriptor list for ObjectDefineProperties.
                 return Err(Fault::Unsupported);
             }
-            heap.reserve(host, budget, 1, 0).await?;
+            pin!(heap.reserve(host, budget, 1, 0)).await?;
             let object = heap.create_object(host, budget, ObjectKind::Ordinary, prototype)?;
             Ok(Return(Value::Object(object)))
         }
@@ -94,7 +96,7 @@ where
             } else {
                 call.receiver
             };
-            let Some(id) = to_object(host, budget, heap, target).await? else {
+            let Some(id) = pin!(to_object(host, budget, heap, target)).await? else {
                 return Ok(TYPE_ERROR);
             };
             if method == ObjectMethod::ValueOf {
@@ -111,7 +113,7 @@ where
             let Value::Object(mut current) = arg else {
                 return Ok(Return(Value::Boolean(false)));
             };
-            let Some(prototype) = to_object(host, budget, heap, call.receiver).await? else {
+            let Some(prototype) = pin!(to_object(host, budget, heap, call.receiver)).await? else {
                 return Ok(TYPE_ERROR);
             };
             while let Some(parent) = heap.prototype(current)? {
@@ -126,13 +128,17 @@ where
         ObjectMethod::HasOwn
         | ObjectMethod::HasOwnProperty
         | ObjectMethod::PropertyIsEnumerable
-        | ObjectMethod::GetOwnPropertyDescriptor => query(host, budget, heap, method, call).await,
-        ObjectMethod::DefineProperty => define_property(host, budget, heap, call).await,
+        | ObjectMethod::GetOwnPropertyDescriptor => {
+            pin!(query(host, budget, heap, method, call)).await
+        }
+        ObjectMethod::DefineProperty => pin!(define_property(host, budget, heap, call)).await,
         ObjectMethod::DefineGetter
         | ObjectMethod::DefineSetter
         | ObjectMethod::LookupGetter
-        | ObjectMethod::LookupSetter => legacy_accessor(host, budget, heap, method, call).await,
-        ObjectMethod::ToString => object_string(host, budget, heap, call.receiver).await,
+        | ObjectMethod::LookupSetter => {
+            pin!(legacy_accessor(host, budget, heap, method, call)).await
+        }
+        ObjectMethod::ToString => pin!(object_string(host, budget, heap, call.receiver)).await,
         // TODO(anp) support own-key snapshots and resumable guest operations.
         ObjectMethod::Assign
         | ObjectMethod::DefineProperties
@@ -161,12 +167,12 @@ where
         && target != heap.intrinsic(Intrinsic::Object)?
     {
         get_prototype_from_constructor(host, budget, heap, target, Intrinsic::ObjectPrototype)?
-    } else if let Some(object) = to_object(host, budget, heap, call.arg(0)).await? {
+    } else if let Some(object) = pin!(to_object(host, budget, heap, call.arg(0))).await? {
         return Ok(Return(Value::Object(object)));
     } else {
         heap.intrinsic(Intrinsic::ObjectPrototype)?
     };
-    heap.reserve(host, budget, 1, 0).await?;
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
     let id = heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
     Ok(Return(Value::Object(id)))
 }
@@ -298,7 +304,7 @@ async fn legacy_accessor<H>(
 where
     H: HeapHost,
 {
-    let Some(object) = to_object(host, budget, heap, call.receiver).await? else {
+    let Some(object) = pin!(to_object(host, budget, heap, call.receiver)).await? else {
         return Ok(TYPE_ERROR);
     };
     if matches!(
@@ -311,7 +317,7 @@ where
         if !heap.kind(function)?.is_callable() {
             return Ok(TYPE_ERROR);
         }
-        let key = to_property_key(host, budget, heap, call.arg(0)).await?;
+        let key = pin!(to_property_key(host, budget, heap, call.arg(0))).await?;
         let change = if method == ObjectMethod::DefineGetter {
             Change::Accessor {
                 get: Some(Some(function)),
@@ -328,13 +334,13 @@ where
             enumerable: Some(true),
             change,
         };
-        heap.reserve(host, budget, 1, 0).await?;
+        pin!(heap.reserve(host, budget, 1, 0)).await?;
         if !heap.define(host, budget, object, key, descriptor)? {
             return Ok(TYPE_ERROR);
         }
         return Ok(Return(Value::Undefined));
     }
-    let key = to_property_key(host, budget, heap, call.arg(0)).await?;
+    let key = pin!(to_property_key(host, budget, heap, call.arg(0))).await?;
     if let Some(property) = heap.lookup(host, budget, object, key)?
         && let Kind::Accessor { get, set } = property.kind
     {
@@ -357,7 +363,8 @@ async fn object_string<H>(
 where
     H: HeapHost,
 {
-    let tag = if let Some(object) = to_object(host, budget, heap, receiver).await? {
+    let object = pin!(to_object(host, budget, heap, receiver)).await?;
+    let tag = if let Some(object) = object {
         let fallback = builtin_tag(heap.kind(object)?);
         let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToStringTag)?);
         if let Some(descriptor) = heap.lookup(host, budget, object, key)? {
@@ -371,7 +378,7 @@ where
                     .len()
                     .checked_add("[object ]".len())
                     .ok_or(Fault::Overflow)?;
-                heap.reserve(host, budget, 1, count).await?;
+                pin!(heap.reserve(host, budget, 1, count)).await?;
                 let id = heap.create_string(host, budget, count, |strings, output, budget| {
                     let text = strings.get(tag).ok_or(Fault::InvalidState)?;
                     let mut dest = output.iter_mut();
@@ -401,7 +408,7 @@ where
     } else {
         "[object Null]"
     };
-    heap.reserve(host, budget, 1, tag.len()).await?;
+    pin!(heap.reserve(host, budget, 1, tag.len())).await?;
     Ok(Return(Value::String(heap.intern_str(host, budget, tag)?)))
 }
 
