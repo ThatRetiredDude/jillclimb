@@ -7,6 +7,7 @@ use core::num::NonZeroU32;
 use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 
+use duration::Duration;
 use heap_record::{KeyRole, Record};
 use heap_storage::Storage;
 use intrinsic::{Builtin, Intrinsic, WellKnownSymbol};
@@ -365,6 +366,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
             | Entry::Argument { .. }
+            | Entry::DurationTail(_)
             | Entry::BoundArgument(_)
             | Entry::Pending(..)
             | Entry::Root(_)
@@ -420,6 +422,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
             | Entry::Argument { .. }
+            | Entry::DurationTail(_)
             | Entry::BoundArgument(_)
             | Entry::Pending(..)
             | Entry::Root(_)
@@ -769,6 +772,35 @@ impl<H: HeapHost> Heap<H> {
             budget,
             Entry::Object(object),
         )?))
+    }
+
+    /// Reserve two slots before publication. Keeping the seven time fields
+    /// outside `ObjectKind` avoids enlarging every object and property.
+    pub fn create_duration(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        duration: Duration,
+        prototype: Option<ObjectId>,
+    ) -> Result<ObjectId, Fault<H::Error>> {
+        let (head, tail) = duration.split();
+        let mut batch = self.batch();
+        let id = batch.create_object(host, budget, ObjectKind::Duration(head), prototype)?;
+        batch.push(host, budget, Entry::DurationTail(tail))?;
+        budget.check(host)?;
+        batch.commit();
+        Ok(id)
+    }
+
+    pub fn duration(&self, id: ObjectId) -> Result<Duration, Fault<H::Error>> {
+        let ObjectKind::Duration(head) = self.kind(id)? else {
+            return Err(Fault::InvalidState);
+        };
+        let next = id.index().checked_add(1).ok_or(Fault::InvalidState)?;
+        let Entry::DurationTail(tail) = self.slot(next)? else {
+            return Err(Fault::InvalidState);
+        };
+        Duration::join(head, tail).ok_or(Fault::InvalidState)
     }
 
     /// Reserve two slots plus one per argument before binding. The target
@@ -1827,6 +1859,7 @@ impl<H: HeapHost> Heap<H> {
                 }) => return Err(Fault::Unsupported.into()),
                 Entry::Root(root) => Record::Root(root),
                 Entry::BoundArgument(value) => Record::BoundArgument(value),
+                Entry::DurationTail(fields) => Record::DurationTail(fields),
                 Entry::String { end, .. } => Record::String { end },
                 Entry::Symbol(id) => Record::Symbol(id),
                 Entry::RegisteredSymbol(name) => Record::RegisteredSymbol(name),
@@ -1941,8 +1974,19 @@ impl<H: HeapHost> Heap<H> {
             .ok_or(Fault::Overflow)?;
         let mut rooted = false;
         let mut binding = 0..0;
+        let mut duration_tail = false;
         for index in 0..slot_count {
             let record = Record::read(input)?;
+            if matches!(record, Record::DurationTail(_)) != duration_tail {
+                return Err(SnapshotError::Invalid);
+            }
+            duration_tail = matches!(
+                record,
+                Record::Object {
+                    kind: ObjectKind::Duration(_),
+                    ..
+                }
+            );
             if index == 0 && matches!(record, Record::Root(_)) {
                 if slot_count < roots {
                     return Err(SnapshotError::Invalid);
@@ -2005,6 +2049,7 @@ impl<H: HeapHost> Heap<H> {
                     self.read_for_in_key(input, ForInId(owner), name, role)?
                 }
                 Record::Root(id) => Entry::Root(id),
+                Record::DurationTail(fields) => Entry::DurationTail(fields),
                 Record::String { end } => {
                     let start = self.cursor.units;
                     let limit = offset(end)?;
@@ -2073,7 +2118,7 @@ impl<H: HeapHost> Heap<H> {
             };
             self.push(host, budget, entry)?;
         }
-        if self.cursor.units != unit_count {
+        if duration_tail || self.cursor.units != unit_count {
             return Err(SnapshotError::Invalid);
         }
         // Values and mutable prototypes can point forward. Resolve them only
@@ -2125,6 +2170,7 @@ impl<H: HeapHost> Heap<H> {
                 Entry::Root(None)
                 | Entry::ClassField(_)
                 | Entry::Argument { .. }
+                | Entry::DurationTail(_)
                 | Entry::BoundArgument(_)
                 | Entry::String { .. }
                 | Entry::Symbol(_)
@@ -2328,6 +2374,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::HostFunction(None)
             | ObjectKind::Number(_)
             | ObjectKind::Boolean(_)
+            | ObjectKind::Temporal(_)
             | ObjectKind::Date(_)
             | ObjectKind::ArrayIterator { array: None, .. } => {}
             ObjectKind::ArrayIterator {
@@ -2376,6 +2423,9 @@ impl<H: HeapHost> Heap<H> {
                 ) {
                     return Err(SnapshotError::Invalid);
                 }
+            }
+            ObjectKind::Duration(_) => {
+                self.duration(ObjectId::new(index))?;
             }
             ObjectKind::RawJson => self.check_raw_json(input, object)?,
             ObjectKind::Segmenter {
@@ -3642,6 +3692,7 @@ enum Entry {
         count: u32,
         item: Option<(ArgumentList, Value)>,
     },
+    DurationTail([f64; 7]),
     String {
         start: u32,
         end: u32,

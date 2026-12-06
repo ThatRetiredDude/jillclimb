@@ -47,6 +47,9 @@ pub enum ObjectKind {
         index: usize,
     },
     Date(f64),
+    Temporal(temporal::Temporal),
+    /// Years through weeks. One adjacent private slot holds days through nanoseconds.
+    Duration([f64; 3]),
     RegExp {
         source: StringId,
         flags: StringId,

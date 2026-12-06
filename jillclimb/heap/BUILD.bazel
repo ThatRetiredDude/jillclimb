@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/canonical_tag",
         "//jillclimb/date_record",
+        "//jillclimb/duration",
         "//jillclimb/heap_record",
         "//jillclimb/heap_storage",
         "//jillclimb/intrinsic",
@@ -32,12 +33,14 @@ host_test(
         ":heap",
         "//jillclimb/bootstrap",
         "//jillclimb/date_style",
+        "//jillclimb/duration",
         "//jillclimb/enumerate",
         "//jillclimb/heap_record",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/snapshot",
+        "//jillclimb/temporal",
         "//jillclimb/value",
     ],
 )

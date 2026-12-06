@@ -17,6 +17,7 @@ use value::{BigIntId, ObjectId, PropertyKey, StringId, SymbolId, Value};
 pub enum Record {
     Root(Option<u32>),
     BoundArgument(Value),
+    DurationTail([f64; 7]),
     String {
         end: u32,
     },
@@ -89,6 +90,13 @@ impl Record {
             Self::BoundArgument(value) => {
                 out.u8(7)?;
                 out.value(value)
+            }
+            Self::DurationTail(fields) => {
+                out.u8(20)?;
+                for n in fields {
+                    out.u64(n.to_bits())?;
+                }
+                Ok(())
             }
             Self::String { end } => {
                 out.u8(1)?;
@@ -176,6 +184,7 @@ impl Record {
             }),
             0 => Ok(Self::Root(read_index(input)?)),
             7 => Ok(Self::BoundArgument(input.value()?)),
+            20 => Ok(Self::DurationTail(duration_fields(input)?)),
             1 => Ok(Self::String { end: input.u32()? }),
             2 => Ok(Self::Symbol(read_index(input)?.map(StringId::new))),
             3 => Ok(Self::RegisteredSymbol(StringId::new(input.u32()?))),
@@ -301,6 +310,17 @@ where
         ObjectKind::Number(n) => {
             out.u8(5)?;
             out.u64(n.to_bits())
+        }
+        ObjectKind::Temporal(value) => {
+            out.u8(80)?;
+            temporal_record::write(out, value)
+        }
+        ObjectKind::Duration(head) => {
+            out.u8(81)?;
+            for n in head {
+                out.u64(n.to_bits())?;
+            }
+            Ok(())
         }
         ObjectKind::Date(n) => {
             out.u8(6)?;
@@ -461,6 +481,8 @@ where
             }
             ObjectKind::Date(n)
         }
+        80 => ObjectKind::Temporal(temporal_record::read(input)?),
+        81 => ObjectKind::Duration(duration_fields(input)?),
         7 => ObjectKind::String(StringId::new(input.u32()?)),
         23 => ObjectKind::Locale(StringId::new(input.u32()?)),
         24 => ObjectKind::DateTimeFormat {
@@ -532,6 +554,25 @@ where
         _ => return Err(SnapshotError::Invalid),
     };
     Ok(kind)
+}
+
+// The heap checks combined signs and bounds after joining both records.
+fn duration_fields<H, R, const N: usize>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<[f64; N], SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let mut fields = [0.0; N];
+    for n in &mut fields {
+        let bits = input.u64()?;
+        if bits == (-0.0f64).to_bits() {
+            return Err(SnapshotError::Invalid);
+        }
+        *n = f64::from_bits(bits);
+    }
+    Ok(fields)
 }
 
 fn write_key<H, W>(

@@ -10,12 +10,14 @@ use std::rc::Rc;
 use std::str::ParseBoolError;
 use std::task::{Context, Poll, Waker};
 
+use duration::Duration;
 use heap::{Heap, HeapHost, HeapSlot, Integrity, ObjectKind};
 use heap_record::{KeyRole, Record};
 use intrinsic::{Builtin, FunctionMethod, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use temporal::{Calendar, Date, Instant, Slots, Temporal, Zone};
 use value::{BigIntId, ObjectId, ParameterId, PropertyKey, StringId, Value};
 
 #[derive(Default)]
@@ -3247,4 +3249,122 @@ fn restore_string_index() {
         &[0xdfff, 4, 0xdfff, 1028, 0xdfff, 4],
         false,
     );
+}
+
+/// Duration fields occupy adjacent private storage. Interruption cannot
+/// publish a partial pair and the extra slot never serves as an object ID.
+#[test]
+fn duration_transaction() {
+    let host = Provider::default();
+    let duration = Duration::new([1.0; 10]).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        assert!(matches!(
+            heap.create_duration(&host, &mut budget, duration, None),
+            Err(Fault::Capacity)
+        ));
+        assert_eq!(heap.slot_count().unwrap(), 0);
+        finish(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+        host.cancel_on_write.set(true);
+        assert!(matches!(
+            heap.create_duration(&host, &mut Budget::new(&policy), duration, None),
+            Err(Fault::Cancelled)
+        ));
+        assert_eq!(heap.slot_count().unwrap(), 0);
+        host.cancelled.set(false);
+        let id = heap
+            .create_duration(&host, &mut budget, duration, None)
+            .unwrap();
+        assert_eq!(heap.slot_count().unwrap(), 2);
+        assert_eq!(heap.duration(id).unwrap(), duration);
+        assert!(matches!(
+            heap.kind(ObjectId::new(1)),
+            Err(Fault::InvalidState)
+        ));
+    }
+}
+
+/// A restored Duration must have exactly one adjacent tail and must pass
+/// all sign, integral, normalized-time and per-calendar-field checks.
+#[test]
+fn restore_duration() {
+    let head = |value| Record::Object {
+        kind: ObjectKind::Duration([value, 0.0, 0.0]),
+        prototype: None,
+        extensible: true,
+    };
+    let tail = |value| Record::DurationTail([0.0, 0.0, 0.0, value, 0.0, 0.0, 1.0]);
+    check_image(&[head(1.0), tail(1.0)], &[], true);
+    check_image(&[tail(1.0)], &[], false);
+    check_image(&[head(1.0)], &[], false);
+    check_image(&[head(1.0), head(1.0), tail(1.0)], &[], false);
+    check_image(&[head(1.0), tail(1.0), tail(1.0)], &[], false);
+    for n in [-1.0, -0.0, f64::NAN, f64::INFINITY, 0.5, 4_294_967_296.0] {
+        check_image(&[head(n), tail(1.0)], &[], false);
+    }
+    check_image(&[head(0.0), tail(9_007_199_254_740_992.0)], &[], false);
+}
+
+/// Finer-than-millisecond instants, civil fields and year-month reference
+/// dates survive restore. A bad slot discriminator or value fails atomically.
+#[test]
+fn restore_temporal() {
+    let instant = Instant::new(-1).unwrap();
+    let calendar = Calendar::Gregory;
+    let date = instant.utc().date;
+    let zoned = Slots::ZonedDateTime(instant, Zone::offset(-1439).unwrap(), calendar);
+    for slots in [
+        Slots::Instant(instant),
+        Slots::PlainDate(date, calendar),
+        Slots::PlainTime(instant.utc().time),
+        Slots::PlainDateTime(instant.utc(), calendar),
+        Slots::ZonedDateTime(instant, Zone::UTC, Calendar::Iso),
+        zoned,
+        Slots::PlainYearMonth(Date::new(-271_821, 4, 1).unwrap(), calendar),
+        Slots::PlainMonthDay(date, calendar),
+    ] {
+        check_image(
+            &[Record::Object {
+                kind: ObjectKind::Temporal(Temporal::new(slots).unwrap()),
+                prototype: None,
+                extensible: true,
+            }],
+            &[],
+            true,
+        );
+    }
+    let host = Provider::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+    heap.create_object(
+        &host,
+        &mut budget,
+        ObjectKind::Temporal(Temporal::new(zoned).unwrap()),
+        None,
+    )
+    .unwrap();
+    let (packet, checkpoint) = Packet::capture(&host, &budget, &heap);
+    for (back, replacement) in [
+        (1, Atom::U16(1440)),
+        (2, Atom::U8(255)),
+        (3, Atom::U8(255)),
+        (4, Atom::U64(u64::MAX)),
+        (5, Atom::U32(100_000_000)),
+        (6, Atom::U8(255)),
+    ] {
+        let mut data = packet.clone();
+        let index = data.0.len() - back;
+        data.0[index] = replacement;
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        assert!(matches!(
+            finish(Heap::read_snapshot(&host, &mut resumed, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+    }
 }
