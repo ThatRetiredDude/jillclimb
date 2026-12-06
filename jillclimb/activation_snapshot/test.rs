@@ -579,6 +579,41 @@ fn suspended_class_keys() {
     );
 }
 
+/// Eval in a class key captures private names before the class binding
+/// initializes. Restore must also preserve the generator's argument aliases.
+#[test]
+fn suspended_private_eval_keys() {
+    let setup = "
+        function* define(n) {
+            return class C {
+                #x = 17;
+                [yield eval('o => #x in o ? o.#x + ++n + arguments[0] : C')]() {}
+            };
+        }
+        const one = define(3), two = define(7);
+        const f = one.next().value, g = two.next().value;
+        function pending(read) {
+            try { read({}); return false }
+            catch (e) { return e instanceof ReferenceError }
+        }
+        pending(f) && pending(g)";
+    for mode in [
+        "const mapped = true;",
+        "'use strict'; const mapped = false;",
+    ] {
+        replay(
+            &[mode, setup].concat(),
+            &[
+                "const A = one.next('key').value, a = new A;
+                 f(a) === (mapped ? 25 : 24) && f({}) === A && pending(g)",
+                "const B = two.next('key').value, b = new B;
+                 g(b) === (mapped ? 33 : 32) && g(a) === B && f(b) === A",
+                "f(a) === (mapped ? 27 : 25) && g(b) === (mapped ? 35 : 33)",
+            ],
+        );
+    }
+}
+
 /// A derived generator method retains its home, private name and receiver
 /// when both a default parameter and a yielded closure refer to them.
 #[test]
