@@ -4403,10 +4403,12 @@ fn restore_temporal() {
         data.0[index] = replacement;
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
-        assert!(matches!(
-            finish(Heap::read_snapshot(&host, &mut resumed, &mut input)),
-            Err(SnapshotError::Invalid)
-        ));
+        let result = finish(Heap::read_snapshot(&host, &mut resumed, &mut input));
+        if matches!(replacement, Atom::U32(_)) {
+            assert!(matches!(result, Err(SnapshotError::Version)));
+        } else {
+            assert!(matches!(result, Err(SnapshotError::Invalid)));
+        }
         assert_eq!(resumed.used(Resource::MemoryBytes), 0);
     }
 }

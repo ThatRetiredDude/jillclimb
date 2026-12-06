@@ -68,9 +68,15 @@ where
                 let zone = match input.u8()? {
                     0 => Zone::UTC,
                     1 => Zone::offset(input.u16()?.cast_signed()).ok_or(SnapshotError::Invalid)?,
-                    2 => Zone::from_token(input.u32()?, input.u16()?)
-                        .filter(|&z| z != Zone::UTC)
-                        .ok_or(SnapshotError::Invalid)?,
+                    2 => {
+                        let version = input.u32()?;
+                        if version != Zone::VERSION {
+                            return Err(SnapshotError::Version);
+                        }
+                        Zone::from_token(version, input.u16()?)
+                            .filter(|&z| z != Zone::UTC)
+                            .ok_or(SnapshotError::Invalid)?
+                    }
                     _ => return Err(SnapshotError::Invalid),
                 };
                 Slots::ZonedDateTime(instant, zone, calendar)
