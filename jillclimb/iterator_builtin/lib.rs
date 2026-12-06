@@ -114,7 +114,7 @@ where
     } else if method == IteratorMethod::GetToStringTag {
         Value::String(pin!(coerce::ascii_string(host, budget, heap, b"Iterator")).await?)
     } else {
-        // TODO(anp) Dispatch buffered helpers when their storage lands.
+        // Helpers that require frame registers are routed through builtin_work.
         return Err(Fault::Unsupported);
     };
     Ok(Step::Complete(BuiltinStep::Return(value)))

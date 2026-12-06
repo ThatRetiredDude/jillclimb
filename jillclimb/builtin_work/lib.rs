@@ -13,6 +13,7 @@ use intrinsic::{
     ArrayMethod, Builtin, DurationMethod, IteratorMethod, MathMethod, RegExpMethod, StringMethod,
     TypedArrayMethod,
 };
+use iterator_state::State;
 use policy::{Budget, Fault};
 use programs::{ProgramHost, Programs};
 use value::{ObjectId, Value};
@@ -82,6 +83,7 @@ pub enum Method {
     IteratorJoin,
     Joint(IteratorMethod),
     JointStep(IteratorMethod),
+    Buffered(IteratorMethod),
     Join(ArrayMethod),
     TypedJoin(TypedArrayMethod),
     Locales(locale_array::Service),
@@ -106,6 +108,7 @@ pub enum Resume {
     IteratorJoin(iterator_join::Resume),
     Joint(iterator_joint::Resume),
     JointStep(iterator_joint_step::Resume),
+    Buffered(iterator_buffered::Resume),
     Join(array_join::Resume),
     Locales(locale_array::Resume),
     ListFormat(list_format_call::Resume),
@@ -288,8 +291,8 @@ impl RegExpResume {
     }
 }
 
-/// All iterator helpers share the same next and return methods. A joint
-/// iterator additionally stages the entire row in its native frame.
+/// All helpers share next and return. Joint and buffered helpers
+/// stage each row in the native frame.
 pub fn resolve_for<H>(
     builtin: Builtin,
     heap: &Heap<H>,
@@ -301,9 +304,14 @@ where
     if let Builtin::Iterator(method @ (IteratorMethod::HelperNext | IteratorMethod::HelperReturn)) =
         builtin
         && let Value::Object(object) = receiver
-        && matches!(heap.kind(object)?, ObjectKind::JointIterator(_))
     {
-        return Ok(Some(Method::JointStep(method)));
+        let kind = heap.kind(object)?;
+        if matches!(kind, ObjectKind::JointIterator(_)) {
+            return Ok(Some(Method::JointStep(method)));
+        }
+        if matches!(kind, ObjectKind::IteratorHelper(State::Buffered(_))) {
+            return Ok(Some(Method::Buffered(method)));
+        }
     }
     Ok(resolve(builtin))
 }
@@ -314,6 +322,10 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
     }
     if let Builtin::Error(intrinsic::ErrorMethod::AggregateError) = builtin {
         return Some(Method::Aggregate);
+    }
+    if let Builtin::Iterator(method @ (IteratorMethod::Chunks | IteratorMethod::Windows)) = builtin
+    {
+        return Some(Method::Buffered(method));
     }
     if let Builtin::Iterator(
         method @ (IteratorMethod::Concat | IteratorMethod::Zip | IteratorMethod::ZipKeyed),
@@ -419,6 +431,11 @@ where
             output,
             Resume::Aggregate,
             aggregate_builtin::begin(host, budget, heap, call)
+        ),
+        Method::Buffered(method) => invoke!(
+            output,
+            Resume::Buffered,
+            iterator_buffered::begin(host, budget, heap, method, call)
         ),
         Method::Joint(method) => invoke!(
             output,
@@ -561,6 +578,11 @@ where
             output,
             Resume::Aggregate,
             aggregate_builtin::resume(host, budget, heap, call, registers, next, result)
+        ),
+        Resume::Buffered(next) => invoke!(
+            output,
+            Resume::Buffered,
+            next.resume(host, budget, heap, call, registers, result)
         ),
         Resume::Joint(next) => invoke!(
             output,
