@@ -58,3 +58,92 @@ fn stable_offset() {
         ",
     );
 }
+
+/// Both dates contribute their day. The longer common date fields and
+/// the literals linking them to the interval have a shared source.
+#[test]
+fn date_fields_and_sources() {
+    exercise(
+        r"
+        var opts = {year:'numeric',month:'short',day:'numeric'};
+        var f = Intl.DateTimeFormat('en', opts);
+        var x = Date.UTC(2024,1,28);
+        var y = Date.UTC(2024,1,29);
+        var z = Date.UTC(2024,2,1);
+        var p = f.formatRangeToParts(y,x);
+        var shared = '', start = '', end = '', joined = '';
+        for (var i=0; i<p.length; i++) {
+            joined += p[i].value;
+            if (p[i].source === 'shared') shared += p[i].value;
+            if (p[i].source === 'startRange') start += p[i].value;
+            if (p[i].source === 'endRange') end += p[i].value;
+        }
+        opts.weekday = 'short';
+        var week = Intl.DateTimeFormat('en',opts);
+        shared === 'Feb  – , 2024' && start === '29' && end === '28' &&
+            f.formatRange(y,x) === joined && joined === 'Feb 29 – 28, 2024' &&
+            f.formatRange(y,z) === 'Feb 29 – Mar 1, 2024' &&
+            week.formatRange(x,y) === 'Wed, Feb 28 – Thu, Feb 29, 2024';
+        ",
+    );
+}
+
+/// Equal rendered month initials and two-digit years can represent
+/// distinct dates. Each stays attached to its own endpoint.
+#[test]
+fn ambiguous_date_labels() {
+    exercise(
+        r"
+        var f = Intl.DateTimeFormat('en', {month:'narrow',day:'numeric',year:'2-digit'});
+        var x = Date.UTC(1970, 0, 9);
+        var y = Date.UTC(1970, 5, 9);
+        var z = Date.UTC(2070, 0, 9);
+        var a = f.formatRangeToParts(x,y);
+        var b = f.formatRangeToParts(x,z);
+        f.format(x) === f.format(y) && f.format(y) === f.format(z) &&
+            f.formatRange(x,y) === 'J 9 – J 9, 70' &&
+            f.formatRange(x,z) === 'J 9, 70 – J 9, 70' &&
+            a[0].source === 'startRange' && a[4].source === 'endRange' &&
+            a[a.length-1].source === 'shared' &&
+            b[4].source === 'startRange' && b[b.length-1].source === 'endRange';
+        ",
+    );
+}
+
+/// Day-first and year-first calendars retain their native field order.
+/// A shared era following numeric dates also appears just once.
+#[test]
+fn calendar_intervals() {
+    exercise(
+        r"
+        var x = Date.UTC(2024,2,9);
+        var y = Date.UTC(2024,2,10);
+        var z = Date.UTC(2024,2,11);
+        var h = Intl.DateTimeFormat('en-u-ca-hebrew');
+        var iso = Intl.DateTimeFormat('en-u-ca-iso8601',{dateStyle:'medium'});
+        var j = Intl.DateTimeFormat('en-u-ca-japanese');
+        h.formatRange(x,y) === '29 – 30 Adar I 5784' &&
+            h.formatRange(y,z) === '30 Adar I – 1 Adar II 5784' &&
+            iso.formatRange(y,z) === '2024 Mar 10 – 11' &&
+            j.formatRange(y,z) === '3/10/6 – 3/11/6 R';
+        ",
+    );
+}
+
+/// A common date and period can be shared for a time interval. Crossing
+/// noon retains distinct periods even when the zone remains unchanged.
+#[test]
+fn time_intervals() {
+    exercise(
+        r"
+        var f = Intl.DateTimeFormat('en', {
+            day:'numeric',month:'short',hour:'numeric',minute:'numeric',timeZoneName:'short'
+        });
+        var p = f.formatRangeToParts(0, 3600000);
+        f.formatRange(0,3600000) === 'Jan 1, 12:00 – 1:00 AM UTC' &&
+            p[0].source === 'shared' && p[4].source === 'startRange' &&
+            p[p.length-1].source === 'shared' &&
+            f.formatRange(0,43200000) === 'Jan 1, 12:00 AM – 12:00 PM UTC';
+        ",
+    );
+}

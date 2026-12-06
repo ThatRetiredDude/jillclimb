@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::ops::Range;
+
 use date::{Moment, Time};
 use date_pattern::{Buffer, Pattern};
 use date_style::Options;
@@ -48,7 +50,7 @@ impl<T: Copy + Into<Moment>> Request<T> {
             if left.same_fields(right, options) {
                 Sequence::Collapsed(left)
             } else {
-                Sequence::Range(left, right)
+                Sequence::Range(left, right, left.varying(right, options))
             }
         } else {
             Sequence::Single(left)
@@ -64,38 +66,51 @@ impl<T: Copy + Into<Moment>> Request<T> {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Sequence<'a> {
     Single(Pattern<'a>),
     Collapsed(Pattern<'a>),
-    Range(Pattern<'a>, Pattern<'a>),
+    Range(Pattern<'a>, Pattern<'a>, Range<usize>),
 }
 
 impl Sequence<'_> {
     fn visit<E>(
-        self,
+        &self,
         mut part: impl FnMut(&'static str, &[u16], Option<Source>) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
-        let (first, source) = match self {
-            Self::Single(first) => (first, None),
-            Self::Collapsed(first) => (first, Some(Source::Shared)),
-            Self::Range(first, _) => (first, Some(Source::Start)),
-        };
-        for field in first.parts() {
-            let (kind, text) = field.map_err(|_| Fault::InvalidState)?;
-            part(kind, text, source)?;
-        }
-        if let Self::Range(_, end) = self {
-            part("literal", SEPARATOR, Some(Source::Shared))?;
-            for field in end.parts() {
-                let (kind, text) = field.map_err(|_| Fault::InvalidState)?;
-                part(kind, text, Some(Source::End))?;
+        match self {
+            Self::Single(first) | Self::Collapsed(first) => {
+                let source = matches!(self, Self::Collapsed(_)).then_some(Source::Shared);
+                for field in first.parts() {
+                    let (kind, units) = field.map_err(|_| Fault::InvalidState)?;
+                    part(kind, units, source)?;
+                }
+            }
+            Self::Range(start, end, varying) => {
+                for (i, field) in start.parts().enumerate().take(varying.end) {
+                    let (kind, units) = field.map_err(|_| Fault::InvalidState)?;
+                    let source = if i < varying.start {
+                        Source::Shared
+                    } else {
+                        Source::Start
+                    };
+                    part(kind, units, Some(source))?;
+                }
+                part("literal", SEPARATOR, Some(Source::Shared))?;
+                for (i, field) in end.parts().enumerate().skip(varying.start) {
+                    let (kind, units) = field.map_err(|_| Fault::InvalidState)?;
+                    let source = if i < varying.end {
+                        Source::End
+                    } else {
+                        Source::Shared
+                    };
+                    part(kind, units, Some(source))?;
+                }
             }
         }
         Ok(())
     }
 
-    fn size<E>(self, text: bool) -> Result<Size, Fault<E>> {
+    fn size<E>(&self, text: bool) -> Result<Size, Fault<E>> {
         let mut size = Size::array();
         self.visit(|kind, units, source| {
             if text {

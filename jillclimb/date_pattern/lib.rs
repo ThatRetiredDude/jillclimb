@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
+use core::ops::Range;
 
 use date::{Components, Moment};
 use date_calendar::Date;
@@ -51,6 +52,87 @@ impl<'a> Pattern<'a> {
                 .ok_or(fmt::Error)?;
             Ok((span.kind.name(), text))
         })
+    }
+
+    /// Part indices repeated for each endpoint in an English interval.
+    /// The other parts are shared, including their connecting literals.
+    pub fn varying(self, end: Self, options: Options) -> Range<usize> {
+        let length = self.spans.len().max(end.spans.len());
+        let mut range = 0..length;
+        if self.spans.len() != end.spans.len() || self.era != end.era {
+            return range;
+        }
+        let position = |field| self.spans.iter().position(|s| s.kind == field);
+        let year = self.local.year == end.local.year;
+        let month = year && self.local.month == end.local.month;
+        let f = options.fields();
+        let first_time = self.spans.iter().position(|s| {
+            matches!(
+                s.kind,
+                Part::Hour | Part::Minute | Part::Second | Part::Period | Part::Fraction
+            )
+        });
+        if let Some(first) = first_time {
+            if !month || self.local.day != end.local.day {
+                return range;
+            }
+            range.start = first;
+            // LDML h, hm and hmv share a period and/or zone. Neither
+            // a change of period nor a seasonal label may be elided.
+            if f.hour.is_some() && f.second.is_none() && f.fraction.is_none() {
+                for kind in [Part::Zone, Part::Period] {
+                    if let Some(i) = position(kind)
+                        && i.checked_add(1) == Some(range.end)
+                        && self.parts().nth(i) == end.parts().nth(i)
+                    {
+                        range.end = i.saturating_sub(1);
+                    }
+                }
+            }
+        } else if f.zone_name.is_none() {
+            let calendar = options.settings().calendar;
+            if f.year.is_some()
+                && calendar != Calendar::Iso
+                && let Some(i) = position(Part::Era)
+            {
+                range.end = i.saturating_sub(1);
+            }
+            // The yMMMd and yMMMEd interval patterns share a year for
+            // textual months. Lunar years can contain multiple parts.
+            if year
+                && matches!(f.month, Some(Month::Long | Month::Short | Month::Narrow))
+                && !matches!(calendar, Calendar::Chinese | Calendar::Dangi)
+            {
+                if let Some(i) = position(Part::Year) {
+                    if calendar == Calendar::Iso {
+                        range.start = position(Part::Month).unwrap_or_default();
+                    } else {
+                        range.end = i.saturating_sub(1);
+                    }
+                }
+                if month
+                    && f.weekday.is_none()
+                    && let Some(i) = position(Part::Day)
+                {
+                    if calendar == Calendar::Hebrew {
+                        range.end = i.saturating_add(1);
+                    } else {
+                        range.start = i;
+                    }
+                }
+            }
+        }
+        if range.is_empty() {
+            return 0..length;
+        }
+        // A shared segment must reproduce both its part types and text.
+        // Identical text alone cannot establish semantic equality.
+        for (i, (a, b)) in self.parts().zip(end.parts()).enumerate() {
+            if !range.contains(&i) && a != b {
+                return 0..length;
+            }
+        }
+        range
     }
 
     // Compare all larger units through the displayed precision. Two-digit years,
@@ -432,7 +514,7 @@ struct Span {
     end: u8,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Part {
     Literal,
     Weekday,
