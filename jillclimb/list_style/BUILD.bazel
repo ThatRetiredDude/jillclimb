@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "list_style",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+)
+
+host_test(
+    name = "list_style_test",
+    size = "small",
+    src = "test.rs",
+    data = ["@cldr//:common/main/en.xml"],
+    env = {"ENGLISH": "$(rootpath @cldr//:common/main/en.xml)"},
+    deps = [":list_style"],
+)
