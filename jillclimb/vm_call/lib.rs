@@ -10,6 +10,7 @@ use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
 use bytecode::{FunctionId, Instruction, Register, UnaryOp};
 use call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
+use collection::{CollectionHost, Collections};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
 use extension::ExtensionHost;
@@ -53,6 +54,15 @@ impl Native {
             resume: None,
         }
     }
+
+    fn call<'a, E>(&self, args: &'a [Value]) -> Result<Call<'a>, Fault<E>> {
+        let target = self.target.ok_or(Fault::InvalidState)?;
+        Ok(Call {
+            receiver: target.receiver,
+            new_target: target.new_target,
+            args,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +77,7 @@ pub enum Resume {
     Forward(vm_forward::Resume),
     Number(number_builtin::Resume),
     BigInt(bigint_builtin::Resume),
+    Collection(collection_builtin::Resume),
     Operand(operand::Resume),
     Property(access_vm::Resume),
     Name {
@@ -208,7 +219,13 @@ impl Dynamic {
 
 pub struct Calls<'a, H>
 where
-    H: BuiltinHost + EnvironmentHost + ProgramHost + JobHost + BigIntHost + BufferHost,
+    H: BuiltinHost
+        + EnvironmentHost
+        + ProgramHost
+        + JobHost
+        + BigIntHost
+        + BufferHost
+        + CollectionHost,
 {
     pub host: &'a H,
     pub heap: &'a mut Heap<H>,
@@ -217,6 +234,7 @@ where
     pub jobs: &'a mut Jobs<H>,
     pub integers: &'a mut BigInts<H>,
     pub buffers: &'a mut Buffers<H>,
+    pub collections: &'a mut Collections<H>,
 }
 
 impl<H> Calls<'_, H>
@@ -228,7 +246,8 @@ where
         + JobHost
         + FrameHost<Activation>
         + BigIntHost
-        + BufferHost,
+        + BufferHost
+        + CollectionHost,
 {
     async fn buffer(
         &mut self,
@@ -427,6 +446,19 @@ where
                 Resume::Number,
                 number_builtin::begin(host, view.budget, self.heap, self.integers, method, call)
             );
+        } else if let ObjectKind::Builtin(Builtin::Collection(method)) = kind {
+            invoke!(
+                output,
+                Resume::Collection,
+                collection_builtin::begin(
+                    host,
+                    view.budget,
+                    self.heap,
+                    self.collections,
+                    method,
+                    call
+                )
+            );
         } else if let ObjectKind::Builtin(Builtin::BigInt(method)) = kind {
             invoke!(
                 output,
@@ -496,12 +528,7 @@ where
                 return Ok(Flow::Dynamic(Dynamic::Function(function)));
             }
             Resume::Builtin(next) => {
-                let target = native.target.ok_or(Fault::InvalidState)?;
-                let call = Call {
-                    receiver: target.receiver,
-                    new_target: target.new_target,
-                    args: view.arguments,
-                };
+                let call = native.call(view.arguments)?;
                 invoke!(
                     output,
                     Resume::Builtin,
@@ -539,6 +566,22 @@ where
                 Resume::Number,
                 number_builtin::resume(host, view.budget, self.heap, self.integers, next, result)
             ),
+            Resume::Collection(next) => {
+                let call = native.call(view.arguments)?;
+                invoke!(
+                    output,
+                    Resume::Collection,
+                    collection_builtin::resume(
+                        host,
+                        view.budget,
+                        self.heap,
+                        self.collections,
+                        next,
+                        call,
+                        result
+                    )
+                );
+            }
             Resume::BigInt(next) => invoke!(
                 output,
                 Resume::BigInt,

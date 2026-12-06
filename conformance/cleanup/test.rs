@@ -96,6 +96,14 @@ impl jillclimb::BigIntHost for Trigger {
     storage!(BigIntBuffer, u32, bigint_buffer);
 }
 
+impl jillclimb::CollectionHost for Trigger {
+    storage!(
+        CollectionBuffer,
+        jillclimb::CollectionSlot,
+        collection_buffer
+    );
+}
+
 impl EnvironmentHost for Trigger {
     storage!(EnvironmentBuffer, EnvironmentSlot, environment_buffer);
 }

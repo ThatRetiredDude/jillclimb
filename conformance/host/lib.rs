@@ -61,6 +61,14 @@ macro_rules! implement_storage {
             $crate::implement_storage!(BigIntBuffer, bigint_buffer, u32);
         }
 
+        impl jillclimb::CollectionHost for $host {
+            $crate::implement_storage!(
+                CollectionBuffer,
+                collection_buffer,
+                jillclimb::CollectionSlot
+            );
+        }
+
         impl jillclimb::EnvironmentHost for $host {
             $crate::implement_storage!(
                 EnvironmentBuffer,

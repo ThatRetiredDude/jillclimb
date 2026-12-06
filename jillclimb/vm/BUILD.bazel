@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/builtin",
         "//jillclimb/bytecode",
         "//jillclimb/call",
+        "//jillclimb/collection",
         "//jillclimb/cursor",
         "//jillclimb/environment",
         "//jillclimb/extension",

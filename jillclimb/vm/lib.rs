@@ -13,6 +13,7 @@ use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
 use bytecode::{FunctionId, FunctionKind, Goal, Instruction, Program, Register};
 use call::{BuiltinStep, Call, ErrorKind};
+use collection::{CollectionHost, Collections};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
 use extension::{ExtensionHost, ExtensionId, HostBinding};
@@ -49,6 +50,7 @@ pub trait Runtime:
     + BigIntHost
     + BufferHost
     + DynamicHost
+    + CollectionHost
 {
     type Lock<T>: Lock<T>;
 }
@@ -123,6 +125,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             integers,
             buffers,
             suspensions,
+            collections: _,
         } = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
         // TODO(anp) Verify parked generator sites and ownership during restore.
         if suspensions.capacity() != 0 {
@@ -492,6 +495,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             jobs: &mut state.jobs,
             integers: &mut state.integers,
             buffers: &mut state.buffers,
+            collections: &mut state.collections,
         };
         let root = if let Entry::Script(program) = entry {
             Some(program)
@@ -745,6 +749,7 @@ struct State<H: Runtime> {
     suspensions: Suspensions<H, Activation>,
     integers: BigInts<H>,
     buffers: Buffers<H>,
+    collections: Collections<H>,
 }
 
 impl<H: Runtime> State<H> {
@@ -758,6 +763,7 @@ impl<H: Runtime> State<H> {
             suspensions: Suspensions::new(),
             integers: BigInts::new(),
             buffers: Buffers::new(),
+            collections: Collections::new(),
         }
     }
 
@@ -926,6 +932,7 @@ struct Stores<'a, H: Runtime> {
     jobs: &'a mut Jobs<H>,
     integers: &'a mut BigInts<H>,
     buffers: &'a mut Buffers<H>,
+    collections: &'a mut Collections<H>,
 }
 
 impl<H: Runtime> Stores<'_, H> {
@@ -975,6 +982,7 @@ impl<H: Runtime> Stores<'_, H> {
             jobs: self.jobs,
             integers: self.integers,
             buffers: self.buffers,
+            collections: self.collections,
         })
     }
 }
