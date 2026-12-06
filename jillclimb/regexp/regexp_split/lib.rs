@@ -8,13 +8,12 @@ use core::pin::pin;
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::Text;
 use heap::{Batch, Heap, HeapHost};
-use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
 use regexp_exec::{MatchHost, MatchStack, native_exec};
 use regexp_history::{History, Tracking};
 use regexp_index::advance;
-use regexp_instance::{PatternSource, clone_arguments};
+use regexp_instance::{IntrinsicClone, PatternSource};
 use regexp_result::List;
 use regexp_species::species;
 use value::{ObjectId, Value};
@@ -145,10 +144,7 @@ where
     let mut flags = [0; FLAGS];
     let sticky = sticky_flags(observed.units(heap)?, &mut flags);
     // Custom species and exec suspend through regexp_split_call::begin.
-    if target != heap.intrinsic(Intrinsic::RegExp)? {
-        return Err(Fault::Unsupported);
-    }
-    let (prototype, source) = clone_arguments(host, budget, heap, receiver, target)?;
+    let (prototype, source) = IntrinsicClone::read(host, budget, heap, receiver, target)?.parts();
     let text;
     let units = if matches!(source, Value::Undefined) {
         &[][..]

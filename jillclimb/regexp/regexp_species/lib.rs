@@ -6,13 +6,13 @@
 use core::pin::pin;
 
 use access::Get;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind, Source};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, Intrinsic, RegExpMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Resource};
 use regexp_host::PatternHost;
 use regexp_index::Modes;
-use regexp_instance::constructor;
+use regexp_instance::IntrinsicClone;
 use regexp_steps::Op;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -143,7 +143,7 @@ where
     Ok(None)
 }
 
-/// Native split uses only the constructor and keeps flags in temporary storage.
+/// Resolve a species without calling the guest. Both native clones use this path.
 pub fn species<H>(
     host: &H,
     budget: &mut Budget,
@@ -310,30 +310,21 @@ pub async fn construct<H>(
 where
     H: HeapHost + PatternHost,
 {
-    let request = match pin!(begin(host, budget, heap, receiver)).await? {
-        Step::Ready(request) => request,
-        Step::Other(step) => return Ok(Constructed::Abrupt(regexp_get::immediate(step)?)),
+    // Nested resumable flag getters add an entire guest lookup path
+    // to the native stack. Interceptions exit to the guest frame stack.
+    let Some(target) = species(host, budget, heap, receiver)? else {
+        return Ok(Constructed::Abrupt(TYPE_ERROR));
     };
-    let Request {
-        constructor: target,
-        mut flags,
-        modes,
-        ..
-    } = request;
+    let Some(text) = regexp_get::native_flags(host, budget, heap, receiver)? else {
+        return Ok(Constructed::Abrupt(TYPE_ERROR));
+    };
+    let modes = Modes::scan(host, budget, text.units(heap)?)?;
+    let clone = IntrinsicClone::read(host, budget, heap, receiver, target)?;
+    let mut flags = pin!(text.intern(host, budget, heap)).await?;
     if force_sticky && !modes.sticky {
         flags = pin!(with_sticky(host, budget, heap, flags)).await?;
     }
-    // Direct callers handle only the intrinsic. Other requests use forward.
-    if target != heap.intrinsic(Intrinsic::RegExp)? {
-        return Err(Fault::Unsupported);
-    }
-    let args = [Value::Object(receiver), Value::String(flags)];
-    let call = Call {
-        receiver: Value::Undefined,
-        new_target: Some(target),
-        args: &args,
-    };
-    match pin!(constructor(host, budget, heap, call)).await? {
+    match pin!(clone.initialize(host, budget, heap, flags)).await? {
         BuiltinStep::Return(Value::Object(matcher)) => Ok(Constructed::Matcher(matcher, modes)),
         BuiltinStep::Return(_) => Err(Fault::InvalidState),
         abrupt @ (BuiltinStep::Error(_) | BuiltinStep::Throw(_)) => Ok(Constructed::Abrupt(abrupt)),

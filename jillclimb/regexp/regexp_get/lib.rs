@@ -10,7 +10,7 @@ use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, Intrinsic, Key, RegExpMethod};
 use policy::{Budget, Fault, Resource};
 use regexp_display::Part;
-use value::{ObjectId, Value};
+use value::{ObjectId, StringId, Value};
 
 pub use regexp_display::{escape, source};
 
@@ -43,6 +43,32 @@ impl FlagText {
             }
             Spelling::Primitive(value) => value.units(heap.strings()?),
         }
+    }
+
+    /// Only a new matcher needs to keep intrinsic flags on the heap.
+    /// A stored override can refer to the same immutable string.
+    pub async fn intern<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<StringId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let text = match &self.0 {
+            Spelling::Intrinsic { units, len } => {
+                units.get(..usize::from(*len)).ok_or(Fault::InvalidState)?
+            }
+            Spelling::Primitive(text) => {
+                let Some(inline) = text.inline() else {
+                    return text.intern(host, budget, heap);
+                };
+                inline
+            }
+        };
+        pin!(heap.reserve(host, budget, 1, text.len())).await?;
+        heap.intern(host, budget, text)
     }
 }
 

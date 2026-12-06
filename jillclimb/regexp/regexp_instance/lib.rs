@@ -269,6 +269,72 @@ impl Field {
     }
 }
 
+/// Direct native clones supply their own flags. Leave getters to the
+/// resumable path before anything has been published.
+pub struct IntrinsicClone {
+    prototype: ObjectId,
+    source: Value,
+}
+
+impl IntrinsicClone {
+    pub fn read<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        receiver: ObjectId,
+        target: ObjectId,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if target != heap.intrinsic(Intrinsic::RegExp)? {
+            return Err(Fault::Unsupported);
+        }
+        let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Match)?);
+        let Get::Value(matcher) = access::get(host, budget, heap, receiver, key)? else {
+            return Err(Fault::Unsupported);
+        };
+        let matched = is_match(heap, receiver, matcher)?;
+        let source = match pattern(heap, receiver, matched)? {
+            Pattern::Original(source, _) => Value::String(source),
+            Pattern::Public => read(host, budget, heap, receiver, &b"source".map(u16::from))?,
+            Pattern::Ordinary => Value::Object(receiver),
+        };
+        let prototype = get_prototype_from_constructor(host, budget, heap, target, PROTOTYPE)?;
+        Ok(Self { prototype, source })
+    }
+
+    /// Split can model the inaccessible sticky instance with a cursor.
+    pub const fn parts(self) -> (ObjectId, Value) {
+        (self.prototype, self.source)
+    }
+
+    /// Keep the validated matcher for a string iterator. Object conversion
+    /// needs a guest frame and is deferred by the shared initializer.
+    pub fn initialize<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        flags: StringId,
+    ) -> impl Future<Output = Result<BuiltinStep, Fault<H::Error>>>
+    where
+        H: HeapHost + PatternHost,
+    {
+        let target = Target::Fresh {
+            prototype: self.prototype,
+            legacy: true,
+        };
+        target.initialize(
+            host,
+            budget,
+            heap,
+            provided(self.source),
+            Some(Value::String(flags)),
+        )
+    }
+}
+
 enum Pattern {
     Original(StringId, StringId),
     Public,
@@ -386,18 +452,6 @@ where
     }
 }
 
-pub async fn constructor<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost + PatternHost,
-{
-    immediate(pin!(begin(host, budget, heap, RegExpMethod::Constructor, call)).await?)
-}
-
 pub async fn compile<H>(
     host: &H,
     budget: &mut Budget,
@@ -408,32 +462,6 @@ where
     H: HeapHost + PatternHost,
 {
     immediate(pin!(begin(host, budget, heap, RegExpMethod::Compile, call)).await?)
-}
-
-/// Direct native clones supply their own flags. Leave getters to the
-/// resumable path before anything has been published.
-pub fn clone_arguments<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    receiver: ObjectId,
-    target: ObjectId,
-) -> Result<(ObjectId, Value), Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Match)?);
-    let Get::Value(matcher) = access::get(host, budget, heap, receiver, key)? else {
-        return Err(Fault::Unsupported);
-    };
-    let matched = is_match(heap, receiver, matcher)?;
-    let source = match pattern(heap, receiver, matched)? {
-        Pattern::Original(source, _) => Value::String(source),
-        Pattern::Public => read(host, budget, heap, receiver, &b"source".map(u16::from))?,
-        Pattern::Ordinary => Value::Object(receiver),
-    };
-    let prototype = get_prototype_from_constructor(host, budget, heap, target, PROTOTYPE)?;
-    Ok((prototype, source))
 }
 
 /// Strictly assign +0 to a possibly inherited or absent `lastIndex`.
