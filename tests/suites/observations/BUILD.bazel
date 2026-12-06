@@ -14,7 +14,10 @@ host_test(
     name = "observations_test",
     src = "test.rs",
     data = [":observation_peer"],
-    env = {"PEER": "$(rootpath :observation_peer)"},
+    env = {
+        "JILLCLIMB_TEST_PROGRAM": "PEER",
+        "PEER": "$(rootpath :observation_peer)",
+    },
     deps = [
         "//tests/conformance/additional/observations",
         "//tests/conformance/additional/subject",
