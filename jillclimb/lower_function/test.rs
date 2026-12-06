@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use bytecode::{Constant, Declaration, Function, FunctionId, FunctionKind, Instruction, Target};
+use bytecode::{
+    Constant, ConstantId, Declaration, Function, FunctionId, FunctionKind, Instruction, Target,
+};
 use host::{Local, run};
 use jillclimb::{CompileOptions, Policy, Program, compile};
 
@@ -16,8 +18,12 @@ fn program(source: &str) -> Program<Vec<u8>> {
 }
 
 fn name(program: &Program<Vec<u8>>, function: Function) -> String {
-    let Some(Constant::String(text)) = program.constant(function.name.unwrap()) else {
-        panic!("function name is not a string")
+    string(program, function.name.unwrap())
+}
+
+fn string(program: &Program<Vec<u8>>, id: ConstantId) -> String {
+    let Some(Constant::String(text)) = program.constant(id) else {
+        panic!("name is not a string")
     };
     String::from_utf16(&program.text(text).unwrap().collect::<Vec<_>>()).unwrap()
 }
@@ -143,4 +149,134 @@ fn nested_arrow_regions() {
         end = bounds.end;
     }
     assert_eq!(end, Target(program.layout().instructions));
+}
+
+/// Mapped arguments retain duplicate names in reverse index order.
+/// Arrows read the enclosing binding, including through identifier escapes.
+#[test]
+fn mapped_arguments() {
+    let program = program(r"function f(x, y, y) { return () => argum\u0065nts; }");
+    let code = region(&program, Some(FunctionId(0)));
+    for (op, expected) in code.iter().zip(["y", "y", "x"]) {
+        let Instruction::Declare {
+            name,
+            kind: Declaration::Var,
+        } = op
+        else {
+            panic!("missing parameter declaration");
+        };
+        assert_eq!(string(&program, *name), expected);
+    }
+    let map = code
+        .iter()
+        .position(|op| matches!(op, Instruction::Arguments { mapped: true, .. }))
+        .unwrap();
+    let mut inputs = Vec::new();
+    for op in &code[..map] {
+        if let Instruction::Argument { index, .. } = op {
+            inputs.push(*index);
+        }
+    }
+    assert_eq!(inputs, [0, 1, 2]);
+    assert!(matches!(code[map - 1], Instruction::StoreName { .. }));
+    assert!(matches!(code[map + 1], Instruction::Initialize { .. }));
+    let arrow = region(&program, Some(FunctionId(1)));
+    assert!(
+        !arrow
+            .iter()
+            .any(|op| matches!(op, Instruction::Arguments { .. }))
+    );
+}
+
+/// Defaults can read the unmapped object even when the function body
+/// introduces a different binding. Strict functions never map arguments.
+#[test]
+fn unmapped_arguments() {
+    for source in [
+        "function f(x = arguments) { let arguments; return x; }",
+        "function f({x = arguments}) { let arguments; return x; }",
+        "function f({[arguments[0]]: x}) { let arguments; return x; }",
+        "function f(...xs) { return arguments; }",
+        "function f(x) { 'use strict'; return arguments; }",
+    ] {
+        let code = region(&program(source), Some(FunctionId(0)));
+        let first_input = code
+            .iter()
+            .position(|op| matches!(op, Instruction::Argument { .. } | Instruction::Rest { .. }))
+            .unwrap();
+        assert!(
+            code[..first_input].windows(2).any(|ops| matches!(
+                ops,
+                [
+                    Instruction::Arguments { mapped: false, .. },
+                    Instruction::Initialize { .. },
+                ]
+            )),
+            "{source}"
+        );
+    }
+}
+
+/// A parameter or direct declaration can shadow the implicit binding.
+/// Var alone and a nested lexical declaration leave it accessible.
+#[test]
+fn arguments_scope() {
+    for (source, needed) in [
+        ("function f(arguments) { return arguments; }", false),
+        (
+            r"function f({x: argum\u0065nts}) { return arguments; }",
+            false,
+        ),
+        (
+            "function f(x) { function arguments() {} return arguments; }",
+            false,
+        ),
+        (
+            "function f({x}) { let arguments; return arguments; }",
+            false,
+        ),
+        (
+            "function f() { return function() { return arguments; }; }",
+            false,
+        ),
+        ("function f() { var arguments; return arguments; }", true),
+        (
+            "function f() { { let arguments; } return arguments; }",
+            true,
+        ),
+        (r"function f() { return () => \u0065val; }", true),
+    ] {
+        let code = region(&program(source), Some(FunctionId(0)));
+        assert_eq!(
+            code.iter()
+                .any(|op| matches!(op, Instruction::Arguments { .. })),
+            needed,
+            "{source}"
+        );
+    }
+}
+
+/// Defaults nested in patterns separate body variables from captured
+/// parameters without shortening the function's declared length.
+#[test]
+fn nested_parameter_expressions() {
+    let program = program("function f({a = () => a}, b, ...xs) { var a; return a; }");
+    let outer = program.function(FunctionId(0)).unwrap();
+    assert_eq!(outer.length, 2);
+    assert_eq!(
+        name(&program, program.function(FunctionId(1)).unwrap()),
+        "a"
+    );
+    let code = region(&program, Some(FunctionId(0)));
+    assert!(code.iter().any(|op| matches!(
+        op,
+        Instruction::Declare {
+            kind: Declaration::BodyVarCopy,
+            ..
+        }
+    )));
+    assert!(
+        code.iter()
+            .any(|op| matches!(op, Instruction::Rest { start: 2, .. }))
+    );
 }

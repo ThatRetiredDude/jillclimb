@@ -183,6 +183,62 @@ fn object_binding_prologue() {
     );
 }
 
+/// Elisions never read a value. Elements and rest use the same cached
+/// next method, with separate protected regions for binding and cleanup.
+#[test]
+fn array_binding_protocol() {
+    let source = "let [, x=1, ...tail] = input";
+    let mut nodes = Vec::new();
+    let mut add =
+        |kind, token: &str, children: &[usize]| append(&mut nodes, source, kind, token, children);
+    let hole = add(Kind::Hole, "", &[]);
+    let name = add(Kind::BindingIdentifier, "x", &[]);
+    let init = add(Kind::Number, "1", &[]);
+    let target = add(Kind::DefaultValue, "", &[name, init]);
+    let name = add(Kind::BindingIdentifier, "tail", &[]);
+    let tail = add(Kind::Rest, "", &[name]);
+    let pattern = add(Kind::ArrayBinding, "", &[hole, target, tail]);
+    let value = add(Kind::Identifier, "input", &[]);
+    let binding = add(Kind::Binding, "", &[pattern, value]);
+    let declaration = add(Kind::Let, "", &[binding]);
+    add(Kind::Script, "", &[declaration]);
+
+    let mut budget = Budget::new(&Policy::default());
+    let Poll::Ready(Ok(program)) = poll(lower(
+        &Storage::default(),
+        &mut budget,
+        source,
+        CompileOptions::default(),
+        &nodes,
+    )) else {
+        panic!("lowering failed")
+    };
+    let mut properties = Vec::new();
+    let mut handlers = Vec::new();
+    for index in 0..program.layout().instructions {
+        match program.instruction(Target(index)).unwrap() {
+            Instruction::LoadConstant { constant, .. } => {
+                if let Some(Constant::String(text)) = program.constant(constant) {
+                    let units = program.text(text).unwrap().collect::<Vec<_>>();
+                    properties.push(String::from_utf16(&units).unwrap());
+                }
+            }
+            Instruction::Handler { target, .. } => handlers.push((index, target.0)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        properties,
+        [
+            "next", "done", "done", "value", "done", "value", "return", "return"
+        ]
+    );
+    let [(start, end), (cleanup, rethrow)] = handlers.as_slice() else {
+        panic!("expected two handlers")
+    };
+    assert!(start < end && end < cleanup && cleanup < rethrow);
+}
+
 /// Nested unary expressions use one register and an explicit host stack.
 #[test]
 fn deep_unary() {

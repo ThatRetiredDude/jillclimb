@@ -5,10 +5,11 @@
 #![no_std]
 
 use bytecode::{
-    BinaryOp, CodeHost, Condition, Constant, ConstantId, Declaration, Function, FunctionId,
-    FunctionKind, Instruction, Register, Target,
+    CodeHost, Constant, ConstantId, Declaration, Function, FunctionId, FunctionKind, Instruction,
+    Register, Target,
 };
-use lower_core::{Pass, Slot, Task};
+use lexer::identifier_chars;
+use lower_core::{Pass, PatternMode, Slot, Task};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -19,7 +20,8 @@ pub struct Step(Operation);
 enum Operation {
     Begin(Body),
     End(Body, Target, u32),
-    Parameter(Parameter),
+    Parameter(Parameter, u32),
+    MapArguments(ConstantId),
 }
 
 #[derive(Clone, Copy)]
@@ -36,21 +38,25 @@ impl Body {
     {
         let parameters = pass.take(self.parameters)?;
         let body = parameters.next.ok_or(Fault::InvalidState)?;
+        let function = pass.node(parameters.parent.ok_or(Fault::InvalidState)?)?;
         let mut count = 0u32;
         let mut length = 0u32;
         let mut simple = true;
         let mut has_expressions = false;
+        let mut binds_arguments = false;
         let mut next = parameters.first_child;
         while let Some(id) = next {
-            pass.charge(1)?;
             let node = pass.node(id)?;
-            has_expressions |= node.kind == Kind::DefaultValue;
-            count = count.checked_add(1).ok_or(Fault::Overflow)?;
-            if simple && node.kind == Kind::BindingIdentifier {
-                length = count;
-            } else {
-                simple = false;
+            let bindings = lower_pattern::inspect(pass, id)?;
+            has_expressions |= bindings.has_expressions;
+            binds_arguments |= bindings.binds_arguments;
+            simple &= node.kind == Kind::BindingIdentifier;
+            // Nested defaults affect the body environment, but only a
+            // top-level initializer or rest parameter stops the length count.
+            if count == length && !matches!(node.kind, Kind::DefaultValue | Kind::Rest) {
+                length = length.checked_add(1).ok_or(Fault::Overflow)?;
             }
+            count = count.checked_add(1).ok_or(Fault::Overflow)?;
             next = node.next;
         }
         pass.push(dst, Step(Operation::End(self, pass.current(), length)))?;
@@ -61,13 +67,29 @@ impl Body {
         };
         pass.push(dst, task)?;
 
+        let arguments = if !matches!(function.kind, Kind::Arrow | Kind::AsyncArrow)
+            && !binds_arguments
+            && uses_arguments(pass, parameters, body)?
+            && (has_expressions || !body_binds_arguments(pass, body)?)
+        {
+            Some(pass.string("arguments".encode_utf16())?)
+        } else {
+            None
+        };
+        let mapped = simple && !function.strict;
+        if mapped && let Some(name) = arguments {
+            // Simple parameters execute no guest code. Link each argument
+            // after all duplicate parameter stores have taken effect.
+            pass.push(dst, Step(Operation::MapArguments(name)))?;
+        }
+
         // Declare all names before any defaults run. Walking the flat sibling
         // subtrees backwards schedules parameter initializers left to right.
         let mut end = self.parameters.index();
         for index in (0..count).rev() {
             let id =
                 Id::new(end.checked_sub(1).ok_or(Fault::InvalidState)?).ok_or(Fault::Overflow)?;
-            let node = pass.take(id)?;
+            let node = pass.node(id)?;
             if node.parent != Some(self.parameters) {
                 return Err(Fault::InvalidState);
             }
@@ -75,38 +97,20 @@ impl Body {
             if end > id.index() {
                 return Err(Fault::InvalidState);
             }
-            let (binding, input) = if node.kind == Kind::DefaultValue {
-                let binding = pass.take(node.first_child.ok_or(Fault::InvalidState)?)?;
-                let initializer = binding.next.ok_or(Fault::InvalidState)?;
-                (binding, Input::Default(initializer))
-            } else if node.kind == Kind::Rest {
-                (
-                    pass.take(node.first_child.ok_or(Fault::InvalidState)?)?,
-                    Input::Rest,
-                )
-            } else {
-                (node, Input::Argument)
-            };
-            if binding.kind != Kind::BindingIdentifier {
-                // TODO(anp) use binding pattern lowering for destructured parameters.
-                return Err(Fault::Unsupported);
-            }
-            let name = pass.name(binding)?;
-            let kind = if simple {
-                Declaration::Var
+            let parameter = Parameter::declare(pass, id, simple)?;
+            pass.push(dst, Step(Operation::Parameter(parameter, index)))?;
+        }
+        if let Some(name) = arguments {
+            let kind = if function.strict {
+                Declaration::Const
             } else {
                 Declaration::Let
             };
             pass.emit(Instruction::Declare { name, kind })?;
-            pass.push(
-                dst,
-                Step(Operation::Parameter(Parameter {
-                    name,
-                    input,
-                    index,
-                    simple,
-                })),
-            )?;
+            if !mapped {
+                // Parameter expressions can read the unmapped object.
+                initialize_arguments(pass, dst, name, false)?;
+            }
         }
         Ok(())
     }
@@ -171,76 +175,72 @@ impl Body {
 }
 
 #[derive(Clone, Copy)]
-struct Parameter {
-    name: ConstantId,
-    input: Input,
-    index: u32,
-    simple: bool,
+enum Parameter {
+    Simple(ConstantId),
+    Pattern(Id),
+    Rest(Id),
 }
 
 impl Parameter {
+    fn declare<H, F>(
+        pass: &mut Pass<'_, H, F>,
+        id: Id,
+        simple: bool,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task>,
+    {
+        if simple {
+            let node = pass.take(id)?;
+            let name = pass.name(node)?;
+            pass.emit(Instruction::Declare {
+                name,
+                kind: Declaration::Var,
+            })?;
+            return Ok(Self::Simple(name));
+        }
+        lower_pattern::declare(pass, id, Declaration::Let)?;
+        if pass.node(id)?.kind == Kind::Rest {
+            let child = pass.take(id)?.first_child.ok_or(Fault::InvalidState)?;
+            Ok(Self::Rest(child))
+        } else {
+            Ok(Self::Pattern(id))
+        }
+    }
+
     fn initialize<H, F>(
         self,
         pass: &mut Pass<'_, H, F>,
         dst: Register,
+        index: u32,
     ) -> Result<(), Fault<H::Error>>
     where
         H: CodeHost,
         F: Slot<Task>,
     {
-        let name = self.name;
-        let argument = if matches!(self.input, Input::Rest) {
-            Instruction::Rest {
-                dst,
-                start: self.index,
-            }
+        let argument = if matches!(self, Self::Rest(_)) {
+            Instruction::Rest { dst, start: index }
         } else {
-            Instruction::Argument {
-                dst,
-                index: self.index,
-            }
+            Instruction::Argument { dst, index }
         };
         pass.emit(argument)?;
-        // Only simple lists can repeat a name. Each occurrence replaces
-        // the previous value, even when the last argument is absent.
-        let store = if self.simple {
-            Instruction::StoreName {
-                name,
-                src: dst,
-                strict: false,
+        match self {
+            Self::Simple(name) => {
+                // Each occurrence replaces the previous value even when
+                // the last argument for a duplicate name is absent.
+                pass.emit(Instruction::StoreName {
+                    name,
+                    src: dst,
+                    strict: false,
+                })?;
+                Ok(())
             }
-        } else {
-            Instruction::Initialize { name, src: dst }
-        };
-        if let Input::Default(initializer) = self.input {
-            let test = pass.after(dst)?;
-            pass.load(test, Constant::Undefined)?;
-            pass.emit(Instruction::Binary {
-                dst: test,
-                op: BinaryOp::StrictEqual,
-                left: dst,
-                right: test,
-            })?;
-            let branch = pass.emit(Instruction::Branch {
-                test,
-                when: Condition::Falsy,
-                target: Target(u32::MAX),
-            })?;
-            pass.push(dst, Task::Emit(store))?;
-            pass.push(dst, Task::Patch(branch))?;
-            pass.push(dst, Task::Named(initializer, name))
-        } else {
-            pass.emit(store)?;
-            Ok(())
+            Self::Pattern(id) | Self::Rest(id) => {
+                pass.push(dst, Task::Pattern(id, PatternMode::Initialize))
+            }
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum Input {
-    Argument,
-    Default(Id),
-    Rest,
 }
 
 pub fn start<H, F>(
@@ -311,7 +311,8 @@ where
     match step.0 {
         Operation::Begin(body) => body.begin(pass, dst),
         Operation::End(body, entry, length) => body.end(pass, dst, entry, length),
-        Operation::Parameter(parameter) => parameter.initialize(pass, dst),
+        Operation::Parameter(parameter, index) => parameter.initialize(pass, dst, index),
+        Operation::MapArguments(name) => initialize_arguments(pass, dst, name, true),
     }
 }
 
@@ -372,6 +373,98 @@ where
         Register(0),
         Step(Operation::Begin(Body { parameters, name })),
     )
+}
+
+fn initialize_arguments<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    name: ConstantId,
+    mapped: bool,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
+    pass.emit(Instruction::Arguments { dst, mapped })?;
+    pass.emit(Instruction::Initialize { name, src: dst })?;
+    Ok(())
+}
+
+// With no parameter expressions, a top-level function or lexical
+// declaration of arguments replaces the implicit binding (§10.2.11).
+fn body_binds_arguments<H, F>(pass: &mut Pass<'_, H, F>, body: Id) -> Result<bool, Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
+    let mut statement = pass.node(body)?.first_child;
+    while let Some(id) = statement {
+        pass.charge(1)?;
+        let node = pass.node(id)?;
+        if node.kind.is_function() || node.kind == Kind::ClassDeclaration {
+            let name = node.first_child.ok_or(Fault::InvalidState)?;
+            if lower_pattern::inspect(pass, name)?.binds_arguments {
+                return Ok(true);
+            }
+        } else if matches!(
+            node.kind,
+            Kind::Let | Kind::Const | Kind::Using | Kind::AwaitUsing
+        ) {
+            let mut binding = node.first_child;
+            while let Some(id) = binding {
+                let node = pass.node(id)?;
+                let target = node.first_child.ok_or(Fault::InvalidState)?;
+                if lower_pattern::inspect(pass, target)?.binds_arguments {
+                    return Ok(true);
+                }
+                binding = node.next;
+            }
+        }
+        statement = node.next;
+    }
+    Ok(false)
+}
+
+// Arrows and direct eval can observe the enclosing arguments object.
+// Other functions have their own binding and form disjoint subtrees.
+fn uses_arguments<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    parameters: Node,
+    body: Id,
+) -> Result<bool, Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
+    let start = usize::try_from(parameters.subtree_start).map_err(|_| Fault::Overflow)?;
+    let mut index = body.index();
+    loop {
+        pass.charge(1)?;
+        let node = pass.node(Id::new(index).ok_or(Fault::Overflow)?)?;
+        if matches!(node.kind, Kind::Identifier | Kind::BindingIdentifier) {
+            let raw = pass.token(node)?;
+            pass.charge(raw.len())?;
+            let chars = identifier_chars(raw);
+            if chars.clone().eq("arguments".chars())
+                || node.kind == Kind::Identifier && chars.eq("eval".chars())
+            {
+                return Ok(true);
+            }
+        } else if node.kind.is_function() && !matches!(node.kind, Kind::Arrow | Kind::AsyncArrow) {
+            let first = usize::try_from(node.subtree_start).map_err(|_| Fault::Overflow)?;
+            if first > index {
+                return Err(Fault::InvalidState);
+            }
+            index = first;
+        }
+        if index == start {
+            return Ok(false);
+        }
+        if index < start {
+            return Err(Fault::InvalidState);
+        }
+        index = index.checked_sub(1).ok_or(Fault::InvalidState)?;
+    }
 }
 
 fn function_kind(kind: Kind, method: bool) -> Option<FunctionKind> {

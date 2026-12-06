@@ -7,6 +7,7 @@ use bytecode::{
 };
 use lexer::identifier_chars;
 use lower_core::{Pass, PatternMode, Slot, Task};
+use lower_elements::Elements;
 use lower_ref::Reference;
 use policy::Fault;
 use syntax::{Id, Kind, Node};
@@ -16,6 +17,11 @@ pub struct Step(Stage);
 
 #[derive(Clone, Copy)]
 enum Stage {
+    Array {
+        item: Option<Id>,
+        mode: PatternMode,
+        elements: Elements,
+    },
     Object {
         item: Id,
         mode: PatternMode,
@@ -39,6 +45,8 @@ enum Source {
     Value(Register),
     Property { object: Register, key: Register },
     ObjectRest { object: Register, count: u32 },
+    Element(Elements),
+    ArrayRest(Elements),
 }
 
 /// Information needed during function declaration instantiation.
@@ -170,10 +178,20 @@ where
         return Ok(());
     }
     if matches!(kind, Kind::ArrayBinding | Kind::ArrayPattern) {
-        // TODO(anp) share iterator opening, stepping and closing with for-of.
-        return Err(Fault::Unsupported);
+        let item = pass.take(id)?.first_child;
+        let elements = Elements::open(pass, src)?;
+        return pass.push(
+            src,
+            Step(Stage::Array {
+                item,
+                mode,
+                elements,
+            }),
+        );
     }
-    let scratch = if matches!(kind, Kind::Identifier | Kind::BindingIdentifier) {
+    let scratch = if mode == PatternMode::Initialize
+        || matches!(kind, Kind::Identifier | Kind::BindingIdentifier)
+    {
         src
     } else {
         pass.after(src)?
@@ -191,6 +209,35 @@ where
     F: Slot<Task> + Slot<Step>,
 {
     match step.0 {
+        Stage::Array {
+            item,
+            mode,
+            elements,
+        } => {
+            let Some(id) = item else {
+                return elements.finish(pass);
+            };
+            let node = pass.node(id)?;
+            pass.push(
+                dst,
+                Step(Stage::Array {
+                    item: node.next,
+                    mode,
+                    elements,
+                }),
+            )?;
+            if node.kind == Kind::Hole {
+                pass.take(id)?;
+                return elements.step(pass, None);
+            }
+            let (source, target) = if node.kind == Kind::Rest {
+                let target = pass.take(id)?.first_child.ok_or(Fault::InvalidState)?;
+                (Source::ArrayRest(elements), target)
+            } else {
+                (Source::Element(elements), id)
+            };
+            prepare(pass, elements.scratch(), source, target, mode)
+        }
         Stage::Object { item, mode, saved } => {
             let property = pass.take(item)?;
             let first = property.first_child.ok_or(Fault::InvalidState)?;
@@ -385,6 +432,8 @@ where
                 count,
             })?;
         }
+        Source::Element(elements) => elements.step(pass, Some(dst))?,
+        Source::ArrayRest(elements) => elements.rest(pass, dst)?,
     }
     pass.push(dst, store)?;
     if let Some(init) = init {
