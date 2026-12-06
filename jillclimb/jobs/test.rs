@@ -1,0 +1,279 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::future::{Future, pending};
+use std::io;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use jobs::{Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
+use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use value::{ObjectId, Value};
+
+#[derive(Default)]
+struct Store {
+    mode: Cell<Mode>,
+    cancel: Cell<bool>,
+}
+
+impl Host for Store {
+    type Error = io::Error;
+
+    fn cancelled(&self) -> bool {
+        self.cancel.get()
+    }
+}
+
+impl JobHost for Store {
+    type JobBuffer = Vec<JobSlot>;
+
+    async fn job_buffer(&self, slots: usize) -> io::Result<Vec<JobSlot>> {
+        let count = match self.mode.get() {
+            Mode::Exact => slots,
+            Mode::Short => slots - 1,
+            Mode::Long => slots + 1,
+            Mode::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
+            Mode::Suspend => pending().await,
+            Mode::Cancel => {
+                self.cancel.set(true);
+                slots
+            }
+        };
+        Ok(vec![JobSlot::default(); count])
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Mode {
+    #[default]
+    Exact,
+    Short,
+    Long,
+    Refuse,
+    Suspend,
+    Cancel,
+}
+
+fn poll<T>(future: impl Future<Output = T>) -> Poll<T> {
+    pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+}
+
+fn reserve(
+    jobs: &mut Jobs<Store>,
+    host: &Store,
+    budget: &mut Budget,
+) -> Result<(), Fault<io::Error>> {
+    let Poll::Ready(result) = poll(jobs.reserve(host, budget)) else {
+        panic!("unexpected suspension");
+    };
+    result
+}
+
+fn handlers(index: u32) -> Reactions {
+    Reactions {
+        fulfilled: Some(ObjectId::new(index)),
+        ..Reactions::default()
+    }
+}
+
+/// Settlement order determines FIFO order across promises. Registrations
+/// during the first callback reuse a slot but still run last.
+#[test]
+fn reactions_keep_order_through_growth_and_reuse() {
+    let host = Store::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut jobs = Jobs::new();
+    let (mut a, first) = Promise::new(ObjectId::new(1));
+    let (mut b, second) = Promise::new(ObjectId::new(2));
+    for i in 0..8 {
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        let target = if i % 2 == 0 { &mut a } else { &mut b };
+        jobs.then(&host, &mut budget, target, handlers(i)).unwrap();
+    }
+    assert_eq!(budget.used(Resource::Jobs), 0);
+    assert_eq!(jobs.ready(), 0);
+    assert!(a.handled() && b.handled());
+    for (target, pair) in [(&mut b, second), (&mut a, first)] {
+        assert!(target.claim(pair));
+        jobs.settle(
+            &host,
+            &mut budget,
+            target,
+            pair,
+            Settlement::Fulfilled(Value::Null),
+        )
+        .unwrap();
+        assert_eq!(target.result(), Some(Settlement::Fulfilled(Value::Null)));
+        assert!(!target.claim(pair));
+    }
+    assert_eq!(budget.used(Resource::Jobs), 8);
+    host.mode.set(Mode::Refuse);
+    for i in [1, 3, 5, 7, 0, 2, 4, 6, 8] {
+        let promise = if i % 2 == 0 {
+            first.promise()
+        } else {
+            second.promise()
+        };
+        assert_eq!(
+            jobs.pop(&host, &mut budget).unwrap(),
+            Some(Job::Reaction {
+                promise,
+                reactions: handlers(i)
+            })
+        );
+        if i == 1 {
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            jobs.then(&host, &mut budget, &mut a, handlers(8)).unwrap();
+        }
+    }
+    assert_eq!(jobs.pop(&host, &mut budget).unwrap(), None);
+    assert_eq!(budget.used(Resource::Jobs), 0);
+    assert_eq!(budget.used(Resource::MemoryBytes), 8 * size_of::<JobSlot>());
+}
+
+/// Thenable assimilation retires the old pair before a reentrant getter.
+/// A new pair belongs only to the queued job, and a late throw cannot win.
+#[test]
+fn one_shot_through_nested_adoption() {
+    let host = Store::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut jobs = Jobs::new();
+    let (mut p, initial) = Promise::new(ObjectId::new(1));
+    let mut current = initial;
+    for id in 2..1002 {
+        assert!(p.claim(current));
+        assert!(!p.claim(initial));
+        assert!(!p.claim(current));
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        let thenable = ObjectId::new(id);
+        let then = ObjectId::new(1002);
+        jobs.adopt(&host, &mut budget, &mut p, current, thenable, then)
+            .unwrap();
+        assert!(!p.claim(current));
+        assert!(p.result().is_none());
+        let job = jobs.pop(&host, &mut budget).unwrap().unwrap();
+        let Job::Thenable { resolver, .. } = job else {
+            panic!("wrong job")
+        };
+        assert_eq!(
+            job,
+            Job::Thenable {
+                resolver,
+                thenable,
+                then
+            }
+        );
+        current = resolver;
+    }
+    assert!(p.claim(current));
+    let reason = Settlement::Rejected(Value::Number(42.0));
+    jobs.settle(&host, &mut budget, &mut p, current, reason)
+        .unwrap();
+    assert_eq!(p.result(), Some(reason));
+    assert!(!p.claim(current));
+    assert!(!p.handled());
+    assert_eq!(budget.used(Resource::MemoryBytes), size_of::<JobSlot>());
+}
+
+/// The ready-job limit is checked for the entire batch before publishing
+/// the settlement or any callback. Dormant reactions consume memory only.
+#[test]
+fn quota_precedes_settlement() {
+    let host = Store::default();
+    for limit in [0, 1, 2] {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Jobs, Limit::Finite(limit));
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let (mut p, pair) = Promise::new(ObjectId::new(1));
+        for i in 0..2 {
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            jobs.then(&host, &mut budget, &mut p, handlers(i)).unwrap();
+        }
+        assert!(p.claim(pair));
+        let before = p;
+        let result = jobs.settle(
+            &host,
+            &mut budget,
+            &mut p,
+            pair,
+            Settlement::Fulfilled(Value::Null),
+        );
+        if limit == 2 {
+            result.unwrap();
+            assert_eq!(budget.used(Resource::Jobs), 2);
+        } else {
+            assert!(matches!(result, Err(Fault::Exhausted(Resource::Jobs))));
+            assert_eq!(p, before);
+            assert_eq!(jobs.ready(), 0);
+            assert_eq!(budget.used(Resource::Jobs), 0);
+        }
+    }
+}
+
+/// Invalid capacities, refusal, and dropped storage futures preserve old
+/// reactions, release partial reservations, and allow a subsequent retry.
+#[test]
+fn failed_growth_retains_old_queue() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let (mut p, pair) = Promise::new(ObjectId::new(1));
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        jobs.then(&host, &mut budget, &mut p, handlers(2)).unwrap();
+        for mode in [Mode::Short, Mode::Long, Mode::Refuse, Mode::Suspend] {
+            host.mode.set(mode);
+            let result = poll(jobs.reserve(&host, &mut budget));
+            match mode {
+                Mode::Short | Mode::Long => {
+                    assert!(matches!(result, Poll::Ready(Err(Fault::Capacity))))
+                }
+                Mode::Refuse => assert!(
+                    matches!(result, Poll::Ready(Err(Fault::Host(e))) if e.kind() == io::ErrorKind::OutOfMemory)
+                ),
+                Mode::Suspend => assert!(result.is_pending()),
+                Mode::Exact | Mode::Cancel => unreachable!(),
+            }
+            assert_eq!(budget.used(Resource::MemoryBytes), size_of::<JobSlot>());
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        host.mode.set(Mode::Exact);
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        assert!(p.claim(pair));
+        jobs.settle(
+            &host,
+            &mut budget,
+            &mut p,
+            pair,
+            Settlement::Fulfilled(Value::Null),
+        )
+        .unwrap();
+        assert_eq!(
+            jobs.pop(&host, &mut budget).unwrap(),
+            Some(Job::Reaction {
+                promise: pair.promise(),
+                reactions: handlers(2)
+            })
+        );
+    }
+}
+
+/// Cancellation during a storage request drops provisional memory even
+/// when all optional quotas are disabled.
+#[test]
+fn cancellation_after_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        host.mode.set(Mode::Cancel);
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        assert!(matches!(
+            reserve(&mut jobs, &host, &mut budget),
+            Err(Fault::Cancelled)
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+}
