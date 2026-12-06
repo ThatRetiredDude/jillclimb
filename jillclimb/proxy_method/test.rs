@@ -1,0 +1,266 @@
+//! Invariants on the observable target after guest traps.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use call::BuiltinStep::{Error, Return, Throw};
+use call::{BuiltinStep, CallStep, ErrorKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
+use heap_test_host::{Local, ready};
+use intrinsic::{Intrinsic, WellKnownSymbol};
+use policy::{Budget, Policy};
+use property::{Descriptor, Kind, Partial};
+use proxy_method::{Request, Resume, begin, resume};
+use value::{ObjectId, PropertyKey, Value};
+
+const TYPE_ERROR: BuiltinStep = Error(ErrorKind::Type);
+const TRUE: Value = Value::Boolean(true);
+const FALSE: Value = Value::Boolean(false);
+
+struct Fixture {
+    budget: Budget,
+    heap: Heap<Local>,
+    slots: ProxySlots,
+    callee: ObjectId,
+    key: PropertyKey,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut budget = Budget::new(&Policy::default());
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 16, 22)).unwrap();
+        let target = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let handler = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let callee = heap.intrinsic(Intrinsic::Object).unwrap();
+        for name in [
+            "get",
+            "set",
+            "has",
+            "deleteProperty",
+            "getPrototypeOf",
+            "setPrototypeOf",
+            "isExtensible",
+            "preventExtensions",
+        ] {
+            let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, name).unwrap());
+            assert!(
+                heap.define(
+                    &Local,
+                    &mut budget,
+                    handler,
+                    key,
+                    Descriptor::data(Value::Object(callee)).into()
+                )
+                .unwrap()
+            );
+        }
+        let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator).unwrap());
+        Self {
+            budget,
+            heap,
+            slots: ProxySlots { target, handler },
+            callee,
+            key,
+        }
+    }
+
+    fn start(&mut self, request: Request) -> Resume {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = ready(begin(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            Some(self.slots),
+            request,
+        ))
+        .unwrap()
+        else {
+            panic!("missing trap")
+        };
+        assert_eq!(receiver, Value::Object(self.slots.handler));
+        assert_eq!(callee, self.callee);
+        assert_eq!(
+            args.as_ref().first(),
+            Some(&Value::Object(self.slots.target))
+        );
+        if let Request::Set {
+            value, receiver, ..
+        } = request
+        {
+            assert_eq!(&args.as_ref()[2..], &[value, receiver]);
+        }
+        resume
+    }
+
+    fn define(&mut self, descriptor: Partial) {
+        assert!(
+            self.heap
+                .define(
+                    &Local,
+                    &mut self.budget,
+                    self.slots.target,
+                    self.key,
+                    descriptor
+                )
+                .unwrap()
+        );
+    }
+
+    fn step(&mut self, next: Resume, result: Result<Value, Value>) -> CallStep<Resume> {
+        resume(&Local, &mut self.budget, &self.heap, next, result).unwrap()
+    }
+
+    fn finish(&mut self, next: Resume, value: Value) -> BuiltinStep {
+        let CallStep::Complete(result) = self.step(next, Ok(value)) else {
+            panic!("expected completion")
+        };
+        result
+    }
+}
+
+/// Frozen data uses `SameValue`, including signed zero and all NaNs.
+/// The check observes a descriptor installed after the trap began.
+#[test]
+fn frozen_data() {
+    for value in [Value::Number(-0.0), Value::Number(f64::NAN)] {
+        let mut t = Fixture::new();
+        let get = t.start(Request::Get {
+            key: t.key,
+            receiver: Value::Null,
+        });
+        t.define(Partial::value(value));
+        let Return(returned) = t.finish(get, value) else {
+            panic!("valid answer rejected")
+        };
+        assert!(returned.same_value(value));
+        assert_eq!(t.finish(get, Value::Number(0.0)), TYPE_ERROR);
+        let wrong = t.start(Request::Set {
+            key: t.key,
+            value: Value::Null,
+            receiver: Value::Null,
+        });
+        assert_eq!(t.finish(wrong, Value::Null), Return(FALSE));
+        assert_eq!(t.finish(wrong, TRUE), TYPE_ERROR);
+        let has = t.start(Request::Has(t.key));
+        let delete = t.start(Request::Delete(t.key));
+        assert_eq!(t.finish(has, FALSE), TYPE_ERROR);
+        assert_eq!(t.finish(delete, TRUE), TYPE_ERROR);
+        assert_eq!(t.finish(has, Value::Object(t.callee)), Return(TRUE));
+        assert_eq!(t.finish(delete, FALSE), Return(FALSE));
+    }
+}
+
+/// A nonconfigurable getterless property can return only undefined.
+/// A setterless property can never report a successful write.
+#[test]
+fn missing_accessors() {
+    let mut t = Fixture::new();
+    t.define(
+        Descriptor {
+            kind: Kind::Accessor {
+                get: None,
+                set: None,
+            },
+            configurable: false,
+            enumerable: true,
+        }
+        .into(),
+    );
+    let get = t.start(Request::Get {
+        key: t.key,
+        receiver: Value::Undefined,
+    });
+    assert_eq!(t.finish(get, Value::Undefined), Return(Value::Undefined));
+    assert_eq!(t.finish(get, Value::Null), TYPE_ERROR);
+    let set = t.start(Request::Set {
+        key: t.key,
+        value: Value::Undefined,
+        receiver: Value::Undefined,
+    });
+    assert_eq!(t.finish(set, TRUE), TYPE_ERROR);
+}
+
+/// An extensible target admits different reported prototypes and hidden
+/// configurable properties. Closing it changes subsequent trap checks.
+#[test]
+fn extension_and_prototype() {
+    let mut t = Fixture::new();
+    t.define(Descriptor::data(Value::Undefined).into());
+    let close = t.start(Request::PreventExtensions);
+    let open = t.start(Request::IsExtensible);
+    let get = t.start(Request::GetPrototypeOf);
+    let set = t.start(Request::SetPrototypeOf(Some(t.callee)));
+    let delete = t.start(Request::Delete(t.key));
+    let has = t.start(Request::Has(t.key));
+    let proto = Value::Object(t.callee);
+    assert_eq!(t.finish(close, TRUE), TYPE_ERROR);
+    assert_eq!(t.finish(open, FALSE), TYPE_ERROR);
+    assert_eq!(t.finish(get, Value::Undefined), TYPE_ERROR);
+    assert_eq!(t.finish(get, proto), Return(proto));
+    assert_eq!(t.finish(set, TRUE), Return(TRUE));
+    assert_eq!(t.finish(delete, TRUE), Return(TRUE));
+    assert_eq!(t.finish(has, FALSE), Return(FALSE));
+    t.heap
+        .prevent_extensions(&Local, &mut t.budget, t.slots.target)
+        .unwrap();
+    assert_eq!(t.finish(close, TRUE), Return(TRUE));
+    assert_eq!(t.finish(open, FALSE), Return(FALSE));
+    assert_eq!(t.finish(open, TRUE), TYPE_ERROR);
+    assert_eq!(t.finish(get, proto), TYPE_ERROR);
+    assert_eq!(t.finish(get, Value::Null), Return(Value::Null));
+    assert_eq!(t.finish(set, TRUE), TYPE_ERROR);
+    assert_eq!(t.finish(set, FALSE), Return(FALSE));
+    assert_eq!(t.finish(delete, TRUE), TYPE_ERROR);
+    assert_eq!(t.finish(has, FALSE), TYPE_ERROR);
+}
+
+/// With a nested target, extensibility precedes the prototype check.
+/// A thrown value propagates without consulting any later trap.
+#[test]
+fn nested_effects() {
+    let mut t = Fixture::new();
+    let kind = ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(t.slots),
+    };
+    t.slots.target = t
+        .heap
+        .create_object(&Local, &mut t.budget, kind, None)
+        .unwrap();
+    let get = t.start(Request::GetPrototypeOf);
+    let CallStep::Call {
+        callee,
+        resume: ext,
+        ..
+    } = t.step(get, Ok(Value::Null))
+    else {
+        panic!("missing extensibility check")
+    };
+    assert_eq!(
+        callee,
+        t.heap.intrinsic(Intrinsic::ReflectIsExtensible).unwrap()
+    );
+    let thrown = Value::Object(t.callee);
+    assert!(matches!(t.step(ext,Err(thrown)),CallStep::Complete(Throw(v)) if v==thrown));
+    let CallStep::Call {
+        callee,
+        resume: proto,
+        ..
+    } = t.step(ext, Ok(FALSE))
+    else {
+        panic!("missing prototype check")
+    };
+    assert_eq!(
+        callee,
+        t.heap.intrinsic(Intrinsic::ReflectGetPrototypeOf).unwrap()
+    );
+    assert_eq!(t.finish(proto, Value::Null), Return(Value::Null));
+}
