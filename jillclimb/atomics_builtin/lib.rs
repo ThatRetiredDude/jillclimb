@@ -4,7 +4,7 @@
 
 use core::pin::pin;
 
-use atomics::{Access, Array, Modify};
+use atomics::{Access, Array, Mode, Modify};
 use bigint_store::BigIntHost;
 use buffer_builtin::Failure;
 use buffers::BufferHost;
@@ -195,8 +195,14 @@ where
         (Pending::Size, call.arg(0))
     } else {
         let wait = matches!(method, Method::Wait | Method::WaitAsync);
-        let waitable = wait || method == Method::Notify;
-        let array = match Array::validate(state, call.arg(0), waitable) {
+        let mode = if wait || method == Method::Notify {
+            Mode::Waitable
+        } else if method == Method::Load {
+            Mode::Read
+        } else {
+            Mode::Write
+        };
+        let array = match Array::validate(state, call.arg(0), mode) {
             Ok(array) => array,
             Err(error) => return Ok(CallStep::Complete(error.completion()?)),
         };

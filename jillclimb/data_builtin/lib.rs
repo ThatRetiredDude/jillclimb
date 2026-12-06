@@ -255,6 +255,15 @@ where
         DataViewMethod::SetFloat64 => (ElementType::Float64, true),
         DataViewMethod::Constructor => return Err(Fault::InvalidState.into()),
     };
+    if write
+        && state
+            .inputs()
+            .buffer(Value::Object(buffer))?
+            .shape
+            .is_immutable()
+    {
+        return Err(Failure::Guest(ErrorKind::Type));
+    }
     let access = Access {
         object,
         element,

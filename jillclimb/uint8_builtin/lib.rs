@@ -134,22 +134,26 @@ enum Input {
 
 impl Input {
     fn new<H>(
-        heap: &Heap<H>,
+        state: &Views<'_, H>,
         method: TypedArrayMethod,
         call: Call<'_>,
     ) -> Result<Self, Failure<H::Error>>
     where
-        H: HeapHost,
+        H: HeapHost + BufferHost + BigIntHost,
     {
         use TypedArrayMethod::{SetFromBase64, SetFromHex, ToBase64, ToHex};
         if call.new_target.is_some() {
             return Err(Failure::Guest(ErrorKind::Type));
         }
         if matches!(method, ToBase64 | ToHex) {
-            return Ok(Self::Encode(receiver(heap, call.receiver)?));
+            return Ok(Self::Encode(receiver(state.heap, call.receiver)?));
         }
         let target = if matches!(method, SetFromHex | SetFromBase64) {
-            Some(receiver(heap, call.receiver)?)
+            let id = receiver(state.heap, call.receiver)?;
+            if state.indexed(id)?.backing.shape.is_immutable() {
+                return Err(Failure::Guest(ErrorKind::Type));
+            }
+            Some(id)
         } else {
             None
         };
@@ -194,15 +198,15 @@ enum Action {
 
 impl Action {
     fn prepare<H>(
-        heap: &Heap<H>,
+        state: &Views<'_, H>,
         method: TypedArrayMethod,
         call: Call<'_>,
     ) -> Result<Self, Failure<H::Error>>
     where
-        H: HeapHost,
+        H: HeapHost + BufferHost + BigIntHost,
     {
         use TypedArrayMethod::{FromHex, SetFromHex, ToHex};
-        let input = Input::new(heap, method, call)?;
+        let input = Input::new(state, method, call)?;
         if matches!(method, FromHex | SetFromHex | ToHex) {
             let operation = match input {
                 Input::Decode(target, string) => Operation::Decode(target, string, Decode::Hex),
@@ -216,7 +220,7 @@ impl Action {
         };
         if matches!(options, Value::Undefined) {
             return Ok(Self::Run(input.base64(
-                heap,
+                state.heap,
                 Alphabet::Standard,
                 Value::Undefined,
             )?));
@@ -291,7 +295,7 @@ where
     if !handles(method) {
         return Err(Fault::InvalidState);
     }
-    let action = Action::prepare(state.heap, method, call);
+    let action = Action::prepare(state, method, call);
     pin!(Action::step(state, action)).await
 }
 

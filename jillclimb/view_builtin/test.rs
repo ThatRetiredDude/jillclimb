@@ -17,11 +17,14 @@ use view_access::Views;
 use view_builtin::call;
 
 fn realm(run: impl FnOnce(Views<'_, Local>, Value)) {
+    with_buffer(Buffer::new(16, Some(20)).unwrap(), run);
+}
+
+fn with_buffer(shape: Buffer, run: impl FnOnce(Views<'_, Local>, Value)) {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
     let mut buffers = Buffers::new();
     let mut integers = BigInts::new();
-    let shape = Buffer::new(16, Some(20)).unwrap();
     let id = ready(buffers.prepare(&Local, &mut budget, shape))
         .unwrap()
         .commit()
@@ -272,6 +275,43 @@ fn array(v: &mut Views<'_, Local>, elements: &[Value]) -> Value {
     let (slots, units) = array_like::list_capacity(elements.len()).unwrap();
     ready(v.heap.reserve(&Local, v.budget, slots, units)).unwrap();
     Value::Object(array_like::array_from_list(&Local, v.budget, v.heap, elements).unwrap())
+}
+
+/// Data and byte view writes reject a sealed backing before offset
+/// coercion and even when an empty codec input would write no bytes.
+#[test]
+fn immutable_inputs() {
+    use DataViewMethod as D;
+    use TypedArrayMethod as T;
+    with_buffer(Buffer::immutable(8).unwrap(), |mut v, buffer| {
+        let d = returned(construct(&mut v, &[buffer]));
+        let t = returned(concrete(&mut v, T::Uint8Array, &[buffer]));
+        let type_error = BuiltinStep::Error(ErrorKind::Type);
+        for method in [
+            D::SetUint8,
+            D::SetInt8,
+            D::SetUint16,
+            D::SetInt16,
+            D::SetUint32,
+            D::SetInt32,
+            D::SetBigInt64,
+            D::SetBigUint64,
+            D::SetFloat16,
+            D::SetFloat32,
+            D::SetFloat64,
+        ] {
+            assert_eq!(data(&mut v, method, d, &[Value::Number(-1.0)]), type_error);
+        }
+        ready(v.heap.reserve(&Local, v.budget, 1, 0)).unwrap();
+        let empty = Value::String(v.heap.intern_str(&Local, v.budget, "").unwrap());
+        for method in [T::SetFromHex, T::SetFromBase64] {
+            assert_eq!(typed(&mut v, method, t, &[empty]), type_error);
+        }
+        assert_eq!(
+            returned(data(&mut v, D::GetUint8, d, &[])),
+            Value::Number(0.0)
+        );
+    });
 }
 
 /// Every concrete constructor uses its own prototype, element width and tag.

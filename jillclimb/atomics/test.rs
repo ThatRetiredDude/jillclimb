@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use atomics::{Array, Modify};
+use atomics::{Array, Mode, Modify};
 use bigint_store::{BigIntHost, BigInts};
 use binary::ElementType as Element;
 use buffer_builtin::Failure;
@@ -157,8 +157,8 @@ fn integer_brands() {
                 Element::Float64,
             ] {
                 let value = view(v, buffer, element, 0, None);
-                for waitable in [true, false] {
-                    let allowed = if waitable {
+                for mode in [Mode::Read, Mode::Write, Mode::Waitable] {
+                    let allowed = if mode == Mode::Waitable {
                         matches!(element, Element::Int32 | Element::BigInt64)
                     } else {
                         !matches!(
@@ -169,7 +169,7 @@ fn integer_brands() {
                                 | Element::Float64
                         )
                     };
-                    match Array::validate(v, value, waitable) {
+                    match Array::validate(v, value, mode) {
                         Ok(array) => assert!(allowed && array.shared()),
                         Err(Failure::Guest(ErrorKind::Type)) => assert!(!allowed),
                         other => panic!("{other:?}"),
@@ -189,7 +189,10 @@ fn full_store_result() {
         &Policy::default(),
         |v, buffer, id| {
             let array = view(v, buffer, Element::Uint8, 1, Some(1));
-            let slot = Array::validate(v, array, false).unwrap().at(0).unwrap();
+            let slot = Array::validate(v, array, Mode::Write)
+                .unwrap()
+                .at(0)
+                .unwrap();
             for (input, result, byte) in [
                 (257.5, 257.0_f64, 1),
                 (-257.99, -257.0, 255),
@@ -219,7 +222,10 @@ fn number_mutations() {
         &Policy::default(),
         |v, buffer, _| {
             let array = view(v, buffer, Element::Int16, 0, None);
-            let slot = Array::validate(v, array, false).unwrap().at(1).unwrap();
+            let slot = Array::validate(v, array, Mode::Write)
+                .unwrap()
+                .at(1)
+                .unwrap();
             let expected = slot.operand(v, Value::Number(98304.0)).unwrap();
             for (action, old) in [
                 (Modify::Sub(1), 0.0),
@@ -260,8 +266,14 @@ fn bigint_aliases() {
         |v, buffer, id| {
             let signed = view(v, buffer, Element::BigInt64, 0, None);
             let unsigned = view(v, buffer, Element::BigUint64, 0, None);
-            let signed = Array::validate(v, signed, true).unwrap().at(0).unwrap();
-            let unsigned = Array::validate(v, unsigned, false).unwrap().at(0).unwrap();
+            let signed = Array::validate(v, signed, Mode::Waitable)
+                .unwrap()
+                .at(0)
+                .unwrap();
+            let unsigned = Array::validate(v, unsigned, Mode::Write)
+                .unwrap()
+                .at(0)
+                .unwrap();
             let string = v
                 .heap
                 .intern_str(v.host, v.budget, "36893488147419103231")
@@ -297,9 +309,12 @@ fn late_revalidation() {
     fixture(shape, &Policy::default(), |v, buffer, id| {
         let tracking = view(v, buffer, Element::Int32, 4, None);
         let fixed = view(v, buffer, Element::Int32, 4, Some(2));
-        let witness = Array::validate(v, tracking, false).unwrap();
+        let witness = Array::validate(v, tracking, Mode::Write).unwrap();
         let slot = witness.at(1).unwrap();
-        let fixed = Array::validate(v, fixed, false).unwrap().at(1).unwrap();
+        let fixed = Array::validate(v, fixed, Mode::Write)
+            .unwrap()
+            .at(1)
+            .unwrap();
         ready(
             v.buffers
                 .resize(v.host, v.budget, id, shape.resized(20).unwrap()),
@@ -339,7 +354,10 @@ fn result_storage_is_atomic() {
         policy.set(Resource::HostOperations, Limit::Finite(1));
         fixture(Buffer::new(8, None).unwrap(), &policy, |v, buffer, id| {
             let array = view(v, buffer, Element::BigInt64, 0, None);
-            let slot = Array::validate(v, array, false).unwrap().at(0).unwrap();
+            let slot = Array::validate(v, array, Mode::Write)
+                .unwrap()
+                .at(0)
+                .unwrap();
             v.buffers.get_mut(id).unwrap().1.fill(255);
             let memory = v.budget.used(Resource::MemoryBytes);
             v.budget
@@ -364,7 +382,10 @@ fn rejected_store_does_not_intern() {
     for policy in [Policy::default(), Policy::permissive()] {
         fixture(shape, &policy, |v, buffer, id| {
             let array = view(v, buffer, Element::BigInt64, 0, None);
-            let slot = Array::validate(v, array, false).unwrap().at(1).unwrap();
+            let slot = Array::validate(v, array, Mode::Write)
+                .unwrap()
+                .at(1)
+                .unwrap();
             let input = v
                 .heap
                 .intern_str(v.host, v.budget, "18446744073709551616")
@@ -402,7 +423,10 @@ fn interrupted_destination() {
             for operation in 0..3 {
                 fixture(Buffer::new(8, None).unwrap(), &policy, |v, buffer, id| {
                     let array = view(v, buffer, Element::BigInt64, 0, None);
-                    let slot = Array::validate(v, array, false).unwrap().at(0).unwrap();
+                    let slot = Array::validate(v, array, Mode::Write)
+                        .unwrap()
+                        .at(0)
+                        .unwrap();
                     let string = v
                         .heap
                         .intern_str(v.host, v.budget, "36893488147419103232")
@@ -430,5 +454,27 @@ fn interrupted_destination() {
                 });
             }
         }
+    }
+}
+
+/// An immutable buffer supports loads. Write validation never exposes
+/// an index witness, even when the proposed replacement is unchanged.
+#[test]
+fn immutable_atomic_access() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        fixture(Buffer::immutable(8).unwrap(), &policy, |v, buffer, _| {
+            let array = view(v, buffer, Element::Int32, 0, None);
+            let read = Array::validate(v, array, Mode::Read).unwrap();
+            let slot = read.at(0).unwrap();
+            assert_eq!(
+                ready(slot.modify(v, Modify::Load)).unwrap(),
+                Value::Number(0.0)
+            );
+            assert!(matches!(
+                Array::validate(v, array, Mode::Write),
+                Err(Failure::Guest(ErrorKind::Type))
+            ));
+            assert!(!Array::validate(v, array, Mode::Waitable).unwrap().shared());
+        });
     }
 }

@@ -28,7 +28,7 @@ impl Array {
     pub fn validate<H>(
         state: &mut Views<'_, H>,
         value: Value,
-        waitable: bool,
+        mode: Mode,
     ) -> Result<Self, Failure<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
@@ -42,6 +42,9 @@ impl Array {
         }
         let view = state.indexed(object)?;
         let shape = view.backing.shape;
+        if mode == Mode::Write && shape.is_immutable() {
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
         view.view.bounds(shape)?;
         let element = view.view.element();
         let allowed = match element {
@@ -51,7 +54,7 @@ impl Array {
             | ElementType::Int16
             | ElementType::Uint16
             | ElementType::Uint32
-            | ElementType::BigUint64 => !waitable,
+            | ElementType::BigUint64 => mode != Mode::Waitable,
             ElementType::Uint8Clamped
             | ElementType::Float16
             | ElementType::Float32
@@ -83,6 +86,15 @@ impl Array {
             index,
         })
     }
+}
+
+/// Wait and notify require a signed word or double word. Atomic writes
+/// reject an immutable buffer before index or value conversion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    Read,
+    Write,
+    Waitable,
 }
 
 /// An index that was valid before operand conversion. No backing address or

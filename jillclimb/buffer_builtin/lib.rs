@@ -214,6 +214,7 @@ impl Slice {
         };
         if target.shape.is_shared() != self.shared
             || target.shape.is_detached()
+            || target.shape.is_immutable()
             || target.id == source.id
             || target.shape.byte_length() < self.length.get()
             || source.shape.is_detached()
