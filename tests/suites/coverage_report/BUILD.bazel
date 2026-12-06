@@ -1,0 +1,9 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "coverage_report_test",
+    size = "small",
+    src = "test.rs",
+    data = ["//build/coverage_report"],
+    env = {"REPORT": "$(rootpath //build/coverage_report)"},
+)
