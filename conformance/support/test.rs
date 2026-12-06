@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io;
 
@@ -14,7 +14,7 @@ use support::{Support, frontmatter_lines};
 #[test]
 fn declared_prerequisites() -> Result<(), Box<dyn Error>> {
     let mut report = Vec::new();
-    let support = Support::probe(&mut report)?;
+    let support = Support::probe(&mut report, io::sink())?;
     let text = String::from_utf8(report)?;
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some("intrinsic\tavailable"));
@@ -27,17 +27,24 @@ fn declared_prerequisites() -> Result<(), Box<dyn Error>> {
         let present = value.parse::<bool>()?;
         inventory.insert(name, present);
         let expected = if present { None } else { Some(name.to_owned()) };
-        assert_eq!(support.missing("", &[name]), expected);
+        assert_eq!(support.missing("", &[name], &[])?, expected);
         let section = format!("sec-{}", name.to_ascii_lowercase());
-        assert_eq!(support.missing(&section, &[]), expected);
+        assert_eq!(support.missing(&section, &[], &[])?, expected);
     }
     assert_eq!(inventory.get("Intl.Segmenter"), Some(&true));
     assert_eq!(
-        support.missing("sec-properties-of-intl-pluralrules-prototype-object", &[]),
-        support.missing("sec-Intl.PluralRules", &[])
+        support.missing(
+            "sec-properties-of-intl-pluralrules-prototype-object",
+            &[],
+            &[]
+        )?,
+        support.missing("sec-Intl.PluralRules", &[], &[])?
     );
-    assert_eq!(support.missing("sec-promise.allkeyedother", &[]), None);
-    assert_eq!(support.missing("", &["joint-iteration"]), None);
+    assert_eq!(
+        support.missing("sec-promise.allkeyedother", &[], &[])?,
+        None
+    );
+    assert_eq!(support.missing("", &["joint-iteration"], &[])?, None);
     let mut expected = Vec::new();
     for name in ["Intl.ListFormat", "Promise.allKeyed"] {
         if !*inventory.get(name).ok_or("missing probe")? {
@@ -45,7 +52,7 @@ fn declared_prerequisites() -> Result<(), Box<dyn Error>> {
         }
     }
     assert_eq!(
-        support.missing("sec-promise.allkeyed", &["Intl.ListFormat"]),
+        support.missing("sec-promise.allkeyed", &["Intl.ListFormat"], &[])?,
         (!expected.is_empty()).then(|| expected.join(","))
     );
     Ok(())
@@ -55,7 +62,7 @@ fn declared_prerequisites() -> Result<(), Box<dyn Error>> {
 /// property and a real non-constructor. Only the latter can earn credit.
 #[test]
 fn non_constructor() -> Result<(), Box<dyn Error>> {
-    let support = Support::probe(io::sink())?;
+    let support = Support::probe(io::sink(), io::sink())?;
     let source = "
         try { new ({}).absent(); throw 1 } catch(e) { if (!(e instanceof TypeError)) throw e }
         try { new Object.keys(); throw 2 } catch(e) { if (!(e instanceof TypeError)) throw e }
@@ -65,7 +72,7 @@ fn non_constructor() -> Result<(), Box<dyn Error>> {
     let policy = Policy::default();
     let realm = Realm::new(&Local, &policy);
     let code = run(compile(&Local, source, CompileOptions::default(), &policy))?;
-    let available = support.missing("sec-iterator.concat", &[]).is_none();
+    let available = support.missing("sec-iterator.concat", &[], &[])?.is_none();
     assert_eq!(run(realm.execute(&code))?, Value::Boolean(available));
     Ok(())
 }
@@ -74,7 +81,16 @@ fn non_constructor() -> Result<(), Box<dyn Error>> {
 #[test]
 fn incomplete_report() {
     let mut short = [0; 32];
-    let error = Support::probe(short.as_mut_slice()).err().unwrap();
+    let error = Support::probe(short.as_mut_slice(), io::sink())
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::WriteZero
+    );
+    let error = Support::probe(io::sink(), short.as_mut_slice())
+        .err()
+        .unwrap();
     assert_eq!(
         error.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::WriteZero
@@ -99,4 +115,109 @@ fn line_breaks() {
         assert!(frontmatter_lines(&text).eq(fields));
     }
     assert!(frontmatter_lines("a\rb\r\n\nc").eq(["a", "b", "", "c"]));
+}
+
+/// Direct requests for each language must reproduce both columns. Only
+/// a successful lookup and resolution together can satisfy a declaration.
+#[test]
+fn language_prerequisites() -> Result<(), Box<dyn Error>> {
+    let mut report = Vec::new();
+    let support = Support::probe(io::sink(), &mut report)?;
+    let text = String::from_utf8(report)?;
+    let mut rows = text.lines();
+    assert_eq!(rows.next(), Some("service\tlanguage\tlookup\tresolved"));
+    let policy = Policy::default();
+    let direct = |service: &str, tag: &str| -> Result<String, Box<dyn Error>> {
+        let source = format!(
+            "const opt = {{localeMatcher: 'lookup'}};
+             if ({service} === Intl.DisplayNames) opt.type = 'language';
+             const found = {service}.supportedLocalesOf(['{tag}'], opt);
+             const actual = new {service}('{tag}', opt).resolvedOptions().locale;
+             found.join(',') + '|' + actual"
+        );
+        let realm = Realm::new(&Local, &policy);
+        let code = run(compile(&Local, &source, CompileOptions::default(), &policy))?;
+        let result = run(realm.execute(&code)).map_err(|e| format!("{service}({tag}): {e}"))?;
+        let Value::String(id) = result else {
+            return Err("missing language result".into());
+        };
+        Ok(realm.with_string(id, String::from_utf16)??)
+    };
+    let mut inventory = BTreeSet::new();
+    let mut any = BTreeSet::new();
+    let mut enumeration = BTreeSet::new();
+    let mut previous = ("", "");
+    let mut count = 0;
+    for row in rows {
+        let columns: Vec<_> = row.split('\t').collect();
+        let [service, language, lookup, resolved] = columns[..] else {
+            return Err("invalid language row".into());
+        };
+        assert!((service, language) > previous);
+        previous = (service, language);
+        count += 1;
+        inventory.insert(language);
+        let section = format!("sec-{service}");
+        let observed = direct(service, language)?;
+        assert_eq!(observed, format!("{lookup}|{resolved}"));
+        let supported = lookup == language && resolved.split('-').next() == Some(language);
+        let expected = (!supported).then(|| format!("{service}[{language}]"));
+        assert_eq!(
+            support.missing(&section, &[], &[language, language])?,
+            expected
+        );
+        if supported {
+            any.insert(language);
+            if matches!(
+                service,
+                "Intl.Collator"
+                    | "Intl.DateTimeFormat"
+                    | "Intl.DisplayNames"
+                    | "Intl.NumberFormat"
+                    | "Intl.RelativeTimeFormat"
+            ) {
+                enumeration.insert(language);
+            }
+        }
+        if language == "en" {
+            assert!(supported);
+            assert!(direct(service, "qaa")?.starts_with('|'));
+            assert!(direct(service, "en-ZZ")?.starts_with("en-ZZ|en"));
+            assert_eq!(
+                support.missing(&section, &[], &["en-US", "en-ZZ", "en-u-ca-gregory"])?,
+                None
+            );
+        }
+    }
+    assert_eq!(count, 189);
+    assert_eq!(inventory.len(), 21);
+    let error = support.missing("", &[], &["qaa"]).unwrap_err();
+    assert_eq!(error.to_string(), "unprobed language qaa");
+    for language in inventory {
+        for (clause, service) in [
+            ("sec-collator-comparestrings", "sec-Intl.Collator"),
+            (
+                "sec-temporal.instant.prototype.tolocalestring",
+                "sec-Intl.DateTimeFormat",
+            ),
+            ("sec-formatnumericunits", "sec-Intl.DurationFormat"),
+            ("sec-Intl.NumberFormat-formatRange", "sec-Intl.NumberFormat"),
+            ("sec-pluralruleselect", "sec-Intl.PluralRules"),
+        ] {
+            assert_eq!(
+                support.missing(clause, &[], &[language])?,
+                support.missing(service, &[], &[language])?
+            );
+        }
+        assert_eq!(
+            support.missing("sec-Intl.Locale", &[], &[language])?,
+            (!any.contains(language)).then(|| format!("Intl[{language}]"))
+        );
+        assert_eq!(
+            support.missing("sec-intl.supportedvaluesof", &[], &[language])?,
+            (!enumeration.contains(language))
+                .then(|| format!("Intl.supportedValuesOf[{language}]"))
+        );
+    }
+    Ok(())
 }

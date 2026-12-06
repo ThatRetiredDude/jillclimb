@@ -1,12 +1,14 @@
 //! Read Test262 declarations and probe prerequisites apart from the subject.
 #![forbid(unsafe_code)]
 
-use std::collections::TryReserveError;
+use std::collections::{BTreeMap, BTreeSet, TryReserveError};
 use std::error::Error;
 use std::io::Write;
 
 use host::run;
-use jillclimb::{CompileOptions, ExtensionHost, Host, Policy, Realm, Value, compile};
+use jillclimb::{
+    CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy, Realm, Value, compile,
+};
 
 use Identity::{Function, Getter};
 
@@ -99,16 +101,43 @@ const CALLABLES: &[Identity] = &[
     Function("WeakRef"),
 ];
 
-/// Only missing identities can veto a runtime match. No presence probe
+// Pinned Test262 locale declarations, reduced to human languages. The
+// subject checks regional variants, extensions and language-specific behavior.
+const LANGUAGES: &[&str] = &[
+    "ar", "de", "en", "es", "fa", "fr", "gv", "hi", "it", "ja", "ko", "ln", "pl", "pt", "si", "sl",
+    "sr", "sv", "th", "tr", "zh",
+];
+const SERVICES: &[&str] = &[
+    "Intl.Collator",
+    "Intl.DateTimeFormat",
+    "Intl.DisplayNames",
+    "Intl.DurationFormat",
+    "Intl.ListFormat",
+    "Intl.NumberFormat",
+    "Intl.PluralRules",
+    "Intl.RelativeTimeFormat",
+    "Intl.Segmenter",
+];
+// ECMA-402 Intl.supportedValuesOf enumeration keys concern these services.
+const ENUMERATED: &[&str] = &[
+    "Intl.Collator",
+    "Intl.DateTimeFormat",
+    "Intl.DisplayNames",
+    "Intl.NumberFormat",
+    "Intl.RelativeTimeFormat",
+];
+
+/// Only missing prerequisites can veto a runtime match. No presence probe
 /// can establish support, bypass evaluation or grant credit.
 pub struct Support {
     missing: Vec<Intrinsic>,
+    languages: BTreeMap<&'static str, BTreeSet<&'static str>>,
 }
 
 impl Support {
-    /// All probes share one isolated, capability-free realm before the
-    /// first case. No part of a subject or its metadata is an input.
-    pub fn probe(mut report: impl Write) -> Result<Self, Box<dyn Error>> {
+    /// Presence probes share an isolated realm. Each language probe has
+    /// a fresh realm. None receives subject input or service grants.
+    pub fn probe(mut report: impl Write, mut locales: impl Write) -> Result<Self, Box<dyn Error>> {
         let policy = Policy::default();
         let realm = Realm::new(&Probe, &policy);
         let evaluate = |source: &str| -> Result<bool, Box<dyn Error>> {
@@ -134,23 +163,66 @@ impl Support {
             }
         }
         report.flush()?;
-        Ok(Self { missing })
+        let mut languages = BTreeMap::new();
+        let mut any = BTreeSet::new();
+        let mut enumerated = BTreeSet::new();
+        writeln!(locales, "service\tlanguage\tlookup\tresolved")?;
+        for &service in SERVICES {
+            let mut supported = BTreeSet::new();
+            for &language in LANGUAGES {
+                let lookup = language_probe(service, language, LanguageProbe::Lookup)?;
+                let resolved = language_probe(service, language, LanguageProbe::Resolve)?;
+                writeln!(locales, "{service}\t{language}\t{lookup}\t{resolved}")?;
+                if lookup == language && resolved.split('-').next() == Some(language) {
+                    supported.insert(language);
+                    any.insert(language);
+                    if ENUMERATED.contains(&service) {
+                        enumerated.insert(language);
+                    }
+                }
+            }
+            languages.insert(service, supported);
+        }
+        locales.flush()?;
+        languages.insert("Intl", any);
+        languages.insert("Intl.supportedValuesOf", enumerated);
+        Ok(Self { missing, languages })
     }
 
-    /// Use only explicit feature names and specification sections. Track
-    /// every unmet prerequisite in the order of the fixed inventory.
-    pub fn missing(&self, esid: &str, features: &[&str]) -> Option<String> {
+    /// Apply only declared features, clauses and human languages. Fail
+    /// closed if this pin contains any language missing from the preflight.
+    pub fn missing(
+        &self,
+        esid: &str,
+        features: &[&str],
+        locales: &[&str],
+    ) -> Result<Option<String>, Box<dyn Error>> {
         let section = esid.strip_prefix("sec-").unwrap_or("").to_ascii_lowercase();
         let mut names = Vec::new();
         for intrinsic in &self.missing {
             if intrinsic.required(&section, features) {
-                names.push(intrinsic.name);
+                names.push(intrinsic.name.to_owned());
             }
         }
+        if !locales.is_empty() {
+            let service = service_for(&section);
+            let supported = self.languages.get(service).ok_or("missing locale probes")?;
+            for tag in locales {
+                let language = tag.split_once('-').map_or(*tag, |(base, _)| base);
+                if !LANGUAGES.contains(&language) {
+                    return Err(format!("unprobed language {language}").into());
+                }
+                if !supported.contains(language) {
+                    names.push(format!("{service}[{language}]"));
+                }
+            }
+            names.sort_unstable();
+            names.dedup();
+        }
         if names.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(names.join(","))
+            Ok(Some(names.join(",")))
         }
     }
 }
@@ -217,6 +289,11 @@ impl Intrinsic {
     }
 }
 
+enum LanguageProbe {
+    Lookup,
+    Resolve,
+}
+
 struct Probe;
 
 impl Host for Probe {
@@ -235,4 +312,83 @@ host::implement_storage!(Probe);
 /// line iterator handles LF and CRLF. Split any remaining lone CR too.
 pub fn frontmatter_lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().flat_map(|line| line.split('\r'))
+}
+
+fn language_probe(
+    service: &str,
+    language: &str,
+    probe: LanguageProbe,
+) -> Result<String, Box<dyn Error>> {
+    let name = service.strip_prefix("Intl.").ok_or("invalid service")?;
+    let options = if name == "DisplayNames" {
+        "{localeMatcher:'lookup',type:'language'}"
+    } else {
+        "{localeMatcher:'lookup'}"
+    };
+    let expression = match probe {
+        LanguageProbe::Lookup => format!(
+            "typeof C?.supportedLocalesOf === 'function' ?
+             C.supportedLocalesOf('{language}', {options}).join(',') : undefined"
+        ),
+        LanguageProbe::Resolve => format!(
+            "typeof C?.prototype?.resolvedOptions === 'function' ?
+             new C('{language}', {options}).resolvedOptions().locale : undefined"
+        ),
+    };
+    let source = format!("let C = globalThis.Intl?.{name}; {expression}");
+    let policy = Policy::default();
+    let realm = Realm::new(&Probe, &policy);
+    let code = run(compile(&Probe, &source, CompileOptions::default(), &policy))?;
+    match run(realm.execute(&code)) {
+        Ok(Value::String(id)) => {
+            let text = realm.with_string(id, String::from_utf16)??;
+            if !text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b','))
+            {
+                return Err("invalid locale probe result".into());
+            }
+            Ok(text)
+        }
+        Ok(Value::Undefined) => Ok("<undefined>".to_owned()),
+        Ok(_) => Err("missing locale probe result".into()),
+        Err(ExecutionError::Fault(Fault::Unsupported)) => Ok("<unsupported>".to_owned()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Use the named ECMA-402 service or abstract operation. Intl.Locale
+/// itself has no supportedLocalesOf. With no specific service, only a
+/// language absent across all relevant services can veto a match.
+fn service_for(section: &str) -> &'static str {
+    for &service in SERVICES {
+        if let Some(tail) = section.strip_prefix(&service.to_ascii_lowercase())
+            && (tail.is_empty() || tail.starts_with(['.', '-']))
+        {
+            return service;
+        }
+    }
+    match section {
+        "intl.supportedvaluesof" => "Intl.supportedValuesOf",
+        "collator-comparestrings" => "Intl.Collator",
+        "createdatetimeformat"
+        | "date-time-style-pattern"
+        | "datetime-format-functions"
+        | "formatdatetime"
+        | "formatdatetimepattern"
+        | "partitiondatetimepattern"
+        | "partitiondatetimerangepattern" => "Intl.DateTimeFormat",
+        "formatnumerichours"
+        | "formatnumericunits"
+        | "partitiondurationformatpattern"
+        | "temporal.duration.prototype.tolocalestring" => "Intl.DurationFormat",
+        "number-format-functions" | "torawprecision" | "bigint.prototype.tolocalestring" => {
+            "Intl.NumberFormat"
+        }
+        "pluralruleselect" => "Intl.PluralRules",
+        _ if section.starts_with("temporal.") && section.ends_with(".prototype.tolocalestring") => {
+            "Intl.DateTimeFormat"
+        }
+        _ => "Intl",
+    }
 }

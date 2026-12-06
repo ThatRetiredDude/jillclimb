@@ -16,6 +16,7 @@ type Files = BTreeMap<String, Vec<u8>>;
 struct Metadata<'a> {
     esid: &'a str,
     features: Vec<&'a str>,
+    locales: Vec<&'a str>,
     flags: Vec<&'a str>,
     includes: Vec<&'a str>,
     expected: String,
@@ -30,6 +31,7 @@ impl<'a> Metadata<'a> {
         let mut meta = Self {
             esid: "",
             features: Vec::new(),
+            locales: Vec::new(),
             flags: Vec::new(),
             includes: Vec::new(),
             expected: "ok".into(),
@@ -49,6 +51,8 @@ impl<'a> Metadata<'a> {
                 meta.esid = value.trim();
             } else if let Some(value) = line.strip_prefix("features:") {
                 meta.features = list(value, &mut lines)?;
+            } else if let Some(value) = line.strip_prefix("locale:") {
+                meta.locales = list(value, &mut lines)?;
             } else if let Some(value) = line.strip_prefix("includes:") {
                 meta.includes = list(value, &mut lines)?;
             } else if line.starts_with("negative:") {
@@ -141,7 +145,7 @@ fn execute(
     fixtures: Option<&Files>,
 ) -> Result<()> {
     let meta = Metadata::parse(source)?;
-    let missing = support.missing(meta.esid, &meta.features);
+    let missing = support.missing(meta.esid, &meta.features, &meta.locales)?;
     let asynchronous = meta.flags.contains(&"async");
     let mode = match (meta.flags.contains(&"module"), asynchronous) {
         (true, true) => "async-module",
@@ -231,7 +235,10 @@ fn run() -> Result<()> {
         return Err("fixture inventory differs from pinned Test262".into());
     }
     let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR")?;
-    let support = Support::probe(fs::File::create(Path::new(&dir).join("support.tsv"))?)?;
+    let support = Support::probe(
+        fs::File::create(Path::new(&dir).join("support.tsv"))?,
+        fs::File::create(Path::new(&dir).join("languages.tsv"))?,
+    )?;
     let mut suite = Ordered::sharded()?;
     for path in programs {
         let (dir, _) = path.rsplit_once('/').ok_or("missing test directory")?;
