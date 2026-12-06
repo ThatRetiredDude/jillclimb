@@ -1210,3 +1210,50 @@ fn constructor_getter() {
         assert_eq!(realm.heap.prototype(object).unwrap(), Some(expected));
     }
 }
+
+/// A nested self-assignment runs inside a values getter. Its failed write
+/// leaves the outer list active and the earlier observed values unchanged.
+#[test]
+fn nested_lists() {
+    let mut r = Realm::new();
+    let target = r.object(Value::Null);
+    let value = Value::Object(target);
+    let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());
+    let key = r.text("z");
+    r.put(target, "2", Value::Number(7.0));
+    assert_eq!(
+        r.call(ObjectMethod::DefineGetter, value, &[key, getter]),
+        Return(Value::Undefined)
+    );
+    let sym = Value::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    assert_eq!(
+        r.call(ObjectMethod::DefineGetter, value, &[sym, getter]),
+        Return(Value::Undefined)
+    );
+    let outer = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[value],
+    };
+    let CallStep::Call { resume: a, .. } = r.begin(ObjectMethod::Values, outer) else {
+        panic!()
+    };
+    let inner = Call {
+        args: &[value, value],
+        ..outer
+    };
+    let CallStep::Call { resume: b, .. } = r.begin(ObjectMethod::Assign, inner) else {
+        panic!()
+    };
+    assert!(matches!(
+        r.resume(b, inner, Ok(Value::Null)),
+        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+    ));
+    assert!(r.heap.has_work());
+    r.put(target, "2", Value::Number(9.0));
+    let CallStep::Complete(Return(output)) = r.resume(a, outer, Ok(value)) else {
+        panic!()
+    };
+    assert_eq!(r.items(output), [Value::Number(7.0), value]);
+    assert!(!r.heap.has_work());
+}
