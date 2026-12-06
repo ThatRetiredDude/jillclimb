@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use language_tag::LanguageTag;
+use language_tag::{Keyword, LanguageTag, is_well_formed_type};
 
 fn parse(units: &[u16]) -> Option<LanguageTag<'_>> {
     LanguageTag::parse(units, || Ok::<_, ()>(())).unwrap()
@@ -124,4 +124,69 @@ fn limits_and_retry() {
         }
         assert_eq!(remaining, 0);
     }
+}
+
+/// Unicode keyword lookup stops at extension boundaries, takes the first
+/// duplicate key and preserves empty and multi-subtag values.
+#[test]
+fn keywords() {
+    let text = units("en-a-ca-other-U-attr-CA-Islamic-CIVIL-ca-gregory-kn-HC-h23-x-nu-latn");
+    let tag = parse(&text).unwrap();
+    let keyword = |key| {
+        tag.keyword(key, || Ok::<_, ()>(()))
+            .unwrap()
+            .map(|s| String::from_utf16(s).unwrap())
+    };
+    assert_eq!(keyword(Keyword::Calendar).as_deref(), Some("Islamic-CIVIL"));
+    assert_eq!(keyword(Keyword::HourCycle).as_deref(), Some("h23"));
+    assert_eq!(keyword(Keyword::Numeric).as_deref(), Some(""));
+    assert_eq!(keyword(Keyword::NumberingSystem), None);
+    for input in [
+        "en-x-u-ca-gregory",
+        "en-a-ca-gregory",
+        "en-u-attr-a-ca-gregory",
+    ] {
+        let text = units(input);
+        assert_eq!(
+            parse(&text)
+                .unwrap()
+                .keyword(Keyword::Calendar, || Ok::<_, ()>(()))
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(tag.keyword(Keyword::Calendar, || Err(42)), Err(42));
+}
+
+/// Intl calendar and numbering-system type options obey the same bounded
+/// subtag grammar regardless of whether the type is supported.
+#[test]
+fn option_types() {
+    for input in ["abc", "12345678", "islamic-civil", "A12-3456"] {
+        assert!(is_well_formed_type(&units(input), || Ok::<_, ()>(())).unwrap());
+    }
+    for input in [
+        "",
+        "a",
+        "ab",
+        "abcdefghi",
+        "abc--123",
+        "-abc",
+        "abc-",
+        "abd-ñçè",
+        "a_b",
+        "🦆xy",
+    ] {
+        assert!(!is_well_formed_type(&units(input), || Ok::<_, ()>(())).unwrap());
+    }
+    let input = units("aaa-bbb-ccc");
+    let mut steps = 0;
+    assert_eq!(
+        is_well_formed_type(&input, || {
+            steps += 1;
+            if steps == 3 { Err(17) } else { Ok(()) }
+        }),
+        Err(17)
+    );
+    assert_eq!(steps, 3);
 }

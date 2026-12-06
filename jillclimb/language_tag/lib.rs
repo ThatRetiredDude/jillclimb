@@ -64,6 +64,36 @@ impl<'a> LanguageTag<'a> {
         Ok(Some(tag))
     }
 
+    /// The first matching keyword in the Unicode extension, in its original
+    /// spelling. An empty value is distinct from an absent keyword.
+    pub fn keyword<E>(
+        &self,
+        key: Keyword,
+        mut step: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<&'a [u16]>, E> {
+        let mut subtags = Subtags(self.extensions);
+        let mut unicode = false;
+        let name = key.name().map(u16::from);
+        step()?;
+        while let Some(tag) = subtags.take_if(|_| true) {
+            step()?;
+            if let [singleton] = tag {
+                if unicode || lower(*singleton) == u16::from(b'x') {
+                    break;
+                }
+                unicode = lower(*singleton) == u16::from(b'u');
+            } else if unicode && tag.iter().copied().map(lower).eq(name) {
+                let start = subtags.0;
+                subtags.consume(|s| s.len() >= 3, &mut step)?;
+                let Some(value) = start.get(..start.len().saturating_sub(subtags.0.len())) else {
+                    return Ok(None);
+                };
+                return Ok(Some(value.strip_suffix(&[HYPHEN]).unwrap_or(value)));
+            }
+        }
+        Ok(None)
+    }
+
     pub const fn language(&self) -> &'a [u16] {
         self.language
     }
@@ -181,6 +211,46 @@ impl<'a> Subtags<'a> {
         }
         Ok(true)
     }
+}
+
+/// Unicode locale extension keys used by Intl services.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Keyword {
+    Calendar,
+    HourCycle,
+    NumberingSystem,
+    Collation,
+    CaseFirst,
+    Numeric,
+    FirstDayOfWeek,
+}
+
+impl Keyword {
+    const fn name(self) -> [u8; 2] {
+        match self {
+            Self::Calendar => *b"ca",
+            Self::HourCycle => *b"hc",
+            Self::NumberingSystem => *b"nu",
+            Self::Collation => *b"co",
+            Self::CaseFirst => *b"kf",
+            Self::Numeric => *b"kn",
+            Self::FirstDayOfWeek => *b"fw",
+        }
+    }
+}
+
+/// A Unicode BCP 47 type contains one or more ASCII alphanumeric subtags
+/// of length 3 to 8, separated by single hyphens.
+pub fn is_well_formed_type<E>(
+    input: &[u16],
+    mut step: impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    step()?;
+    if input.last() == Some(&HYPHEN) {
+        return Ok(false);
+    }
+    let mut subtags = Subtags(input);
+    Ok(subtags.consume(|s| s.len() >= 3, &mut step)? && subtags.0.is_empty())
 }
 
 const fn variant(units: &[u16]) -> bool {
