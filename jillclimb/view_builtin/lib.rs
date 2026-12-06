@@ -10,7 +10,7 @@ use buffer_builtin::Failure;
 use buffers::{BufferHost, Buffers};
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{Builtin, DataViewMethod, Intrinsic, TypedArrayMethod};
+use intrinsic::{ArrayMethod, Builtin, DataViewMethod, Intrinsic, TypedArrayMethod};
 use length::Length;
 use policy::{Budget, Fault, Resource};
 use to_object::get_prototype_from_constructor;
@@ -35,6 +35,24 @@ enum Action<'a> {
     },
 }
 
+/// Select operations that need the realm's buffer store. Array iterators
+/// share one next method even when the source is a typed array.
+pub fn handles<H>(heap: &Heap<H>, method: Builtin, receiver: Value) -> Result<bool, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if method == Builtin::Array(ArrayMethod::Next) {
+        return typed_iterator::handles_next(heap, receiver);
+    }
+    Ok(matches!(
+        method,
+        Builtin::ArrayBuffer(_)
+            | Builtin::SharedArrayBuffer(_)
+            | Builtin::DataView(_)
+            | Builtin::TypedArray(_)
+    ))
+}
+
 /// The calling VM validates handles and checks constructibility.
 pub async fn call<H>(
     host: &H,
@@ -56,6 +74,17 @@ where
         buffers,
         integers,
     };
+    if let Builtin::TypedArray(
+        op @ (TypedArrayMethod::Entries | TypedArrayMethod::Keys | TypedArrayMethod::Values),
+    ) = method
+    {
+        return pin!(typed_iterator::create(&mut state, op, call)).await;
+    }
+    if method == Builtin::Array(ArrayMethod::Next) {
+        return pin!(typed_iterator::next(&mut state, call))
+            .await?
+            .ok_or(Fault::InvalidState);
+    }
     let action = if let Builtin::DataView(method) = method {
         data_view(&mut state, method, call)
     } else if let Builtin::TypedArray(method) = method {

@@ -556,12 +556,8 @@ where
                 Method::BigInt,
                 bigint_builtin::begin(host, view.budget, self.heap, self.integers, method, call)
             );
-        } else if let ObjectKind::Builtin(
-            method @ (Builtin::ArrayBuffer(_)
-            | Builtin::SharedArrayBuffer(_)
-            | Builtin::DataView(_)
-            | Builtin::TypedArray(_)),
-        ) = kind
+        } else if let ObjectKind::Builtin(method) = kind
+            && view_builtin::handles(self.heap, method, call.receiver)?
         {
             let done = pin!(self.buffer(view.budget, method, call)).await?;
             output = Ok(CallStep::Complete(done));

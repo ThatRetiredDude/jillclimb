@@ -9,7 +9,7 @@ use bigint_store::BigIntHost;
 use binary::Numeric;
 use buffers::BufferHost;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{HeapHost, ObjectKind};
+use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{ArrayMethod, TypedArrayMethod};
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -19,9 +19,51 @@ use view_access::Views;
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
+struct Cursor {
+    iterator: ObjectId,
+    source: ObjectId,
+    index: usize,
+    kind: ObjectKind,
+}
+
+impl Cursor {
+    fn get<H>(heap: &Heap<H>, receiver: Value) -> Result<Option<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Value::Object(iterator) = receiver else {
+            return Ok(None);
+        };
+        let kind = heap.kind(iterator)?;
+        if let ObjectKind::ArrayIterator {
+            array: Some(source),
+            index,
+            ..
+        } = kind
+            && matches!(heap.kind(source)?, ObjectKind::TypedArray { .. })
+        {
+            return Ok(Some(Self {
+                iterator,
+                source,
+                index,
+                kind,
+            }));
+        }
+        Ok(None)
+    }
+}
+
 enum Element {
     Immediate(Value),
     Integer { bits: u64, signed: bool },
+}
+
+/// Only iterators retaining a typed array need a buffer witness.
+pub fn handles_next<H>(heap: &Heap<H>, receiver: Value) -> Result<bool, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(Cursor::get(heap, receiver)?.is_some())
 }
 
 /// Typed methods check the receiver and its bounds before creating an
@@ -78,21 +120,15 @@ where
 {
     let host = views.host;
     views.budget.check(host)?;
-    let Value::Object(iterator) = call.receiver else {
-        return Ok(None);
-    };
-    let mut advanced = views.heap.kind(iterator)?;
-    let ObjectKind::ArrayIterator {
-        array: Some(source),
+    let Some(Cursor {
+        iterator,
+        source,
         index,
-        ..
-    } = advanced
+        kind: mut advanced,
+    }) = Cursor::get(views.heap, call.receiver)?
     else {
         return Ok(None);
     };
-    if !matches!(views.heap.kind(source)?, ObjectKind::TypedArray { .. }) {
-        return Ok(None);
-    }
     views.budget.charge(host, Resource::Fuel, 1)?;
     if call.new_target.is_some() {
         return Ok(Some(TYPE_ERROR));
