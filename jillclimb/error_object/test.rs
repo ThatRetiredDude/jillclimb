@@ -3,10 +3,10 @@
 #![forbid(unsafe_code)]
 
 use bootstrap::initialize;
-use error_object::{Details, suppressed};
+use error_object::{Aggregate, Details, suppressed};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::Intrinsic;
+use intrinsic::{Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Kind, Partial};
 use value::{ObjectId, PropertyKey, Value};
@@ -121,4 +121,76 @@ fn invalid_cause() {
         Err(Fault::InvalidState)
     ));
     assert_eq!(heap.slot_count().unwrap(), before);
+}
+
+fn aggregate_setup(policy: &Policy) -> (Heap<Local>, Budget, ObjectId) {
+    let mut budget = Budget::new(policy);
+    let mut heap = Heap::new();
+    let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 20;
+    ready(heap.reserve(&Local, &mut budget, slots, 64)).unwrap();
+    heap.initialize_roots(&Local, &mut budget).unwrap();
+    let proto = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::ArrayPrototype, proto)
+        .unwrap();
+    (heap, budget, proto)
+}
+
+/// An aggregate and its fresh array commit together. Repeated handles
+/// retain identity and invalid handles cannot alias uncommitted objects.
+#[test]
+fn aggregate_boundaries() {
+    let mut policy = Policy::permissive();
+    let (mut heap, mut budget, proto) = aggregate_setup(&policy);
+    let value = Value::Object(proto);
+    let fields = Aggregate::new(proto, Some(Value::Number(5.0)), Some(value));
+    let items = [value, value, Value::Undefined];
+    let before = heap.slot_count().unwrap();
+    let start = budget.used(Resource::Fuel);
+    let id = ready(fields.create(&Local, &mut budget, &mut heap, &items)).unwrap();
+    let end = budget.used(Resource::Fuel);
+    assert_eq!(heap.kind(id).unwrap(), ObjectKind::Error);
+    assert_eq!(field(&heap, &mut budget, id, "cause"), Some(value));
+    let Some(Value::Object(list)) = field(&heap, &mut budget, id, "errors") else {
+        panic!("expected a fresh errors array")
+    };
+    assert_eq!(
+        heap.kind(list).unwrap(),
+        ObjectKind::Array {
+            length: 3,
+            writable: true
+        }
+    );
+    assert_eq!(heap.prototype(list).unwrap(), Some(proto));
+    for (index, item) in (0..3).zip(items) {
+        let key = heap
+            .find_index(&Local, &mut budget, index)
+            .unwrap()
+            .unwrap();
+        let property = heap
+            .own(&Local, &mut budget, list, PropertyKey::String(key))
+            .unwrap()
+            .unwrap();
+        assert!(property.configurable && property.enumerable);
+        assert!(matches!(property.kind, Kind::Data { writable: true, value } if value == item));
+    }
+    let next = heap.slot_count().unwrap();
+    let invalid = [Value::Object(ObjectId::new(next))];
+    assert!(matches!(
+        ready(fields.create(&Local, &mut budget, &mut heap, &invalid)),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(heap.slot_count().unwrap(), next);
+    for fuel in start..=end {
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let (mut heap, mut budget, _) = aggregate_setup(&policy);
+        let result = ready(fields.create(&Local, &mut budget, &mut heap, &items));
+        if fuel == end {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+            assert_eq!(heap.slot_count().unwrap(), before);
+        }
+    }
 }

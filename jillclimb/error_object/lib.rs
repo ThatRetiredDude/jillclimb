@@ -32,6 +32,21 @@ impl Details {
     where
         H: HeapHost,
     {
+        pin!(self.publish(host, budget, heap, prototype, message, None)).await
+    }
+
+    async fn publish<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        prototype: ObjectId,
+        message: Option<Value>,
+        errors: Option<&[Value]>,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         budget.charge(host, Resource::Fuel, 1)?;
         heap.kind(prototype)?;
         let mut slots = 1usize;
@@ -61,6 +76,21 @@ impl Details {
             slots = slots.checked_add(2).ok_or(Fault::Overflow)?;
             units = units.checked_add(key.len()).ok_or(Fault::Overflow)?;
         }
+        if let Some(errors) = errors {
+            let (items, digits) = array_like::list_capacity(errors.len()).ok_or(Fault::Overflow)?;
+            slots = slots
+                .checked_add(items)
+                .and_then(|size| size.checked_add(2))
+                .ok_or(Fault::Overflow)?;
+            units = units
+                .checked_add(digits)
+                .and_then(|size| size.checked_add("errors".len()))
+                .ok_or(Fault::Overflow)?;
+            for &error in errors {
+                budget.charge(host, Resource::Fuel, 1)?;
+                heap.check_value(error)?;
+            }
+        }
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
         let object = batch.create_object(host, budget, ObjectKind::Error, Some(prototype))?;
@@ -78,9 +108,61 @@ impl Details {
         for (key, value) in fields.into_iter().flatten() {
             define(host, budget, &mut batch, object, key, value)?;
         }
+        if let Some(errors) = errors {
+            let list = array_like::array_from_list(host, budget, &mut batch, errors)?;
+            define(
+                host,
+                budget,
+                &mut batch,
+                object,
+                "errors",
+                Value::Object(list),
+            )?;
+        }
         budget.check(host)?;
         batch.commit();
         Ok(object)
+    }
+}
+
+/// Properties captured before the errors iterable is opened.
+#[derive(Clone, Copy, Debug)]
+pub struct Aggregate {
+    prototype: ObjectId,
+    message: Option<Value>,
+    cause: Option<Value>,
+}
+
+impl Aggregate {
+    pub const fn new(prototype: ObjectId, message: Option<Value>, cause: Option<Value>) -> Self {
+        Self {
+            prototype,
+            message,
+            cause,
+        }
+    }
+
+    /// Copy the collected values from the native frame into a fresh guest
+    /// array in the same transaction as the error and its own properties.
+    pub async fn create<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        errors: &[Value],
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        pin!(Details::Cause(self.cause).publish(
+            host,
+            budget,
+            heap,
+            self.prototype,
+            self.message,
+            Some(errors)
+        ))
+        .await
     }
 }
 
