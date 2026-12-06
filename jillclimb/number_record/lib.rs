@@ -72,6 +72,9 @@ tags!(PluralKind, 0 => Cardinal, 1 => Ordinal);
 /// A locale can retain the numbering system extension only when the
 /// formatter uses that same system.
 pub fn valid_locale(units: &[u16], options: Options) -> bool {
+    if options.locale != number_style::Locale::English {
+        return false;
+    }
     units == b"en".map(u16::from)
         || options
             .system
@@ -117,6 +120,10 @@ where
     H: Host,
     W: Writer,
 {
+    // TODO(anp) Encode additional locales once they are selectable.
+    if options.locale != number_style::Locale::English {
+        return Err(SnapshotError::Invalid);
+    }
     out.u8(VERSION)?;
     write_system(out, options.system)?;
     match options.style {
@@ -246,6 +253,7 @@ where
         _ => return Err(SnapshotError::Invalid),
     };
     Ok(Options {
+        locale: number_style::Locale::English,
         system,
         style,
         notation: read_tag(input)?,

@@ -8,6 +8,7 @@ use core::fmt;
 use number_unit::{Currency, Unit};
 use numbering_system::System;
 
+pub use number_locale::Locale;
 pub use plural_rules::{Category as PluralCategory, Kind as PluralKind, Locale as PluralLocale};
 pub use rounding::RoundingMode;
 
@@ -15,6 +16,7 @@ pub use rounding::RoundingMode;
 /// defaults must be resolved before installing custom options.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Options {
+    pub locale: Locale,
     pub system: System,
     pub style: Style,
     pub notation: Notation,
