@@ -105,17 +105,55 @@ pub enum Resume {
     JointStep(iterator_joint_step::Resume),
     Join(array_join::Resume),
     ListFormat(list_format_call::Resume),
-    TypedTransform(typed_transform::Resume),
     Sum(math_sum::Resume),
     RegExp(RegExpResume),
     CompareDurations(temporal_compare::Resume),
     From(array_from::Resume),
     Flat(array_flat::Resume),
     Sort(array_sort::Resume),
-    TypedSort(typed_sort::Resume),
-    TypedFactory(typed_factory::Resume),
+    Typed(TypedResume),
     String(string_arguments::Resume),
     Replace(string_call::Resume),
+}
+
+/// Resume against the current buffers, including any guest resize, after
+/// borrowing the shared stores once. Inactive calls need no native frames.
+#[derive(Clone, Copy, Debug)]
+pub enum TypedResume {
+    Transform(typed_transform::Resume),
+    Sort(typed_sort::Resume),
+    Factory(typed_factory::Resume),
+}
+
+impl TypedResume {
+    async fn resume<H>(
+        self,
+        views: &mut Views<'_, H>,
+        call: Call<'_>,
+        registers: &mut [Value],
+        result: Result<Value, Value>,
+        output: &mut Result<WorkStep<Resume>, Fault<H::Error>>,
+    ) where H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+    {
+        match self {
+        Self::Transform(next) => invoke!(
+            *output,
+            |next| Resume::Typed(Self::Transform(next)),
+            next.resume(views, call, registers, result)
+        ),
+        Self::Sort(next) => invoke!(
+            *output,
+            |next| Resume::Typed(Self::Sort(next)),
+            typed_sort::resume(views, registers, next, result)
+        ),
+        Self::Factory(next) => invoke!(
+            *output,
+            |next| Resume::Typed(Self::Factory(next)),
+            next.resume(views, call, registers, result)
+        ),
+
+        }
+    }
 }
 
 /// The regular expression protocols share the caller's result slot across
@@ -403,7 +441,7 @@ where
         ),
         Method::TypedTransform(method) => invoke!(
             output,
-            Resume::TypedTransform,
+            |next| Resume::Typed(TypedResume::Transform(next)),
             method.begin(&mut context.views(budget, heap), call)
         ),
         Method::Sum => invoke!(
@@ -444,13 +482,13 @@ where
         ),
         Method::TypedSort(method) => {
             let step = typed_sort::begin(&mut context.views(budget, heap), method, call)?;
-            return Ok(step.map_resume(Resume::TypedSort));
+            return Ok(step.map_resume(|next| Resume::Typed(TypedResume::Sort(next))));
         }
         Method::TypedFactory(method) => {
             let target = method.target(call, |id| context.is_constructor(budget, heap, id))?;
             invoke!(
                 output,
-                Resume::TypedFactory,
+                |next| Resume::Typed(TypedResume::Factory(next)),
                 method.begin(&mut context.views(budget, heap), call, target)
             )
         }
@@ -535,11 +573,6 @@ where
             Resume::ListFormat,
             list_format_call::resume(host, budget, heap, call, registers, next, result)
         ),
-        Resume::TypedTransform(next) => invoke!(
-            output,
-            Resume::TypedTransform,
-            next.resume(&mut context.views(budget, heap), call, registers, result)
-        ),
         Resume::Sum(next) => {
             let step = math_sum::resume(host, budget, heap, registers, next, result)?;
             return Ok(step.map_resume(Resume::Sum));
@@ -575,16 +608,10 @@ where
                 result
             )
         ),
-        Resume::TypedSort(next) => invoke!(
-            output,
-            Resume::TypedSort,
-            typed_sort::resume(&mut context.views(budget, heap), registers, next, result)
-        ),
-        Resume::TypedFactory(next) => invoke!(
-            output,
-            Resume::TypedFactory,
-            next.resume(&mut context.views(budget, heap), call, registers, result)
-        ),
+        Resume::Typed(next) => {
+            let mut views = context.views(budget, heap);
+            pin!(next.resume(&mut views, call, registers, result, &mut output)).await;
+        }
         Resume::String(next) => invoke!(
             output,
             Resume::String,
