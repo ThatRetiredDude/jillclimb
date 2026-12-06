@@ -363,3 +363,80 @@ fn rejection() {
         ));
     }
 }
+
+/// `matchAll` consults Symbol.match before Symbol.matchAll. A getter throw
+/// must prevent both hook lookup and argument conversion.
+#[test]
+fn match_all_check_precedes_hook() {
+    let mut r = Realm::new();
+    let object = r.object(None);
+    let first = r.heap.intrinsic(Intrinsic::String).unwrap();
+    let second = r.heap.intrinsic(Intrinsic::Number).unwrap();
+    for (symbol, target) in [
+        (WellKnownSymbol::Match, first),
+        (WellKnownSymbol::MatchAll, second),
+    ] {
+        r.put(
+            object,
+            r.key(symbol),
+            Kind::Accessor {
+                get: Some(target),
+                set: None,
+            },
+        );
+    }
+    let args = [Value::Object(object)];
+    let call = call(r.string(""), &args);
+    let state = invoke(r.begin(StringMethod::MatchAll, call), first, object, &[]);
+    assert_eq!(
+        complete(r.resume(state, call, Err(Value::Number(1.0)))),
+        BuiltinStep::Throw(Value::Number(1.0))
+    );
+}
+
+/// Search skips Symbol.match and match reads it once. The fallback
+/// converts the pattern to a string without reading its source property.
+#[test]
+fn fallback_reads_only_requested_symbol() {
+    let mut r = Realm::new();
+    let pattern = r.object(None);
+    let target = r.heap.intrinsic(Intrinsic::String).unwrap();
+    let matcher = r.heap.intrinsic(Intrinsic::Number).unwrap();
+    let to_string = PropertyKey::String(
+        r.heap
+            .intern_str(&Local, &mut r.budget, "toString")
+            .unwrap(),
+    );
+    let source = PropertyKey::String(r.heap.intern_str(&Local, &mut r.budget, "source").unwrap());
+    r.put(pattern, to_string, data(Value::Object(target)));
+    let unused = r.string("z");
+    r.put(pattern, source, data(unused));
+    let args = [Value::Object(pattern)];
+    let call = call(r.string("aba"), &args);
+    let a = r.string("a");
+    let getter = Kind::Accessor {
+        get: Some(matcher),
+        set: None,
+    };
+    for (method, kind) in [
+        (StringMethod::Search, getter),
+        (StringMethod::Match, getter),
+        (StringMethod::Search, data(Value::Boolean(true))),
+    ] {
+        r.put(pattern, r.key(WellKnownSymbol::Match), kind);
+        let mut step = r.begin(method, call);
+        if method == StringMethod::Match {
+            let state = invoke(step, matcher, pattern, &[]);
+            step = r.resume(state, call, Ok(Value::Undefined));
+        }
+        let state = invoke(step, target, pattern, &[]);
+        let Some(CallStep::Forward {
+            args: Source::Values(values),
+            ..
+        }) = r.resume(state, call, Ok(a))
+        else {
+            panic!()
+        };
+        assert_eq!(values.as_ref(), &[a, Value::Undefined]);
+    }
+}
