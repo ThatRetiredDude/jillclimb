@@ -4,10 +4,10 @@
 use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
+use intrinsic::{BigIntMethod, Builtin, Intrinsic, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Descriptor;
-use value::{PropertyKey, Value};
+use value::{BigIntId, PropertyKey, Value};
 
 struct Realm {
     budget: Budget,
@@ -455,4 +455,78 @@ fn late_throw() {
                 .is_none()
         );
     }
+}
+
+/// A nonzero `BigInt` returned by a replacer uses the immutable formatter
+/// before the next invocation, and contributes literal decimal text.
+#[test]
+fn returned_integer() {
+    let mut r = Realm::new(&Policy::default());
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    ready(r.heap.reserve(&Local, &mut r.budget, roots + 4, 32)).unwrap();
+    r.heap.initialize_roots(&Local, &mut r.budget).unwrap();
+    let formatter = r
+        .heap
+        .create_object(
+            &Local,
+            &mut r.budget,
+            ObjectKind::Builtin(Builtin::BigInt(BigIntMethod::ToString)),
+            None,
+        )
+        .unwrap();
+    r.heap
+        .install_intrinsic(Intrinsic::BigIntToString, formatter)
+        .unwrap();
+    let args = [Value::Number(1.0), Value::Object(formatter)];
+    let call = Call {
+        receiver: Value::Number(1.0),
+        new_target: None,
+        args: &args,
+    };
+    let WorkStep::Run(CallStep::Call { resume, .. }) = ready(string_replace::begin(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        StringMethod::Replace,
+        call,
+    ))
+    .unwrap() else {
+        panic!()
+    };
+    let integer = Value::BigInt(BigIntId::new(19));
+    let WorkStep::Run(CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    }) = ready(string_replace::resume(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        call,
+        &mut [],
+        resume,
+        Ok(integer),
+    ))
+    .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(callee, formatter);
+    assert_eq!(receiver, integer);
+    assert!(args.as_ref().is_empty());
+    let digits = r.string(&b"-123".map(u16::from));
+    let WorkStep::Run(CallStep::Complete(result)) = ready(string_replace::resume(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        call,
+        &mut [],
+        resume,
+        Ok(digits),
+    ))
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(r.text(result), &b"-123".map(u16::from));
 }

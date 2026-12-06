@@ -10,7 +10,6 @@ use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Resource};
-use primitive::Hint;
 use regexp_index::Modes;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -40,7 +39,7 @@ impl Resume {
 #[derive(Clone, Copy, Debug)]
 enum After {
     Get(ObjectId, Property),
-    Convert(Input, primitive::Resume),
+    Convert(Input, text_primitive::Resume),
     Created(StringId),
     Called,
 }
@@ -159,11 +158,11 @@ impl Property {
 enum Input {
     Flags(ObjectId),
     Subject,
-    Pattern(StringId),
+    Pattern(Value),
 }
 
 impl Input {
-    fn converted(self, method: StringMethod, step: CallStep<primitive::Resume>) -> Action {
+    fn converted(self, method: StringMethod, step: CallStep<text_primitive::Resume>) -> Action {
         if let CallStep::Complete(BuiltinStep::Return(value)) = step {
             Action::Text(self, value)
         } else {
@@ -179,7 +178,7 @@ enum Action {
     Get(ObjectId, Property),
     Convert(Input, Value),
     Text(Input, Value),
-    Create(StringId, Value),
+    Create(Value, Option<Value>),
     Done(CallStep<Resume>),
     Fallback,
 }
@@ -251,6 +250,8 @@ where
     H: HeapHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
+    let (Ok(value) | Err(value)) = result;
+    heap.check_value(value)?;
     let value = match result {
         Ok(value) => value,
         Err(error) => return Ok(Some(CallStep::Complete(BuiltinStep::Throw(error)))),
@@ -259,7 +260,14 @@ where
     let action = match resume.after {
         After::Get(object, property) => property.received(heap, method, call, object, value)?,
         After::Convert(input, pending) => {
-            let step = pin!(primitive::resume(host, budget, heap, pending, Ok(value))).await?;
+            let step = pin!(text_primitive::resume(
+                host,
+                budget,
+                heap,
+                pending,
+                Ok(value)
+            ))
+            .await?;
             input.converted(method, step)
         }
         After::Created(subject) => {
@@ -304,7 +312,7 @@ where
                 }
             }
             Action::Convert(input, value) => {
-                let step = pin!(primitive::begin(host, budget, heap, value, Hint::String)).await?;
+                let step = pin!(text_primitive::begin(host, budget, heap, value)).await?;
                 input.converted(method, step)
             }
             Action::Text(Input::Flags(object), value) => {
@@ -319,41 +327,84 @@ where
                     TYPE_ERROR
                 }
             }
-            Action::Text(input, value) => {
-                if let Some(text) = pin!(coerce::to_string(host, budget, heap, value)).await? {
-                    if let Input::Pattern(subject) = input {
-                        Action::Create(subject, Value::String(text))
-                    } else if matches!(call.arg(0), Value::Undefined) {
-                        Action::Create(text, Value::Undefined)
-                    } else {
-                        Action::Convert(Input::Pattern(text), call.arg(0))
-                    }
-                } else {
+            Action::Text(Input::Subject, value) => {
+                if coerce::Text::new(value)?.is_none() {
                     TYPE_ERROR
+                } else if matches!(call.arg(0), Value::Undefined) {
+                    Action::Create(value, None)
+                } else {
+                    Action::Convert(Input::Pattern(value), call.arg(0))
                 }
             }
+            Action::Text(Input::Pattern(subject), value) => Action::Create(subject, Some(value)),
             Action::Create(subject, pattern) => {
-                // Only undefined or a converted String reaches the intrinsic
-                // constructor. It cannot reuse an incoming RegExp instance.
-                let flags = if method == StringMethod::MatchAll {
-                    Value::String(heap.intern(host, budget, &[u16::from(b'g')])?)
-                } else {
-                    Value::Undefined
-                };
-                let constructor = heap.intrinsic(Intrinsic::RegExp)?;
-                Action::Done(CallStep::Forward {
-                    callee: constructor,
-                    receiver: Value::Undefined,
-                    new_target: Some(constructor),
-                    args: Source::Values(Arguments::Two([pattern, flags])),
-                    resume: Resume {
-                        method,
-                        after: After::Created(subject),
-                    },
-                })
+                return Ok(Some(
+                    pin!(create(host, budget, heap, method, subject, pattern)).await?,
+                ));
             }
             Action::Done(step) => return Ok(Some(step)),
             Action::Fallback => return Ok(None),
         };
     }
+}
+
+/// Preserve spellings across all guest conversions. Stage any new
+/// constructor arguments together before exposing them to the VM.
+async fn create<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: StringMethod,
+    subject: Value,
+    pattern: Option<Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let constructor = heap.intrinsic(Intrinsic::RegExp)?;
+    let subject = coerce::Text::new(subject)?.ok_or(Fault::InvalidState)?;
+    let pattern = if let Some(value) = pattern {
+        let Some(text) = coerce::Text::new(value)? else {
+            return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+        };
+        Some(text)
+    } else {
+        None
+    };
+    let global = method == StringMethod::MatchAll;
+    let mut slots = usize::from(global);
+    let mut units = usize::from(global);
+    for text in [Some(&subject), pattern.as_ref()].into_iter().flatten() {
+        if let Some(inline) = text.inline() {
+            slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+            units = units.checked_add(inline.len()).ok_or(Fault::Overflow)?;
+        }
+    }
+    if slots != 0 {
+        pin!(heap.reserve(host, budget, slots, units)).await?;
+    }
+    let mut batch = heap.batch();
+    let subject = subject.intern(host, budget, &mut batch)?;
+    let pattern = if let Some(text) = pattern {
+        Value::String(text.intern(host, budget, &mut batch)?)
+    } else {
+        Value::Undefined
+    };
+    let flags = if global {
+        Value::String(batch.intern(host, budget, &[u16::from(b'g')])?)
+    } else {
+        Value::Undefined
+    };
+    budget.check(host)?;
+    batch.commit();
+    Ok(CallStep::Forward {
+        callee: constructor,
+        receiver: Value::Undefined,
+        new_target: Some(constructor),
+        args: Source::Values(Arguments::Two([pattern, flags])),
+        resume: Resume {
+            method,
+            after: After::Created(subject),
+        },
+    })
 }

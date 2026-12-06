@@ -8,7 +8,7 @@ use intrinsic::{Intrinsic, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use string_regexp::Resume;
-use value::{ObjectId, PropertyKey, Value};
+use value::{BigIntId, ObjectId, PropertyKey, Value};
 
 struct Realm {
     heap: Heap<Local>,
@@ -439,4 +439,51 @@ fn fallback_reads_only_requested_symbol() {
         };
         assert_eq!(values.as_ref(), &[a, Value::Undefined]);
     }
+}
+
+/// `BigInt` subjects and patterns use the original formatter in order.
+/// Failing a pattern conversion leaves inline subject text unallocated.
+#[test]
+fn integer_constructor_arguments() {
+    let mut r = Realm::new();
+    let subject = Value::BigInt(BigIntId::new(1));
+    let pattern = Value::BigInt(BigIntId::new(2));
+    let formatter = r.heap.intrinsic(Intrinsic::BigIntToString).unwrap();
+    let args = [pattern];
+    let c = call(subject, &args);
+    let mut step = r.begin(StringMethod::Search, c);
+    for (input, text) in [(subject, "121"), (pattern, "21")] {
+        let Some(CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        }) = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, formatter);
+        assert_eq!(receiver, input);
+        assert!(args.as_ref().is_empty());
+        let text = r.string(text);
+        step = r.resume(resume, c, Ok(text));
+    }
+    let Some(CallStep::Forward {
+        args: Source::Values(values),
+        ..
+    }) = step
+    else {
+        panic!("{step:?}")
+    };
+    assert_eq!(values.as_ref(), &[r.string("21"), Value::Undefined]);
+    let c = call(Value::Number(1_234_567.0), &args);
+    let before = r.heap.slot_count().unwrap();
+    let Some(CallStep::Call { resume, .. }) = r.begin(StringMethod::MatchAll, c) else {
+        panic!()
+    };
+    assert_eq!(
+        complete(r.resume(resume, c, Err(Value::Null))),
+        BuiltinStep::Throw(Value::Null)
+    );
+    assert_eq!(r.heap.slot_count().unwrap(), before);
 }

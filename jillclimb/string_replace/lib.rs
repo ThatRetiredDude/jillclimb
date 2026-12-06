@@ -28,7 +28,7 @@ pub struct Resume {
 enum After {
     Prepared,
     Called,
-    Convert(primitive::Resume),
+    Convert(text_primitive::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -385,6 +385,8 @@ where
 {
     budget.charge(host, Resource::Fuel, 1)?;
     let callback = resume.callback;
+    let (Ok(value) | Err(value)) = result;
+    heap.check_value(value)?;
     let value = match result {
         Ok(value) => value,
         Err(thrown) => {
@@ -403,18 +405,16 @@ where
             }
             return callback.invoke();
         }
-        After::Called => {
-            pin!(primitive::begin(
+        After::Called => pin!(text_primitive::begin(host, budget, heap, value)).await?,
+        After::Convert(pending) => {
+            pin!(text_primitive::resume(
                 host,
                 budget,
                 heap,
-                value,
-                primitive::Hint::String
+                pending,
+                Ok(value)
             ))
             .await?
-        }
-        After::Convert(pending) => {
-            pin!(primitive::resume(host, budget, heap, pending, Ok(value))).await?
         }
     };
     if let CallStep::Complete(BuiltinStep::Return(value)) = step {
