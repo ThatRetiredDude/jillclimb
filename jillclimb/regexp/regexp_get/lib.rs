@@ -28,6 +28,29 @@ const FLAGS: [(RegExpMethod, u8); 8] = [
     (RegExpMethod::Sticky, b'y'),
 ];
 
+/// An inert flags spelling. Intrinsic flags stay in eight inline units;
+/// an overridden string refers to the original, immutable guest value.
+pub struct FlagText(Spelling);
+
+impl FlagText {
+    pub fn units<'a, H>(&'a self, heap: &'a Heap<H>) -> Result<&'a [u16], Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match &self.0 {
+            Spelling::Intrinsic { units, len } => {
+                units.get(..usize::from(*len)).ok_or(Fault::InvalidState)
+            }
+            Spelling::Primitive(value) => value.units(heap.strings()?),
+        }
+    }
+}
+
+enum Spelling {
+    Intrinsic { units: [u16; FLAGS.len()], len: u8 },
+    Primitive(coerce::Text),
+}
+
 /// One suspended getter or conversion. The caller saves it on the metered
 /// guest frame stack. No descriptor or heap borrow survives a guest call.
 #[derive(Clone, Copy, Debug)]
@@ -94,12 +117,12 @@ impl Flags {
         Ok(())
     }
 
-    async fn collect<H>(
+    fn collect<H>(
         mut self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
-    ) -> Result<CallStep<Self>, Fault<H::Error>>
+        heap: &Heap<H>,
+    ) -> Result<Collected, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -121,30 +144,26 @@ impl Flags {
                     {
                         let result = has_flag(heap, receiver, getter)?;
                         let BuiltinStep::Return(value) = result else {
-                            return Ok(CallStep::Complete(result));
+                            return Ok(Collected::Incompatible);
                         };
                         value
                     } else {
                         // A getter may even be the flags getter itself. Only
                         // the guest frame stack can invoke it recursively.
-                        return Ok(CallStep::Call {
-                            callee,
-                            receiver,
-                            args: Arguments::None,
-                            resume: self,
-                        });
+                        return Ok(Collected::Getter(callee, self));
                     }
                 }
             };
             self.push(heap, value)?;
         }
-        let flags = self
-            .letters
-            .get(..usize::from(self.count))
-            .ok_or(Fault::InvalidState)?;
-        let id = pin!(coerce::ascii_string(host, budget, heap, flags)).await?;
-        Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))))
+        Ok(Collected::Ready(self))
     }
+}
+
+enum Collected {
+    Ready(Flags),
+    Getter(ObjectId, Flags),
+    Incompatible,
 }
 
 #[derive(Clone, Copy)]
@@ -319,6 +338,52 @@ pub fn data<E>(descriptor: Option<Descriptor>) -> Result<Value, Fault<E>> {
     }
 }
 
+/// Read and convert observable flags for a native symbol method. A caller
+/// that needs a JS-visible value or a guest getter uses `begin_flags`.
+/// `None` requests a guest `TypeError`.
+pub fn native_flags<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    id: ObjectId,
+) -> Result<Option<FlagText>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let raw = match lookup(host, budget, heap, id, &b"flags".map(u16::from))? {
+        Get::Value(value) => value,
+        Get::Getter(callee) => {
+            let ObjectKind::Builtin(Builtin::RegExp(method)) = heap.kind(callee)? else {
+                return Err(Fault::Unsupported);
+            };
+            if method == RegExpMethod::Flags {
+                let read = Flags::new(id).collect(host, budget, heap)?;
+                budget.check(host)?;
+                return match read {
+                    Collected::Ready(flags) => Ok(Some(FlagText(Spelling::Intrinsic {
+                        units: flags.letters.map(u16::from),
+                        len: flags.count,
+                    }))),
+                    Collected::Getter(..) => Err(Fault::Unsupported),
+                    Collected::Incompatible => Ok(None),
+                };
+            }
+            if flag(method).is_none() {
+                return Err(Fault::Unsupported);
+            }
+            let step = has_flag(heap, Value::Object(id), method)?;
+            budget.check(host)?;
+            let BuiltinStep::Return(value) = step else {
+                return Ok(None);
+            };
+            value
+        }
+    };
+    budget.check(host)?;
+    Ok(coerce::Text::new(raw)?.map(|text| FlagText(Spelling::Primitive(text))))
+}
+
 /// Get the possibly overridden flags value without applying `ToString`.
 pub async fn begin_flags<H>(
     host: &H,
@@ -455,16 +520,28 @@ where
                 };
                 value
             }
-            Input::Flags(flags) => {
-                let step = pin!(flags.collect(host, budget, heap)).await?;
-                let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    return Ok(step.map_resume(|flags| Resume {
-                        next,
-                        after: After::Flag(flags),
-                    }));
-                };
-                value
-            }
+            Input::Flags(flags) => match flags.collect(host, budget, heap)? {
+                Collected::Ready(flags) => {
+                    let text = flags
+                        .letters
+                        .get(..usize::from(flags.count))
+                        .ok_or(Fault::InvalidState)?;
+                    let id = pin!(coerce::ascii_string(host, budget, heap, text)).await?;
+                    Value::String(id)
+                }
+                Collected::Getter(callee, flags) => {
+                    return Ok(CallStep::Call {
+                        callee,
+                        receiver: Value::Object(flags.id),
+                        args: Arguments::None,
+                        resume: Resume {
+                            next,
+                            after: After::Flag(flags),
+                        },
+                    });
+                }
+                Collected::Incompatible => return Ok(CallStep::Complete(TYPE_ERROR)),
+            },
         };
         if matches!(next, Next::Return) {
             return Ok(CallStep::Complete(BuiltinStep::Return(raw)));

@@ -255,3 +255,55 @@ fn aliased_source_getter() {
         CallStep::Complete(BuiltinStep::Throw(Value::Null))
     ));
 }
+
+/// Inert matching must not allocate a temporary canonical spelling.
+/// Overrides needing a guest call can never use this path.
+#[test]
+fn inert_flags_allocate_nothing() {
+    let mut f = Realm::new();
+    let proto = f
+        .heap
+        .intrinsic(intrinsic::Intrinsic::RegExpPrototype)
+        .unwrap();
+    let source = f.heap.intern_str(&Local, &mut f.budget, "a").unwrap();
+    let flags = f.heap.intern_str(&Local, &mut f.budget, "ygsi").unwrap();
+    f.id = f
+        .heap
+        .create_object(
+            &Local,
+            &mut f.budget,
+            ObjectKind::RegExp { source, flags },
+            Some(proto),
+        )
+        .unwrap();
+    let before = f.heap.slot_count().unwrap();
+    let spelling = regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(spelling.units(&f.heap).unwrap(), b"gisy".map(u16::from));
+    assert_eq!(f.heap.slot_count().unwrap(), before);
+    f.getter("global");
+    assert!(matches!(
+        regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id),
+        Err(Fault::Unsupported)
+    ));
+
+    let key = PropertyKey::String(f.heap.intern_str(&Local, &mut f.budget, "flags").unwrap());
+    let symbol = Value::Symbol(f.heap.well_known(WellKnownSymbol::Match).unwrap());
+    assert!(
+        f.heap
+            .define(
+                &Local,
+                &mut f.budget,
+                f.id,
+                key,
+                Descriptor::data(symbol).into()
+            )
+            .unwrap()
+    );
+    assert!(
+        regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id)
+            .unwrap()
+            .is_none()
+    );
+}
