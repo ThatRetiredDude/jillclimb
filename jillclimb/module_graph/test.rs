@@ -494,6 +494,72 @@ fn live_namespaces() {
     }
 }
 
+fn check_self_import(body: &str) {
+    let prelude = "import * as ns from '0';
+         function fails(fn,kind) {
+            try { fn() } catch (e) { if(e instanceof kind) return; throw e }
+            throw 1
+         }";
+    let source = format!("{prelude}\n{body}");
+    let modules = registry(&[&source]);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
+    }
+}
+
+/// A hoisted writable export settles the frozen check before a later
+/// uninitialized export. Seal still needs the later binding.
+#[test]
+fn namespace_integrity() {
+    check_self_import(
+        "let symbols=Object.getOwnPropertySymbols(ns), names=Object.getOwnPropertyNames(ns);
+         if (symbols.length!==1 || symbols[0]!==Symbol.toStringTag) throw 2;
+         if (names.length!==2 || names[0]!=='a' || names[1]!=='b') throw 3;
+         if (Object.isFrozen(ns)) throw 4;
+         fails(()=>Object.freeze(ns),TypeError);
+         fails(()=>Object.isSealed(ns),ReferenceError);
+         fails(()=>Object.seal(ns),ReferenceError);
+         fails(()=>Object.hasOwn(ns,'b'),ReferenceError);
+         fails(()=>Object.values(ns),ReferenceError);
+         fails(()=>Object.getOwnPropertyDescriptors(ns),ReferenceError);
+         export var a;
+         export let b=3;
+         if (!Object.isSealed(ns) || Object.seal(ns)!==ns || Object.isFrozen(ns)) throw 5;
+         let d=Object.getOwnPropertyDescriptors(ns);
+         b=5;
+         if (!d.b.writable || d.b.value!==3 || Object.values(ns)[1]!==5) throw 6;",
+    );
+}
+
+/// Field conversion happens before a namespace definition. A proxy trap
+/// must check its target even if the guest requests only symbol names.
+#[test]
+fn namespace_descriptors() {
+    check_self_import(
+        "let seen='', dest={}, fields={get value(){seen+='v';return 4}};
+         fails(()=>Object.defineProperty(ns,'value',fields),ReferenceError);
+         fails(()=>Object.defineProperties(ns,{value:fields, bad:null}),TypeError);
+         fails(()=>Object.defineProperty(dest,'x',ns),ReferenceError);
+         fails(()=>Object.defineProperties(dest,ns),ReferenceError);
+         if (seen!=='vv' || Object.keys(dest).length!==0) throw 2;
+         let forwarded=new Proxy(ns,{}), checked=new Proxy(ns,{
+            ownKeys(t){seen+='k';return Reflect.ownKeys(t)},
+            getOwnPropertyDescriptor(){seen+='d'}
+         });
+         if (Object.getOwnPropertyNames(forwarded)[0]!=='value') throw 3;
+         fails(()=>Object.getOwnPropertySymbols(checked),ReferenceError);
+         fails(()=>Object.hasOwn(checked,'value'),ReferenceError);
+         if (seen!=='vvkd') throw 4;
+         export let value=4;
+         if (Object.defineProperty(dest,'x',ns)!==dest || dest.x!==4) throw 5;
+         if (Object.defineProperties(ns,{value:fields})!==ns) throw 6;
+         value=8;
+         fails(()=>Object.defineProperties(ns,{value:fields}),TypeError);
+         if (dest.x!==4 || ns.value!==8 || seen!=='vvkdvv') throw 7;",
+    );
+}
+
 /// Membership and key-only iteration do not read uninitialized exports.
 /// Function and var bindings are available before their statements execute.
 #[test]
