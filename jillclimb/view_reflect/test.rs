@@ -73,3 +73,16 @@ fn nested_descriptors() {
         cases(&["var a=new Int8Array(1), n=240; var d={get value(){ if(n){n--;Reflect.defineProperty(a,0,d);} return 17;}}; Object.defineProperty(a,0,d)===a && n===0 && a[0]===17"]);
     }).unwrap().join().unwrap();
 }
+
+/// A view can stop accepting new properties only when integer indices
+/// cannot appear or reappear through growth of its backing buffer.
+#[test]
+fn prevent_extensions() {
+    cases(&[
+        "var a=new Uint8Array(1); Object.preventExtensions(a)===a && !Object.isExtensible(a) && Reflect.preventExtensions(a) && Reflect.set(a,0,9) && a[0]===9 && !Reflect.set(a,'name',7)",
+        "var b=new ArrayBuffer(1,{ maxByteLength: 2 }); var fixed=new Uint8Array(b,0,1), tracking=new Uint8Array(b);var threw=false;try{Object.preventExtensions(fixed);}catch(e){threw=e instanceof TypeError;} threw && !Reflect.preventExtensions(tracking) && Reflect.isExtensible(fixed) && Reflect.isExtensible(tracking)",
+        "var b=new SharedArrayBuffer(1,{ maxByteLength: 3 }); var fixed=new Uint8Array(b,0,1), tracking=new Uint8Array(b); var ok=Reflect.preventExtensions(fixed); b.grow(2);ok && !Reflect.isExtensible(fixed) && !Reflect.preventExtensions(tracking) && fixed.length===1 && tracking.length===2",
+        "var a=new Uint8Array(2);a.buffer.transfer(); Reflect.preventExtensions(a) && !Object.hasOwn(a,0) && !Reflect.set(a,'extra',1)",
+        "var a=new Uint8Array(0); var v={toString:function(){throw 1;}}; Reflect.preventExtensions(a,v) && Object.preventExtensions(a,v)===a",
+    ]);
+}

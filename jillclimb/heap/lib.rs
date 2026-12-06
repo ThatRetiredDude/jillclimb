@@ -1581,6 +1581,28 @@ impl<H: HeapHost> Heap<H> {
         Ok(())
     }
 
+    /// The caller supplies the shape of this view's backing buffer
+    /// immediately before the transition, without an intervening suspension.
+    pub fn prevent_typed_extensions(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        shape: typed_array::Buffer,
+    ) -> Result<bool, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let object = self.object_mut(id)?;
+        budget.check(host)?;
+        let ObjectKind::TypedArray { view, .. } = object.kind else {
+            return Err(Fault::InvalidState);
+        };
+        if !view.is_fixed_length(shape) {
+            return Ok(false);
+        }
+        object.extensible = false;
+        Ok(true)
+    }
+
     pub fn set_prototype(
         &mut self,
         host: &H,

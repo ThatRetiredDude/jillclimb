@@ -64,16 +64,17 @@ impl Target {
         };
         let value = match method {
             Method::Reflect(
-                R::Has
+                R::PreventExtensions
+                | R::Has
                 | R::Get
                 | R::Set
                 | R::DeleteProperty
                 | R::GetOwnPropertyDescriptor
                 | R::DefineProperty,
             )
-            | Method::Object(O::HasOwn | O::GetOwnPropertyDescriptor | O::DefineProperty) => {
-                call.arg(0)
-            }
+            | Method::Object(
+                O::PreventExtensions | O::HasOwn | O::GetOwnPropertyDescriptor | O::DefineProperty,
+            ) => call.arg(0),
             Method::Object(O::HasOwnProperty | O::PropertyIsEnumerable) => call.receiver,
             Method::Reflect(_) | Method::Object(_) => return Ok(None),
         };
@@ -107,6 +108,19 @@ impl Target {
         views.budget.charge(views.host, Resource::Fuel, 1)?;
         if call.new_target.is_some() {
             return Ok(TYPE_ERROR);
+        }
+        if matches!(
+            self.method,
+            Method::Reflect(R::PreventExtensions) | Method::Object(O::PreventExtensions)
+        ) {
+            let shape = views.indexed(self.object)?.backing.shape;
+            let success = views.heap.prevent_typed_extensions(
+                views.host,
+                views.budget,
+                self.object,
+                shape,
+            )?;
+            return Ok(self.mutation(success));
         }
         let key = call.arg(self.key_arg());
         let step = pin!(primitive::begin(
@@ -233,19 +247,11 @@ impl Target {
             }
             Read::Complete(desc) => desc,
         };
-        let object_method = matches!(self.method, Method::Object(_));
-        if !views.can_define(self.object, index, desc)? {
-            return Ok(if object_method {
-                TYPE_ERROR
-            } else {
-                Complete(Return(Value::Boolean(false)))
-            });
+        let accepted = views.can_define(self.object, index, desc)?;
+        if !accepted {
+            return Ok(self.mutation(false));
         }
-        let result = if object_method {
-            Value::Object(self.object)
-        } else {
-            Value::Boolean(true)
-        };
+        let result = self.success();
         if let Change::Data {
             value: Some(value), ..
         } = desc.change
@@ -261,6 +267,23 @@ impl Target {
             return Ok(step.map_resume(|next| Resume(Phase::Write(next))));
         }
         Ok(Complete(Return(result)))
+    }
+
+    const fn success(self) -> Value {
+        match self.method {
+            Method::Object(_) => Value::Object(self.object),
+            Method::Reflect(_) => Value::Boolean(true),
+        }
+    }
+
+    const fn mutation(self, success: bool) -> CallStep<Resume> {
+        if success {
+            Complete(Return(self.success()))
+        } else if matches!(self.method, Method::Object(_)) {
+            TYPE_ERROR
+        } else {
+            Complete(Return(Value::Boolean(false)))
+        }
     }
 
     async fn set<H>(

@@ -24,6 +24,7 @@ interpreter_library(
         "//jillclimb/snapshot",
         "//jillclimb/string_index",
         "//jillclimb/string_unit",
+        "//jillclimb/typed_array",
         "//jillclimb/typed_index",
         "//jillclimb/value",
         "//jillclimb/weak_cell",
