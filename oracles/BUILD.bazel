@@ -31,3 +31,16 @@ host_test(
         "//jillclimb",
     ],
 )
+
+host_test(
+    name = "module_test",
+    src = "module_test.rs",
+    data = ENGINES.values(),
+    env = {name: "$(rootpath %s)" % target for name, target in ENGINES.items()},
+    target_compatible_with = PLATFORMS,
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
+        "//jillclimb",
+    ],
+)
