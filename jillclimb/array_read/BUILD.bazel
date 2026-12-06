@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/access",
         "//jillclimb/call",
         "//jillclimb/heap",
+        "//jillclimb/object_receiver",
         "//jillclimb/policy",
         "//jillclimb/proxy_trap",
         "//jillclimb/value",

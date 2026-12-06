@@ -1,0 +1,230 @@
+//! Resumable indexed Array searches over array-like receivers.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use array_read::Mode;
+use binary::to_integer_saturating;
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use heap::{Heap, HeapHost};
+use length::Length;
+use object_receiver::Receiver;
+use policy::{Budget, Fault, Resource};
+use primitive::Hint;
+use value::Value;
+
+const TYPE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
+type Step = CallStep<Resume>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Phase);
+
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Length(Search, array_length::Resume),
+    Index(Search, Length, primitive::Resume),
+    Element(Cursor, array_read::Resume),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Method {
+    At,
+    Includes,
+    IndexOf,
+    LastIndexOf,
+}
+
+impl Method {
+    const fn absent(self) -> Step {
+        returned(match self {
+            Self::At => Value::Undefined,
+            Self::Includes => Value::Boolean(false),
+            Self::IndexOf | Self::LastIndexOf => Value::Number(-1.0),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Search {
+    receiver: Receiver,
+    method: Method,
+}
+
+impl Search {
+    async fn length<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        call: Call<'_>,
+        step: array_length::Step,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let length = match step {
+            array_length::Step::Length(n) => n,
+            array_length::Step::Invoke(next) => {
+                return Ok(next.map_resume(|next| Resume(Phase::Length(self, next))));
+            }
+        };
+        // at converts its argument even with an empty receiver. The
+        // other searches return before converting fromIndex in that case.
+        if length.get() == 0 && self.method != Method::At {
+            return Ok(self.method.absent());
+        }
+        let index = match self.method {
+            Method::At => call.arg(0),
+            Method::LastIndexOf if call.args.len() < 2 => Value::Number(length.number()),
+            Method::Includes | Method::IndexOf | Method::LastIndexOf => call.arg(1),
+        };
+        let step = pin!(primitive::begin(host, budget, heap, index, Hint::Number)).await?;
+        pin!(self.index(host, budget, heap, call, length, step)).await
+    }
+
+    async fn index<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        call: Call<'_>,
+        length: Length,
+        step: CallStep<primitive::Resume>,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            return Ok(step.map_resume(|next| Resume(Phase::Index(self, length, next))));
+        };
+        let Some(number) = coerce::to_number(host, budget, heap, value)? else {
+            return Ok(TYPE_ERROR);
+        };
+        let index = to_integer_saturating(number);
+        let next = match self.method {
+            Method::At => length.relative_index(index),
+            Method::Includes | Method::IndexOf => Some(length.clamped_index(index)),
+            Method::LastIndexOf => length.last_index(index),
+        };
+        let cursor = Cursor {
+            search: self,
+            length,
+            next,
+        };
+        pin!(cursor.scan(host, budget, heap, call.arg(0), None)).await
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cursor {
+    search: Search,
+    length: Length,
+    next: Option<usize>,
+}
+
+impl Cursor {
+    async fn scan<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        needle: Value,
+        mut result: Option<(array_read::Resume, Value)>,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let method = self.search.method;
+        let mode = match method {
+            Method::At | Method::Includes => Mode::Dense,
+            Method::IndexOf | Method::LastIndexOf => Mode::Sparse,
+        };
+        while let Some(index) = self.next
+            && index < self.length.get()
+        {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let receiver = &mut self.search.receiver;
+            let step = if let Some((next, value)) = result.take() {
+                pin!(next.received(host, budget, heap, receiver, index, value)).await?
+            } else {
+                pin!(array_read::of(host, budget, heap, receiver, index, mode)).await?
+            };
+            let value = match step {
+                array_read::Step::Absent => None,
+                array_read::Step::Value(value) => Some(value),
+                array_read::Step::Invoke(step) => {
+                    return Ok(step.map_resume(|r| Resume(Phase::Element(self, r))));
+                }
+            };
+            match method {
+                Method::At => return Ok(returned(value.unwrap_or(Value::Undefined))),
+                Method::Includes => {
+                    if value.unwrap_or(Value::Undefined).same_value_zero(needle) {
+                        return Ok(returned(Value::Boolean(true)));
+                    }
+                }
+                Method::IndexOf | Method::LastIndexOf => {
+                    if value == Some(needle) {
+                        let index = Length::new(index).ok_or(Fault::InvalidState)?;
+                        return Ok(returned(Value::Number(index.number())));
+                    }
+                }
+            }
+            self.next = if method == Method::LastIndexOf {
+                index.checked_sub(1)
+            } else {
+                Some(index.checked_add(1).ok_or(Fault::Overflow)?)
+            };
+        }
+        Ok(method.absent())
+    }
+}
+
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: Method,
+    call: Call<'_>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some(mut receiver) = Receiver::new(call.receiver) else {
+        return Ok(TYPE_ERROR);
+    };
+    let step = pin!(array_length::of(host, budget, heap, &mut receiver)).await?;
+    pin!(Search { receiver, method }.length(host, budget, heap, call, step)).await
+}
+
+/// The enclosing native frame propagates throws without a resumption.
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    call: Call<'_>,
+    value: Value,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    match resume.0 {
+        Phase::Length(search, next) => {
+            let step = pin!(array_length::resume(host, budget, heap, next, Ok(value))).await?;
+            pin!(search.length(host, budget, heap, call, step)).await
+        }
+        Phase::Index(search, length, next) => {
+            let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
+            pin!(search.index(host, budget, heap, call, length, step)).await
+        }
+        Phase::Element(cursor, next) => {
+            pin!(cursor.scan(host, budget, heap, call.arg(0), Some((next, value)))).await
+        }
+    }
+}
+
+const fn returned(value: Value) -> Step {
+    Step::Complete(BuiltinStep::Return(value))
+}

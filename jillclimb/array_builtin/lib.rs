@@ -4,15 +4,13 @@
 
 use core::pin::pin;
 
-use access::Get;
+use array_search::Method;
 use array_species::{array_create, array_from_values};
-use binary::to_integer_saturating;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{ArrayMethod, Builtin, Intrinsic};
-use length::{Length, array_length};
+use length::array_length;
 use policy::{Budget, Fault, Resource};
-use primitive::Hint;
 use value::{ObjectId, Value};
 
 // Poll into one result slot to bound the size of the native frame.
@@ -46,162 +44,7 @@ enum Phase {
     Edit(array_edit::Resume),
     Slice(array_slice::Resume),
     Splice(array_splice::Resume),
-    Length(Search, array_length::Resume),
-    Index(Search, Length, primitive::Resume),
-    Element(Cursor),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Method {
-    At,
-    Includes,
-    IndexOf,
-    LastIndexOf,
-}
-
-impl Method {
-    const fn absent(self) -> Step {
-        returned(match self {
-            Self::At => Value::Undefined,
-            Self::Includes => Value::Boolean(false),
-            Self::IndexOf | Self::LastIndexOf => Value::Number(-1.0),
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Search {
-    object: ObjectId,
-    method: Method,
-}
-
-impl Search {
-    async fn length<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        call: Call<'_>,
-        step: array_length::Step,
-    ) -> Result<Step, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let length = match step {
-            array_length::Step::Length(n) => n,
-            array_length::Step::Invoke(next) => {
-                return Ok(next.map_resume(|next| Resume(Phase::Length(self, next))));
-            }
-        };
-        // at converts its argument even with an empty receiver. The
-        // other searches return before converting fromIndex in that case.
-        if length.get() == 0 && self.method != Method::At {
-            return Ok(self.method.absent());
-        }
-        let index = match self.method {
-            Method::At => call.arg(0),
-            Method::LastIndexOf if call.args.len() < 2 => Value::Number(length.number()),
-            Method::Includes | Method::IndexOf | Method::LastIndexOf => call.arg(1),
-        };
-        let step = pin!(primitive::begin(host, budget, heap, index, Hint::Number)).await?;
-        self.index(host, budget, heap, call, length, step)
-    }
-
-    fn index<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        call: Call<'_>,
-        length: Length,
-        step: CallStep<primitive::Resume>,
-    ) -> Result<Step, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-            return Ok(step.map_resume(|next| Resume(Phase::Index(self, length, next))));
-        };
-        let Some(number) = coerce::to_number(host, budget, heap, value)? else {
-            return Ok(TYPE_ERROR);
-        };
-        let index = to_integer_saturating(number);
-        let next = match self.method {
-            Method::At => length.relative_index(index),
-            Method::Includes | Method::IndexOf => Some(length.clamped_index(index)),
-            Method::LastIndexOf => length.last_index(index),
-        };
-        Cursor {
-            search: self,
-            length,
-            next,
-        }
-        .scan(host, budget, heap, call.arg(0), None)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Cursor {
-    search: Search,
-    length: Length,
-    next: Option<usize>,
-}
-
-impl Cursor {
-    fn scan<H>(
-        mut self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        needle: Value,
-        mut result: Option<Value>,
-    ) -> Result<Step, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let Search { object, method } = self.search;
-        while let Some(index) = self.next
-            && index < self.length.get()
-        {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let value = if let Some(value) = result.take() {
-                Some(value)
-            } else {
-                match access::indexed(host, budget, heap, object, index)? {
-                    Some(Get::Getter(callee)) => {
-                        return Ok(Step::Call {
-                            callee,
-                            receiver: Value::Object(object),
-                            args: Arguments::None,
-                            resume: Resume(Phase::Element(self)),
-                        });
-                    }
-                    Some(Get::Value(value)) => Some(value),
-                    None => None,
-                }
-            };
-            match method {
-                Method::At => return Ok(returned(value.unwrap_or(Value::Undefined))),
-                Method::Includes => {
-                    if value.unwrap_or(Value::Undefined).same_value_zero(needle) {
-                        return Ok(returned(Value::Boolean(true)));
-                    }
-                }
-                Method::IndexOf | Method::LastIndexOf => {
-                    if value == Some(needle) {
-                        let index = Length::new(index).ok_or(Fault::InvalidState)?;
-                        return Ok(returned(Value::Number(index.number())));
-                    }
-                }
-            }
-            self.next = if method == Method::LastIndexOf {
-                index.checked_sub(1)
-            } else {
-                Some(index.checked_add(1).ok_or(Fault::Overflow)?)
-            };
-        }
-        Ok(method.absent())
-    }
+    Search(array_search::Resume),
 }
 
 pub async fn begin<H>(
@@ -303,7 +146,7 @@ where
         ArrayMethod::Includes => Method::Includes,
         ArrayMethod::IndexOf => Method::IndexOf,
         ArrayMethod::LastIndexOf => Method::LastIndexOf,
-        // TODO(anp) extend with more intrinsic Array operations.
+        // The enclosing native dispatcher handles other Array families.
         ArrayMethod::From
         | ArrayMethod::FromAsync
         | ArrayMethod::Entries
@@ -331,11 +174,10 @@ where
         | ArrayMethod::With
         | ArrayMethod::Next => return Err(Fault::Unsupported),
     };
-    let Some(object) = pin!(to_object::to_object(host, budget, heap, call.receiver)).await? else {
-        return Ok(TYPE_ERROR);
-    };
-    let step = pin!(array_length::begin(host, budget, heap, object)).await?;
-    pin!(Search { object, method }.length(host, budget, heap, call, step)).await
+    invoke!(
+        Search,
+        array_search::begin(host, budget, heap, method, call)
+    )
 }
 
 pub async fn resume<H>(
@@ -393,15 +235,10 @@ where
             };
             pin!(construct(host, budget, heap, call, prototype)).await
         }
-        Phase::Length(search, next) => {
-            let step = pin!(array_length::resume(host, budget, heap, next, Ok(value))).await?;
-            pin!(search.length(host, budget, heap, call, step)).await
-        }
-        Phase::Index(search, length, next) => {
-            let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
-            search.index(host, budget, heap, call, length, step)
-        }
-        Phase::Element(cursor) => cursor.scan(host, budget, heap, call.arg(0), Some(value)),
+        Phase::Search(next) => invoke!(
+            Search,
+            array_search::resume(host, budget, heap, next, call, value)
+        ),
     }
 }
 

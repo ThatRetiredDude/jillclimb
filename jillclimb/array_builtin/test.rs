@@ -349,3 +349,30 @@ fn sparse_search_is_metered() {
     );
     assert_eq!(heap.slot_count().unwrap(), 1);
 }
+
+/// Unobserved primitive receivers stay virtual even for a nonempty
+/// sparse scan. Repetition cannot exhaust storage with private boxes.
+#[test]
+fn primitive_searches_release_private_slots() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 2, 4)).unwrap();
+        let text = Value::String(heap.intern_str(&Local, &mut budget, "ABCD").unwrap());
+        let before = heap.slot_count().unwrap();
+        for value in [text, Value::Number(42.0)] {
+            for _ in 0..8 {
+                for method in [
+                    ArrayMethod::At,
+                    ArrayMethod::Includes,
+                    ArrayMethod::IndexOf,
+                    ArrayMethod::LastIndexOf,
+                ] {
+                    let result = run(&mut heap, &mut budget, method, value, &[]);
+                    assert!(matches!(result, BuiltinStep::Return(_)));
+                }
+                assert_eq!(heap.slot_count().unwrap(), before);
+            }
+        }
+    }
+}

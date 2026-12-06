@@ -8,6 +8,7 @@ use core::pin::pin;
 use access::{Get, Selection};
 use call::{Arguments, BuiltinStep, CallStep};
 use heap::{Heap, HeapHost, PropertyRead};
+use object_receiver::Receiver;
 use policy::{Budget, Fault};
 use value::{ObjectId, Value};
 
@@ -45,6 +46,23 @@ impl Resume {
     where
         H: HeapHost,
     {
+        let mut receiver = Receiver::from(object);
+        pin!(self.received(host, budget, heap, &mut receiver, index, value)).await
+    }
+
+    /// Continue with the same receiver, including a previously exposed box.
+    pub async fn received<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        receiver: &mut Receiver,
+        index: usize,
+        value: Value,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         budget.check(host)?;
         heap.check_value(value)?;
         match self {
@@ -56,7 +74,7 @@ impl Resume {
                 if !present {
                     return Ok(Step::Absent);
                 }
-                pin!(begin(host, budget, heap, object, index, Mode::Dense)).await
+                pin!(of(host, budget, heap, receiver, index, Mode::Dense)).await
             }
         }
     }
@@ -73,34 +91,55 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    let mut receiver = Receiver::from(object);
+    pin!(of(host, budget, heap, &mut receiver, index, mode)).await
+}
+
+/// Read through the same receiver on every iteration. A primitive box
+/// can stay private until a getter or interceptor observes its identity.
+pub async fn of<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: &mut Receiver,
+    index: usize,
+    mode: Mode,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     let mut digits = [0; 20];
     let units = heap::index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
     if matches!(mode, Mode::Sparse) {
-        // With no exotic object on the path, an ordinary descriptor
-        // supplies both presence and value with no intervening effect.
-        let owner = match access::select_named(host, budget, heap, object, units)? {
-            Selection::Namespace(PropertyRead::Uninitialized) => {
-                return Ok(Step::Invoke(CallStep::Complete(BuiltinStep::Error(
-                    call::ErrorKind::Reference,
-                ))));
-            }
-            Selection::Absent | Selection::Namespace(PropertyRead::Absent) => {
-                return Ok(Step::Absent);
-            }
-            Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => {
-                return Ok(match Get::from_descriptor(desc) {
-                    Get::Value(value) => Step::Value(value),
-                    Get::Getter(callee) => Step::Invoke(CallStep::Call {
-                        callee,
-                        receiver: Value::Object(object),
-                        args: Arguments::None,
-                        resume: Resume::Get,
-                    }),
-                });
-            }
-            Selection::Proxy(id) | Selection::Indexed(id, _) => id,
+        let check = if let Value::Object(object) = receiver.value() {
+            // With no exotic object on the path, an ordinary descriptor
+            // supplies both presence and value with no intervening effect.
+            let owner = match access::select_named(host, budget, heap, object, units)? {
+                Selection::Namespace(PropertyRead::Uninitialized) => {
+                    return Ok(Step::Invoke(CallStep::Complete(BuiltinStep::Error(
+                        call::ErrorKind::Reference,
+                    ))));
+                }
+                Selection::Absent | Selection::Namespace(PropertyRead::Absent) => {
+                    return Ok(Step::Absent);
+                }
+                Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => {
+                    return Ok(match Get::from_descriptor(desc) {
+                        Get::Value(value) => Step::Value(value),
+                        Get::Getter(callee) => Step::Invoke(CallStep::Call {
+                            callee,
+                            receiver: Value::Object(object),
+                            args: Arguments::None,
+                            resume: Resume::Get,
+                        }),
+                    });
+                }
+                Selection::Proxy(id) | Selection::Indexed(id, _) => id,
+            };
+            pin!(proxy_trap::has_named(host, budget, heap, owner, units)).await?
+        } else {
+            pin!(receiver.has(host, budget, heap, units)).await?
         };
-        let check = pin!(proxy_trap::has_named(host, budget, heap, owner, units)).await?;
         let CallStep::Complete(BuiltinStep::Return(present)) = check else {
             return Ok(Step::Invoke(check.map_resume(|()| Resume::Has)));
         };
@@ -111,7 +150,7 @@ where
             return Ok(Step::Absent);
         }
     }
-    let read = pin!(proxy_trap::read_named(host, budget, heap, object, units)).await?;
+    let read = pin!(receiver.get(host, budget, heap, units)).await?;
     if let CallStep::Complete(BuiltinStep::Return(value)) = read {
         Ok(Step::Value(value))
     } else {
