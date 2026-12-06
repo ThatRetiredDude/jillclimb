@@ -16,12 +16,13 @@ pub struct Step(Operation);
 
 #[derive(Clone, Copy)]
 enum Operation {
+    Heritage(Id, Definition),
     Element(Elements),
     Define(Elements),
     Static(Id, Register),
     Initializer(Id),
     EndInitializer(FunctionKind, Target),
-    DefaultConstructor(Span, Option<ConstantId>, u32),
+    DefaultConstructor(Definition, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -30,12 +31,32 @@ struct Elements {
     key: Register,
     binding: Option<ConstantId>,
     statics: Option<Id>,
+    private_scope: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Definition {
+    source: Span,
+    name: Name,
+    derived: bool,
+}
+
+#[derive(Clone, Copy)]
 enum Name {
     Anonymous,
+    Binding(ConstantId),
     Fixed(ConstantId),
     Computed(Register),
+}
+
+impl Name {
+    const fn fixed(self) -> Option<ConstantId> {
+        if let Self::Binding(id) | Self::Fixed(id) = self {
+            Some(id)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn start<H, F>(
@@ -88,6 +109,10 @@ where
     F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
     let (kind, entry, span, name) = match step.0 {
+        Operation::Heritage(id, definition) => {
+            let body = pass.take(id)?;
+            return instantiate(pass, dst, body, definition);
+        }
         Operation::Element(cursor) => return element(pass, dst, cursor),
         Operation::Define(cursor) => return define(pass, dst, cursor),
         Operation::Static(id, scratch) => return statics(pass, dst, id, scratch),
@@ -95,13 +120,24 @@ where
         // ClassFieldDefinitionEvaluation and ClassStaticBlockDefinitionEvaluation
         // give their synthetic functions empty source text.
         Operation::EndInitializer(kind, entry) => (kind, entry, Span::default(), None),
-        Operation::DefaultConstructor(span, name, count) => {
+        Operation::DefaultConstructor(definition, fields) => {
             let entry = pass.current();
-            for index in 0..count {
-                pass.charge(1)?;
-                pass.emit(Instruction::RunField { index })?;
-            }
-            (FunctionKind::Class, entry, span, name)
+            let kind = if definition.derived {
+                pass.emit(Instruction::DerivedStart { fields })?;
+                pass.emit(Instruction::SuperConstructor { dst })?;
+                // The default constructor forwards the original argument list
+                // directly, without consulting a guest iterator.
+                pass.emit(Instruction::ForwardSuper { dst, callee: dst })?;
+                pass.emit(Instruction::BindThis { src: dst })?;
+                FunctionKind::DerivedClass
+            } else {
+                for index in 0..fields {
+                    pass.charge(1)?;
+                    pass.emit(Instruction::RunField { index })?;
+                }
+                FunctionKind::Class
+            };
+            (kind, entry, definition.source, definition.name.fixed())
         }
     };
     pass.load(dst, Constant::Undefined)?;
@@ -139,13 +175,6 @@ where
     } else {
         None
     };
-    if body.kind == Kind::Extends {
-        // TODO(anp) emit heritage validation and super construction.
-        return Err(Fault::Unsupported);
-    }
-    if body.kind != Kind::ClassBody {
-        return Err(Fault::InvalidState);
-    }
     if let Some(name) = binding {
         // Computed names run with the class binding uninitialized. Methods
         // retain this immutable inner binding even if the outer one changes.
@@ -160,18 +189,70 @@ where
         }
         pass.push(class, Task::Emit(Instruction::LeaveScope))?;
     }
-    let name = if let Some(id) = binding {
-        Name::Fixed(id)
-    } else {
-        inferred
+    let definition = Definition {
+        source: node.span,
+        name: if let Some(id) = binding {
+            Name::Binding(id)
+        } else {
+            inferred
+        },
+        derived: body.kind == Kind::Extends,
     };
-    let fixed = if let Name::Fixed(id) = name {
+    if definition.derived {
+        let id = body.next.ok_or(Fault::InvalidState)?;
+        let expression = body.first_child.ok_or(Fault::InvalidState)?;
+        let parent = pass.after(class)?;
+        pass.push(class, Step(Operation::Heritage(id, definition)))?;
+        return pass.push(parent, Task::Node(expression));
+    }
+    instantiate(pass, class, body, definition)
+}
+
+fn instantiate<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    class: Register,
+    body: Node,
+    definition: Definition,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
+{
+    if body.kind != Kind::ClassBody {
+        return Err(Fault::InvalidState);
+    }
+    let name = definition.name;
+    let binding = if let Name::Binding(id) = name {
         Some(id)
     } else {
         None
     };
-    let function = prepare(pass, class, body, node.span, fixed, binding.is_some())?;
-    let closure = if let Name::Computed(key) = name {
+    if definition.derived {
+        let parent = pass.after(class)?;
+        let prototype = pass.after(parent)?;
+        pass.emit(Instruction::PrepareHeritage {
+            dst: prototype,
+            parent,
+        })?;
+    }
+    let (function, private_scope) = prepare(pass, body, definition)?;
+    let closure = if definition.derived {
+        let heritage = pass.after(class)?;
+        let named = if let Name::Computed(key) = name {
+            let prototype = pass.after(heritage)?;
+            let dst = pass.after(prototype)?;
+            pass.emit(Instruction::Move { dst, src: key })?;
+            true
+        } else {
+            false
+        };
+        Instruction::DerivedClosure {
+            dst: class,
+            function,
+            heritage,
+            named,
+        }
+    } else if let Name::Computed(key) = name {
         Instruction::NamedClosure {
             dst: class,
             function,
@@ -199,6 +280,7 @@ where
             key,
             binding,
             statics: None,
+            private_scope,
         };
         pass.push(class, Step(Operation::Element(cursor)))?;
     } else if let Some(name) = binding {
@@ -211,12 +293,9 @@ where
 /// anonymous class allocates fresh identities on each evaluation.
 fn prepare<H, F>(
     pass: &mut Pass<'_, H, F>,
-    class: Register,
     body: Node,
-    source: Span,
-    name: Option<ConstantId>,
-    mut scoped: bool,
-) -> Result<FunctionId, Fault<H::Error>>
+    definition: Definition,
+) -> Result<(FunctionId, bool), Fault<H::Error>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
@@ -224,6 +303,10 @@ where
     let mut next = body.first_child;
     let mut count = 0u32;
     let mut explicit = None;
+    // A closure made during heritage evaluation retains the enclosing
+    // private environment, even after the new class shadows a name.
+    let shared = !definition.derived && matches!(definition.name, Name::Binding(_));
+    let mut private_scope = false;
     while let Some(id) = next {
         pass.charge(1)?;
         let outer = pass.node(id)?;
@@ -241,10 +324,9 @@ where
             }
             let key = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
             if key.kind == Kind::PrivateIdentifier {
-                if !scoped {
+                if !shared && !private_scope {
                     pass.emit(Instruction::EnterScope)?;
-                    pass.push(class, Task::Emit(Instruction::LeaveScope))?;
-                    scoped = true;
+                    private_scope = true;
                 }
                 let name = pass.name(key)?;
                 pass.emit(Instruction::Declare {
@@ -255,14 +337,21 @@ where
         }
         next = outer.next;
     }
-    if let Some(id) = explicit {
-        lower_function::constructor(pass, id, name, count)
+    let function = if let Some(id) = explicit {
+        let name = definition.name.fixed();
+        let kind = if definition.derived {
+            lower_function::Constructor::Derived(count)
+        } else {
+            lower_function::Constructor::Base(count)
+        };
+        lower_function::constructor(pass, id, name, kind)?
     } else {
         pass.defer(
             Register(0),
-            Step(Operation::DefaultConstructor(source, name, count)),
-        )
-    }
+            Step(Operation::DefaultConstructor(definition, count)),
+        )?
+    };
+    Ok((function, private_scope))
 }
 
 fn element<H, F>(
@@ -324,6 +413,7 @@ where
     let key = cursor.key;
     if member.kind == Kind::StaticBlock {
         cursor.statics.get_or_insert(cursor.current);
+        cursor.key = capture_static(pass, key, cursor.current)?;
     } else if member.kind != Kind::Constructor {
         let name = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
         if !matches!(
@@ -338,6 +428,10 @@ where
                 // elements until static initialization starts.
                 cursor.statics.get_or_insert(cursor.current);
                 cursor.key = pass.after(key)?;
+                if name.next.is_some() || name.kind == Kind::PrivateIdentifier {
+                    let field = outer.first_child.ok_or(Fault::InvalidState)?;
+                    cursor.key = capture_static(pass, cursor.key, field)?;
+                }
             } else {
                 let function =
                     pass.defer(Register(0), Step(Operation::Initializer(cursor.current)))?;
@@ -372,6 +466,9 @@ where
         cursor.current = next;
         pass.push(class, Step(Operation::Element(cursor)))?;
     } else {
+        if cursor.private_scope {
+            pass.emit(Instruction::LeaveScope)?;
+        }
         if let Some(name) = cursor.binding {
             pass.emit(Instruction::Initialize { name, src: class })?;
         }
@@ -380,6 +477,22 @@ where
         }
     }
     Ok(())
+}
+
+/// Keep the closure in the same lexical environment as the class, even
+/// when a separate private scope closes before binding initialization.
+fn capture_static<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    body: Id,
+) -> Result<Register, Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step>,
+{
+    let function = pass.defer(Register(0), Step(Operation::Initializer(body)))?;
+    pass.emit(Instruction::Closure { dst, function })?;
+    pass.after(dst)
 }
 
 /// Once the inner class binding is initialized, run static fields and
@@ -395,18 +508,19 @@ where
     F: Slot<Task> + Slot<Step>,
 {
     let prototype = pass.after(class)?;
-    let mut key = pass.after(prototype)?;
+    let mut saved = pass.after(prototype)?;
     let mut next = Some(first);
     while let Some(id) = next {
         pass.charge(1)?;
         let outer = pass.node(id)?;
         next = outer.next;
         let field = if outer.kind == Kind::Static {
-            let member = outer.first_child.ok_or(Fault::InvalidState)?;
-            let node = pass.node(member)?;
+            let node = pass.node(outer.first_child.ok_or(Fault::InvalidState)?)?;
             if node.kind != Kind::Field {
                 continue;
             }
+            let key = saved;
+            saved = pass.after(saved)?;
             let name = pass.node(node.first_child.ok_or(Fault::InvalidState)?)?;
             if name.next.is_none() && name.kind != Kind::PrivateIdentifier {
                 pass.load(scratch, Constant::Undefined)?;
@@ -415,32 +529,27 @@ where
                     key,
                     value: scratch,
                 })?;
-                key = pass.after(key)?;
                 continue;
             }
-            Some(member)
+            Some(key)
         } else if outer.kind == Kind::StaticBlock {
             None
         } else {
             continue;
         };
-        let function = pass.defer(
-            Register(0),
-            Step(Operation::Initializer(field.unwrap_or(id))),
-        )?;
-        pass.emit(Instruction::Closure {
+        pass.emit(Instruction::Move {
             dst: scratch,
-            function,
+            src: saved,
         })?;
+        saved = pass.after(saved)?;
         let receiver = pass.after(scratch)?;
         pass.emit(Instruction::Move {
             dst: receiver,
             src: class,
         })?;
-        if field.is_some() {
+        if let Some(key) = field {
             let dst = pass.after(receiver)?;
             pass.emit(Instruction::Move { dst, src: key })?;
-            key = pass.after(key)?;
         }
         pass.emit(Instruction::Call {
             dst: scratch,
@@ -448,7 +557,7 @@ where
             count: u32::from(field.is_some()),
         })?;
     }
-    if key != scratch {
+    if saved != scratch {
         return Err(Fault::InvalidState);
     }
     Ok(())

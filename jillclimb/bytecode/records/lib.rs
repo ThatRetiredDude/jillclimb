@@ -263,6 +263,15 @@ records! {
     73 => GetSuper { dst: Register, reference: Register },
     74 => SetSuper { reference: Register, value: Register; strict: bool },
     75 => DeleteSuper,
+    // Derived instance fields run only after super() binds its receiver.
+    76 => DerivedStart { fields: u32 },
+    77 => SuperConstructor { dst: Register },
+    78 => ConstructSuper { dst: Register, callee: Register, count: u32 },
+    79 => ForwardSuper { dst: Register, callee: Register },
+    80 => BindThis { src: Register },
+    81 => PrepareHeritage { dst: Register, parent: Register },
+    // Constructor, instance prototype and optional inferred name.
+    82 => DerivedClosure { dst: Register, function: FunctionId, heritage: Register; named: bool },
 }
 
 trait Selector: Sized {
@@ -299,7 +308,7 @@ operators!(BinaryOp {
     BitAnd = 13, BitOr = 14, BitXor = 15, LeftShift = 16, RightShift = 17,
     UnsignedRightShift = 18, Exponentiate = 19, In = 20, InstanceOf = 21,
 });
-operators!(CallKind { Call = 0, Eval = 1, StrictEval = 2, Construct = 3 });
+operators!(CallKind { Call = 0, Eval = 1, StrictEval = 2, Construct = 3, Super = 4 });
 operators!(Condition { Truthy = 0, Falsy = 1, Nullish = 2, NotNullish = 3 });
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -404,12 +413,16 @@ impl Encoding for Function {
 operators!(FunctionKind {
     Normal = 0, Method = 1, Arrow = 2, Async = 3, AsyncMethod = 4,
     AsyncArrow = 5, Generator = 6, GeneratorMethod = 7, AsyncGenerator = 8,
-    AsyncGeneratorMethod = 9, Class = 10, Initializer = 11,
+    AsyncGeneratorMethod = 9, Class = 10, Initializer = 11, DerivedClass = 12,
 });
 
 impl FunctionKind {
     pub const fn is_constructor(self) -> bool {
-        matches!(self, Self::Normal | Self::Class)
+        matches!(self, Self::Normal) || self.is_class()
+    }
+
+    pub const fn is_class(self) -> bool {
+        matches!(self, Self::Class | Self::DerivedClass)
     }
 
     pub const fn is_generator(self) -> bool {

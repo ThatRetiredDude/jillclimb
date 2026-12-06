@@ -7,9 +7,11 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::FunctionId;
-use cursor::Cursor;
+use call::ErrorKind;
+use cursor::{Cursor, Receiver};
 use environment::{EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use value::{ObjectId, Value};
 
 struct Local;
 
@@ -153,4 +155,52 @@ fn body_growth_failure() {
     assert_eq!(cursor.current, parameters);
     assert_eq!(cursor.variable_scope, cursor.base);
     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+}
+
+/// A derived constructor can return a replacement without initializing
+/// its receiver. Only an undefined result consults the retained binding.
+#[test]
+fn derived_returns() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut scopes = Environments::new();
+    ready(scopes.reserve(&Local, &mut budget, 2)).unwrap();
+    let class = ObjectId::new(1);
+    let object = ObjectId::new(2);
+    let base = scopes
+        .nest_derived(&Local, &mut budget, EnvironmentId::GLOBAL, class, class)
+        .unwrap();
+    let arrow = scopes.nest_checked(&Local, &mut budget, base).unwrap();
+    let cursor = Cursor {
+        base,
+        callee: Some(class),
+        construct: Some(Receiver::Derived),
+        ..Cursor::script()
+    };
+    for bound in [false, true] {
+        if bound {
+            assert!(
+                scopes
+                    .bind_receiver(&Local, &mut budget, arrow, class, object)
+                    .unwrap()
+            );
+        }
+        let implicit = if bound {
+            Ok(Value::Object(object))
+        } else {
+            Err(ErrorKind::Reference)
+        };
+        for (value, expected) in [
+            (Value::Undefined, implicit),
+            (Value::Null, Err(ErrorKind::Type)),
+            (Value::Number(0.0), Err(ErrorKind::Type)),
+            (Value::Object(class), Ok(Value::Object(class))),
+        ] {
+            assert_eq!(
+                cursor
+                    .returned(&Local, &mut budget, &scopes, value)
+                    .unwrap(),
+                expected
+            );
+        }
+    }
 }

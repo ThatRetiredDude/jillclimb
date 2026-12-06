@@ -139,8 +139,26 @@ impl<H: EnvironmentHost> Environments<H> {
     ) -> Result<EnvironmentId, Fault<H::Error>> {
         let binding = FunctionBinding {
             callee: Some(callee),
-            this,
+            this: Some(this),
             new_target,
+        };
+        self.push_scope(host, budget, outer, ScopeKind::Function(binding))
+    }
+
+    /// A derived constructor starts with an uninitialized receiver.
+    /// Its captured arrows still resolve the callee and new.target.
+    pub fn nest_derived(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        outer: EnvironmentId,
+        callee: ObjectId,
+        new_target: ObjectId,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        let binding = FunctionBinding {
+            callee: Some(callee),
+            this: None,
+            new_target: Some(new_target),
         };
         self.push_scope(host, budget, outer, ScopeKind::Function(binding))
     }
@@ -152,7 +170,7 @@ impl<H: EnvironmentHost> Environments<H> {
     ) -> Result<EnvironmentId, Fault<H::Error>> {
         let binding = FunctionBinding {
             callee: None,
-            this: Value::Undefined,
+            this: Some(Value::Undefined),
             new_target: None,
         };
         self.push_scope(
@@ -214,12 +232,57 @@ impl<H: EnvironmentHost> Environments<H> {
         budget: &mut Budget,
         start: EnvironmentId,
     ) -> Result<Option<FunctionBinding>, Fault<H::Error>> {
+        Ok(self
+            .receiver_scope(host, budget, start)?
+            .map(|(_, binding)| binding))
+    }
+
+    /// Bind a derived constructor exactly once, through any intervening
+    /// lexical scopes. The caller checks the callee and new object's kind.
+    pub fn bind_receiver(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        start: EnvironmentId,
+        callee: ObjectId,
+        object: ObjectId,
+    ) -> Result<bool, Fault<H::Error>> {
+        let (id, prior) = self
+            .receiver_scope(host, budget, start)?
+            .ok_or(Fault::InvalidState)?;
+        if prior.callee != Some(callee) || prior.new_target.is_none() {
+            return Err(Fault::InvalidState);
+        }
+        if prior.this.is_some() {
+            return Ok(false);
+        }
+        let Record::Scope(Scope {
+            kind: ScopeKind::Function(binding),
+            ..
+        }) = self.record_mut(id.index())?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        if *binding != prior {
+            return Err(Fault::InvalidState);
+        }
+        budget.check(host)?;
+        binding.this = Some(Value::Object(object));
+        Ok(true)
+    }
+
+    fn receiver_scope(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        start: EnvironmentId,
+    ) -> Result<Option<(EnvironmentId, FunctionBinding)>, Fault<H::Error>> {
         let mut next = Some(start);
         while let Some(id) = next {
             budget.charge(host, Resource::Fuel, 1)?;
             let scope = self.scope(id)?;
             if let ScopeKind::Function(binding) = scope.kind {
-                return Ok(Some(binding));
+                return Ok(Some((id, binding)));
             }
             next = scope.outer;
         }
@@ -919,7 +982,7 @@ impl<H: EnvironmentHost> Environments<H> {
             let parent = env
                 .environment(input.u32()?)
                 .map_err(|_| SnapshotError::Invalid)?;
-            if matches!(tag, 0 | 7 | 8) {
+            if matches!(tag, 0 | 7 | 8 | 10) {
                 let kind = ScopeKind::read(tag, input, &valid_value, &is_constructor)?;
                 if let ScopeKind::Function(binding) = kind {
                     if let Some(callee) = binding.callee {
@@ -927,7 +990,7 @@ impl<H: EnvironmentHost> Environments<H> {
                             return Err(SnapshotError::Invalid);
                         }
                     } else if parent != EnvironmentId::GLOBAL
-                        || binding.this != Value::Undefined
+                        || binding.this != Some(Value::Undefined)
                         || binding.new_target.is_some()
                     {
                         return Err(SnapshotError::Invalid);
@@ -1295,9 +1358,16 @@ impl<H: EnvironmentHost> Drop for Declarations<'_, H> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FunctionBinding {
-    pub this: Value,
+    this: Option<Value>,
     pub new_target: Option<ObjectId>,
     pub callee: Option<ObjectId>,
+}
+
+impl FunctionBinding {
+    /// Absent until a derived constructor binds the result of `super()`.
+    pub const fn receiver(self) -> Option<Value> {
+        self.this
+    }
 }
 
 /// External links for which the realm must check the target's kind.
@@ -1396,6 +1466,14 @@ impl Scope {
                 out.flag(false)
             }
             ScopeKind::Function(binding) => {
+                let Some(receiver) = binding.this else {
+                    let callee = binding.callee.ok_or(Fault::InvalidState)?;
+                    let target = binding.new_target.ok_or(Fault::InvalidState)?;
+                    out.u8(10)?;
+                    out.u32(parent)?;
+                    out.u32(callee.index())?;
+                    return out.u32(target.index());
+                };
                 if let Some(callee) = binding.callee {
                     out.u8(7)?;
                     out.u32(parent)?;
@@ -1405,7 +1483,7 @@ impl Scope {
                     out.u32(parent)?;
                     out.flag(true)?;
                 }
-                out.value(binding.this)?;
+                out.value(receiver)?;
                 out.flag(binding.new_target.is_some())?;
                 if let Some(target) = binding.new_target {
                     out.u32(target.index())?;
@@ -1446,7 +1524,7 @@ impl ScopeKind {
         let callee = match tag {
             0 if !input.flag()? => return Ok(Self::Lexical),
             0 => None,
-            7 | 8 => {
+            7 | 8 | 10 => {
                 let id = ObjectId::new(input.u32()?);
                 if !valid_value(Value::Object(id)) {
                     return Err(SnapshotError::Invalid);
@@ -1458,11 +1536,16 @@ impl ScopeKind {
             }
             _ => return Err(SnapshotError::Invalid),
         };
-        let this = input.value()?;
-        if !valid_value(this) {
-            return Err(SnapshotError::Invalid);
-        }
-        let new_target = if input.flag()? {
+        let this = if tag == 10 {
+            None
+        } else {
+            let value = input.value()?;
+            if !valid_value(value) {
+                return Err(SnapshotError::Invalid);
+            }
+            Some(value)
+        };
+        let new_target = if tag == 10 || input.flag()? {
             let target = ObjectId::new(input.u32()?);
             if !valid_value(Value::Object(target)) || !is_constructor(input, target)? {
                 return Err(SnapshotError::Invalid);

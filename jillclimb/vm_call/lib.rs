@@ -8,10 +8,11 @@ use core::pin::pin;
 use bigint_store::{BigIntHost, BigInts};
 use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
-use bytecode::{CallKind, FunctionId, Instruction, Register, UnaryOp};
+use bytecode::{CallKind, FunctionId, FunctionKind, Instruction, Register, UnaryOp};
 use call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
 use collection::{CollectionHost, Collections};
 use cursor::Cursor;
+use derived::{Derived, Fields};
 use environment::{EnvironmentHost, Environments};
 use extension::{ExtensionHost, HostResult};
 use frames::{Arguments, FrameHost, Stack};
@@ -76,6 +77,7 @@ pub enum Resume {
     },
     Forward(vm_forward::Resume),
     Prototype,
+    Fields(Fields),
     Operand(operand::Resume),
     Property(view_reference::Resume),
     Name {
@@ -155,9 +157,16 @@ impl AfterAsync {
     }
 }
 
+pub enum SuperCall {
+    Constructor(Register),
+    Invoke(Invocation, Input),
+    Bind(ObjectId),
+}
+
 pub enum Flow {
     Async(Async),
     Generator(Generator),
+    SuperCall(SuperCall),
     Run,
     Invoke(Invocation, Input),
     Dynamic(Dynamic),
@@ -168,6 +177,14 @@ pub enum Flow {
 }
 
 impl Flow {
+    const fn completion(destination: Option<Register>, result: BuiltinStep) -> Self {
+        match result {
+            BuiltinStep::Return(value) => Self::Complete(destination, Ok(value)),
+            BuiltinStep::Throw(value) => Self::Complete(None, Err(value)),
+            BuiltinStep::Error(kind) => Self::Error(kind),
+        }
+    }
+
     /// An identifier named eval is direct only when the resolved callee
     /// is the original intrinsic. Shadowed calls keep their normal receiver.
     pub fn call<H>(
@@ -401,8 +418,15 @@ where
                 return advance(host, stack, &step.map_resume(Resume::Forward));
             }
         };
-        if matches!(kind, ObjectKind::Function { .. }) {
-            let construction = if let Some(new) = target.new_target {
+        if let ObjectKind::Function {
+            program, function, ..
+        } = kind
+        {
+            let construction = if let Some(new) = target.new_target
+                && self.is_derived(CodeId(program), FunctionId(function))?
+            {
+                Some(Construction::Derived(new))
+            } else if let Some(new) = target.new_target {
                 let step = pin!(constructor_prototype::begin(
                     host,
                     stack.budget(),
@@ -428,6 +452,66 @@ where
             return pin!(self.guest(stack, target, args, construction)).await;
         }
         pin!(self.native(stack, kind, target, args)).await
+    }
+
+    // Keep the metadata lookup off the call dispatcher’s poll stack.
+    fn is_derived(&self, code: CodeId, function: FunctionId) -> Result<bool, Fault<H::Error>> {
+        let meta = self
+            .programs
+            .get(code)
+            .ok_or(Fault::InvalidState)?
+            .function(function)
+            .ok_or(Fault::InvalidState)?;
+        Ok(meta.kind == FunctionKind::DerivedClass)
+    }
+
+    pub async fn derived(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        op: SuperCall,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        let view = stack.top()?;
+        let Activation::Guest(cursor) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        let derived = Derived::resolve(
+            host,
+            view.budget,
+            self.heap,
+            self.environments,
+            self.programs,
+            cursor.current,
+        )?;
+        match op {
+            SuperCall::Constructor(dst) => Ok(Flow::Complete(
+                Some(dst),
+                Ok(derived.constructor(self.heap)?),
+            )),
+            SuperCall::Invoke(mut target, input) => {
+                target.new_target = Some(derived.new_target());
+                Ok(Flow::Invoke(target, input))
+            }
+            SuperCall::Bind(object) => {
+                let step = derived.bind(host, view.budget, self.heap, self.environments, object)?;
+                match step {
+                    CallStep::Complete(done) => Ok(Flow::completion(None, done)),
+                    CallStep::Call { .. } | CallStep::Forward { .. } => {
+                        pin!(suspend(host, stack, None, step.map_resume(Resume::Fields))).await
+                    }
+                }
+            }
+        }
+    }
+
+    fn resume_fields(
+        &self,
+        stack: &mut Stack<'_, H, Activation>,
+        fields: Fields,
+        result: Result<Value, Value>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let step = fields.resume(self.host, stack.budget(), self.heap, result)?;
+        advance(self.host, stack, &step.map_resume(Resume::Fields))
     }
 
     async fn guest(
@@ -775,6 +859,7 @@ where
             Resume::Method(next) => {
                 return pin!(self.resume_method(stack, next, result)).await;
             }
+            Resume::Fields(next) => return self.resume_fields(stack, next, result),
             Resume::Prototype => match result {
                 Err(reason) => output = Ok(CallStep::Complete(BuiltinStep::Throw(reason))),
                 Ok(value) => {
@@ -1119,11 +1204,7 @@ where
             let destination = native
                 .target
                 .map_or(native.destination, |target| target.destination);
-            return Ok(match done {
-                BuiltinStep::Return(value) => Flow::Complete(destination, Ok(value)),
-                BuiltinStep::Throw(value) => Flow::Complete(None, Err(value)),
-                BuiltinStep::Error(kind) => Flow::Error(kind),
-            });
+            return Ok(Flow::completion(destination, done));
         }
         CallStep::Call {
             callee,

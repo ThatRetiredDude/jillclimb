@@ -264,3 +264,233 @@ fn partial_private_instance() {
         caught && C.check(saved) && !('#x' in saved)",
     );
 }
+
+/// Both inheritance links and the constructor backlink are installed before
+/// methods and static fields run. Null heritage only removes the instance link.
+#[test]
+fn inheritance_links() {
+    expect(
+        "
+        class A {}
+        class B extends A {
+            static ok = Object.getPrototypeOf(this) === A &&
+                Object.getPrototypeOf(this.prototype) === A.prototype &&
+                this.prototype.constructor === this;
+        }
+        const N = class extends null { constructor() { return {} } };
+        let k = Symbol('sym'), holder = { [k]: class extends B { static first = this.name } };
+        let c = Object.getOwnPropertyDescriptor(B, 'prototype');
+        B.ok && !c.writable && !c.enumerable && !c.configurable &&
+        Object.getPrototypeOf(N) === Function.prototype &&
+        Object.getPrototypeOf(N.prototype) === null && N.name === 'N' &&
+        holder[k].first === '[sym]' && Object.getPrototypeOf(holder[k]) === B
+    ",
+    );
+}
+
+/// A constructor's prototype getter runs once before computed member names.
+/// A non-constructor is rejected without observing its prototype.
+#[test]
+fn heritage_lookup() {
+    expect(
+        "
+        let log='', proto={};
+        let Parent = (function(){}).bind(null);
+        Object.defineProperty(Parent, 'prototype', {
+            get(){ log+='p'; return proto }
+        });
+        class C extends (log+='h', Parent) {
+            [log+='k'](){}
+            static done=(log+='f');
+        }
+        let bad=()=>{}, error=false;
+        Object.defineProperty(bad, 'prototype', {get(){log+='!'}});
+        try { class D extends bad {[log+='!'](){}} }
+        catch(e) {error=e.name==='TypeError'}
+        error && C.done==='hpkf' && log==='hpkf' &&
+        Object.getPrototypeOf(C.prototype)===proto
+    ",
+    );
+    expect(
+        "
+        let hits=0, ok=0, token={};
+        function Parent(){}
+        Parent.prototype=42;
+        try { class D extends Parent { [++hits](){} } }
+        catch(e) { if (e.name==='TypeError') ok++ }
+        let getter=Parent.bind(null);
+        Object.defineProperty(getter,'prototype',{get(){throw token}});
+        try { class D extends getter { [++hits](){} } }
+        catch(e) { if (e===token) ok++ }
+        try { let C=class C extends C { [++hits](){} }; }
+        catch(e) { if (e.name==='ReferenceError') ok++ }
+        ok===3 && hits===0
+    ",
+    );
+}
+
+/// Heritage sees the outer private environment and the new class binding.
+/// Closures created there retain both even when the class shadows a private name.
+#[test]
+fn heritage_private_scope() {
+    expect(
+        "
+        class Outer {
+            #x=1;
+            make() {
+                let capture;
+                class Inner extends (capture=()=>[Inner, this.#x], Object) {
+                    static #x=2;
+                    static ok=capture()[0]===Inner && capture()[1]===1 && this.#x===2;
+                }
+                return Inner.ok;
+            }
+        }
+        (new Outer).make()
+    ",
+    );
+}
+
+/// Default forwarding and explicit super retain the original new.target.
+/// Derived fields run after base initialization and before super returns.
+#[test]
+fn derived_initialization() {
+    expect(
+        "
+        let order='';
+        class A {
+            x=(order+='a');
+            constructor(a,b){order+='b'; this.sum=a+b; this.target=new.target}
+            get v(){return this.sum}
+        }
+        class B extends A {
+            #x=(order+='d', super.v);
+            read(){return this.#x}
+        }
+        class C extends B {
+            constructor(v){order+='c'; let o=super(v,2); this.same=o===this; order+='f'}
+            seen=(order+='e', this.read());
+        }
+        let c=new C(40);
+        order==='cabdef' && c.target===C && c.same && c.seen===42 &&
+        Object.getPrototypeOf(c)===C.prototype
+    ",
+    );
+}
+
+/// A derived constructor can return an object before binding this.
+/// Missing super and primitive returns have distinct completion errors.
+#[test]
+fn derived_return() {
+    expect(
+        "
+        let hits=0, value={}, errors=0;
+        class A extends null {
+            x=++hits;
+            constructor(v) {return v}
+        }
+        try {new A} catch(e) {if(e.name==='ReferenceError') errors++}
+        try {new A(1)} catch(e) {if(e.name==='TypeError') errors++}
+        try {new (class extends null {})} catch(e) {if(e.name==='TypeError') errors++}
+        new A(value)===value && hits===0 && errors===3
+    ",
+    );
+}
+
+/// A failed initializer leaves the derived receiver bound. Repeating super
+/// still constructs the base, then fails before initializing more fields.
+#[test]
+fn derived_abrupt_field() {
+    expect(
+        "
+        let calls=0, log='', seen, error;
+        class A { constructor(){calls++} }
+        class C extends A {
+            x=(log+='x');
+            y=(()=>{log+='y'; throw 23})();
+            z=(log+='z');
+            constructor() {
+                try {super()} catch(e) {if(e===23) seen=this}
+                try {super()} catch(e) {error=e.name}
+            }
+        }
+        let c=new C;
+        seen===c && calls===2 && error==='ReferenceError' && log==='xy' &&
+          c.x==='x' && !('y' in c) && !('z' in c)
+    ",
+    );
+}
+
+/// Deep derived field initialization uses guest frames. Its frame limit
+/// also terminates an evaluation protected by a guest catch block.
+#[test]
+fn nested_derived_instances() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = "
+                class A {constructor(n){this.n=n}}
+                class B extends A {next=this.n>0 ? new B(this.n-1) : null}
+                let i=127;
+                try {
+                    let item=new B(i);
+                    while (item!==null) {
+                        if(item.n!==i) throw i;
+                        i--;
+                        item=item.next;
+                    }
+                } catch(e) {i=0}
+                i===-1";
+            let program = run(compile(
+                &Local,
+                source,
+                CompileOptions::default(),
+                &Policy::default(),
+            ))
+            .unwrap();
+            for mut policy in [Policy::default(), Policy::permissive()] {
+                let realm = Realm::new(&Local, &policy);
+                assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+                policy.set(Resource::Frames, Limit::Finite(16));
+                let limited = Realm::new(&Local, &policy);
+                assert!(matches!(
+                    run(limited.execute(&program)),
+                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+                ));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A derived constructor defers reading new.target.prototype until its base
+/// is invoked, and an explicit object return can omit that access entirely.
+#[test]
+fn derived_construction_defers_prototype_lookup() {
+    expect(
+        "
+        let log = '', p = {};
+        class Parent {
+            constructor() { log += 'b'; this.target = new.target }
+        }
+        class Child extends Parent {
+            x = (log += 'f', 3);
+            constructor() { log += 'd'; super(); log += 'e' }
+        }
+        let target = Parent.bind(null);
+        Reflect.defineProperty(target, 'prototype', {
+            get() {
+                if (this !== target) throw 1;
+                log += 'p';
+                return p;
+            }
+        });
+        let child = Reflect.construct(Child, [], target);
+        class Replacement extends Parent { constructor(){ return p } }
+        Reflect.construct(Replacement, [], target) === p &&
+            child.target === target && child.x === 3 &&
+            Object.getPrototypeOf(child) === p && log === 'dpbfe'
+    ",
+    );
+}

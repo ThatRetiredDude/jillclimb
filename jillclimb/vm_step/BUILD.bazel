@@ -23,6 +23,7 @@ interpreter_library(
         "//jillclimb/operand",
         "//jillclimb/operators",
         "//jillclimb/policy",
+        "//jillclimb/programs",
         "//jillclimb/regexp/regexp_literal",
         "//jillclimb/template",
         "//jillclimb/value",

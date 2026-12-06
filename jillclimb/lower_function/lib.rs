@@ -18,25 +18,30 @@ pub struct Step(Operation);
 
 #[derive(Clone, Copy)]
 enum Operation {
-    Begin(Body, u32),
+    Begin(Body),
     EnterBody(Id, bool),
     End(Body, Target, u32),
     Parameter(Parameter, u32),
     MapArguments(ConstantId),
 }
 
+/// Instance elements run at entry for a base class and at this binding
+/// after a successful super call for a derived class.
+#[derive(Clone, Copy)]
+pub enum Constructor {
+    Base(u32),
+    Derived(u32),
+}
+
 #[derive(Clone, Copy)]
 struct Body {
     parameters: Id,
     name: Option<ConstantId>,
+    constructor: Option<Constructor>,
 }
 
 impl Body {
-    fn defer<H, F>(
-        self,
-        pass: &mut Pass<'_, H, F>,
-        field_count: u32,
-    ) -> Result<FunctionId, Fault<H::Error>>
+    fn defer<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<FunctionId, Fault<H::Error>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<Step>,
@@ -44,15 +49,10 @@ impl Body {
         if pass.node(self.parameters)?.kind != Kind::Parameters {
             return Err(Fault::InvalidState);
         }
-        pass.defer(Register(0), Step(Operation::Begin(self, field_count)))
+        pass.defer(Register(0), Step(Operation::Begin(self)))
     }
 
-    fn begin<H, F>(
-        self,
-        pass: &mut Pass<'_, H, F>,
-        dst: Register,
-        field_count: u32,
-    ) -> Result<(), Fault<H::Error>>
+    fn begin<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<H::Error>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<Step>,
@@ -81,10 +81,17 @@ impl Body {
             next = node.next;
         }
         pass.push(dst, Step(Operation::End(self, pass.current(), length)))?;
-        // Base constructors initialize instance elements before parameters.
-        for index in 0..field_count {
-            pass.charge(1)?;
-            pass.emit(Instruction::RunField { index })?;
+        match self.constructor {
+            Some(Constructor::Base(fields)) => {
+                for index in 0..fields {
+                    pass.charge(1)?;
+                    pass.emit(Instruction::RunField { index })?;
+                }
+            }
+            Some(Constructor::Derived(fields)) => {
+                pass.emit(Instruction::DerivedStart { fields })?;
+            }
+            None => {}
         }
         if has_expressions && !function.strict {
             // A sloppy direct eval in a parameter expression creates vars
@@ -188,7 +195,10 @@ impl Body {
                 {
                     return Err(Fault::InvalidState);
                 }
-                kind = FunctionKind::Class;
+                kind = match self.constructor.ok_or(Fault::InvalidState)? {
+                    Constructor::Base(_) => FunctionKind::Class,
+                    Constructor::Derived(_) => FunctionKind::DerivedClass,
+                };
                 source = class.span;
             }
         }
@@ -353,12 +363,12 @@ where
     defer(pass, parameters, name)
 }
 
-/// Reserve an explicit base constructor with its ordered instance fields.
+/// Reserve an explicit constructor and record its instance element count.
 pub fn constructor<H, F>(
     pass: &mut Pass<'_, H, F>,
     id: Id,
     name: Option<ConstantId>,
-    field_count: u32,
+    constructor: Constructor,
 ) -> Result<FunctionId, Fault<H::Error>>
 where
     H: CodeHost,
@@ -366,7 +376,12 @@ where
 {
     let node = pass.take(id)?;
     let parameters = node.first_child.ok_or(Fault::InvalidState)?;
-    Body { parameters, name }.defer(pass, field_count)
+    Body {
+        parameters,
+        name,
+        constructor: Some(constructor),
+    }
+    .defer(pass)
 }
 
 pub fn resume<H, F>(
@@ -379,7 +394,7 @@ where
     F: Slot<Task> + Slot<Step>,
 {
     match step.0 {
-        Operation::Begin(body, fields) => body.begin(pass, dst, fields),
+        Operation::Begin(body) => body.begin(pass, dst),
         Operation::EnterBody(id, parameter_expressions) => {
             pass.emit(Instruction::EnterBody {
                 parameter_expressions,
@@ -471,7 +486,12 @@ where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
 {
-    Body { parameters, name }.defer(pass, 0)
+    Body {
+        parameters,
+        name,
+        constructor: None,
+    }
+    .defer(pass)
 }
 
 fn initialize_arguments<H, F>(

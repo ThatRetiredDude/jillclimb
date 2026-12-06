@@ -110,9 +110,14 @@ impl Verifier<'_> {
         let Some(kind) = self.kind else {
             return self.goal == Goal::Eval;
         };
-        kind.is_method()
-            || kind.is_arrow()
-            || matches!(kind, FunctionKind::Class | FunctionKind::Initializer)
+        kind.is_method() || kind.is_arrow() || kind.is_class() || kind == FunctionKind::Initializer
+    }
+
+    fn super_constructor(&self) -> bool {
+        let Some(kind) = self.kind else {
+            return self.goal == Goal::Eval;
+        };
+        kind.is_arrow() || kind == FunctionKind::DerivedClass
     }
 
     fn template<H>(
@@ -150,6 +155,13 @@ impl Verifier<'_> {
     }
 
     fn advance_prologue(&mut self, instruction: Instruction, index: u32) -> bool {
+        if index == self.region.start && self.kind == Some(FunctionKind::DerivedClass) {
+            return matches!(instruction, Instruction::DerivedStart { fields }
+                if fields <= self.image.layout.instructions);
+        }
+        if matches!(instruction, Instruction::DerivedStart { .. }) {
+            return false;
+        }
         // A base constructor initializes its fields before its parameters.
         // Keep the declaration prologue open only across this ordered prefix.
         if let Instruction::RunField { index: field } = instruction {
@@ -220,7 +232,10 @@ impl Verifier<'_> {
         {
             return false;
         }
-        if (self.strict && sloppy_only(instruction)) || !self.advance_prologue(instruction, index) {
+        if (self.strict && sloppy_only(instruction))
+            || !self.advance_prologue(instruction, index)
+            || !self.phases.bind(instruction)
+        {
             return false;
         }
         let mut register = |id: Register| frame.register(id);
@@ -236,8 +251,11 @@ impl Verifier<'_> {
                 list,
                 kind,
             } => {
+                if kind == CallKind::Super && !self.super_constructor() {
+                    return false;
+                }
                 let receiver = match kind {
-                    CallKind::Construct => 0,
+                    CallKind::Construct | CallKind::Super => 0,
                     CallKind::Call | CallKind::Eval | CallKind::StrictEval => 1,
                     _ => return false,
                 };
@@ -298,6 +316,7 @@ impl Verifier<'_> {
                 suppressed: right,
             } => register(dst) && register(left) && register(right),
             Instruction::RequireCallable { src }
+            | Instruction::BindThis { src }
             | Instruction::RequireObject { src }
             | Instruction::Throw { src } => register(src),
             Instruction::Return { src } => register(src) && !self.in_generator_prelude(),
@@ -307,7 +326,23 @@ impl Verifier<'_> {
             | Instruction::IteratorKey { dst }
             | Instruction::This { dst } => register(dst),
             Instruction::Closure { dst, function } => {
-                register(dst) && function.0 < self.image.sections.functions
+                register(dst)
+                    && self
+                        .function(function)
+                        .is_some_and(|body| body.kind != FunctionKind::DerivedClass)
+            }
+            Instruction::PrepareHeritage { dst, parent } => register(dst) && register(parent),
+            Instruction::DerivedClosure {
+                dst,
+                function,
+                heritage,
+                named,
+            } => {
+                register(dst)
+                    && frame.window(heritage, if named { 2 } else { 1 })
+                    && self.function(function).is_some_and(|body| {
+                        body.kind == FunctionKind::DerivedClass && (!named || body.name.is_none())
+                    })
             }
             Instruction::DefineMethod {
                 object,
@@ -327,7 +362,10 @@ impl Verifier<'_> {
                     && self.function(function).is_some_and(|body| {
                         body.name.is_none()
                             && !body.kind.is_method()
-                            && body.kind != FunctionKind::Initializer
+                            && !matches!(
+                                body.kind,
+                                FunctionKind::Initializer | FunctionKind::DerivedClass
+                            )
                     })
             }
             Instruction::EnterBody { .. } => {
@@ -390,6 +428,19 @@ impl Verifier<'_> {
                 ..
             } => self.super_property() && register(dst) && frame.window(reference, 2),
             Instruction::DeleteSuper => self.super_property(),
+            Instruction::SuperConstructor { dst } => self.super_constructor() && register(dst),
+            Instruction::ConstructSuper { dst, callee, count } => {
+                self.super_constructor() && register(dst) && frame.window(callee, count)
+            }
+            Instruction::ForwardSuper { dst, callee } => {
+                self.kind == Some(FunctionKind::DerivedClass)
+                    && index.checked_sub(self.region.start) == Some(2)
+                    && index.checked_sub(1).and_then(|i| self.instruction(i))
+                        == Some(Instruction::SuperConstructor { dst: callee })
+                    && register(dst)
+                    && register(callee)
+                    && self.phases.enter(index)
+            }
             Instruction::GetProperty { dst, object, key }
             | Instruction::DeleteProperty {
                 dst, object, key, ..
@@ -438,6 +489,7 @@ impl Verifier<'_> {
             | Instruction::TypeofName { dst, name } => self.name(name) && register(dst),
             // The VM must also enforce the current frame's dynamic scope boundary.
             Instruction::RunField { .. }
+            | Instruction::DerivedStart { .. }
             | Instruction::EnterScope
             | Instruction::LeaveScope
             | Instruction::CloneScope => true,
@@ -472,25 +524,54 @@ impl Verifier<'_> {
         if !self.phases.branch(target) {
             return false;
         }
-        // Declarations run together on entry and must not be replayed individually.
+        // Prologues and a super call's binding step cannot be entered independently.
         !matches!(
             self.instruction(target.0),
-            None | Some(Instruction::Declare { .. } | Instruction::RunField { .. })
+            None | Some(
+                Instruction::Declare { .. }
+                    | Instruction::RunField { .. }
+                    | Instruction::DerivedStart { .. }
+                    | Instruction::BindThis { .. }
+                    | Instruction::ForwardSuper { .. }
+            )
         )
     }
 }
 
-/// `EnterBody` and `GeneratorStart` may each run only once, in order. Before a
-/// marker, a forward edge may reach it but may not skip it. After a marker,
-/// no edge may replay it or any earlier instruction.
+/// A forward edge may reach a phase marker but cannot skip it. After the
+/// marker, no edge may replay it or any earlier instruction. This protects
+/// parameter setup, generator entry and implicit argument forwarding.
 #[derive(Default)]
 struct Phases {
     marker: Option<u32>,
+    binding: Option<Register>,
     furthest: u32,
     resumable: bool,
 }
 
 impl Phases {
+    /// Only a successful super call can produce the object being bound.
+    /// Its successor must bind that exact register, with no alternate entry.
+    fn bind(&mut self, instruction: Instruction) -> bool {
+        if let Instruction::BindThis { src } = instruction {
+            return self.binding.take() == Some(src);
+        }
+        if self.binding.is_some() {
+            return false;
+        }
+        if let Instruction::ConstructSuper { dst, .. }
+        | Instruction::ForwardSuper { dst, .. }
+        | Instruction::CallList {
+            dst,
+            kind: CallKind::Super,
+            ..
+        } = instruction
+        {
+            self.binding = Some(dst);
+        }
+        true
+    }
+
     const fn enter(&mut self, index: u32) -> bool {
         if self.furthest > index {
             return false;
@@ -613,7 +694,7 @@ where
         budget.check(host)?;
         let function = Function::decode(slot).ok_or(Fault::InvalidState)?;
         if !valid_span(function, source)
-            || (function.kind == FunctionKind::Class && !function.strict)
+            || (function.kind.is_class() && !function.strict)
             || (function.kind == FunctionKind::Initializer
                 && (!function.strict || function.length != 0 || function.name.is_some()))
             || function.registers == 0

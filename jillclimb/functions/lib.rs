@@ -5,7 +5,7 @@
 use core::pin::pin;
 
 use bytecode::{Function, FunctionId, FunctionKind, Register};
-use cursor::Cursor;
+use cursor::{Cursor, Receiver};
 use environment::{EnvironmentHost, EnvironmentId, Environments};
 use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
@@ -86,16 +86,41 @@ impl Closure {
     where
         H: HeapHost,
     {
+        self.create_with_heritage(host, budget, batch, meta, name, None)
+    }
+
+    /// Set both inheritance links while the constructor and its prototype
+    /// are still unpublished. Only a derived constructor has heritage.
+    pub fn create_with_heritage<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        batch: &mut Batch<'_, H>,
+        meta: Function,
+        name: Option<StringId>,
+        heritage: Option<Heritage>,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if (meta.kind == FunctionKind::DerivedClass) != heritage.is_some() {
+            return Err(Fault::InvalidState);
+        }
         let prototypes = Prototypes::for_kind(meta.kind)?;
-        let (parent, root) = match prototypes {
-            Prototypes::Plain(parent) => (parent, None),
-            Prototypes::Constructor => (
-                Intrinsic::FunctionPrototype,
-                Some(Intrinsic::ObjectPrototype),
-            ),
-            Prototypes::Generator(parent, root) => (parent, Some(root)),
+        let (parent, root) = match heritage {
+            Some(Heritage::Null) => (batch.intrinsic(Intrinsic::FunctionPrototype)?, None),
+            Some(Heritage::Constructor { parent, prototype }) => (parent, prototype),
+            None => match prototypes {
+                Prototypes::Plain(parent) => (batch.intrinsic(parent)?, None),
+                Prototypes::Constructor => (
+                    batch.intrinsic(Intrinsic::FunctionPrototype)?,
+                    Some(batch.intrinsic(Intrinsic::ObjectPrototype)?),
+                ),
+                Prototypes::Generator(parent, root) => {
+                    (batch.intrinsic(parent)?, Some(batch.intrinsic(root)?))
+                }
+            },
         };
-        let parent = batch.intrinsic(parent)?;
         let object = batch.create_object(host, budget, self.kind(None), Some(parent))?;
         let name = if let Some(id) = name {
             id
@@ -116,9 +141,8 @@ impl Closure {
             };
             define(host, budget, batch, object, key, descriptor)?;
         }
-        if let Some(root) = root {
-            let root = batch.intrinsic(root)?;
-            let prototype = batch.create_object(host, budget, ObjectKind::Ordinary, Some(root))?;
+        if !matches!(prototypes, Prototypes::Plain(_)) {
+            let prototype = batch.create_object(host, budget, ObjectKind::Ordinary, root)?;
             if prototypes == Prototypes::Constructor {
                 let backlink = Descriptor {
                     enumerable: false,
@@ -131,11 +155,11 @@ impl Closure {
                 configurable: false,
                 kind: Kind::Data {
                     value: Value::Object(prototype),
-                    writable: meta.kind != FunctionKind::Class,
+                    writable: !meta.kind.is_class(),
                 },
             };
             define(host, budget, batch, object, "prototype", descriptor)?;
-            if meta.kind == FunctionKind::Class {
+            if meta.kind.is_class() {
                 batch.set_home(object, prototype)?;
             }
         }
@@ -164,47 +188,50 @@ impl Closure {
         if kind != self.kind(home) {
             return Err(Fault::InvalidState);
         }
-        let constructor = Prototypes::for_kind(meta.kind)? == Prototypes::Constructor;
-        if (call.new_target.is_some() && !constructor)
-            || (call.new_target.is_none() && meta.kind == FunctionKind::Class)
+        if (call.new_target.is_some() && !meta.kind.is_constructor())
+            || (call.new_target.is_none() && meta.kind.is_class())
         {
             return Ok(None);
         }
+        if matches!(call.new_target, Some(Construction::Derived(_)))
+            != (meta.kind == FunctionKind::DerivedClass)
+        {
+            return Err(Fault::InvalidState);
+        }
         pin!(scopes.reserve(host, budget, 1)).await?;
         let mut construct = None;
-        let base = if meta.kind.is_arrow() {
-            // Lexical this and new.target resolve through the captured scope.
-            scopes.nest_checked(host, budget, self.environment)?
-        } else {
-            let (receiver, new_target) = match call.new_target {
-                Some(Construction::Base { target, prototype }) => {
-                    pin!(heap.reserve(host, budget, 1, 0)).await?;
-                    let instance =
-                        heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
-                    construct = Some(instance);
-                    (Value::Object(instance), Some(target))
-                }
-                None => {
-                    let value = if meta.strict {
-                        call.receiver
-                    } else if let Some(object) =
-                        pin!(to_object(host, budget, heap, call.receiver)).await?
-                    {
-                        Value::Object(object)
-                    } else {
-                        Value::Object(heap.intrinsic(Intrinsic::Global)?)
-                    };
-                    (value, None)
-                }
-            };
-            scopes.nest_callee(
-                host,
-                budget,
-                self.environment,
-                call.callee,
-                receiver,
-                new_target,
-            )?
+        let base = match call.new_target {
+            Some(Construction::Derived(target)) => {
+                construct = Some(Receiver::Derived);
+                scopes.nest_derived(host, budget, self.environment, call.callee, target)?
+            }
+            Some(Construction::Base { target, prototype }) => {
+                pin!(heap.reserve(host, budget, 1, 0)).await?;
+                let instance =
+                    heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
+                construct = Some(Receiver::Base(instance));
+                scopes.nest_callee(
+                    host,
+                    budget,
+                    self.environment,
+                    call.callee,
+                    Value::Object(instance),
+                    Some(target),
+                )?
+            }
+            None if meta.kind.is_arrow() => scopes.nest_checked(host, budget, self.environment)?,
+            None => {
+                let receiver = if meta.strict {
+                    call.receiver
+                } else if let Some(object) =
+                    pin!(to_object(host, budget, heap, call.receiver)).await?
+                {
+                    Value::Object(object)
+                } else {
+                    Value::Object(heap.intrinsic(Intrinsic::Global)?)
+                };
+                scopes.nest_callee(host, budget, self.environment, call.callee, receiver, None)?
+            }
         };
         Ok(Some(Cursor {
             pc: meta.entry,
@@ -238,6 +265,19 @@ pub enum Construction {
     Base {
         target: ObjectId,
         prototype: ObjectId,
+    },
+    /// Inherit new.target without reading its prototype or creating an instance.
+    Derived(ObjectId),
+}
+
+/// The constructor and prototype selected by a class heritage expression.
+/// A null heritage preserves the realm's intrinsic function parent.
+#[derive(Clone, Copy)]
+pub enum Heritage {
+    Null,
+    Constructor {
+        parent: ObjectId,
+        prototype: Option<ObjectId>,
     },
 }
 

@@ -6,19 +6,21 @@ use core::convert::Infallible;
 use core::pin::pin;
 
 use bytecode::{Function, FunctionId, FunctionKind, Instruction, Program, Register, Target};
-use call::{Arguments, ErrorKind, Source};
-use cursor::Cursor;
+use call::{ErrorKind, Source};
+use cursor::{Cursor, Receiver};
+use derived::Fields;
 use environment::EnvironmentHost;
-use functions::{Closure, Invocation};
+use functions::{Closure, Heritage};
 use heap::{ClassField, Heap, HeapHost, ObjectKind};
 use lexical::Bindings;
-use method::Definition;
+use method::{Definition, FunctionName};
 use policy::{Budget, Fault};
-use value::{ObjectId, PropertyKey, Value};
+use programs::{ProgramHost, Programs};
+use value::{ObjectId, PropertyKey, StringId, Value};
 use vm_flow::{Input, Step};
 
 pub enum FunctionAction {
-    Closure(Register, FunctionId, Option<PropertyKey>),
+    Closure(Register, FunctionId, Option<PropertyKey>, Option<Heritage>),
     Method(FunctionId, Definition),
     Field(FunctionId, ObjectId, PropertyKey),
     RunField(u32),
@@ -33,28 +35,38 @@ impl FunctionAction {
         program: &Program<B>,
         context: &Cursor,
         args: &[Value],
+        programs: &Programs<H>,
     ) -> Result<Step<Infallible>, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost,
+        H: HeapHost + EnvironmentHost + ProgramHost,
         B: AsRef<[u8]>,
     {
         let host = bindings.host;
         let heap = &mut *bindings.heap;
         let budget = &mut *bindings.budget;
         Ok(match self {
-            Self::Closure(dst, function, key) => {
+            Self::Closure(dst, function, key, heritage) => {
+                // Verify the parent again. An imported instruction need not
+                // have obtained its operands through PrepareHeritage.
+                if let Some(Heritage::Constructor { parent, .. }) = heritage
+                    && !vm_forward::is_constructor(host, budget, heap, programs, parent)?
+                {
+                    return Ok(Step::Error(ErrorKind::Type));
+                }
                 let meta = program.function(function).ok_or(Fault::InvalidState)?;
                 let closure = capture(context, function)?;
-                let id = if let Some(key) = key {
-                    pin!(method::create_named(host, budget, heap, closure, meta, key)).await?
+                let name = if let Some(key) = key {
+                    FunctionName::Inferred(key)
+                } else if let Some(id) = meta.name {
+                    let text = pin!(lexical::intern_name(host, budget, heap, program, id)).await?;
+                    FunctionName::Fixed(Some(text))
                 } else {
-                    let name = if let Some(id) = meta.name {
-                        Some(pin!(lexical::intern_name(host, budget, heap, program, id)).await?)
-                    } else {
-                        None
-                    };
-                    pin!(closure.create(host, budget, heap, meta, name)).await?
+                    FunctionName::Fixed(None)
                 };
+                let id = pin!(method::create_function(
+                    host, budget, heap, closure, meta, name, heritage
+                ))
+                .await?;
                 Step::Write(dst, Value::Object(id))
             }
             Self::Method(function, definition) => {
@@ -157,6 +169,24 @@ impl Field {
     }
 }
 
+/// Check constructability before observable lookup of the prototype.
+/// The caller performs an ordinary property read, including guest getters.
+pub fn prototype_key<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    programs: &Programs<H>,
+    parent: ObjectId,
+) -> Result<Option<StringId>, Fault<H::Error>>
+where
+    H: HeapHost + ProgramHost,
+{
+    if !vm_forward::is_constructor(host, budget, heap, programs, parent)? {
+        return Ok(None);
+    }
+    heap.find(host, budget, &b"prototype".map(u16::from))
+}
+
 /// Invoke the retained initializer as a guest activation on the new
 /// receiver. It runs before parameter bindings and receives the saved key.
 fn run_field<H>(
@@ -170,22 +200,11 @@ where
     H: HeapHost,
 {
     let class = context.callee.ok_or(Fault::InvalidState)?;
-    let object = context.construct.ok_or(Fault::InvalidState)?;
-    let field = heap.class_field(host, budget, class, index)?;
-    let key = match field.key {
-        PropertyKey::String(id) => Value::String(id),
-        PropertyKey::Symbol(id) => Value::Symbol(id),
+    let Some(Receiver::Base(object)) = context.construct else {
+        return Err(Fault::InvalidState);
     };
-    let target = Invocation {
-        callee: field.initializer,
-        receiver: Value::Object(object),
-        new_target: None,
-        destination: None,
-    };
-    Ok(Step::Call(
-        target,
-        Input::Native(Source::Values(Arguments::One(key))),
-    ))
+    let (target, args) = Fields::at(host, budget, heap, class, object, index)?;
+    Ok(Step::Call(target, Input::Native(Source::Values(args))))
 }
 
 fn capture<E>(context: &Cursor, function: FunctionId) -> Result<Closure, Fault<E>> {
@@ -219,9 +238,7 @@ where
     B: AsRef<[u8]>,
 {
     let meta = program.function(initializer)?;
-    if meta.kind != FunctionKind::Initializer
-        || program.function(class)?.kind != FunctionKind::Class
-    {
+    if meta.kind != FunctionKind::Initializer || !program.function(class)?.kind.is_class() {
         return None;
     }
     Some(meta)
@@ -234,6 +251,9 @@ where
     let Some(region) = program.bounds(Some(class)) else {
         return false;
     };
+    if let Some(Instruction::DerivedStart { fields }) = program.instruction(region.start) {
+        return index < fields;
+    }
     let Some(at) = region.start.0.checked_add(index) else {
         return false;
     };

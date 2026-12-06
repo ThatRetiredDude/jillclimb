@@ -192,7 +192,7 @@ fn restore_capture_and_alias() {
     assert_eq!(env.get(cell).unwrap(), None);
     let bound = copy.this(&host, &mut restored, child).unwrap().unwrap();
     assert_eq!(bound.new_target, Some(target));
-    assert!(bound.this.same_value(Value::Number(-0.0)));
+    assert!(bound.receiver().unwrap().same_value(Value::Number(-0.0)));
 }
 
 /// Malformed binding owners and targets fail before publication. Refusal,
@@ -604,22 +604,129 @@ fn function_scope() {
         )
         .unwrap();
     assert_eq!(env.this(&host, &mut budget, GLOBAL), Ok(None));
-    assert_eq!(
-        env.this(&host, &mut budget, arrow),
-        Ok(Some(environment::FunctionBinding {
-            this: Value::Undefined,
-            callee: Some(ObjectId::new(42)),
-            new_target: target
-        }))
-    );
-    assert_eq!(
-        env.this(&host, &mut budget, nested),
-        Ok(Some(environment::FunctionBinding {
-            this: Value::Null,
-            callee: Some(ObjectId::new(17)),
-            new_target: None
-        }))
-    );
+    let inherited = env.this(&host, &mut budget, arrow).unwrap().unwrap();
+    assert_eq!(inherited.receiver(), Some(Value::Undefined));
+    assert_eq!(inherited.callee, Some(ObjectId::new(42)));
+    assert_eq!(inherited.new_target, target);
+    let bound = env.this(&host, &mut budget, nested).unwrap().unwrap();
+    assert_eq!(bound.receiver(), Some(Value::Null));
+    assert_eq!(bound.callee, Some(ObjectId::new(17)));
+    assert_eq!(bound.new_target, None);
+}
+
+/// Arrows observe the same receiver before and after `super()`. Binding
+/// stops at an intervening ordinary function, even if its callee matches.
+#[test]
+fn derived_receiver() {
+    let callee = ObjectId::new(23);
+    let target = ObjectId::new(12);
+    let object = ObjectId::new(15);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 4)).unwrap();
+        let base = env
+            .nest_derived(&host, &mut budget, GLOBAL, callee, target)
+            .unwrap();
+        let arrow = env.nest_checked(&host, &mut budget, base).unwrap();
+        let ordinary = env
+            .nest_callee(&host, &mut budget, arrow, callee, Value::Undefined, None)
+            .unwrap();
+        let before = env.this(&host, &mut budget, arrow).unwrap().unwrap();
+        assert_eq!(before.receiver(), None);
+        assert_eq!(before.new_target, Some(target));
+        assert_eq!(before.callee, Some(callee));
+        for (scope, expected) in [(arrow, target), (ordinary, callee), (GLOBAL, callee)] {
+            assert_eq!(
+                env.bind_receiver(&host, &mut budget, scope, expected, object),
+                Err(Fault::InvalidState)
+            );
+        }
+        host.views.set(Some(1));
+        let mut cancelled = Budget::new(&policy);
+        assert_eq!(
+            env.bind_receiver(&host, &mut cancelled, arrow, callee, object),
+            Err(Fault::Cancelled)
+        );
+        host.views.set(None);
+        assert_eq!(cancelled.check(&host), Err(Fault::Cancelled));
+        assert_eq!(env.this(&host, &mut budget, arrow), Ok(Some(before)));
+        assert_eq!(
+            env.bind_receiver(&host, &mut budget, arrow, callee, object),
+            Ok(true)
+        );
+        assert_eq!(
+            env.bind_receiver(&host, &mut budget, base, callee, target),
+            Ok(false)
+        );
+        let after = env.this(&host, &mut budget, arrow).unwrap().unwrap();
+        assert_eq!(after.receiver(), Some(Value::Object(object)));
+        assert_eq!(after.new_target, Some(target));
+    }
+}
+
+/// An unbound constructor cannot bypass either the matching callee
+/// or constructor check. A successful restore can bind independently.
+#[test]
+fn restore_unbound_receiver() {
+    let callee = ObjectId::new(21);
+    let target = ObjectId::new(12);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 2)).unwrap();
+        let base = env
+            .nest_derived(&host, &mut budget, GLOBAL, callee, target)
+            .unwrap();
+        let child = env.nest_checked(&host, &mut budget, base).unwrap();
+        let mut data = Tape::default();
+        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        for bad in [Some(callee), Some(target), None] {
+            let mut tape = data.clone();
+            let (mut input, mut staged) =
+                Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+            let result = done(Environments::read_mapped_snapshot(
+                &host,
+                &mut staged,
+                &mut input,
+                |_| true,
+                |_, id| Ok(id == target && Some(id) != bad),
+                |_| false,
+                |parent, id, binding| {
+                    parent == GLOBAL
+                        && id == callee
+                        && Some(id) != bad
+                        && binding.receiver().is_none()
+                },
+            ));
+            if bad.is_some() {
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
+                assert_eq!(staged.used(Resource::MemoryBytes), 0);
+                continue;
+            }
+            let mut copy = result.unwrap();
+            input.finish().unwrap();
+            assert_eq!(
+                copy.this(&host, &mut staged, child).unwrap(),
+                env.this(&host, &mut budget, child).unwrap()
+            );
+            assert_eq!(
+                copy.bind_receiver(&host, &mut staged, child, callee, target),
+                Ok(true)
+            );
+            assert_eq!(
+                env.this(&host, &mut budget, base)
+                    .unwrap()
+                    .unwrap()
+                    .receiver(),
+                None
+            );
+        }
+    }
 }
 
 /// An index can still be in range when a host changes the view length.
@@ -1231,7 +1338,7 @@ fn reject_impossible_module_scope() {
             input.finish().unwrap();
             let receiver = restored.this(&host, &mut staged, module).unwrap().unwrap();
             assert_eq!(receiver.callee, None);
-            assert_eq!(receiver.this, Value::Undefined);
+            assert_eq!(receiver.receiver(), Some(Value::Undefined));
         }
     }
 }

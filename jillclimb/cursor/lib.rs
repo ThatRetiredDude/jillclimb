@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use bytecode::{FunctionId, Register, Target};
+use call::ErrorKind;
 use environment::{EnvironmentHost, EnvironmentId, Environments};
 use jobs::Callbacks;
 use policy::{Budget, Fault, Resource};
@@ -25,8 +26,8 @@ pub struct Cursor {
     pub code: Option<CodeId>,
     pub function: Option<FunctionId>,
     pub callee: Option<ObjectId>,
-    /// Initial receiver supplied to a base constructor.
-    pub construct: Option<ObjectId>,
+    /// Only a construction frame applies constructor return rules.
+    pub construct: Option<Receiver>,
     /// Generator instance that owns this activation after its initial suspension.
     pub generator: Option<ObjectId>,
     /// Resolving functions for the result of an async function call.
@@ -53,15 +54,44 @@ impl Cursor {
         }
     }
 
-    /// A base constructor returning a primitive yields its initial receiver.
-    /// Guest exceptions and terminal faults must bypass this operation.
-    pub const fn returned(&self, value: Value) -> Value {
-        if let Some(object) = self.construct
-            && !matches!(value, Value::Object(_))
-        {
-            return Value::Object(object);
+    /// Complete an ordinary return, including [[Construct]] after its body.
+    /// The caller must pop this frame before raising a constructor error.
+    pub fn returned<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        scopes: &Environments<H>,
+        value: Value,
+    ) -> Result<Result<Value, ErrorKind>, Fault<H::Error>>
+    where
+        H: EnvironmentHost,
+    {
+        let Some(receiver) = self.construct else {
+            return Ok(Ok(value));
+        };
+        if matches!(value, Value::Object(_)) {
+            return Ok(Ok(value));
         }
-        value
+        if let Receiver::Base(object) = receiver {
+            return Ok(Ok(Value::Object(object)));
+        }
+        if value != Value::Undefined {
+            return Ok(Err(ErrorKind::Type));
+        }
+        let binding = scopes
+            .this(host, budget, self.base)?
+            .ok_or(Fault::InvalidState)?;
+        if binding.callee != self.callee || binding.new_target.is_none() {
+            return Err(Fault::InvalidState);
+        }
+        if let Some(value) = binding.receiver() {
+            if !matches!(value, Value::Object(_)) {
+                return Err(Fault::InvalidState);
+            }
+            Ok(Ok(value))
+        } else {
+            Ok(Err(ErrorKind::Reference))
+        }
     }
 
     pub fn advance<E>(&mut self) -> Result<(), Fault<E>> {
@@ -185,4 +215,12 @@ impl Cursor {
 pub struct AsyncBody {
     pub promise: Option<ObjectId>,
     pub callbacks: Callbacks,
+}
+
+/// A derived constructor's receiver lives in its function binding so
+/// captured arrows and direct eval observe a successful super call.
+#[derive(Clone, Copy, Debug)]
+pub enum Receiver {
+    Base(ObjectId),
+    Derived,
 }

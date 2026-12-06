@@ -1928,3 +1928,244 @@ fn super_deletion_unwinds() {
     code[4] = Instruction::LeaveScope;
     assert!(verify_regions(options, &code, &[]).is_err());
 }
+
+/// A derived constructor has a strict entry marker and a heritage-bearing
+/// closure. Base-class field prologues and ordinary closure forms are invalid.
+#[test]
+fn derived_heritage() {
+    let kind = FunctionKind::DerivedClass;
+    let dst = Register(0);
+    let function = FunctionId(0);
+    let ret = Instruction::Return { src: dst };
+    let start = Instruction::DerivedStart { fields: 1 };
+    let options = CompileOptions {
+        strict: true,
+        ..CompileOptions::default()
+    };
+    let closure = |first, named| Instruction::DerivedClosure {
+        dst,
+        function,
+        heritage: Register(first),
+        named,
+    };
+    let script = [
+        Instruction::PrepareHeritage {
+            dst: Register(2),
+            parent: Register(1),
+        },
+        closure(1, true),
+        ret,
+    ];
+    let body = [start, Instruction::SuperBase { dst }, ret];
+    assert!(kind.is_class() && kind.is_constructor());
+    let program = verify_kind(options, &script, kind, &body).unwrap();
+    for (pc, op) in (0..).zip(script.into_iter().chain(body)) {
+        assert_eq!(program.instruction(Target(pc)), Some(op));
+    }
+    verify_kind(options, &[closure(2, false), ret], kind, &body).unwrap();
+    for bad in [
+        closure(2, true),
+        closure(3, false),
+        closure(u32::MAX, false),
+        Instruction::Closure { dst, function },
+        Instruction::NamedClosure {
+            dst,
+            key: dst,
+            function,
+        },
+        Instruction::PrepareHeritage {
+            dst,
+            parent: Register(4),
+        },
+    ] {
+        assert!(verify_kind(options, &[bad, ret], kind, &body).is_err());
+    }
+    for bad in [
+        [start, start, ret],
+        [ret, start, ret],
+        [Instruction::DerivedStart { fields: u32::MAX }, ret, ret],
+        [start, Instruction::RunField { index: 0 }, ret],
+        [start, Instruction::Jump { target: Target(3) }, ret],
+    ] {
+        assert!(verify_kind(options, &script, kind, &bad).is_err());
+    }
+    assert!(verify_kind(options, &script, kind, &[ret]).is_err());
+    assert!(verify_kind(options, &script, FunctionKind::Class, &[ret]).is_err());
+    assert!(verify_kind(CompileOptions::default(), &script, kind, &body).is_err());
+    let list = Instruction::StartList { list: Cursor(0) };
+    assert!(verify_kind(options, &[list, closure(1, true), ret], kind, &body).is_err());
+}
+
+/// Explicit and spread super calls bind only their own successful result.
+/// No branch or exception edge may enter the binding step independently.
+#[test]
+fn derived_bindings() {
+    let options = CompileOptions {
+        goal: Goal::Eval,
+        strict: true,
+    };
+    let dst = Register(0);
+    let callee = Register(2);
+    let ret = Instruction::Return { src: dst };
+    let prepare = Instruction::SuperConstructor { dst: callee };
+    let bind = Instruction::BindThis { src: dst };
+    let start = Instruction::DerivedStart { fields: 0 };
+    for call in [
+        Instruction::ConstructSuper {
+            dst,
+            callee,
+            count: 1,
+        },
+        Instruction::CallList {
+            dst,
+            callee,
+            list: Cursor(0),
+            kind: bytecode::CallKind::Super,
+        },
+    ] {
+        let code = [start, prepare, call, bind, ret];
+        verify_kind(options, &[ret], FunctionKind::DerivedClass, &code).unwrap();
+        for kind in [FunctionKind::Arrow, FunctionKind::AsyncArrow] {
+            verify_kind(options, &[ret], kind, &code[1..]).unwrap();
+        }
+        verify_regions(options, &code[1..], &[]).unwrap();
+        for kind in [
+            FunctionKind::Normal,
+            FunctionKind::Class,
+            FunctionKind::Method,
+        ] {
+            assert!(verify_kind(options, &[ret], kind, &code[1..]).is_err());
+        }
+        assert!(verify_regions(CompileOptions::default(), &code[1..], &[]).is_err());
+        for bad in [
+            [call, Instruction::BindThis { src: callee }, ret],
+            [prepare, bind, ret],
+            [call, ret, ret],
+            [ret, call, ret],
+        ] {
+            assert!(verify_regions(options, &bad, &[]).is_err());
+        }
+        let target = Target(2);
+        for edge in [
+            Instruction::Jump { target },
+            Instruction::Branch {
+                target,
+                test: dst,
+                when: Condition::Truthy,
+            },
+            Instruction::Handler {
+                target,
+                dst,
+                scopes: 0,
+            },
+        ] {
+            assert!(verify_regions(options, &[edge, call, bind, ret], &[]).is_err());
+        }
+    }
+    for count in [2, u32::MAX] {
+        let call = Instruction::ConstructSuper { dst, callee, count };
+        assert!(verify_regions(options, &[call, bind, ret], &[]).is_err());
+    }
+}
+
+/// Only the implicit derived entry can forward the original argument list.
+/// The captured constructor and result must agree with both adjacent steps.
+#[test]
+fn implicit_super_forwarding() {
+    let dst = Register(0);
+    let callee = Register(1);
+    let options = CompileOptions {
+        goal: Goal::Eval,
+        strict: true,
+    };
+    let ret = Instruction::Return { src: dst };
+    let body = [
+        Instruction::DerivedStart { fields: 0 },
+        Instruction::SuperConstructor { dst: callee },
+        Instruction::ForwardSuper { dst, callee },
+        Instruction::BindThis { src: dst },
+        ret,
+    ];
+    let kind = FunctionKind::DerivedClass;
+    verify_kind(options, &[ret], kind, &body).unwrap();
+    assert!(verify_regions(options, &body[1..], &[]).is_err());
+    assert!(verify_kind(options, &[ret], FunctionKind::Arrow, &body[1..]).is_err());
+    for (index, bad) in [
+        (1, Instruction::SuperConstructor { dst }),
+        (1, Instruction::This { dst: callee }),
+        (3, Instruction::BindThis { src: callee }),
+        (4, Instruction::Jump { target: Target(2) }),
+        (4, Instruction::Jump { target: Target(3) }),
+    ] {
+        let mut code = body;
+        code[index] = bad;
+        assert!(verify_kind(options, &[ret], kind, &code).is_err());
+    }
+}
+
+/// The four-slot model agrees with verification for all ordinary,
+/// spread and implicit windows, including private overlap and overflow.
+#[test]
+fn super_call_windows() {
+    let opts = CompileOptions {
+        strict: true,
+        ..CompileOptions::default()
+    };
+    let ret = Instruction::Return { src: Register(0) };
+    let slots = [0, 1, 2, 3, 4, u32::MAX];
+    for target in slots {
+        for result in slots {
+            for bound in slots {
+                for extra in slots {
+                    let dst = Register(result);
+                    let callee = Register(target);
+                    let variants = [
+                        (
+                            Instruction::ConstructSuper {
+                                dst,
+                                callee,
+                                count: extra,
+                            },
+                            target,
+                            u64::from(target) + u64::from(extra) < 4,
+                        ),
+                        (
+                            Instruction::ForwardSuper { dst, callee },
+                            extra,
+                            extra == target,
+                        ),
+                        (
+                            Instruction::CallList {
+                                dst,
+                                callee,
+                                list: Cursor(extra),
+                                kind: bytecode::CallKind::Super,
+                            },
+                            target,
+                            u64::from(extra) + u64::from(result.max(target)) < 3,
+                        ),
+                    ];
+                    for (call, source, window) in variants {
+                        let body = [
+                            Instruction::DerivedStart { fields: 0 },
+                            Instruction::SuperConstructor {
+                                dst: Register(source),
+                            },
+                            call,
+                            Instruction::BindThis {
+                                src: Register(bound),
+                            },
+                            ret,
+                        ];
+                        let valid = window && target < 4 && result < 4 && bound == result;
+                        assert_eq!(
+                            verify_kind(opts, &[ret], FunctionKind::DerivedClass, &body).is_ok(),
+                            valid,
+                            "{call:?} with source {source}, bound {bound}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

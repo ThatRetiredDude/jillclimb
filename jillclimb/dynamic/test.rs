@@ -7,7 +7,7 @@ use std::io;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use bytecode::{CodeHost, FunctionId};
+use bytecode::{CallKind, CodeHost, Cursor, FunctionId, Instruction, Register, Target};
 use call::ErrorKind;
 use dynamic::{Constructor, DynamicHost, Entry, EvalScope, Source};
 use heap::Heap;
@@ -193,6 +193,72 @@ fn constructor_boundaries() {
             "{params} {body}"
         );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Only a derived constructor permits eval to call super. Capture the
+/// constructor before argument effects and bind this on normal return.
+#[test]
+fn eval_super_call() {
+    let host = Storage::default();
+    for text in [
+        "super(a(), b())",
+        "super(a(), ...xs, b())",
+        "() => super(a(), ...xs, b())",
+    ] {
+        let units: Vec<_> = text.encode_utf16().collect();
+        let mut budget = Budget::new(&Policy::default());
+        let source = |scope| Source::Eval {
+            units: &units,
+            strict: true,
+            scope,
+        };
+        assert!(matches!(
+            ready(source(EvalScope::Function).compile(&host, &mut budget)),
+            Ok(Err(ErrorKind::Syntax))
+        ));
+        let compiled = ready(source(EvalScope::DerivedConstructor).compile(&host, &mut budget))
+            .unwrap()
+            .unwrap();
+        let program = &compiled.code;
+        let mut ops =
+            (0..program.layout().instructions).map(|pc| program.instruction(Target(pc)).unwrap());
+        let first = ops.find(|op| {
+            matches!(
+                op,
+                Instruction::Call { .. } | Instruction::SuperConstructor { .. }
+            )
+        });
+        let Some(Instruction::SuperConstructor { dst }) = first else {
+            panic!("callee must precede argument evaluation");
+        };
+        let prefix = Register(dst.0 + 1);
+        assert!(ops.any(|op| matches!(op, Instruction::Call { dst, .. } if dst == prefix)));
+        let call = if text.contains("...") {
+            let list = Cursor(0);
+            assert!(ops.any(|op| op == Instruction::StartList { list }));
+            assert_eq!(
+                ops.next(),
+                Some(Instruction::AppendList {
+                    list,
+                    value: prefix
+                })
+            );
+            Instruction::CallList {
+                dst,
+                callee: dst,
+                list,
+                kind: CallKind::Super,
+            }
+        } else {
+            Instruction::ConstructSuper {
+                dst,
+                callee: dst,
+                count: 2,
+            }
+        };
+        assert!(ops.any(|op| op == call));
+        assert_eq!(ops.next(), Some(Instruction::BindThis { src: dst }));
     }
 }
 

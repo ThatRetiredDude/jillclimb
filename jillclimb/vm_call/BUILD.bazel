@@ -17,6 +17,7 @@ interpreter_library(
         "//jillclimb/constructor_prototype",
         "//jillclimb/copy_properties",
         "//jillclimb/cursor",
+        "//jillclimb/derived",
         "//jillclimb/environment",
         "//jillclimb/extension",
         "//jillclimb/frames",

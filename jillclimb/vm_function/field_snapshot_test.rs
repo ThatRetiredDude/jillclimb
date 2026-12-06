@@ -242,3 +242,62 @@ fn interleaved_classes_with_integer_capture() {
         }
     }
 }
+
+/// An escaped arrow can still bind an uninitialized derived receiver.
+/// Both encodings preserve the original new.target and subsequent alias.
+#[test]
+fn retained_derived_receiver() {
+    let policy = Policy::default();
+    let plan = [
+        "
+        let total=0;
+        class A { constructor(x) {this.n=x; this.target=new.target; total+=x} }
+        class B extends A {
+            #v=this.n+1;
+            read(){return this.#v}
+            constructor(){ return {enter:x=>super(x), get:()=>this} }
+        }
+        let pending=new B;
+        ",
+        "
+        let errors=0;
+        try {pending.get()} catch(e){if(e.name==='ReferenceError') errors++}
+        let item=pending.enter(7);
+        item.target===B && item.n===7 && item.read()===8 && item===pending.get() &&
+          errors===1 && total===7
+        ",
+        "
+        try {pending.enter(4)} catch(e){if(e.name==='ReferenceError') errors++}
+        errors===2 && total===11 && item===pending.get() && item.read()===8
+        ",
+    ]
+    .map(|source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap());
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        for policy in [Policy::default(), Policy::permissive()] {
+            let original = Realm::new(&Local, &policy);
+            run(original.execute(&plan[0])).unwrap();
+            for program in &plan[1..] {
+                let mut output = Output::new(encoding);
+                let checkpoint = original.snapshot(&mut output).unwrap();
+                let restored = run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &checkpoint,
+                    &mut output.input(),
+                ))
+                .unwrap();
+                for realm in [&original, &restored] {
+                    assert_eq!(run(realm.execute(program)).unwrap(), Value::Boolean(true));
+                }
+                let mut left = Output::new(encoding);
+                let mut right = Output::new(encoding);
+                let a = original.snapshot(&mut left).unwrap();
+                let b = restored.snapshot(&mut right).unwrap();
+                assert_eq!(left.bytes(), right.bytes());
+                for &resource in Resource::ALL {
+                    assert_eq!(a.budget().used(resource), b.budget().used(resource));
+                }
+            }
+        }
+    }
+}

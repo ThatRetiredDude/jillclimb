@@ -113,10 +113,20 @@ fn constructor_objects() {
     .unwrap()
     .unwrap();
     assert_eq!(cursor.pc, FUNCTION.entry);
-    let Value::Object(instance) = cursor.returned(Value::Number(7.0)) else {
+    let Value::Object(instance) = cursor
+        .returned(&Local, &mut budget, &scopes, Value::Number(7.0))
+        .unwrap()
+        .unwrap()
+    else {
         panic!()
     };
-    assert_eq!(cursor.returned(Value::Object(f)), Value::Object(f));
+    assert_eq!(
+        cursor
+            .returned(&Local, &mut budget, &scopes, Value::Object(f))
+            .unwrap()
+            .unwrap(),
+        Value::Object(f)
+    );
     assert_eq!(heap.prototype(instance).unwrap(), Some(proto));
     let binding = scopes
         .this(&Local, &mut budget, cursor.base)
@@ -124,7 +134,7 @@ fn constructor_objects() {
         .unwrap();
     assert_eq!(binding.new_target, Some(f));
     assert_eq!(binding.callee, Some(f));
-    assert_eq!(binding.this, Value::Object(instance));
+    assert_eq!(binding.receiver(), Some(Value::Object(instance)));
     let arrow = Closure {
         environment: cursor.base,
         function: FunctionId(3),
@@ -148,10 +158,16 @@ fn constructor_objects() {
             .this(&Local, &mut budget, lexical.base)
             .unwrap()
             .unwrap();
-        assert_eq!(inherited.this, binding.this);
+        assert_eq!(inherited.receiver(), binding.receiver());
         assert_eq!(inherited.callee, Some(f));
         assert_eq!(inherited.new_target, binding.new_target);
-        assert_eq!(lexical.returned(Value::Null), Value::Null);
+        assert_eq!(
+            lexical
+                .returned(&Local, &mut budget, &scopes, Value::Null)
+                .unwrap()
+                .unwrap(),
+            Value::Null
+        );
         let invalid = Invocation {
             new_target: Some(Construction::Base {
                 target: g,
@@ -196,16 +212,16 @@ fn receivers() {
                 .unwrap()
                 .unwrap();
             if strict {
-                assert_eq!(binding.this, receiver);
+                assert_eq!(binding.receiver(), Some(receiver));
             } else if let Value::Number(number) = receiver {
-                let Value::Object(object) = binding.this else {
+                let Some(Value::Object(object)) = binding.receiver() else {
                     panic!()
                 };
                 assert_eq!(heap.kind(object).unwrap(), ObjectKind::Number(number));
             } else {
                 assert_eq!(
-                    binding.this,
-                    Value::Object(heap.intrinsic(Intrinsic::Global).unwrap())
+                    binding.receiver(),
+                    Some(Value::Object(heap.intrinsic(Intrinsic::Global).unwrap()))
                 );
             }
         }
@@ -293,7 +309,11 @@ fn base_class() {
     ))
     .unwrap()
     .unwrap();
-    let Value::Object(instance) = cursor.returned(Value::Undefined) else {
+    let Value::Object(instance) = cursor
+        .returned(&Local, &mut budget, &scopes, Value::Undefined)
+        .unwrap()
+        .unwrap()
+    else {
         panic!()
     };
     assert_eq!(heap.prototype(instance).unwrap(), Some(prototype));
@@ -397,7 +417,7 @@ fn initializer() {
         .this(&Local, &mut budget, cursor.base)
         .unwrap()
         .unwrap();
-    assert_eq!(binding.this, receiver);
+    assert_eq!(binding.receiver(), Some(receiver));
     assert_eq!(binding.new_target, None);
     invocation.new_target = Some(Construction::Base {
         target: f,

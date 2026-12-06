@@ -184,9 +184,9 @@ impl Eval {
         let meta = code
             .function(FunctionId(function))
             .ok_or(Fault::InvalidState)?;
-        // TODO(anp) Distinguish derived constructors when bytecode can
-        // represent their function kind.
-        if meta.kind == FunctionKind::Initializer {
+        if meta.kind == FunctionKind::DerivedClass {
+            Ok(EvalScope::DerivedConstructor)
+        } else if meta.kind == FunctionKind::Initializer {
             Ok(EvalScope::Initializer)
         } else if meta.kind.is_method() || meta.kind == FunctionKind::Class {
             Ok(EvalScope::Method)

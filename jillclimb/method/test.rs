@@ -6,7 +6,7 @@ use environment::EnvironmentId;
 use functions::Closure;
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use method::{Definition, create_named};
+use method::{Definition, create_function};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use programs::CodeId;
 use property::{Descriptor, Kind};
@@ -314,13 +314,14 @@ fn computed_closure_name() {
         FunctionKind::Generator,
     ] {
         let meta = Function { kind, ..METHOD };
-        let f = ready(create_named(
+        let f = ready(create_function(
             &Local,
             &mut s.budget,
             &mut s.heap,
             CLOSURE,
             meta,
-            key,
+            method::FunctionName::Inferred(key),
+            None,
         ))
         .unwrap();
         assert_eq!(s.name(f), &[91, 0xdc00, 93]);

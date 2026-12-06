@@ -216,3 +216,51 @@ fn minimal_private_classes() {
         assert!(init.strict);
     }
 }
+
+/// Default derived constructors forward the argument list without iteration.
+/// Explicit constructors defer all instance initialization until super binds this.
+#[test]
+fn derived_regions() {
+    for (source, explicit) in [
+        ("class C extends Base { x; y; static z }", false),
+        (
+            "class C extends Base { x; y; constructor(a){super(a)} }",
+            true,
+        ),
+    ] {
+        let p = program(source);
+        let c = p.function(FunctionId(0)).unwrap();
+        assert!(c.strict);
+        assert_eq!(c.kind, FunctionKind::DerivedClass);
+        assert_eq!(c.length, u32::from(explicit));
+        assert_eq!(c.source_start, 0);
+        assert_eq!(usize::try_from(c.source_end).unwrap(), source.len());
+        assert_eq!(
+            p.instruction(c.entry),
+            Some(Instruction::DerivedStart { fields: 2 })
+        );
+        let bounds = p.bounds(Some(FunctionId(0))).unwrap();
+        let mut super_calls = 0;
+        for at in bounds.start.0..bounds.end.0 {
+            match p.instruction(Target(at)).unwrap() {
+                Instruction::RunField { .. } => panic!("premature field initialization"),
+                Instruction::ForwardSuper { dst, .. } | Instruction::ConstructSuper { dst, .. } => {
+                    super_calls += 1;
+                    assert_eq!(
+                        matches!(
+                            p.instruction(Target(at)),
+                            Some(Instruction::ConstructSuper { .. })
+                        ),
+                        explicit
+                    );
+                    assert_eq!(
+                        p.instruction(Target(at + 1)),
+                        Some(Instruction::BindThis { src: dst })
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(super_calls, 1);
+    }
+}

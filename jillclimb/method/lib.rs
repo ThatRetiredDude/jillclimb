@@ -5,7 +5,7 @@
 use core::pin::pin;
 
 use bytecode::{Function, MethodKind};
-use functions::Closure;
+use functions::{Closure, Heritage};
 use heap::{Batch, Heap, HeapHost};
 use policy::{Budget, Fault, Resource};
 use property::{Change, Partial};
@@ -168,28 +168,46 @@ impl Name {
     }
 }
 
-/// Create an anonymous function or class with a name inferred from an
-/// evaluated property key. Stage the formatted name and closure together.
-pub async fn create_named<H>(
+/// A fixed name comes from verified metadata. An evaluated key can
+/// supply a name only when that metadata describes an anonymous function.
+pub enum FunctionName {
+    Fixed(Option<StringId>),
+    Inferred(PropertyKey),
+}
+
+/// Stage the function, its inferred name and any inheritance links together.
+pub async fn create_function<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     closure: Closure,
     meta: Function,
-    key: PropertyKey,
+    name: FunctionName,
+    heritage: Option<Heritage>,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    if meta.name.is_some() {
-        return Err(Fault::InvalidState);
-    }
-    let name = Name::new(heap, key, Form::Method)?;
-    let (slots, units) = name.capacity(meta)?;
+    let (name, inferred) = match name {
+        FunctionName::Fixed(id) if meta.name.is_some() == id.is_some() => (id, None),
+        FunctionName::Inferred(key) if meta.name.is_none() => {
+            (None, Some(Name::new(heap, key, Form::Method)?))
+        }
+        FunctionName::Fixed(_) | FunctionName::Inferred(_) => return Err(Fault::InvalidState),
+    };
+    let (slots, units) = if let Some(inferred) = &inferred {
+        inferred.capacity(meta)?
+    } else {
+        Closure::capacity(meta)?
+    };
     pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
-    let name = name.intern(host, budget, &mut batch)?;
-    let function = closure.create_reserved(host, budget, &mut batch, meta, Some(name))?;
+    let name = if let Some(inferred) = inferred {
+        Some(inferred.intern(host, budget, &mut batch)?)
+    } else {
+        name
+    };
+    let function = closure.create_with_heritage(host, budget, &mut batch, meta, name, heritage)?;
     budget.check(host)?;
     batch.commit();
     Ok(function)

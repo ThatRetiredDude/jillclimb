@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/bytecode",
+        "//jillclimb/call",
         "//jillclimb/environment",
         "//jillclimb/jobs",
         "//jillclimb/policy",
@@ -21,7 +22,9 @@ host_test(
     deps = [
         ":cursor",
         "//jillclimb/bytecode",
+        "//jillclimb/call",
         "//jillclimb/environment",
         "//jillclimb/policy",
+        "//jillclimb/value",
     ],
 )

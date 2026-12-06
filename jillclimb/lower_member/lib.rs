@@ -52,10 +52,11 @@ impl Arguments {
         let kind = match self.invocation {
             Invocation::Function | Invocation::Reference => CallKind::Call,
             Invocation::Construct => CallKind::Construct,
+            Invocation::Super => CallKind::Super,
             Invocation::Eval { strict: true } => CallKind::StrictEval,
             Invocation::Eval { strict: false } => CallKind::Eval,
         };
-        let mut previous = if kind == CallKind::Construct {
+        let mut previous = if matches!(kind, CallKind::Construct | CallKind::Super) {
             dst
         } else {
             pass.after(dst)?
@@ -127,6 +128,7 @@ enum Invocation {
     Eval { strict: bool },
     Reference,
     Construct,
+    Super,
 }
 
 pub fn start<H, F>(
@@ -313,6 +315,11 @@ where
                     callee: dst,
                     count,
                 },
+                Invocation::Super => Instruction::ConstructSuper {
+                    dst,
+                    callee: dst,
+                    count,
+                },
                 Invocation::Eval { strict } => Instruction::CallEval {
                     dst,
                     callee: dst,
@@ -405,7 +412,12 @@ where
     let short = if callee == first { short } else { None };
     let reference = pass.node(callee)?;
     let named = node.kind != Kind::New && reference.kind == Kind::Identifier;
-    let (invocation, role, last) = if node.kind == Kind::New {
+    let (invocation, role, last) = if reference.kind == Kind::Super {
+        if node.kind != Kind::Call || callee != first {
+            return Err(Fault::InvalidState);
+        }
+        (Invocation::Super, Role::Value, dst)
+    } else if node.kind == Kind::New {
         (Invocation::Construct, Role::Value, dst)
     } else if property(pass, reference)? {
         (Invocation::Reference, Role::Receiver, pass.after(dst)?)
@@ -433,6 +445,14 @@ where
         last,
         count: 0,
     };
+    if matches!(invocation, Invocation::Super) {
+        // Capture the superclass before arguments can change it. Both
+        // argument paths bind this immediately after successful construction.
+        pass.take(callee)?;
+        pass.emit(Instruction::SuperConstructor { dst })?;
+        pass.push(dst, Task::Emit(Instruction::BindThis { src: dst }))?;
+        return pass.push(dst, Step(Operation::Arguments(args)));
+    }
     pass.push(dst, Step(Operation::Arguments(args)))?;
     if named {
         // Resolve once. A getter or @@unscopables hook can change the

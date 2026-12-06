@@ -15,15 +15,16 @@ use bytecode::{
 use call::ErrorKind;
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
-use functions::Invocation;
+use functions::{Heritage, Invocation};
 use heap::{ArgumentList, Heap, HeapHost};
 use intrinsic::{Intrinsic, WellKnownSymbol};
 use lexical::Bindings;
 use method::Definition;
 use operators::{binary, to_boolean, unary};
 use policy::{Budget, Fault};
-use value::{PropertyKey, Value};
-use vm_flow::{Input, Resume, Step, read};
+use programs::{ProgramHost, Programs};
+use value::{ObjectId, PropertyKey, Value};
+use vm_flow::{Input, Resume, Step, SuperCall, read};
 use vm_function::FunctionAction;
 use vm_iteration::Operation;
 use vm_private::Private;
@@ -31,6 +32,7 @@ use vm_reference::{Binding, Name, Property, Resolved, Super};
 
 pub enum Action<'a> {
     Direct(Step<Infallible>),
+    SuperCall(SuperCall),
     Park,
     Await(Value),
     ImportMeta(Register),
@@ -61,10 +63,15 @@ impl<'a> Action<'a> {
                 parameter_expressions,
             } => Self::Enter(Scope::Body(parameter_expressions)),
             Instruction::LeaveScope => Self::Leave,
-            Instruction::Handler { .. } => Self::Direct(Step::Next),
+            Instruction::Handler { .. } | Instruction::DerivedStart { .. } => {
+                Self::Direct(Step::Next)
+            }
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::EnterWith { .. } => {
                 return Err(Fault::Unsupported);
+            }
+            Instruction::PrepareHeritage { .. } | Instruction::DerivedClosure { .. } => {
+                return Self::class(slots, instruction);
             }
             Instruction::Closure { dst, function } => {
                 return Self::closure(slots, dst, function, None);
@@ -225,22 +232,15 @@ impl<'a> Action<'a> {
             }
             Instruction::CloneScope => Self::Enter(Scope::Iteration),
             Instruction::ImportMeta { dst } => Self::ImportMeta(dst),
+            Instruction::SuperConstructor { .. }
+            | Instruction::ConstructSuper { .. }
+            | Instruction::ForwardSuper { .. }
+            | Instruction::BindThis { .. }
+            | Instruction::SuperBase { .. }
+            | Instruction::GetSuper { .. }
+            | Instruction::SetSuper { .. }
+            | Instruction::DeleteSuper => return Self::super_step(instruction, slots),
             Instruction::This { dst } => Self::Heap(HeapAction::This(dst)),
-            Instruction::SuperBase { dst } => {
-                Self::Heap(HeapAction::Super(Super::Base(dst), slots))
-            }
-            Instruction::GetSuper { dst, reference } => {
-                Self::Heap(HeapAction::Super(Super::Read(reference, dst), slots))
-            }
-            Instruction::SetSuper {
-                reference,
-                value,
-                strict,
-            } => Self::Heap(HeapAction::Super(
-                Super::Store(reference, value, strict),
-                slots,
-            )),
-            Instruction::DeleteSuper => Self::Direct(Step::Error(ErrorKind::Reference)),
             Instruction::NewTarget { dst } => Self::Heap(HeapAction::NewTarget(dst)),
             Instruction::IteratorKey { .. }
             | Instruction::AsyncIteratorKey { .. }
@@ -408,9 +408,109 @@ impl<'a> Action<'a> {
         else {
             return Err(Fault::InvalidState);
         };
+        if kind == bytecode::CallKind::Super {
+            return Self::super_call(slots, dst, callee, Operands::List(list));
+        }
         let construct = kind == bytecode::CallKind::Construct;
         let step = invoke(slots, dst, callee, Operands::List(list), construct)?;
         Ok(Self::Direct(step))
+    }
+
+    fn super_step<E>(instruction: Instruction, slots: &'a [Value]) -> Result<Self, Fault<E>> {
+        if let Instruction::SuperConstructor { dst } = instruction {
+            return Ok(Self::SuperCall(SuperCall::Constructor(dst)));
+        }
+        if let Instruction::ConstructSuper { dst, callee, count } = instruction {
+            return Self::super_call(slots, dst, callee, Operands::Window(count));
+        }
+        if let Instruction::ForwardSuper { dst, callee } = instruction {
+            return Self::super_call(slots, dst, callee, Operands::Forward);
+        }
+        if let Instruction::BindThis { src } = instruction {
+            let Value::Object(receiver) = read(slots, src)? else {
+                return Err(Fault::InvalidState);
+            };
+            return Ok(Self::SuperCall(SuperCall::Bind(receiver)));
+        }
+        if matches!(instruction, Instruction::DeleteSuper) {
+            return Ok(Self::Direct(Step::Error(ErrorKind::Reference)));
+        }
+        let op = if let Instruction::SuperBase { dst } = instruction {
+            Super::Base(dst)
+        } else if let Instruction::GetSuper { dst, reference } = instruction {
+            Super::Read(reference, dst)
+        } else if let Instruction::SetSuper {
+            reference,
+            value,
+            strict,
+        } = instruction
+        {
+            Super::Store(reference, value, strict)
+        } else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(Self::Heap(HeapAction::Super(op, slots)))
+    }
+
+    fn super_call<E>(
+        slots: &[Value],
+        dst: Register,
+        callee: Register,
+        args: Operands,
+    ) -> Result<Self, Fault<E>> {
+        let step = invoke(slots, dst, callee, args, true)?;
+        if let Step::Call(target, input) = step {
+            Ok(Self::SuperCall(SuperCall::Invoke(target, input)))
+        } else {
+            Ok(Self::Direct(step))
+        }
+    }
+
+    fn class<E>(slots: &[Value], instruction: Instruction) -> Result<Self, Fault<E>> {
+        if let Instruction::PrepareHeritage { dst, parent } = instruction {
+            let value = read(slots, parent)?;
+            if value == Value::Null {
+                return Ok(Self::Direct(Step::Write(dst, Value::Null)));
+            }
+            if let Value::Object(id) = value {
+                return Ok(Self::Heap(HeapAction::Heritage(dst, id)));
+            }
+            return Ok(Self::Direct(Step::Error(ErrorKind::Type)));
+        }
+        let Instruction::DerivedClosure {
+            dst,
+            function,
+            heritage,
+            named,
+        } = instruction
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let start = usize::try_from(heritage.0).map_err(|_| Fault::Overflow)?;
+        let Some(&[parent, prototype, ref tail @ ..]) = slots.get(start..) else {
+            return Err(Fault::InvalidState);
+        };
+        let parents = if let Value::Object(parent) = parent {
+            let prototype = if let Value::Object(id) = prototype {
+                Some(id)
+            } else if prototype == Value::Null {
+                None
+            } else {
+                return Ok(Self::Direct(Step::Error(ErrorKind::Type)));
+            };
+            Heritage::Constructor { parent, prototype }
+        } else if parent == Value::Null && prototype == Value::Null {
+            Heritage::Null
+        } else {
+            return Err(Fault::InvalidState);
+        };
+        let key = if named {
+            Some(property_key(*tail.first().ok_or(Fault::InvalidState)?)?)
+        } else {
+            None
+        };
+        let action = FunctionAction::Closure(dst, function, key, Some(parents));
+        Ok(Self::Heap(HeapAction::Function(action)))
     }
 
     fn closure<E>(
@@ -425,7 +525,7 @@ impl<'a> Action<'a> {
             None
         };
         Ok(Self::Heap(HeapAction::Function(FunctionAction::Closure(
-            dst, function, name,
+            dst, function, name, None,
         ))))
     }
 
@@ -550,6 +650,7 @@ pub enum HeapAction<'a> {
     Super(Super, &'a [Value]),
     NewTarget(Register),
     Function(FunctionAction),
+    Heritage(Register, ObjectId),
     Copy(Value, Value, &'a [Value]),
     Iteration(Register, Operation),
     List(Register, Option<(ArgumentList, Value)>),
@@ -557,23 +658,59 @@ pub enum HeapAction<'a> {
     SetPrototype(Value, Value),
 }
 
+/// Current code and the retained programs of callable guest objects.
+pub struct Code<'a, H: ProgramHost, B> {
+    pub active: &'a Program<B>,
+    pub retained: &'a Programs<H>,
+}
+
 impl HeapAction<'_> {
+    // Property reads, including a constructor's prototype getter, use
+    // one resumable operation and the same guest call continuation.
+    fn property<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        programs: &Programs<H>,
+    ) -> Result<Option<Property>, Fault<H::Error>>
+    where
+        H: HeapHost + ProgramHost,
+    {
+        if let Self::Property(op) = self {
+            return Ok(Some(op));
+        }
+        let Self::Heritage(dst, parent) = self else {
+            return Err(Fault::InvalidState);
+        };
+        let Some(key) = vm_function::prototype_key(host, budget, heap, programs, parent)? else {
+            return Ok(None);
+        };
+        Ok(Some(Property::Get(
+            dst,
+            Value::Object(parent),
+            Value::String(key),
+        )))
+    }
+
     pub async fn run<H, B>(
         self,
         mut bindings: Bindings<'_, H>,
-        program: &Program<B>,
+        code: Code<'_, H, B>,
         context: &Cursor,
         args: &[Value],
         integers: &mut BigInts<H>,
         buffers: &mut Buffers<H>,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: BuiltinHost + EnvironmentHost + BigIntHost + BufferHost,
+        H: BuiltinHost + EnvironmentHost + BigIntHost + BufferHost + ProgramHost,
         B: AsRef<[u8]>,
     {
         let host = bindings.host;
         let heap = &mut *bindings.heap;
         let budget = &mut *bindings.budget;
+        let program = code.active;
+        let programs = code.retained;
         let direct: Step<Infallible> = match self {
             Self::Declare => match pin!(bindings.instantiate(program, context.pc)).await? {
                 Ok(next) => Step::Jump(next),
@@ -583,7 +720,12 @@ impl HeapAction<'_> {
                 return pin!(op.run(&mut bindings, slots, integers, buffers)).await;
             }
             Self::Binding(op) => return pin!(op.run(bindings, program, context)).await,
-            Self::Property(op) => return pin!(op.run(host, budget, heap, integers, buffers)).await,
+            Self::Property(_) | Self::Heritage(..) => {
+                if let Some(op) = self.property(host, budget, heap, programs)? {
+                    return pin!(op.run(host, budget, heap, integers, buffers)).await;
+                }
+                Step::Error(ErrorKind::Type)
+            }
             Self::Expression(dst, op) => {
                 return pin!(op.run(host, budget, heap, integers, dst)).await;
             }
@@ -593,13 +735,15 @@ impl HeapAction<'_> {
                 Step::Write(dst, value)
             }
             Self::This(dst) => {
-                let value =
-                    if let Some(binding) = bindings.env.this(host, budget, bindings.scope)? {
-                        binding.this
+                if let Some(binding) = bindings.env.this(host, budget, bindings.scope)? {
+                    if let Some(receiver) = binding.receiver() {
+                        Step::Write(dst, receiver)
                     } else {
-                        Value::Object(heap.intrinsic(Intrinsic::Global)?)
-                    };
-                Step::Write(dst, value)
+                        Step::Error(ErrorKind::Reference)
+                    }
+                } else {
+                    Step::Write(dst, Value::Object(heap.intrinsic(Intrinsic::Global)?))
+                }
             }
             Self::NewTarget(dst) => {
                 let binding = bindings
@@ -616,7 +760,7 @@ impl HeapAction<'_> {
             Self::Function(op) => {
                 // Match the wide step directly to avoid a second copy
                 // of the complete instruction result on the poll stack.
-                match pin!(op.run(bindings, program, context, args)).await {
+                match pin!(op.run(bindings, program, context, args, programs)).await {
                     Ok(step) => step,
                     Err(fault) => return Err(fault),
                 }
@@ -748,6 +892,7 @@ impl Expression {
 enum Operands {
     Window(u32),
     List(ArgumentList),
+    Forward,
 }
 
 fn taken<H>(
@@ -853,6 +998,7 @@ fn invoke<E>(
             count: usize::try_from(count).map_err(|_| Fault::Overflow)?,
         },
         Operands::List(list) => Input::List(list),
+        Operands::Forward => Input::Native(call::Source::Skip(0)),
     };
     let target = Invocation {
         callee: id,

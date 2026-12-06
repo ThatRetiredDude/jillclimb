@@ -329,7 +329,11 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         B: AsRef<[u8]>,
     {
-        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        // Match the lease directly at each entry to drive. Intermediate
+        // results can duplicate the whole guest state on the poll stack.
+        let Some(mut lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
         program.admit(self.host, &mut state.budget)?;
         let root = program.borrowed().ok_or(Fault::Capacity)?;
@@ -381,7 +385,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         B: AsRef<[u8]>,
         L: ModuleLoader<Error = H::Error>,
     {
-        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let Some(mut lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy.into());
+        };
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
         let host = self.host;
         let linked = pin!(self.link_modules(state, root, programs, loader, &mut lease.dirty)).await;
@@ -447,7 +453,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         receiver: Value,
         args: &[Value],
     ) -> Result<Value, ExecutionError<H::Error>> {
-        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let Some(mut lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
         let host = self.host;
         state.budget.check(host)?;
@@ -473,7 +481,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// Run the oldest ready Promise job. Returns false for an empty queue.
     /// The embedder chooses when to advance this realm's job queue.
     pub async fn run_next_job(&self) -> Result<bool, ExecutionError<H::Error>> {
-        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let Some(mut lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
         state.budget.check(self.host)?;
         if state.jobs.ready() == 0 {
@@ -535,6 +545,11 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     };
                     pin!(functions.run(&mut stack, action)).await
                 }
+                Flow::SuperCall(op) => {
+                    *dirty = true;
+                    let mut calls = stores.calls(host)?;
+                    pin!(calls.derived(&mut stack, op)).await
+                }
                 Flow::Generator(action) => {
                     *dirty = true;
                     let mut generators = vm_generator::Generators {
@@ -579,7 +594,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     } else if let Some(reason) =
                         stores.complete_guest(host, root, &mut view, dst, result)?
                     {
-                        finish_guest(&mut stack, Err(reason))
+                        finish_guest(host, &mut stack, stores.environments, Err(reason))
                     } else {
                         Ok(Flow::Run)
                     }
@@ -620,6 +635,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             let action = Action::select(instruction, slots, arguments, &program, heap.as_ref())?;
             let step = match action {
                 Action::Direct(step) => step.into(),
+                Action::SuperCall(op) => return Ok(Flow::SuperCall(op)),
                 Action::ImportMeta(dst) => {
                     let (Some(code), Some(heap)) = (context.code, heap.as_mut()) else {
                         return Err(Fault::InvalidState);
@@ -657,6 +673,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                             instruction,
                             Instruction::Closure { .. }
                                 | Instruction::NamedClosure { .. }
+                                | Instruction::DerivedClosure { .. }
                                 | Instruction::DefineMethod { .. }
                                 | Instruction::Template { .. }
                         )
@@ -674,8 +691,11 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     };
                     // Forward large results here and at the call and suspension
                     // exits below without extra copies on the native poll stack.
-                    match pin!(op.run(bindings, &program, context, arguments, integers, buffers))
-                        .await
+                    let code = vm_step::Code {
+                        active: &program,
+                        retained: programs,
+                    };
+                    match pin!(op.run(bindings, code, context, arguments, integers, buffers)).await
                     {
                         Ok(step) => step,
                         Err(error) => return Err(error),
@@ -704,7 +724,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
                 Step::Error(kind) => Flow::Error(kind),
                 Step::Throw(reason) => Flow::Complete(None, Err(reason)),
-                Step::Return(value) => finish_guest(stack, Ok(value))?,
+                Step::Return(value) => return finish_guest(host, stack, environments, Ok(value)),
                 Step::Call(target, args) => {
                     return Flow::call(host, stack, heap.as_ref(), instruction, target, args);
                 }
@@ -927,12 +947,15 @@ impl<H: Runtime> State<H> {
                 if environment != parent.index() || meta.kind.is_arrow() {
                     return false;
                 }
-                let object = matches!(binding.this, Value::Object(_));
+                let Some(receiver) = binding.receiver() else {
+                    return meta.kind == FunctionKind::DerivedClass && binding.new_target.is_some();
+                };
+                let object = matches!(receiver, Value::Object(_));
                 if binding.new_target.is_some() {
                     meta.kind.is_constructor() && object
                 } else {
                     // OrdinaryCallBindThis always binds an object in sloppy code.
-                    meta.kind != FunctionKind::Class && (meta.strict || object)
+                    !meta.kind.is_class() && (meta.strict || object)
                 }
             },
         ))
@@ -1007,7 +1030,7 @@ impl<H: Runtime> State<H> {
                         .get(CodeId(program))
                         .and_then(|code| code.function(FunctionId(function)))
                         .ok_or(SnapshotError::Invalid)?;
-                    if meta.kind == FunctionKind::Class {
+                    if meta.kind.is_class() {
                         if home.is_none_or(|id| id.index() <= index) {
                             return Err(SnapshotError::Invalid);
                         }
@@ -1233,9 +1256,12 @@ where
     }
 }
 
-/// Only an uncaught throw or a return completes an activation.
+/// Only an uncaught throw or a return completes an activation. Errors
+/// from [[Construct]] apply after the callee's handlers have left the stack.
 fn finish_guest<H>(
+    host: &H,
     stack: &mut Stack<'_, H, Activation>,
+    environments: &Environments<H>,
     result: Result<Value, Value>,
 ) -> Result<Flow, Fault<H::Error>>
 where
@@ -1251,8 +1277,14 @@ where
         return Ok(Flow::Generator(Generator::Finish(result)));
     }
     stack.pop()?;
-    Ok(match result {
-        Ok(value) => Flow::Complete(cursor.destination, Ok(cursor.returned(value))),
-        Err(reason) => Flow::Complete(None, Err(reason)),
-    })
+    let value = match result {
+        Ok(value) => value,
+        Err(reason) => return Ok(Flow::Complete(None, Err(reason))),
+    };
+    Ok(
+        match cursor.returned(host, stack.budget(), environments, value)? {
+            Ok(value) => Flow::Complete(cursor.destination, Ok(value)),
+            Err(kind) => Flow::Error(kind),
+        },
+    )
 }

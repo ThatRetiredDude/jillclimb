@@ -10,7 +10,7 @@ use functions::Invocation;
 use policy::Fault;
 use value::{StringId, Value};
 
-pub use vm_call::{Input, Resume};
+pub use vm_call::{Input, Resume, SuperCall};
 
 /// Immediate instruction selection cannot suspend. It uses `Infallible`
 /// for the suspension payload to bound the native stack independently of
