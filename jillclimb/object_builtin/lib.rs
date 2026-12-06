@@ -9,12 +9,12 @@ use call::BuiltinStep::Return;
 use call::CallStep::Complete;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, Integrity, ObjectKind};
-use intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
+use intrinsic::{Intrinsic, ObjectMethod};
 use object_definitions::Target;
 use own_properties::Properties;
 use policy::{Budget, Fault, Resource};
 use to_object::{Prototype, prototype, prototype_value, to_object};
-use value::{ObjectId, PropertyKey, Value};
+use value::{ObjectId, Value};
 
 macro_rules! invoke {
     ($action:ident, $handler:expr) => {{
@@ -41,7 +41,7 @@ impl Resume {
         H: HeapHost,
     {
         match self.0 {
-            Action::Value(_) | Action::Property(_) | Action::Iterable(_) => Ok(()),
+            Action::Value(_) | Action::Tag(_) | Action::Property(_) | Action::Iterable(_) => Ok(()),
             Action::Definitions(next) => next.abandon(budget, heap),
             Action::Own(next) => next.abandon(budget, heap),
             Action::Assign(next) => next.copy.abandon(budget, heap),
@@ -52,6 +52,7 @@ impl Resume {
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Value(Returned),
+    Tag(object_tag::Resume),
     Property(object_property::Resume),
     Definitions(object_definitions::Resume),
     Own(own_properties::Resume),
@@ -70,7 +71,6 @@ enum Returned {
     Prototype,
     Return,
     InvokeToString,
-    Tag(&'static str),
 }
 
 enum Operation {
@@ -82,7 +82,8 @@ enum Operation {
     Definitions(Target),
     Own(Properties),
     Iterable,
-    String,
+    Tag,
+    LocaleString,
 }
 
 enum Immediate {
@@ -139,7 +140,8 @@ where
             let outcome = pin!(immediate(host, budget, heap, op, method, call)).await?;
             Ok(Complete(outcome))
         }
-        Operation::String => pin!(object_string(host, budget, heap, method, call.receiver)).await,
+        Operation::Tag => invoke!(Tag, object_tag::begin(host, budget, heap, call.receiver)),
+        Operation::LocaleString => pin!(locale_string(host, budget, heap, call.receiver)).await,
         Operation::Own(selection) => invoke!(
             Own,
             own_properties::begin(host, budget, heap, call.arg(0), selection)
@@ -249,7 +251,8 @@ where
         | ObjectMethod::DefineSetter
         | ObjectMethod::LookupGetter
         | ObjectMethod::LookupSetter => return Ok(Operation::Property),
-        ObjectMethod::ToString | ObjectMethod::ToLocaleString => return Ok(Operation::String),
+        ObjectMethod::ToString => return Ok(Operation::Tag),
+        ObjectMethod::ToLocaleString => return Ok(Operation::LocaleString),
         ObjectMethod::GetOwnPropertyNames => return Ok(Operation::Own(Properties::Names)),
         ObjectMethod::GetOwnPropertySymbols => return Ok(Operation::Own(Properties::Symbols)),
         ObjectMethod::GetOwnPropertyDescriptors => {
@@ -348,6 +351,9 @@ where
             );
         }
         Action::Value(kind) => kind,
+        Action::Tag(next) => {
+            return invoke!(Tag, object_tag::resume(host, budget, heap, next, result));
+        }
     };
     budget.charge(host, Resource::Fuel, 1)?;
     let value = match result {
@@ -365,7 +371,6 @@ where
         }
         Returned::Return => Ok(Complete(Return(value))),
         Returned::InvokeToString => invoke(heap, value, call.receiver),
-        Returned::Tag(fallback) => pin!(tag_string(host, budget, heap, value, fallback)).await,
     }
 }
 
@@ -485,54 +490,29 @@ where
     Ok(Return(result))
 }
 
-async fn object_string<H>(
+async fn locale_string<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    method: ObjectMethod,
     receiver: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    if method == ObjectMethod::ToLocaleString {
-        let name = b"toString".map(u16::from);
-        let Some(target) = pin!(access::named_v(host, budget, heap, receiver, &name)).await? else {
-            return Ok(Complete(TYPE_ERROR));
-        };
-        // Invoke uses GetV, preserving the original receiver for both calls.
-        return match target {
-            Get::Value(target) => invoke(heap, target, receiver),
-            Get::Getter(callee) => Ok(CallStep::Call {
-                callee,
-                receiver,
-                args: Arguments::None,
-                resume: Resume(Action::Value(Returned::InvokeToString)),
-            }),
-        };
-    }
-
-    let object = pin!(to_object(host, budget, heap, receiver)).await?;
-    let (tag, fallback) = if let Some(object) = object {
-        let fallback = builtin_tag(heap.kind(object)?);
-        let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToStringTag)?);
-        match access::get(host, budget, heap, object, key)? {
-            Get::Value(value) => (value, fallback),
-            Get::Getter(callee) => {
-                return Ok(CallStep::Call {
-                    callee,
-                    receiver: Value::Object(object),
-                    args: Arguments::None,
-                    resume: Resume(Action::Value(Returned::Tag(fallback))),
-                });
-            }
-        }
-    } else if matches!(receiver, Value::Undefined) {
-        (Value::Undefined, "[object Undefined]")
-    } else {
-        (Value::Undefined, "[object Null]")
+    let name = b"toString".map(u16::from);
+    let Some(target) = pin!(access::named_v(host, budget, heap, receiver, &name)).await? else {
+        return Ok(Complete(TYPE_ERROR));
     };
-    pin!(tag_string(host, budget, heap, tag, fallback)).await
+    // Invoke uses GetV, preserving the original receiver for both calls.
+    match target {
+        Get::Value(target) => invoke(heap, target, receiver),
+        Get::Getter(callee) => Ok(CallStep::Call {
+            callee,
+            receiver,
+            args: Arguments::None,
+            resume: Resume(Action::Value(Returned::InvokeToString)),
+        }),
+    }
 }
 
 fn invoke<H>(
@@ -554,69 +534,4 @@ where
         });
     }
     Ok(Complete(TYPE_ERROR))
-}
-
-async fn tag_string<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    value: Value,
-    fallback: &'static str,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let Value::String(tag) = value else {
-        pin!(heap.reserve(host, budget, 1, fallback.len())).await?;
-        return Ok(Complete(Return(Value::String(
-            heap.intern_str(host, budget, fallback)?,
-        ))));
-    };
-    let count = heap
-        .string(tag)?
-        .len()
-        .checked_add("[object ]".len())
-        .ok_or(Fault::Overflow)?;
-    pin!(heap.reserve(host, budget, 1, count)).await?;
-    let id = heap.create_string(host, budget, count, |strings, output, budget| {
-        let text = strings.get(tag).ok_or(Fault::InvalidState)?;
-        let mut dest = output.iter_mut();
-        for unit in "[object "
-            .encode_utf16()
-            .chain(text.iter().copied())
-            .chain("]".encode_utf16())
-        {
-            budget.charge(host, Resource::Fuel, 1)?;
-            *dest.next().ok_or(Fault::Capacity)? = unit;
-        }
-        if dest.next().is_some() {
-            return Err(Fault::InvalidState);
-        }
-        Ok(count)
-    })?;
-    Ok(Complete(Return(Value::String(id))))
-}
-
-const fn builtin_tag(kind: ObjectKind) -> &'static str {
-    if kind.is_callable() {
-        "[object Function]"
-    } else if matches!(kind, ObjectKind::Array { .. }) {
-        "[object Array]"
-    } else if matches!(kind, ObjectKind::Arguments { .. }) {
-        "[object Arguments]"
-    } else if matches!(kind, ObjectKind::Boolean(_)) {
-        "[object Boolean]"
-    } else if matches!(kind, ObjectKind::Error) {
-        "[object Error]"
-    } else if matches!(kind, ObjectKind::Number(_)) {
-        "[object Number]"
-    } else if matches!(kind, ObjectKind::String(_)) {
-        "[object String]"
-    } else if matches!(kind, ObjectKind::Date(_)) {
-        "[object Date]"
-    } else if matches!(kind, ObjectKind::RegExp { .. }) {
-        "[object RegExp]"
-    } else {
-        "[object Object]"
-    }
 }
