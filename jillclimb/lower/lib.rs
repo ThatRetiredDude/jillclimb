@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use core::pin::pin;
+
 use bytecode::{
     Builder, CodeHost, CompileOptions, Constant, Goal, Instruction, Layout, Program, Register,
     Sections,
@@ -94,9 +96,8 @@ where
     }
     // Each suspended operation represents a distinct node in the tree.
     let slots = nodes.len();
-    let (mut storage, mut memory) = budget
-        .storage(host, slots, || host.lower_frames(slots))
-        .await?;
+    let (mut storage, mut memory) =
+        pin!(budget.storage(host, slots, || host.lower_frames(slots))).await?;
     // Keep one checked view across both passes and the intervening host call.
     let frames = storage.as_mut();
     memory.check(host)?;
@@ -108,8 +109,15 @@ where
         Pass::new(host, &mut memory, source, children, frames, None),
         root,
     )?;
-    let (mut builder, mut code) =
-        Builder::with_sections(host, &mut memory, source, options, layout, sections).await?;
+    let (mut builder, mut code) = pin!(Builder::with_sections(
+        host,
+        &mut memory,
+        source,
+        options,
+        layout,
+        sections
+    ))
+    .await?;
     run(
         Pass::new(
             host,
@@ -121,7 +129,7 @@ where
         ),
         root,
     )?;
-    let program = builder.finish(host, &mut code).await?;
+    let program = pin!(builder.finish(host, &mut code)).await?;
     code.keep();
     Ok(program)
 }
