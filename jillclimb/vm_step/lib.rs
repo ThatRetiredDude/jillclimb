@@ -109,23 +109,26 @@ impl<'a> Action<'a> {
                 Self::Heap(HeapAction::Property(Property::Object(dst)))
             }
             Instruction::NewArray { dst } => Self::Heap(HeapAction::Property(Property::Array(dst))),
+            Instruction::ToPropertyKey { dst, src } => {
+                Self::Heap(HeapAction::Property(Property::Key(dst, read(slots, src)?)))
+            }
             Instruction::GetProperty { dst, object, key } => Self::Heap(HeapAction::Property(
                 Property::Get(dst, read(slots, object)?, read(slots, key)?),
             )),
             Instruction::SetProperty {
-                object,
-                key,
-                value,
-                strict,
-            } => Self::Heap(HeapAction::Property(Property::Set(
-                read(slots, object)?,
-                read(slots, key)?,
-                read(slots, value)?,
-                strict,
-            ))),
-            Instruction::DefineProperty { object, key, value } => Self::Heap(HeapAction::Property(
-                Property::Define(read(slots, object)?, read(slots, key)?, read(slots, value)?),
-            )),
+                object, key, value, ..
+            }
+            | Instruction::DefineProperty { object, key, value } => {
+                let object = read(slots, object)?;
+                let key = read(slots, key)?;
+                let value = read(slots, value)?;
+                let op = if let Instruction::SetProperty { strict, .. } = instruction {
+                    Property::Set(object, key, value, strict)
+                } else {
+                    Property::Define(object, key, value)
+                };
+                Self::Heap(HeapAction::Property(op))
+            }
             Instruction::Declare { .. } => Self::Heap(HeapAction::Declare),
             Instruction::Initialize { name, src } => {
                 Self::Heap(HeapAction::Name(name, Name::Initialize(read(slots, src)?)))
@@ -172,9 +175,6 @@ impl<'a> Action<'a> {
                 read(slots, object)?,
                 read(slots, value)?,
             )),
-            Instruction::ToPropertyKey { dst, src } => {
-                Self::Heap(HeapAction::PropertyKey(dst, read(slots, src)?))
-            }
             Instruction::ToString { dst, src } => Self::Heap(HeapAction::Expression(
                 dst,
                 Expression::String(read(slots, src)?),
@@ -360,7 +360,6 @@ pub enum HeapAction<'a> {
     Symbol(Register, WellKnownSymbol),
     SuppressedError(Register, Value, Value),
     SetPrototype(Value, Value),
-    PropertyKey(Register, Value),
 }
 
 impl HeapAction<'_> {
@@ -395,7 +394,7 @@ impl HeapAction<'_> {
                 let op = Name::StoreBlockFunction(context.base, value);
                 return pin!(op.run(&mut bindings, program, id)).await;
             }
-            Self::Property(op) => return pin!(op.run(host, budget, heap)).await,
+            Self::Property(op) => return pin!(op.run(host, budget, heap, integers)).await,
             Self::Expression(dst, op) => {
                 return pin!(op.run(host, budget, heap, integers, dst)).await;
             }
@@ -460,14 +459,6 @@ impl HeapAction<'_> {
                     }
                 }
                 Step::Next
-            }
-            Self::PropertyKey(dst, value) => {
-                let key = pin!(coerce::to_property_key(host, budget, heap, value)).await?;
-                let value = match key {
-                    PropertyKey::String(id) => Value::String(id),
-                    PropertyKey::Symbol(id) => Value::Symbol(id),
-                };
-                Step::Write(dst, value)
             }
         };
         Ok(direct.into())

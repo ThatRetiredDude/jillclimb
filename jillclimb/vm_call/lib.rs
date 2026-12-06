@@ -8,7 +8,7 @@ use core::pin::pin;
 use bigint_store::{BigIntHost, BigInts};
 use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
-use bytecode::{FunctionId, Register};
+use bytecode::{FunctionId, Register, UnaryOp};
 use call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
@@ -58,6 +58,8 @@ pub enum Resume {
     Forward(vm_forward::Resume),
     BigInt(bigint_builtin::Resume),
     Operand(operand::Resume),
+    Property(access_vm::Resume),
+    Name { typeof_name: bool },
 }
 
 /// A checked register window or inputs owned by a native continuation.
@@ -407,6 +409,33 @@ where
             ))
             .await?
             .map_resume(Resume::BigInt),
+            Resume::Property(next) => pin!(access_vm::resume(
+                self.host,
+                view.budget,
+                self.heap,
+                self.integers,
+                next,
+                result
+            ))
+            .await?
+            .map_resume(Resume::Property),
+            Resume::Name { typeof_name } => {
+                view.budget.charge(self.host, Resource::Fuel, 1)?;
+                match result {
+                    Err(value) => CallStep::Complete(BuiltinStep::Throw(value)),
+                    Ok(value) if typeof_name => pin!(operand::begin_unary(
+                        self.host,
+                        view.budget,
+                        self.heap,
+                        self.integers,
+                        UnaryOp::Typeof,
+                        value
+                    ))
+                    .await?
+                    .map_resume(Resume::Operand),
+                    Ok(value) => CallStep::Complete(BuiltinStep::Return(value)),
+                }
+            }
             Resume::Operand(next) => pin!(operand::resume(
                 self.host,
                 view.budget,

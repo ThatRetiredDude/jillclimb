@@ -22,6 +22,8 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 /// converts its key after evaluating the right-hand side.
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
+    /// Convert a key on its own. Compound references check their base
+    /// before this step. Computed definitions have no base to check.
     ResolveKey,
     Get,
     Set {
@@ -55,9 +57,13 @@ struct Reference {
 
 impl Reference {
     const fn invalid(self) -> bool {
-        matches!(self.receiver, Value::Undefined | Value::Null)
-            || (matches!(self.action, Action::Define(_))
-                && !matches!(self.receiver, Value::Object(_)))
+        match self.action {
+            Action::ResolveKey => false,
+            Action::Get | Action::Set { .. } => {
+                matches!(self.receiver, Value::Undefined | Value::Null)
+            }
+            Action::Define(_) => !matches!(self.receiver, Value::Object(_)),
+        }
     }
 
     async fn converted<H>(
@@ -245,7 +251,7 @@ impl Reference {
     }
 }
 
-/// Require an object-coercible receiver before any observable key conversion.
+/// Reads and writes check the receiver before any observable key conversion.
 pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
@@ -445,6 +451,10 @@ pub async fn resolve_key<H>(
 where
     H: HeapHost,
 {
+    budget.check(host)?;
+    if matches!(receiver, Value::Undefined | Value::Null) {
+        return Ok(TYPE_ERROR);
+    }
     pin!(
         Reference {
             receiver,
