@@ -92,8 +92,7 @@ pub enum Method {
     Promise(promise_builtin::Resume),
     Builtin(builtin::Resume),
     Json(json_builtin::Resume),
-    Number(number_builtin::Resume),
-    BigInt(bigint_builtin::Resume),
+    Numeric(numeric_call::Resume),
     Collection(collection_builtin::Resume),
 }
 
@@ -539,12 +538,12 @@ where
             ))
             .await?;
             return self.host_result(stack, response);
-        } else if let ObjectKind::Builtin(Builtin::Number(method)) = kind {
+        } else if let Some(method) = numeric_call::resolve(self.heap, kind)? {
             builtin::check_call(host, view.budget, self.heap, call)?;
             invoke!(
                 output,
-                Method::Number,
-                number_builtin::begin(host, view.budget, self.heap, self.integers, method, call)
+                Method::Numeric,
+                numeric_call::begin(host, view.budget, self.heap, self.integers, method, call)
             );
         } else if let ObjectKind::Builtin(Builtin::Collection(method)) = kind {
             invoke!(
@@ -566,12 +565,6 @@ where
                 output,
                 Method::Temporal,
                 temporal_builtin::begin(host, view.budget, self.heap, self.integers, builtin, call)
-            );
-        } else if let ObjectKind::Builtin(Builtin::BigInt(method)) = kind {
-            invoke!(
-                output,
-                Method::BigInt,
-                bigint_builtin::begin(host, view.budget, self.heap, self.integers, method, call)
             );
         } else if let ObjectKind::Builtin(method) = kind
             && view_vm::handles(self.heap, method, call)?
@@ -784,11 +777,22 @@ where
                     constructor_check(host, self.programs)
                 )
             ),
-            Method::Number(next) => invoke!(
-                output,
-                Method::Number,
-                number_builtin::resume(host, view.budget, self.heap, self.integers, next, result)
-            ),
+            Method::Numeric(next) => {
+                let call = native.call(view.arguments)?;
+                invoke!(
+                    output,
+                    Method::Numeric,
+                    numeric_call::resume(
+                        host,
+                        view.budget,
+                        self.heap,
+                        self.integers,
+                        next,
+                        call,
+                        result
+                    )
+                );
+            }
             Method::Collection(next) => {
                 let call = native.call(view.arguments)?;
                 invoke!(
@@ -821,11 +825,6 @@ where
                     )
                 );
             }
-            Method::BigInt(next) => invoke!(
-                output,
-                Method::BigInt,
-                bigint_builtin::resume(host, view.budget, self.heap, self.integers, next, result)
-            ),
         }
         advance(host, stack, output?.map_resume(Resume::Method))
     }

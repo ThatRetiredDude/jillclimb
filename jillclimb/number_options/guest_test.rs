@@ -116,6 +116,62 @@ fn inherited_options() {
     );
 }
 
+/// The intrinsic locale formatter reads the original Number slot and
+/// observes locale and digit hooks even after replacement of Intl methods.
+#[test]
+fn locale_string() {
+    expect_true(
+        r"
+        var log = '';
+        var boxed = new Number(-12.5);
+        boxed.valueOf = function() { throw true; };
+        var locales = [{toString: function() {log += 'a'; return 'en-u-nu-mathbold';}}];
+        var opts = {minimumFractionDigits: {valueOf: function() {log += 'c'; return 3;}}};
+        Object.defineProperty(opts, 'trailingZeroDisplay', {get: function() {
+            log += 'b';
+            opts.minimumFractionDigits = 1;
+            return 'auto';
+        }});
+        Intl.NumberFormat = function() { throw true; };
+        boxed.toLocaleString(locales, opts) === '-𝟏𝟐.𝟓𝟎𝟎' && log === 'abc' &&
+            Number.prototype.toLocaleString.call(-0) === '-0';
+    ",
+    );
+}
+
+/// Receiver validation takes precedence over locale access. For a valid
+/// receiver, even NaN, locale and option exceptions remain observable.
+#[test]
+fn locale_receiver() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let evaluate = |source: &str| {
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        run(realm.execute(&program))
+    };
+    evaluate(
+        r"
+        var meth = Number.prototype.toLocaleString;
+        var hook = {toString: function() {throw false;}};
+        var fake = Object.create(Number.prototype);
+    ",
+    )
+    .unwrap();
+    let Err(ExecutionError::Exception(reason)) = evaluate("meth.call(fake, [hook])") else {
+        panic!()
+    };
+    assert_eq!(realm.error_kind(reason).unwrap(), Some(ErrorKind::Type));
+    for source in [
+        "meth.call(0, [hook])",
+        "meth.call(NaN, 'en', {style: hook})",
+    ] {
+        assert!(matches!(
+            evaluate(source),
+            Err(ExecutionError::Exception(Value::Boolean(false)))
+        ));
+    }
+}
+
 /// A coercion result of undefined is a supplied value. Throws survive
 /// unchanged, and a foreign exception cannot mask a prior range error.
 #[test]

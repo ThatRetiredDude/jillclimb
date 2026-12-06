@@ -475,7 +475,8 @@ where
     .await
 }
 
-fn this_number_value<H>(heap: &Heap<H>, receiver: Value) -> Result<Option<f64>, Fault<H::Error>>
+/// Read the primitive or its wrapper's slot without invoking guest code.
+pub fn this_number_value<H>(heap: &Heap<H>, receiver: Value) -> Result<Option<f64>, Fault<H::Error>>
 where
     H: HeapHost,
 {

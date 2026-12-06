@@ -23,8 +23,14 @@ pub struct Resume(Next);
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Prototype,
-    Options(ObjectId, number_options::Resume),
+    Options(Purpose, number_options::Resume),
     Convert(Display, primitive::Resume),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Purpose {
+    Construct(ObjectId),
+    LocaleString(Value),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,7 +136,14 @@ where
             Intrinsic::NumberFormatPrototype,
         )? {
             Prototype::Ready(prototype) => {
-                pin!(construct(host, budget, heap, prototype, call)).await
+                pin!(configure(
+                    host,
+                    budget,
+                    heap,
+                    Purpose::Construct(prototype),
+                    call
+                ))
+                .await
             }
             Prototype::Getter(callee) => Ok(CallStep::Call {
                 callee,
@@ -192,6 +205,32 @@ where
     pin!(display.begin(host, budget, heap, call.arg(0))).await
 }
 
+/// A validated receiver uses the intrinsic formatter even if a script
+/// replaces Intl.NumberFormat or its methods. No temporary object escapes.
+pub async fn locale<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    value: Value,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    if call.new_target.is_some() {
+        return Ok(TYPE_ERROR);
+    }
+    pin!(configure(
+        host,
+        budget,
+        heap,
+        Purpose::LocaleString(value),
+        call
+    ))
+    .await
+}
+
 /// Invoke a cached format function independently of its receiver.
 pub async fn invoke<H>(
     host: &H,
@@ -238,11 +277,18 @@ where
         Next::Prototype => {
             let prototype =
                 to_object::prototype_value(heap, value, Intrinsic::NumberFormatPrototype)?;
-            pin!(construct(host, budget, heap, prototype, call)).await
+            pin!(configure(
+                host,
+                budget,
+                heap,
+                Purpose::Construct(prototype),
+                call
+            ))
+            .await
         }
-        Next::Options(prototype, next) => {
+        Next::Options(purpose, next) => {
             let step = pin!(number_options::resume(host, budget, heap, next, Ok(value))).await?;
-            pin!(configured(host, budget, heap, prototype, step)).await
+            pin!(configured(host, budget, heap, purpose, step)).await
         }
         Next::Convert(display, next) => {
             let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
@@ -251,11 +297,11 @@ where
     }
 }
 
-async fn construct<H>(
+async fn configure<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    prototype: ObjectId,
+    purpose: Purpose,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -269,14 +315,14 @@ where
         call.arg(1)
     ))
     .await?;
-    pin!(configured(host, budget, heap, prototype, step)).await
+    pin!(configured(host, budget, heap, purpose, step)).await
 }
 
 async fn configured<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    prototype: ObjectId,
+    purpose: Purpose,
     step: number_options::Step,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -285,12 +331,28 @@ where
     let resolved = match step {
         number_options::Step::Ready(resolved) => resolved,
         number_options::Step::Invoke(call) => {
-            return Ok(call.map_resume(|next| Resume(Next::Options(prototype, next))));
+            return Ok(call.map_resume(|next| Resume(Next::Options(purpose, next))));
         }
     };
-    let outcome = pin!(number_format_builtin::construct(
-        host, budget, heap, prototype, resolved
-    ))
-    .await?;
+    let outcome = match purpose {
+        Purpose::Construct(prototype) => {
+            pin!(number_format_builtin::construct(
+                host, budget, heap, prototype, resolved
+            ))
+            .await?
+        }
+        Purpose::LocaleString(value) => {
+            pin!(number_format_builtin::format(
+                host,
+                budget,
+                heap,
+                resolved.options,
+                value,
+                None,
+                Output::Text
+            ))
+            .await?
+        }
+    };
     Ok(CallStep::Complete(outcome))
 }

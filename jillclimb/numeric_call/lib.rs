@@ -1,0 +1,139 @@
+//! Numeric operations that share the calling realm's integer store.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use bigint_store::{BigIntHost, BigInts};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use heap::{Heap, HeapHost, ObjectKind};
+use intrinsic::{BigIntMethod, Builtin, NumberFormatMethod, NumberMethod};
+use policy::{Budget, Fault};
+use value::{ObjectId, Value};
+
+// Poll each family into the same destination on the native stack.
+macro_rules! invoke {
+    ($output:ident, $family:ident, $handler:expr) => {
+        pin!(call::wrap(pin!($handler), Resume::$family, &mut $output)).await
+    };
+}
+
+const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
+
+/// Only the original formatter brand identifies a bound number formatter.
+pub enum Method {
+    Number(NumberMethod),
+    BigInt(BigIntMethod),
+    Format(NumberFormatMethod),
+    Bound(ObjectId),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Resume {
+    Number(number_builtin::Resume),
+    BigInt(bigint_builtin::Resume),
+    Format(number_format_call::Resume),
+}
+
+pub fn resolve<H>(heap: &Heap<H>, kind: ObjectKind) -> Result<Option<Method>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let ObjectKind::Builtin(Builtin::Number(method)) = kind {
+        return Ok(Some(Method::Number(method)));
+    }
+    if let ObjectKind::Builtin(Builtin::BigInt(method)) = kind {
+        return Ok(Some(Method::BigInt(method)));
+    }
+    if let ObjectKind::Builtin(Builtin::NumberFormat(method)) = kind {
+        return Ok(Some(Method::Format(method)));
+    }
+    if let ObjectKind::FormatFunction(id) = kind
+        && matches!(heap.kind(id)?, ObjectKind::NumberFormat { .. })
+    {
+        return Ok(Some(Method::Bound(id)));
+    }
+    Ok(None)
+}
+
+/// Select the operation before any guest-visible coercion.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &mut BigInts<H>,
+    method: Method,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    let mut output = Err(Fault::InvalidState);
+    match method {
+        Method::Number(NumberMethod::ToLocaleString) => {
+            let Some(number) = number_builtin::this_number_value(heap, call.receiver)? else {
+                return Ok(TYPE_ERROR);
+            };
+            invoke!(
+                output,
+                Format,
+                number_format_call::locale(host, budget, heap, Value::Number(number), call)
+            );
+        }
+        Method::Number(method) => invoke!(
+            output,
+            Number,
+            number_builtin::begin(host, budget, heap, integers, method, call)
+        ),
+        Method::BigInt(method) => invoke!(
+            output,
+            BigInt,
+            bigint_builtin::begin(host, budget, heap, integers, method, call)
+        ),
+        Method::Format(method) => invoke!(
+            output,
+            Format,
+            number_format_call::begin(host, budget, heap, method, call)
+        ),
+        Method::Bound(formatter) => invoke!(
+            output,
+            Format,
+            number_format_call::invoke(host, budget, heap, formatter, call)
+        ),
+    }
+    output
+}
+
+/// Guest returns and throws continue in the initiating numeric operation.
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &mut BigInts<H>,
+    state: Resume,
+    call: Call<'_>,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    let mut output = Err(Fault::InvalidState);
+    match state {
+        Resume::Number(next) => invoke!(
+            output,
+            Number,
+            number_builtin::resume(host, budget, heap, integers, next, result)
+        ),
+        Resume::BigInt(next) => invoke!(
+            output,
+            BigInt,
+            bigint_builtin::resume(host, budget, heap, integers, next, result)
+        ),
+        Resume::Format(next) => invoke!(
+            output,
+            Format,
+            number_format_call::resume(host, budget, heap, next, call, result)
+        ),
+    }
+    output
+}

@@ -5,7 +5,6 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
-        "//jillclimb/bigint_builtin",
         "//jillclimb/bigint_store",
         "//jillclimb/buffers",
         "//jillclimb/builtin",
@@ -25,7 +24,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
         "//jillclimb/json_builtin",
-        "//jillclimb/number_builtin",
+        "//jillclimb/numeric_call",
         "//jillclimb/operand",
         "//jillclimb/policy",
         "//jillclimb/programs",
