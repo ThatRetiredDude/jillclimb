@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "parser",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/parse_core",
+        "//jillclimb/parse_expr",
+        "//jillclimb/parse_stmt",
+        "//jillclimb/policy",
+        "//jillclimb/syntax",
+    ],
+)
+
+host_test(
+    name = "parser_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":parser",
+        "//jillclimb/policy",
+    ],
+)

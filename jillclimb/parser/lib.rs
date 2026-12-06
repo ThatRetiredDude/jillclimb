@@ -1,0 +1,207 @@
+//! Nonrecursive script and module parsing with host-owned scratch storage.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::future::Future;
+
+use parse_core::{Action, Context, Cursor, Error, Reader, Rule};
+use policy::{Budget, Fault, Host, Reservation, Resource};
+
+pub use parse_core::ParseError;
+pub use syntax::{Id, Kind, Node, Span};
+
+pub trait ParseHost: Host {
+    type ParseNodes: AsRef<[Node]> + AsMut<[Node]>;
+    type ParseFrames: AsRef<[ParseFrame]> + AsMut<[ParseFrame]>;
+
+    fn parse_nodes(
+        &self,
+        slots: usize,
+    ) -> impl Future<Output = Result<Self::ParseNodes, Self::Error>>;
+    fn parse_frames(
+        &self,
+        slots: usize,
+    ) -> impl Future<Output = Result<Self::ParseFrames, Self::Error>>;
+}
+
+pub struct Tree<B> {
+    buffer: B,
+    used: usize,
+}
+
+impl<B: AsRef<[Node]>> Tree<B> {
+    pub fn nodes(&self) -> Option<&[Node]> {
+        self.buffer.as_ref().get(..self.used)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ParseFrame {
+    context: Context,
+    state: State,
+}
+
+impl ParseFrame {
+    fn new(rule: Rule, context: Context) -> Result<Self, Error> {
+        let state = if matches!(
+            rule,
+            Rule::Program | Rule::Block | Rule::Body | Rule::Statement | Rule::Item
+        ) {
+            State::Statement(parse_stmt::State::new(rule))
+        } else if matches!(rule, Rule::Expression { .. }) {
+            State::Expression(parse_expr::State::new(rule))
+        } else {
+            // TODO(anp) dispatch additional grammar as its productions land.
+            return Err(Error::Unsupported);
+        };
+        Ok(Self { context, state })
+    }
+
+    fn step(
+        &mut self,
+        cursor: &mut Cursor<'_>,
+        nodes: &mut [Node],
+    ) -> Result<(Action, Option<Node>), Error> {
+        let mut reader = Reader::new(self.context, cursor, nodes);
+        let action = match &mut self.state {
+            State::Statement(state) => state.step(&mut reader)?,
+            State::Expression(state) => state.step(&mut reader)?,
+        };
+        self.context = reader.context;
+        Ok((action, reader.finish()))
+    }
+}
+
+impl Default for ParseFrame {
+    fn default() -> Self {
+        Self {
+            context: Context::default(),
+            state: State::Statement(parse_stmt::State::new(Rule::Program)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum State {
+    Statement(parse_stmt::State),
+    Expression(parse_expr::State),
+}
+
+/// Charge source bytes and parser work even if grammar fails. Only storage
+/// for the resulting tree remains charged on success.
+pub async fn parse<H>(
+    host: &H,
+    budget: &mut Budget,
+    source: &str,
+    module: bool,
+    strict: bool,
+) -> Result<Tree<H::ParseNodes>, ParseError<H::Error>>
+where
+    H: ParseHost,
+{
+    budget.charge(host, Resource::SourceBytes, source.len())?;
+    budget.charge(host, Resource::ParseWork, source.len())?;
+    u32::try_from(source.len()).map_err(|_| Fault::Overflow)?;
+    let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
+    let mut cursor = Cursor::new(source, module);
+    let initial = source.len().clamp(1, 8);
+    let mut nodes = memory
+        .extend_storage(host, initial, || host.parse_nodes(initial))
+        .await?;
+    let mut frames = memory
+        .extend_storage(host, initial, || host.parse_frames(initial))
+        .await?;
+    let mut used = 0;
+    let mut depth = 1_usize;
+    let context = Context {
+        module,
+        strict: strict || module,
+        ..Context::default()
+    };
+    *frames.as_mut().first_mut().ok_or(Fault::Capacity)? = ParseFrame::new(Rule::Program, context)?;
+
+    while let Some(index) = depth.checked_sub(1) {
+        memory.charge(host, Resource::ParseWork, 1)?;
+        let frame = frames.as_mut().get_mut(index).ok_or(Fault::Capacity)?;
+        let (action, pending) = frame.step(
+            &mut cursor,
+            nodes.as_mut().get_mut(..used).ok_or(Fault::Capacity)?,
+        )?;
+        let context = frame.context;
+        if let Some(node) = pending {
+            if used == nodes.as_ref().len() {
+                grow(host, &mut memory, &mut nodes, |slots| {
+                    host.parse_nodes(slots)
+                })
+                .await?;
+            }
+            *nodes.as_mut().get_mut(used).ok_or(Fault::Capacity)? = node;
+            used = used.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        let (rule, context) = match action {
+            Action::Done => {
+                depth = index;
+                continue;
+            }
+            Action::Next => continue,
+            Action::Call(rule) => (rule, context),
+            Action::CallIn(rule, context) => (rule, context),
+        };
+        if depth == frames.as_ref().len() {
+            grow(host, &mut memory, &mut frames, |slots| {
+                host.parse_frames(slots)
+            })
+            .await?;
+        }
+        *frames.as_mut().get_mut(depth).ok_or(Fault::Capacity)? = ParseFrame::new(rule, context)?;
+        depth = depth.checked_add(1).ok_or(Fault::Overflow)?;
+    }
+    let size = size_of_val(frames.as_ref());
+    drop(frames);
+    memory.shrink(size)?;
+    let tree = Tree {
+        buffer: nodes,
+        used,
+    };
+    let root = tree
+        .nodes()
+        .and_then(|nodes| nodes.last())
+        .ok_or(Fault::InvalidState)?;
+    let kind = if module { Kind::Module } else { Kind::Script };
+    if root.kind != kind || root.subtree_start != 0 {
+        return Err(Fault::InvalidState.into());
+    }
+    memory.check(host)?;
+    memory.keep();
+    Ok(tree)
+}
+
+/// Account for both allocations until the old buffer has been dropped.
+async fn grow<H, T, B, F>(
+    host: &H,
+    memory: &mut Reservation<'_>,
+    buffer: &mut B,
+    request: impl FnOnce(usize) -> F,
+) -> Result<(), Fault<H::Error>>
+where
+    H: Host,
+    T: Copy,
+    B: AsRef<[T]> + AsMut<[T]>,
+    F: Future<Output = Result<B, H::Error>>,
+{
+    let used = buffer.as_ref().len();
+    let capacity = used.checked_mul(2).ok_or(Fault::Overflow)?;
+    let mut next = memory
+        .extend_storage(host, capacity, || request(capacity))
+        .await?;
+    memory.charge(host, Resource::ParseWork, used)?;
+    let src = buffer.as_ref().get(..used).ok_or(Fault::Capacity)?;
+    let size = size_of_val(src);
+    next.as_mut()
+        .get_mut(..used)
+        .ok_or(Fault::Capacity)?
+        .copy_from_slice(src);
+    *buffer = next;
+    memory.shrink(size)
+}
