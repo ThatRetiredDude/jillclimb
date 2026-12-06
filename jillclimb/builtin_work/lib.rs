@@ -92,6 +92,7 @@ pub enum Method {
     Flat,
     Sort(ArrayMethod),
     TypedSort(TypedArrayMethod),
+    TypedFactory(typed_factory::Method),
     String(StringMethod),
     Replace(StringMethod),
 }
@@ -112,6 +113,7 @@ pub enum Resume {
     Flat(array_flat::Resume),
     Sort(array_sort::Resume),
     TypedSort(typed_sort::Resume),
+    TypedFactory(typed_factory::Resume),
     String(string_arguments::Resume),
     Replace(string_call::Resume),
 }
@@ -338,6 +340,9 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
         if typed_sort::handles(method) {
             return Some(Method::TypedSort(method));
         }
+        if let Some(factory) = typed_factory::Method::select(method) {
+            return Some(Method::TypedFactory(factory));
+        }
         if array_join::handles_typed(method) {
             return Some(Method::TypedJoin(method));
         }
@@ -440,6 +445,14 @@ where
         Method::TypedSort(method) => {
             let step = typed_sort::begin(&mut context.views(budget, heap), method, call)?;
             return Ok(step.map_resume(Resume::TypedSort));
+        }
+        Method::TypedFactory(method) => {
+            let target = method.target(call, |id| context.is_constructor(budget, heap, id))?;
+            invoke!(
+                output,
+                Resume::TypedFactory,
+                method.begin(&mut context.views(budget, heap), call, target)
+            )
         }
         Method::String(method) => invoke!(
             output,
@@ -566,6 +579,11 @@ where
             output,
             Resume::TypedSort,
             typed_sort::resume(&mut context.views(budget, heap), registers, next, result)
+        ),
+        Resume::TypedFactory(next) => invoke!(
+            output,
+            Resume::TypedFactory,
+            next.resume(&mut context.views(budget, heap), call, registers, result)
         ),
         Resume::String(next) => invoke!(
             output,

@@ -7,7 +7,7 @@ use core::pin::pin;
 use access::Get;
 use bigint_store::{BigIntHost, BigInts};
 use binary::{ElementType, Numeric};
-use buffer_builtin::{Failure, Inputs};
+use buffer_builtin::{Backing, Failure, Inputs};
 use buffers::BufferHost;
 use call::{Call, ErrorKind};
 use heap::{HeapHost, ObjectKind, index_units};
@@ -35,6 +35,56 @@ macro_rules! names {
             })+
             None
         }
+    }
+}
+
+/// The element kind and the prototype resolved for a concrete constructor.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub element: ElementType,
+    pub prototype: ObjectId,
+}
+
+impl Layout {
+    pub const fn allocate(self, length: usize, source: Source<'_>) -> Creation<'_> {
+        Creation::Allocate {
+            prototype: self.prototype,
+            element: self.element,
+            length,
+            source,
+        }
+    }
+
+    pub fn copy<E>(self, indexed: Indexed) -> Result<Creation<'static>, Failure<E>> {
+        let shape = indexed.backing.shape;
+        indexed.view.bounds(shape)?;
+        if indexed.view.element().is_bigint() != self.element.is_bigint() {
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
+        let source = Source::View(indexed, Selection::Raw { first: 0 });
+        Ok(self.allocate(indexed.view.length(shape), source))
+    }
+
+    /// Alignment precedes length conversion, even for a detached buffer.
+    pub const fn offset<E>(self, offset: usize) -> Result<usize, Failure<E>> {
+        if !offset.is_multiple_of(self.element.size()) {
+            return Err(Failure::Guest(ErrorKind::Range));
+        }
+        Ok(offset)
+    }
+
+    pub fn alias<E>(
+        self,
+        backing: Backing,
+        offset: usize,
+        length: Option<usize>,
+    ) -> Result<Creation<'static>, Failure<E>> {
+        let view = TypedArray::new(self.element, backing.shape, offset, length)?;
+        Ok(Creation::Alias {
+            prototype: self.prototype,
+            buffer: backing.object,
+            view,
+        })
     }
 }
 
@@ -102,6 +152,26 @@ impl Creation<'_> {
         pending.commit()?;
         batch.commit();
         Ok(object)
+    }
+}
+
+/// Only a primitive first argument is converted before prototype lookup.
+#[derive(Clone, Copy, Debug)]
+pub enum Argument {
+    Length(usize),
+    Object(ObjectId),
+}
+
+impl Argument {
+    pub fn new<H>(input: &mut Inputs<'_, H>, value: Value) -> Result<Self, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost,
+    {
+        if let Value::Object(object) = value {
+            Ok(Self::Object(object))
+        } else {
+            Ok(Self::Length(input.index(value)?))
+        }
     }
 }
 
@@ -243,6 +313,14 @@ names! {
     Float64 => Float64Array,
 }
 
+pub const fn default_prototype<E>(element: ElementType) -> Result<Intrinsic, Fault<E>> {
+    let Role::Constructor { prototype, .. } = constructor(element).definition().role else {
+        return Err(Fault::InvalidState);
+    };
+    Ok(prototype)
+}
+
+/// Direct construction when no guest call or iterator work window is required.
 pub fn construct<'a, H>(
     state: &mut Views<'_, H>,
     element: ElementType,
@@ -252,64 +330,31 @@ where
     H: HeapHost + BufferHost + BigIntHost,
 {
     let target = call.new_target.ok_or(Failure::Guest(ErrorKind::Type))?;
-    let Role::Constructor { prototype, .. } = constructor(element).definition().role else {
-        return Err(Fault::InvalidState.into());
-    };
-    let Value::Object(object) = call.arg(0) else {
-        let length = state.inputs().index(call.arg(0))?;
-        let prototype = get_prototype_from_constructor(
-            state.host,
-            state.budget,
-            state.heap,
-            target,
-            prototype,
-        )?;
-        return Ok(Creation::Allocate {
-            prototype,
-            element,
-            length,
-            source: Source::Zeros,
-        });
-    };
+    let default = default_prototype(element)?;
+    let argument = Argument::new(&mut state.inputs(), call.arg(0))?;
     let prototype =
-        get_prototype_from_constructor(state.host, state.budget, state.heap, target, prototype)?;
+        get_prototype_from_constructor(state.host, state.budget, state.heap, target, default)?;
+    let layout = Layout { element, prototype };
+    let object = match argument {
+        Argument::Length(n) => return Ok(layout.allocate(n, Source::Zeros)),
+        Argument::Object(id) => id,
+    };
     let kind = state.heap.kind(object)?;
     if matches!(kind, ObjectKind::ArrayBuffer(_)) {
         let mut input = state.inputs();
-        let offset = input.index(call.arg(1))?;
-        if !offset.is_multiple_of(element.size()) {
-            return Err(Failure::Guest(ErrorKind::Range));
-        }
+        let offset = layout.offset(input.index(call.arg(1))?)?;
         let length = input.optional_index(call.arg(2))?;
-        let shape = input.buffer(Value::Object(object))?.shape;
-        let view = TypedArray::new(element, shape, offset, length)?;
-        return Ok(Creation::Alias {
-            prototype,
-            buffer: object,
-            view,
-        });
+        return layout.alias(input.buffer(Value::Object(object))?, offset, length);
     }
-    let (length, source) = if matches!(kind, ObjectKind::TypedArray { .. }) {
-        let indexed = state.indexed(object)?;
-        indexed.view.bounds(indexed.backing.shape)?;
-        if indexed.view.element().is_bigint() != element.is_bigint() {
-            return Err(Failure::Guest(ErrorKind::Type));
-        }
-        (
-            indexed.view.length(indexed.backing.shape),
-            Source::View(indexed, Selection::Raw { first: 0 }),
-        )
-    } else {
-        elements(state, object, element)?
-    };
-    Ok(Creation::Allocate {
-        prototype,
-        element,
-        length,
-        source,
-    })
+    if matches!(kind, ObjectKind::TypedArray { .. }) {
+        return layout.copy(state.indexed(object)?);
+    }
+    let (length, source) = elements(state, object, element)?;
+    Ok(layout.allocate(length, source))
 }
 
+/// Direct factory calls are limited to inert inputs. The VM routes
+/// factories that can invoke guest code through a native work frame.
 pub fn factory<'a, H>(
     state: &mut Views<'_, H>,
     method: TypedArrayMethod,
@@ -326,7 +371,6 @@ where
         if !kind.is_callable() || matches!(kind,ObjectKind::Builtin(b) if !b.is_constructor()) {
             return Err(Failure::Guest(ErrorKind::Type));
         }
-        // TODO(anp) forward a custom constructor and validate the returned view.
         return Err(Fault::Unsupported.into());
     };
     let element = element(concrete).ok_or(Failure::Guest(ErrorKind::Type))?;
@@ -338,7 +382,6 @@ where
             if !matches!(mapper,Value::Object(mapper) if state.heap.kind(mapper)?.is_callable()) {
                 return Err(Failure::Guest(ErrorKind::Type));
             }
-            // TODO(anp) resume each mapper invocation in an interpreter frame.
             return Err(Fault::Unsupported.into());
         }
         let value = call.arg(0);
@@ -346,22 +389,14 @@ where
             if matches!(value, Value::Null | Value::Undefined) {
                 return Err(Failure::Guest(ErrorKind::Type));
             }
-            // TODO(anp) box primitives before reading their iterator or length.
             return Err(Fault::Unsupported.into());
         };
         elements(state, object, element)?
     };
-    let Role::Constructor { prototype, .. } = constructor(element).definition().role else {
-        return Err(Fault::InvalidState.into());
-    };
+    let default = default_prototype(element)?;
     let prototype =
-        get_prototype_from_constructor(state.host, state.budget, state.heap, target, prototype)?;
-    Ok(Creation::Allocate {
-        prototype,
-        element,
-        length,
-        source,
-    })
+        get_prototype_from_constructor(state.host, state.budget, state.heap, target, default)?;
+    Ok(Layout { element, prototype }.allocate(length, source))
 }
 
 fn elements<'a, H>(
@@ -398,7 +433,6 @@ where
             kind,
             ObjectKind::Builtin(Builtin::Array(ArrayMethod::Values))
         ) {
-            // TODO(anp) collect arbitrary iterators through the VM.
             return Err(Fault::Unsupported.into());
         }
         let prototype = state.heap.intrinsic(Intrinsic::ArrayIteratorPrototype)?;

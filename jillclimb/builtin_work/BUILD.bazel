@@ -30,6 +30,7 @@ interpreter_library(
         "//jillclimb/string_arguments",
         "//jillclimb/string_call",
         "//jillclimb/temporal_compare",
+        "//jillclimb/typed_factory",
         "//jillclimb/typed_sort",
         "//jillclimb/typed_transform",
         "//jillclimb/value",
