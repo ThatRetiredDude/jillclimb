@@ -240,6 +240,17 @@ where
         reference,
     };
     let id = pass.ungroup(lhs)?;
+    if pass.node(id)?.kind == Kind::Call {
+        // Annex B.3.9 throws after the call and before GetValue or RHS
+        // evaluation. Still lower the unreachable RHS and its functions.
+        match action {
+            Action::Set(rhs) | Action::Compound(_, rhs) => pass.push(dst, Task::Node(rhs))?,
+            Action::Update { .. } => {}
+            Action::Logical(..) => return Err(Fault::InvalidState),
+        }
+        pass.push(dst, Task::Emit(Instruction::InvalidAssignmentTarget))?;
+        return pass.push(dst, Task::Node(id));
+    }
     let target = pass.take(id)?;
     if target.kind == Kind::Identifier {
         let name = pass.name(target)?;

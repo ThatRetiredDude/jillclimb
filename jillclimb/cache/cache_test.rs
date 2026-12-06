@@ -566,3 +566,56 @@ fn unreachable_patterns() {
         }
     }
 }
+
+/// Unreachable Annex B.3.9 throws remain illegal in strict imported code.
+/// In sloppy code the instruction terminates and its handler edge is checked.
+#[test]
+fn invalid_call_target() {
+    let op = CacheRecord::Instruction(Instruction::InvalidAssignmentTarget);
+    let mut h = header("");
+    h.layout.instructions = 2;
+    for policy in [Policy::default(), Policy::permissive()] {
+        for options in [
+            CompileOptions::default(),
+            CompileOptions {
+                strict: true,
+                goal: Goal::Script,
+            },
+            CompileOptions {
+                strict: false,
+                goal: Goal::Module,
+            },
+        ] {
+            let records = [
+                CacheRecord::Header(CacheHeader { options, ..h }),
+                RETURN,
+                op,
+            ];
+            let result = run(import_cache(
+                &Local,
+                "",
+                options,
+                &policy,
+                &mut Tape::new(&records),
+            ));
+            if options == CompileOptions::default() {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(CacheError::Malformed)));
+            }
+        }
+    }
+    h.layout.instructions = 4;
+    let records = [
+        CacheRecord::Header(h),
+        CacheRecord::Instruction(Instruction::Handler {
+            target: Target(2),
+            scopes: 0,
+            dst: Register(0),
+        }),
+        op,
+        CacheRecord::Instruction(Instruction::LeaveScope),
+        RETURN,
+    ];
+    assert_eq!(reject("", &records), CacheError::Malformed);
+}

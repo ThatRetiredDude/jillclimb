@@ -69,7 +69,13 @@ impl Head {
             };
             (id, binding)
         } else {
-            (first, Binding::Assign)
+            let id = pass.ungroup(first)?;
+            let binding = if pass.node(id)?.kind == Kind::Call {
+                Binding::Call
+            } else {
+                Binding::Assign
+            };
+            (id, binding)
         };
         Ok(Self {
             target,
@@ -126,8 +132,25 @@ impl Head {
         };
         let entry = pass.emit(jump)?;
         let exit = pass.emit(jump)?;
-        let Some(kind) = self.iterator else {
-            pass.patch(entry, pass.current())?;
+        let call = matches!(self.binding, Binding::Call);
+        let protected = if call || self.iterator.is_some() {
+            Some(pass.emit(jump)?)
+        } else {
+            None
+        };
+        pass.patch(entry, pass.current())?;
+        let (repeat, path, iterator) = if let Some(kind) = self.iterator {
+            let regs = Registers::new(pass, dst)?;
+            pass.load(regs.body, Constant::Undefined)?;
+            Protocol::new(pass, regs.object, regs.callee)?
+                .with_kind(kind)
+                .open()?;
+            let repeat = pass.current();
+            let mut protocol = Protocol::new(pass, regs.object, regs.callee)?.with_kind(kind);
+            let done = protocol.advance(regs.value)?;
+            protocol.value(regs.value)?;
+            (repeat, regs.value, Some((kind, done)))
+        } else {
             let value = pass.after(dst)?;
             let cursor = pass.begin_cursor()?;
             pass.load(dst, Constant::Undefined)?;
@@ -149,50 +172,60 @@ impl Head {
                 enumerator: cursor,
             })?;
             pass.emit(done)?;
+            (repeat, value, None)
+        };
+        let Some(entry) = protected else {
             return Ok(Tail {
                 repeat,
                 exit,
                 region: None,
             });
         };
-        let regs = Registers::new(pass, dst)?;
-        let cleanup = Cleanup {
-            entry: pass.emit(jump)?,
-            dispatch: None,
-            path: regs.value,
-        };
-        pass.patch(entry, pass.current())?;
-        pass.load(regs.body, Constant::Undefined)?;
-        Protocol::new(pass, regs.object, regs.callee)?
-            .with_kind(kind)
-            .open()?;
-        let repeat = pass.current();
-        let mut protocol = Protocol::new(pass, regs.object, regs.callee)?.with_kind(kind);
-        let done = protocol.advance(regs.value)?;
-        protocol.value(regs.value)?;
-        // An abrupt call to next, or a throwing done/value getter, does
-        // not close the iterator. Binding and body evaluation do.
+        // A throwing next, done or value precedes any treatment of the
+        // target. Only failures after retrieving a value enter this region.
         let scopes = pass.scopes()?;
         let handler = pass.emit(Instruction::Handler {
             target: pass.current(),
             dst,
             scopes,
         })?;
-        pass.push(dst, Task::Iteration(cleanup))?;
+        pass.push(
+            dst,
+            Task::Iteration(Cleanup {
+                entry,
+                dispatch: None,
+                path,
+            }),
+        )?;
+        let region = if call {
+            Region::Call {
+                error: entry,
+                handler,
+                done: iterator.map(|(_, done)| done),
+            }
+        } else {
+            let (kind, done) = iterator.ok_or(Fault::InvalidState)?;
+            Region::Iterate {
+                kind,
+                done,
+                handler,
+            }
+        };
         Ok(Tail {
             repeat,
             exit,
-            region: Some(Region {
-                done,
-                handler,
-                kind,
-            }),
+            region: Some(region),
         })
     }
 
     /// Bind each retrieved value in a fresh lexical scope or re-evaluate
     /// the assignment target before running the body.
-    pub fn body<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<H::Error>>
+    pub fn body<H, F>(
+        self,
+        pass: &mut Pass<'_, H, F>,
+        dst: Register,
+        tail: Tail,
+    ) -> Result<(), Fault<H::Error>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<lower_try::Step>,
@@ -224,6 +257,14 @@ impl Head {
             PatternMode::Assign
         };
         pass.push(body, Task::Node(self.body))?;
+        if let Some(Region::Call { error, handler, .. }) = tail.region {
+            // §14.7.5.7 replaces every guest completion of the call with
+            // ReferenceError before IteratorClose, even a generator return.
+            pass.push(value, Task::Emit(Instruction::InvalidAssignmentTarget))?;
+            pass.push(value, Task::Patch(error))?;
+            pass.push(value, Task::Patch(handler))?;
+            return pass.push(value, Task::Node(self.target));
+        }
         pass.push(value, Task::Pattern(self.target, mode))
     }
 }
@@ -267,10 +308,26 @@ impl Tail {
         if dst != outer {
             return Err(Fault::InvalidState);
         }
+        let (kind, done, handler) = match region {
+            Region::Call { done, .. } => {
+                if let Some(done) = done {
+                    pass.patch(done, pass.current())?;
+                    pass.load(dst, Constant::Undefined)?;
+                } else {
+                    pass.end_cursor()?;
+                }
+                return pass.patch(self.exit, pass.current());
+            }
+            Region::Iterate {
+                kind,
+                done,
+                handler,
+            } => (kind, done, handler),
+        };
         let regs = Registers::new(pass, dst)?;
-        pass.patch(region.handler, pass.current())?;
+        pass.patch(handler, pass.current())?;
         Protocol::new(pass, regs.object, regs.callee)?
-            .with_kind(region.kind)
+            .with_kind(kind)
             .close_on_throw(dst)?;
 
         // An unlabeled break closes and then finishes normally. Outward
@@ -281,7 +338,7 @@ impl Tail {
         }
         pass.patch(close.entry, pass.current())?;
         Protocol::new(pass, regs.object, regs.callee)?
-            .with_kind(region.kind)
+            .with_kind(kind)
             .close()?;
         if let Some(target) = close.dispatch {
             pass.emit(Instruction::Branch {
@@ -290,7 +347,7 @@ impl Tail {
                 target,
             })?;
         }
-        pass.patch(region.done, pass.current())?;
+        pass.patch(done, pass.current())?;
         pass.emit(Instruction::Move {
             dst,
             src: regs.body,
@@ -300,15 +357,23 @@ impl Tail {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Region {
-    kind: IteratorKind,
-    done: Target,
-    handler: Target,
+enum Region {
+    Iterate {
+        kind: IteratorKind,
+        done: Target,
+        handler: Target,
+    },
+    Call {
+        done: Option<Target>,
+        error: Target,
+        handler: Target,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Binding {
     Assign,
+    Call,
     Initializer(Id),
     Lexical(Id),
 }

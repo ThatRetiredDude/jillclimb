@@ -73,6 +73,7 @@ impl<'a> Region<'a> {
                 Instruction::Return { .. }
                     | Instruction::Throw { .. }
                     | Instruction::DeleteSuper
+                    | Instruction::InvalidAssignmentTarget
                     | Instruction::Jump { .. }
             )
         {
@@ -294,6 +295,7 @@ const fn sloppy_only(instruction: Instruction) -> bool {
             }
             | Instruction::StoreBlockFunction { .. }
             | Instruction::DeleteName { .. }
+            | Instruction::InvalidAssignmentTarget
             | Instruction::EnterWith { .. }
     )
 }

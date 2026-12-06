@@ -115,7 +115,10 @@ impl Flow<'_> {
 
         if matches!(
             instruction,
-            Instruction::Return { .. } | Instruction::Throw { .. } | Instruction::DeleteSuper
+            Instruction::Return { .. }
+                | Instruction::Throw { .. }
+                | Instruction::DeleteSuper
+                | Instruction::InvalidAssignmentTarget
         ) {
             return Some(());
         }

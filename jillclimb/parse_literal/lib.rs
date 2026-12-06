@@ -231,16 +231,16 @@ impl<H: Host> Resolver<'_, H> {
         ) {
             self.pattern(node, Target::Binding)?;
         } else if matches!(kind, Kind::ArrayPattern | Kind::ObjectPattern) {
-            self.pattern(node, Target::Assignment)?;
+            self.pattern(node, Target::Pattern)?;
         } else if kind == Kind::Assignment {
-            let mode = if self.token(node)? == "=" {
-                Target::Assignment
-            } else {
-                Target::Simple
+            let mode = match self.token(node)? {
+                "=" => Target::Assignment,
+                "&&=" | "||=" | "??=" => Target::Simple,
+                _ => Target::Update,
             };
             self.target(first(node)?, mode)?;
         } else if matches!(kind, Kind::PrefixUpdate | Kind::PostfixUpdate) {
-            self.target(first(node)?, Target::Simple)?;
+            self.target(first(node)?, Target::Update)?;
         } else if matches!(kind, Kind::ForIn | Kind::ForOf | Kind::ForAwaitOf) {
             let lhs = first(node)?;
             if !matches!(
@@ -329,14 +329,17 @@ impl<H: Host> Resolver<'_, H> {
         Ok(())
     }
 
-    // ECMA-262 §8.6.4. This non-browser host opts out of runtime errors for
-    // function call assignment targets. Grouping preserves simple references
-    // but cannot make a parenthesized literal cover an assignment pattern.
+    // Grouping preserves references and Annex B.3.9 call targets, but
+    // a parenthesized literal cannot cover an assignment pattern.
     fn target(&mut self, mut id: Id, mut mode: Target) -> Result<(), ParseError<H::Error>> {
         let mut node = self.node(id)?;
-        while node.kind == Kind::Group && matches!(mode, Target::Assignment | Target::Simple) {
+        while node.kind == Kind::Group {
+            mode = match mode {
+                Target::Assignment | Target::Update => Target::Update,
+                Target::Pattern | Target::Simple => Target::Simple,
+                Target::Binding | Target::Name => return Err(invalid(node).into()),
+            };
             id = first(node)?;
-            mode = Target::Simple;
             node = self.node(id)?;
         }
         let kind = match (mode, node.kind) {
@@ -345,10 +348,16 @@ impl<H: Host> Resolver<'_, H> {
             }
             (Target::Binding, Kind::Array | Kind::ArrayBinding) => Kind::ArrayBinding,
             (Target::Binding, Kind::Object | Kind::ObjectBinding) => Kind::ObjectBinding,
-            (Target::Assignment, Kind::Array) => Kind::ArrayPattern,
-            (Target::Assignment, Kind::Object) => Kind::ObjectPattern,
-            (Target::Assignment | Target::Simple, Kind::Member) => return Ok(()),
-            (Target::Assignment | Target::Simple, Kind::Identifier) => {
+            (Target::Binding | Target::Name, _) => return Err(invalid(node).into()),
+            (Target::Assignment | Target::Pattern, Kind::Array) => Kind::ArrayPattern,
+            (Target::Assignment | Target::Pattern, Kind::Object) => Kind::ObjectPattern,
+            (Target::Assignment | Target::Update, Kind::Call)
+                if !node.strict && self.node(first(node)?)?.kind != Kind::Super =>
+            {
+                return Ok(());
+            }
+            (_, Kind::Member) => return Ok(()),
+            (_, Kind::Identifier) => {
                 if node.strict && (self.name(node, "eval")? || self.name(node, "arguments")?) {
                     return Err(invalid(node).into());
                 }
@@ -366,6 +375,8 @@ enum Target {
     Binding,
     Name,
     Assignment,
+    Update,
+    Pattern,
     Simple,
 }
 

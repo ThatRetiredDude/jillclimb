@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb::{CompileError, CompileOptions, Goal, Policy, Realm, Value, compile};
 
 fn check(source: &str, expected: f64) {
     let policy = Policy::default();
@@ -146,4 +146,89 @@ fn private_brand_order() {
         let A=make(), B=make(); new A().test(new B())",
         7.0,
     );
+}
+
+/// Annex B call targets perform their own effects before `ReferenceError`.
+/// The RHS and numeric conversion never run, even for compound updates.
+#[test]
+fn call_assignment() {
+    for expression in [
+        "((f())) = ++n",
+        "f() += ++n",
+        "f() **= ++n",
+        "++(f())",
+        "f()--",
+        "(function(){return f})()() = (() => ++n)()",
+        "f(...[]) <<= ++n",
+    ] {
+        check(
+            &format!(
+                "let n=0;
+            function f(){{ ++n; return {{valueOf(){{++n}}}}; }}
+            let E=ReferenceError; ReferenceError=null;
+            try {{ {expression} }} catch(e) {{ if (e instanceof E) n+=3 }}
+            n"
+            ),
+            4.0,
+        );
+    }
+    check(
+        "let n=0; function f(){throw 17} try{ f() = (++n) }catch(e){e+n}",
+        17.0,
+    );
+    check("function f(){return {x:1}} (f().x) += 4", 5.0);
+}
+
+/// Only sloppy ordinary calls are allowed at direct update, assignment,
+/// and loop targets. Strictness propagates into nested functions.
+#[test]
+fn forbidden_call_targets() {
+    let policy = Policy::permissive();
+    let options = CompileOptions::default();
+    for source in [
+        "'use strict'; function outer(){ function inner(){ f()++; } }",
+        "function outer(){ 'use strict'; return () => ++f(); }",
+        "class C { f(){ for(f() in []); } }",
+        "(f()) &&= 0",
+        "f() ||= 0",
+        "f() ??= 0",
+        "[f()] = []",
+        "({x:f()=0} = {})",
+        "for([f()] of []);",
+        "f?.()++",
+        "f?.x() = 0",
+        "++(new f())",
+        "f`` = 0",
+        "import('x') = 0",
+        "(0,f()) = 0",
+        "for(await() && x of []);",
+    ] {
+        assert!(
+            matches!(
+                run(compile(&Local, source, options, &policy)),
+                Err(CompileError::Syntax { .. })
+            ),
+            "{source}"
+        );
+    }
+    for options in [
+        CompileOptions {
+            strict: true,
+            ..options
+        },
+        CompileOptions {
+            goal: Goal::Module,
+            ..options
+        },
+    ] {
+        assert!(matches!(
+            run(compile(
+                &Local,
+                "function f(){ g() += 0 }",
+                options,
+                &policy
+            )),
+            Err(CompileError::Syntax { .. })
+        ));
+    }
 }

@@ -3,7 +3,10 @@
 
 use bytecode::{Condition, Declaration, Instruction, Target};
 use host::{Local, run};
-use jillclimb::{CompileError, CompileOptions, Goal, Policy, Realm, Value, compile};
+use jillclimb::{
+    Capability, CompileError, CompileOptions, ExecutionError, Fault, Goal, Policy, Realm, Value,
+    compile,
+};
 
 fn instructions(source: &str) -> Vec<Instruction> {
     let program = run(compile(
@@ -515,4 +518,88 @@ fn nested_enumeration() {
         n;
     ";
     assert_eq!(execute(source), Value::Number(11.0));
+}
+
+/// A loop evaluates a web-compatible target only for a retrieved value.
+/// `ReferenceError` replaces a guest throw there and bypasses `IteratorClose`.
+#[test]
+fn call_target() {
+    for source in [
+        "let n=0; function f(){n++} for(f() in null); for(f() of []); n===0",
+        "let n=0; function f(){n++; throw 17}
+         try{for((f()) in [1]) n++}catch(e){n===1 && e instanceof ReferenceError}",
+        "let n=0; function f(){n=10*n+3; throw 17}
+         let xs={ [Symbol.iterator](){return this},
+             next(){n=1; return {get value(){n=10*n+2}}},
+             return(){n=9; return {}} };
+         try{for(f() of xs){n=0}}catch(e){n===123 && e instanceof ReferenceError}",
+        "let xs={ [Symbol.iterator](){ return this },
+             next(){return {get value(){throw 19}}} };
+         try{for(f() of xs);}catch(e){e===19}",
+    ] {
+        assert_eq!(execute(source), Value::Boolean(true), "{source}");
+    }
+}
+
+/// A return injected into a suspended loop target is also replaced.
+/// An enclosing finalizer still runs and the loop iterator is not closed.
+#[test]
+fn suspended_call_target() {
+    for kind in ["in", "of"] {
+        let source = format!(
+            "let n=0;
+             function f(){{ ++n }}
+             function* g(){{ try {{ for(f(yield 1) {kind} [1]); }} finally {{ n+=2 }} }}
+             let it=g(), first=it.next().value;
+             try {{ it.return(7) }} catch(e) {{ e instanceof ReferenceError && n===2 && first===1 }}"
+        );
+        assert_eq!(execute(&source), Value::Boolean(true), "{source}");
+    }
+}
+
+/// A loop's synthetic handler cannot intercept a denied host request.
+#[test]
+fn call_target_denial() {
+    let program = run(compile(
+        &Local,
+        "try{for(Date.now() of [1]);}catch(e){0}",
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        assert!(matches!(
+            run(Realm::new(&Local, &policy).execute(&program)),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::Clock
+            )))
+        ));
+    }
+}
+
+/// A rejected awaited argument in an async iterator target is a guest
+/// completion. The iterator stays open and the enclosing catch runs.
+#[test]
+fn awaited_call_target() {
+    let policy = Policy::default();
+    let options = CompileOptions::default();
+    let setup = run(compile(
+        &Local,
+        "var n=0;
+         let it={ [Symbol.asyncIterator](){return this},
+             next(){return {value:1}}, return(){n+=2;return {}} };
+         function f(){n+=4}
+         async function go(){
+             try {for await (f(await Promise.reject(3)) of it) n+=8}
+             catch(e){if(e instanceof ReferenceError) n++}
+         } go()",
+        options,
+        &policy,
+    ))
+    .unwrap();
+    let read = run(compile(&Local, "n", options, &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    run(realm.execute(&setup)).unwrap();
+    while run(realm.run_next_job()).unwrap() {}
+    assert_eq!(run(realm.execute(&read)).unwrap(), Value::Number(1.0));
 }

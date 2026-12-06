@@ -235,7 +235,7 @@ where
             Action::Iterate(head) => {
                 let tail = head.enter(self.pass, self.dst)?;
                 self.push(Action::IterationEnd(tail))?;
-                head.body(self.pass, self.dst)
+                head.body(self.pass, self.dst, tail)
             }
             Action::IterationEnd(tail) => tail.finish(self.pass, self.dst),
             Action::Switch(clause) => {

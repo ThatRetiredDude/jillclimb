@@ -383,6 +383,7 @@ impl Verifier<'_> {
             | Instruction::DerivedStart { .. }
             | Instruction::EnterScope
             | Instruction::LeaveScope
+            | Instruction::InvalidAssignmentTarget
             | Instruction::CloneScope => true,
             _ => false,
         }

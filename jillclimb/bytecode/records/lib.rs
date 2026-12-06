@@ -258,6 +258,8 @@ records! {
     70 => AddPrivate { object: Register, name: ConstantId, value: Register },
     71 => ImportMeta { dst: Register },
     85 => ImportCall { dst: Register, specifier: Register, options: Register },
+    // An evaluated Annex B.3.9 call cannot form a writable reference.
+    86 => InvalidAssignmentTarget,
     // The reference window holds the receiver, the key and then the base.
     // Capturing the base is distinct from converting a computed key.
     72 => SuperBase { dst: Register },

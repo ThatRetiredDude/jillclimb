@@ -248,8 +248,10 @@ impl<'a> Action<'a> {
             | Instruction::BindThis { .. }
             | Instruction::SuperBase { .. }
             | Instruction::GetSuper { .. }
-            | Instruction::SetSuper { .. }
-            | Instruction::DeleteSuper => return Self::super_step(instruction, slots),
+            | Instruction::SetSuper { .. } => return Self::super_step(instruction, slots),
+            Instruction::DeleteSuper | Instruction::InvalidAssignmentTarget => {
+                Self::Direct(Step::Error(ErrorKind::Reference))
+            }
             Instruction::This { dst } => Self::Heap(HeapAction::This(dst)),
             Instruction::NewTarget { dst } => Self::Heap(HeapAction::NewTarget(dst)),
             Instruction::IteratorKey { .. }
@@ -461,9 +463,6 @@ impl<'a> Action<'a> {
                 return Err(Fault::InvalidState);
             };
             return Ok(Self::SuperCall(SuperCall::Bind(receiver)));
-        }
-        if matches!(instruction, Instruction::DeleteSuper) {
-            return Ok(Self::Direct(Step::Error(ErrorKind::Reference)));
         }
         let op = if let Instruction::SuperBase { dst } = instruction {
             Super::Base(dst)
