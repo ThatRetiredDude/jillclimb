@@ -9,12 +9,29 @@ use duration_style::{Options, Style, UnitStyle};
 use number_localize::Localized;
 use number_round::{Magnitude, WIDTH};
 use number_style::{DigitOptions, Grouping, Precision, Range, RoundingMode, UnitDisplay};
+use numbering_system::System;
 use policy::Fault;
 
 pub use number_localize::Part;
 
 // IsValidDuration bounds the total at less than 2^53 × 10^9 nanoseconds.
 const DIGITS: usize = 25;
+const CLOCK: Clock = include!("clock.in");
+
+struct Clock {
+    ordinary: &'static str,
+    extended: &'static str,
+}
+
+impl Clock {
+    const fn separator(&self, system: System) -> &'static str {
+        if matches!(system, System::Arabext) {
+            self.extended
+        } else {
+            self.ordinary
+        }
+    }
+}
 
 struct Layout {
     visible: [bool; 10],
@@ -105,8 +122,7 @@ pub fn parts<E>(
         let numeric = field.style.numeric();
         if let Some(prev) = previous {
             let join = if prev && numeric {
-                // All available profiles inherit CLDR's h:mm:ss separators.
-                Some(":")
+                Some(CLOCK.separator(options.system()))
             } else {
                 index = index.checked_add(1).ok_or(Fault::Overflow)?;
                 list.separator(layout.items, index)

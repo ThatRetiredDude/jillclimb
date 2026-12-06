@@ -1,8 +1,26 @@
-load("//build:rust.bzl", "host_test", "interpreter_library")
+load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+    deps = [
+        "//jillclimb/number_data/locale_source",
+        "//jillclimb/ucd/cldr_xml",
+    ],
+)
+
+genrule(
+    name = "clock",
+    srcs = ["//jillclimb/number_data:locales"],
+    outs = ["clock.in"],
+    cmd = "$(location :generate) $(locations //jillclimb/number_data:locales) > $@",
+    tools = [":generate"],
+)
 
 interpreter_library(
     name = "duration_format",
     src = "lib.rs",
+    compile_data = [":clock"],
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/duration",
@@ -12,6 +30,7 @@ interpreter_library(
         "//jillclimb/number_round",
         "//jillclimb/number_style",
         "//jillclimb/number_unit",
+        "//jillclimb/numbering_system",
         "//jillclimb/policy",
     ],
 )
