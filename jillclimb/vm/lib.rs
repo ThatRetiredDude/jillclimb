@@ -993,12 +993,13 @@ impl<H: Runtime> State<H> {
             ))
             .await?;
             heap.check_realm(input)?;
-            buffer_snapshot::validate(input, &heap, &self.buffers)?;
+            let timers = buffer_snapshot::validate(input, &heap, &self.buffers)?;
             self.jobs = pin!(job_snapshot::read_snapshot(
                 host,
                 &mut self.budget,
                 input,
                 &mut heap,
+                timers,
                 valid_bigint,
                 |input, heap, id| vm_forward::is_constructor_with(heap, &self.programs, id, || {
                     input.work(1)

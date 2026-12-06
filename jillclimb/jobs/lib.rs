@@ -290,6 +290,7 @@ impl<H: JobHost> Jobs<H> {
         host: &H,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
+        timers: usize,
         decode: impl FnOnce(
             &mut Decoder<'_, H, R>,
             u32,
@@ -303,8 +304,11 @@ impl<H: JobHost> Jobs<H> {
         let ready = input.u32()?;
         let count = index(ready)?;
         let total = input.expected(Resource::Jobs);
-        let requests = total.checked_sub(count).ok_or(SnapshotError::Invalid)?;
-        if u32::try_from(capacity).is_err() || total > capacity {
+        // Timed waits already validated in the heap consume the same quota
+        // as ready jobs and generator requests, but have no arena records.
+        let queued = total.checked_sub(timers).ok_or(SnapshotError::Invalid)?;
+        let requests = queued.checked_sub(count).ok_or(SnapshotError::Invalid)?;
+        if u32::try_from(capacity).is_err() || queued > capacity {
             return Err(SnapshotError::Invalid);
         }
         // Each ready record has a tag, owner and at least three flags.

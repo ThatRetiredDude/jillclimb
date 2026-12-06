@@ -290,6 +290,7 @@ impl Instance {
                 &mut instance.budget,
                 &mut input,
                 &mut instance.heap,
+                0,
                 |_| false,
                 |input, heap, id| {
                     input.work(1)?;
@@ -684,6 +685,7 @@ fn check_elements(
         &mut budget,
         &mut input,
         &mut instance.heap,
+        0,
         |_| false,
         |_, _, _| Ok(false),
     ))?;
@@ -924,6 +926,7 @@ fn captured_reaction_realm() {
                 &mut budget,
                 &mut input,
                 &mut heap,
+                0,
                 |_| false,
                 |_, _, _| Ok(false),
             ));
@@ -998,6 +1001,7 @@ fn request_reservations_and_fifo() {
                 &host,
                 &mut budget,
                 &mut input,
+                0,
                 |input, ready, staged| {
                     if ready != 0 {
                         return Err(SnapshotError::Invalid);

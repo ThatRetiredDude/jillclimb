@@ -177,6 +177,7 @@ pub async fn read_snapshot<H, R>(
     budget: &mut Budget,
     input: &mut Decoder<'_, H, R>,
     heap: &mut Heap<H>,
+    timers: usize,
     valid_bigint: impl Fn(BigIntId) -> bool,
     is_constructor: impl Fn(
         &mut Decoder<'_, H, R>,
@@ -188,7 +189,7 @@ where
     H: HeapHost + JobHost,
     R: Reader,
 {
-    Jobs::read_snapshot(host, budget, input, |input, ready, jobs| {
+    Jobs::read_snapshot(host, budget, input, timers, |input, ready, jobs| {
         for _ in 0..ready {
             read_ready(input, heap, jobs)?;
         }

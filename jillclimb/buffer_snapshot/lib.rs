@@ -20,16 +20,18 @@ pub const fn external(kind: ObjectKind) -> bool {
 /// Each new buffer and its unique object are committed together. Both stores
 /// are append-only, including after detachment. Checking publication order
 /// proves the inverse link for every buffer in one pass without scratch space.
+/// Return the number of pending timeout jobs stored in the heap.
 pub fn validate<H, R>(
     input: &mut Decoder<'_, H, R>,
     heap: &Heap<H>,
     buffers: &Buffers<H>,
-) -> Result<(), SnapshotError<H::Error, R::Error>>
+) -> Result<usize, SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost + BufferHost,
     R: Reader,
 {
     let mut owners = 0usize;
+    let mut timers = 0usize;
     for slot in 0..heap.slot_count()? {
         input.work(1)?;
         let kind = heap.object_at(slot)?;
@@ -76,6 +78,9 @@ where
                     return Err(SnapshotError::Invalid);
                 }
             }
+            if waiter.deadline.is_some() {
+                timers = timers.checked_add(1).ok_or(SnapshotError::Invalid)?;
+            }
         }
         let Some(ObjectKind::TypedArray { buffer, .. } | ObjectKind::DataView { buffer, .. }) =
             kind
@@ -104,5 +109,5 @@ where
     if owners != buffers.count() {
         return Err(SnapshotError::Invalid);
     }
-    Ok(())
+    Ok(timers)
 }
