@@ -3947,3 +3947,116 @@ fn namespace_keys() {
     );
     assert!(!heap.delete(&host, &mut budget, ns, tag).unwrap());
 }
+
+/// Mutable fields may point forward. Installed names, function references
+/// and integer handles must resolve in the appropriate store before publication.
+#[test]
+fn private_snapshot_links() {
+    let owner = ObjectId::new(0);
+    let name = |n| value::PrivateId::new(n).unwrap();
+    check_image(
+        &[
+            Record::Object {
+                kind: ObjectKind::Ordinary,
+                prototype: None,
+                extensible: true,
+            },
+            Record::Private {
+                owner,
+                name: name(1),
+                element: heap::PrivateElement::Field(Value::Null),
+            },
+        ],
+        &[],
+        false,
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 8, 0)).unwrap();
+        assert_eq!(
+            heap.create_object(&host, &mut budget, ObjectKind::Ordinary, None),
+            Ok(owner)
+        );
+        let kind = ObjectKind::Function {
+            program: 0,
+            function: 0,
+            environment: 0,
+        };
+        let get = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let set = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let integer = BigIntId::new(77);
+        let elements = [
+            heap::PrivateElement::Field(Value::Null),
+            heap::PrivateElement::Method(get),
+            heap::PrivateElement::Accessor {
+                get: Some(get),
+                set: Some(set),
+            },
+            heap::PrivateElement::Field(Value::BigInt(integer)),
+        ];
+        for (n, element) in (1..).zip(elements) {
+            assert!(
+                heap.add_private(&host, &mut budget, owner, name(n), element)
+                    .unwrap()
+            );
+        }
+        let later = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        assert_eq!(
+            heap.set_private(&host, &mut budget, owner, name(1), Value::Object(later)),
+            Ok(heap::PrivateSet::Written)
+        );
+        let (data, checkpoint) = Packet::capture(&host, &budget, &heap);
+        let positions: Vec<_> = data
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(index, atom)| (*atom == Atom::U8(15)).then_some(index))
+            .collect();
+        let [field, method, accessor, external] = positions[..] else {
+            panic!("unexpected private tags")
+        };
+        for mutation in [
+            None,
+            Some((field + 1, Atom::U32(7))),
+            Some((field + 2, Atom::U32(0))),
+            Some((field + 3, Atom::U8(3))),
+            Some((field + 5, Atom::U32(3))),
+            Some((method + 2, Atom::U32(1))),
+            Some((method + 4, Atom::U32(7))),
+            Some((accessor + 5, Atom::U32(0))),
+            Some((external + 5, Atom::U32(78))),
+        ] {
+            let mut packet = data.clone();
+            if let Some((index, value)) = mutation {
+                packet.0[index] = value;
+            }
+            let (mut input, mut restored) =
+                Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
+            let staged = finish(Heap::stage_snapshot(
+                &host,
+                &mut restored,
+                &mut input,
+                |external| external == kind || external == ObjectKind::BigInt(integer),
+            ));
+            if mutation.is_some() {
+                assert!(matches!(staged, Err(SnapshotError::Invalid)));
+                assert_eq!(restored.used(Resource::MemoryBytes), 0);
+            } else {
+                let target = staged.unwrap();
+                input.finish().unwrap();
+                assert_eq!(
+                    target.private_at(3),
+                    Ok(Some((
+                        name(1),
+                        heap::PrivateElement::Field(Value::Object(later))
+                    )))
+                );
+                assert_eq!(target.private_at(7), Ok(None));
+                assert_eq!(Packet::capture(&host, &restored, &target).0.0, data.0);
+            }
+            assert_eq!(host.live.get(), 1);
+        }
+    }
+}

@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/number_record",
         "//jillclimb/object_kind",
         "//jillclimb/policy",
+        "//jillclimb/private_element",
         "//jillclimb/property",
         "//jillclimb/snapshot",
         "//jillclimb/temporal_record",

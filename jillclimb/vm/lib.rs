@@ -926,6 +926,10 @@ impl<H: Runtime> State<H> {
         if let Some(heap) = heap {
             for index in 0..heap.slot_count()? {
                 input.work(1)?;
+                // TODO(anp) Check private identities and roles against the linked environments.
+                if heap.private_at(index)?.is_some() {
+                    return Err(SnapshotError::Invalid);
+                }
                 let kind = heap.object_at(index)?;
                 if let Some(ObjectKind::RegExp { source, flags }) = kind {
                     pin!(regexp_snapshot::check(

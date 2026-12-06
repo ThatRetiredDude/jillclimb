@@ -58,6 +58,18 @@ impl<H: HeapHost> Heap<H> {
         encode(self.cursor.slots)
     }
 
+    /// External lexical identity to check after restoring environments.
+    pub fn private_at(
+        &self,
+        index: u32,
+    ) -> Result<Option<(PrivateId, PrivateElement)>, Fault<H::Error>> {
+        if let Entry::Private(link) = self.slot(index)? {
+            Ok(Some((link.name, link.element)))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn object_at(&self, index: u32) -> Result<Option<ObjectKind>, Fault<H::Error>> {
         if let Entry::Object(object) = self.slot(index)? {
             Ok(Some(object.kind))
@@ -2188,10 +2200,13 @@ impl<H: HeapHost> Heap<H> {
                         role,
                     }
                 }
-                // TODO(anp) Restore private elements once lexical names are checked.
-                Entry::Private(_)
+                Entry::Private(link) => Record::Private {
+                    owner: link.owner,
+                    name: link.name,
+                    element: link.element,
+                },
                 // TODO(anp) Encode live bindings once restore can verify environment owners.
-                | Entry::Export { .. }
+                Entry::Export { .. }
                 | Entry::Namespace(_)
                 | Entry::Parameter(_)
                 | Entry::Property(Property {
@@ -2229,17 +2244,29 @@ impl<H: HeapHost> Heap<H> {
     where
         R: Reader,
     {
-        Self::stage_snapshot(host, budget, input, |_| false)
+        Self::stage(host, budget, input, None::<fn(ObjectKind) -> bool>)
     }
 
     /// Check heap references and stage provisional records. The caller must
     /// validate every accepted external reference and link its store before
     /// publishing the realm. Discard this heap when any later section fails.
-    pub async fn stage_snapshot<R>(
+    pub fn stage_snapshot<R>(
         host: &H,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
         external: impl Fn(ObjectKind) -> bool,
+    ) -> impl Future<Output = Result<Self, SnapshotError<H::Error, R::Error>>>
+    where
+        R: Reader,
+    {
+        Self::stage(host, budget, input, Some(external))
+    }
+
+    async fn stage<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        external: Option<impl Fn(ObjectKind) -> bool>,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -2281,9 +2308,14 @@ impl<H: HeapHost> Heap<H> {
                 *unit = input.u16()?;
             }
         }
-        if let Err(error) =
-            heap.read_slots(host, &mut memory, input, slot_count, unit_count, external)
-        {
+        if let Err(error) = heap.read_slots(
+            host,
+            &mut memory,
+            input,
+            slot_count,
+            unit_count,
+            external.as_ref(),
+        ) {
             return Err(
                 if matches!(error, SnapshotError::Fault(Fault::InvalidState)) {
                     SnapshotError::Invalid
@@ -2304,11 +2336,13 @@ impl<H: HeapHost> Heap<H> {
         input: &mut Decoder<'_, H, R>,
         slot_count: usize,
         unit_count: usize,
-        external: impl Fn(ObjectKind) -> bool,
+        validate: Option<&impl Fn(ObjectKind) -> bool>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
+        let linked = validate.is_some();
+        let external = |kind| validate.is_some_and(|check| check(kind));
         let roots = Intrinsic::ALL
             .len()
             .checked_add(WellKnownSymbol::ALL.len())
@@ -2380,6 +2414,24 @@ impl<H: HeapHost> Heap<H> {
                     let link = self.prepare_field(field, || input.work(1))?;
                     self.cursor.last_field = Some(encode(index)?);
                     Entry::ClassField(link)
+                }
+                Record::Private {
+                    owner,
+                    name,
+                    element,
+                } => {
+                    if !linked || self.private_link(owner, name, || input.work(1))?.is_some() {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    self.check_private_functions(element)?;
+                    let current = NonZeroU32::new(encode(index)?).ok_or(SnapshotError::Invalid)?;
+                    let previous = self.object_mut(owner)?.private.replace(current);
+                    Entry::Private(Link {
+                        owner,
+                        name,
+                        element,
+                        previous,
+                    })
                 }
                 Record::ForIn(object) => Entry::ForIn(ForIn {
                     object,
@@ -2524,9 +2576,18 @@ impl<H: HeapHost> Heap<H> {
                         return Err(SnapshotError::Invalid);
                     }
                 }
+                Entry::Private(link) => {
+                    if let PrivateElement::Field(value) = link.element {
+                        if let Value::BigInt(id) = value
+                            && !external(ObjectKind::BigInt(id))
+                        {
+                            return Err(SnapshotError::Invalid);
+                        }
+                        self.check_value(value)?;
+                    }
+                }
                 Entry::Empty
                 | Entry::Pending(..)
-                | Entry::Private(_)
                 | Entry::Parameter(_)
                 | Entry::Export { .. }
                 | Entry::Namespace(_)

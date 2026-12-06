@@ -9,10 +9,11 @@ use disposal::{Action, Stack};
 use intrinsic::Builtin;
 use object_kind::{ArrayIteration, ObjectKind};
 use policy::{Fault, Host};
+use private_element::PrivateElement;
 use property::{Descriptor, Kind};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use typed_array::{DataView, TypedArray};
-use value::{BigIntId, ObjectId, PropertyKey, StringId, SymbolId, Value};
+use value::{BigIntId, ObjectId, PrivateId, PropertyKey, StringId, SymbolId, Value};
 
 /// Indices in a record remain untrusted until the heap checks all references.
 pub enum Record {
@@ -27,6 +28,11 @@ pub enum Record {
     Resource {
         root: ObjectId,
         action: Action,
+    },
+    Private {
+        owner: ObjectId,
+        name: PrivateId,
+        element: PrivateElement,
     },
     Object {
         kind: ObjectKind,
@@ -120,6 +126,30 @@ impl Record {
                 out.u32(root.index())?;
                 action.write(out)
             }
+            Self::Private {
+                owner,
+                name,
+                element,
+            } => {
+                out.u8(15)?;
+                out.u32(owner.index())?;
+                out.u32(name.index())?;
+                match element {
+                    PrivateElement::Field(value) => {
+                        out.u8(0)?;
+                        out.value(value)
+                    }
+                    PrivateElement::Method(function) => {
+                        out.u8(1)?;
+                        out.u32(function.index())
+                    }
+                    PrivateElement::Accessor { get, set } => {
+                        out.u8(2)?;
+                        write_index(out, get.map(ObjectId::index))?;
+                        write_index(out, set.map(ObjectId::index))
+                    }
+                }
+            }
             Self::Object {
                 kind,
                 prototype,
@@ -201,6 +231,19 @@ impl Record {
             18 => Ok(Self::Resource {
                 root: ObjectId::new(input.u32()?),
                 action: Action::read(input)?,
+            }),
+            15 => Ok(Self::Private {
+                owner: ObjectId::new(input.u32()?),
+                name: PrivateId::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
+                element: match input.u8()? {
+                    0 => PrivateElement::Field(input.value()?),
+                    1 => PrivateElement::Method(ObjectId::new(input.u32()?)),
+                    2 => PrivateElement::Accessor {
+                        get: read_index(input)?.map(ObjectId::new),
+                        set: read_index(input)?.map(ObjectId::new),
+                    },
+                    _ => return Err(SnapshotError::Invalid),
+                },
             }),
             4 => Ok(Self::Object {
                 extensible: input.flag()?,
