@@ -306,6 +306,22 @@ impl Progress {
 pub struct Resume(Stage);
 
 impl Resume {
+    /// Only the value-producing next call and the close call can be
+    /// parked by an async consumer. Getters cannot be installed by restore.
+    pub const fn parked(self) -> Option<Await> {
+        match self.0 {
+            Stage::Result(Read::Value) => Some(Await::Next),
+            Stage::Closed(original) => Some(Await::Close(original)),
+            Stage::Method(..)
+            | Stage::Iterator
+            | Stage::Next(_)
+            | Stage::Result(Read::Result)
+            | Stage::Done(..)
+            | Stage::Value
+            | Stage::Return(..) => None,
+        }
+    }
+
     /// Async iteration awaits the result of calling next or return.
     /// It reads the iterator's getters synchronously.
     pub const fn awaits_result(self) -> bool {
@@ -364,6 +380,22 @@ impl Resume {
                     Ok(close_error(original, TYPE_ERROR))
                 }
             }
+        }
+    }
+}
+
+/// A captured iterator call awaiting its result.
+#[derive(Clone, Copy, Debug)]
+pub enum Await {
+    Next,
+    Close(BuiltinStep),
+}
+
+impl Await {
+    pub const fn resume(self) -> Resume {
+        match self {
+            Self::Next => Resume(Stage::Result(Read::Value)),
+            Self::Close(original) => Resume(Stage::Closed(original)),
         }
     }
 }

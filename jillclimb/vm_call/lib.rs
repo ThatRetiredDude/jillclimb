@@ -87,6 +87,37 @@ impl Native {
         })
     }
 
+    /// A parked Array factory has no parent register or new target.
+    pub const fn parked_array(&self) -> Option<(ObjectId, Value, &array_from_async::Resume)> {
+        if let Some(target) = self.target
+            && target.destination.is_none()
+            && target.new_target.is_none()
+            && self.destination.is_none()
+            && let Some(Resume::Method(Method::ArrayAsync(next))) = &self.resume
+        {
+            Some((target.callee, target.receiver, next))
+        } else {
+            None
+        }
+    }
+
+    pub const fn awaiting_array(
+        callee: ObjectId,
+        receiver: Value,
+        next: array_from_async::Resume,
+    ) -> Self {
+        let target = Invocation {
+            callee,
+            receiver,
+            new_target: None,
+            destination: None,
+        };
+        Self {
+            resume: Some(Resume::Method(Method::ArrayAsync(next))),
+            ..Self::new(Some(target))
+        }
+    }
+
     /// Keep the request's promise below the generator until it yields
     /// control. A receiver with the wrong brand still gets this promise.
     pub fn generator_receiver<E>(&mut self, promise: ObjectId) -> Result<Value, Fault<E>> {

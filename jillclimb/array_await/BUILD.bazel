@@ -1,0 +1,26 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "array_await",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/array_from",
+        "//jillclimb/array_from_async",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/iterator_record",
+        "//jillclimb/jobs",
+        "//jillclimb/length",
+        "//jillclimb/object_receiver",
+        "//jillclimb/policy",
+        "//jillclimb/programs",
+        "//jillclimb/promise_objects",
+        "//jillclimb/snapshot",
+        "//jillclimb/string_unit",
+        "//jillclimb/value",
+        "//jillclimb/vm_call",
+        "//jillclimb/vm_forward",
+    ],
+)

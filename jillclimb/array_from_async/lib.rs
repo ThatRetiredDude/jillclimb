@@ -45,6 +45,25 @@ impl Resume {
     const fn at(self, stage: Stage) -> Self {
         Self { stage, ..self }
     }
+
+    /// A saved factory must already have returned its promise.
+    pub fn parked(&self) -> Option<array_from::Parked> {
+        if let Stage::Factory(next) = self.stage
+            && self.returned
+        {
+            next.parked()
+        } else {
+            None
+        }
+    }
+
+    pub fn restore(cap: Capability, parked: array_from::Parked) -> Option<Self> {
+        Some(Self {
+            cap,
+            returned: true,
+            stage: Stage::Factory(parked.resume()?),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

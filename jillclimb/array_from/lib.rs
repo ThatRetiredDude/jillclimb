@@ -10,7 +10,7 @@ use array_write::Set;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
 use heap::{Heap, HeapHost, index_units};
 use intrinsic::{ArrayMethod, Intrinsic, WellKnownSymbol};
-use iterator_record::{Progress, Record};
+use iterator_record::{Await, Progress, Record};
 use length::Length;
 use object_receiver::Receiver;
 use policy::{Budget, Fault, Resource};
@@ -470,6 +470,101 @@ where
 
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Phase);
+
+impl Resume {
+    /// Project the parts of a factory that can survive an await.
+    pub fn parked(self) -> Option<Parked> {
+        let (cursor, point) = if let Phase::Iterate(cursor, next, false) = self.0 {
+            let Input::Iterable(record) = cursor.input else {
+                return None;
+            };
+            (cursor, AwaitPoint::Iterator(record, next.parked()?))
+        } else if let Phase::Value(cursor) | Phase::Mapped(cursor) = self.0 {
+            let mapped = matches!(self.0, Phase::Mapped(_));
+            let point = match cursor.input {
+                Input::Indexed(source, length) => AwaitPoint::Indexed {
+                    source,
+                    length,
+                    mapped,
+                },
+                Input::Iterable(record) if mapped => AwaitPoint::Mapped(record),
+                Input::Arguments(_) | Input::Iterable(_) => return None,
+            };
+            (cursor, point)
+        } else {
+            return None;
+        };
+        if cursor.mode != Mode::Async {
+            return None;
+        }
+        Some(Parked {
+            target: cursor.target,
+            index: cursor.index,
+            point,
+        })
+    }
+}
+
+/// The target and captured input of an async copy. All other factory
+/// states must complete or call a guest before the VM can park them.
+#[derive(Clone, Copy, Debug)]
+pub struct Parked {
+    pub target: ObjectId,
+    pub index: Length,
+    pub point: AwaitPoint,
+}
+
+impl Parked {
+    pub fn resume(self) -> Option<Resume> {
+        let input = match self.point {
+            AwaitPoint::Indexed { source, length, .. } => {
+                if self.index.get() >= length.get() {
+                    return None;
+                }
+                Input::Indexed(source, length)
+            }
+            AwaitPoint::Iterator(record, _) | AwaitPoint::Mapped(record) => {
+                record.next_method()?;
+                // At the safe-integer ceiling the next iteration can
+                // only close with a TypeError.
+                if self.index == Length::MAX
+                    && !matches!(
+                        self.point,
+                        AwaitPoint::Iterator(_, Await::Close(TYPE_ERROR))
+                    )
+                {
+                    return None;
+                }
+                Input::Iterable(record)
+            }
+        };
+        let cursor = Cursor {
+            target: self.target,
+            index: self.index,
+            input,
+            mode: Mode::Async,
+        };
+        let phase = match self.point {
+            AwaitPoint::Indexed { mapped: false, .. } => Phase::Value(cursor),
+            AwaitPoint::Indexed { mapped: true, .. } | AwaitPoint::Mapped(_) => {
+                Phase::Mapped(cursor)
+            }
+            AwaitPoint::Iterator(_, next) => Phase::Iterate(cursor, next.resume(), false),
+        };
+        Some(Resume(phase))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AwaitPoint {
+    Indexed {
+        source: Receiver,
+        length: Length,
+        mapped: bool,
+    },
+    Iterator(Record, Await),
+    Mapped(Record),
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
