@@ -200,6 +200,16 @@ pub fn exponential(value: f64) -> Result<Decimal, FormatError> {
     Ok(Decimal::new(format_into(value, 10, true, &mut bytes)?)?)
 }
 
+/// Significant digits of the absolute value's shortest decimal spelling,
+/// together with the power of ten of its first digit. ECMA-402 uses this
+/// decimal value for rounding in `ToIntlMathematicalValue`.
+pub fn significand(value: f64, digits: &mut [u8; 17]) -> Result<(&[u8], i32), FormatError> {
+    if !value.is_finite() {
+        return Err(FormatError::NonFinite);
+    }
+    shortest(value, 10, digits)
+}
+
 /// ECMAScript `Number::toString` in bases 2 through 36. Returns the used
 /// part of the destination. A short destination remains unchanged.
 pub fn radix(value: f64, radix: u8, destination: &mut [u8]) -> Result<&[u8], FormatError> {
@@ -265,7 +275,7 @@ pub fn exact(value: f64, digits: &mut [u8; 122]) -> Result<i32, FormatError> {
 /// For base 2, 53 significant digits suffice exactly. For larger bases
 /// a grid with 54 digits has relative spacing <= 3^-53, smaller than
 /// either binary64 rounding margin.
-fn shortest(value: f64, radix: u8, digits: &mut [u8; 54]) -> Result<(&[u8], i32), FormatError> {
+fn shortest(value: f64, radix: u8, digits: &mut [u8]) -> Result<(&[u8], i32), FormatError> {
     if value == 0.0 {
         return Ok((b"0", 0));
     }

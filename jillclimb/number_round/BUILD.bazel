@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "number_round",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/number_style"],
+)
+
+host_test(
+    name = "number_round_test",
+    src = "test.rs",
+    deps = [
+        ":number_round",
+        "//jillclimb/number_style",
+    ],
+)
