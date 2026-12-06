@@ -169,3 +169,22 @@ fn restored_symbol_keys() {
     assert!(run(original.run_next_job()).unwrap());
     assert_eq!(eval(&original, "check(true)"), Value::Boolean(true));
 }
+
+/// Discarding the result of `Symbol.for` still runs `ToString` on its key.
+/// Returning a symbol from that hook throws after the observable effect.
+#[test]
+fn discarded_registry_lookup() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let source = "
+        let trace = '';
+        const key = {
+            [Symbol.toPrimitive](hint) {
+                trace += hint;
+                return Symbol.iterator;
+            }
+        };
+        try { Symbol.for(key); }
+        catch (error) { if (error instanceof TypeError) trace += '!'; }
+        trace === 'string!'";
+    assert_eq!(eval(&realm, source), Value::Boolean(true));
+}
