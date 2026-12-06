@@ -149,3 +149,86 @@ where
         ) => Set::Reject,
     })
 }
+
+/// ECMA-262 `GetV`. A getter receives the original primitive or object.
+/// A nullish receiver has no target and requires a guest `TypeError`.
+pub async fn get_v<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: Value,
+    key: PropertyKey,
+) -> Result<Option<Get>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    with_target(host, budget, heap, receiver, |budget, heap, id| {
+        get(host, budget, heap, id, key)
+    })
+    .await
+}
+
+/// Like `GetV`, with a supplied spelling. No guest key is created.
+pub async fn named_v<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: Value,
+    name: &[u16],
+) -> Result<Option<Get>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    with_target(host, budget, heap, receiver, |budget, heap, id| {
+        named(host, budget, heap, id, name)
+    })
+    .await
+}
+
+/// Primitive receivers can invoke inherited setters, but cannot acquire
+/// data properties on the temporary lookup target.
+pub async fn prepare_set_v<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: Value,
+    key: PropertyKey,
+    value: Value,
+) -> Result<Option<Set>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    with_target(host, budget, heap, receiver, |budget, heap, id| {
+        prepare_set(host, budget, heap, id, key, value, receiver)
+    })
+    .await
+}
+
+async fn with_target<H, T>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: Value,
+    read: impl FnOnce(&mut Budget, &Heap<H>, ObjectId) -> Result<T, Fault<H::Error>>,
+) -> Result<Option<T>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    if matches!(receiver, Value::Undefined | Value::Null) {
+        return Ok(None);
+    }
+    let result = if let Value::Object(id) = receiver {
+        read(budget, heap, id)?
+    } else {
+        heap.reserve(host, budget, 1, 0).await?;
+        let mut batch = heap.batch();
+        let id = to_object::to_object_in(host, budget, &mut batch, receiver)?
+            .ok_or(Fault::InvalidState)?;
+        // Neither a stored accessor nor a virtual string property can
+        // refer to this temporary object. Discard it before any guest call.
+        read(budget, &batch, id)?
+    };
+    budget.check(host)?;
+    Ok(Some(result))
+}

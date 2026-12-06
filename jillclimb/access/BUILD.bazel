@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )

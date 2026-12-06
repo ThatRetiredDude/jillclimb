@@ -245,3 +245,104 @@ fn named_virtual_properties() {
         Err(Fault::Exhausted(Resource::Fuel))
     ));
 }
+
+/// `GetV` and setter lookup never publish the temporary wrapper, regardless
+/// of where fuel runs out or whether a getter or setter is found.
+#[test]
+fn temporary_primitives() {
+    use intrinsic::{Intrinsic, WellKnownSymbol};
+    let mut inspection = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    ready(heap.reserve(
+        &Local,
+        &mut inspection,
+        Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 8,
+        32,
+    ))
+    .unwrap();
+    heap.initialize_roots(&Local, &mut inspection).unwrap();
+    let prototype = heap
+        .create_object(&Local, &mut inspection, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::StringPrototype, prototype)
+        .unwrap();
+    let accessor = heap
+        .create_object(
+            &Local,
+            &mut inspection,
+            ObjectKind::Builtin(Builtin::Object(ObjectMethod::Constructor)),
+            None,
+        )
+        .unwrap();
+    let receiver = Value::String(heap.intern(&Local, &mut inspection, &[0xd800; 12]).unwrap());
+    let key = PropertyKey::String(heap.intern_str(&Local, &mut inspection, "field").unwrap());
+    let descriptor = Descriptor {
+        kind: Kind::Accessor {
+            get: Some(accessor),
+            set: Some(accessor),
+        },
+        ..Descriptor::data(Value::Null)
+    };
+    assert!(
+        heap.define(&Local, &mut inspection, prototype, key, descriptor.into())
+            .unwrap()
+    );
+    let next = heap
+        .batch()
+        .create_object(&Local, &mut inspection, ObjectKind::Ordinary, None)
+        .unwrap();
+    for fuel in 0..30 {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let get = ready(access::get_v(
+            &Local,
+            &mut Budget::new(&policy),
+            &mut heap,
+            receiver,
+            key,
+        ));
+        if let Ok(get) = get {
+            assert_eq!(get, Some(Get::Getter(accessor)));
+        } else {
+            assert!(matches!(get, Err(Fault::Exhausted(Resource::Fuel))));
+        }
+        let set = ready(access::prepare_set_v(
+            &Local,
+            &mut Budget::new(&policy),
+            &mut heap,
+            receiver,
+            key,
+            Value::Null,
+        ));
+        if let Ok(set) = set {
+            assert!(matches!(set,Some(Set::Setter(id)) if id==accessor));
+        } else {
+            assert!(matches!(set, Err(Fault::Exhausted(Resource::Fuel))));
+        }
+        assert!(matches!(heap.kind(next), Err(Fault::InvalidState)));
+    }
+    let result = ready(access::named_v(
+        &Local,
+        &mut inspection,
+        &mut heap,
+        receiver,
+        &b"10".map(u16::from),
+    ))
+    .unwrap();
+    let Some(Get::Value(Value::String(id))) = result else {
+        panic!()
+    };
+    assert_eq!(heap.string(id).unwrap(), [0xd800]);
+    assert!(matches!(heap.kind(next), Err(Fault::InvalidState)));
+    assert!(
+        ready(access::get_v(
+            &Local,
+            &mut inspection,
+            &mut heap,
+            Value::Null,
+            key
+        ))
+        .unwrap()
+        .is_none()
+    );
+}
