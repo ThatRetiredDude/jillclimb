@@ -274,7 +274,7 @@ impl Dynamic {
                 }
                 let view = stack.top()?;
                 let step = pin!(function.advance(host, view, heap, programs, staged)).await?;
-                advance(host, stack, step.map_resume(Resume::Dynamic))?
+                advance(host, stack, &step.map_resume(Resume::Dynamic))?
             }
         })
     }
@@ -335,7 +335,7 @@ where
                 }
             }
         };
-        advance(self.host, stack, CallStep::Complete(done))
+        advance(self.host, stack, &CallStep::Complete(done))
     }
 
     const fn views<'s>(&'s mut self, budget: &'s mut Budget) -> view_access::Views<'s, H> {
@@ -379,13 +379,13 @@ where
                 self.heap
                     .copy_arguments(host, view.budget, list, view.registers)?;
                 let step = vm_forward::staged(target, count);
-                return advance(host, stack, step.map_resume(Resume::Forward));
+                return advance(host, stack, &step.map_resume(Resume::Forward));
             }
             CallArgs::ArrayLike(object) => {
                 let frame = Activation::Native(Native::new(Some(target)));
                 pin!(stack.push(host, frame, 0, Arguments::Values(&[]))).await?;
                 let step = pin!(vm_forward::begin(host, self.heap, stack, target, object)).await?;
-                return advance(host, stack, step.map_resume(Resume::Forward));
+                return advance(host, stack, &step.map_resume(Resume::Forward));
             }
         };
         if matches!(kind, ObjectKind::Function { .. }) {
@@ -406,7 +406,7 @@ where
                     constructor_prototype::Step::Invoke(step) => {
                         let frame = Activation::Native(Native::new(Some(target)));
                         pin!(stack.push(host, frame, 0, args)).await?;
-                        return advance(host, stack, step.map_resume(|()| Resume::Prototype));
+                        return advance(host, stack, &step.map_resume(|()| Resume::Prototype));
                     }
                 }
             } else {
@@ -488,7 +488,7 @@ where
         pin!(stack.push(host, Activation::Native(Native::new(Some(target))), 0, args)).await?;
         if matches!(kind, ObjectKind::BoundFunction { .. }) {
             let step = pin!(vm_forward::bound(host, self.heap, stack, target)).await?;
-            return advance(host, stack, step.map_resume(Resume::Forward));
+            return advance(host, stack, &step.map_resume(Resume::Forward));
         }
         if let ObjectKind::Builtin(builtin) = kind
             && let Some(method) = builtin_work::resolve(builtin)
@@ -513,7 +513,7 @@ where
             return advance(
                 host,
                 stack,
-                CallStep::Complete(BuiltinStep::Return(Value::Undefined)),
+                &CallStep::Complete(BuiltinStep::Return(Value::Undefined)),
             );
         }
         if let ObjectKind::Builtin(Builtin::Proxy(method)) = kind {
@@ -532,7 +532,7 @@ where
                 call
             ))
             .await?;
-            return advance(host, stack, CallStep::Complete(done));
+            return advance(host, stack, &CallStep::Complete(done));
         }
         pin!(self.dispatch(stack, kind, target)).await
     }
@@ -675,7 +675,7 @@ where
         } else {
             return Err(Fault::Unsupported);
         }
-        advance(host, stack, output?.map_resume(Resume::Method))
+        advance(host, stack, &output?.map_resume(Resume::Method))
     }
 
     fn resume_await(
@@ -728,7 +728,7 @@ where
         advance(
             self.host,
             stack,
-            step.map_resume(|next| Resume::Method(Method::Promise(next))),
+            &step.map_resume(|next| Resume::Method(Method::Promise(next))),
         )
     }
 
@@ -772,7 +772,7 @@ where
                         return advance(
                             host,
                             stack,
-                            CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)),
+                            &CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)),
                         );
                     };
                     let construction = Construction::Base {
@@ -834,7 +834,7 @@ where
                 operand::resume(host, view.budget, self.heap, self.integers, next, result)
             ),
         }
-        advance(host, stack, output?)
+        advance(host, stack, &output?)
     }
 
     async fn resume_method(
@@ -953,7 +953,7 @@ where
                 );
             }
         }
-        advance(host, stack, output?.map_resume(Resume::Method))
+        advance(host, stack, &output?.map_resume(Resume::Method))
     }
 
     /// Only native frames may grow. A guest callback returns through
@@ -1010,7 +1010,7 @@ where
                     return advance(
                         host,
                         stack,
-                        step.map_resume(|next| Resume::Work { next, prepared }),
+                        &step.map_resume(|next| Resume::Work { next, prepared }),
                     );
                 }
                 WorkStep::Prepare { slots, resume } => {
@@ -1072,7 +1072,7 @@ where
         ..Native::new(None)
     };
     pin!(stack.push(host, Activation::Native(native), 0, Arguments::Values(&[]))).await?;
-    advance(host, stack, step)
+    advance(host, stack, &step)
 }
 
 /// Save a continuation in its metered frame before returning control to
@@ -1080,13 +1080,13 @@ where
 fn advance<H>(
     host: &H,
     stack: &mut Stack<'_, H, Activation>,
-    step: CallStep<Resume>,
+    step: &CallStep<Resume>,
 ) -> Result<Flow, Fault<H::Error>>
 where
     H: FrameHost<Activation>,
 {
     stack.budget().check(host)?;
-    let (target, input, resume) = match step {
+    let (target, input, resume) = match *step {
         CallStep::Complete(done) => {
             let Activation::Native(native) = stack.pop()? else {
                 return Err(Fault::InvalidState);
