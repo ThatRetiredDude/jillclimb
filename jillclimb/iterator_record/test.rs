@@ -1,0 +1,257 @@
+//! Drive the iterator continuations and observe each guest call.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use call::{BuiltinStep, CallStep, ErrorKind};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
+use iterator_record::{Progress, Record, Resume};
+use policy::{Budget, Fault, Limit, Policy, Resource};
+use property::{Descriptor, Kind};
+use value::{ObjectId, PropertyKey, Value};
+
+struct Test {
+    heap: Heap<Local>,
+    budget: Budget,
+    iterator: PropertyKey,
+}
+
+impl Test {
+    fn new() -> Self {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&Policy::default());
+        ready(heap.reserve(
+            &Local,
+            &mut budget,
+            Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 32,
+            64,
+        ))
+        .unwrap();
+        heap.initialize_roots(&Local, &mut budget).unwrap();
+        let sym = heap.create_symbol(&Local, &mut budget, None).unwrap();
+        heap.install_symbol(WellKnownSymbol::Iterator, sym).unwrap();
+        Self {
+            heap,
+            budget,
+            iterator: PropertyKey::Symbol(sym),
+        }
+    }
+
+    fn object(&mut self) -> ObjectId {
+        self.heap
+            .create_object(&Local, &mut self.budget, ObjectKind::Ordinary, None)
+            .unwrap()
+    }
+
+    fn callable(&mut self) -> ObjectId {
+        self.heap
+            .create_object(
+                &Local,
+                &mut self.budget,
+                ObjectKind::Builtin(Builtin::Object(ObjectMethod::ToString)),
+                None,
+            )
+            .unwrap()
+    }
+
+    fn key(&mut self, name: &str) -> PropertyKey {
+        PropertyKey::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, name)
+                .unwrap(),
+        )
+    }
+
+    fn getter(&mut self, object: ObjectId, key: PropertyKey) -> ObjectId {
+        let get = self.callable();
+        let desc = Descriptor {
+            configurable: true,
+            enumerable: true,
+            kind: Kind::Accessor {
+                get: Some(get),
+                set: None,
+            },
+        };
+        assert!(
+            self.heap
+                .define(&Local, &mut self.budget, object, key, desc.into())
+                .unwrap()
+        );
+        get
+    }
+
+    fn resume(&mut self, r: Resume, result: Result<Value, Value>) -> Progress {
+        r.resume(&Local, &mut self.budget, &self.heap, result)
+            .unwrap()
+    }
+}
+
+fn call(progress: Progress, expected: ObjectId, this: Value) -> Resume {
+    let Progress::Step(CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    }) = progress
+    else {
+        panic!("{progress:?}")
+    };
+    assert_eq!(callee, expected);
+    assert_eq!(receiver, this);
+    assert!(args.as_ref().is_empty());
+    resume
+}
+
+fn complete(progress: Progress, expected: BuiltinStep) {
+    let Progress::Step(CallStep::Complete(actual)) = progress else {
+        panic!("{progress:?}")
+    };
+    assert_eq!(actual, expected);
+}
+
+/// Lookup can box a primitive. Getter and iterator method receive the
+/// original primitive, next is cached, and a true done skips value.
+#[test]
+fn getter_order_and_receivers() {
+    let mut t = Test::new();
+    let proto = t.object();
+    t.heap
+        .install_intrinsic(Intrinsic::BooleanPrototype, proto)
+        .unwrap();
+    let getter = t.getter(proto, t.iterator);
+    let method = t.callable();
+    let iterator = t.object();
+    let next_key = t.key("next");
+    let next_getter = t.getter(iterator, next_key);
+    let next = t.callable();
+    let result = t.object();
+    let done_key = t.key("done");
+    let done = t.getter(result, done_key);
+    let value_key = t.key("value");
+    let value = t.getter(result, value_key);
+    let source = Value::Boolean(false);
+
+    let first = ready(Record::open(&Local, &mut t.budget, &mut t.heap, source)).unwrap();
+    let r = call(first, getter, source);
+    let r = call(t.resume(r, Ok(Value::Object(method))), method, source);
+    let r = call(
+        t.resume(r, Ok(Value::Object(iterator))),
+        next_getter,
+        Value::Object(iterator),
+    );
+    let Progress::Opened(record) = t.resume(r, Ok(Value::Object(next))) else {
+        panic!()
+    };
+    assert!(
+        t.heap
+            .delete(&Local, &mut t.budget, iterator, next_key)
+            .unwrap()
+    );
+    for finished in [false, true] {
+        let r = call(
+            record.step(&Local, &mut t.budget, &t.heap).unwrap(),
+            next,
+            Value::Object(iterator),
+        );
+        let r = call(
+            t.resume(r, Ok(Value::Object(result))),
+            done,
+            Value::Object(result),
+        );
+        let progress = t.resume(r, Ok(Value::Boolean(finished)));
+        if finished {
+            assert!(matches!(progress, Progress::Done));
+        } else {
+            let r = call(progress, value, Value::Object(result));
+            assert!(matches!(
+                t.resume(r, Ok(Value::Undefined)),
+                Progress::Value(Value::Undefined)
+            ));
+        }
+    }
+}
+
+/// An existing throw has precedence over errors from return lookup or
+/// invocation. Normal close rejects non-callable methods and non-object results.
+#[test]
+fn close_precedence() {
+    let mut t = Test::new();
+    let iterator = t.object();
+    let Progress::Opened(record) =
+        Record::direct(&Local, &mut t.budget, &t.heap, iterator).unwrap()
+    else {
+        panic!()
+    };
+    let type_error = BuiltinStep::Error(ErrorKind::Type);
+    complete(
+        record.step(&Local, &mut t.budget, &t.heap).unwrap(),
+        type_error,
+    );
+    let key = t.key("return");
+    let getter = t.getter(iterator, key);
+    let method = t.callable();
+    let object = Value::Object(iterator);
+    for original in [
+        BuiltinStep::Return(Value::Boolean(false)),
+        BuiltinStep::Throw(Value::Null),
+        type_error,
+    ] {
+        let preserve = |failure| {
+            if matches!(original, BuiltinStep::Return(_)) {
+                failure
+            } else {
+                original
+            }
+        };
+        let r = call(
+            record
+                .close(&Local, &mut t.budget, &t.heap, original)
+                .unwrap(),
+            getter,
+            object,
+        );
+        complete(t.resume(r, Ok(Value::Null)), original);
+        complete(
+            t.resume(r, Err(Value::Undefined)),
+            preserve(BuiltinStep::Throw(Value::Undefined)),
+        );
+        complete(t.resume(r, Ok(Value::Boolean(false))), preserve(type_error));
+        let r = call(t.resume(r, Ok(Value::Object(method))), method, object);
+        complete(t.resume(r, Ok(object)), original);
+        complete(t.resume(r, Ok(Value::Undefined)), preserve(type_error));
+        complete(
+            t.resume(r, Err(Value::Boolean(true))),
+            preserve(BuiltinStep::Throw(Value::Boolean(true))),
+        );
+    }
+}
+
+/// A getter may throw and a method may return a non-object. Running out
+/// of fuel when resuming either call bypasses guest exception handling.
+#[test]
+fn invalid_result_and_exhaustion() {
+    let mut t = Test::new();
+    let source = t.object();
+    let getter = t.getter(source, t.iterator);
+    let method = t.callable();
+    let receiver = Value::Object(source);
+    let first = ready(Record::open(&Local, &mut t.budget, &mut t.heap, receiver)).unwrap();
+    let r = call(first, getter, receiver);
+    complete(
+        t.resume(r, Err(Value::Null)),
+        BuiltinStep::Throw(Value::Null),
+    );
+    let r = call(t.resume(r, Ok(Value::Object(method))), method, receiver);
+    complete(
+        t.resume(r, Ok(Value::Null)),
+        BuiltinStep::Error(ErrorKind::Type),
+    );
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let mut budget = Budget::new(&policy);
+    assert!(matches!(
+        r.resume(&Local, &mut budget, &t.heap, Err(Value::Null)),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+}
