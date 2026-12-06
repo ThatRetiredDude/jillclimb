@@ -37,7 +37,7 @@ use vm_dynamic::DynamicHost;
 use vm_flow::{Step, write};
 use vm_step::Action;
 
-const SNAPSHOT_VERSION: u32 = 4;
+const SNAPSHOT_VERSION: u32 = 5;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
@@ -127,7 +127,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             integers,
             buffers,
             suspensions,
-            collections: _,
+            collections,
         } = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
         // TODO(anp) Verify parked generator sites and ownership during restore.
         if suspensions.capacity() != 0 {
@@ -139,6 +139,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         buffers.write_snapshot(&mut out)?;
         out.flag(heap.is_some())?;
         if let Some(heap) = heap {
+            collections.write_snapshot(&mut out)?;
             heap.write_snapshot(&mut out)?;
             job_snapshot::write_snapshot(&mut out, heap, jobs)?;
         } else if jobs.capacity() != 0 || buffers.count() != 0 {
@@ -836,6 +837,8 @@ impl<H: Runtime> State<H> {
         self.buffers = pin!(Buffers::read_snapshot(host, &mut self.budget, input)).await?;
         let valid_bigint = |id| self.integers.contains(id);
         if input.flag()? {
+            self.collections =
+                pin!(Collections::read_snapshot(host, &mut self.budget, input)).await?;
             let mut heap = pin!(Heap::stage_snapshot(
                 host,
                 &mut self.budget,
@@ -849,6 +852,10 @@ impl<H: Runtime> State<H> {
                     } = kind
                     {
                         programs.valid_function(program, function)
+                    } else if let ObjectKind::Collection(id) = kind {
+                        self.collections.owner(id).is_ok()
+                    } else if let ObjectKind::CollectionIterator(cursor) = kind {
+                        self.collections.valid_iterator(cursor)
                     } else if let ObjectKind::BigInt(id) = kind {
                         valid_bigint(id)
                     } else {
@@ -935,6 +942,12 @@ impl<H: Runtime> State<H> {
         // Captures can refer forward to bindings decoded after the heap.
         // Check scope IDs only after both tables exist, before publication.
         if let Some(heap) = heap {
+            self.collections.validate(
+                input,
+                |owner, id| matches!(heap.kind(owner), Ok(ObjectKind::Collection(found)) if found == id),
+                valid_value,
+                |id| matches!(heap.symbol_key(id), Ok(None)),
+            )?;
             for index in 0..heap.slot_count()? {
                 input.work(1)?;
                 if let Some((name, element)) = heap.private_at(index)? {
@@ -957,6 +970,19 @@ impl<H: Runtime> State<H> {
                         heap.string(flags)?,
                     ))
                     .await?;
+                }
+                // Two heap objects cannot share one collection brand.
+                if let Some(ObjectKind::Collection(id)) = kind
+                    && self.collections.owner(id)?.index() != index
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+                // A cursor can only capture an owner already present in
+                // the heap, even at both endpoints of its traversal.
+                if let Some(ObjectKind::CollectionIterator(cursor)) = kind
+                    && self.collections.owner(cursor.collection())?.index() >= index
+                {
+                    return Err(SnapshotError::Invalid);
                 }
                 if let Some(ObjectKind::Function { environment, .. }) = kind {
                     self.environments

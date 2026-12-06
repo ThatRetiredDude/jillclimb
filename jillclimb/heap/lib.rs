@@ -2906,6 +2906,8 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::BigInt(_)
             | ObjectKind::Function { .. }
             | ObjectKind::Promise(_)
+            | ObjectKind::Collection(_)
+            | ObjectKind::CollectionIterator(_)
             | ObjectKind::PromiseFunction(_)
             | ObjectKind::ArrayBuffer(_)
             | ObjectKind::TypedArray { .. }
@@ -2944,8 +2946,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Await { .. }
             | ObjectKind::Generator(_)
             | ObjectKind::Arguments { .. }
-            | ObjectKind::Collection(_)
-            | ObjectKind::CollectionIterator(_) => {
+ => {
                 return Err(SnapshotError::Invalid);
             }
         }

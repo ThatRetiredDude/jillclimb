@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use buffers::BufferId;
+use collection::{CollectionId, CollectionIterator};
 use date::Time;
 use disposal::{Action, Stack};
 use intrinsic::Builtin;
@@ -513,14 +514,21 @@ where
             out.u32(buffer.index())?;
             view.write_snapshot(out)
         }
+        ObjectKind::Collection(id) => {
+            out.u8(36)?;
+            id.write_snapshot(out)
+        }
+        ObjectKind::CollectionIterator(cursor) => {
+            out.u8(37)?;
+            cursor.write_snapshot(out)
+        }
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
         ObjectKind::ModuleNamespace { .. }
         | ObjectKind::Arguments { .. }
         | ObjectKind::Await { .. }
         | ObjectKind::Generator(_)
-        | ObjectKind::Collection(_)
-        | ObjectKind::CollectionIterator(_) => Err(Fault::Unsupported.into()),
+ => Err(Fault::Unsupported.into()),
     }
 }
 
@@ -631,6 +639,8 @@ where
             buffer: ObjectId::new(input.u32()?),
             view: DataView::read_snapshot(input)?,
         },
+        36 => ObjectKind::Collection(CollectionId::read_snapshot(input)?),
+        37 => ObjectKind::CollectionIterator(CollectionIterator::read_snapshot(input)?),
         _ => return Err(SnapshotError::Invalid),
     };
     Ok(kind)
