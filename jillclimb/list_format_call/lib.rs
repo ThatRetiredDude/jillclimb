@@ -14,7 +14,7 @@ use intrinsic::{Intrinsic, ListFormatMethod};
 use iterator_list::Progress;
 use iterator_record::Record;
 use list_format::Output;
-use list_style::{Format, Style, Type};
+use list_style::{Format, Locale, Style, Type};
 use locale_request::Goal;
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, Value};
@@ -39,6 +39,7 @@ enum Next {
 #[derive(Clone, Copy, Debug)]
 struct Configure {
     prototype: ObjectId,
+    locale: Locale,
     options: Options,
     field: Field,
 }
@@ -97,7 +98,8 @@ impl Configure {
                     let Some(style) = units.map_or(Some(Style::Long), Style::parse) else {
                         return Ok(RANGE);
                     };
-                    let kind = ObjectKind::ListFormat(Format::new(kind, style));
+                    let kind =
+                        ObjectKind::ListFormat(Format::new(kind, style).with_locale(self.locale));
                     heap.reserve(host, budget, 1, 0).await?;
                     let id = heap.create_object(host, budget, kind, Some(self.prototype))?;
                     return Ok(returned(Value::Object(id)));
@@ -257,8 +259,8 @@ where
     }
 }
 
-/// English is the only available locale, and lists have no extension keys.
-/// Still visit every requested locale before reading the first option.
+/// Visit every requested locale before the first option read. Lists share
+/// the available number locales and have no relevant extension keys.
 async fn construct<H>(
     host: &H,
     budget: &mut Budget,
@@ -278,20 +280,28 @@ where
             budget,
             heap,
             call.arg(0),
-            Goal::Validate
+            Goal::Available(locale_list::Available::Number)
         ))
         .await?
     };
-    if let locale_request::Step::Invoke(step) = step {
-        return Ok(WorkStep::Run(
-            step.map_resume(|next| Resume(Next::Locales(prototype, next))),
-        ));
-    }
+    let selected = match step {
+        locale_request::Step::Invoke(step) => {
+            return Ok(WorkStep::Run(
+                step.map_resume(|next| Resume(Next::Locales(prototype, next))),
+            ));
+        }
+        locale_request::Step::Ready(selected) => selected,
+    };
     let Some(options) = Options::strict(call.arg(1)) else {
         return Ok(TYPE);
     };
+    let locale = pin!(locale_list::number(host, budget, heap, selected))
+        .await?
+        .unwrap_or_default()
+        .locale;
     let configure = Configure {
         prototype,
+        locale,
         options,
         field: Field::Matcher,
     };

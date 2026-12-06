@@ -1916,11 +1916,17 @@ fn interrupted_list_growth() {
     }
 }
 
-/// List options carry no guest links. Every defined token pair round-trips,
-/// and unknown tokens release all staged state under either policy.
+/// English keeps its two tokens. Every named formatter round-trips
+/// and rejects malformed tokens without retaining staged heap storage.
 #[test]
 fn restored_list_options() {
-    use list_style::{Format, Style, Type};
+    for &locale in list_style::Locale::ALL {
+        list_options(locale);
+    }
+}
+
+fn list_options(locale: list_style::Locale) {
+    use list_style::{Format, Locale, Style, Type};
 
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Provider::default();
@@ -1929,8 +1935,8 @@ fn restored_list_options() {
                 let mut budget = Budget::new(&policy);
                 let mut heap = Heap::new();
                 finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
-                let kind = ObjectKind::ListFormat(Format::new(kind, style));
-                let object = heap.create_object(&host, &mut budget, kind, None).unwrap();
+                let slot = ObjectKind::ListFormat(Format::new(kind, style).with_locale(locale));
+                let object = heap.create_object(&host, &mut budget, slot, None).unwrap();
                 let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
                 drop(heap);
                 let mut data = saved.clone();
@@ -1938,26 +1944,65 @@ fn restored_list_options() {
                     Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
                 let heap = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
                 input.finish().unwrap();
-                assert_eq!(heap.kind(object).unwrap(), kind);
+                assert_eq!(heap.kind(object).unwrap(), slot);
                 assert_eq!(Packet::capture(&host, &resumed, &heap).0.0, saved.0);
                 drop(heap);
                 let start = saved.0.iter().position(|a| *a == Atom::U8(78)).unwrap();
-                for i in [start + 1, start + 2] {
-                    for value in [Atom::U8(3), Atom::U8(255), Atom::U16(0)] {
+                let mut expected = if locale == Locale::English {
+                    vec![kind.tag()]
+                } else {
+                    let mut named = vec![
+                        0x80 | kind.tag(),
+                        2,
+                        u8::try_from(locale.name().len()).unwrap(),
+                    ];
+                    named.extend(locale.name().bytes());
+                    named
+                };
+                expected.push(style.tag());
+                assert!(
+                    saved
+                        .0
+                        .iter()
+                        .skip(start + 1)
+                        .take(expected.len())
+                        .copied()
+                        .eq(expected.iter().copied().map(Atom::U8))
+                );
+                let reject = |mut invalid: Packet, error| {
+                    let (mut input, mut staging) =
+                        Decoder::new(&host, &mut invalid, &checkpoint, &policy, 1).unwrap();
+                    let result = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
+                    assert_eq!(result.err(), Some(error));
+                    assert_eq!(staging.used(Resource::MemoryBytes), 0);
+                    assert_eq!(host.live.get(), 0);
+                };
+                for i in [start + 1, start + expected.len()] {
+                    for value in [Atom::U8(3), Atom::U8(0x83), Atom::U8(255), Atom::U16(0)] {
                         let mut invalid = saved.clone();
                         invalid.0[i] = value;
-                        let expected = if i + 1 == saved.0.len() && matches!(value, Atom::U16(_)) {
+                        let error = if i + 1 == saved.0.len() && matches!(value, Atom::U16(_)) {
                             SnapshotError::Incomplete
                         } else {
                             SnapshotError::Invalid
                         };
-                        let (mut input, mut staging) =
-                            Decoder::new(&host, &mut invalid, &checkpoint, &policy, 1).unwrap();
-                        let result = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
-                        assert_eq!(result.err(), Some(expected));
-                        assert_eq!(staging.used(Resource::MemoryBytes), 0);
-                        assert_eq!(host.live.get(), 0);
+                        reject(invalid, error);
                     }
+                }
+                if locale != Locale::English {
+                    for (offset, value) in [(2, 1), (3, 0), (3, 255), (4, 255), (4, b'E')] {
+                        let mut invalid = saved.clone();
+                        invalid.0[start + offset] = Atom::U8(value);
+                        reject(invalid, SnapshotError::Invalid);
+                    }
+                    let mut named_english = saved.clone();
+                    named_english.0[start + 3] = Atom::U8(2);
+                    named_english.0[start + 4] = Atom::U8(b'e');
+                    named_english.0[start + 5] = Atom::U8(b'n');
+                    reject(named_english, SnapshotError::Invalid);
+                    let mut unknown = saved.clone();
+                    unknown.0[start + 2] = Atom::U8(0);
+                    reject(unknown, SnapshotError::Version);
                 }
             }
         }

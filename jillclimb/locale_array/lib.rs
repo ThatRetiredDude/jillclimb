@@ -36,6 +36,7 @@ impl Service {
         let available = if matches!(
             builtin,
             Builtin::NumberFormat(NumberFormatMethod::SupportedLocalesOf)
+                | Builtin::ListFormat(ListFormatMethod::SupportedLocalesOf)
         ) {
             Available::Number
         } else if matches!(
@@ -50,7 +51,6 @@ impl Service {
                 | Builtin::Collator(CollatorMethod::SupportedLocalesOf)
                 | Builtin::DisplayNames(DisplayNamesMethod::SupportedLocalesOf)
                 | Builtin::DurationFormat(DurationFormatMethod::SupportedLocalesOf)
-                | Builtin::ListFormat(ListFormatMethod::SupportedLocalesOf)
                 | Builtin::RelativeTimeFormat(RelativeTimeFormatMethod::SupportedLocalesOf)
         ) {
             Available::English

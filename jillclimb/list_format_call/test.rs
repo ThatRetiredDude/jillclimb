@@ -77,6 +77,51 @@ fn construction_order() {
     );
 }
 
+/// Selection survives later mutations and retains no extension keys.
+/// The static method preserves canonical request spellings and order.
+#[test]
+fn locale_selection() {
+    check(
+        r"
+        let reads = '';
+        const tags = ['zz', 'PT-pt-u-nu-arab', 'en'];
+        Object.defineProperty(tags, '2', {get() { reads += '2'; tags[1] = 'de'; return 'ja' }});
+        const f = new Intl.ListFormat(tags, {
+            get localeMatcher() { reads += 'm'; return 'lookup' },
+            get type() { reads += 't'; return 'unit' },
+            get style() { reads += 's'; return 'narrow' }
+        });
+        const subset = Intl.ListFormat.supportedLocalesOf.call(null,
+            ['zz','DE-de-u-nu-arab','zh-tw','de-DE-u-nu-arab','pt-PT']);
+        let rejected = false;
+        try { new Intl.ListFormat(['ja', 'bad_tag']) }
+        catch (e) { rejected = e instanceof RangeError }
+        rejected && reads === '2mts' && f.resolvedOptions().locale === 'pt-PT' &&
+            f.format('abc') === 'a, b e c' && subset.join() === 'de-DE-u-nu-arab,zh-TW,pt-PT' &&
+            new Intl.ListFormat('ja-JP').resolvedOptions().locale === 'ja' &&
+            new Intl.ListFormat('zz').resolvedOptions().locale === 'en'
+    ",
+    );
+}
+
+/// Adjacent placeholders produce separate element records, including
+/// empty strings and unpaired surrogates, without any literal part.
+#[test]
+fn adjacent_elements() {
+    check(
+        r"
+        const f = new Intl.ListFormat('zh', { type: 'unit' });
+        const items = ['\uDBFF', '', '\uDFFF'];
+        const p = f.formatToParts(items);
+        p.length === 3 && f.format(items) === '\uDBFF\uDFFF' &&
+            p.every((part,i) => part.type === 'element' && part.value === items[i]) &&
+            p[0] !== p[1] && p[1] !== p[2] &&
+            new Intl.ListFormat('zh-TW', {type: 'unit'}).format('ab') === 'a b' &&
+            new Intl.ListFormat('ja',{type:'disjunction'}).format('abc') === 'a、b、またはc'
+    ",
+    );
+}
+
 /// An object from a prototype trap survives revocation. A primitive
 /// requires the original target's realm even through bound functions.
 #[test]
@@ -211,14 +256,18 @@ fn restore_and_reuse() {
     let policy = Policy::default();
     let setup = run(compile(
         &Local,
-        "const f = new Intl.ListFormat('fr', {type:'disjunction',style:'short'}); const a = f; const items = ['x', 'y', 'z']; const p = a.formatToParts(items)",
+        "const f = new Intl.ListFormat('zz', {type:'disjunction',style:'short'}); const a = f;\
+         const items = ['x', 'y', 'z']; const p = a.formatToParts(items);\
+         const named = new Intl.ListFormat('zh-TW-u-ca-roc', {style:'narrow'}); const b = named;",
         CompileOptions::default(),
         &policy,
     ))
     .unwrap();
     let check = run(compile(
         &Local,
-        "f === a && a.format(items) === 'x, y, or z' && p[3].value === ', or ' && f.resolvedOptions().style === 'short'",
+        "f === a && a.format(items) === 'x, y, or z' && p[3].value === ', or ' &&\
+         f.resolvedOptions().style === 'short' && named === b && b.format(items) === 'x、y和z' &&\
+         named.format('xy') === 'x、y' && b.resolvedOptions().locale === 'zh-TW'",
         CompileOptions::default(),
         &policy,
     ))

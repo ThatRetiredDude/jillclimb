@@ -24,6 +24,10 @@ use value::{BigIntId, ObjectId, PrivateId, PropertyKey, StringId, SymbolId, Valu
 
 pub use private_element::Member as PrivateMember;
 
+// English retains the original kind and style tokens. Only other locales
+// carry an intervening canonical name from the number locale codec.
+const NAMED_LIST: u8 = 0x80;
+
 /// Indices in a record remain untrusted until the heap checks all references.
 pub enum Record {
     Root(Option<u32>),
@@ -571,7 +575,12 @@ where
         }
         ObjectKind::ListFormat(format) => {
             out.u8(78)?;
-            out.u8(format.kind().tag())?;
+            if format.locale() == list_style::Locale::English {
+                out.u8(format.kind().tag())?;
+            } else {
+                out.u8(NAMED_LIST | format.kind().tag())?;
+                number_record::write_number_locale(out, format.locale())?;
+            }
             out.u8(format.style().tag())
         }
         ObjectKind::RelativeTimeFormat(options) => {
@@ -794,10 +803,22 @@ where
                 retain_numeric: input.flag()?,
             },
         },
-        78 => ObjectKind::ListFormat(list_style::Format::new(
-            list_style::Type::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
-            list_style::Style::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
-        )),
+        78 => {
+            let tag = input.u8()?;
+            let kind =
+                list_style::Type::from_tag(tag & !NAMED_LIST).ok_or(SnapshotError::Invalid)?;
+            let locale = if tag & NAMED_LIST == 0 {
+                list_style::Locale::English
+            } else {
+                let locale = number_record::read_number_locale(input)?;
+                if locale == list_style::Locale::English {
+                    return Err(SnapshotError::Invalid);
+                }
+                locale
+            };
+            let style = list_style::Style::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?;
+            ObjectKind::ListFormat(list_style::Format::new(kind, style).with_locale(locale))
+        }
         79 => ObjectKind::RelativeTimeFormat(relative_style::Options {
             style: relative_style::Style::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
             numeric: if input.flag()? {

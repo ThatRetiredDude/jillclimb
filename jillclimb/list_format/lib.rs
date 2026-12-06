@@ -1,4 +1,4 @@
-//! English ECMA-402 list output. Measure first, then construct a string or
+//! ECMA-402 list output. Measure first, then construct a string or
 //! a fresh array of parts in unpublished heap storage.
 
 #![no_std]
@@ -22,7 +22,7 @@ struct List<'a> {
 }
 
 impl List<'_> {
-    /// English patterns preserve order and require only one literal per gap.
+    /// The bundled patterns have at most one literal between elements.
     /// Empty strings remain elements, even next to two literals.
     fn visit<E>(&self, mut emit: impl FnMut(Part) -> Result<(), Fault<E>>) -> Result<(), Fault<E>> {
         for (index, item) in self.items.iter().enumerate() {
@@ -140,7 +140,7 @@ where
     H: HeapHost,
 {
     let fields = [
-        ("locale", Data::String("en")),
+        ("locale", Data::String(format.locale().name())),
         ("type", Data::String(format.kind().name())),
         ("style", Data::String(format.style().name())),
     ];
