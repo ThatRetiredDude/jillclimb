@@ -181,7 +181,15 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                         continue;
                     }
                     Declaration::FunctionName if !global => BindingKind::FunctionName,
-                    Declaration::PrivateName if !global => return Err(Fault::Unsupported),
+                    Declaration::PrivateName if !global && eval.is_none() => {
+                        if declarations
+                            .private(self.host, self.budget, name)?
+                            .is_none()
+                        {
+                            return Ok(Err(ErrorKind::Syntax));
+                        }
+                        continue;
+                    }
                     Declaration::GlobalFunction
                     | Declaration::LegacyVar
                     | Declaration::FunctionName

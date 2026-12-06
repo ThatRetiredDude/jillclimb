@@ -288,6 +288,53 @@ fn global_attributes() {
     assert!(!b.delete(name).unwrap());
 }
 
+/// One class evaluation creates fresh private identities. A redeclaration
+/// rolls back the whole group without shadowing an enclosing identity.
+#[test]
+fn class_prologue() {
+    use bytecode::Target;
+
+    let name = ConstantId(0);
+    let declare = Instruction::Declare {
+        name,
+        kind: bytecode::Declaration::PrivateName,
+    };
+    let build = |instructions: &[Instruction]| {
+        program(
+            Goal::Script,
+            &[35, 120],
+            &[Constant::String(Text { start: 0, len: 2 })],
+            instructions,
+        )
+    };
+    let script = build(&[Instruction::EnterScope, declare]);
+    let duplicate = build(&[Instruction::EnterScope, declare, declare]);
+    let (mut heap, mut env, mut budget) = global();
+    let key = heap.intern_str(&READY, &mut budget, "#x").unwrap();
+    run(env.reserve(&READY, &mut budget, 6)).unwrap();
+    let class = env
+        .nest_checked(&READY, &mut budget, EnvironmentId::GLOBAL)
+        .unwrap();
+    let mut b = Bindings {
+        host: &READY,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: class,
+    };
+    assert_eq!(run(b.instantiate(&script, Target(1))), Ok(Ok(Target(2))));
+    let first = b.private(key).unwrap();
+    assert_eq!(b.load(key, true).unwrap(), Access::Value(Value::Undefined));
+    b.scope = b.env.nest_checked(b.host, b.budget, class).unwrap();
+    assert_eq!(
+        run(b.instantiate(&duplicate, Target(1))),
+        Ok(Err(ErrorKind::Syntax))
+    );
+    assert_eq!(b.private(key), Ok(first));
+    assert_eq!(run(b.instantiate(&script, Target(1))), Ok(Ok(Target(2))));
+    assert_ne!(b.private(key).unwrap(), first);
+}
+
 /// Global declarations publish as a group. Duplicate var declarations
 /// create one non-configurable property and never reset an existing value.
 #[test]
