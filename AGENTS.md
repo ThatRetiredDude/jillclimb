@@ -87,9 +87,14 @@
   restore. Cache reuse, suspension and snapshots must never raise the host's
   limits or replenish a depleted budget.
 - Add quotas to the `Resource` inventory in `policy`. Keep separate budgets
-  for compilation and cache import. Persist execution charges across calls
-  in the same realm. Release only live reservations. Cumulative work and the
-  first terminal budget failure survive cleanup.
+  for top-level compilation and cache import. Persist execution charges across
+  calls in the same realm. Release only live reservations. Cumulative work
+  and the first terminal budget failure survive cleanup.
+- Deny guest string compilation by default. Only the executing host may
+  enable it with `Host::allow_string_compilation`. Guest `eval` and function
+  constructors share the realm's cumulative source, parsing, compilation,
+  bytecode and verification limits. Charge their temporary storage alongside
+  live guest memory. Never reset these counters on suspension or restore.
 - Use bounded explicit stacks. Eliminate recursion throughout the interpreter,
   including mutual calls, traversal and destruction.
 - Design for panic freedom. Allocate fallibly and reserve wrapping arithmetic

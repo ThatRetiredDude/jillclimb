@@ -1,0 +1,331 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::future::{Future, pending};
+use std::io;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use bytecode::{CodeHost, FunctionId};
+use call::ErrorKind;
+use dynamic::{Constructor, DynamicHost, Entry, EvalScope, Source};
+use heap::Heap;
+use heap_test_host::{Local, ready};
+use lower::{LowerFrame, LowerHost};
+use parser::{Node, ParseFrame, ParseHost, PatternHost, PatternSlot};
+use policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
+use value::Value;
+
+#[derive(Default)]
+struct Storage {
+    requests: Cell<usize>,
+    fail_at: usize,
+    mode: Mode,
+    cancelled: Cell<bool>,
+    denied: Cell<bool>,
+}
+
+impl Storage {
+    async fn slots<T>(&self, mut n: usize) -> io::Result<Vec<T>>
+    where
+        T: Default,
+    {
+        let request = self.requests.get() + 1;
+        self.requests.set(request);
+        if request == self.fail_at {
+            match self.mode {
+                Mode::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
+                Mode::Short => n -= 1,
+                Mode::Long => n += 1,
+                Mode::Revoke => self.denied.set(true),
+                Mode::Suspend => pending::<()>().await,
+            }
+        }
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(n).map_err(io::Error::other)?;
+        buffer.resize_with(n, T::default);
+        Ok(buffer)
+    }
+}
+
+impl Host for Storage {
+    type Error = io::Error;
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+    fn allow_string_compilation(&self) -> bool {
+        !self.denied.get()
+    }
+}
+
+impl DynamicHost for Storage {
+    type SourceBuffer = Vec<u8>;
+    async fn source_buffer(&self, bytes: usize) -> io::Result<Vec<u8>> {
+        self.slots(bytes).await
+    }
+}
+
+impl CodeHost for Storage {
+    type BytecodeBuffer = Vec<u8>;
+    async fn bytecode_buffer(&self, bytes: usize) -> io::Result<Vec<u8>> {
+        self.slots(bytes).await
+    }
+}
+
+impl PatternHost for Storage {
+    type PatternBuffer = Vec<PatternSlot>;
+    async fn regexp_pattern(&self, slots: usize) -> io::Result<Self::PatternBuffer> {
+        self.slots(slots).await
+    }
+}
+
+impl ParseHost for Storage {
+    type ParseNodes = Vec<Node>;
+    type ParseFrames = Vec<ParseFrame>;
+    async fn parse_nodes(&self, slots: usize) -> io::Result<Self::ParseNodes> {
+        self.slots(slots).await
+    }
+    async fn parse_frames(&self, slots: usize) -> io::Result<Self::ParseFrames> {
+        self.slots(slots).await
+    }
+}
+
+impl LowerHost for Storage {
+    type LowerFrames = Vec<LowerFrame>;
+    async fn lower_frames(&self, slots: usize) -> io::Result<Self::LowerFrames> {
+        self.slots(slots).await
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Mode {
+    #[default]
+    Refuse,
+    Short,
+    Long,
+    Revoke,
+    Suspend,
+}
+
+fn script(units: &[u16]) -> Source<'_> {
+    Source::Eval {
+        units,
+        scope: EvalScope::Global,
+        strict: false,
+    }
+}
+
+fn arguments(strings: &[&str]) -> (Heap<Local>, Vec<Value>) {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    let mut args = Vec::new();
+    for text in strings {
+        ready(heap.reserve(&Local, &mut budget, 1, text.len())).unwrap();
+        args.push(Value::String(
+            heap.intern_str(&Local, &mut budget, text).unwrap(),
+        ));
+    }
+    (heap, args)
+}
+
+/// Dynamic code owns the exact source and only its bytecode remains charged.
+/// No constructor declaration is executed or bound to the caller's scope.
+#[test]
+fn canonical_function_source() {
+    let (heap, args) = arguments(&["x", "π", "'use strict';return x+π"]);
+    let host = Storage::default();
+    let source = Source::Function {
+        kind: Constructor::Normal,
+        strings: heap.strings().unwrap(),
+        args: &args,
+    };
+    let mut budget = Budget::new(&Policy::default());
+    let result = ready(source.compile(&host, &mut budget)).unwrap().unwrap();
+    let expected = "function anonymous(x,π\n) {\n'use strict';return x+π\n}";
+    assert_eq!(result.code.source(), Some(expected));
+    assert_eq!(result.entry, Entry::Function(FunctionId(0)));
+    let meta = result.code.function(FunctionId(0)).unwrap();
+    assert_eq!(meta.length, 2);
+    assert!(meta.strict);
+    assert!(!result.code.options().strict);
+    assert_eq!(result.memory.storage_bytes(), Some(result.code.byte_len()));
+    drop(result);
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    assert_eq!(budget.used(Resource::SourceBytes), expected.len());
+}
+
+/// Neither comments nor added declarations can bridge the generated
+/// parameter/body delimiters. Function-wide early errors still apply.
+#[test]
+fn constructor_boundaries() {
+    let host = Storage::default();
+    for (params, body) in [
+        ("/*", "*/ ) {"),
+        ("a) { return a; } function f(", "return 13"),
+        ("a", "return 1; } function f() {"),
+        ("x=1", "'use strict'"),
+        ("x,x", "'use strict'; return x"),
+        ("x", "let x"),
+    ] {
+        let (heap, args) = arguments(&[params, body]);
+        let source = Source::Function {
+            kind: Constructor::Normal,
+            strings: heap.strings().unwrap(),
+            args: &args,
+        };
+        let mut budget = Budget::new(&Policy::default());
+        assert!(
+            matches!(
+                ready(source.compile(&host, &mut budget)),
+                Ok(Err(ErrorKind::Syntax))
+            ),
+            "{params} {body}"
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Dynamic compilation checks host authority even with unlimited quotas.
+/// Raw source with a lone surrogate must never undergo lossy replacement.
+#[test]
+fn permission_and_source() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        host.denied.set(true);
+        assert!(matches!(
+            ready(script(&[]).compile(&host, &mut budget)),
+            Err(Fault::MissingCapability(Capability::StringCompilation))
+        ));
+        assert_eq!(host.requests.get(), 0);
+        host.denied.set(false);
+        assert!(matches!(
+            ready(script(&[0xd800]).compile(&host, &mut budget)),
+            Err(Fault::Unsupported)
+        ));
+        let text = "'use strict'; '😀'";
+        let units: Vec<_> = text.encode_utf16().collect();
+        let result = ready(script(&units).compile(&host, &mut budget))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.entry, Entry::Eval);
+        assert!(result.code.options().strict);
+        assert_eq!(result.code.source(), Some(text));
+    }
+}
+
+/// A second eval cannot reset the compilation allowance. All cumulative
+/// dimensions have inclusive bounds, real zero and terminal failures.
+#[test]
+fn cumulative_quotas() {
+    let host = Storage::default();
+    let units: Vec<_> = "1 + 23".encode_utf16().collect();
+    let source = script(&units);
+    let mut original = Budget::new(&Policy::permissive());
+    drop(
+        ready(source.compile(&host, &mut original))
+            .unwrap()
+            .unwrap(),
+    );
+    for resource in [
+        Resource::SourceBytes,
+        Resource::ParseWork,
+        Resource::CompileWork,
+        Resource::BytecodeBytes,
+        Resource::VerifyWork,
+        Resource::Fuel,
+    ] {
+        let used = original.used(resource);
+        assert!(used > 0);
+        for limit in [0, used - 1, used] {
+            let mut policy = Policy::permissive();
+            policy.set(resource, Limit::Finite(limit));
+            let mut budget = Budget::new(&policy);
+            if limit == used {
+                drop(ready(source.compile(&host, &mut budget)).unwrap().unwrap());
+            }
+            let requests = host.requests.get();
+            assert!(
+                matches!(ready(source.compile(&host,&mut budget)),Err(Fault::Exhausted(r)) if r == resource),
+                "{resource:?} {limit}"
+            );
+            assert!(matches!(budget.check(&host), Err(Fault::Exhausted(r)) if r == resource));
+            if resource == Resource::SourceBytes {
+                assert_eq!(host.requests.get(), requests);
+            }
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+    }
+}
+
+/// Every request, including lowering after successful parsing, is fallible.
+/// Cancelling or dropping a suspended compilation releases partial storage.
+#[test]
+fn all_storage_failures() {
+    let units: Vec<_> = "(1 + 2) * (3 + 4)".encode_utf16().collect();
+    let source = script(&units);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        drop(ready(source.compile(&host, &mut budget)).unwrap().unwrap());
+        assert!(host.requests.get() >= 6);
+        for fail_at in 1..=host.requests.get() {
+            for mode in [
+                Mode::Refuse,
+                Mode::Short,
+                Mode::Long,
+                Mode::Revoke,
+                Mode::Suspend,
+            ] {
+                let host = Storage {
+                    fail_at,
+                    mode,
+                    ..Storage::default()
+                };
+                let mut budget = Budget::new(&policy);
+                budget.charge(&host, Resource::MemoryBytes, 41).unwrap();
+                let mut cx = Context::from_waker(Waker::noop());
+                {
+                    let mut request = pin!(source.compile(&host, &mut budget));
+                    let result = request.as_mut().poll(&mut cx);
+                    match mode {
+                        Mode::Refuse => assert!(
+                            matches!(result,Poll::Ready(Err(Fault::Host(error))) if error.kind()==io::ErrorKind::OutOfMemory)
+                        ),
+                        Mode::Short | Mode::Long => {
+                            assert!(matches!(result, Poll::Ready(Err(Fault::Capacity))))
+                        }
+                        Mode::Revoke => assert!(matches!(
+                            result,
+                            Poll::Ready(Err(Fault::MissingCapability(
+                                Capability::StringCompilation
+                            )))
+                        )),
+                        Mode::Suspend => assert!(result.is_pending()),
+                    }
+                }
+                assert_eq!(budget.used(Resource::MemoryBytes), 41);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+                if matches!(mode, Mode::Suspend) {
+                    host.requests.set(0);
+                    {
+                        let mut request = pin!(source.compile(&host, &mut budget));
+                        assert!(request.as_mut().poll(&mut cx).is_pending());
+                        host.cancelled.set(true);
+                        assert!(matches!(
+                            request.as_mut().poll(&mut cx),
+                            Poll::Ready(Err(Fault::Cancelled))
+                        ));
+                    }
+                } else {
+                    host.denied.set(false);
+                    drop(ready(source.compile(&host, &mut budget)).unwrap().unwrap());
+                }
+                assert_eq!(budget.used(Resource::MemoryBytes), 41);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+            }
+        }
+    }
+}

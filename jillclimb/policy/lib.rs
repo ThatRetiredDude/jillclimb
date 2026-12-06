@@ -61,6 +61,12 @@ pub trait Host {
     /// requesting cancellation so the interpreter can observe it.
     fn cancelled(&self) -> bool;
 
+    /// Opt into guest-initiated string compilation in the executing realm.
+    /// This authority is independent of resource limits and never serialized.
+    fn allow_string_compilation(&self) -> bool {
+        false
+    }
+
     /// Opt into a clock by returning UTC milliseconds since the Unix epoch.
     /// `None` denies the request. Only the executing realm may ask.
     fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> {
