@@ -189,3 +189,99 @@ fn trapped_alias() {
           Reflect.set(a,0,9,r) && obj[0]===9 && a[0]===undefined",
     ]);
 }
+
+/// Each immutable index is enumerable but read-only. Equivalent
+/// definitions preserve its bits without converting the proposed value.
+#[test]
+fn immutable_descriptors() {
+    cases(&[
+        "var a=new Uint8Array(new Uint8Array([7]).buffer.transferToImmutable()); \
+         var d=Reflect.getOwnPropertyDescriptor(a,0), bad={valueOf(){throw 4}}; \
+         d.value===7 && !d.configurable && !d.writable && d.enumerable && \
+         Reflect.defineProperty(a,0,{ value: 7, configurable: false, writable: false }) && \
+         !Reflect.defineProperty(a,0,{ value: 263 }) && !Reflect.defineProperty(a,0,{ value: bad }) && \
+         !Reflect.defineProperty(a,0,{ enumerable: false }) && !Reflect.defineProperty(a,0,{ writable: true }) && \
+         !Reflect.defineProperty(a,0,{get(){return 7}}) && !Reflect.defineProperty(a,1,{}) && \
+         Object.freeze(a)===a && Object.isFrozen(a) && Object.keys(a)[0]==='0'",
+        "var raw=new Uint32Array([0x80000000,0x7fa00007]); \
+         var a=new Float32Array(raw.buffer.sliceToImmutable()); \
+         Reflect.defineProperty(a,0,{ value: -0 }) && !Reflect.defineProperty(a,0,{ value: 0 }) && \
+         Reflect.defineProperty(a,1,{ value: NaN }) && new Uint32Array(a.buffer)[1]===0x7fa00007",
+        "var b=new BigInt64Array([-1n]).buffer.transferToImmutable(); \
+         var s=new BigInt64Array(b), u=new BigUint64Array(b), max=18446744073709551615n; \
+         Reflect.defineProperty(s,0,{ value: -1n }) && !Reflect.defineProperty(s,0,{ value: max }) && \
+         Reflect.defineProperty(u,0,{ value: max }) && !Reflect.defineProperty(u,0,{ value: -1n }) && \
+         Reflect.getOwnPropertyDescriptor(u,0).value===max && !Reflect.deleteProperty(s,0)",
+    ]);
+}
+
+/// Immutable Set rejects missing numeric indices before coercion
+/// and before inspecting a distinct receiver. Named keys remain ordinary.
+#[test]
+fn immutable_indices() {
+    cases(&[
+        "var a=new Int8Array(new ArrayBuffer(1).transferToImmutable()), r=Proxy.revocable({},{}); \
+         r.revoke();var value={valueOf(){throw 1}};var x=(a[0]=value); \
+         x===value && a[0]===0 && !Reflect.set(a,0,value) && !Reflect.set(a,0,value,r.proxy) && \
+         !Reflect.set(a,'-0',value,r.proxy) && !Reflect.set(a,3,value) && !Reflect.set(a,NaN,value) && \
+         !Reflect.set(new Int8Array(1),0,0,a) && Reflect.set(a,'01',value) && a['01']===value",
+        "var a=new Uint8Array(new ArrayBuffer(0).transferToImmutable()); \
+         var o=Object.create(a), value={valueOf(){throw 1}}, n=0; \
+         function set(obj,key){'use strict';try{obj[key]=value}catch(e){if(e instanceof TypeError)n++}} \
+         set(a,0);set(a,'-0');set(o,'-0');set(o,1);set(o,NaN); \
+         o[-1]=value; n===5 && !Object.hasOwn(o,'-1')",
+        "var t=new Uint8Array(0),r={},v={valueOf(){throw 9}}; \
+         Reflect.set(t,'NaN',v,r) && !('NaN' in r) && Reflect.set(t,0,v,r)",
+    ]);
+}
+
+/// Bulk operations require writable storage even for an empty range.
+/// Copying operations can read immutable data and produce mutable results.
+#[test]
+fn immutable_bulk_methods() {
+    cases(&[
+        "var b=new Uint16Array([8,6]).buffer.transferToImmutable(), a=new Uint16Array(b); \
+         var v={valueOf(){throw 1}}, n=0;function bad(f){try{f()}catch(e){if(e instanceof TypeError)n++}} \
+         bad(()=>a.set([],v));bad(()=>a.copyWithin(v,0));bad(()=>a.fill(v));bad(()=>a.reverse()); \
+         bad(()=>a.sort(function(){throw 2})); bad(()=>a.subarray(2).reverse()); \
+         var t=a.slice(), r=a.toReversed(), s=a.toSorted(), w=a.with(0,4); t[0]=11; \
+         n===6 && a[0]===8 && a.subarray(1).buffer===b && t[0]===11 && r[0]===6 && s[1]===8 && w[0]===4",
+        "var a=new Int8Array(0), r=new Uint8Array(new ArrayBuffer(0).transferToImmutable()), o={}; \
+         o[Symbol.species]=function(){return r}; a.constructor=o; var n=0; \
+         try{a.filter(()=>true)}catch(e){if(e instanceof TypeError)n++} \
+         try{a.map(()=>4)}catch(e){if(e instanceof TypeError)n++} \
+         try{a.slice()}catch(e){if(e instanceof TypeError)n++} \
+         n===3 && a.subarray()===r",
+        "var b=new Int8Array([2,5]).buffer.sliceToImmutable(), a=new Int8Array(b); \
+         var r=a.map(v=>v+1),f=a.filter(v=>v>2),x=new Int16Array(2); x.set(a); \
+         r[1]===6 && f[0]===5 && x[0]===2 && !r.buffer.immutable && !f.buffer.immutable",
+    ]);
+}
+
+/// Custom constructors returning immutable storage must fail before
+/// array-like reads, even when a static factory requests no items.
+#[test]
+fn immutable_static_result() {
+    cases(&[
+        "var r=new Uint8Array(new ArrayBuffer(1).transferToImmutable()), calls=''; \
+         function C(n){calls+=n;return r} \
+         try{Uint8Array.of.call(C)}catch(e){if(e instanceof TypeError)calls+='o'} \
+         try{Uint8Array.from.call(C, { length: 1, get 0(){throw 4} })}catch(e){if(e instanceof TypeError)calls+='f'} \
+         calls==='0o1f' && !Uint8Array.from(r).buffer.immutable",
+    ]);
+}
+
+/// Proxy traps cannot report a different value or hide a
+/// non-configurable integer index on immutable storage.
+#[test]
+fn immutable_trap_invariants() {
+    cases(&[
+        "var a=new Uint8Array(new Uint8Array([5]).buffer.transferToImmutable()); \
+         var p=new Proxy(a,{has(){return false},get(){return 9},set(){return true}, \
+             getOwnPropertyDescriptor(){return undefined},defineProperty(){return true}}), n=0; \
+         function err(f){try{f()}catch(e){if(e instanceof TypeError)n++}} \
+         err(()=>Reflect.has(p,0));err(()=>Reflect.get(p,0));err(()=>Reflect.set(p,0,10)); \
+         err(()=>Reflect.getOwnPropertyDescriptor(p,0));err(()=>Reflect.defineProperty(p,0,{ value: 42 })); \
+         n===5 && Reflect.set(p,0,5) && a[0]===5",
+    ]);
+}
