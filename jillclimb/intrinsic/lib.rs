@@ -366,6 +366,12 @@ intrinsics! {
     157 WeakRefPrototype => ObjectPrototype;
     158 FinalizationRegistry => FunctionPrototype;
     159 FinalizationRegistryPrototype => ObjectPrototype;
+    160 PluralRules => FunctionPrototype;
+    161 PluralRulesPrototype => ObjectPrototype;
+    162 DisplayNames => FunctionPrototype;
+    163 DisplayNamesPrototype => ObjectPrototype;
+    164 DurationFormat => FunctionPrototype;
+    165 DurationFormatPrototype => ObjectPrototype;
 }
 
 symbols! {
@@ -1205,6 +1211,44 @@ builtins! {
         CollatorPrototype {
             4202 ResolvedOptions(0, "resolvedOptions");
             4203 Compare(0, get "compare");
+        }
+    }
+    PluralRules(PluralRulesMethod) {
+        Intl {
+            4300 Constructor(0, "PluralRules", PluralRules, PluralRulesPrototype);
+        }
+        PluralRules {
+            4301 SupportedLocalesOf(1, "supportedLocalesOf");
+        }
+        PluralRulesPrototype {
+            4302 ResolvedOptions(0, "resolvedOptions");
+            4303 Select(1, "select");
+            4304 SelectRange(2, "selectRange");
+        }
+    }
+    DisplayNames(DisplayNamesMethod) {
+        Intl {
+            4400 Constructor(2, "DisplayNames", DisplayNames, DisplayNamesPrototype);
+        }
+        DisplayNames {
+            4401 SupportedLocalesOf(1, "supportedLocalesOf");
+        }
+        DisplayNamesPrototype {
+            4402 ResolvedOptions(0, "resolvedOptions");
+            4403 Of(1, "of");
+        }
+    }
+    DurationFormat(DurationFormatMethod) {
+        Intl {
+            4500 Constructor(0, "DurationFormat", DurationFormat, DurationFormatPrototype);
+        }
+        DurationFormat {
+            4501 SupportedLocalesOf(1, "supportedLocalesOf");
+        }
+        DurationFormatPrototype {
+            4502 ResolvedOptions(0, "resolvedOptions");
+            4503 Format(1, "format");
+            4504 FormatToParts(1, "formatToParts");
         }
     }
     Locale(LocaleMethod) {

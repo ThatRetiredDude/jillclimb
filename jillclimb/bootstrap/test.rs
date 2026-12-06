@@ -862,3 +862,76 @@ fn collator() {
         ObjectKind::Builtin(Builtin::Collator(CollatorMethod::Compare))
     );
 }
+
+/// Intl constructors have namespace bindings and ordinary prototypes.
+/// The tags and methods have their specified descriptors and arities.
+#[test]
+fn intl_service_properties() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let global = heap.intrinsic(Intrinsic::Global).unwrap();
+    for (name, ctor, proto, length, methods) in [
+        (
+            "PluralRules",
+            Intrinsic::PluralRules,
+            Intrinsic::PluralRulesPrototype,
+            0,
+            &[("select", 1), ("selectRange", 2)][..],
+        ),
+        (
+            "DisplayNames",
+            Intrinsic::DisplayNames,
+            Intrinsic::DisplayNamesPrototype,
+            2,
+            &[("of", 1)][..],
+        ),
+        (
+            "DurationFormat",
+            Intrinsic::DurationFormat,
+            Intrinsic::DurationFormatPrototype,
+            0,
+            &[("format", 1), ("formatToParts", 1)][..],
+        ),
+    ] {
+        let binding = key(&heap, &mut budget, Key::String(name));
+        assert!(
+            heap.own(&Local, &mut budget, global, binding)
+                .unwrap()
+                .is_none()
+        );
+        let mut lookup = |root, key| own(&heap, &mut budget, root, key);
+        let original = heap.intrinsic(ctor).unwrap();
+        let prototype = heap.intrinsic(proto).unwrap();
+        assert_eq!(object(lookup(Intrinsic::Intl, Key::String(name))), original);
+        assert_eq!(object(lookup(ctor, Key::String("prototype"))), prototype);
+        assert_eq!(object(lookup(proto, Key::String("constructor"))), original);
+        assert_eq!(heap.kind(prototype).unwrap(), ObjectKind::Ordinary);
+        let tag = lookup(proto, Key::Symbol(WellKnownSymbol::ToStringTag));
+        assert!(tag.configurable && !tag.enumerable);
+        let Kind::Data {
+            value: Value::String(text),
+            writable: false,
+        } = tag.kind
+        else {
+            panic!("expected a read-only Intl tag");
+        };
+        assert_eq!(
+            String::from_utf16(heap.string(text).unwrap()).unwrap(),
+            format!("Intl.{name}")
+        );
+        let mut method = |owner, key, length| {
+            let slot = lookup(owner, Key::String(key));
+            assert!(slot.configurable && matches!(slot.kind, Kind::Data { writable: true, .. }));
+            let ObjectKind::Builtin(builtin) = heap.kind(object(slot)).unwrap() else {
+                panic!("expected a built-in function");
+            };
+            assert_eq!(builtin.definition().length, length);
+        };
+        method(Intrinsic::Intl, name, length);
+        method(ctor, "supportedLocalesOf", 1);
+        method(proto, "resolvedOptions", 0);
+        for &(key, arity) in methods {
+            method(proto, key, arity);
+        }
+    }
+}
