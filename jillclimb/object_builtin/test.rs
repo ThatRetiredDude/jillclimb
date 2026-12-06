@@ -20,7 +20,11 @@ struct Realm {
 
 impl Realm {
     fn new() -> Self {
-        let mut budget = Budget::new(&Policy::default());
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
         let heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
         Self { heap, budget }
     }
@@ -1983,4 +1987,51 @@ fn primitive_definition_list() {
         );
     }
     assert_eq!(r.heap.slot_count().unwrap(), before);
+}
+
+/// Dropping each kind of Object list resume before polling releases only
+/// its own list. The suspended outer getter can still finish normally.
+#[test]
+fn unpolled_nested_resumes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::with_policy(&policy);
+        let object = Value::Object(r.object(Value::Null));
+        let name = r.text("x");
+        let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());
+        assert_eq!(
+            r.call(ObjectMethod::DefineGetter, object, &[name, getter]),
+            Return(Value::Undefined)
+        );
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: None,
+            args: &[object, object],
+        };
+        let CallStep::Call { resume: outer, .. } = r.begin(ObjectMethod::Values, call) else {
+            panic!()
+        };
+        for method in [
+            ObjectMethod::Values,
+            ObjectMethod::Assign,
+            ObjectMethod::DefineProperties,
+        ] {
+            let CallStep::Call { resume, .. } = r.begin(method, call) else {
+                panic!()
+            };
+            drop(object_builtin::resume(
+                &Local,
+                &mut r.budget,
+                &mut r.heap,
+                resume,
+                call,
+                Ok(Value::Null),
+            ));
+            assert!(r.heap.has_work());
+        }
+        let CallStep::Complete(Return(array)) = r.resume(outer, call, Ok(name)) else {
+            panic!()
+        };
+        assert_eq!(r.items(array), [name]);
+        assert!(!r.heap.has_work());
+    }
 }

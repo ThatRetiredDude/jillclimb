@@ -67,6 +67,23 @@ enum Action {
     Assign(Assignment),
 }
 
+/// An unpolled resume still owns the guest frame's temporary property list.
+struct Pending<'a, H: HeapHost> {
+    budget: &'a mut Budget,
+    heap: &'a mut Heap<H>,
+    state: Option<Resume>,
+}
+
+impl<H: HeapHost> Drop for Pending<'_, H> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take()
+            && state.abandon(self.budget, self.heap).is_err()
+        {
+            self.budget.invalidate();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Assignment {
     next: usize,
@@ -216,17 +233,38 @@ fn prepare(method: ObjectMethod, call: Call<'_>) -> Operation {
     }
 }
 
-pub async fn resume<H>(
+pub fn resume<'a, H>(
     host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
+    budget: &'a mut Budget,
+    heap: &'a mut Heap<H>,
     state: Resume,
+    call: Call<'_>,
+    result: Result<Value, Value>,
+) -> impl Future<Output = Result<CallStep<Resume>, Fault<H::Error>>>
+where
+    H: HeapHost,
+{
+    let pending = Pending {
+        budget,
+        heap,
+        state: Some(state),
+    };
+    advance(host, pending, call, result)
+}
+
+async fn advance<H>(
+    host: &H,
+    mut pending: Pending<'_, H>,
     call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
+    // Each delegate takes ownership of its list before it can suspend.
+    let state = pending.state.take().ok_or(Fault::InvalidState)?;
+    let budget = &mut *pending.budget;
+    let heap = &mut *pending.heap;
     let use_value = match state.0 {
         Action::Integrity(next) => {
             return invoke!(
