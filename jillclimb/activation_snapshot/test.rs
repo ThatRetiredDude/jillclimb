@@ -163,6 +163,35 @@ fn delegation_and_private_cursors() {
     );
 }
 
+/// A parked delegation and the guest share collection cursors. Captured
+/// next, late return and edits after a clear survive both snapshot codecs.
+#[test]
+fn delegated_collection_cursors() {
+    replay(
+        "
+        let key={}, sym=Symbol(), log='';
+        let m=new Map(), s=new Set([key, sym]), cursor=m.entries(), tail=s.values();
+        function* walk() {
+            try { yield* cursor; yield* tail; }
+            finally { log+='f'; }
+        }
+        let it=walk(), links=new WeakMap([[it,cursor]]);
+        m.set(key,it); m.set(1,null);
+        let first=it.next().value;
+        first[0]===key && first[1]===it && log===''",
+        &[
+            "cursor.next=()=>{ throw 'lost next'; };
+             m.clear(); m.set(sym,it); let second=it.next().value;
+             links.get(it)===cursor && second[0]===sym && second[1]===it",
+            "it.next().value===key && first[1]===second[1]",
+            "s.clear(); s.add(m); it.next().value===m && log===''",
+            "tail.return=function(v){ log+='r'; return {done:true,value:v}; };
+             let last=it.return(42);
+             last.done && last.value===42 && log==='rf' && it.next().done",
+        ],
+    );
+}
+
 /// An imported suspended frame retains its live charge and original fuel.
 #[test]
 fn stricter_limits() {
