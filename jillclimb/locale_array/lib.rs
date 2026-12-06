@@ -63,7 +63,7 @@ impl Service {
             builtin,
             Builtin::DateTimeFormat(DateTimeFormatMethod::SupportedLocalesOf)
         ) {
-            Available::English
+            Available::DateTime
         } else {
             return None;
         };

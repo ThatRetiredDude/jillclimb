@@ -1,4 +1,4 @@
-//! `Intl.DateTimeFormat` built-ins for deterministic English date patterns.
+//! `Intl.DateTimeFormat` built-ins for deterministic date patterns.
 
 #![no_std]
 #![forbid(unsafe_code)]

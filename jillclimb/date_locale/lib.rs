@@ -1,4 +1,4 @@
-//! Resolve English date patterns without consulting the host.
+//! Resolve localized date patterns without consulting the host.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -11,8 +11,8 @@ use coerce::{Text, to_boolean, to_number};
 use date::Moment;
 use date_pattern::Buffer;
 use date_style::{
-    Calendar, Digits, Fraction, HourCycle, Month, Name, NumberingSystem, Options, Settings, Style,
-    TimeZone, ZoneName,
+    Calendar, Digits, Fraction, HourCycle, Language, Month, Name, NumberingSystem, Options,
+    Settings, Style, TimeZone, ZoneName,
 };
 use heap::{Heap, HeapHost};
 use intl_option::Kind;
@@ -52,13 +52,17 @@ const KEYS: &[(&str, Key, Kind)] = &[
 /// Relevant locale keywords that survived option resolution.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Locale {
+    language: Language,
     calendar: Option<Calendar>,
     hour_cycle: Option<HourCycle>,
     numbering_system: Option<NumberingSystem>,
 }
 
 impl Locale {
-    pub const MAX_UNITS: usize = "en-u-ca--hc-h24-nu-mathbold".len() + date_style::CALENDAR_UNITS;
+    pub const MAX_UNITS: usize = Language::MAX_UNITS
+        + "-u-ca--hc-h24-nu-".len()
+        + NumberingSystem::WIDTH
+        + date_style::CALENDAR_UNITS;
 
     fn requested<H>(host: &H, budget: &mut Budget, units: &[u16]) -> Result<Self, Fault<H::Error>>
     where
@@ -75,7 +79,9 @@ impl Locale {
         let numbering_system = tag
             .keyword(Keyword::NumberingSystem, &mut step)?
             .and_then(NumberingSystem::parse);
+        let language = intl_available::lookup(units, Language::parse).ok_or(Fault::InvalidState)?;
         Ok(Self {
+            language,
             calendar,
             hour_cycle,
             numbering_system,
@@ -85,8 +91,8 @@ impl Locale {
 
 impl Display for Locale {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
-        out.write_str("en")?;
-        if *self != Self::default() {
+        out.write_str(self.language.name())?;
+        if self.calendar.is_some() || self.hour_cycle.is_some() || self.numbering_system.is_some() {
             out.write_str("-u")?;
         }
         if let Some(calendar) = self.calendar {
@@ -225,9 +231,23 @@ struct Request {
 impl Request {
     fn new(locale: Locale) -> Self {
         let settings = Settings {
+            language: locale.language,
             calendar: locale.calendar.unwrap_or(Calendar::Gregory),
-            hour_cycle: locale.hour_cycle.unwrap_or(HourCycle::H12),
-            numbering_system: locale.numbering_system.unwrap_or_default(),
+            hour_cycle: locale.hour_cycle.unwrap_or(match locale.language {
+                Language::English | Language::Arabic | Language::EgyptianArabic => HourCycle::H12,
+                Language::German
+                | Language::AustrianGerman
+                | Language::French
+                | Language::Japanese
+                | Language::Chinese => HourCycle::H23,
+            }),
+            numbering_system: locale.numbering_system.unwrap_or(
+                if locale.language == Language::EgyptianArabic {
+                    NumberingSystem::Arab
+                } else {
+                    NumberingSystem::Latn
+                },
+            ),
             ..Settings::default()
         };
         Self {
@@ -336,10 +356,10 @@ impl Request {
 
     fn finish(mut self, mode: Mode) -> Result<Resolved, ErrorKind> {
         if let Some(hour12) = self.hour12 {
-            self.settings.hour_cycle = if hour12 {
-                HourCycle::H12
-            } else {
-                HourCycle::H23
+            self.settings.hour_cycle = match (hour12, self.locale.language) {
+                (false, _) => HourCycle::H23,
+                (true, Language::Japanese) => HourCycle::H11,
+                (true, _) => HourCycle::H12,
             };
             self.locale.hour_cycle = None;
         }
@@ -368,7 +388,7 @@ where
         budget,
         heap,
         locales,
-        Goal::English
+        Goal::Available(locale_list::Available::DateTime)
     ))
     .await?;
     pin!(selected(host, budget, heap, list, options, mode)).await
@@ -412,15 +432,15 @@ where
         locale_request::Step::Ready(Some(id)) => {
             // Extract only supported keywords. Discard the canonical spelling
             // before any option getter can enter guest code.
-            let locale = pin!(locale_list::with_english(
+            let locale = pin!(locale_list::with_selected(
                 host,
                 budget,
                 heap,
-                Value::String(id),
-                |budget, units| Locale::requested(host, budget, units.ok_or(Fault::InvalidState)?)
+                Some(id),
+                |budget, units| Locale::requested(host, budget, units)
             ))
             .await?;
-            locale.map_err(|_| Fault::InvalidState)?
+            locale.ok_or(Fault::InvalidState)?
         }
         locale_request::Step::Invoke(step) => {
             return Ok(Step::Invoke(

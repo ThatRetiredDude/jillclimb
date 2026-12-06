@@ -221,8 +221,9 @@ fn styles_and_extensions() {
         Value::Undefined,
         &[locales],
     );
-    assert_eq!(js.get(supported, "length"), Value::Number(1.0));
-    assert_eq!(js.get(supported, "0"), js.text("en-US"));
+    assert_eq!(js.get(supported, "length"), Value::Number(2.0));
+    assert_eq!(js.get(supported, "0"), js.text("fr"));
+    assert_eq!(js.get(supported, "1"), js.text("en-US"));
 }
 
 /// The format getter caches one callable per formatter. Omitting the date

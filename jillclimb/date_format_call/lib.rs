@@ -210,12 +210,12 @@ where
         return Ok(TYPE);
     }
     if method == DateTimeFormatMethod::SupportedLocalesOf {
-        let step = pin!(locale_list::supported(
+        let step = pin!(locale_list::array(
             host,
             budget,
             heap,
             call.arg(0),
-            call.arg(1)
+            locale_list::Locales::Supported(locale_list::Available::DateTime, call.arg(1))
         ))
         .await?;
         return Ok(CallStep::Complete(step));

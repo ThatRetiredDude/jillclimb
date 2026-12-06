@@ -309,6 +309,8 @@ fn restore_calendars() {
         var bound = fmt.format;
         var civil = Intl.DateTimeFormat(locale, {calendar:'islamicc'});
         var ethiopic = Intl.DateTimeFormat('en', {calendar:'ethiopic-amete-alem'});
+        var regional = Intl.DateTimeFormat('de-AT-u-nu-mathbold', {month:'long',day:'numeric'});
+        var display = regional.format;
         ",
         CompileOptions::default(),
         &policy,
@@ -321,7 +323,9 @@ fn restore_calendars() {
             bound(0) === '𝟏𝟎/𝟐𝟐/𝟏𝟑𝟖𝟗 AH' &&
             civil.resolvedOptions().locale === 'en-u-hc-h24-nu-mathbold' &&
             civil.resolvedOptions().calendar === 'islamic-civil' &&
-            ethiopic.resolvedOptions().calendar === 'ethioaa';
+            ethiopic.resolvedOptions().calendar === 'ethioaa' &&
+            regional.resolvedOptions().locale === 'de-AT-u-nu-mathbold' &&
+            display === regional.format && display(0) === '𝟏. Jänner';
         ",
         CompileOptions::default(),
         &policy,
@@ -343,20 +347,28 @@ fn restore_calendars() {
                 .flat_map(|n| [1, n])
                 .collect::<Vec<_>>()
         };
-        let name = token("islamic-civil");
-        let index = sink
-            .bytes()
-            .windows(name.len())
-            .position(|w| w == name)
-            .unwrap();
-        for replacement in ["ISLAMIC-CIVIL", "islamicc", "islamic-unknown"] {
-            let mut bytes = sink.bytes().to_vec();
-            bytes.splice(index..index + name.len(), token(replacement));
-            let mut input = snapshot_examples::Input::new(encoding, &bytes);
-            assert!(matches!(
-                run(Realm::restore(&Local, &policy, &saved, &mut input)),
-                Err(jillclimb::SnapshotError::Invalid)
-            ));
+        for (word, replacements) in [
+            (
+                "islamic-civil",
+                ["ISLAMIC-CIVIL", "islamicc", "islamic-unknown"],
+            ),
+            ("de-AT", ["de-at", "de", "ar-EG"]),
+        ] {
+            let name = token(word);
+            let index = sink
+                .bytes()
+                .windows(name.len())
+                .position(|w| w == name)
+                .unwrap();
+            for replacement in replacements {
+                let mut bytes = sink.bytes().to_vec();
+                bytes.splice(index..index + name.len(), token(replacement));
+                let mut input = snapshot_examples::Input::new(encoding, &bytes);
+                assert!(matches!(
+                    run(Realm::restore(&Local, &policy, &saved, &mut input)),
+                    Err(jillclimb::SnapshotError::Invalid)
+                ));
+            }
         }
     }
 }
@@ -372,6 +384,57 @@ fn recorded_lunar_new_year() {
         var t = Date.UTC(2030, 1, 3);
         lunar.format(t) === '1/1/2030' && lunar.format(t-1) === '12/30/2029' &&
             iso.format(t) === '2030 February 3, Sunday';
+        ",
+    );
+}
+
+/// Filtering and construction agree on canonical prefixes. All list
+/// entries are read before any option, even after a regional match.
+#[test]
+fn regional_selection() {
+    exercise(
+        r"
+        const D = Intl.DateTimeFormat;
+        const names = D.supportedLocalesOf(['qaa','DE-at','de-AT','ar-EG','ja-JP','zh-u-ca-chinese']);
+        let log = '';
+        const locales = {length:3, 0:'qaa', 1:'DE-at-u-hc-h11-nu-arab', get 2(){log+='l'; return 'en'}};
+        const f = D(locales, {get hour12(){log+='o'; return false}, hour:'2-digit',
+                              minute:'2-digit', timeZone:'UTC'});
+        const r = f.resolvedOptions();
+        log === 'lo' && names.join() === 'de-AT,ar-EG,ja-JP,zh-u-ca-chinese' &&
+            r.locale === 'de-AT-u-nu-arab' && r.hourCycle === 'h23' &&
+            f.format(3600000) === '٠١:٠٠' &&
+            D('ja', {hour:'numeric',hour12:true}).resolvedOptions().hourCycle === 'h11' &&
+            D('fr-u-hc-h24',{timeStyle:'short'}).format(0) === '24:00' &&
+            D('ar-EG',{calendar:'iso8601'}).format(0) === '١٩٧٠-٠١-٠١';
+        ",
+    );
+}
+
+/// The formatter, Date and Temporal share localized date patterns.
+/// Parts retain month and cyclic-year boundaries, including literal units.
+#[test]
+fn regional_fields() {
+    exercise(
+        r"
+        const D = Intl.DateTimeFormat;
+        const time = Date.UTC(2025,0,5,3,4,5);
+        const opts = {weekday:'short',month:'long',day:'numeric',timeZone:'UTC'};
+        const date = new Date(time);
+        const iso = Temporal.PlainDate.from('2025-01-05');
+        const japanese = D('ja', {dateStyle:'full',timeStyle:'full', timeZone:'UTC'});
+        const lunar = D('zh-u-ca-chinese',{year:'numeric',timeZone:'UTC'});
+        const years = lunar.formatToParts(time);
+        const parts = japanese.formatRangeToParts(time, time+86400000);
+        date.toLocaleDateString('de-AT', opts) === 'So., 5. Jänner' &&
+            iso.toLocaleString('de', opts) === 'So., 5. Januar' &&
+            D('fr', opts).format(time) === 'dim. 5 janvier' &&
+            japanese.format(time) === '2025年1月5日日曜日 3時04分05秒 協定世界時' &&
+            parts.map(p=>p.value).join('') === japanese.formatRange(time, time+86400000) &&
+            parts.some(p=>p.type === 'literal' && p.source === 'shared' && p.value === '～') &&
+            lunar.format(time) === '2024甲辰年' &&
+            years.map(p=>p.type).join() === 'relatedYear,yearName,literal' &&
+            years.map(p=>p.value).join('') === lunar.format(time);
         ",
     );
 }

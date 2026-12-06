@@ -5,30 +5,36 @@
 #![forbid(unsafe_code)]
 
 use date_style::{
-    Calendar, Digits, Fields, Fraction, HourCycle, Mode, Month, Name, NumberingSystem, Options,
-    Settings, Style, TimeZone, ZoneName,
+    Calendar, Digits, Fields, Fraction, HourCycle, Language, Mode, Month, Name, NumberingSystem,
+    Options, Settings, Style, TimeZone, ZoneName,
 };
 use policy::Host;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 
 const LONGEST: usize = date_style::CALENDAR_UNITS;
-// Older records contained only resolved widths or primary zone tokens.
-// They cannot recover the original field request and named identifier.
-const VERSION: u8 = 4;
+// Bind localized widths and labels to the same base as the locale slot.
+const VERSION: u8 = 5;
 
 /// The only valid locale extensions are retained, resolved keywords,
 /// in canonical order. Unsupported, duplicate and conflicting keys fail.
 pub fn valid_locale(units: &[u16], options: Options) -> bool {
-    if units == b"en".map(u16::from) {
+    let settings = options.settings();
+    let name = settings.language.name();
+    let Some((base, tail)) = units.split_at_checked(name.len()) else {
+        return false;
+    };
+    if !base.iter().copied().eq(name.encode_utf16()) {
+        return false;
+    }
+    if tail.is_empty() {
         return true;
     }
-    let Some(mut remaining) = units.strip_prefix(&b"en-u".map(u16::from)) else {
+    let Some(mut remaining) = tail.strip_prefix(&b"-u".map(u16::from)) else {
         return false;
     };
     if remaining.is_empty() {
         return false;
     }
-    let settings = options.settings();
     for (key, value) in [
         (*b"-ca-", settings.calendar.name()),
         (*b"-hc-", settings.hour_cycle.name()),
@@ -78,6 +84,7 @@ where
         Some(s.calendar.name()),
         Some(s.hour_cycle.name()),
         Some(s.numbering_system.name()),
+        Some(s.language.name()),
         s.date_style.map(Style::name),
         s.time_style.map(Style::name),
         f.weekday.map(Name::name),
@@ -153,6 +160,7 @@ where
     })?
     .ok_or(SnapshotError::Invalid)?;
     let settings = Settings {
+        language: word(input, Language::parse)?.ok_or(SnapshotError::Invalid)?,
         calendar,
         numbering_system,
         hour_cycle,

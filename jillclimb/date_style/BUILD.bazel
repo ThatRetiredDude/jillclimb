@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/calendar",
+        "//jillclimb/date_language",
         "//jillclimb/numbering_system",
         "//jillclimb/time_zone",
         "//jillclimb/zone_rules",

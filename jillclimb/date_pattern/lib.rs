@@ -1,4 +1,4 @@
-//! English date and time patterns. Formatting and parts use the same text.
+//! Localized date and time patterns. Formatting and parts use the same text.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -7,10 +7,11 @@ use core::fmt::{self, Write};
 use core::ops::Range;
 
 use date::{Components, Moment};
-use date_calendar::Date;
+use date_calendar::{Date, Names};
+use date_layout::{Layout, Piece};
 use date_style::{
-    Calendar, Digits, Fields, Fraction, HourCycle, Month, Name, NumberingSystem, Options, Settings,
-    Style, TimeZone, ZoneName,
+    Calendar, Digits, Fields, Fraction, HourCycle, Language, Month, NumberingSystem, Options,
+    Settings, Style, ZoneName,
 };
 use utf16::Writer;
 
@@ -24,12 +25,14 @@ use utf16::Writer;
 // An appended second replaces two colons and four units of minute digits
 // with " (second: " and ")". This needs five more units. The missing
 // minute also leaves room for a trailing literal among the 21 parts.
+// Other languages need up to 10+21+4+21+23+4+4+4+6+16 units
+// for fields, 26 for a UTC/offset label and 27 for separators.
 const MAX_PARTS: usize = 21;
 const MAX_UNITS: usize = 123
-    + if zone_label::WIDTH > 26 {
+    + if zone_label::WIDTH > 43 {
         zone_label::WIDTH
     } else {
-        26
+        43
     };
 
 #[derive(Clone, Copy)]
@@ -62,7 +65,12 @@ impl<'a> Pattern<'a> {
     pub fn varying(self, end: Self, options: Options) -> Range<usize> {
         let length = self.spans.len().max(end.spans.len());
         let mut range = 0..length;
-        if self.spans.len() != end.spans.len() || self.era != end.era {
+        // TODO(anp) add locale-specific interval elision patterns. A
+        // full pair of endpoints preserves every field in other orders.
+        if options.settings().language != Language::English
+            || self.spans.len() != end.spans.len()
+            || self.era != end.era
+        {
             return range;
         }
         let position = |field| self.spans.iter().position(|s| s.kind == field);
@@ -148,7 +156,8 @@ impl<'a> Pattern<'a> {
         let a = self.local;
         let b = other.local;
         let f = options.fields();
-        if day_period(a, f) != day_period(b, f) {
+        let language = options.settings().language;
+        if day_period(a, f, language) != day_period(b, f, language) {
             return false;
         }
         let mut relevant = false;
@@ -227,12 +236,22 @@ impl Buffer {
             Moment::Plain(wall) => (wall, None),
         };
         let parts = wall.components();
-        let date = Date::new(settings.calendar, wall.date());
-        self.date(&date, fields)?;
-        self.time(parts, fields, settings)?;
-        if let (Some(width), Some((millis, offset))) = (fields.zone_name, instant) {
+        let date = Date::new(
+            Names::get(settings.language),
+            settings.calendar,
+            wall.date(),
+        );
+        self.date(&date, fields, settings)?;
+        let zone = fields.zone_name.zip(instant);
+        let zone_first = settings.language == Language::Chinese && settings.time_style.is_some();
+        if zone_first && let Some((width, (millis, offset))) = zone {
             self.separator(" ")?;
-            self.zone(settings.time_zone, width, millis, offset)?;
+            self.zone(settings, width, millis, offset)?;
+        }
+        self.time(parts, fields, settings)?;
+        if !zone_first && let Some((width, (millis, offset))) = zone {
+            self.separator(" ")?;
+            self.zone(settings, width, millis, offset)?;
         }
         Ok(Pattern {
             units: self.units.get(..self.len).ok_or(fmt::Error)?,
@@ -249,66 +268,42 @@ impl Buffer {
         })
     }
 
-    fn date(&mut self, date: &Date, f: Fields) -> fmt::Result {
-        let iso = date.calendar() == Calendar::Iso;
-        let day_first = date.calendar() == Calendar::Hebrew;
-        let numeric = matches!(f.month, None | Some(Month::Two | Month::Numeric));
-        let mut separator = ", ";
-        if !iso && let Some(width) = f.weekday {
-            let name = date.weekday(width).ok_or(fmt::Error)?;
-            self.push(Part::Weekday, format_args!("{name}"))?;
-        }
-        if iso && let Some(width) = f.year {
-            self.year(date, width, f.month)?;
-            separator = if numeric { "-" } else { " " };
-        }
-        if day_first && let Some(width) = f.day {
-            self.separator(separator)?;
-            self.number(Part::Day, date.fields().day, width)?;
-            separator = " ";
-        }
-        if let Some(month) = f.month {
-            self.separator(separator)?;
-            self.push(Part::Month, format_args!("{}", date.month(month)))?;
-            separator = if !numeric {
-                " "
-            } else if iso {
-                "-"
-            } else {
-                "/"
-            };
-        }
-        if !day_first && let Some(width) = f.day {
-            self.separator(separator)?;
-            self.number(Part::Day, date.fields().day, width)?;
-            separator = if numeric { "/" } else { ", " };
-        }
-        if !iso && let Some(width) = f.year {
-            self.separator(separator)?;
-            self.year(date, width, f.month)?;
-        }
-        if let Some(width) = f.era {
-            let era = date.era(width).ok_or(fmt::Error)?;
-            self.separator(" ")?;
-            self.push(Part::Era, format_args!("{era}"))?;
-        }
-        if iso && let Some(width) = f.weekday {
-            let name = date.weekday(width).ok_or(fmt::Error)?;
-            self.separator(", ")?;
-            self.push(Part::Weekday, format_args!("{name}"))?;
-        }
-        Ok(())
+    fn date(&mut self, date: &Date, f: Fields, settings: Settings) -> fmt::Result {
+        Layout::new(settings, f).visit(|piece| match piece {
+            Piece::Literal(text) => self.separator(text),
+            Piece::Day(width) => self.number(Part::Day, date.fields().day, width),
+            Piece::Month(width) => self.push(Part::Month, format_args!("{}", date.month(width))),
+            Piece::Year(width) => self.year(date, width, f.month, settings.language),
+            Piece::Weekday(width) => {
+                let name = date.weekday(width).ok_or(fmt::Error)?;
+                self.push(Part::Weekday, format_args!("{name}"))
+            }
+            Piece::Era(width) => {
+                let era = date.era(width).ok_or(fmt::Error)?;
+                self.push(Part::Era, format_args!("{era}"))
+            }
+        })
     }
 
-    fn year(&mut self, date: &Date, width: Digits, month: Option<Month>) -> fmt::Result {
+    fn year(
+        &mut self,
+        date: &Date,
+        width: Digits,
+        month: Option<Month>,
+        language: Language,
+    ) -> fmt::Result {
         let fields = date.fields();
         if matches!(date.calendar(), Calendar::Chinese | Calendar::Dangi) {
             self.push(Part::RelatedYear, format_args!("{}", fields.year))?;
             if matches!(month, None | Some(Month::Long)) {
                 let name = date.year_name().ok_or(fmt::Error)?;
-                self.separator("(")?;
+                if !language.year_first() {
+                    self.separator("(")?;
+                }
                 self.push(Part::YearName, format_args!("{name}"))?;
-                self.separator(")")?;
+                if !language.year_first() {
+                    self.separator(")")?;
+                }
             }
             return Ok(());
         }
@@ -324,12 +319,24 @@ impl Buffer {
     }
 
     fn time(&mut self, c: Components, f: Fields, settings: Settings) -> fmt::Result {
-        let connector = if matches!(settings.date_style, Some(Style::Full | Style::Long)) {
-            " at "
-        } else {
-            ", "
-        };
+        let language = settings.language;
+        let connector = date_layout::connector(settings);
+        let clock_units =
+            language == Language::Japanese && settings.time_style == Some(Style::Full);
         let mut separator = connector;
+        let period = day_period(c, f, language).or_else(|| {
+            if f.hour.is_some() && settings.hour_cycle.is_twelve_hour() {
+                Some(Names::get(language).half(c.hour))
+            } else {
+                None
+            }
+        });
+        let early_period = language.year_first() && f.hour.is_some();
+        if early_period && let Some(label) = period {
+            self.separator(connector)?;
+            self.push(Part::Period, format_args!("{label}"))?;
+            separator = "";
+        }
         if let Some(width) = f.hour {
             let hour = match settings.hour_cycle {
                 HourCycle::H12 if c.hour.rem_euclid(12) == 0 => 12,
@@ -339,23 +346,29 @@ impl Buffer {
             };
             self.separator(separator)?;
             self.number(Part::Hour, hour, width)?;
-            separator = ":";
+            if f.minute.is_none() && f.second.is_none() && f.fraction.is_none() {
+                self.separator(date_layout::hour_unit(settings, f))?;
+            }
+            separator = if clock_units { "時" } else { ":" };
         }
         if let Some(width) = f.minute {
             self.separator(separator)?;
             self.number(Part::Minute, c.minute, width)?;
-            separator = ":";
+            separator = if clock_units { "分" } else { ":" };
         }
         let appended = f.hour.is_some() && f.minute.is_none() && f.second.is_some();
         if appended {
             // Without a minute, a colon would mislabel the second.
-            self.period(c, f, settings.hour_cycle, connector)?;
-            separator = " (second: ";
+            if !early_period && let Some(label) = period {
+                self.separator(" ")?;
+                self.push(Part::Period, format_args!("{label}"))?;
+            }
+            separator = date_layout::second_label(language);
         }
         if let Some(width) = f.second {
             self.separator(separator)?;
             self.number(Part::Second, c.second, width)?;
-            separator = self.system.decimal(".");
+            separator = date_layout::decimal(settings);
         }
         if let Some(fraction) = f.fraction {
             self.separator(separator)?;
@@ -376,17 +389,10 @@ impl Buffer {
         if appended {
             return self.separator(")");
         }
-        self.period(c, f, settings.hour_cycle, connector)
-    }
-
-    fn period(
-        &mut self,
-        c: Components,
-        f: Fields,
-        cycle: HourCycle,
-        connector: &str,
-    ) -> fmt::Result {
-        if let Some(period) = day_period(c, f) {
+        if clock_units && f.second.is_some() {
+            self.separator("秒")?;
+        }
+        if !early_period && let Some(label) = period {
             self.separator(
                 if f.hour.is_none()
                     && f.minute.is_none()
@@ -398,33 +404,42 @@ impl Buffer {
                     " "
                 },
             )?;
-            self.push(Part::Period, format_args!("{period}"))?;
-        } else if f.hour.is_some() && cycle.is_twelve_hour() {
-            self.separator(" ")?;
-            let period = if c.hour < 12 { "AM" } else { "PM" };
-            self.push(Part::Period, format_args!("{period}"))?;
+            self.push(Part::Period, format_args!("{label}"))?;
         }
         Ok(())
     }
 
-    fn zone(&mut self, zone: TimeZone, width: ZoneName, millis: i64, offset: i32) -> fmt::Result {
+    fn zone(
+        &mut self,
+        settings: Settings,
+        width: ZoneName,
+        millis: i64,
+        offset: i32,
+    ) -> fmt::Result {
+        let names = Names::get(settings.language);
+        let zone = settings.time_zone;
+        let gmt = names.gmt();
         if zone.is_utc() {
             let label = match width {
-                ZoneName::Long => "Coordinated Universal Time",
+                ZoneName::Long => names.utc(),
                 ZoneName::Short => "UTC",
                 ZoneName::ShortOffset
                 | ZoneName::LongOffset
                 | ZoneName::ShortGeneric
-                | ZoneName::LongGeneric => "GMT",
+                | ZoneName::LongGeneric => gmt,
             };
             return self.push(Part::Zone, format_args!("{label}"));
         }
-        if let Some(label) = zone_label::label(zone, millis, width) {
+        // TODO(anp) add translated metazone names. Use the localized
+        // GMT offset when the selected language has no such data.
+        if settings.language == Language::English
+            && let Some(label) = zone_label::label(zone, millis, width)
+        {
             return self.push(Part::Zone, format_args!("{label}"));
         }
         // The GMT fallback preserves historical sub-minute offsets.
         if offset == 0 {
-            return self.push(Part::Zone, format_args!("GMT"));
+            return self.push(Part::Zone, format_args!("{gmt}"));
         }
         let short = matches!(
             width,
@@ -439,14 +454,14 @@ impl Buffer {
         if seconds != 0 {
             self.push(
                 Part::Zone,
-                format_args!("GMT{sign}{hours:0padding$}:{minutes:02}:{seconds:02}"),
+                format_args!("{gmt}{sign}{hours:0padding$}:{minutes:02}:{seconds:02}"),
             )
         } else if short && minutes == 0 {
-            self.push(Part::Zone, format_args!("GMT{sign}{hours}"))
+            self.push(Part::Zone, format_args!("{gmt}{sign}{hours}"))
         } else {
             self.push(
                 Part::Zone,
-                format_args!("GMT{sign}{hours:0padding$}:{minutes:02}"),
+                format_args!("{gmt}{sign}{hours:0padding$}:{minutes:02}"),
             )
         }
     }
@@ -459,7 +474,7 @@ impl Buffer {
     }
 
     fn separator(&mut self, text: &str) -> fmt::Result {
-        if self.count > 0 {
+        if self.count > 0 && !text.is_empty() {
             self.push(Part::Literal, format_args!("{text}"))?;
         }
         Ok(())
@@ -572,17 +587,9 @@ impl Part {
     }
 }
 
-/// English flexible periods use the visible minute and second to distinguish
-/// noon. Use the same label for single dates and for range comparisons.
-fn day_period(c: Components, f: Fields) -> Option<&'static str> {
+/// Flexible periods use the visible minute and second for exact-hour rules.
+fn day_period(c: Components, f: Fields, language: Language) -> Option<&'static str> {
     let width = f.day_period?;
     let at_hour = (f.minute.is_none() || c.minute == 0) && (f.second.is_none() || c.second == 0);
-    Some(match c.hour {
-        0..=11 => "in the morning",
-        12 if at_hour && width == Name::Narrow => "n",
-        12 if at_hour => "noon",
-        12..=17 => "in the afternoon",
-        18..=20 => "in the evening",
-        _ => "at night",
-    })
+    Some(Names::get(language).period(c.hour, at_hour, width))
 }

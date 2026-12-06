@@ -11,6 +11,7 @@ use plural_rules::Locale;
 fn matching() {
     for service in [
         Available::English,
+        Available::DateTime,
         Available::Number,
         Available::Plural,
         Available::Display,
