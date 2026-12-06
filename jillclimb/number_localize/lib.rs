@@ -1,0 +1,197 @@
+//! English Intl number patterns, shared by string and parts output.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::str;
+
+use number_round::{Invalid, Magnitude, Rounded, WIDTH};
+use number_style::{CompactDisplay, Notation, Options, Sign, Style};
+use policy::Fault;
+
+/// No guest storage is borrowed. Both the sizing and emission passes use
+/// the same rounded magnitude and already resolved formatting options.
+pub struct Localized<'a> {
+    options: Options,
+    negative: bool,
+    amount: Amount<'a>,
+}
+
+impl<'a> Localized<'a> {
+    /// ECMA-402 converts a Number through its shortest decimal spelling,
+    /// preserving negative zero separately.
+    pub fn number(
+        value: f64,
+        options: Options,
+        output: &'a mut [u8; WIDTH],
+    ) -> Result<Self, Invalid> {
+        if value.is_nan() {
+            return Ok(Self {
+                options,
+                negative: false,
+                amount: Amount::Nan,
+            });
+        }
+        let negative = value.is_sign_negative();
+        if value.is_infinite() {
+            return Ok(Self {
+                options,
+                negative,
+                amount: Amount::Infinity,
+            });
+        }
+        let mut digits = [0; 17];
+        let (prefix, exponent) = number::significand(value, &mut digits).map_err(|_| Invalid)?;
+        let magnitude = Magnitude::new(prefix, exponent, false)?;
+        Self::decimal(magnitude, negative, options, output)
+    }
+
+    /// Decimal strings keep precision beyond the first 17 digits.
+    pub fn decimal(
+        value: Magnitude<'_>,
+        negative: bool,
+        options: Options,
+        output: &'a mut [u8; WIDTH],
+    ) -> Result<Self, Invalid> {
+        let rounded = value.round(negative, options, output)?;
+        Ok(Self {
+            options,
+            negative,
+            amount: Amount::Finite(rounded),
+        })
+    }
+
+    /// Visit localized (type, value) pairs in display order. A failed
+    /// visitor stops immediately and its terminal fault is preserved.
+    pub fn parts<E>(
+        &self,
+        mut emit: impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
+    ) -> Result<(), Fault<E>> {
+        let zero = match self.amount {
+            Amount::Nan => true,
+            Amount::Infinity => false,
+            Amount::Finite(n) => n.digits == b"0",
+        };
+        let show_sign = match self.options.sign {
+            Sign::Auto => self.negative,
+            Sign::Always => true,
+            Sign::Negative => self.negative && !zero,
+            Sign::Never => false,
+            Sign::ExceptZero => !zero,
+        };
+        if show_sign {
+            if self.negative {
+                emit("minusSign", "-")?;
+            } else {
+                emit("plusSign", "+")?;
+            }
+        }
+        match self.amount {
+            Amount::Nan => emit("nan", "NaN")?,
+            Amount::Infinity => emit("infinity", "∞")?,
+            Amount::Finite(n) => self.finite(n, &mut emit)?,
+        }
+        if self.options.style == Style::Percent {
+            emit("percentSign", "%")?;
+        }
+        Ok(())
+    }
+
+    fn finite<E>(
+        &self,
+        number: Rounded<'_>,
+        emit: &mut impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
+    ) -> Result<(), Fault<E>> {
+        // At most 311 integer plus 100 fraction digits, or (for tiny
+        // magnitudes) 21 integer plus 344 fractional places.
+        let places = number.exponent.saturating_add(1);
+        let integer = places.max(i32::from(self.options.digits.integer()));
+        let leading =
+            usize::try_from(integer.saturating_sub(places)).map_err(|_| Fault::InvalidState)?;
+        let integer = usize::try_from(integer).map_err(|_| Fault::InvalidState)?;
+        let width = integer
+            .checked_add(usize::from(number.fraction))
+            .ok_or(Fault::Overflow)?;
+        let mut text = [b'0'; WIDTH];
+        let digits = text.get_mut(..width).ok_or(Fault::InvalidState)?;
+        let dest = digits
+            .get_mut(leading..)
+            .and_then(|tail| tail.get_mut(..number.digits.len()))
+            .ok_or(Fault::InvalidState)?;
+        dest.copy_from_slice(number.digits);
+        let (whole, fraction) = digits
+            .split_at_checked(integer)
+            .ok_or(Fault::InvalidState)?;
+        let groups = self.options.grouping.separators(integer);
+        let leader = integer.saturating_sub(groups.saturating_mul(3));
+        let (first, rest) = whole.split_at_checked(leader).ok_or(Fault::InvalidState)?;
+        emit(
+            "integer",
+            str::from_utf8(first).map_err(|_| Fault::InvalidState)?,
+        )?;
+        for group in rest.chunks(3) {
+            emit("group", ",")?;
+            emit(
+                "integer",
+                str::from_utf8(group).map_err(|_| Fault::InvalidState)?,
+            )?;
+        }
+        if !fraction.is_empty() {
+            emit("decimal", ".")?;
+            emit(
+                "fraction",
+                str::from_utf8(fraction).map_err(|_| Fault::InvalidState)?,
+            )?;
+        }
+        match self.options.notation {
+            Notation::Standard => {}
+            Notation::Scientific | Notation::Engineering => {
+                emit("exponentSeparator", "E")?;
+                if number.power < 0 {
+                    emit("exponentMinusSign", "-")?;
+                }
+                let mut digits = [0; 3];
+                emit("exponentInteger", exponent(number.power, &mut digits)?)?;
+            }
+            Notation::Compact(display) => {
+                let (short, long) = match number.power {
+                    0 => return Ok(()),
+                    3 => ("K", "thousand"),
+                    6 => ("M", "million"),
+                    9 => ("B", "billion"),
+                    12 => ("T", "trillion"),
+                    _ => return Err(Fault::InvalidState),
+                };
+                match display {
+                    CompactDisplay::Short => emit("compact", short)?,
+                    CompactDisplay::Long => {
+                        emit("literal", " ")?;
+                        emit("compact", long)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Amount<'a> {
+    Nan,
+    Infinity,
+    Finite(Rounded<'a>),
+}
+
+fn exponent<E>(power: i32, output: &mut [u8; 3]) -> Result<&str, Fault<E>> {
+    let mut magnitude = power.unsigned_abs();
+    let mut digits = output.iter_mut().rev();
+    loop {
+        let unit = u8::try_from(magnitude.rem_euclid(10)).map_err(|_| Fault::InvalidState)?;
+        *digits.next().ok_or(Fault::InvalidState)? = b'0'.saturating_add(unit);
+        magnitude = magnitude.div_euclid(10);
+        if magnitude == 0 {
+            break;
+        }
+    }
+    let start = digits.len();
+    str::from_utf8(output.get(start..).ok_or(Fault::InvalidState)?).map_err(|_| Fault::InvalidState)
+}
