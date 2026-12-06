@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::fmt::Debug;
+use std::io::{ErrorKind, Write};
+
 use code_history::{CodeRecord, Upgrade};
 use records::{
     CONSTANT_BYTES, Constant, Encoding, FUNCTION_BYTES, Function, INSTRUCTION_BYTES, Instruction,
@@ -158,4 +161,95 @@ fn constants() {
             assert_eq!(encoded, original);
         }
     }
+}
+
+fn check_slot<T>(record: T, width: usize)
+where
+    T: Encoding + Copy + PartialEq + Debug,
+{
+    let mut encoded = vec![0xff; width + 1];
+    record.encode(&mut encoded[..width]).unwrap();
+    assert_eq!(T::decode(&encoded[..width]), Some(record));
+    for len in (0..width).chain([width + 1]) {
+        assert_eq!(T::decode(&encoded[..len]), None);
+        let mut destination = vec![0xff; len];
+        assert_eq!(record.encode(&mut destination), None);
+        assert_eq!(destination, vec![0xff; len]);
+    }
+}
+
+/// Reject both truncated and oversized views before touching the output.
+/// A pool length must come from the same record as its offset.
+#[test]
+fn exact_slots() {
+    assert_eq!((INSTRUCTION_BYTES, MODULE_ENTRY_BYTES), (14, 10));
+    assert_eq!((FUNCTION_BYTES, CONSTANT_BYTES), (26, 9));
+    check_slot(Instruction::EnterScope, INSTRUCTION_BYTES);
+    check_slot(ModuleEntry::ExportStar, MODULE_ENTRY_BYTES);
+    check_slot(
+        Function::decode(&[0; FUNCTION_BYTES]).unwrap(),
+        FUNCTION_BYTES,
+    );
+    check_slot(Constant::String(Text { start: 3, len: 7 }), CONSTANT_BYTES);
+    check_slot(Constant::BigInt(Limbs { start: 5, len: 2 }), CONSTANT_BYTES);
+}
+
+/// An absent operand or name must have zero payload. Flag and constant
+/// encodings must be canonical even when no guest uses their values.
+#[test]
+fn malformed_fields() {
+    let mut instruction = [0; INSTRUCTION_BYTES];
+    instruction[0] = 3; // Return has only one operand.
+    instruction[6] = 1;
+    assert_eq!(Instruction::decode(&instruction), None);
+    let mut request = [0; MODULE_ENTRY_BYTES];
+    request[6] = 1;
+    assert_eq!(ModuleEntry::decode(&request), None);
+    let mut function = [0; FUNCTION_BYTES];
+    function[14] = 7;
+    for flags in 0..=u8::MAX {
+        function[1] = flags;
+        assert_eq!(
+            Function::decode(&function).is_some(),
+            matches!(flags, 2 | 3)
+        );
+    }
+    for (kind, invalid) in [(0, 1), (1, 1), (2, 2), (6, 0), (255, 0)] {
+        let mut bytes = [0; CONSTANT_BYTES];
+        bytes[0] = kind;
+        bytes[1] = invalid;
+        assert_eq!(Constant::decode(&bytes), None);
+    }
+}
+
+/// Diagnostics preserve operand types and selectors without resolving
+/// pool IDs. A bounded output sink must report a short write.
+#[test]
+fn diagnostics() {
+    use records::{Condition, ConstantId, Declaration, Register, Target};
+
+    let branch = Instruction::Branch {
+        test: Register(2),
+        target: Target(4),
+        when: Condition::Nullish,
+    };
+    let binding = ModuleEntry::Binding {
+        name: ConstantId(7),
+        kind: Declaration::Let,
+    };
+    assert_eq!(
+        format!("{branch:?}"),
+        "Branch { test: Register(2), target: Target(4), when: Nullish }"
+    );
+    assert_eq!(
+        format!("{binding:?}"),
+        "Binding { name: ConstantId(7), kind: Let }"
+    );
+    assert_eq!(format!("{:?}", ModuleEntry::ExportStar), "ExportStar");
+    let mut prefix = [0; 12];
+    assert_eq!(
+        write!(&mut prefix[..], "{branch:?}").unwrap_err().kind(),
+        ErrorKind::WriteZero
+    );
+    assert_eq!(&prefix, b"Branch { tes");
 }

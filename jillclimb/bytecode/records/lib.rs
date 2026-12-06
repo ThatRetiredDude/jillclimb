@@ -40,11 +40,14 @@ macro_rules! records {
     // Patterns and values use the same padding, including the absent selector.
     (@selector) => { 0 };
     (@selector $extra:ident) => { $extra };
-    (@words) => { [0, 0, 0] };
-    (@words $a:ident) => { [$a, 0, 0] };
-    (@words $a:ident $b:ident) => { [$a, $b, 0] };
-    (@words $a:ident $b:ident $c:ident) => { [$a, $b, $c] };
-    ($(#[$doc:meta])* $kind:ident, $width:ident, $($tag:literal => $name:ident $({
+    (@words 2) => { [0, 0] };
+    (@words 2 $a:ident) => { [$a, 0] };
+    (@words 2 $a:ident $b:ident) => { [$a, $b] };
+    (@words 3) => { [0, 0, 0] };
+    (@words 3 $a:ident) => { [$a, 0, 0] };
+    (@words 3 $a:ident $b:ident) => { [$a, $b, 0] };
+    (@words 3 $a:ident $b:ident $c:ident) => { [$a, $b, $c] };
+    ($(#[$doc:meta])* $kind:ident, $count:tt, $($tag:literal => $name:ident $({
         $($field:ident: $ty:ident),* $(; $extra:ident: $selector:ident)?
     })?,)+) => {
         #[derive(Clone, Copy, Eq)]
@@ -55,7 +58,9 @@ macro_rules! records {
         }
 
         impl $kind {
-            fn parts(self) -> (u8, u8, [u32; 3]) {
+            const BYTES: usize = 2 + 4 * $count;
+
+            fn parts(self) -> (u8, u8, [u32; $count]) {
                 match self {
                     $( Self::$name $( { $($field,)* $($extra,)? } )? => {
                         $(
@@ -65,7 +70,7 @@ macro_rules! records {
                         (
                             $tag,
                             records!(@selector $( $($extra)? )?),
-                            records!(@words $( $($field)* )?),
+                            records!(@words $count $( $($field)* )?),
                         )
                     }, )+
                 }
@@ -104,34 +109,27 @@ macro_rules! records {
 
         impl Encoding for $kind {
             fn encode(self, slot: &mut [u8]) -> Option<()> {
-                let slot = slot.first_chunk_mut::<$width>()?;
-                let (opcode, selector, words) = self.parts();
-                let (header, payload) = slot.split_first_chunk_mut::<2>()?;
-                let (dest, []) = payload.as_chunks_mut::<4>() else { return None; };
-                let (values, unused) = words.split_at_checked(dest.len())?;
-                if unused.iter().any(|word| *word != 0) {
-                    return None;
-                }
-                *header = [opcode, selector];
-                for (place, word) in dest.iter_mut().zip(values) {
+                let [opcode, selector, payload @ ..]: &mut [u8; Self::BYTES] = slot.try_into().ok()?;
+                let (tag, extra, words) = self.parts();
+                *opcode = tag;
+                *selector = extra;
+                for (place, word) in payload.as_chunks_mut::<4>().0.iter_mut().zip(&words) {
                     *place = word.to_le_bytes();
                 }
                 Some(())
             }
 
             fn decode(slot: &[u8]) -> Option<Self> {
-                let slot = slot.first_chunk::<$width>()?;
-                let (&[opcode, selector], payload) = slot.split_first_chunk::<2>()?;
-                let (src, []) = payload.as_chunks::<4>() else { return None; };
-                let mut words = [0; 3];
-                for (place, bytes) in words.get_mut(..src.len())?.iter_mut().zip(src) {
+                let [opcode, selector, payload @ ..]: &[u8; Self::BYTES] = slot.try_into().ok()?;
+                let mut words = [0; $count];
+                for (place, bytes) in words.iter_mut().zip(payload.as_chunks::<4>().0) {
                     *place = u32::from_le_bytes(*bytes);
                 }
-                match (opcode, selector, words) {
+                match (*opcode, *selector, words) {
                     $( (
                         $tag,
                         records!(@selector $( $($extra)? )?),
-                        records!(@words $( $($field)* )?),
+                        records!(@words $count $( $($field)* )?),
                     ) => Some(Self::$name $( {
                         $( $field: records!(@decode $ty, $field), )*
                         $( $extra: $selector::decode($extra)?, )?
@@ -143,12 +141,13 @@ macro_rules! records {
     };
 }
 
-pub const INSTRUCTION_BYTES: usize = 14;
-pub const FUNCTION_BYTES: usize = 26;
-pub const MODULE_ENTRY_BYTES: usize = 10;
+const FUNCTION_WORDS: usize = 6;
+pub const INSTRUCTION_BYTES: usize = Instruction::BYTES;
+pub const FUNCTION_BYTES: usize = 2 + 4 * FUNCTION_WORDS;
+pub const MODULE_ENTRY_BYTES: usize = ModuleEntry::BYTES;
 pub const CONSTANT_BYTES: usize = 9;
 
-/// Internal encoding shared with the verifier. Never part of the cache API.
+/// Private verifier encoding. Each view must span exactly one record.
 pub trait Encoding: Sized {
     fn encode(self, slot: &mut [u8]) -> Option<()>;
     fn decode(slot: &[u8]) -> Option<Self>;
@@ -158,7 +157,7 @@ records! {
     /// The order of requests is observable. Each request is followed by its
     /// attributes, then the imports or indirect exports from that request.
     /// Local bindings and exports stand alone. No row contains host identity.
-    ModuleEntry, MODULE_ENTRY_BYTES,
+    ModuleEntry, 2,
     0 => Request { specifier: ConstantId },
     1 => Attribute { key: ConstantId, value: ConstantId },
     2 => Import { local: ConstantId, imported: ConstantId },
@@ -187,7 +186,7 @@ impl ModuleEntry {
 pub struct ModuleEntryId(pub u32);
 
 records! {
-    Instruction, INSTRUCTION_BYTES,
+    Instruction, 3,
     0 => LoadConstant { dst: Register, constant: ConstantId },
     1 => Unary { dst: Register, src: Register; op: UnaryOp },
     2 => Binary { dst: Register, left: Register, right: Register; op: BinaryOp },
@@ -435,11 +434,10 @@ impl Function {
 
 impl Encoding for Function {
     fn encode(self, slot: &mut [u8]) -> Option<()> {
-        let slot = slot.first_chunk_mut::<FUNCTION_BYTES>()?;
-        let (header, payload) = slot.split_first_chunk_mut::<2>()?;
-        let flags = u8::from(self.strict) | (u8::from(self.name.is_some()) << 1);
-        *header = [self.kind.encode(), flags];
-        let words = [
+        let [kind, flags, payload @ ..]: &mut [u8; FUNCTION_BYTES] = slot.try_into().ok()?;
+        *kind = self.kind.encode();
+        *flags = u8::from(self.strict) | (u8::from(self.name.is_some()) << 1);
+        let words: [u32; FUNCTION_WORDS] = [
             self.entry.0,
             self.registers,
             self.length,
@@ -596,8 +594,7 @@ impl Constant {
 
 impl Encoding for Constant {
     fn encode(self, slot: &mut [u8]) -> Option<()> {
-        let (tag, rest) = slot.split_first_mut()?;
-        let value = rest.first_chunk_mut::<8>()?;
+        let [tag, value @ ..]: &mut [u8; CONSTANT_BYTES] = slot.try_into().ok()?;
         let (kind, bits) = match self {
             Self::Undefined => (0, 0),
             Self::Null => (1, 0),
@@ -612,8 +609,8 @@ impl Encoding for Constant {
     }
 
     fn decode(slot: &[u8]) -> Option<Self> {
-        let (&tag, rest) = slot.split_first()?;
-        let bits = u64::from_le_bytes(*rest.first_chunk()?);
+        let &[tag, rest @ ..]: &[u8; CONSTANT_BYTES] = slot.try_into().ok()?;
+        let bits = u64::from_le_bytes(rest);
         match (tag, bits) {
             (0, 0) => Some(Self::Undefined),
             (1, 0) => Some(Self::Null),
