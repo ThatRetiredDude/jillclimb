@@ -321,3 +321,85 @@ fn private_brand_and_alias() {
         }
     }
 }
+
+/// A derived constructor can add a private field directly to a proxy.
+/// Neither revocation nor restore drops the field or a captured new.target.
+#[test]
+fn stamped_proxy() {
+    let base = Policy::default();
+    let script = |s: &str| run(compile(&Local, s, CompileOptions::default(), &base)).unwrap();
+    let setup = script(
+        r#"
+        let count = 0, nt;
+        class Base {
+            constructor(obj) { nt = () => new.target; return obj; }
+        }
+        class Stamp extends Base {
+            #item = (++count, this);
+            static has(obj) { return #item in obj; }
+            static read(obj) { return obj.#item; }
+            static write(obj, value) { obj.#item = value; }
+        }
+        const raw = Object.freeze({});
+        const pair = Proxy.revocable(raw, {
+            has() { throw 1; }, get() { throw 2; }, defineProperty() { throw 3; }
+        });
+        const alt = Proxy.revocable(function () {}, {
+            get(t, k) {
+                if (k !== 'prototype') throw 4;
+                alt.revoke();
+                return {};
+            }
+        });
+        const result = Reflect.construct(Stamp, [pair.proxy], alt.proxy);
+        const peek = nt;
+        peek() === alt.proxy && Stamp.read(result) === pair.proxy && !Stamp.has(raw);
+        "#,
+    );
+    let revoke = script(
+        r#"
+        if (result !== pair.proxy || !Stamp.has(result)) throw 5;
+        pair.revoke();
+        try { new Stamp(result); throw 6; }
+        catch (e) { if (!(e instanceof TypeError)) throw 7; }
+        Stamp.write(result, peek);
+        count === 2 && nt() === Stamp && peek() === alt.proxy;
+        "#,
+    );
+    let check = script(
+        r#"
+        try { result.item; throw 8; } catch (e) { if (!(e instanceof TypeError)) throw 9; }
+        Stamp.has(result) && !Stamp.has(raw) && Stamp.read(result) === peek && peek() === alt.proxy;
+        "#,
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let original = Realm::new(&Local, &policy);
+            assert_eq!(run(original.execute(&setup)).unwrap(), Value::Boolean(true));
+            let mut output = Output::new(encoding);
+            let checkpoint = original.snapshot(&mut output).unwrap();
+            let restored = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut output.input(),
+            ))
+            .unwrap();
+            for realm in [&original, &restored] {
+                assert_eq!(run(realm.execute(&revoke)).unwrap(), Value::Boolean(true));
+                let mut output = Output::new(encoding);
+                let checkpoint = realm.snapshot(&mut output).unwrap();
+                let copy = run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &checkpoint,
+                    &mut output.input(),
+                ))
+                .unwrap();
+                for state in [realm, &copy] {
+                    assert_eq!(run(state.execute(&check)).unwrap(), Value::Boolean(true));
+                }
+            }
+        }
+    }
+}
