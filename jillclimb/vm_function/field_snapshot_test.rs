@@ -301,3 +301,53 @@ fn retained_derived_receiver() {
         }
     }
 }
+
+/// An extracted field arrow keeps the initializer's receiver and home when
+/// its source buffer has been dropped and the realm is restored.
+#[test]
+fn retained_field_super() {
+    for strict in [false, true] {
+        let options = CompileOptions {
+            strict,
+            ..CompileOptions::default()
+        };
+        let source = String::from(
+            "
+            let C = class {
+                assign = v => (super.value = v);
+                static assign = v => (super.value = v);
+            };
+            let a = new C, b = new C, setInstance = a.assign, setClass = C.assign;
+            ",
+        );
+        let init = run(compile(&Local, &source, options, &Policy::default())).unwrap();
+        drop(source);
+        let checks = [
+            "setInstance(3)===3 && a.value===3 && b.value===undefined && C.value===undefined",
+            "setClass(7)===7 && a.value===3 && b.value===undefined && C.value===7",
+        ]
+        .map(|text| run(compile(&Local, text, options, &Policy::default())).unwrap());
+        for policy in [Policy::default(), Policy::permissive()] {
+            for encoding in [Encoding::Fixed, Encoding::Varint] {
+                let original = Realm::new(&Local, &policy);
+                run(original.execute(&init)).unwrap();
+                let mut data = Output::new(encoding);
+                let checkpoint = original.snapshot(&mut data).unwrap();
+                let restored = run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &checkpoint,
+                    &mut data.input(),
+                ))
+                .unwrap();
+                for realm in [&original, &restored] {
+                    for (role, code) in ["instance", "static"].into_iter().zip(&checks) {
+                        let result =
+                            run(realm.execute(code)).unwrap_or_else(|e| panic!("{role}: {e}"));
+                        assert_eq!(result, Value::Boolean(true));
+                    }
+                }
+            }
+        }
+    }
+}
