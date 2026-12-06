@@ -5,7 +5,8 @@
 use core::pin::pin;
 
 use bigint_store::{BigIntHost, BigInts};
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use constructor_prototype::Step as Prototype;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, NumberFormatMethod, PluralRulesMethod};
 use number_format_builtin::{Output, Values};
@@ -13,7 +14,6 @@ use number_options::Service;
 use number_style::Options;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
-use to_object::Prototype;
 use value::{ObjectId, Value};
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -24,7 +24,7 @@ pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Prototype(Service),
+    Prototype(Service, ObjectId),
     Options(Purpose, number_options::Resume),
     Convert(Display, primitive::Resume),
 }
@@ -138,7 +138,15 @@ where
         (None, Service::NumberFormat) => heap.intrinsic(Intrinsic::NumberFormat)?,
         (None, Service::PluralRules) => return Ok(TYPE_ERROR),
     };
-    match to_object::prototype(host, budget, heap, target, prototype(service))? {
+    let next = pin!(constructor_prototype::begin(
+        host,
+        budget,
+        heap,
+        target,
+        prototype(service)
+    ))
+    .await?;
+    match next {
         Prototype::Ready(id) => {
             pin!(configure(
                 host,
@@ -150,12 +158,9 @@ where
             ))
             .await
         }
-        Prototype::Getter(callee) => Ok(CallStep::Call {
-            callee,
-            receiver: Value::Object(target),
-            args: Arguments::None,
-            resume: Resume(Next::Prototype(service)),
-        }),
+        Prototype::Invoke(step) => {
+            Ok(step.map_resume(|()| Resume(Next::Prototype(service, target))))
+        }
     }
 }
 
@@ -369,8 +374,18 @@ where
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
     match state.0 {
-        Next::Prototype(service) => {
-            let id = to_object::prototype_value(heap, value, prototype(service))?;
+        Next::Prototype(service, target) => {
+            let Some(id) = constructor_prototype::finish(
+                host,
+                budget,
+                heap,
+                target,
+                value,
+                prototype(service),
+            )?
+            else {
+                return Ok(TYPE_ERROR);
+            };
             pin!(configure(
                 host,
                 budget,

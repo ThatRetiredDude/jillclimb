@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/bigint_store",
         "//jillclimb/call",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/format_object",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
@@ -17,7 +18,6 @@ interpreter_library(
         "//jillclimb/number_style",
         "//jillclimb/policy",
         "//jillclimb/primitive",
-        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )
