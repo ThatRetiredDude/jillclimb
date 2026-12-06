@@ -328,11 +328,8 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
             .own(self.host, self.budget, self.scope, name)?
             .is_none()
         {
-            if !nested_eval {
-                return Err(Fault::InvalidState);
-            }
-            // SetMutableBinding recreates a deleted variable in this
-            // environment without touching any same-named outer binding.
+            // SetMutableBinding creates a missing name here. Eval may
+            // have deleted it, or a function prologue omitted arguments.
             self.env.reserve(self.host, self.budget, 1).await?;
             let mut group = self.env.declarations(self.scope)?;
             group.create(

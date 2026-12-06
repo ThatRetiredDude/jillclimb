@@ -707,3 +707,33 @@ fn replace_existing_global_after_all_checks() {
         }
     }
 }
+
+/// A block function named arguments can target an empty variable
+/// scope without overwriting the enclosing parameter environment.
+#[test]
+fn block_function_arguments_in_separate_body() {
+    let (mut heap, mut env, mut budget) = global();
+    let name = heap.intern_str(&READY, &mut budget, "arguments").unwrap();
+    run(env.reserve(&READY, &mut budget, 3)).unwrap();
+    let outer = env
+        .nest_function(EnvironmentId::GLOBAL, Value::Null, None)
+        .unwrap();
+    let original = env
+        .create(&READY, &mut budget, outer, name, BindingKind::Mutable)
+        .unwrap();
+    env.initialize(&READY, &mut budget, original, Value::Null)
+        .unwrap();
+    let body = env.nest(outer).unwrap();
+    let mut b = Bindings {
+        host: &READY,
+        heap: &mut heap,
+        env: &mut env,
+        budget: &mut budget,
+        scope: body,
+    };
+    let updated = Value::Boolean(true);
+    run(b.store_block_function(outer, name, updated)).unwrap();
+    assert_eq!(b.load(name, false).unwrap(), Access::Value(updated));
+    assert!(b.delete(name).unwrap());
+    assert_eq!(b.load(name, false).unwrap(), Access::Value(Value::Null));
+}
