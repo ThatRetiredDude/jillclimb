@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "atomics_wait",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/atomics",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/jobs",
+        "//jillclimb/policy",
+        "//jillclimb/promise_objects",
+        "//jillclimb/property",
+        "//jillclimb/value",
+    ],
+)

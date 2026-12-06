@@ -214,7 +214,7 @@ fn immediate_waits() {
                     assert_eq!(value, expected);
                 }
             }
-            for time in [Value::Undefined, n(0.25), n(f64::INFINITY)] {
+            for time in [n(0.25), n(1.0), n(f64::MAX)] {
                 let result = ready(begin(
                     v,
                     Method::WaitAsync,

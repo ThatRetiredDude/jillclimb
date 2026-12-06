@@ -213,6 +213,29 @@ impl Access {
         Ok(value)
     }
 
+    /// Only an aligned shared integer location can have waiters.
+    /// Its identity and byte index survive shared-buffer growth.
+    pub fn address<H>(self, state: &Views<'_, H>) -> Result<Address, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let view = state.indexed(self.object)?;
+        let backing = view.backing;
+        if !backing.shape.is_shared()
+            || !matches!(self.element, ElementType::Int32 | ElementType::BigInt64)
+        {
+            return Err(Fault::InvalidState);
+        }
+        let range = view
+            .view
+            .index(backing.shape, self.index)
+            .ok_or(Fault::InvalidState)?;
+        Ok(Address {
+            buffer: backing.object,
+            byte_offset: range.start,
+        })
+    }
+
     pub fn matches<H>(
         self,
         state: &mut Views<'_, H>,
@@ -299,6 +322,13 @@ impl Modify {
             }
         })
     }
+}
+
+/// The wait key identifies a byte position independently of the view.
+#[derive(Clone, Copy, Debug)]
+pub struct Address {
+    pub buffer: ObjectId,
+    pub byte_offset: usize,
 }
 
 struct Location {
