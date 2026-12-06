@@ -126,19 +126,6 @@ impl Reference {
             }))
             .await;
         }
-        pin!(self.primitive(host, budget, heap, key)).await
-    }
-
-    async fn primitive<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        key: Value,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
         budget.check(host)?;
         if self.invalid() {
             return Ok(CallStep::Complete(TYPE_ERROR));
@@ -334,6 +321,23 @@ impl Reference {
         let selection = pin!(access::select_v(host, budget, heap, self.base(), key))
             .await?
             .ok_or(Fault::InvalidState)?;
+        self.selected(host, budget, heap, key, name, selection)
+    }
+
+    /// Keep descriptor and guest call temporaries off the stack while
+    /// selection polls the host or walks the prototype chain.
+    fn selected<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        key: PropertyKey,
+        name: Value,
+        selection: Selection,
+    ) -> Result<Decision, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         // ECMA-262 10.4.6.9 rejects [[Set]] irrespective of the receiver.
         if matches!(selection, Selection::Namespace(_))
             && let Action::Set { value, strict } | Action::SetFrom { value, strict, .. } =
