@@ -49,6 +49,7 @@ enum Next {
     ArrayIterator(array_iterator::Resume),
     Bind(function_builtin::Bind),
     Boolean(boolean_builtin::Resume),
+    Date(date_builtin::Resume),
     Error(error_builtin::Resume),
     HasInstance(instanceof::Resume),
     Locale(locale_builtin::Resume),
@@ -147,6 +148,9 @@ where
     if let Builtin::Uri(method) = builtin {
         return invoke!(Uri, uri_builtin::begin(host, budget, heap, method, call));
     }
+    if let Builtin::Date(method) = builtin {
+        return invoke!(Date, date_builtin::begin(host, budget, heap, method, call));
+    }
     if let Builtin::Error(method) = builtin {
         return invoke!(
             Error,
@@ -233,6 +237,10 @@ where
             let step = instanceof::resume(host, budget, heap, next, result)?;
             Ok(step.map_resume(|next| Resume(Next::HasInstance(next))))
         }
+        Next::Date(next) => invoke!(
+            Date,
+            date_builtin::resume(host, budget, heap, next, call, result)
+        ),
         Next::Error(next) => invoke!(
             Error,
             error_builtin::resume(host, budget, heap, next, call, result)
@@ -311,9 +319,6 @@ where
     }
     if let Builtin::Number(method) = builtin {
         return pin!(number_builtin::call(host, budget, heap, method, call)).await;
-    }
-    if let Builtin::Date(method) = builtin {
-        return pin!(date_builtin::call(host, budget, heap, method, call)).await;
     }
     // TODO(anp) route additional families as their call handlers become available.
     Err(Fault::Unsupported)
