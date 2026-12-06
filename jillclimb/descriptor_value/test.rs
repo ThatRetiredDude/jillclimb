@@ -1,12 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use call::{CallStep, ErrorKind};
+use call::{BuiltinStep, CallStep, ErrorKind};
 use descriptor_read::Read;
-use descriptor_value::{
-    Definition, Exposure, SLOTS, UNITS, define, from_descriptor, normalize_length, publish,
-    to_descriptor,
-};
+use descriptor_value::{Exposure, SLOTS, UNITS, from_descriptor, normalize_length, publish};
 use heap::{Heap, ObjectKind, ProxyKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ObjectMethod, ReflectMethod, WellKnownSymbol};
@@ -111,9 +108,11 @@ fn inherited_attributes() {
         )
         .unwrap()
     );
-    let descriptor = to_descriptor(&Local, &mut budget, &heap, object)
-        .unwrap()
-        .unwrap();
+    let Read::Complete(descriptor) =
+        descriptor_read::read(&Local, &mut budget, &heap, object).unwrap()
+    else {
+        panic!("expected an accessor descriptor")
+    };
     assert_eq!(descriptor.enumerable, Some(true));
     assert_eq!(descriptor.configurable, None);
     assert!(matches!(
@@ -134,11 +133,10 @@ fn inherited_attributes() {
         )
         .unwrap()
     );
-    assert!(
-        to_descriptor(&Local, &mut budget, &heap, object)
-            .unwrap()
-            .is_none()
-    );
+    assert!(matches!(
+        descriptor_read::read(&Local, &mut budget, &heap, object).unwrap(),
+        Read::Invalid
+    ));
 }
 
 /// Sparse descriptors preserve missing fields and explicit undefined.
@@ -193,9 +191,11 @@ fn sparse_descriptors() {
             );
         }
         assert!(keys.next(&Local, &mut budget, &mut heap).unwrap().is_none());
-        let decoded = to_descriptor(&Local, &mut budget, &heap, object).unwrap();
+        let decoded = descriptor_read::read(&Local, &mut budget, &heap, object).unwrap();
         if exposure == Exposure::Internal {
-            let got = decoded.unwrap();
+            let Read::Complete(got) = decoded else {
+                panic!("expected internal descriptor")
+            };
             assert_eq!(got.enumerable, None);
             assert_eq!(got.configurable, Some(false));
             assert!(matches!(
@@ -206,7 +206,7 @@ fn sparse_descriptors() {
                 }
             ));
         } else {
-            assert!(decoded.is_none());
+            assert!(matches!(decoded, Read::Invalid));
         }
     }
     let before = heap.slot_count().unwrap();
@@ -387,9 +387,11 @@ fn internal_definition() {
             .unwrap(),
         1
     );
-    let decoded = to_descriptor(&Local, &mut budget, &heap, *attributes)
-        .unwrap()
-        .unwrap();
+    let Read::Complete(decoded) =
+        descriptor_read::read(&Local, &mut budget, &heap, *attributes).unwrap()
+    else {
+        panic!("expected internal descriptor")
+    };
     assert_eq!(decoded.configurable, Some(false));
     assert!(matches!(decoded.change, Change::Generic));
 }
@@ -428,9 +430,11 @@ fn accessor_roundtrip() {
     let object = from_descriptor(&Local, &mut budget, &mut batch, descriptor).unwrap();
     batch.commit();
     assert_eq!(heap.prototype(object).unwrap(), Some(proto));
-    let converted = to_descriptor(&Local, &mut budget, &heap, object)
-        .unwrap()
-        .unwrap();
+    let Read::Complete(converted) =
+        descriptor_read::read(&Local, &mut budget, &heap, object).unwrap()
+    else {
+        panic!("expected an accessor descriptor")
+    };
     assert_eq!(converted.configurable, Some(true));
     assert_eq!(converted.enumerable, Some(false));
     assert!(
@@ -464,8 +468,8 @@ fn definition_without_growth() {
     );
     heap.prevent_extensions(&Local, &mut budget, attrs).unwrap();
     let bytes = budget.used(Resource::MemoryBytes);
-    for (object, expected) in [(target, Definition::Applied), (attrs, Definition::Rejected)] {
-        let result = ready(define(
+    for (object, expected) in [(target, true), (attrs, false)] {
+        let result = ready(property_definition::define(
             &Local,
             &mut budget,
             &mut heap,
@@ -474,7 +478,10 @@ fn definition_without_growth() {
             Value::Object(attrs),
         ))
         .unwrap();
-        assert_eq!(result, expected);
+        let CallStep::Complete(step) = result else {
+            panic!("unexpected callback")
+        };
+        assert_eq!(step, BuiltinStep::Return(Value::Boolean(expected)));
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
     }
 }

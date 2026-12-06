@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use call::BuiltinStep::{Error, Return};
 use call::CallStep::Complete;
-use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use call::{Call, CallStep, ErrorKind};
 use coerce::Text;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::SymbolMethod;
@@ -19,23 +19,6 @@ const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 pub struct Resume {
     registered: bool,
     next: text_primitive::Resume,
-}
-
-/// Direct callers cannot execute guest code. The VM uses `begin`.
-pub async fn call<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    method: SymbolMethod,
-    call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let Complete(step) = pin!(begin(host, budget, heap, method, call)).await? else {
-        return Err(Fault::Unsupported);
-    };
-    Ok(step)
 }
 
 pub async fn begin<H>(

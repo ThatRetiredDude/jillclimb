@@ -8,7 +8,6 @@ use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, SymbolMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Descriptor;
-use symbol_builtin::call;
 use value::{PropertyKey, SymbolId, Value};
 
 struct Fixture {
@@ -30,14 +29,17 @@ impl Fixture {
             new_target: None,
             args,
         };
-        ready(call(
+        let CallStep::Complete(result) = ready(symbol_builtin::begin(
             &Local,
             &mut self.budget,
             &mut self.heap,
             method,
             invocation,
         ))
-        .unwrap()
+        .unwrap() else {
+            panic!("unexpected callback")
+        };
+        result
     }
 
     fn symbol(&mut self, method: SymbolMethod, args: &[Value]) -> SymbolId {
@@ -153,17 +155,15 @@ fn receiver_brand() {
         new_target: Some(ordinary),
         args: &[Value::Object(ordinary)],
     };
-    assert_eq!(
-        ready(call(
-            &Local,
-            &mut f.budget,
-            &mut f.heap,
-            SymbolMethod::Constructor,
-            construction
-        ))
-        .unwrap(),
-        error
-    );
+    let outcome = ready(symbol_builtin::begin(
+        &Local,
+        &mut f.budget,
+        &mut f.heap,
+        SymbolMethod::Constructor,
+        construction,
+    ))
+    .unwrap();
+    assert!(matches!(outcome, CallStep::Complete(step) if step == error));
 }
 
 /// Even failure after interning a new description leaves neither string
@@ -183,7 +183,7 @@ fn registration_rolls_back_on_exhaustion() {
             new_target: None,
             args: &args,
         };
-        let result = ready(call(
+        let result = ready(symbol_builtin::begin(
             &Local,
             &mut budget,
             &mut heap,

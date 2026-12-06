@@ -6,7 +6,6 @@ use core::pin::pin;
 
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use coerce::to_number;
-use descriptor_read::Read;
 use heap::{Heap, HeapHost, ObjectKind, PropertyRead};
 use intrinsic::{Intrinsic, ReflectMethod};
 use length::array_length;
@@ -127,28 +126,6 @@ where
     Ok(step)
 }
 
-/// Shared by `Object.defineProperty` and `Reflect.defineProperty` after
-/// validating the target and converting the key.
-pub async fn define<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    object: ObjectId,
-    key: PropertyKey,
-    attributes: Value,
-) -> Result<Definition, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let Value::Object(attributes) = attributes else {
-        return Ok(Definition::Error(ErrorKind::Type));
-    };
-    let Some(update) = to_descriptor(host, budget, heap, attributes)? else {
-        return Ok(Definition::Error(ErrorKind::Type));
-    };
-    pin!(apply(host, budget, heap, object, key, update)).await
-}
-
 /// Define an already converted descriptor. Callers that allow guest calls
 /// must resolve object-valued array lengths before reaching this operation.
 pub async fn apply<H>(
@@ -186,25 +163,6 @@ where
     }
 }
 
-/// ECMA-262 `ToPropertyDescriptor`. Invalid descriptor fields return
-/// `None` for a guest `TypeError`. Inherited fields count as present.
-pub fn to_descriptor<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    object: ObjectId,
-) -> Result<Option<Partial>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    match descriptor_read::read(host, budget, heap, object)? {
-        Read::Complete(descriptor) => Ok(Some(descriptor)),
-        Read::Invalid => Ok(None),
-        // TODO(anp) migrate direct callers to resumable descriptor conversion.
-        Read::Getter { .. } | Read::Intercept(_) => Err(Fault::Unsupported),
-    }
-}
-
 /// Convert the proposed value of an array's length before checking descriptor
 /// compatibility. The target is the object receiving `[[DefineOwnProperty]]`.
 /// A guest exception leaves the descriptor and heap unchanged.
@@ -228,7 +186,8 @@ where
     if !is_array_length(heap, object, key)? {
         return Ok(None);
     }
-    // TODO(anp) route remaining direct callers through property_definition.
+    // property_definition::partial handles object-valued lengths, where
+    // both numeric conversions can invoke guest code.
     if matches!(value, Value::Object(_)) {
         return Err(Fault::Unsupported);
     }
