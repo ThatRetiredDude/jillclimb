@@ -832,7 +832,8 @@ where
         };
     }
     if method == StringMethod::Raw {
-        return pin!(string_raw::call(host, budget, heap, call)).await;
+        // string_arguments owns the reads, guest calls and register window.
+        return Err(Fault::InvalidState);
     }
     if matches!(method, StringMethod::Replace | StringMethod::ReplaceAll) {
         return pin!(string_replace::call(host, budget, heap, method, call)).await;

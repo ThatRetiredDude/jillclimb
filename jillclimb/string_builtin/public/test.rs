@@ -515,6 +515,44 @@ fn raw_wrapper_and_mutable_literals() {
     );
 }
 
+/// Missing literals stringify as undefined. Missing substitutions,
+/// unused arguments and empty raw lists contribute no text.
+#[test]
+fn raw_literals() {
+    check(
+        r#"
+        let errors = 0;
+        try { String.raw(); } catch (e) { if (e instanceof TypeError) errors++; }
+        try { String.raw({}); } catch (e) { if (e instanceof TypeError) errors++; }
+        const raw = Object.create({length: 3.99, 2: null});
+        raw[0] = 7;
+        const template = Object.create({raw});
+        const unused = {toString() { throw 1; }};
+        errors === 2 && String.raw(template) === "7undefinednull" &&
+            String.raw(template, undefined) === "7undefinedundefinednull" &&
+            String.raw({raw: []}, unused) === ""
+    "#,
+    );
+}
+
+/// Nested calls preserve raw UTF-16 units and outer operands. A used
+/// Symbol aborts before the next literal read and permits a fresh call.
+#[test]
+fn raw_nested_calls() {
+    check(
+        r#"
+        const join = String.raw.bind(null), symbol = Symbol();
+        let reads = 0, caught = false;
+        const raw = {length: 2, 0: "[", get 1() { reads++; return "]"; }};
+        try { join({raw}, symbol); } catch (e) { caught = e instanceof TypeError; }
+        const part = {toString() {
+            return Reflect.apply(String.raw, null, [{raw: "\ud800\udc00"}, 0, symbol]);
+        }};
+        caught && join({raw}, part) === "[\ud8000\udc00]" && reads === 1
+    "#,
+    );
+}
+
 /// Nested multi-match replacements and a throw on the second match keep
 /// separate register windows and permit a fresh replacement after a catch.
 #[test]
