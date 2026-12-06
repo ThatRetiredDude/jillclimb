@@ -6,6 +6,7 @@ use host::{Local, run};
 use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Policy, Pristine, Realm, Value, compile,
 };
+use snapshot_examples::{Encoding, Output};
 
 fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
     let program = run(compile(
@@ -120,4 +121,51 @@ fn invalid_symbol_operations() {
         assert_eq!(realm.error_kind(thrown).unwrap(), Some(ErrorKind::Type));
     }
     assert_eq!(eval(&realm, "Boolean(false)"), Value::Boolean(false));
+}
+
+/// A queued reaction, a boxed key and a closure keep the same unique symbol
+/// across restore. The registry key with the same description stays distinct.
+#[test]
+fn restored_symbol_keys() {
+    let source = r"
+        let check = (() => {
+            const name = '\uDC00';
+            const local = Symbol(name);
+            const global = Symbol.for(name);
+            const box = Object(local);
+            const record = { [global]: box, [Symbol.toStringTag]: name };
+            Promise.resolve(local).then(key => { record[key] = Symbol.for(name); });
+            return changed => {
+                const keys = Object.getOwnPropertySymbols(record);
+                return Symbol.keyFor(local) === undefined && local.description === name
+                    && keys[0] === Symbol.for(name) && Symbol.keyFor(global) === name
+                    && keys[1] === Symbol.toStringTag && record[keys[1]] === name
+                    && record[global].valueOf() === local && global !== local
+                    && (changed
+                        ? keys.length === 3 && keys[2] === local && record[box] === global
+                        : keys.length === 2 && !(box in record));
+            };
+        })();
+        check(false)";
+    let policy = Policy::default();
+    let original = Realm::new(&Local, &policy);
+    assert_eq!(eval(&original, source), Value::Boolean(true));
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let mut encoded = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut encoded).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut encoded.input(),
+        ))
+        .unwrap();
+        assert_eq!(eval(&restored, "check(false)"), Value::Boolean(true));
+        assert!(run(restored.run_next_job()).unwrap());
+        assert_eq!(eval(&restored, "check(true)"), Value::Boolean(true));
+        assert!(!run(restored.run_next_job()).unwrap());
+        assert_eq!(eval(&original, "check(false)"), Value::Boolean(true));
+    }
+    assert!(run(original.run_next_job()).unwrap());
+    assert_eq!(eval(&original, "check(true)"), Value::Boolean(true));
 }
