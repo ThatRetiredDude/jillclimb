@@ -110,6 +110,9 @@ macro_rules! builtins {
                     Role::Method if matches!(self, Self::Function(FunctionMethod::Eval)) => {
                         Some(Intrinsic::Eval)
                     }
+                    Role::Method if matches!(self, Self::BigInt(BigIntMethod::ToString)) => {
+                        Some(Intrinsic::BigIntToString)
+                    }
                     Role::Method | Role::Getter | Role::Setter => None,
                 }
             }
@@ -294,6 +297,7 @@ intrinsics! {
     105 LocalePrototype => ObjectPrototype;
     106 SuppressedError => Error;
     107 SuppressedErrorPrototype => ErrorPrototype;
+    108 BigIntToString => FunctionPrototype;
 }
 
 symbols! {

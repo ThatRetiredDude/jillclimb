@@ -411,3 +411,24 @@ fn locale_and_suppressed_error() {
         );
     }
 }
+
+/// Primitive integer formatting can invoke the original native method
+/// even after guest code deletes the writable prototype property.
+#[test]
+fn original_integer_formatter() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let prototype = heap.intrinsic(Intrinsic::BigIntPrototype).unwrap();
+    let name = key(&heap, &mut budget, Key::String("toString"));
+    let function = object(
+        heap.own(&Local, &mut budget, prototype, name)
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(heap.delete(&Local, &mut budget, prototype, name).unwrap());
+    assert_eq!(heap.intrinsic(Intrinsic::BigIntToString).unwrap(), function);
+    assert_eq!(
+        heap.kind(function).unwrap(),
+        ObjectKind::Builtin(Builtin::BigInt(intrinsic::BigIntMethod::ToString))
+    );
+}
