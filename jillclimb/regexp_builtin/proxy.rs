@@ -172,10 +172,34 @@ fn executable_hook() {
                 };
             }
         });
+        const exec = RegExp.prototype.exec;
+        const control = exec.call(/x/, "yx");
         let threw = false;
-        try { RegExp.prototype.exec.call(p,input); }
+        try { exec.call(p,input); }
         catch (e) { threw = e instanceof TypeError; }
-        threw && RegExp.prototype.test.call(p,input) && trace === "stringEe"
+        control.index === 1 && control[0] === "x" && threw &&
+            RegExp.prototype.test.call(p,input) && trace === "stringEe"
+    "#,
+    );
+}
+
+/// Test stringifies primitive input before getting a custom exec. A
+/// symbol must throw without reading the property or invoking its hook.
+#[test]
+fn primitive_input_precedes_exec_lookup() {
+    check(
+        r#"
+        const test = RegExp.prototype.test;
+        const symbol = Symbol();
+        let reads = 0;
+        const rx = { get exec() {
+            ++reads;
+            return function(s) { return this === rx && s === "1" ? {} : null; };
+        }};
+        const hit = test.call(rx, 1);
+        let threw = false;
+        try { test.call(rx, symbol); } catch (e) { threw = e instanceof TypeError; }
+        hit && threw && reads === 1
     "#,
     );
 }
