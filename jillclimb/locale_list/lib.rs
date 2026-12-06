@@ -236,6 +236,26 @@ impl List {
         batch.commit();
         Ok(Some(id))
     }
+
+    fn find<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        goal: Goal,
+    ) -> Result<Option<StringId>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        for index in 0..self.len() {
+            if let Some(tag) =
+                self.canonical(host, budget, heap, index, goal == Goal::FirstEnglish)?
+            {
+                return Ok(Some(tag));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -297,6 +317,33 @@ where
     select(host, budget, heap, locales, Goal::FirstEnglish)
 }
 
+/// Inspect the first matching request without retaining its canonical string.
+/// The borrowed spelling and its temporary heap ID cannot escape.
+pub async fn with_english<H, T>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    locales: Value,
+    inspect: impl FnOnce(&mut Budget, Option<&[u16]>) -> Result<T, Fault<H::Error>>,
+) -> Result<Result<T, ErrorKind>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let goal = Goal::FirstEnglish;
+    let list = match prepare(host, budget, heap, locales, goal).await? {
+        Ok(list) => list,
+        Err(error) => return Ok(Err(error)),
+    };
+    let mut scratch = heap.batch();
+    let tag = match list.find(host, budget, &mut scratch, goal)? {
+        Some(id) => Some(scratch.string(id)?),
+        None => None,
+    };
+    let result = inspect(budget, tag)?;
+    budget.check(host)?;
+    Ok(Ok(result))
+}
+
 async fn select<H>(
     host: &H,
     budget: &mut Budget,
@@ -304,6 +351,22 @@ async fn select<H>(
     locales: Value,
     goal: Goal,
 ) -> Result<Result<Option<StringId>, ErrorKind>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    match prepare(host, budget, heap, locales, goal).await? {
+        Ok(list) => Ok(Ok(list.find(host, budget, heap, goal)?)),
+        Err(error) => Ok(Err(error)),
+    }
+}
+
+async fn prepare<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    locales: Value,
+    goal: Goal,
+) -> Result<Result<List, ErrorKind>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -316,15 +379,10 @@ where
         Err(error) => return Ok(Err(error)),
     };
     if size.slots == 0 {
-        return Ok(Ok(None));
+        return Ok(Ok(List::Empty));
     }
     heap.reserve(host, budget, size.slots, size.units).await?;
-    for index in 0..list.len() {
-        if let Some(tag) = list.canonical(host, budget, heap, index, goal == Goal::FirstEnglish)? {
-            return Ok(Ok(Some(tag)));
-        }
-    }
-    Ok(Ok(None))
+    Ok(Ok(list))
 }
 
 /// Filter an ordered, canonical list against the service's available locales.
