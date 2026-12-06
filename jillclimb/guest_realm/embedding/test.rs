@@ -1,0 +1,314 @@
+//! Interactions between distinct ECMAScript globals within one running instance.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::collections::TryReserveError;
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use host::{Local, run};
+use jillclimb::{
+    Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
+    HostBinding, HostCall, HostResult, Limit, Policy, Program, Realm, RealmSetup, Resource, Value,
+    compile,
+};
+
+macro_rules! storage {
+    (HeapSlots, heap_slots, $element:ty) => {
+        type HeapSlots = Vec<$element>;
+
+        async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+            poll_fn(|_| {
+                if self.pause.get() {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(host::storage(count))
+                }
+            })
+            .await
+        }
+    };
+    ($buffer:ident, $request:ident, $element:ty) => {
+        host::implement_storage!($buffer, $request, $element);
+    };
+}
+
+const CREATE: ExtensionId = ExtensionId::new(1);
+static SETUP: RealmSetup = RealmSetup::new(None, &[]);
+
+#[derive(Default)]
+struct Services {
+    pause: Cell<bool>,
+    cancelled: Cell<bool>,
+    revoked: Cell<bool>,
+}
+
+impl Services {
+    fn start(&self, policy: &Policy) -> Realm<'_, Self> {
+        let realm = Realm::new(self, policy);
+        let binding = HostBinding::Function {
+            arity: 0,
+            service: CREATE,
+        };
+        run(realm.install(None, "create", binding)).unwrap();
+        realm
+    }
+}
+
+impl Host for Services {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+
+    fn allow_secondary_realms(&self) -> bool {
+        !self.revoked.get()
+    }
+
+    fn allow_string_compilation(&self) -> bool {
+        true
+    }
+}
+
+impl ExtensionHost for Services {
+    async fn extension(
+        &self,
+        service: ExtensionId,
+        call: HostCall<'_, Self>,
+    ) -> Result<Option<HostResult>, Self::Error> {
+        assert_eq!(service, CREATE);
+        self.pause.set(call.arguments() == [Value::Boolean(true)]);
+        Ok(Some(HostResult::CreateRealm(&SETUP)))
+    }
+}
+
+host::implement_storage!(Services => storage);
+
+fn program(source: &str) -> Program<Vec<u8>> {
+    run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap_or_else(|e| panic!("{source}: {e}"))
+}
+
+fn check(realm: &Realm<'_, Services>, source: &str) {
+    let value = run(realm.execute(&program(source))).unwrap_or_else(|e| panic!("{source}: {e}"));
+    assert_eq!(value, Value::Boolean(true), "{source}");
+}
+
+/// Argument forwarding must preserve objects by identity. Sloppy receiver
+/// boxing, arguments objects and array literals belong to the function's realm.
+#[test]
+fn forwarded_arguments_and_receivers() {
+    let host = Services::default();
+    let realm = host.start(&Policy::default());
+    check(
+        &realm,
+        r"
+        let other = create();
+        let f = other.Function('a', 'return [this, arguments, a, globalThis]');
+        let marker = {};
+        let bound = Function.prototype.bind.call(f, 5, marker);
+        let values = {get length(){ return 1 }, get 0(){ return marker }};
+        let result = Reflect.apply(bound, null, values);
+        Object.getPrototypeOf(result) === other.Array.prototype &&
+        Object.getPrototypeOf(result[0]) === other.Number.prototype &&
+        Object.getPrototypeOf(result[1]) === other.Object.prototype &&
+        result[1].length === 2 && result[1][1] === marker &&
+        result[2] === marker && result[3] === other &&
+        f.call(null)[0] === other && typeof other.create === 'undefined'
+    ",
+    );
+}
+
+/// A primitive prototype selects the ultimate new target's realm through a
+/// bound function. A foreign intrinsic Array is ignored only as the constructor.
+#[test]
+fn constructor_and_species_fallback() {
+    let host = Services::default();
+    let realm = host.start(&Policy::default());
+    check(
+        &realm,
+        r"
+        let other = create();
+        let target = Function.prototype.bind.call(other.Function(''), null);
+        let calls = 0;
+        Object.defineProperty(target, 'prototype', { get() {
+            if (this !== target) throw 1;
+            calls++;
+            return false;
+        } });
+        function Base() { this.target = new.target }
+        let obj = Reflect.construct(Base, [], target);
+        calls === 1 && obj.target === target &&
+        Object.getPrototypeOf(obj) === other.Object.prototype
+    ",
+    );
+    check(
+        &realm,
+        r"
+        let a = other.Array(1,2);
+        let local = Array.prototype.map.call(a, x=>x);
+        a.constructor = { [Symbol.species]: other.Array };
+        let foreign = Array.prototype.map.call(a, x=>x);
+        Object.getPrototypeOf(local) === Array.prototype &&
+        Object.getPrototypeOf(foreign) === other.Array.prototype &&
+        foreign[1] === local[1] && foreign[1] === 2
+    ",
+    );
+}
+
+/// Promise scheduling stays FIFO across globals. Result promises use the
+/// constructor's realm, while handler results and errors use each handler's.
+#[test]
+fn reaction_realms() {
+    let host = Services::default();
+    let realm = host.start(&Policy::default());
+    check(
+        &realm,
+        r"
+        let other = create();
+        let p = other.Promise.resolve(3);
+        let log = 0;
+        let q = p.then(x => { log = x; return [x] });
+        let result = q.then(other.Function('arg',
+            'globalThis.saved = arg; throw new RangeError()'));
+        result.catch(e => {
+            if (e instanceof other.RangeError && !(e instanceof RangeError)) log *= 10;
+        });
+        log === 0 && Object.getPrototypeOf(q) === other.Promise.prototype &&
+        Object.getPrototypeOf(result) === other.Promise.prototype
+    ",
+    );
+    for observation in [
+        "log === 3 && !('saved' in other)",
+        "log === 3 && other.saved[0] === 3 && Object.getPrototypeOf(other.saved) === Array.prototype",
+        "log === 30 && !('saved' in globalThis)",
+    ] {
+        assert!(run(realm.run_next_job()).unwrap());
+        check(&realm, observation);
+    }
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// Alternating calls share one guest frame limit. A quota failure passes
+/// through a pending catch in the original global.
+#[test]
+fn frame_boundary() {
+    let host = Services::default();
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Frames, Limit::Finite(8));
+    let realm = host.start(&policy);
+    check(
+        &realm,
+        r"
+        let other = create();
+        function local(n) { return n === 0 || foreign(n-1) }
+        other.local = local;
+        let foreign = other.Function('n', 'return n === 0 || local(n-1)');
+        local(6)
+    ",
+    );
+    assert!(matches!(
+        run(realm.execute(&program("try {local(7)} catch(e) {false}"))),
+        Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+    ));
+}
+
+/// The two globals share one allowance for compilation from guest strings,
+/// even when the calls are made from separate top-level evaluations.
+#[test]
+fn source_boundary() {
+    let host = Services::default();
+    let mut policy = Policy::permissive();
+    policy.set(Resource::SourceBytes, Limit::Finite(256));
+    let realm = host.start(&policy);
+    check(
+        &realm,
+        "let other = create(); let s = '1;'.repeat(64); eval(s) === 1",
+    );
+    check(&realm, "other.eval(s) === 1");
+    assert!(matches!(
+        run(realm.execute(&program("try {other.eval('2')} catch(e) {false}"))),
+        Err(ExecutionError::Fault(Fault::Exhausted(
+            Resource::SourceBytes
+        )))
+    ));
+}
+
+/// An in-flight realm cannot be entered again. Revocation and cancellation
+/// during provisional storage must prevent publication in either preset.
+#[test]
+fn interrupted_creation() {
+    let program = program("try { create(true) } catch(e) { 1 }");
+    for policy in [Policy::default(), Policy::permissive()] {
+        for cancel in [true, false] {
+            let host = Services::default();
+            let realm = host.start(&policy);
+            let mut pending = pin!(realm.execute(&program));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Busy)
+            ));
+            host.cancelled.set(cancel);
+            host.revoked.set(!cancel);
+            host.pause.set(false);
+            let result = pending.poll(&mut cx);
+            assert!(
+                matches!(
+                    (cancel, &result),
+                    (
+                        true,
+                        Poll::Ready(Err(ExecutionError::Fault(Fault::Cancelled)))
+                    ) | (
+                        false,
+                        Poll::Ready(Err(ExecutionError::Fault(Fault::MissingCapability(
+                            Capability::SecondaryRealms
+                        ))))
+                    )
+                ),
+                "{result:?}"
+            );
+            host.cancelled.set(false);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(Fault::InvalidState))
+            ));
+        }
+    }
+}
+
+/// Deep mutual calls switch globals on the guest stack. Both globals
+/// restore their lexical bindings when the calls unwind.
+#[test]
+fn crossed_stack_depth() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let host = Services::default();
+            let realm = host.start(&Policy::default());
+            check(
+                &realm,
+                r"
+                let other = create();
+                let step = 1;
+                other.step = 2;
+                function local(n) { return n === 0 ? 0 : foreign(n - 1) + step }
+                other.local = local;
+                let foreign = other.Function('n','return local(n - 1) + step');
+                local(480) === 720
+            ",
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
