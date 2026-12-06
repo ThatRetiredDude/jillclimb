@@ -15,6 +15,7 @@ use policy::Fault;
 use temporal::{Calendar, DateTime, Offset, Overflow, Slots, Time, Zone};
 use temporal_input::Input;
 use temporal_object::{Class, Context, Error, Identifier, Instance, options};
+use temporal_options::{Operation, Output, State as Arithmetic};
 use temporal_read::{Cast, Request};
 use value::Value;
 
@@ -29,6 +30,7 @@ enum State {
     Start(Class, &'static str),
     Display(temporal_display::State),
     Operand(Action, Input),
+    Arithmetic(Arithmetic, Option<Slots>),
     DateZone,
     DateTime(Zone),
     Transition,
@@ -63,6 +65,13 @@ impl State {
                 let value = source.finish(cx)?;
                 self.apply(cx, call, action, value)
             }
+            Self::Arithmetic(mut plan, other) => {
+                let value = input.ok_or(Fault::InvalidState)?;
+                if let Some(relative) = plan.accept(cx, value)? {
+                    return Ok(self.operand(Action::Relative(plan), Input::relative(cx, relative)?));
+                }
+                self.arithmetic(cx, call, plan, other)
+            }
             Self::DateZone => {
                 let value = input.ok_or(Fault::InvalidState)?;
                 if matches!(value, Value::Undefined) {
@@ -89,6 +98,27 @@ impl State {
     const fn operand(&mut self, action: Action, source: Input) -> Step {
         *self = Self::Operand(action, source);
         Step::Continue
+    }
+
+    fn arithmetic<H>(
+        &mut self,
+        cx: &Context<'_, H>,
+        call: Call<'_>,
+        plan: Arithmetic,
+        other: Option<Slots>,
+    ) -> Result<Step, Error<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        if let Some(request) = plan.next() {
+            *self = Self::Arithmetic(plan, other);
+            return Ok(Step::Read(request));
+        }
+        let receiver = cx.instance(call.receiver)?.ok_or(Fault::InvalidState)?;
+        Ok(match plan.finish(receiver, other)? {
+            Output::Instance(value) => Step::Create(value),
+            Output::Number(n) => Step::Return(Value::Number(n)),
+        })
     }
 
     fn apply<H>(
@@ -126,6 +156,25 @@ impl State {
             Action::Equal => {
                 let original = cx.instance(call.receiver)?.ok_or(Fault::InvalidState)?;
                 Ok(Step::Return(Value::Boolean(equal(original, value))))
+            }
+            Action::Relative(plan) => {
+                let Instance::Value(relative) = value else {
+                    return Err(Fault::InvalidState.into());
+                };
+                self.arithmetic(cx, call, plan, Some(relative.slots()))
+            }
+            Action::Difference(op) => {
+                let Instance::Value(end) = value else {
+                    return Err(Fault::InvalidState.into());
+                };
+                let Some(Instance::Value(start)) = cx.instance(call.receiver)? else {
+                    return Err(Fault::InvalidState.into());
+                };
+                if start.slots().calendar() != end.slots().calendar() {
+                    return Err(ErrorKind::Range.into());
+                }
+                let plan = Arithmetic::new(cx, op, Instance::Value(start), call.arg(1))?;
+                self.arithmetic(cx, call, plan, Some(end.slots()))
             }
             Action::Clock(zone) => {
                 let Instance::Value(t) = value else {
@@ -238,6 +287,23 @@ impl State {
             return self.clock(cx, call, None, arg);
         }
         let receiver = cx.instance(call.receiver)?.ok_or(Fault::InvalidState)?;
+        if matches!(key, "until" | "since") {
+            let op = if key == "until" {
+                Operation::Until
+            } else {
+                Operation::Since
+            };
+            return Ok(self.operand(Action::Difference(op), Input::new(cx, class, arg)?));
+        }
+        if matches!(key, "round" | "total") {
+            let op = if key == "round" {
+                Operation::Round
+            } else {
+                Operation::Total
+            };
+            let plan = Arithmetic::new(cx, op, receiver, arg)?;
+            return self.arithmetic(cx, call, plan, None);
+        }
         if key == "with" {
             return Ok(self.operand(Action::From, Input::partial(cx, receiver, arg)?));
         }
@@ -272,6 +338,8 @@ enum Action {
     Last { day: i32, ns: i64 },
     Equal,
     Clock(Option<Zone>),
+    Difference(Operation),
+    Relative(Arithmetic),
 }
 
 /// Calendar and zone identities do not affect ordering. Split days and
