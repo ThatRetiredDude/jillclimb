@@ -118,7 +118,7 @@ where
     if matches!(kind, ObjectKind::Proxy { slots: None, .. }) {
         return Ok(Some(TYPE_ERROR));
     }
-    let exotic = matches!(
+    let intercepted_delete = matches!(
         kind,
         ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
     );
@@ -134,7 +134,7 @@ where
                 }
             };
         }
-        Action::Delete if exotic => {
+        Action::Delete if intercepted_delete => {
             let args = Arguments::Two([Value::Object(object), Value::Number(index.number())]);
             return Ok(Some(proxy_trap::reflect(
                 heap,
@@ -143,7 +143,9 @@ where
                 Resume::REFLECT,
             )?));
         }
-        Action::Define(value) if exotic => {
+        // A namespace definition reads the live export descriptor and can
+        // throw on an uninitialized binding. Deletion only checks presence.
+        Action::Define(value) if descriptor_value::requires_dispatch(kind) => {
             let step = pin!(define_request(
                 host,
                 budget,
