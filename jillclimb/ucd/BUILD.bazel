@@ -1,1 +1,4 @@
-exports_files(["LICENSE"])
+exports_files([
+    "CLDR_LICENSE",
+    "LICENSE",
+])

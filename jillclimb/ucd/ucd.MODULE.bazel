@@ -111,3 +111,24 @@ http_file(
     sha256 = "8dbfa17063e11084201f33c3e76d485d3b9166930c71db8e39ed1c9234171aec",
     url = UCD + "auxiliary/WordBreakProperty.txt",
 )
+
+# Locale identifier aliases from the official CLDR data release. See CLDR_LICENSE.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "cldr",
+    build_file_content = """
+exports_files([
+    "LICENSE",
+    "common/supplemental/likelySubtags.xml",
+    "common/supplemental/supplementalMetadata.xml",
+])
+filegroup(
+    name = "bcp47",
+    srcs = glob(["common/bcp47/*.xml"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "78403d8d6fb1fed6e208bf9001bf5be00bb5abfd9f8110dae062bf49309d6a89",
+    url = "https://github.com/unicode-org/cldr/releases/download/release-49/cldr-common-49.zip",
+)
