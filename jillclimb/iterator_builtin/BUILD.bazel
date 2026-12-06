@@ -1,0 +1,29 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "iterator_builtin",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/access",
+        "//jillclimb/access_vm",
+        "//jillclimb/call",
+        "//jillclimb/coerce",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/iterator_visit",
+        "//jillclimb/policy",
+        "//jillclimb/to_object",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "iterator_builtin_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

@@ -20,6 +20,7 @@ interpreter_library(
         "//jillclimb/instanceof",
         "//jillclimb/intl_builtin",
         "//jillclimb/intrinsic",
+        "//jillclimb/iterator_builtin",
         "//jillclimb/json_builtin",
         "//jillclimb/locale_builtin",
         "//jillclimb/math_builtin",

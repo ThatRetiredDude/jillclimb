@@ -54,6 +54,7 @@ enum Next {
     Disposable(disposable_builtin::Resume),
     Error(error_builtin::Resume),
     HasInstance(instanceof::Resume),
+    Iterator(iterator_builtin::Resume),
     Locale(locale_builtin::Resume),
     Math(math_builtin::Resume),
     Object(object_builtin::Resume),
@@ -140,6 +141,12 @@ where
         return invoke!(
             Array,
             array_builtin::begin(host, budget, heap, method, call)
+        );
+    }
+    if let Builtin::Iterator(method) = builtin {
+        return invoke!(
+            Iterator,
+            iterator_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::Symbol(method) = builtin {
@@ -257,6 +264,10 @@ where
         Next::Bind(next) => invoke!(
             Bind,
             function_builtin::resume_bind(host, budget, heap, call, next, result)
+        ),
+        Next::Iterator(next) => invoke!(
+            Iterator,
+            iterator_builtin::resume(host, budget, heap, next, result)
         ),
         Next::HasInstance(next) => {
             let step = instanceof::resume(host, budget, heap, next, result)?;
