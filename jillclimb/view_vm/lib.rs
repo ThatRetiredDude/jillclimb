@@ -22,6 +22,7 @@ macro_rules! invoke {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
+    Arguments(typed_arguments::Resume),
     Codec(uint8_builtin::Resume),
     Visit(typed_visit::Resume),
     Reflect(view_reflect::Resume),
@@ -63,6 +64,10 @@ where
         return output;
     }
     if let Builtin::TypedArray(m) = method {
+        if typed_arguments::handles(m, call) {
+            invoke!(output, Arguments, typed_arguments::begin(state, m, call));
+            return output;
+        }
         if uint8_builtin::handles(m) {
             invoke!(output, Codec, uint8_builtin::begin(state, m, call));
             return output;
@@ -122,6 +127,7 @@ where
             Atomics,
             atomics_builtin::resume(state, next, result)
         ),
+        Resume::Arguments(next) => invoke!(output, Arguments, next.resume(state, call, result)),
         Resume::Codec(next) => invoke!(output, Codec, uint8_builtin::resume(state, next, result)),
         Resume::Data(next) => invoke!(output, Data, data_builtin::resume(state, next, result)),
     }

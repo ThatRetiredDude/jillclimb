@@ -140,6 +140,19 @@ impl Source<'_> {
             input.budget.charge(input.host, Resource::Fuel, 1)?;
             let value = match *self {
                 Self::View(_, Selection::With { index, value }) if k == index => value,
+                Self::View(indexed, Selection::With { .. })
+                    if indexed.view.index(indexed.backing.shape, k).is_none() =>
+                {
+                    // Conversion may have shrunk a length-tracking source.
+                    numeric(
+                        input.host,
+                        input.budget,
+                        input.heap,
+                        integers,
+                        element,
+                        Value::Undefined,
+                    )?
+                }
                 Self::View(indexed, selection) => {
                     let shape = indexed.backing.shape;
                     let src_type = indexed.view.element();
