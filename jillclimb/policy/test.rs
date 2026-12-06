@@ -363,3 +363,47 @@ fn staged_storage() {
         assert_eq!(budget.used(bytes), 0);
     }
 }
+
+/// Growth respects representation bounds and peak memory. Rejecting
+/// speculative doubling never stops an otherwise feasible request.
+#[test]
+fn growth_falls_back_to_exact_capacity() {
+    let host = TestHost(false);
+    let bytes = Resource::MemoryBytes;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        budget.charge(&host, bytes, 8).unwrap();
+        assert_eq!(budget.growth::<u16, Infallible>(4, 3, 12), Ok(4));
+        assert_eq!(budget.growth::<u16, Infallible>(4, 5, 12), Ok(8));
+        assert_eq!(budget.growth::<u16, Infallible>(4, 5, 7), Ok(5));
+        assert_eq!(budget.growth::<u16, Infallible>(4, 12, 12), Ok(12));
+        assert_eq!(
+            budget.growth::<u16, Infallible>(4, 13, 12),
+            Err(Fault::Overflow)
+        );
+        assert_eq!(budget.status::<Infallible>(), Err(Fault::Overflow));
+        assert_eq!(budget.used(bytes), 8);
+    }
+
+    let mut policy = Policy::permissive();
+    policy.set(bytes, Limit::Finite(18));
+    let mut budget = Budget::new(&policy);
+    budget.charge(&host, bytes, 8).unwrap();
+    assert_eq!(budget.growth::<u16, Infallible>(4, 5, 12), Ok(5));
+    assert_eq!(
+        budget.growth::<u16, Infallible>(4, 6, 12),
+        Err(Fault::Exhausted(bytes))
+    );
+    assert_eq!(budget.used(bytes), 8);
+    let mut budget = Budget::new(&Policy::permissive());
+    let current = (isize::MAX as usize / 2) + 1;
+    budget.charge(&host, bytes, current).unwrap();
+    assert_eq!(
+        budget.growth::<u8, Infallible>(current, current + 1, usize::MAX),
+        Ok(current + 1)
+    );
+    assert_eq!(
+        budget.growth::<u8, Infallible>(current, usize::MAX, usize::MAX),
+        Err(Fault::Overflow)
+    );
+}

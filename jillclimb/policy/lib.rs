@@ -194,16 +194,40 @@ impl Budget {
         H: Host,
     {
         self.check(host)?;
-        let Some(next) = self.used(resource).checked_add(amount) else {
-            return Err(self.stop(Stop::Overflow));
-        };
-        if let Limit::Finite(limit) = self.policy.limit(resource)
-            && next > limit
-        {
-            return Err(self.stop(Stop::Exhausted(resource)));
-        }
+        let next = self
+            .after_charge(resource, amount)
+            .map_err(|stop| self.stop(stop))?;
         self.used.set(resource, next);
         Ok(())
+    }
+
+    /// Plan replacement of a buffer whose current storage is already charged.
+    /// Double capacity when both the representation and peak memory budget
+    /// allow it. Otherwise try exactly the required number of slots. This
+    /// does not reserve bytes. Call [`Self::storage`] before using the size.
+    pub fn growth<T, E>(
+        &mut self,
+        current: usize,
+        required: usize,
+        bound: usize,
+    ) -> Result<usize, Fault<E>> {
+        self.status()?;
+        if required > bound || current > bound {
+            return Err(self.stop(Stop::Overflow));
+        }
+        if required <= current {
+            return Ok(current);
+        }
+        let check = |slots| self.after_charge(Resource::MemoryBytes, storage_bytes::<T>(slots)?);
+        if let Some(doubled) = current.checked_mul(2)
+            && doubled > required
+            && doubled <= bound
+            && check(doubled).is_ok()
+        {
+            return Ok(doubled);
+        }
+        check(required).map_err(|stop| self.stop(stop))?;
+        Ok(required)
     }
 
     /// Count live resources until the guard drops, including while a future
@@ -286,12 +310,7 @@ impl Budget {
         F: Future<Output = Result<B, H::Error>>,
         B: AsRef<[T]> + AsMut<[T]>,
     {
-        let Some(bytes) = slots.checked_mul(size_of::<T>()) else {
-            return Err(self.stop(Stop::Overflow));
-        };
-        if isize::try_from(bytes).is_err() {
-            return Err(self.stop(Stop::Overflow));
-        }
+        let bytes = storage_bytes::<T>(slots).map_err(|stop| self.stop(stop))?;
         let mut guard = self.reserve(host, Resource::MemoryBytes, bytes)?;
         let mut buffer = guard.host_call(host, start).await?;
         let read = buffer.as_ref();
@@ -304,6 +323,19 @@ impl Budget {
             return Err(Fault::Capacity);
         }
         Ok((buffer, guard))
+    }
+
+    fn after_charge(&self, resource: Resource, amount: usize) -> Result<usize, Stop> {
+        let next = self
+            .used(resource)
+            .checked_add(amount)
+            .ok_or(Stop::Overflow)?;
+        if let Limit::Finite(limit) = self.policy.limit(resource)
+            && next > limit
+        {
+            return Err(Stop::Exhausted(resource));
+        }
+        Ok(next)
     }
 
     fn stop<E>(&mut self, stop: Stop) -> Fault<E> {
@@ -473,4 +505,10 @@ impl<E: Error + 'static> Error for Fault<E> {
             None
         }
     }
+}
+
+fn storage_bytes<T>(slots: usize) -> Result<usize, Stop> {
+    let bytes = slots.checked_mul(size_of::<T>()).ok_or(Stop::Overflow)?;
+    isize::try_from(bytes).map_err(|_| Stop::Overflow)?;
+    Ok(bytes)
 }
