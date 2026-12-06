@@ -14,7 +14,7 @@ use bytecode::{
 use call::ErrorKind;
 use cursor::Cursor;
 use environment::EnvironmentHost;
-use functions::{Closure, Invocation};
+use functions::Invocation;
 use heap::{Heap, HeapHost};
 use intrinsic::{Intrinsic, WellKnownSymbol};
 use lexical::Bindings;
@@ -23,6 +23,7 @@ use operators::{binary, to_boolean, unary};
 use policy::{Budget, Fault};
 use value::{PropertyKey, Value};
 use vm_flow::{Input, Resume, Step, read};
+use vm_function::FunctionAction;
 use vm_reference::{Name, Property};
 
 pub enum Action<'a> {
@@ -80,7 +81,9 @@ impl<'a> Action<'a> {
             Instruction::NamedClosure { dst, function, key } => {
                 return Self::closure(slots, dst, function, Some(key));
             }
-            Instruction::Rest { dst, start } => Self::Heap(HeapAction::Rest(dst, start)),
+            Instruction::Rest { dst, start } => {
+                Self::Heap(HeapAction::Function(FunctionAction::Rest(dst, start)))
+            }
             Instruction::DefineMethod {
                 object,
                 key,
@@ -88,7 +91,7 @@ impl<'a> Action<'a> {
                 kind,
             } => return Self::method(slots, object, key, function, kind),
             Instruction::Arguments { dst, mapped } => {
-                Self::Heap(HeapAction::Arguments(dst, mapped))
+                Self::Heap(HeapAction::Function(FunctionAction::Arguments(dst, mapped)))
             }
             Instruction::Argument { dst, index } => {
                 let index = usize::try_from(index).map_err(|_| Fault::Overflow)?;
@@ -278,7 +281,9 @@ impl<'a> Action<'a> {
         } else {
             None
         };
-        Ok(Self::Heap(HeapAction::Closure(dst, function, name)))
+        Ok(Self::Heap(HeapAction::Function(FunctionAction::Closure(
+            dst, function, name,
+        ))))
     }
 
     fn method<E>(
@@ -293,7 +298,9 @@ impl<'a> Action<'a> {
         };
         let key = property_key(read(slots, key)?)?;
         let definition = Definition { object, key, kind };
-        Ok(Self::Heap(HeapAction::Method(function, definition)))
+        Ok(Self::Heap(HeapAction::Function(FunctionAction::Method(
+            function, definition,
+        ))))
     }
 
     fn copy<E>(
@@ -338,11 +345,8 @@ pub enum HeapAction<'a> {
     Integer(Register, Limbs),
     This(Register),
     NewTarget(Register),
-    Closure(Register, FunctionId, Option<PropertyKey>),
-    Method(FunctionId, Definition),
-    Rest(Register, u32),
+    Function(FunctionAction),
     Copy(Value, Value, &'a [Value]),
-    Arguments(Register, bool),
     ForInStart(Register, Value),
     ForInNext(Register, Value),
     Symbol(Register, WellKnownSymbol),
@@ -417,63 +421,9 @@ impl HeapAction<'_> {
                 };
                 Step::Write(dst, value)
             }
-            Self::Closure(dst, function, key) => {
-                let meta = program.function(function).ok_or(Fault::InvalidState)?;
-                let closure = capture(context, function)?;
-                let id = if let Some(key) = key {
-                    pin!(method::create_named(host, budget, heap, closure, meta, key)).await?
-                } else {
-                    let name = if let Some(id) = meta.name {
-                        Some(pin!(lexical::intern_name(host, budget, heap, program, id)).await?)
-                    } else {
-                        None
-                    };
-                    pin!(closure.create(host, budget, heap, meta, name)).await?
-                };
-                Step::Write(dst, Value::Object(id))
-            }
-            Self::Method(function, definition) => {
-                let meta = program.function(function).ok_or(Fault::InvalidState)?;
-                let closure = capture(context, function)?;
-                if pin!(definition.install(host, budget, heap, closure, meta)).await? {
-                    Step::Next
-                } else {
-                    Step::Error(ErrorKind::Type)
-                }
-            }
+            Self::Function(op) => pin!(op.run(bindings, program, context, args)).await?,
             Self::Copy(target, source, excluded) => {
                 return pin!(copy(host, budget, heap, target, source, excluded)).await;
-            }
-            Self::Rest(dst, start) => {
-                let id = pin!(functions::rest(host, budget, heap, args, start)).await?;
-                Step::Write(dst, Value::Object(id))
-            }
-            Self::Arguments(dst, mapped) => {
-                let function = context.function.ok_or(Fault::InvalidState)?;
-                let meta = program.function(function).ok_or(Fault::InvalidState)?;
-                // Sloppy functions with parameter expressions start in a
-                // separate parameter environment above the function scope.
-                let separate = !meta.strict
-                    && !mapped
-                    && matches!(
-                        program.instruction(meta.entry),
-                        Some(Instruction::EnterScope)
-                    );
-                if bindings.scope != context.current {
-                    return Err(Fault::InvalidState);
-                }
-                context.check_parameters(bindings.env, separate)?;
-                let callee = context.callee.ok_or(Fault::InvalidState)?;
-                let object = pin!(arguments::create(
-                    &mut bindings,
-                    program,
-                    function,
-                    callee,
-                    args,
-                    mapped,
-                ))
-                .await?;
-                Step::Write(dst, Value::Object(object))
             }
             Self::ForInStart(dst, object) => {
                 let cursor = pin!(enumerate::start(host, budget, heap, object)).await?;
@@ -581,14 +531,6 @@ where
         Condition::NotNullish => Ok(!nullish),
         _ => Err(Fault::Unsupported),
     }
-}
-
-fn capture<E>(context: &Cursor, function: FunctionId) -> Result<Closure, Fault<E>> {
-    Ok(Closure {
-        code: context.code.ok_or(Fault::InvalidState)?,
-        function,
-        environment: context.current,
-    })
 }
 
 const fn property_key<E>(value: Value) -> Result<PropertyKey, Fault<E>> {
