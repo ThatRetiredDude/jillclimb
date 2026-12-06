@@ -442,6 +442,57 @@ fn generator_programs(seed: u32) -> Vec<String> {
     inputs
 }
 
+/// Queue requests while the head awaits a value, a return or a delegate.
+/// Terminal reactions record both result fields or the rejection.
+fn async_generator_programs(seed: u32) -> Vec<String> {
+    let mut seq = Sequence(seed);
+    let mut inputs = Vec::new();
+    let results = "function done(r){probe(r.value);probe(r.done)} \
+                   function fail(e){probe('rejected');probe(e)} ";
+    for op in ["next", "return", "throw"] {
+        let a = seq.number();
+        let b = seq.number();
+        let c = seq.number();
+        inputs.push(format!(
+            "{results} async function* g(n,f) {{ \
+                try {{ return f(yield n); }} \
+                catch(e) {{ f(e); return -e; }} finally {{ yield n+1; }} \
+             }} \
+             const it=g({a},probe); \
+             it.next().then(done,fail); it.{op}({b}).then(done,fail); \
+             it.next({c}).then(done,fail); probe(false)"
+        ));
+    }
+    for settle in ["resolve", "reject"] {
+        let a = seq.number();
+        let b = seq.number();
+        inputs.push(format!(
+            "{results} let finish; \
+             const p=new Promise((resolve,reject)=>{{finish={settle}}}); \
+             async function* g() {{ \
+               try {{ yield await p; }} catch(e) {{ yield -e; }} return {b}; \
+             }} \
+             const it=g(); it.next().then(done,fail); it.next().then(done,fail); \
+             Promise.resolve().then(()=>finish({a})); probe(true)"
+        ));
+        inputs.push(format!(
+            "{results} async function* g() {{ probe(9); }} \
+             const it=g(); \
+             it.return({{then(resolve,reject){{probe(0);{settle}({a});}}}}).then(done,fail); \
+             probe({b})"
+        ));
+    }
+    let a = seq.number();
+    let b = seq.number();
+    inputs.push(format!(
+        "{results} async function* inner(n) {{ yield n; return n+1; }} \
+         async function* outer(n) {{ const v=yield* inner(n); return v+1; }} \
+         const it=outer({a}); \
+         it.next().then(done,fail); it.next({b}).then(done,fail); probe(-0)"
+    ));
+    inputs
+}
+
 fn await_programs(seed: u32) -> Vec<String> {
     let mut seq = Sequence(seed);
     let mut inputs = Vec::new();
@@ -848,10 +899,26 @@ fn seeded_suspensions() {
     let seed = seed();
     let mut sources = generator_programs(seed);
     sources.extend(await_programs(seed));
+    check_suspensions(seed, &sources, "suspensions.tsv");
+}
+
+/// Pipelined async generator requests must complete in the specified order
+/// even if a delegate, finalizer or explicit return yields a pending value.
+#[test]
+fn seeded_async_generators() {
+    let seed = seed();
+    check_suspensions(
+        seed,
+        &async_generator_programs(seed),
+        "async_generators.tsv",
+    );
+}
+
+fn check_suspensions(seed: u32, sources: &[String], filename: &str) {
     let mut report = String::from("seed\tstrict\tsource\tJILLCLIMB\tNODE\tBUN\tQJS\n");
     let mut errors = 0;
     for strict in [false, true] {
-        let [node, bun, qjs] = ENGINES.map(|name| oracle(name, &sources, strict));
+        let [node, bun, qjs] = ENGINES.map(|name| oracle(name, sources, strict));
         for (i, source) in sources.iter().enumerate() {
             let (n, b, q) = (&node[i], &bun[i], &qjs[i]);
             let observed = observe(source, strict, true);
@@ -870,7 +937,7 @@ fn seeded_suspensions() {
         }
     }
     if let Some(directory) = env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
-        fs::write(PathBuf::from(directory).join("suspensions.tsv"), report).unwrap();
+        fs::write(PathBuf::from(directory).join(filename), report).unwrap();
     }
     assert_eq!(errors, 0, "seed={seed}");
 }
