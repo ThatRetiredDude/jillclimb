@@ -4,7 +4,10 @@ host_library(
     name = "fixtures",
     testonly = True,
     src = "lib.rs",
-    visibility = ["//conformance/embedder:__pkg__"],
+    visibility = [
+        "//conformance/embedder:__pkg__",
+        "//tests/conformance/additional/subject:__pkg__",
+    ],
     deps = [
         "//conformance/host",
         "//jillclimb",

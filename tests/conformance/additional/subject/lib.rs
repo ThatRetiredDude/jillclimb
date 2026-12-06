@@ -1,0 +1,437 @@
+//! Public interpreter observations for supplemental upstream tests.
+//! This host has no access to test IDs, baselines or verdicts.
+#![forbid(unsafe_code)]
+
+use std::collections::TryReserveError;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use fixtures::Fixtures;
+use host::run;
+use jillclimb::{
+    CompileError, ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding, HostCall,
+    HostResult, ModuleError, Policy, Pristine, Program, Realm, Value, compile, parse,
+};
+
+pub use jillclimb::{Capability, CompileOptions, ErrorKind, Goal, Kind, Node, Resource, Tree};
+
+const PRINT: ExtensionId = ExtensionId::new(0);
+const ASSERT: ExtensionId = ExtensionId::new(1);
+const MAX_OUTPUT_UNITS: usize = 1 << 20;
+
+// Convert each argument in the guest, including observable object coercions.
+// Capture only the completed line. A throw during coercion prints no prefix.
+const PRINT_SETUP: &str = r#"
+print = (function (send) {
+    return function print() {
+        var line = "";
+        for (var i = 0; i < arguments.length; i++) {
+            if (i !== 0) line += " ";
+            line += `${arguments[i]}`;
+        }
+        send(line);
+    };
+})(print);
+"#;
+
+/// Immutable, verified code can be reused across fresh sessions.
+pub type Code = Program<Vec<u8>>;
+
+/// Share only pristine intrinsics. All per-compilation and per-realm
+/// interpreter quotas use the finite untrusted-input defaults.
+pub struct Subject {
+    policy: Policy,
+    template: Pristine<Services>,
+}
+
+impl Subject {
+    pub fn new() -> Result<Self, Error> {
+        let policy = Policy::default();
+        let template = run(Pristine::new(&Services::default(), &policy))?;
+        Ok(Self { policy, template })
+    }
+
+    pub fn parse(&self, source: &str, options: CompileOptions) -> Result<Tree<Vec<Node>>, Error> {
+        Ok(run(parse(
+            &Services::default(),
+            source,
+            options,
+            &self.policy,
+        ))?)
+    }
+
+    pub fn compile(&self, source: &str, options: CompileOptions) -> Result<Code, Error> {
+        Ok(run(compile(
+            &Services::default(),
+            source,
+            options,
+            &self.policy,
+        ))?)
+    }
+
+    pub fn script(&self, source: &str) -> Result<Observed, Error> {
+        self.run(Grants::default(), |session| session.script(source))
+            .result
+    }
+
+    /// Execute one case or bounded sequence. No jobs run implicitly between
+    /// actions. A fresh transcript survives even failed or aborted execution.
+    pub fn run<T>(
+        &self,
+        grants: Grants,
+        action: impl FnOnce(&Session<'_>) -> Result<T, Error>,
+    ) -> Run<T> {
+        let services = Services {
+            grants,
+            ..Services::default()
+        };
+        let session = Session {
+            subject: self,
+            scope: Arc::new(()),
+            realm: Realm::from_template(&services, &self.policy, &self.template),
+        };
+        let result = if grants.print {
+            session.install_print().and_then(|()| action(&session))
+        } else {
+            action(&session)
+        };
+        drop(session);
+        let capture = match services.capture.into_inner() {
+            Ok(capture) => capture,
+            Err(poisoned) => Capture {
+                fault: Some(Error::Setup("capture poisoned".into())),
+                ..poisoned.into_inner()
+            },
+        };
+        Run {
+            result: match capture.fault {
+                Some(error) => Err(error),
+                None => result,
+            },
+            output: capture.units,
+            assertions: capture.assertions,
+        }
+    }
+}
+
+/// Opt in only to services required by the selected script.
+#[derive(Clone, Copy, Default)]
+pub struct Grants {
+    pub eval: bool,
+    pub print: bool,
+}
+
+/// A synchronous request on an isolated realm. Extension futures complete
+/// immediately. Object IDs may be used only inside the originating session.
+pub struct Session<'a> {
+    subject: &'a Subject,
+    scope: Arc<()>,
+    realm: Realm<'a, Services>,
+}
+
+impl Session<'_> {
+    pub fn script(&self, source: &str) -> Result<Observed, Error> {
+        self.execute(&self.subject.compile(source, CompileOptions::default())?)
+    }
+
+    pub fn execute(&self, code: &Code) -> Result<Observed, Error> {
+        let value = self.outcome(run(self.realm.execute(code)))?;
+        self.observe(value)
+    }
+
+    /// A closed module graph. Fixture names must equal literal import
+    /// specifiers of the form `./basename`. Root is `./root.mjs`.
+    /// No filesystem access, path normalization or import attributes.
+    pub fn module(&self, source: &str, fixtures: &[(&str, &str)]) -> Result<Observed, Error> {
+        let options = CompileOptions {
+            goal: Goal::Module,
+            strict: true,
+        };
+        let root = self.subject.compile(source, options)?;
+        let mut loader = Fixtures::new("root.mjs").map_err(|e| Error::Setup(e.to_string()))?;
+        for &(specifier, text) in fixtures {
+            let Some(name) = specifier.strip_prefix("./") else {
+                return Err(Error::Setup("expected ./basename".into()));
+            };
+            loader
+                .add(name, text.as_bytes())
+                .map_err(|e| Error::Setup(e.to_string()))?;
+        }
+        let result = loader.execute(&self.realm, root, &self.subject.policy);
+        match result {
+            Ok(value) => self.observe(value),
+            Err(ModuleError::Link(kind)) => Err(Error::Link(kind)),
+            Err(ModuleError::Execution(error)) => Err(self.error(error)),
+        }
+    }
+
+    /// Call a guest function in this session with exact binary64 inputs.
+    pub fn call(&self, callee: &ObjectId, args: &[f64]) -> Result<Observed, Error> {
+        let values: Vec<_> = args.iter().copied().map(Value::Number).collect();
+        self.invoke(callee, &values)
+    }
+
+    /// Access an object's guest-visible properties via a guest function.
+    /// The caller must account for possible effects, including throws.
+    pub fn call_object(&self, callee: &ObjectId, argument: &ObjectId) -> Result<Observed, Error> {
+        self.invoke(callee, &[Value::Object(self.local(argument)?)])
+    }
+
+    fn invoke(&self, callee: &ObjectId, values: &[Value]) -> Result<Observed, Error> {
+        let callee = self.local(callee)?;
+        let value = self.outcome(run(self.realm.call(callee, Value::Undefined, values)))?;
+        self.observe(value)
+    }
+
+    /// Drain jobs in FIFO order under the existing realm budget.
+    pub fn jobs(&self) -> Result<(), Error> {
+        while self.outcome(run(self.realm.run_next_job()))? {}
+        Ok(())
+    }
+
+    /// Install a host assertion that accepts exactly one boolean true.
+    /// Failure bypasses guest catch blocks, including nested handlers.
+    pub fn install_assert(&self) -> Result<(), Error> {
+        let binding = HostBinding::Function {
+            arity: 1,
+            service: ASSERT,
+        };
+        self.outcome(run(self.realm.install(None, "assert", binding)))?;
+        Ok(())
+    }
+
+    fn install_print(&self) -> Result<(), Error> {
+        let binding = HostBinding::Function {
+            arity: 1,
+            service: PRINT,
+        };
+        self.outcome(run(self.realm.install(None, "print", binding)))?;
+        self.script(PRINT_SETUP)
+            .map_err(|error| Error::Setup(format!("print prelude: {error}")))?;
+        Ok(())
+    }
+
+    fn observe(&self, value: Value) -> Result<Observed, Error> {
+        Ok(match value {
+            Value::Undefined => Observed::Undefined,
+            Value::Null => Observed::Null,
+            Value::Boolean(b) => Observed::Boolean(b),
+            Value::Number(n) => Observed::Number(n),
+            Value::String(id) => Observed::String(
+                self.realm
+                    .with_string(id, <[u16]>::to_vec)
+                    .map_err(inspect_error)?,
+            ),
+            Value::BigInt(id) => self
+                .realm
+                .with_bigint(id, |negative, words| Observed::BigInt {
+                    negative,
+                    words: words.to_vec(),
+                })
+                .map_err(inspect_error)?,
+            Value::Object(id) => Observed::Object(ObjectId {
+                id,
+                scope: Arc::clone(&self.scope),
+            }),
+            Value::Symbol(_) => Observed::Symbol,
+        })
+    }
+
+    fn local(&self, object: &ObjectId) -> Result<jillclimb::ObjectId, Error> {
+        if Arc::ptr_eq(&object.scope, &self.scope) {
+            Ok(object.id)
+        } else {
+            Err(Error::Setup("object from a different session".into()))
+        }
+    }
+
+    fn outcome<T>(&self, result: Result<T, ExecutionError<TryReserveError>>) -> Result<T, Error> {
+        result.map_err(|error| self.error(error))
+    }
+
+    fn error(&self, error: ExecutionError<TryReserveError>) -> Error {
+        let ExecutionError::Exception(value) = error else {
+            return inspect_error(error);
+        };
+        let kind = match self.realm.error_kind(value) {
+            Ok(kind) => kind,
+            Err(error) => return inspect_error(error),
+        };
+        match self.observe(value) {
+            Ok(observed) => Error::Throw(kind, observed),
+            Err(error) => error,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Run<T> {
+    pub result: Result<T, Error>,
+    /// Exact UTF-16 code units with a newline after each completed print.
+    pub output: Vec<u16>,
+    pub assertions: usize,
+}
+
+/// An object is a session-local handle and a symbol conveys only its type.
+/// Never compare those as primitives. Numbers retain both zeros and NaNs.
+#[derive(Clone, Debug)]
+pub enum Observed {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(f64),
+    String(Vec<u16>),
+    BigInt { negative: bool, words: Vec<u32> },
+    Object(ObjectId),
+    Symbol,
+}
+
+/// Retain only the session identity, never its heap or authority.
+#[derive(Clone, Debug)]
+pub struct ObjectId {
+    id: jillclimb::ObjectId,
+    scope: Arc<()>,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Syntax(usize),
+    Link(ErrorKind),
+    Throw(Option<ErrorKind>, Observed),
+    Unsupported,
+    Denied(Capability),
+    Quota(Resource),
+    OutputLimit,
+    Assertion,
+    Timeout,
+    Fault(Fault<TryReserveError>),
+    Setup(String),
+}
+
+impl From<CompileError<TryReserveError>> for Error {
+    fn from(error: CompileError<TryReserveError>) -> Self {
+        match error {
+            CompileError::Syntax { offset } => Self::Syntax(offset),
+            CompileError::Fault(fault) => fault.into(),
+        }
+    }
+}
+
+impl From<Fault<TryReserveError>> for Error {
+    fn from(fault: Fault<TryReserveError>) -> Self {
+        match fault {
+            Fault::Unsupported => Self::Unsupported,
+            Fault::MissingCapability(capability) => Self::Denied(capability),
+            Fault::Exhausted(resource) => Self::Quota(resource),
+            Fault::Host(_)
+            | Fault::Cancelled
+            | Fault::Capacity
+            | Fault::Overflow
+            | Fault::InvalidState => Self::Fault(fault),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(offset) => write!(f, "syntax error at byte {offset}"),
+            Self::Link(kind) => write!(f, "link {kind}"),
+            Self::Throw(Some(kind), _) => write!(f, "throw {kind}"),
+            Self::Throw(None, _) => f.write_str("unbranded guest throw"),
+            Self::Unsupported => f.write_str("unsupported operation"),
+            Self::Denied(capability) => write!(f, "denied {capability:?}"),
+            Self::Quota(resource) => write!(f, "exhausted {resource:?}"),
+            Self::Assertion => f.write_str("host assertion failed"),
+            Self::OutputLimit => f.write_str("print transcript limit"),
+            Self::Timeout => f.write_str("timeout"),
+            Self::Fault(fault) => fault.fmt(f),
+            Self::Setup(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Self::Fault(error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+struct Services {
+    grants: Grants,
+    capture: Mutex<Capture>,
+}
+
+impl Host for Services {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    fn allow_string_compilation(&self) -> bool {
+        self.grants.eval
+    }
+}
+
+impl ExtensionHost for Services {
+    async fn extension(
+        &self,
+        service: ExtensionId,
+        call: HostCall<'_, Self>,
+    ) -> Result<Option<HostResult>, Self::Error> {
+        if service == ASSERT {
+            let valid = matches!(call.arguments(), [Value::Boolean(true)]);
+            let mut capture = self.capture.lock().expect("capture poisoned");
+            if !valid {
+                capture.fault = Some(Error::Assertion);
+                return Ok(None);
+            }
+            capture.assertions += 1;
+            return Ok(Some(HostResult::Return(Value::Boolean(true))));
+        }
+        if service != PRINT || !self.grants.print {
+            return Ok(None);
+        }
+        let [Value::String(id)] = call.arguments() else {
+            return Ok(None);
+        };
+        let result = call.string(*id);
+        let mut capture = self.capture.lock().expect("capture poisoned");
+        match result {
+            Err(fault) => capture.fault = Some(fault.into()),
+            Ok(units) if units.len() >= MAX_OUTPUT_UNITS - capture.units.len() => {
+                capture.fault = Some(Error::OutputLimit);
+            }
+            Ok(units) => {
+                capture.units.try_reserve(units.len() + 1)?;
+                capture.units.extend_from_slice(units);
+                capture.units.push(u16::from(b'\n'));
+                return Ok(Some(HostResult::Return(Value::Undefined)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+host::implement_storage!(Services);
+
+#[derive(Default)]
+struct Capture {
+    assertions: usize,
+    units: Vec<u16>,
+    fault: Option<Error>,
+}
+
+fn inspect_error(error: ExecutionError<TryReserveError>) -> Error {
+    match error {
+        ExecutionError::Fault(fault) => fault.into(),
+        ExecutionError::Busy => Error::Setup("unexpected realm reentry".into()),
+        ExecutionError::Exception(_) => Error::Setup("inspection threw".into()),
+    }
+}

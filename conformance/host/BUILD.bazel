@@ -8,6 +8,7 @@ host_library(
         "//conformance:__subpackages__",
         "//jillclimb:__subpackages__",
         "//oracles:__subpackages__",
+        "//tests/conformance/additional/subject:__pkg__",
     ],
     deps = ["//jillclimb"],
 )
