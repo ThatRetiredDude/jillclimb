@@ -4646,7 +4646,7 @@ impl OwnKeys {
             self.unit = next;
             return Ok(Some(PropertyKey::String(id)));
         }
-        let best = self.stored(host, budget, heap)?;
+        let best = self.stored(host, budget, heap, None)?;
         // Array and String length was created before any user property.
         if self.virtual_length && !matches!(best, Some((Rank::Index(_), _))) {
             let id = if let Some(id) = heap.find(host, budget, LENGTH)? {
@@ -4666,21 +4666,20 @@ impl OwnKeys {
         }
     }
 
-    /// The first live *stored* array index at or beyond `from`.
+    /// The nearest live *stored* array index in the requested direction.
     /// Virtual string units, typed indices and exports are excluded.
-    pub fn stored_index_from<H>(
-        mut self,
+    pub fn stored_index<H>(
+        self,
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
-        from: u32,
+        bound: IndexBound,
     ) -> Result<Option<u32>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         budget.check(host)?;
-        self.after = from.checked_sub(1).map(Rank::Index);
-        if let Some((Rank::Index(index), _)) = self.stored(host, budget, heap)? {
+        if let Some((Rank::Index(index), _)) = self.stored(host, budget, heap, Some(bound))? {
             Ok(Some(index))
         } else {
             Ok(None)
@@ -4692,6 +4691,7 @@ impl OwnKeys {
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
+        bound: Option<IndexBound>,
     ) -> Result<Option<(Rank, PropertyKey)>, Fault<H::Error>>
     where
         H: HeapHost,
@@ -4717,14 +4717,30 @@ impl OwnKeys {
                 }
                 PropertyKey::Symbol(_) => Rank::Symbol(index),
             };
-            if self.after.is_none_or(|after| rank > after)
-                && best.is_none_or(|(candidate, _)| rank < candidate)
+            let eligible = match bound {
+                None => self.after.is_none_or(|after| rank > after),
+                Some(IndexBound::From(start)) => matches!(rank, Rank::Index(n) if n >= start),
+                Some(IndexBound::Before(end)) => matches!(rank, Rank::Index(n) if n < end),
+            };
+            if eligible
+                && best.is_none_or(|(prior, _)| match bound {
+                    Some(IndexBound::Before(_)) => rank > prior,
+                    None | Some(IndexBound::From(_)) => rank < prior,
+                })
             {
                 best = Some((rank, p.key));
             }
         }
         Ok(best)
     }
+}
+
+/// Forward traversal includes the lower bound. Reverse traversal
+/// excludes the upper bound, which may be the maximum Array length.
+#[derive(Clone, Copy)]
+pub enum IndexBound {
+    From(u32),
+    Before(u32),
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]

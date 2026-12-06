@@ -1,11 +1,13 @@
-//! Shared callback semantics for arrays and typed arrays. The caller
-//! decides which positions are present and obtains their live values.
+//! Indexed traversal and callback semantics for arrays and typed arrays.
+//! The caller decides which positions are present and obtains their live values.
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::ops::Range;
+
 use call::{Arguments, BuiltinStep, ErrorKind};
 use coerce::to_boolean;
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{Heap, HeapHost, IndexBound, ObjectKind};
 use length::Length;
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, Value};
@@ -136,32 +138,72 @@ impl Indices {
         Ok(Some(Length::new(index).ok_or(Fault::InvalidState)?))
     }
 
-    /// Only consecutive, synchronous sparse misses can skip a range.
-    /// Inspect live keys once the gap reaches the heap slot count, an
-    /// upper bound on the target and prototype property lists combined.
+    /// Advance past a proven gap after an absent sparse read.
     pub fn skip_holes<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
-        misses: usize,
+        holes: &mut Holes,
     ) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost,
     {
-        if self.reverse || self.remaining() < misses {
-            return Ok(());
+        let range = holes.skip(
+            host,
+            budget,
+            heap,
+            self.object,
+            self.start..self.end,
+            self.reverse,
+        )?;
+        self.start = range.start;
+        self.end = range.end;
+        Ok(())
+    }
+}
+
+/// Consecutive synchronous sparse misses. Discard this count when
+/// encountering a value or suspending to run guest code.
+#[derive(Default)]
+pub struct Holes(usize);
+
+impl Holes {
+    /// Inspect live keys once the gap reaches the heap slot count, an
+    /// upper bound on the receiver and prototype property lists combined.
+    /// Remove only the leading gap in traversal order. Guest code may
+    /// create any later index before the next read.
+    pub fn skip<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        object: ObjectId,
+        mut range: Range<usize>,
+        reverse: bool,
+    ) -> Result<Range<usize>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.0 = self.0.checked_add(1).ok_or(Fault::Overflow)?;
+        if range.len() < self.0 {
+            return Ok(range);
         }
         let mut remaining = heap.slot_count()?;
-        if usize::try_from(remaining).map_err(|_| Fault::Overflow)? != misses {
-            return Ok(());
+        if usize::try_from(remaining).map_err(|_| Fault::Overflow)? != self.0 {
+            return Ok(range);
         }
         // Larger array-like ranges can contain non-index property names.
-        let Ok(mut first) = u32::try_from(self.end) else {
-            return Ok(());
+        let Ok(end) = u32::try_from(range.end) else {
+            return Ok(range);
         };
-        let from = u32::try_from(self.start).map_err(|_| Fault::InvalidState)?;
-        let mut next = Some(self.object);
+        let start = u32::try_from(range.start).map_err(|_| Fault::InvalidState)?;
+        let (bound, mut edge) = if reverse {
+            (IndexBound::Before(end), start)
+        } else {
+            (IndexBound::From(start), end)
+        };
+        let mut next = Some(object);
         while let Some(object) = next {
             budget.charge(host, Resource::Fuel, 1)?;
             remaining = remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
@@ -170,16 +212,25 @@ impl Indices {
                 heap.kind(object)?,
                 ObjectKind::Ordinary | ObjectKind::Array { .. }
             ) {
-                return Ok(());
+                return Ok(range);
             }
             let keys = heap.own_keys(host, budget, object)?;
-            if let Some(index) = keys.stored_index_from(host, budget, heap, from)? {
-                first = first.min(index);
+            if let Some(index) = keys.stored_index(host, budget, heap, bound)? {
+                edge = if reverse {
+                    edge.max(index.checked_add(1).ok_or(Fault::Overflow)?)
+                } else {
+                    edge.min(index)
+                };
             }
             next = heap.prototype(object)?;
         }
         budget.check(host)?;
-        self.start = usize::try_from(first).map_err(|_| Fault::Overflow)?;
-        Ok(())
+        let edge = usize::try_from(edge).map_err(|_| Fault::Overflow)?;
+        if reverse {
+            range.end = edge;
+        } else {
+            range.start = edge;
+        }
+        Ok(range)
     }
 }

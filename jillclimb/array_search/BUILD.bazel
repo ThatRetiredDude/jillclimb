@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/array_length",
         "//jillclimb/array_read",
+        "//jillclimb/array_visit",
         "//jillclimb/binary",
         "//jillclimb/call",
         "//jillclimb/coerce",
