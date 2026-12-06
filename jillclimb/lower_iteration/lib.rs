@@ -202,7 +202,6 @@ impl Head {
         } else {
             (dst, pass.after(dst)?)
         };
-        let mut dispose = None;
         let mode = if let Binding::Lexical(id) = self.binding {
             let kind = pass.node(id)?.kind;
             let binding = if kind == Kind::Let {
@@ -217,18 +216,14 @@ impl Head {
                 // Dispose even on a local continue, before leaving the
                 // iteration scope or calling the iterator's return method.
                 body = lower_try::resources(pass, body, Resources::LoopHead(id))?;
-                dispose = Some(kind == Kind::AwaitUsing);
+                lower_try::acquire(pass, value, kind == Kind::AwaitUsing)?;
             }
             PatternMode::Initialize
         } else {
             PatternMode::Assign
         };
         pass.push(body, Task::Node(self.body))?;
-        pass.push(value, Task::Pattern(self.target, mode))?;
-        if let Some(asynchronous) = dispose {
-            lower_try::register(pass, value, asynchronous)?;
-        }
-        Ok(())
+        pass.push(value, Task::Pattern(self.target, mode))
     }
 }
 

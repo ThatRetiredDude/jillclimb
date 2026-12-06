@@ -136,6 +136,31 @@ where
     pass.push(src, Step(Stage::Register { asynchronous }))
 }
 
+/// Capture a value that is already available. An iteration binding
+/// has no pending initializer and needs no extra compiler frame.
+pub fn acquire<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    src: Register,
+    asynchronous: bool,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step>,
+{
+    for index in (0..pass.depth()).rev() {
+        if let Some((outer, mut step)) = pass.frame::<Step>(index)?
+            && let Stage::Finally {
+                body: Finalizer::Dispose(ref mut records),
+                ..
+            } = step.0
+        {
+            records.acquire(pass, src, asynchronous)?;
+            return pass.replace(index, outer, step);
+        }
+    }
+    Err(Fault::InvalidState)
+}
+
 pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
@@ -146,20 +171,7 @@ where
     F: Slot<Task> + Slot<Step>,
 {
     match step.0 {
-        Stage::Register { asynchronous } => {
-            for index in (0..pass.depth()).rev() {
-                if let Some((outer, mut step)) = pass.frame::<Step>(index)?
-                    && let Stage::Finally {
-                        body: Finalizer::Dispose(ref mut records),
-                        ..
-                    } = step.0
-                {
-                    records.acquire(pass, dst, asynchronous)?;
-                    return pass.replace(index, outer, step);
-                }
-            }
-            Err(Fault::InvalidState)
-        }
+        Stage::Register { asynchronous } => acquire(pass, dst, asynchronous),
         Stage::Catch { handler, clause } => {
             let skip = pass.emit(Instruction::Jump { target: UNRESOLVED })?;
             pass.patch(handler, pass.current())?;

@@ -301,6 +301,24 @@ fn iteration_resources() {
     }
 }
 
+/// A short loop has as few as seven syntax nodes. Its initialized value
+/// is captured without an extra pending compilation step per loop.
+#[test]
+fn minimal_resource_loops() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let eval = |source: &str| {
+        let code = run(compile(&Local, source, CompileOptions::default(), &policy))
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        run(realm.execute(&code)).unwrap()
+    };
+    eval("let n=0, values=[{ [Symbol.dispose](){n++;} }];");
+    for body in [";", "{}", "break;", "continue;"] {
+        eval(&format!("for(using x of values){body}"));
+    }
+    assert_eq!(eval("n"), Value::Number(4.0));
+}
+
 /// A native guest iterator supplies each lexical pattern with its own value.
 #[test]
 fn segment_iterator() {
