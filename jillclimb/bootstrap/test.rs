@@ -899,6 +899,13 @@ fn intl_service_properties() {
             0,
             &[("format", 1), ("formatToParts", 1)][..],
         ),
+        (
+            "RelativeTimeFormat",
+            Intrinsic::RelativeTimeFormat,
+            Intrinsic::RelativeTimeFormatPrototype,
+            0,
+            &[("format", 2), ("formatToParts", 2)][..],
+        ),
     ] {
         let binding = key(&heap, &mut budget, Key::String(name));
         assert!(

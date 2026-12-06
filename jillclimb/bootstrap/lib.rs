@@ -73,6 +73,10 @@ const TAGS: &[(Intrinsic, &str)] = &[
     (Intrinsic::DisplayNamesPrototype, "Intl.DisplayNames"),
     (Intrinsic::DurationFormatPrototype, "Intl.DurationFormat"),
     (Intrinsic::ListFormatPrototype, "Intl.ListFormat"),
+    (
+        Intrinsic::RelativeTimeFormatPrototype,
+        "Intl.RelativeTimeFormat",
+    ),
     (Intrinsic::LocalePrototype, "Intl.Locale"),
     (Intrinsic::GeneratorFunctionPrototype, "GeneratorFunction"),
     (Intrinsic::GeneratorPrototype, "Generator"),
