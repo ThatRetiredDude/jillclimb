@@ -5,16 +5,22 @@
 
 use bytecode::{Declaration, Instruction, Register, Target};
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, compile};
+use jillclimb::{
+    CompileOptions, ErrorKind, ExecutionError, Policy, Program, Realm, Value, compile,
+};
 
-fn instructions(source: &str) -> Vec<Instruction> {
-    let program = run(compile(
+fn program(source: &str) -> Program<Vec<u8>> {
+    run(compile(
         &Local,
         source,
         CompileOptions::default(),
         &Policy::default(),
     ))
-    .unwrap_or_else(|error| panic!("{source}: {error}"));
+    .unwrap_or_else(|error| panic!("compiling {source:?} failed with {error}"))
+}
+
+fn instructions(source: &str) -> Vec<Instruction> {
+    let program = program(source);
     (0..program.layout().instructions)
         .map(|index| program.instruction(Target(index)).unwrap())
         .collect()
@@ -183,4 +189,37 @@ fn body_projection() {
             variables
         );
     }
+}
+
+/// A script replaces a configurable global with a nonconfigurable function.
+/// Earlier calls in the same script see the last declaration, even under a label.
+#[test]
+fn global_redefinition() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let first = program("globalThis.f = 4");
+    assert_eq!(run(realm.execute(&first)).unwrap(), Value::Number(4.0));
+    let second = program(
+        "let result = f(); function f() { return 1; }
+         function g() { return 3; } label: function f() { return g(); }
+         delete f ? 0 : result",
+    );
+    assert_eq!(run(realm.execute(&second)).unwrap(), Value::Number(3.0));
+}
+
+/// Failed global checks leave neither new lexicals nor function properties.
+/// An existing lexical conflict takes precedence over a restricted property.
+#[test]
+fn global_declaration_rollback() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let forbidden = program("function staged(){} let pending; function undefined(){}");
+    let Err(ExecutionError::Exception(error)) = run(realm.execute(&forbidden)) else {
+        panic!("expected a restricted property error");
+    };
+    assert_eq!(realm.error_kind(error).unwrap(), Some(ErrorKind::Type));
+    let retry = program("let staged = 8, pending = 3; staged + pending");
+    assert_eq!(run(realm.execute(&retry)).unwrap(), Value::Number(11.0));
+    let Err(ExecutionError::Exception(error)) = run(realm.execute(&forbidden)) else {
+        panic!("expected a lexical conflict");
+    };
+    assert_eq!(realm.error_kind(error).unwrap(), Some(ErrorKind::Syntax));
 }
