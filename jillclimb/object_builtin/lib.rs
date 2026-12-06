@@ -16,6 +16,19 @@ use policy::{Budget, Fault, Resource};
 use to_object::{Prototype, prototype, prototype_value, to_object};
 use value::{ObjectId, PropertyKey, Value};
 
+macro_rules! invoke {
+    ($action:ident, $handler:expr) => {{
+        let mut result = Err(Fault::InvalidState);
+        pin!(call::wrap(
+            pin!($handler),
+            |next| Resume(Action::$action(next)),
+            &mut result
+        ))
+        .await;
+        result
+    }};
+}
+
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 /// Opaque state retained by the calling guest frame.
@@ -102,38 +115,24 @@ where
 {
     match prepare(host, budget, heap, method, call)? {
         Operation::Construct => pin!(construct(host, budget, heap, call)).await,
-        Operation::Property => {
-            let step = pin!(object_property::begin(host, budget, heap, method, call)).await?;
-            Ok(step.map_resume(|next| Resume(Action::Property(next))))
-        }
+        Operation::Property => invoke!(
+            Property,
+            object_property::begin(host, budget, heap, method, call)
+        ),
         Operation::Done(outcome) => Ok(Complete(outcome)),
         Operation::Immediate(op) => {
             let outcome = pin!(immediate(host, budget, heap, op, method, call)).await?;
             Ok(Complete(outcome))
         }
         Operation::String => pin!(object_string(host, budget, heap, method, call.receiver)).await,
-        Operation::Enumerable(selection) => {
-            let step = pin!(own_properties::begin(
-                host,
-                budget,
-                heap,
-                call.arg(0),
-                selection
-            ))
-            .await?;
-            Ok(step.map_resume(|next| Resume(Action::Enumerable(next))))
-        }
-        Operation::Definitions(target) => {
-            let step = pin!(object_definitions::begin(
-                host,
-                budget,
-                heap,
-                target,
-                call.arg(1)
-            ))
-            .await?;
-            Ok(step.map_resume(|next| Resume(Action::Definitions(next))))
-        }
+        Operation::Enumerable(selection) => invoke!(
+            Enumerable,
+            own_properties::begin(host, budget, heap, call.arg(0), selection)
+        ),
+        Operation::Definitions(target) => invoke!(
+            Definitions,
+            object_definitions::begin(host, budget, heap, target, call.arg(1))
+        ),
     }
 }
 
@@ -313,19 +312,22 @@ where
 {
     let use_value = match state.0 {
         Action::Property(next) => {
-            let step = pin!(object_property::resume(
-                host, budget, heap, next, call, result
-            ))
-            .await?;
-            return Ok(step.map_resume(|next| Resume(Action::Property(next))));
+            return invoke!(
+                Property,
+                object_property::resume(host, budget, heap, next, call, result)
+            );
         }
         Action::Definitions(next) => {
-            let step = pin!(object_definitions::resume(host, budget, heap, next, result)).await?;
-            return Ok(step.map_resume(|next| Resume(Action::Definitions(next))));
+            return invoke!(
+                Definitions,
+                object_definitions::resume(host, budget, heap, next, result)
+            );
         }
         Action::Enumerable(next) => {
-            let step = pin!(own_properties::resume(host, budget, heap, next, result)).await?;
-            return Ok(step.map_resume(|next| Resume(Action::Enumerable(next))));
+            return invoke!(
+                Enumerable,
+                own_properties::resume(host, budget, heap, next, result)
+            );
         }
         Action::Value(kind) => kind,
     };
