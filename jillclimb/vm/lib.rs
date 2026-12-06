@@ -7,8 +7,8 @@ use core::error::Error;
 use core::fmt;
 use core::future::Future;
 
-use bytecode::{Constant, Goal, Instruction, Program, Register, Target};
-use operators::{binary, unary};
+use bytecode::{Condition, Constant, Goal, Instruction, Program, Register, Target};
+use operators::{binary, to_boolean, unary};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use value::Value;
 
@@ -102,7 +102,31 @@ impl<'h, H: Runtime> Realm<'h, H> {
         loop {
             memory.charge(host, Resource::Fuel, 1)?;
             let instruction = program.instruction(cursor).ok_or(Fault::InvalidState)?;
+            cursor.0 = cursor.0.checked_add(1).ok_or(Fault::Overflow)?;
             let (dst, value) = match instruction {
+                Instruction::Move { dst, src } => (dst, read(slots, src)?),
+                Instruction::Jump { target } => {
+                    cursor = target;
+                    continue;
+                }
+                Instruction::Branch { test, when, target } => {
+                    let value = read(slots, test)?;
+                    let nullish = matches!(value, Value::Undefined | Value::Null);
+                    let taken = match when {
+                        Condition::Truthy => to_boolean(value)?,
+                        Condition::Falsy => !to_boolean(value)?,
+                        Condition::Nullish => nullish,
+                        Condition::NotNullish => !nullish,
+                        _ => return Err(Fault::Unsupported.into()),
+                    };
+                    if taken {
+                        cursor = target;
+                    }
+                    continue;
+                }
+                Instruction::Throw { src } => {
+                    return Err(ExecutionError::Exception(read(slots, src)?));
+                }
                 Instruction::LoadConstant { dst, constant } => {
                     let value = match program.constant(constant).ok_or(Fault::InvalidState)? {
                         Constant::Undefined => Value::Undefined,
@@ -125,7 +149,6 @@ impl<'h, H: Runtime> Realm<'h, H> {
             };
             let index = usize::try_from(dst.0).map_err(|_| Fault::Overflow)?;
             *slots.get_mut(index).ok_or(Fault::InvalidState)? = value;
-            cursor.0 = cursor.0.checked_add(1).ok_or(Fault::Overflow)?;
         }
     }
 }

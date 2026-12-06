@@ -14,7 +14,8 @@ pub fn unary<E>(op: UnaryOp, value: Value) -> Result<Value, Fault<E>> {
         UnaryOp::Plus => Ok(number(to_number(value)?)),
         UnaryOp::Minus => Ok(number(-to_number(value)?)),
         UnaryOp::BitNot => Ok(number(f64::from(!to_int32(to_number(value)?)))),
-        _ => Err(Fault::Unsupported),
+        UnaryOp::Typeof => Err(Fault::Unsupported),
+        _ => Err(Fault::InvalidState),
     }
 }
 
@@ -27,7 +28,24 @@ pub fn binary<E>(op: BinaryOp, left: Value, right: Value) -> Result<Value, Fault
         BinaryOp::Multiply => left * right,
         BinaryOp::Divide => left / right,
         BinaryOp::Remainder => left % right,
-        _ => return Err(Fault::Unsupported),
+        BinaryOp::StrictEqual
+        | BinaryOp::StrictNotEqual
+        | BinaryOp::Equal
+        | BinaryOp::NotEqual
+        | BinaryOp::Less
+        | BinaryOp::LessEqual
+        | BinaryOp::Greater
+        | BinaryOp::GreaterEqual
+        | BinaryOp::BitAnd
+        | BinaryOp::BitOr
+        | BinaryOp::BitXor
+        | BinaryOp::LeftShift
+        | BinaryOp::RightShift
+        | BinaryOp::UnsignedRightShift
+        | BinaryOp::Exponentiate
+        | BinaryOp::In
+        | BinaryOp::InstanceOf => return Err(Fault::Unsupported),
+        _ => return Err(Fault::InvalidState),
     };
     Ok(number(result))
 }
