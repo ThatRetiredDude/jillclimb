@@ -9,34 +9,40 @@ use std::task::{Context, Poll, Waker};
 use jillclimb::Host;
 
 /// Share fallible, exclusively owned storage between test hosts. Each host
-/// provides its own capabilities and cancellation policy.
+/// provides its own capabilities and cancellation policy. The optional
+/// `Host => storage` form calls a supplied macro with the associated buffer
+/// name, request name and element type for every storage purpose.
 #[macro_export]
 macro_rules! implement_storage {
     ($host:ty) => {
+        $crate::implement_storage!($host => $crate::implement_storage);
+    };
+
+    ($host:ty => $storage:path) => {
         impl jillclimb::PatternHost for $host {
-            $crate::implement_storage!(PatternBuffer, regexp_pattern, jillclimb::PatternSlot);
+            $storage!(PatternBuffer, regexp_pattern, jillclimb::PatternSlot);
         }
 
         impl jillclimb::MatchHost for $host {
-            $crate::implement_storage!(MatchBuffer, regexp_match, jillclimb::MatchFrame);
+            $storage!(MatchBuffer, regexp_match, jillclimb::MatchFrame);
         }
 
         impl jillclimb::ParseHost for $host {
-            $crate::implement_storage!(ParseNodes, parse_nodes, jillclimb::Node);
-            $crate::implement_storage!(ParseFrames, parse_frames, jillclimb::ParseFrame);
+            $storage!(ParseNodes, parse_nodes, jillclimb::Node);
+            $storage!(ParseFrames, parse_frames, jillclimb::ParseFrame);
         }
 
         impl jillclimb::LowerHost for $host {
-            $crate::implement_storage!(LowerFrames, lower_frames, jillclimb::LowerFrame);
+            $storage!(LowerFrames, lower_frames, jillclimb::LowerFrame);
         }
 
         impl jillclimb::DynamicHost for $host {
-            $crate::implement_storage!(SourceBuffer, source_buffer, u8);
+            $storage!(SourceBuffer, source_buffer, u8);
         }
 
         impl jillclimb::CodeHost for $host {
-            $crate::implement_storage!(BytecodeBuffer, bytecode_buffer, u8);
-            $crate::implement_storage!(
+            $storage!(BytecodeBuffer, bytecode_buffer, u8);
+            $storage!(
                 VerificationSlots,
                 verification_slots,
                 jillclimb::VerificationSlot
@@ -44,13 +50,13 @@ macro_rules! implement_storage {
         }
 
         impl jillclimb::HeapHost for $host {
-            $crate::implement_storage!(HeapSlots, heap_slots, jillclimb::HeapSlot);
-            $crate::implement_storage!(StringUnits, string_units, u16);
+            $storage!(HeapSlots, heap_slots, jillclimb::HeapSlot);
+            $storage!(StringUnits, string_units, u16);
         }
 
         impl jillclimb::BufferHost for $host {
-            $crate::implement_storage!(BufferBytes, buffer_bytes, u8);
-            $crate::implement_storage!(
+            $storage!(BufferBytes, buffer_bytes, u8);
+            $storage!(
                 BufferSlots,
                 buffer_slots,
                 jillclimb::BufferSlot<Self::BufferBytes>
@@ -58,11 +64,11 @@ macro_rules! implement_storage {
         }
 
         impl jillclimb::BigIntHost for $host {
-            $crate::implement_storage!(BigIntBuffer, bigint_buffer, u32);
+            $storage!(BigIntBuffer, bigint_buffer, u32);
         }
 
         impl jillclimb::CollectionHost for $host {
-            $crate::implement_storage!(
+            $storage!(
                 CollectionBuffer,
                 collection_buffer,
                 jillclimb::CollectionSlot
@@ -70,7 +76,7 @@ macro_rules! implement_storage {
         }
 
         impl jillclimb::EnvironmentHost for $host {
-            $crate::implement_storage!(
+            $storage!(
                 EnvironmentBuffer,
                 environment_buffer,
                 jillclimb::EnvironmentSlot
@@ -78,7 +84,7 @@ macro_rules! implement_storage {
         }
 
         impl jillclimb::ProgramHost for $host {
-            $crate::implement_storage!(
+            $storage!(
                 ProgramBuffer,
                 program_buffer,
                 jillclimb::ProgramSlot<Self::BytecodeBuffer>
@@ -86,23 +92,23 @@ macro_rules! implement_storage {
         }
 
         impl jillclimb::JobHost for $host {
-            $crate::implement_storage!(JobBuffer, job_buffer, jillclimb::JobSlot);
+            $storage!(JobBuffer, job_buffer, jillclimb::JobSlot);
         }
 
         impl jillclimb::JsonHost for $host {
-            $crate::implement_storage!(JsonBuffer, json_buffer, jillclimb::JsonRecord);
+            $storage!(JsonBuffer, json_buffer, jillclimb::JsonRecord);
         }
 
         impl<C> jillclimb::FrameHost<C> for $host
         where
             C: Copy,
         {
-            $crate::implement_storage!(Frames, frames, jillclimb::Frame<C>);
-            $crate::implement_storage!(Registers, registers, jillclimb::Value);
+            $storage!(Frames, frames, jillclimb::Frame<C>);
+            $storage!(Registers, registers, jillclimb::Value);
         }
 
         impl<C: Copy> jillclimb::SuspensionHost<C> for $host {
-            $crate::implement_storage!(
+            $storage!(
                 Suspensions,
                 suspensions,
                 jillclimb::SuspensionSlot<C, Self::Registers>

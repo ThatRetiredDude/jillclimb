@@ -8,14 +8,11 @@ use std::rc::Rc;
 
 use host::{Local, run};
 use jillclimb::{
-    CodeHost, CompileError, CompileOptions, EnvironmentHost, EnvironmentSlot, ExecutionError,
-    Fault, Frame, FrameHost, HeapHost, HeapSlot, Host, JsonHost, JsonRecord, LowerFrame, LowerHost,
-    Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Policy, Realm, Runtime, Value, compile,
-    parse,
+    CompileError, CompileOptions, ExecutionError, Fault, Host, Policy, Realm, compile, parse,
 };
 
 macro_rules! storage {
-    ($name:ident, $entry:ty, $method:ident) => {
+    ($name:ident, $method:ident, $entry:ty) => {
         type $name = Scratch<$entry>;
         async fn $method(&self, count: usize) -> Result<Self::$name, Self::Error> {
             let cancel = (self.target == stringify!($method)).then(|| Rc::clone(&self.cancelled));
@@ -48,97 +45,9 @@ impl Host for Trigger {
     }
 }
 
-impl ParseHost for Trigger {
-    storage!(ParseNodes, Node, parse_nodes);
-    storage!(ParseFrames, ParseFrame, parse_frames);
-}
-
-impl PatternHost for Trigger {
-    storage!(PatternBuffer, PatternSlot, regexp_pattern);
-}
-
-impl jillclimb::MatchHost for Trigger {
-    storage!(MatchBuffer, jillclimb::MatchFrame, regexp_match);
-}
-
-impl LowerHost for Trigger {
-    storage!(LowerFrames, LowerFrame, lower_frames);
-}
-
-impl jillclimb::DynamicHost for Trigger {
-    storage!(SourceBuffer, u8, source_buffer);
-}
-
-impl CodeHost for Trigger {
-    storage!(BytecodeBuffer, u8, bytecode_buffer);
-    storage!(
-        VerificationSlots,
-        jillclimb::VerificationSlot,
-        verification_slots
-    );
-}
-
-impl HeapHost for Trigger {
-    storage!(HeapSlots, HeapSlot, heap_slots);
-    storage!(StringUnits, u16, string_units);
-}
-
-impl jillclimb::BufferHost for Trigger {
-    storage!(BufferBytes, u8, buffer_bytes);
-    storage!(
-        BufferSlots,
-        jillclimb::BufferSlot<Self::BufferBytes>,
-        buffer_slots
-    );
-}
-
-impl jillclimb::BigIntHost for Trigger {
-    storage!(BigIntBuffer, u32, bigint_buffer);
-}
-
-impl jillclimb::CollectionHost for Trigger {
-    storage!(
-        CollectionBuffer,
-        jillclimb::CollectionSlot,
-        collection_buffer
-    );
-}
-
-impl EnvironmentHost for Trigger {
-    storage!(EnvironmentBuffer, EnvironmentSlot, environment_buffer);
-}
-
-impl JsonHost for Trigger {
-    storage!(JsonBuffer, JsonRecord, json_buffer);
-}
-
-impl jillclimb::JobHost for Trigger {
-    storage!(JobBuffer, jillclimb::JobSlot, job_buffer);
-}
-impl jillclimb::ProgramHost for Trigger {
-    storage!(
-        ProgramBuffer,
-        jillclimb::ProgramSlot<Self::BytecodeBuffer>,
-        program_buffer
-    );
-}
-impl<C> FrameHost<C> for Trigger
-where
-    C: Copy,
-{
-    storage!(Registers, Value, registers);
-    storage!(Frames, Frame<C>, frames);
-}
-
 impl jillclimb::ExtensionHost for Trigger {}
 
-impl<C: Copy> jillclimb::SuspensionHost<C> for Trigger {
-    storage!(Suspensions, jillclimb::SuspensionSlot<C, Self::Registers>, suspensions);
-}
-
-impl Runtime for Trigger {
-    type Lock<T> = Cell<Option<T>>;
-}
+host::implement_storage!(Trigger => storage);
 
 struct Scratch<T> {
     slots: Vec<T>,
