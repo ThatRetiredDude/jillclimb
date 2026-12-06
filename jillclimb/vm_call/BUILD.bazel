@@ -19,6 +19,7 @@ interpreter_library(
         "//jillclimb/copy_properties",
         "//jillclimb/cursor",
         "//jillclimb/derived",
+        "//jillclimb/enumerate",
         "//jillclimb/environment",
         "//jillclimb/extension",
         "//jillclimb/frames",

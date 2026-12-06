@@ -652,6 +652,7 @@ pub enum HeapAction<'a> {
     Function(FunctionAction),
     Heritage(Register, ObjectId),
     Copy(Value, Value, &'a [Value]),
+    ForInNext(Register, Value),
     Iteration(Register, Operation),
     List(Register, Option<(ArgumentList, Value)>),
     Symbol(Register, WellKnownSymbol),
@@ -767,6 +768,9 @@ impl HeapAction<'_> {
             }
             Self::Copy(target, source, excluded) => {
                 return pin!(copy(host, budget, heap, target, source, excluded)).await;
+            }
+            Self::ForInNext(dst, cursor) => {
+                return pin!(for_in_next(host, budget, heap, cursor, dst)).await;
             }
             Self::Iteration(dst, operation) => {
                 let value = pin!(operation.run(host, budget, heap, integers)).await?;
@@ -948,9 +952,26 @@ fn enumeration<E>(
     let operation = if start {
         HeapAction::Iteration(cursor, Operation::ForInStart(read(slots, value)?))
     } else {
-        HeapAction::Iteration(value, Operation::ForInNext(read(slots, cursor)?))
+        HeapAction::ForInNext(value, read(slots, cursor)?)
     };
     Ok(Action::Heap(operation))
+}
+
+async fn for_in_next<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    cursor: Value,
+    dst: Register,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let step = pin!(enumerate::begin(host, budget, heap, cursor)).await?;
+    Ok(Step::operation(
+        Some(dst),
+        step.map_resume(Resume::enumerate),
+    ))
 }
 
 async fn copy<H>(

@@ -188,10 +188,18 @@ pub enum Resume {
     Dynamic(vm_dynamic::Resume),
 }
 
+impl Resume {
+    /// Process another internal method on the same instruction frame.
+    pub const fn enumerate(state: enumerate::Resume) -> Self {
+        Self::Method(Method::Enumerate(state))
+    }
+}
+
 /// Handlers that resume within a native call instead of forwarding control
 /// to another activation. Polling them separately bounds dispatch stack use.
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
+    Enumerate(enumerate::Resume),
     Temporal(temporal_builtin::Resume),
     Buffer(view_vm::Resume),
     ArrayAsync(array_from_async::Resume),
@@ -1161,6 +1169,11 @@ where
         };
         let mut output = Err(Fault::InvalidState);
         match method {
+            Method::Enumerate(next) => invoke!(
+                output,
+                Method::Enumerate,
+                enumerate::resume(host, view.budget, self.heap, next, result)
+            ),
             Method::Buffer(next) => invoke!(
                 output,
                 Method::Buffer,

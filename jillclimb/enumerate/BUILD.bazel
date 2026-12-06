@@ -35,3 +35,12 @@ host_test(
         "//jillclimb/value",
     ],
 )
+
+host_test(
+    name = "embedding_test",
+    src = "embedding_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

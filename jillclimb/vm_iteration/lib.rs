@@ -13,7 +13,6 @@ use value::{ObjectId, Value};
 /// main heap instruction dispatcher's native poll frame.
 pub enum Operation {
     ForInStart(Value),
-    ForInNext(Value),
     AsyncFromSync(ObjectId, Value),
     DisposeResult(Result<(), Value>),
     SuppressedError(Value, Value),
@@ -33,9 +32,6 @@ impl Operation {
         let object = match self {
             Self::ForInStart(value) => {
                 return pin!(enumerate::start(host, budget, heap, value)).await;
-            }
-            Self::ForInNext(cursor) => {
-                return pin!(enumerate::next(host, budget, heap, cursor)).await;
             }
             Self::AsyncFromSync(iterator, next) => {
                 pin!(async_iterator::wrap(host, budget, heap, iterator, next)).await?
