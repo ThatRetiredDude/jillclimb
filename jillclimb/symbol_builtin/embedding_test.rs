@@ -70,6 +70,36 @@ fn primitive_operations() {
         .unwrap();
 }
 
+/// A primitive `BigInt` keeps every digit despite guest edits to its prototype.
+/// Registry lookup must see symbols installed during key conversion.
+#[test]
+fn bigint_descriptions_and_registry_reentry() {
+    let policy = Policy::default();
+    let template = run(Pristine::new(&Local, &policy)).unwrap();
+    for strict in [false, true] {
+        let options = CompileOptions {
+            strict,
+            ..CompileOptions::default()
+        };
+        let source = "
+            let n=-9007199254740993n;
+            let key='-9007199254740993';
+            let nested;
+            let count=0;
+            BigInt.prototype.toString=function(){throw 7};
+            let symbol=Symbol.for({toString(){
+                count+=1;
+                nested=Symbol.for(key);
+                return n
+            }});
+            symbol===nested && count===1 && Symbol.keyFor(symbol)===key
+                && Symbol(n).description===key && Symbol.for(0n)===Symbol.for('0')";
+        let realm = Realm::from_template(&Local, &policy, &template);
+        let program = run(compile(&Local, source, options, &policy)).unwrap();
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Invalid inputs report intrinsic guest exceptions, and the realm remains
 /// usable after each throw.
 #[test]
