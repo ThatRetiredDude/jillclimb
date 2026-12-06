@@ -9,6 +9,7 @@ interpreter_library(
         "//jillclimb/duration",
         "//jillclimb/temporal",
         "//jillclimb/temporal_math",
+        "//jillclimb/temporal_span",
     ],
 )
 

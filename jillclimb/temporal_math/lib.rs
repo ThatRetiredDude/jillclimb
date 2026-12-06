@@ -139,7 +139,8 @@ impl Rounding {
             .checked_add(round(quantity, self.step()?, self.mode)?)
     }
 
-    fn step(self) -> Option<i128> {
+    /// Fixed size in nanoseconds after operation-specific option validation.
+    pub fn step(self) -> Option<i128> {
         i128::from(self.unit.nanoseconds()?).checked_mul(i128::from(self.increment))
     }
 

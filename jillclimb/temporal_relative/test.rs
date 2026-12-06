@@ -11,7 +11,7 @@ use temporal::{
     Zone,
 };
 use temporal_math::{Rounding, RoundingMode};
-use temporal_relative::{add, compare, round};
+use temporal_relative::{add, compare, difference, round, round_duration, total};
 
 const ISO: Calendar = Calendar::Iso;
 const CONSTRAIN: Overflow = Overflow::Constrain;
@@ -170,4 +170,160 @@ fn comparison_limits() {
         round(min, rounding(Unit::Second, RoundingMode::Trunc)),
         None
     );
+}
+
+/// A zero smaller calendar field must not discard completed years.
+#[test]
+fn calendar_window() {
+    let start = Slots::PlainDate(date(2023, 1, 1), ISO);
+    let end = Slots::PlainDate(date(2024, 1, 3), ISO);
+    let r = rounding(Unit::Month, RoundingMode::HalfExpand);
+    let year = Duration::join([1., 0., 0.], [0.; 7]).unwrap();
+    assert_eq!(difference(start, end, Unit::Year, r), Some(year));
+    assert_eq!(difference(end, start, Unit::Year, r), Some(year.negated()));
+    // The whole month from Jan 31 to Feb 28 compares an unconstrained day;
+    // the *rounding* window uses the constrained day and shifts one month.
+    let start = Slots::PlainDateTime(at(date(2023, 1, 31), 0, 0), ISO);
+    let end = Slots::PlainDateTime(at(date(2023, 2, 28), 1, 0), ISO);
+    let exact = rounding(Unit::Nanosecond, RoundingMode::Trunc);
+    assert_eq!(
+        difference(start, end, Unit::Month, exact),
+        Some(span(0, 28, 1))
+    );
+    assert_eq!(difference(start, end, Unit::Month, r), Some(span(1, 0, 0)));
+    let from = Some(Slots::PlainDate(date(2023, 1, 31), ISO));
+    assert_eq!(total(span(1, 0, 1), Unit::Month, from), Some(745. / 744.));
+}
+
+/// Carries cross actual month or year boundaries. A week remains a
+/// week and has its own rounding parity.
+#[test]
+fn calendar_carries() {
+    let start = Slots::PlainDateTime(at(date(2023, 1, 1), 0, 0), ISO);
+    let end = Slots::PlainDateTime(at(date(2023, 12, 31), 23, 50), ISO);
+    let r = rounding(Unit::Hour, RoundingMode::Ceil);
+    let year = Duration::join([1., 0., 0.], [0.; 7]).unwrap();
+    assert_eq!(difference(start, end, Unit::Year, r), Some(year));
+    assert_eq!(difference(start, end, Unit::Month, r), Some(span(12, 0, 0)));
+    let r = rounding(Unit::Week, RoundingMode::HalfEven);
+    let end = Slots::PlainDateTime(at(date(2023, 1, 11), 12, 0), ISO);
+    let weeks = Duration::join([0., 0., 2.], [0.; 7]).unwrap();
+    assert_eq!(difference(start, end, Unit::Month, r), Some(weeks));
+    let from = Some(Slots::PlainDate(date(2024, 1, 1), ISO));
+    assert_eq!(total(span(1, 0, 0), Unit::Year, from), Some(31. / 366.));
+    assert_eq!(total(span(0, -3, 0), Unit::Month, from), Some(-3. / 31.));
+}
+
+/// A long zoned day may leave 24 hours after whole days are removed.
+#[test]
+fn long_day() {
+    let ny = Zone::parse(&b"America/New_York".map(u16::from)).unwrap();
+    let a = zoned(ny, at(date(2024, 11, 1), 23, 30));
+    let b = zoned(ny, at(date(2024, 11, 3), 23, 0));
+    let exact = rounding(Unit::Nanosecond, RoundingMode::Trunc);
+    let diff = difference(a, b, Unit::Day, exact).unwrap();
+    assert_eq!(diff.fields(), [0., 0., 0., 1., 24., 30., 0., 0., 0., 0.]);
+    assert_eq!(add(a, diff, CONSTRAIN), Some(b));
+    assert_eq!(total(diff, Unit::Day, Some(a)), Some(1.98));
+    assert_eq!(total(diff, Unit::Hour, Some(a)), Some(48.5));
+    assert_eq!(
+        difference(
+            a,
+            b,
+            Unit::Day,
+            rounding(Unit::Hour, RoundingMode::HalfExpand)
+        ),
+        Some(span(0, 2, 0))
+    );
+    let local = at(date(2024, 11, 3), 1, 30);
+    let later = ny
+        .resolve(local, Disambiguation::Later, Offset::Wall)
+        .unwrap();
+    let from = Some(Slots::ZonedDateTime(later, ny, ISO));
+    assert_eq!(total(span(0, 0, 12), Unit::Day, from), Some(0.5));
+    assert_eq!(
+        round_duration(
+            span(0, 0, 12),
+            Unit::Day,
+            rounding(Unit::Day, RoundingMode::HalfEven),
+            from
+        ),
+        Some(span(0, 0, 0))
+    );
+}
+
+/// Rounding past a partial-hour clock change rounds the remainder again.
+#[test]
+fn half_hour_change() {
+    let zone = Zone::parse(&b"Australia/Lord_Howe".map(u16::from)).unwrap();
+    let a = zoned(zone, at(date(2024, 10, 6), 0, 0));
+    let b = zoned(zone, at(date(2024, 10, 6), 23, 59));
+    let r = rounding(Unit::Hour, RoundingMode::Ceil);
+    assert_eq!(difference(a, b, Unit::Day, r), Some(span(0, 1, 1)));
+    assert_eq!(difference(a, b, Unit::Hour, r), Some(span(0, 0, 24)));
+}
+
+/// Mismatched calendars always fail. Mismatched zones permit differences
+/// only in time units. Equal endpoints do not bypass option validation.
+#[test]
+fn difference_options() {
+    let instant = Instant::new(123).unwrap();
+    let utc = Slots::ZonedDateTime(instant, Zone::UTC, ISO);
+    let offset = Slots::ZonedDateTime(instant, Zone::offset(0).unwrap(), ISO);
+    let gregory = Slots::ZonedDateTime(instant, Zone::UTC, Calendar::Gregory);
+    let r = rounding(Unit::Nanosecond, RoundingMode::Trunc);
+    let zero = span(0, 0, 0);
+    assert_eq!(difference(utc, offset, Unit::Day, r), None);
+    assert_eq!(difference(utc, offset, Unit::Hour, r), Some(zero));
+    assert_eq!(difference(utc, gregory, Unit::Hour, r), None);
+    for increment in [0, 7, 1000, u32::MAX] {
+        assert_eq!(
+            difference(utc, utc, Unit::Day, Rounding { increment, ..r }),
+            None
+        );
+    }
+    let ym = Slots::PlainYearMonth(date(2024, 3, 17), ISO);
+    let other = Slots::PlainYearMonth(date(2025, 4, 30), ISO);
+    assert_eq!(difference(ym, ym, Unit::Year, r), None);
+    let month = rounding(Unit::Month, RoundingMode::Trunc);
+    assert_eq!(
+        difference(ym, other, Unit::Month, month),
+        Some(span(13, 0, 0))
+    );
+    assert_eq!(
+        round_duration(
+            zero,
+            Unit::Year,
+            Rounding {
+                increment: 2,
+                ..month
+            },
+            Some(utc)
+        ),
+        None
+    );
+    assert_eq!(total(zero, Unit::Year, None), None);
+}
+
+/// The minimum date exists but its midnight is outside the date-time range.
+/// Equal plain endpoints return zero before imposing date-time limits.
+#[test]
+fn relative_limits() {
+    let min = Slots::PlainDate(Date::from_epoch_days(-100_000_001), ISO);
+    let zero = span(0, 0, 0);
+    let hour = span(0, 0, 1);
+    assert_eq!(total(zero, Unit::Year, Some(min)), Some(0.));
+    assert_eq!(total(hour, Unit::Hour, Some(min)), None);
+    let r = rounding(Unit::Day, RoundingMode::Trunc);
+    let next = Slots::PlainDate(Date::from_epoch_days(-100_000_000), ISO);
+    assert_eq!(difference(min, next, Unit::Day, r), Some(span(0, 1, 0)));
+    let end = Slots::PlainDate(Date::from_epoch_days(100_000_000), ISO);
+    assert_eq!(total(span(0, 1, 0), Unit::Hour, Some(end)), None);
+    assert_eq!(total(hour, Unit::Hour, Some(end)), Some(1.));
+    let huge = Rounding {
+        unit: Unit::Year,
+        increment: 1_000_000_000,
+        ..r
+    };
+    assert_eq!(difference(next, end, Unit::Year, huge), None);
 }

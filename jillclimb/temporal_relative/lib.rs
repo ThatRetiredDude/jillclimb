@@ -9,9 +9,10 @@ use calendar_math::DateDuration;
 use duration::{Duration, Unit};
 use temporal::{
     Calendar, Date, DateTime, Disambiguation, Instant, NS_PER_DAY, Offset, OffsetMatch, Overflow,
-    Slots, Temporal, Zone,
+    Slots, Temporal, Time, Zone,
 };
 use temporal_math::{Rounding, add_instant, add_time};
+use temporal_span::Span;
 
 /// Add a duration to a receiver. Subtraction uses its negated duration.
 pub fn add(start: Slots, duration: Duration, overflow: Overflow) -> Option<Slots> {
@@ -85,6 +86,109 @@ pub fn compare(first: Duration, second: Duration, relative: Option<Slots>) -> Op
         return None;
     };
     Some(elapsed(first, date, cal)?.cmp(&elapsed(second, date, cal)?))
+}
+
+/// Compute until after options have been resolved. Since negates the
+/// rounding mode before this call and the returned duration afterwards.
+pub fn difference(start: Slots, end: Slots, largest: Unit, rounding: Rounding) -> Option<Duration> {
+    if start.calendar() != end.calendar() || !rounding.is_valid_difference(largest) {
+        return None;
+    }
+    let (span, precision) = match (start, end) {
+        (Slots::PlainTime(a), Slots::PlainTime(b)) => {
+            let elapsed = i128::from(b.nanoseconds().checked_sub(a.nanoseconds())?);
+            return rounding.difference(elapsed, largest);
+        }
+        (Slots::Instant(a), Slots::Instant(b)) => {
+            return rounding.difference(b.nanoseconds().checked_sub(a.nanoseconds())?, largest);
+        }
+        (Slots::PlainDate(a, cal), Slots::PlainDate(b, _)) if rounding.unit <= Unit::Day => {
+            (Span::plain(midnight(a), midnight(b), cal), Unit::Day)
+        }
+        (Slots::PlainYearMonth(a, cal), Slots::PlainYearMonth(b, _))
+            if rounding.unit <= Unit::Month =>
+        {
+            if a == b {
+                return Duration::new([0.; 10]);
+            }
+            let a = first_day(cal, a)?;
+            let b = first_day(cal, b)?;
+            (Span::plain(midnight(a), midnight(b), cal), Unit::Month)
+        }
+        (Slots::PlainDateTime(a, cal), Slots::PlainDateTime(b, _)) => {
+            (Span::plain(a, b, cal), Unit::Nanosecond)
+        }
+        (Slots::ZonedDateTime(a, zone, cal), Slots::ZonedDateTime(b, other, _)) => {
+            if largest > Unit::Day {
+                return rounding.difference(b.nanoseconds().checked_sub(a.nanoseconds())?, largest);
+            }
+            if !zone.equivalent(other) {
+                return None;
+            }
+            if a == b {
+                return Duration::new([0.; 10]);
+            }
+            (Span::zoned(a, b, zone, cal)?, Unit::Nanosecond)
+        }
+        _ => return None,
+    };
+    span.difference(largest, rounding, precision)
+}
+
+pub fn round_duration(
+    duration: Duration,
+    largest: Unit,
+    rounding: Rounding,
+    relative: Option<Slots>,
+) -> Option<Duration> {
+    if !rounding.is_valid_difference(largest)
+        || (rounding.unit <= Unit::Day && rounding.increment > 1 && largest != rounding.unit)
+    {
+        return None;
+    }
+    let Some(start) = relative else {
+        return rounding.duration(duration, largest);
+    };
+    relative_span(start, duration)?.difference(largest, rounding, Unit::Nanosecond)
+}
+
+pub fn total(duration: Duration, unit: Unit, relative: Option<Slots>) -> Option<f64> {
+    match relative {
+        Some(start) => relative_span(start, duration)?.total(unit),
+        None => temporal_math::total(duration, unit),
+    }
+}
+
+fn relative_span(start: Slots, duration: Duration) -> Option<Span> {
+    match start {
+        Slots::PlainDate(date, cal) => {
+            let from = midnight(date);
+            let to = add_plain(from, cal, duration, Overflow::Constrain)?;
+            // Both plain algorithms handle equal endpoints before checking
+            // their ranges. Midnight on the first legal date is out of range.
+            if from != to {
+                Temporal::new(Slots::PlainDateTime(from, cal))?;
+                Temporal::new(Slots::PlainDateTime(to, cal))?;
+            }
+            Some(Span::plain(from, to, cal))
+        }
+        Slots::ZonedDateTime(t, zone, cal) => {
+            let end = add_zoned(t, zone, cal, duration, Overflow::Constrain)?;
+            Span::zoned(t, end, zone, cal)
+        }
+        Slots::Instant(_)
+        | Slots::PlainTime(_)
+        | Slots::PlainDateTime(..)
+        | Slots::PlainYearMonth(..)
+        | Slots::PlainMonthDay(..) => None,
+    }
+}
+
+const fn midnight(date: Date) -> DateTime {
+    DateTime {
+        date,
+        time: Time::MIDNIGHT,
+    }
 }
 
 fn first_day(cal: Calendar, date: Date) -> Option<Date> {
