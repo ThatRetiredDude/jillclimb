@@ -377,3 +377,46 @@ fn all_storage_failures() {
         }
     }
 }
+
+/// An explicitly requested host Script starts in global code. Its lexical
+/// and var declarations remain visible to subsequent scripts in the realm.
+#[test]
+fn host_script_goal() {
+    let host = Storage::default();
+    let source = "'use strict'; let lexical=30; var result=12;";
+    let units = source.encode_utf16().collect::<Vec<_>>();
+    let script = Source::Script(&units);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let compiled = ready(script.compile(&host, &mut budget)).unwrap().unwrap();
+        assert_eq!(compiled.entry, Entry::Script);
+        assert_eq!(compiled.code.options(), CompileOptions::default());
+        let realm = Realm::new(&host::Local, &policy);
+        ready(realm.execute(&compiled.code)).unwrap();
+        let check = ready(jillclimb::compile(
+            &host::Local,
+            "lexical+result===42 && !delete result",
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        assert_eq!(ready(realm.execute(&check)).unwrap(), Value::Boolean(true));
+        drop(compiled);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::SourceBytes), source.len());
+        let requests = host.requests.get();
+        host.denied.set(true);
+        assert!(matches!(
+            ready(script.compile(&host, &mut budget)),
+            Err(Fault::MissingCapability(Capability::StringCompilation))
+        ));
+        assert_eq!(host.requests.get(), requests);
+        host.denied.set(false);
+        let invalid = "new.target".encode_utf16().collect::<Vec<_>>();
+        assert!(matches!(
+            ready(Source::Script(&invalid).compile(&host, &mut budget)),
+            Ok(Err(ErrorKind::Syntax))
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}

@@ -17,14 +17,14 @@ use lexical::Bindings;
 use policy::{Budget, Fault, Resource};
 use programs::{CodeId, Pending, PendingId, ProgramHost, Programs};
 use to_object::{Prototype, prototype, prototype_value};
-use value::{ObjectId, Value};
+use value::{ObjectId, StringId, Value};
 
 pub use dynamic::{Constructor, DynamicHost, check};
 
 /// An already evaluated argument and the caller context allowed to enter
 /// the script. Indirect eval never inherits lexical or strict mode state.
 pub struct Eval {
-    argument: Value,
+    argument: Argument,
     destination: Option<Register>,
     lexical: EnvironmentId,
     variables: EnvironmentId,
@@ -39,7 +39,7 @@ impl Eval {
         strict: bool,
     ) -> Self {
         Self {
-            argument,
+            argument: Argument::Eval(argument),
             destination,
             lexical: caller.current,
             variables: caller.variable_scope,
@@ -49,11 +49,20 @@ impl Eval {
 
     pub const fn indirect(argument: Value, destination: Option<Register>) -> Self {
         Self {
-            argument,
+            argument: Argument::Eval(argument),
             destination,
             lexical: EnvironmentId::GLOBAL,
             variables: EnvironmentId::GLOBAL,
             strict: false,
+        }
+    }
+
+    /// Only an explicit host response requests a global Script. Its
+    /// declarations belong to the realm and follow Script semantics.
+    pub const fn script(source: StringId, destination: Option<Register>) -> Self {
+        Self {
+            argument: Argument::Script(source),
+            ..Self::indirect(Value::Undefined, destination)
         }
     }
 
@@ -71,15 +80,20 @@ impl Eval {
         H: DynamicHost + HeapHost + EnvironmentHost + ProgramHost,
     {
         budget.check(host)?;
-        let Value::String(id) = self.argument else {
-            return Ok(Outcome::Value(self.destination, self.argument));
-        };
-        check(host, budget)?;
-        let scope = self.scope(host, budget, heap, env, programs)?;
-        let source = Source::Eval {
-            units: heap.string(id)?,
-            strict: self.strict,
-            scope,
+        let source = match self.argument {
+            Argument::Script(id) => {
+                check(host, budget)?;
+                Source::Script(heap.string(id)?)
+            }
+            Argument::Eval(Value::String(id)) => {
+                check(host, budget)?;
+                Source::Eval {
+                    units: heap.string(id)?,
+                    strict: self.strict,
+                    scope: self.scope(host, budget, heap, env, programs)?,
+                }
+            }
+            Argument::Eval(value) => return Ok(Outcome::Value(self.destination, value)),
         };
         let Compiled {
             code,
@@ -89,10 +103,20 @@ impl Eval {
             Ok(compiled) => compiled,
             Err(error) => return Ok(Outcome::Error(error)),
         };
-        if entry != Entry::Eval {
+        let registers = usize::try_from(code.layout().registers).map_err(|_| Fault::Overflow)?;
+        if entry == Entry::Script && matches!(self.argument, Argument::Script(_)) {
+            let id = pin!(programs.adopt(host, code, memory)).await?;
+            check(host, budget)?;
+            let cursor = Cursor {
+                code: Some(id),
+                destination: self.destination,
+                ..Cursor::script()
+            };
+            return Ok(Outcome::Enter(cursor, registers));
+        }
+        if entry != Entry::Eval || !matches!(self.argument, Argument::Eval(_)) {
             return Err(Fault::InvalidState);
         }
-        let registers = usize::try_from(code.layout().registers).map_err(|_| Fault::Overflow)?;
         pin!(env.reserve(host, &mut memory, 1)).await?;
         let base = env.nest_checked(host, &mut memory, self.lexical)?;
         let variables = if code.options().strict {
@@ -170,6 +194,11 @@ impl Eval {
             Ok(EvalScope::Function)
         }
     }
+}
+
+enum Argument {
+    Eval(Value),
+    Script(StringId),
 }
 
 pub enum Outcome {

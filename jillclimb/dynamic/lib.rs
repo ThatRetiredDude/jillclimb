@@ -27,10 +27,11 @@ pub trait DynamicHost: ParseHost + LowerHost {
     ) -> impl Future<Output = Result<Self::SourceBuffer, Self::Error>>;
 }
 
-/// An eval source or the arguments of `CreateDynamicFunction`. The last
+/// A host-requested Script, eval or `CreateDynamicFunction`. The last
 /// constructor argument is the body. No arguments means an empty body.
 #[derive(Clone, Copy)]
 pub enum Source<'a> {
+    Script(&'a [u16]),
     Eval {
         units: &'a [u16],
         strict: bool,
@@ -71,7 +72,7 @@ impl Source<'_> {
         let source = core::str::from_utf8(bytes).map_err(|_| Fault::InvalidState)?;
         let (strict, scope) = match self {
             Self::Eval { strict, scope, .. } => (strict, scope),
-            Self::Function { .. } => (false, EvalScope::Global),
+            Self::Script(_) | Self::Function { .. } => (false, EvalScope::Global),
         };
         let before = memory.used(Resource::MemoryBytes);
         let parsed = pin!(parser::parse_eval(host, &mut memory, source, strict, scope)).await;
@@ -102,9 +103,13 @@ impl Source<'_> {
             check(host, &mut memory)?;
             return Ok(Err(ErrorKind::Syntax));
         }
-        let options = CompileOptions {
-            goal: Goal::Eval,
-            strict: root.strict,
+        let options = if matches!(self, Self::Script(_)) {
+            CompileOptions::default()
+        } else {
+            CompileOptions {
+                goal: Goal::Eval,
+                strict: root.strict,
+            }
         };
         let code = pin!(lower::lower(host, &mut memory, source, options, nodes)).await?;
         memory.reclaim_storage(code.byte_len())?;
@@ -113,6 +118,7 @@ impl Source<'_> {
         drop(buffer);
         memory.shrink(size.len)?;
         let entry = match self {
+            Self::Script(_) => Entry::Script,
             Self::Eval { .. } => Entry::Eval,
             Self::Function { kind, .. } => {
                 // Only the function is instantiated. Executing the surrounding
@@ -150,7 +156,7 @@ impl Source<'_> {
         let mut writer = Writer { output, len: 0 };
         let mut parameters_end = 0;
         match self {
-            Self::Eval { units, .. } => writer.units(host, budget, units)?,
+            Self::Script(units) | Self::Eval { units, .. } => writer.units(host, budget, units)?,
             Self::Function {
                 kind,
                 strings,
@@ -201,6 +207,7 @@ pub struct Compiled<'b, B> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Entry {
+    Script,
     Eval,
     Function(FunctionId),
 }
