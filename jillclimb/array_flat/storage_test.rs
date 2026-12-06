@@ -42,7 +42,14 @@ fn cursor_windows() {
         let WorkStep::Prepare {
             slots,
             resume: first,
-        } = ready(array_flat::begin(&Local, &mut budget, &mut heap, call)).unwrap()
+        } = ready(array_flat::begin(
+            &Local,
+            &mut budget,
+            &mut heap,
+            array_flat::Method::Flat,
+            call,
+        ))
+        .unwrap()
         else {
             panic!("initial window")
         };

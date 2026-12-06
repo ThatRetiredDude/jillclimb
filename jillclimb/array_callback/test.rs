@@ -397,43 +397,6 @@ fn collect_sparse_and_inherited_values() {
     }
 }
 
-/// `flatMap` skips holes, runs inner getters on the mapped array, and
-/// leaves a nested array intact after exactly one level of flattening.
-#[test]
-fn flatten_once_after_callback() {
-    let mut r = Realm::array(2);
-    let object = Value::Object(r.object);
-    r.define(r.object, "1", Descriptor::data(Value::Null));
-    let inner = r
-        .heap
-        .create_object(
-            &Local,
-            &mut r.budget,
-            ObjectKind::Array {
-                length: 3,
-                writable: true,
-            },
-            None,
-        )
-        .unwrap();
-    r.define(inner, "0", r.getter());
-    let step = r.start(ArrayMethod::FlatMap, &[Value::Object(r.callback)]);
-    let next = r.requested(
-        step,
-        Value::Undefined,
-        &[Value::Null, Value::Number(1.0), object],
-    );
-    let step = r.resume(next, Ok(Value::Object(inner)));
-    let next = r.requested(step, Value::Object(inner), &[]);
-    r.define(inner, "2", Descriptor::data(Value::Undefined));
-    r.define(inner, "3", r.getter());
-    let result = r.resume(next, Ok(Value::Object(inner)));
-    r.collected(
-        result,
-        &[Some(Value::Object(inner)), Some(Value::Undefined)],
-    );
-}
-
 /// Callback validation precedes species lookup. A custom constructor
 /// receives the right length and an unwritable output raises a guest error.
 #[test]
@@ -466,11 +429,7 @@ fn species_and_output_rejection() {
     r.heap
         .prevent_extensions(&Local, &mut r.budget, ctor)
         .unwrap();
-    for (method, length) in [
-        (ArrayMethod::Map, 1.0),
-        (ArrayMethod::Filter, 0.0),
-        (ArrayMethod::FlatMap, 0.0),
-    ] {
+    for (method, length) in [(ArrayMethod::Map, 1.0), (ArrayMethod::Filter, 0.0)] {
         let getter = r.start(method, &[callback]);
         let next = r.requested(getter, object, &[]);
         let step = r.resume(next, Ok(Value::Object(ctor)));

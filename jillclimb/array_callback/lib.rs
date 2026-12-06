@@ -8,7 +8,7 @@ use access::Get;
 use array_visit::{Indices, Visit};
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::to_boolean;
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{Heap, HeapHost};
 use intrinsic::ArrayMethod;
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -29,7 +29,6 @@ enum Next {
     Species(Items, Transform, array_species::Resume),
     Element(Iteration, Length),
     Callback(Iteration, Length, Value),
-    Inner(Iteration, Indices),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -118,25 +117,14 @@ impl Iteration {
             Method::Collect(output) => match output.kind {
                 Transform::Map => {
                     output.next = index.get();
-                    return Ok(Work::Write(self, result, None));
+                    return Ok(Work::Write(self, result));
                 }
                 Transform::Filter => {
                     return Ok(if to_boolean(heap, result)? {
-                        Work::Write(self, element, None)
+                        Work::Write(self, element)
                     } else {
                         Work::Scan(self)
                     });
-                }
-                Transform::FlatMap => {
-                    if let Value::Object(object) = result
-                        && let ObjectKind::Array { length, .. } = heap.kind(object)?
-                    {
-                        let end = usize::try_from(length).map_err(|_| Fault::Overflow)?;
-                        let length = Length::new(end).ok_or(Fault::Overflow)?;
-                        let inner = Indices::new(object, length, false);
-                        return Ok(Work::Flatten(self, inner));
-                    }
-                    return Ok(Work::Write(self, result, None));
                 }
             },
         };
@@ -214,8 +202,6 @@ impl Method<Transform> {
             Some(Self::Collect(Transform::Map))
         } else if let ArrayMethod::Filter = method {
             Some(Self::Collect(Transform::Filter))
-        } else if let ArrayMethod::FlatMap = method {
-            Some(Self::Collect(Transform::FlatMap))
         } else {
             None
         }
@@ -226,7 +212,6 @@ impl Method<Transform> {
 enum Transform {
     Map,
     Filter,
-    FlatMap,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -240,8 +225,7 @@ enum Work {
     Yield(Step),
     Species(Items, Transform),
     Scan(Iteration),
-    Flatten(Iteration, Indices),
-    Write(Iteration, Value, Option<Indices>),
+    Write(Iteration, Value),
 }
 
 impl Work {
@@ -302,36 +286,10 @@ impl Work {
                         None => Self::Scan(iteration),
                     }
                 }
-                Self::Flatten(iteration, mut inner) => {
-                    if let Some(index) = inner.advance()? {
-                        match pin!(array_like::element_get(
-                            host,
-                            budget,
-                            heap,
-                            inner.object(),
-                            index.get()
-                        ))
-                        .await?
-                        {
-                            Some(Get::Getter(callee)) => {
-                                return Ok(getter(
-                                    callee,
-                                    inner.object(),
-                                    Next::Inner(iteration, inner),
-                                ));
-                            }
-                            Some(Get::Value(value)) => Self::Write(iteration, value, Some(inner)),
-                            None => Self::Flatten(iteration, inner),
-                        }
-                    } else {
-                        Self::Scan(iteration)
-                    }
-                }
-                Self::Write(mut iteration, value, inner) => {
+                Self::Write(mut iteration, value) => {
                     let Method::Collect(output) = &mut iteration.method else {
                         return Err(Fault::InvalidState);
                     };
-                    // FlattenIntoArray rejects an additional element at 2^53 - 1.
                     if output.next >= Length::MAX.get()
                         || !pin!(array_write::define(
                             host,
@@ -346,11 +304,7 @@ impl Work {
                         return Ok(TYPE_ERROR);
                     }
                     output.next = output.next.checked_add(1).ok_or(Fault::Overflow)?;
-                    if let Some(inner) = inner {
-                        Self::Flatten(iteration, inner)
-                    } else {
-                        Self::Scan(iteration)
-                    }
+                    Self::Scan(iteration)
                 }
             }
         }
@@ -434,7 +388,6 @@ where
         Next::Callback(iteration, index, element) => {
             iteration.returned(heap, index, element, value)?
         }
-        Next::Inner(iteration, inner) => Work::Write(iteration, value, Some(inner)),
     };
     pin!(work.run(host, budget, heap)).await
 }

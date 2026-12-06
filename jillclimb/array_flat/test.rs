@@ -154,3 +154,187 @@ fn deep_and_cyclic() {
         .join()
         .unwrap();
 }
+
+/// A species can return the receiver itself. Intercepted writes then
+/// change the next parent read, but cannot extend its captured range.
+#[test]
+fn writes_are_visible_through_aliases() {
+    check(
+        r#"
+        const inner = [4,5], root = [inner,9];
+        let trace = '';
+        const a = new Proxy(root, {
+            has(t,k) { trace += 'h' + k; return k in t; },
+            get(t,k,r) { trace += 'g' + k; return t[k]; },
+            defineProperty(t,k,d) {
+                trace += 'd' + k;
+                if (!d.configurable || !d.enumerable || !d.writable) throw 1;
+                Object.defineProperty(t,k,d); return true;
+            },
+            set() { throw 2; }
+        });
+        root.constructor = { [Symbol.species]: function(n) {
+            trace += 'c' + n; return a;
+        }};
+        const result = Array.prototype.flat.call(a);
+        result === a && root.length === 3 && root[0] === 4 &&
+            root[1] === 5 && root[2] === 5 &&
+            trace === 'glengthgconstructorc0h0g0d0d1h1g1d2';
+        "#,
+    );
+}
+
+/// Only root elements are mapped. Proxy length conversion precedes live
+/// presence tests, and a successful `HasProperty` requires a fresh Get.
+#[test]
+fn mapped_child_intercepts_reads() {
+    check(
+        r#"
+        let trace = '';
+        const receiver = {}, root = [7];
+        const child = new Proxy([], {
+            has(t,k) {
+                trace += 'h' + k;
+                t[k] = 8;
+                return k !== '1';
+            },
+            get(t,k,r) {
+                trace += 'g' + k;
+                if (r !== child) throw 1;
+                if (k === 'length') return { valueOf() { trace += 'l'; return 3; } };
+                return k === '0' ? t[k] : undefined;
+            }
+        });
+        Reflect.has = Reflect.get = function() { throw 2; };
+        const result = root.flatMap(function(x,i,a) {
+            if (x !== 7 || i !== 0 || a !== root || this !== receiver) throw 3;
+            trace += 'm';
+            return child;
+        }, receiver);
+        trace === 'mglengthlh0g0h1h2g2' && result.length === 2 &&
+            result[0] === 8 && (1 in result) && result[1] === undefined;
+        "#,
+    );
+}
+
+/// `IsArray` throws on a revoked proxy only at positive remaining depth.
+/// No array brand check occurs on a leaf or before the mapper.
+#[test]
+fn revoked_elements() {
+    check(
+        r#"
+        const p = Proxy.revocable([], {});
+        p.revoke();
+        const a = [p.proxy];
+        let failures = 0;
+        try { a.flat(); } catch(e) { if (e instanceof TypeError) failures++; }
+        try { a.flatMap(x => x); } catch(e) { if (e instanceof TypeError) failures++; }
+        failures === 2 && a.flat(0)[0] === p.proxy &&
+            [a].flat()[0] === p.proxy && a.flatMap(x => [x])[0] === p.proxy;
+        "#,
+    );
+}
+
+/// Inner getters can fill a hole and extend the child. Only positions
+/// inside the original child length count, even when a getter returns itself.
+#[test]
+fn flatten_once_after_callback() {
+    check(
+        r#"
+        'use strict';
+        const root = [,null], inner = new Array(3);
+        Object.defineProperty(inner, '0', {get() {
+            inner[2] = undefined;
+            Object.defineProperty(inner, '3', {get() { throw 1; }});
+            return this;
+        }});
+        let count = 0;
+        const result = root.flatMap(function(value,i,obj) {
+            if (this !== undefined || value !== null || i !== 1 || obj !== root)
+                throw 2;
+            count++;
+            return inner;
+        });
+        count === 1 && result.length === 2 && result[0] === inner &&
+            (1 in result) && result[1] === undefined;
+        "#,
+    );
+}
+
+/// Invalid mappers fail before species lookup. A rejected definition
+/// terminates immediately and leaves earlier guest-visible effects intact.
+#[test]
+fn mapping_errors() {
+    check(
+        r#"
+        let trace = '';
+        const target = new Proxy({}, {defineProperty(t,k,d) {
+            trace += 'd' + k; return k === '0';
+        }});
+        const root = [1,2,3];
+        Object.defineProperty(root, 'constructor', {get() {
+            trace += 's';
+            return { [Symbol.species]: function(n) { trace += n; return target; }};
+        }});
+        Reflect.defineProperty = function() { throw 1; };
+        try { root.flatMap(0); } catch(e) { if (e instanceof TypeError) trace += 'x'; }
+        try { root.flatMap(x => { trace += 'm' + x; return x; }); }
+        catch(e) { if (e instanceof TypeError) trace += 'y'; }
+        const sealed = [1];
+        sealed.constructor = { [Symbol.species]: function(n) {
+            if (n !== 0) throw 2;
+            return Object.preventExtensions({});
+        }};
+        try { sealed.flatMap(x => x); } catch(e) { if (e instanceof TypeError) trace += 'z'; }
+        trace === 'xs0m1d0m2d1yz';
+        "#,
+    );
+}
+
+/// Generic strings are boxed once and read as UTF-16 code units. A typed
+/// array species uses integer-indexed definitions and can run coercion hooks.
+#[test]
+fn exotic_indices() {
+    check(
+        r#"
+        let first;
+        const units = Array.prototype.flatMap.call('a\ud800', (x,i,o) => {
+            if (i === 0) first = o;
+            else if (first !== o) throw 1;
+            return [x];
+        });
+        const target = new Uint8Array(2);
+        const source = [{valueOf() { source[1] = 3; return 258; }}, 0];
+        source.constructor = {[Symbol.species]: function() { return target; }};
+        const result = source.flat();
+        const copy = Array.prototype.flat.call(target);
+        units.length === 2 && units[0] === 'a' && units[1] === '\ud800'
+            && result === target && copy.length === 2 && copy[0] === 2 && copy[1] === 3;
+        "#,
+    );
+}
+
+/// Mapping can re-enter through a child getter while each parent window
+/// is live. The native stack use is independent of guest call depth.
+#[test]
+fn nested_mapping() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            check(
+                r#"
+                function f(n) {
+                    const child = [];
+                    Object.defineProperty(child, '0', {
+                        get() { return n === 0 ? 0 : 1 + f(n - 1); }
+                    });
+                    return [n].flatMap(() => child)[0];
+                }
+                f(60) === 60;
+                "#,
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

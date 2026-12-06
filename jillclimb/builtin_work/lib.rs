@@ -94,7 +94,7 @@ pub enum Method {
     CompareDurations,
     From(ArrayMethod),
     Dense(ArrayMethod),
-    Flat,
+    Flat(array_flat::Method),
     Sort(ArrayMethod),
     TypedSort(TypedArrayMethod),
     TypedFactory(typed_factory::Method),
@@ -429,7 +429,10 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
         return Some(Method::Dense(method));
     }
     if let Builtin::Array(ArrayMethod::Flat) = builtin {
-        return Some(Method::Flat);
+        return Some(Method::Flat(array_flat::Method::Flat));
+    }
+    if let Builtin::Array(ArrayMethod::FlatMap) = builtin {
+        return Some(Method::Flat(array_flat::Method::FlatMap));
     }
     if let Builtin::Array(method) = builtin
         && array_sort::handles(method)
@@ -569,10 +572,10 @@ where
             Resume::Dense,
             array_dense::begin(host, budget, heap, method, call)
         ),
-        Method::Flat => invoke!(
+        Method::Flat(method) => invoke!(
             output,
             Resume::Flat,
-            array_flat::begin(host, budget, heap, call)
+            array_flat::begin(host, budget, heap, method, call)
         ),
         Method::Sort(method) => invoke!(
             output,
