@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/canonical_tag",
         "//jillclimb/heap_record",
+        "//jillclimb/heap_storage",
         "//jillclimb/intrinsic",
         "//jillclimb/json",
         "//jillclimb/length",

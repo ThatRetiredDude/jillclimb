@@ -7,6 +7,7 @@ use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 
 use heap_record::{KeyRole, Record};
+use heap_storage::Storage;
 use intrinsic::{Builtin, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use property::{Change, Descriptor, Kind, Partial, array_index};
@@ -14,6 +15,7 @@ use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, ParameterId, PropertyKey, StringId, SymbolId, Value};
 
+pub use heap_storage::copy;
 pub use object_kind::{ArrayIteration, GeneratorState, ObjectKind};
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
@@ -35,8 +37,8 @@ pub trait HeapHost: Host {
 }
 
 pub struct Heap<H: HeapHost> {
-    slots: Option<H::HeapSlots>,
-    units: Option<H::StringUnits>,
+    slots: Storage<H::HeapSlots>,
+    units: Storage<H::StringUnits>,
     work: Work<H::HeapSlots>,
     cursor: Cursor,
     floor: Option<usize>,
@@ -60,8 +62,8 @@ impl<H: HeapHost> Heap<H> {
 impl<H: HeapHost> Heap<H> {
     pub const fn new() -> Self {
         Self {
-            slots: None,
-            units: None,
+            slots: Storage::empty(),
+            units: Storage::empty(),
             work: Work::new(),
             cursor: Cursor {
                 slots: 0,
@@ -85,14 +87,19 @@ impl<H: HeapHost> Heap<H> {
         units: usize,
     ) -> Result<(), Fault<H::Error>> {
         budget.check(host)?;
-        let mut slots = Growth::new(
-            self.slots.as_ref().map_or(0, |s| s.as_ref().len()),
-            self.cursor.slots,
+        let mut slots = Growth::new::<HeapSlot, _>(
+            budget,
+            self.slots.capacity(),
+            self.cursor
+                .slots
+                .checked_add(self.cursor.replacements)
+                .ok_or(Fault::Overflow)?,
             slots,
             string_unit::BASE,
         )?;
-        let mut units = Growth::new(
-            self.units.as_ref().map_or(0, |s| s.as_ref().len()),
+        let mut units = Growth::new::<u16, _>(
+            budget,
+            self.units.capacity(),
             self.cursor.units,
             units,
             u32::MAX,
@@ -118,11 +125,11 @@ impl<H: HeapHost> Heap<H> {
             .replacement(host, &mut guard, slots.next, units.next)
             .await?;
         guard.release(Resource::MemoryBytes, old_bytes)?;
-        if let Some(slots) = replacement.slots {
-            self.slots = Some(slots);
+        if replacement.slots.capacity() != 0 {
+            self.slots = replacement.slots;
         }
-        if let Some(units) = replacement.units {
-            self.units = Some(units);
+        if replacement.units.capacity() != 0 {
+            self.units = replacement.units;
         }
         guard.keep();
         Ok(())
@@ -140,8 +147,8 @@ impl<H: HeapHost> Heap<H> {
         if self.floor.is_some() || self.has_work() {
             return Err(Fault::InvalidState);
         }
-        let slots = self.slots.as_ref().map_or(0, |s| s.as_ref().len());
-        let units = self.units.as_ref().map_or(0, |s| s.as_ref().len());
+        let slots = self.slots.capacity();
+        let units = self.units.capacity();
         if self.cursor.slots > slots || self.cursor.units > units {
             return Err(Fault::Capacity);
         }
@@ -164,23 +171,27 @@ impl<H: HeapHost> Heap<H> {
         slots: usize,
         units: usize,
     ) -> Result<Replacement<H>, Fault<H::Error>> {
+        // Check the combined peak before invoking either host service.
+        guard.growth::<u8, _>(0, byte_size(slots, units)?, usize::MAX)?;
         let slots = if slots == 0 {
-            None
+            Storage::empty()
         } else {
-            let mut fresh = guard
+            let buffer = guard
                 .extend_storage(host, slots, || host.heap_slots(slots))
                 .await?;
-            copy(host, guard, self.slots()?, fresh.as_mut())?;
-            Some(fresh)
+            let mut fresh = Storage::accepted(buffer, slots);
+            copy(host, guard, self.slots()?, fresh.write()?)?;
+            fresh
         };
         let units = if units == 0 {
-            None
+            Storage::empty()
         } else {
-            let mut fresh = guard
+            let buffer = guard
                 .extend_storage(host, units, || host.string_units(units))
                 .await?;
-            copy(host, guard, self.units()?, fresh.as_mut())?;
-            Some(fresh)
+            let mut fresh = Storage::accepted(buffer, units);
+            copy(host, guard, self.units()?, fresh.write()?)?;
+            fresh
         };
         guard.check(host)?;
         Ok(Replacement { slots, units })
@@ -199,12 +210,12 @@ impl<H: HeapHost> Heap<H> {
     }
 
     fn slots(&self) -> Result<&[HeapSlot], Fault<H::Error>> {
-        let all: &[HeapSlot] = self.slots.as_ref().map_or(&[], AsRef::as_ref);
+        let all: &[HeapSlot] = self.slots.read()?;
         all.get(..self.cursor.slots).ok_or(Fault::Capacity)
     }
 
     fn units(&self) -> Result<&[u16], Fault<H::Error>> {
-        let all: &[u16] = self.units.as_ref().map_or(&[], AsRef::as_ref);
+        let all: &[u16] = self.units.read()?;
         all.get(..self.cursor.units).ok_or(Fault::Capacity)
     }
 
@@ -229,13 +240,13 @@ impl<H: HeapHost> Heap<H> {
 
     fn slot_mut(&mut self, index: usize) -> Result<&mut Entry, Fault<H::Error>> {
         self.writable(index)?;
-        let all = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let all = self.slots.write()?;
         Ok(&mut all.get_mut(index).ok_or(Fault::Capacity)?.0)
     }
 
     /// The high end of the buffer may hold unpublished global replacements.
     fn available_slots(&mut self) -> Result<&mut [HeapSlot], Fault<H::Error>> {
-        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.slots.write()?;
         let end = slots
             .len()
             .checked_sub(self.cursor.replacements)
@@ -275,13 +286,7 @@ impl<H: HeapHost> Heap<H> {
             .checked_add(WellKnownSymbol::ALL.len())
             .ok_or(Fault::Overflow)?;
         budget.charge(host, Resource::Fuel, n)?;
-        let roots = self
-            .slots
-            .as_mut()
-            .ok_or(Fault::Capacity)?
-            .as_mut()
-            .get_mut(..n)
-            .ok_or(Fault::Capacity)?;
+        let roots = self.slots.write()?.get_mut(..n).ok_or(Fault::Capacity)?;
         budget.check(host)?;
         roots.fill(HeapSlot(Entry::Root(None)));
         self.cursor.slots = n;
@@ -452,9 +457,9 @@ impl<H: HeapHost> Heap<H> {
         write: impl FnOnce(Strings<'_>, &mut [u16], &mut Budget) -> Result<usize, Fault<H::Error>>,
     ) -> Result<StringId, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
-        let slots: &[HeapSlot] = self.slots.as_ref().map_or(&[], AsRef::as_ref);
+        let slots: &[HeapSlot] = self.slots.read()?;
         let slots = slots.get(..self.cursor.slots).ok_or(Fault::Capacity)?;
-        let units: &mut [u16] = self.units.as_mut().map_or(&mut [], AsMut::as_mut);
+        let units: &mut [u16] = self.units.write()?;
         let (units, tail) = units
             .split_at_mut_checked(self.cursor.units)
             .ok_or(Fault::Capacity)?;
@@ -1242,9 +1247,9 @@ impl<H: HeapHost> Heap<H> {
         requested: u32,
         writable: bool,
     ) -> Result<bool, Fault<H::Error>> {
-        let units: &[u16] = self.units.as_ref().map_or(&[], AsRef::as_ref);
+        let units: &[u16] = self.units.read()?;
         let units = units.get(..self.cursor.units).ok_or(Fault::Capacity)?;
-        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.slots.write()?;
         let slots = slots.get_mut(..self.cursor.slots).ok_or(Fault::Capacity)?;
         let start = offset(id.index())?;
         let Entry::Object(mut object) = slots.get(start).ok_or(Fault::InvalidState)?.0 else {
@@ -1435,7 +1440,7 @@ impl<H: HeapHost> Heap<H> {
         };
         let pos = offset(id.index())?;
         self.writable(pos)?;
-        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.slots.write()?;
         let [slot, cell] = slots
             .get_disjoint_mut([offset(index)?, pos])
             .map_err(|_| Fault::Capacity)?;
@@ -1494,8 +1499,8 @@ impl<H: HeapHost> Heap<H> {
         if self.cursor.last_template.is_some() {
             return Err(Fault::Unsupported.into());
         }
-        out.u32(encode(self.slots.as_ref().map_or(0, |s| s.as_ref().len()))?)?;
-        out.u32(encode(self.units.as_ref().map_or(0, |s| s.as_ref().len()))?)?;
+        out.u32(encode(self.slots.capacity())?)?;
+        out.u32(encode(self.units.capacity())?)?;
         out.u32(encode(self.cursor.slots)?)?;
         out.u32(encode(self.cursor.units)?)?;
         for &unit in self.units()? {
@@ -1594,28 +1599,30 @@ impl<H: HeapHost> Heap<H> {
             .and_then(|n| n.checked_add(slot_count))
             .ok_or(SnapshotError::Invalid)?;
         input.require_remaining(minimum)?;
-        input.require_memory(budget, byte_size(slots, units)?)?;
+        let bytes = byte_size(slots, units)?;
+        input.require_memory(budget, bytes)?;
+        budget.growth::<u8, _>(0, bytes, usize::MAX)?;
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
         let mut heap = Self::new();
         if slots != 0 {
-            heap.slots = Some(
-                memory
-                    .extend_storage(host, slots, || host.heap_slots(slots))
-                    .await?,
-            );
+            let buffer = memory
+                .extend_storage(host, slots, || host.heap_slots(slots))
+                .await?;
+            heap.slots = Storage::accepted(buffer, slots);
         }
         if units != 0 {
-            let mut storage = memory
+            let buffer = memory
                 .extend_storage(host, units, || host.string_units(units))
                 .await?;
-            for unit in storage
-                .as_mut()
+            heap.units = Storage::accepted(buffer, units);
+            for unit in heap
+                .units
+                .write()?
                 .get_mut(..unit_count)
                 .ok_or(Fault::Capacity)?
             {
                 *unit = input.u16()?;
             }
-            heap.units = Some(storage);
         }
         if let Err(error) =
             heap.read_slots(host, &mut memory, input, slot_count, unit_count, external)
@@ -1705,7 +1712,7 @@ impl<H: HeapHost> Heap<H> {
                     if limit > unit_count {
                         return Err(SnapshotError::Invalid);
                     }
-                    let storage: &[u16] = self.units.as_ref().map_or(&[], AsRef::as_ref);
+                    let storage: &[u16] = self.units.read()?;
                     let text = storage.get(start..limit).ok_or(SnapshotError::Invalid)?;
                     if self
                         .strings()?
@@ -2304,8 +2311,7 @@ pub struct TemplateSite {
 
 // This separate buffer never forms part of the guest object graph.
 struct Work<S> {
-    slots: Option<S>,
-    capacity: usize,
+    slots: Storage<S>,
     used: usize,
     serial: u64,
     active: u64,
@@ -2314,8 +2320,7 @@ struct Work<S> {
 impl<S> Work<S> {
     const fn new() -> Self {
         Self {
-            slots: None,
-            capacity: 0,
+            slots: Storage::empty(),
             used: 0,
             serial: 0,
             active: 0,
@@ -2359,8 +2364,12 @@ impl Keys {
         if self.next == heap.work.used {
             return Ok(None);
         }
-        let slots = heap.work.slots.as_ref().ok_or(Fault::InvalidState)?;
-        let slot = slots.as_ref().get(self.next).ok_or(Fault::Capacity)?;
+        let slot = heap
+            .work
+            .slots
+            .read()?
+            .get(self.next)
+            .ok_or(Fault::Capacity)?;
         let Entry::Pending(key, _) = slot.0 else {
             return Err(Fault::InvalidState);
         };
@@ -2385,8 +2394,12 @@ impl Keys {
             return Err(Fault::InvalidState);
         }
         let index = self.next.checked_sub(1).ok_or(Fault::InvalidState)?;
-        let slots = heap.work.slots.as_mut().ok_or(Fault::InvalidState)?;
-        let slot = slots.as_mut().get_mut(index).ok_or(Fault::Capacity)?;
+        let slot = heap
+            .work
+            .slots
+            .write()?
+            .get_mut(index)
+            .ok_or(Fault::Capacity)?;
         let Entry::Pending(_, pending) = &mut slot.0 else {
             return Err(Fault::InvalidState);
         };
@@ -2412,8 +2425,7 @@ impl Keys {
             return Err(Fault::InvalidState);
         }
         let index = self.next.checked_sub(1).ok_or(Fault::InvalidState)?;
-        let slots = heap.work.slots.as_ref().ok_or(Fault::InvalidState)?;
-        let slot = slots.as_ref().get(index).ok_or(Fault::Capacity)?;
+        let slot = heap.work.slots.read()?.get(index).ok_or(Fault::Capacity)?;
         let Entry::Pending(_, pending) = slot.0 else {
             return Err(Fault::InvalidState);
         };
@@ -2431,9 +2443,11 @@ impl Keys {
             return Err(Fault::InvalidState);
         }
         if self.start == 0 {
-            budget.release(Resource::MemoryBytes, byte_size(heap.work.capacity, 0)?)?;
-            heap.work.slots = None;
-            heap.work.capacity = 0;
+            budget.release(
+                Resource::MemoryBytes,
+                byte_size(heap.work.slots.capacity(), 0)?,
+            )?;
+            heap.work.slots = Storage::empty();
         }
         heap.work.used = self.start;
         heap.work.active = self.parent;
@@ -2770,7 +2784,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         budget.charge(host, Resource::Fuel, 1)?;
         let index = offset(id.index())?;
         self.heap.writable_from(index, self.floor)?;
-        let slots = self.heap.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.heap.slots.write()?;
         let slot = slots.get_mut(index).ok_or(Fault::Capacity)?;
         let Entry::Object(object) = &mut slot.0 else {
             return Err(Fault::InvalidState);
@@ -2842,7 +2856,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         if target == index {
             return Err(Fault::InvalidState);
         }
-        let slots = self.heap.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.heap.slots.write()?;
         let [prop, obj] = slots
             .get_disjoint_mut([index, target])
             .map_err(|_| Fault::Capacity)?;
@@ -3104,7 +3118,7 @@ impl<H: HeapHost> GlobalBatch<'_, H> {
 
     pub fn commit(self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>> {
         let heap = &mut *self.batch.heap;
-        let slots = heap.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = heap.slots.write()?;
         let end = slots
             .len()
             .checked_sub(heap.cursor.replacements)
@@ -3250,8 +3264,8 @@ struct Located {
 }
 
 struct Replacement<H: HeapHost> {
-    slots: Option<H::HeapSlots>,
-    units: Option<H::StringUnits>,
+    slots: Storage<H::HeapSlots>,
+    units: Storage<H::StringUnits>,
 }
 
 #[derive(Default)]
@@ -3262,7 +3276,13 @@ struct Growth {
 }
 
 impl Growth {
-    fn new<E>(old: usize, used: usize, additional: usize, bound: u32) -> Result<Self, Fault<E>> {
+    fn new<T, E>(
+        budget: &mut Budget,
+        old: usize,
+        used: usize,
+        additional: usize,
+        bound: u32,
+    ) -> Result<Self, Fault<E>> {
         if used > old {
             return Err(Fault::Capacity);
         }
@@ -3270,11 +3290,7 @@ impl Growth {
         if minimum <= old {
             return Ok(Self::default());
         }
-        let bound = offset(bound)?;
-        if minimum > bound {
-            return Err(Fault::Overflow);
-        }
-        let next = old.saturating_mul(2).max(minimum).min(bound);
+        let next = budget.growth::<T, _>(old, minimum, offset(bound)?)?;
         Ok(Self { old, minimum, next })
     }
 }
@@ -3333,7 +3349,7 @@ impl<H: HeapHost> Heap<H> {
         budget.charge(host, Resource::Fuel, 1)?;
         let start = offset(id.index())?;
         self.writable(start)?;
-        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.slots.write()?;
         let slots = slots.get_mut(..self.cursor.slots).ok_or(Fault::Capacity)?;
         let Entry::Object(mut object) = slots.get(start).ok_or(Fault::InvalidState)?.0 else {
             return Err(Fault::InvalidState);
@@ -3433,26 +3449,6 @@ fn parameter<E>(slots: &[HeapSlot], id: ParameterId) -> Result<Value, Fault<E>> 
     Ok(*value)
 }
 
-/// Meter and copy a bounded prefix into pre-reserved, unpublished storage.
-pub fn copy<H, T>(
-    host: &H,
-    budget: &mut Budget,
-    source: &[T],
-    target: &mut [T],
-) -> Result<(), Fault<H::Error>>
-where
-    H: Host,
-    T: Copy,
-{
-    let target = target.get_mut(..source.len()).ok_or(Fault::Capacity)?;
-    for (src, dst) in source.chunks(256).zip(target.chunks_mut(256)) {
-        budget.charge(host, Resource::Fuel, src.len())?;
-        // Chunk lengths agree because the two complete slices have equal lengths.
-        dst.copy_from_slice(src);
-    }
-    Ok(())
-}
-
 fn length_descriptor(length: u32, writable: bool) -> Descriptor {
     Descriptor {
         configurable: false,
@@ -3501,15 +3497,20 @@ where
         serial: heap.work.serial.checked_add(1).ok_or(Fault::Overflow)?,
         parent: heap.work.active,
     };
-    let capacity = budget.growth::<HeapSlot, _>(heap.work.capacity, required, usize::MAX)?;
+    let capacity =
+        budget.growth::<HeapSlot, _>(heap.work.slots.capacity(), required, usize::MAX)?;
     let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
-    let mut replacement = if capacity > heap.work.capacity {
-        let mut slots =
+    let mut replacement = if capacity > heap.work.slots.capacity() {
+        let buffer =
             pin!(guard.extend_storage(host, capacity, || host.heap_slots(capacity))).await?;
-        if let Some(old) = &heap.work.slots {
-            let live = old.as_ref().get(..start).ok_or(Fault::Capacity)?;
-            copy(host, &mut guard, live, slots.as_mut())?;
-        }
+        let mut slots = Storage::accepted(buffer, capacity);
+        let live = heap
+            .work
+            .slots
+            .read()?
+            .get(..start)
+            .ok_or(Fault::Capacity)?;
+        copy(host, &mut guard, live, slots.write()?)?;
         Some(slots)
     } else {
         None
@@ -3538,20 +3539,19 @@ where
         if used >= required {
             return Err(Fault::InvalidState);
         }
-        let dest = replacement
-            .as_mut()
-            .or(batch.work.slots.as_mut())
-            .ok_or(Fault::Capacity)?;
-        let slot = dest.as_mut().get_mut(used).ok_or(Fault::Capacity)?;
+        let dest = replacement.as_mut().unwrap_or(&mut batch.work.slots);
+        let slot = dest.write()?.get_mut(used).ok_or(Fault::Capacity)?;
         guard.charge(host, Resource::Fuel, 1)?;
         slot.0 = Entry::Pending(key, None);
         used = used.checked_add(1).ok_or(Fault::Overflow)?;
     }
     guard.check(host)?;
     if let Some(slots) = replacement {
-        guard.release(Resource::MemoryBytes, byte_size(batch.work.capacity, 0)?)?;
-        batch.work.slots = Some(slots);
-        batch.work.capacity = capacity;
+        guard.release(
+            Resource::MemoryBytes,
+            byte_size(batch.work.slots.capacity(), 0)?,
+        )?;
+        batch.work.slots = slots;
     }
     batch.work.used = used;
     batch.work.serial = frame.serial;
