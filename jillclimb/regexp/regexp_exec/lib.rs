@@ -15,20 +15,15 @@ pub use regexp_match::Frame as MatchFrame;
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
-/// Scratch storage for one match and for the ordered results used by replace.
+/// Scratch storage for one match.
 /// Each request must expose exactly the requested capacity in both views.
 pub trait MatchHost: PatternHost {
     type MatchBuffer: AsRef<[MatchFrame]> + AsMut<[MatchFrame]>;
-    type MatchResults: AsRef<[ObjectId]> + AsMut<[ObjectId]>;
 
     fn regexp_match(
         &self,
         count: usize,
     ) -> impl Future<Output = Result<Self::MatchBuffer, Self::Error>>;
-    fn match_results(
-        &self,
-        count: usize,
-    ) -> impl Future<Output = Result<Self::MatchResults, Self::Error>>;
 }
 
 #[derive(Clone, Copy)]
@@ -178,7 +173,9 @@ where
     output.run(host, budget, heap, id, input).await
 }
 
-fn native_exec<H>(
+/// Confirm that dynamic lookup would use native matching. The caller still
+/// checks for internal slots when "exec" is absent or non-callable.
+pub fn native_exec<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -205,7 +202,8 @@ where
 
 /// Keep both frame buffers charged until the complete prefix is copied.
 /// A dropped future releases the new request and the enclosing reservation.
-async fn grow<H>(
+/// Supply the previous buffer only with its original reservation guard.
+pub async fn grow<H>(
     host: &H,
     guard: &mut Reservation<'_>,
     old: Option<H::MatchBuffer>,

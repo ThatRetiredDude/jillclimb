@@ -203,7 +203,6 @@ impl PatternHost for Provider {
 
 impl MatchHost for Provider {
     type MatchBuffer = Vec<MatchFrame>;
-    type MatchResults = Vec<ObjectId>;
 
     async fn regexp_match(&self, count: usize) -> Result<Self::MatchBuffer, Self::Error> {
         let request = self.match_requests.get() + 1;
@@ -218,10 +217,6 @@ impl MatchHost for Provider {
             }
         }
         Ok(vec![MatchFrame::default(); count])
-    }
-
-    async fn match_results(&self, count: usize) -> Result<Self::MatchResults, Self::Error> {
-        Ok(vec![ObjectId::new(0); count])
     }
 }
 
