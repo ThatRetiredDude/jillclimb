@@ -59,6 +59,76 @@ where
     resume
 }
 
+/// Numeric namespace exports are live for both traversal modes.
+/// Presence only skips absent names and never hides a binding error.
+#[test]
+fn live_exports() {
+    use call::{BuiltinStep, ErrorKind};
+    use heap::NamespaceTarget;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let namespace = ready(heap.create_namespace(&Local, &mut budget, 0)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 5, 4)).unwrap();
+        let name = heap.intern_index(&Local, &mut budget, 0).unwrap();
+        let mut batch = heap.batch();
+        let cell = batch.create_export(&Local, &mut budget, 1, None).unwrap();
+        batch.commit();
+        heap.prepend_export(
+            &Local,
+            &mut budget,
+            namespace,
+            name,
+            NamespaceTarget::Cell(cell),
+        )
+        .unwrap();
+        let child = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(namespace))
+            .unwrap();
+        for current in [None, Some(Value::Undefined), Some(Value::Number(7.0))] {
+            if let Some(value) = current {
+                heap.set_export(&Local, &mut budget, cell, value).unwrap();
+            }
+            for receiver in [namespace, child] {
+                for mode in [Mode::Dense, Mode::Sparse] {
+                    let read = ready(array_read::begin(
+                        &Local,
+                        &mut budget,
+                        &mut heap,
+                        receiver,
+                        0,
+                        mode,
+                    ))
+                    .unwrap();
+                    if let Some(value) = current {
+                        assert!(matches!(read,Step::Value(v) if v==value));
+                    } else {
+                        assert!(matches!(
+                            read,
+                            Step::Invoke(CallStep::Complete(BuiltinStep::Error(
+                                ErrorKind::Reference
+                            )))
+                        ));
+                    }
+                    let missing = ready(array_read::begin(
+                        &Local,
+                        &mut budget,
+                        &mut heap,
+                        receiver,
+                        1,
+                        mode,
+                    ))
+                    .unwrap();
+                    match mode {
+                        Mode::Sparse => assert!(matches!(missing, Step::Absent)),
+                        Mode::Dense => assert!(matches!(missing, Step::Value(Value::Undefined))),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Sparse reads perform a protected presence check. Both sparse and
 /// dense Get preserve the original receiver on intercepted prototypes.
 #[test]

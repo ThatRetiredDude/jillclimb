@@ -7,7 +7,7 @@ use core::pin::pin;
 
 use access::{Get, Selection};
 use call::{Arguments, BuiltinStep, CallStep};
-use heap::{Heap, HeapHost};
+use heap::{Heap, HeapHost, PropertyRead};
 use policy::{Budget, Fault};
 use value::{ObjectId, Value};
 
@@ -79,8 +79,15 @@ where
         // With no exotic object on the path, an ordinary descriptor
         // supplies both presence and value with no intervening effect.
         let owner = match access::select_named(host, budget, heap, object, units)? {
-            Selection::Absent => return Ok(Step::Absent),
-            Selection::Own(desc) => {
+            Selection::Namespace(PropertyRead::Uninitialized) => {
+                return Ok(Step::Invoke(CallStep::Complete(BuiltinStep::Error(
+                    call::ErrorKind::Reference,
+                ))));
+            }
+            Selection::Absent | Selection::Namespace(PropertyRead::Absent) => {
+                return Ok(Step::Absent);
+            }
+            Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => {
                 return Ok(match Get::from_descriptor(desc) {
                     Get::Value(value) => Step::Value(value),
                     Get::Getter(callee) => Step::Invoke(CallStep::Call {
