@@ -2,9 +2,11 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use bytecode::{Builder, CodeHost, Constant, ConstantId, Instruction, Layout, Register, Target};
+use bytecode::{
+    Builder, CodeHost, Constant, ConstantId, Instruction, Layout, Register, Target, Text,
+};
 use policy::{Budget, Fault, Resource};
-use syntax::{Id, Node};
+use syntax::{Id, Kind, Node};
 
 /// Each language construct can extend the compiler's task stack with its own steps.
 pub trait Slot<T>: Copy {
@@ -22,6 +24,7 @@ pub struct Pass<'a, H: CodeHost, F: Slot<Task>> {
     frames: &'a mut [F],
     depth: usize,
     layout: Layout,
+    units: u32,
     builder: Option<&'a mut Builder<H::BytecodeBuffer>>,
 }
 
@@ -42,6 +45,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             remaining: nodes.len(),
             frames,
             depth: 0,
+            units: 0,
             layout: Layout {
                 registers: 1,
                 ..Layout::default()
@@ -50,11 +54,11 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         }
     }
 
-    pub const fn finish(self) -> Result<Layout, Fault<H::Error>> {
+    pub const fn finish(self) -> Result<(Layout, u32), Fault<H::Error>> {
         if self.remaining != 0 || self.depth != 0 {
             return Err(Fault::InvalidState);
         }
-        Ok(self.layout)
+        Ok((self.layout, self.units))
     }
 
     pub const fn sizing(&self) -> bool {
@@ -66,10 +70,30 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     }
 
     pub fn node(&self, id: Id) -> Result<Node, Fault<H::Error>> {
-        self.nodes
+        let node = self
+            .nodes
             .get(id.index())
             .copied()
-            .ok_or(Fault::InvalidState)
+            .ok_or(Fault::InvalidState)?;
+        if node.first_child.is_some_and(|child| child >= id)
+            || node.parent.is_some_and(|parent| parent <= id)
+            || node.next.is_some_and(|next| next <= id)
+        {
+            return Err(Fault::InvalidState);
+        }
+        if let Some(child) = node.first_child {
+            let child = self.nodes.get(child.index()).ok_or(Fault::InvalidState)?;
+            if child.parent != Some(id) {
+                return Err(Fault::InvalidState);
+            }
+        }
+        if let Some(next) = node.next {
+            let sibling = self.nodes.get(next.index()).ok_or(Fault::InvalidState)?;
+            if sibling.parent != node.parent {
+                return Err(Fault::InvalidState);
+            }
+        }
+        Ok(node)
     }
 
     pub fn token(&self, node: Node) -> Result<&'a str, Fault<H::Error>> {
@@ -82,6 +106,15 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         let node = self.node(id)?;
         self.charge(self.token(node)?.len())?;
         Ok(node)
+    }
+
+    /// Parentheses preserve references. Leave the enclosed node unconsumed.
+    pub fn ungroup(&mut self, mut id: Id) -> Result<Id, Fault<H::Error>> {
+        while self.node(id)?.kind == Kind::Group {
+            self.charge(1)?;
+            id = self.take(id)?.first_child.ok_or(Fault::InvalidState)?;
+        }
+        Ok(id)
     }
 
     pub fn push<T>(&mut self, dst: Register, step: T) -> Result<(), Fault<H::Error>>
@@ -116,6 +149,24 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             return Err(Fault::InvalidState);
         }
         Ok(self.frames.get(index).ok_or(Fault::InvalidState)?.extract())
+    }
+
+    /// Update a pending continuation, for example to link a finally exit.
+    pub fn replace<T>(
+        &mut self,
+        index: usize,
+        dst: Register,
+        step: T,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        F: Slot<T>,
+    {
+        if index >= self.depth {
+            return Err(Fault::InvalidState);
+        }
+        let slot = self.frames.get_mut(index).ok_or(Fault::InvalidState)?;
+        *slot = F::make(dst, step);
+        Ok(())
     }
 
     /// An expression may clobber its destination and any higher register.
@@ -166,6 +217,34 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(constant)
     }
 
+    /// Decode identifier escapes once during compilation.
+    pub fn name(&mut self, node: Node) -> Result<ConstantId, Fault<H::Error>> {
+        let raw = self.token(node)?;
+        self.charge(raw.len())?;
+        let units = lexer::identifier_chars(raw).flat_map(|ch| {
+            let mut pair = [0; 2];
+            let len = ch.encode_utf16(&mut pair).len();
+            pair.into_iter().take(len)
+        });
+        self.string(units)
+    }
+
+    pub fn string(
+        &mut self,
+        units: impl Iterator<Item = u16>,
+    ) -> Result<ConstantId, Fault<H::Error>> {
+        let start = self.units;
+        for unit in units {
+            self.charge(1)?;
+            self.units = self.units.checked_add(1).ok_or(Fault::Overflow)?;
+            if let Some(builder) = &mut self.builder {
+                builder.unit(unit).ok_or(Fault::InvalidState)?;
+            }
+        }
+        let len = self.units.checked_sub(start).ok_or(Fault::InvalidState)?;
+        self.constant(Constant::String(Text { start, len }))
+    }
+
     pub fn load(&mut self, dst: Register, value: Constant) -> Result<(), Fault<H::Error>> {
         let constant = self.constant(value)?;
         self.emit(Instruction::LoadConstant { dst, constant })?;
@@ -177,7 +256,15 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 pub enum Task {
     Finish,
     Node(Id),
+    Named(Id, ConstantId),
+    Abrupt(Exit),
     Statements(Id),
     Emit(Instruction),
     Patch(Target),
+}
+
+#[derive(Clone, Copy)]
+pub enum Exit {
+    Jump { destination: usize, target: Target },
+    Return,
 }

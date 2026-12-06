@@ -5,7 +5,7 @@
 use bytecode::{
     Builder, CodeHost, CompileOptions, Constant, Goal, Instruction, Layout, Program, Register,
 };
-use lower_core::{Pass, Slot, Task};
+use lower_core::{Exit, Pass, Slot, Task};
 use policy::{Budget, Fault};
 use syntax::{Kind, Node};
 
@@ -89,11 +89,12 @@ where
         .storage(host, slots, || host.lower_frames(slots))
         .await?;
 
-    let layout = run(
+    let (layout, units) = run(
         Pass::new(host, &mut memory, source, children, frames.as_mut(), None),
         root,
     )?;
-    let (mut builder, mut code) = Builder::new(host, &mut memory, source, options, layout).await?;
+    let (mut builder, mut code) =
+        Builder::with_text(host, &mut memory, source, options, layout, units).await?;
     run(
         Pass::new(
             host,
@@ -110,14 +111,12 @@ where
     Ok(program)
 }
 
-fn run<H>(mut pass: Pass<'_, H, LowerFrame>, root: &Node) -> Result<Layout, Fault<H::Error>>
+fn run<H>(mut pass: Pass<'_, H, LowerFrame>, root: &Node) -> Result<(Layout, u32), Fault<H::Error>>
 where
     H: LowerHost,
 {
     pass.push(COMPLETION, Task::Finish)?;
-    if let Some(first) = root.first_child {
-        pass.push(COMPLETION, Task::Statements(first))?;
-    }
+    lower_binding::scope(&mut pass, COMPLETION, *root)?;
     while let Some(LowerFrame { dst, step }) = pass.pop()? {
         match step {
             Step::Statement(step) => lower_stmt::resume(&mut pass, dst, step)?,
@@ -135,11 +134,27 @@ where
                     }
                     pass.push(dst, Task::Node(id))?;
                 }
-                Task::Node(id) => {
+                Task::Node(id) | Task::Named(id, _) => {
                     let node = pass.take(id)?;
                     visit(&mut pass, dst, node)?;
                 }
                 Task::Patch(branch) => pass.patch(branch, pass.current())?,
+                Task::Abrupt(Exit::Jump {
+                    destination,
+                    target,
+                }) => {
+                    for index in
+                        (destination.checked_add(1).ok_or(Fault::Overflow)?..pass.depth()).rev()
+                    {
+                        if let Some((_, Task::Emit(Instruction::LeaveScope))) = pass.frame(index)? {
+                            pass.emit(Instruction::LeaveScope)?;
+                        }
+                    }
+                    pass.emit(Instruction::Jump { target })?;
+                }
+                Task::Abrupt(Exit::Return) => {
+                    pass.emit(Instruction::Return { src: dst })?;
+                }
                 Task::Emit(instruction) => {
                     pass.emit(instruction)?;
                 }
@@ -158,10 +173,16 @@ where
     H: LowerHost,
 {
     if node.kind == Kind::Block {
-        if let Some(id) = node.first_child {
-            pass.push(dst, Task::Statements(id))?;
-        }
-        return Ok(());
+        return lower_binding::scope(pass, dst, node);
+    }
+    if matches!(node.kind, Kind::Let | Kind::Var | Kind::Const) {
+        return pass.push(
+            dst,
+            Task::Statements(node.first_child.ok_or(Fault::InvalidState)?),
+        );
+    }
+    if node.kind == Kind::Binding {
+        return lower_binding::initialize(pass, dst, node);
     }
     if matches!(node.kind, Kind::Empty | Kind::Debugger) {
         return Ok(());

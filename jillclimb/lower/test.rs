@@ -8,7 +8,8 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    CodeHost, CompileOptions, Condition, Constant, ConstantId, Instruction, Register, Target,
+    CodeHost, CompileOptions, Condition, Constant, ConstantId, Declaration, Instruction, Register,
+    Target,
 };
 use lower::{LowerFrame, LowerHost, lower};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -67,6 +68,34 @@ where
     F: Future,
 {
     pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+}
+
+fn append(
+    nodes: &mut Vec<Node>,
+    source: &str,
+    kind: Kind,
+    token: &str,
+    children: &[usize],
+) -> usize {
+    let start = u32::try_from(source.find(token).unwrap()).unwrap();
+    let end = start + u32::try_from(token.len()).unwrap();
+    let index = nodes.len();
+    let mut first_child = None;
+    let mut subtree_start = u32::try_from(index).unwrap();
+    for &child in children.iter().rev() {
+        nodes[child].parent = Id::new(index);
+        nodes[child].next = first_child;
+        subtree_start = nodes[child].subtree_start;
+        first_child = Id::new(child);
+    }
+    nodes.push(Node {
+        kind,
+        token: Span { start, end },
+        first_child,
+        subtree_start,
+        ..Node::default()
+    });
+    index
 }
 
 /// Nested unary expressions use one register and an explicit host stack.
@@ -324,27 +353,8 @@ fn conditional_and_nullish() {
 fn nested_statement_jumps() {
     let source = r"a:b:do switch (0) {default: break; case 1: continue \u0061;} while(false);";
     let mut nodes = Vec::<Node>::new();
-    let mut add = |kind, token: &str, children: &[usize]| {
-        let start = u32::try_from(source.find(token).unwrap()).unwrap();
-        let end = start + u32::try_from(token.len()).unwrap();
-        let index = nodes.len();
-        let mut first_child = None;
-        let mut subtree_start = u32::try_from(index).unwrap();
-        for &child in children.iter().rev() {
-            nodes[child].parent = Id::new(index);
-            nodes[child].next = first_child;
-            subtree_start = nodes[child].subtree_start;
-            first_child = Id::new(child);
-        }
-        nodes.push(Node {
-            kind,
-            token: Span { start, end },
-            first_child,
-            subtree_start,
-            ..Node::default()
-        });
-        index
-    };
+    let mut add =
+        |kind, token: &str, children: &[usize]| append(&mut nodes, source, kind, token, children);
     let a = add(Kind::Identifier, "a", &[]);
     let b = add(Kind::Identifier, "b", &[]);
     let discr = add(Kind::Number, "0", &[]);
@@ -387,4 +397,82 @@ fn nested_statement_jumps() {
             target: Target(14)
         })
     );
+}
+
+/// Block lexicals enter an inner scope, while var bindings are created at
+/// script entry. Literal constants preserve isolated UTF-16 surrogates.
+#[test]
+fn block_bindings() {
+    let source = r"{ let \u0061 = '\uD800'; var b; typeof (missing); }";
+    let mut nodes = Vec::new();
+    let mut add =
+        |kind, token: &str, children: &[usize]| append(&mut nodes, source, kind, token, children);
+    let a = add(Kind::BindingIdentifier, r"\u0061", &[]);
+    let value = add(Kind::String, r"'\uD800'", &[]);
+    let binding = add(Kind::Binding, "", &[a, value]);
+    let local = add(Kind::Let, "", &[binding]);
+    let b = add(Kind::BindingIdentifier, "b", &[]);
+    let binding = add(Kind::Binding, "", &[b]);
+    let global = add(Kind::Var, "", &[binding]);
+    let name = add(Kind::Identifier, "missing", &[]);
+    let operand = add(Kind::Group, "", &[name]);
+    let query = add(Kind::Unary, "typeof", &[operand]);
+    let expr = add(Kind::ExpressionStatement, "", &[query]);
+    let block = add(Kind::Block, "", &[local, global, expr]);
+    add(Kind::Script, "", &[block]);
+
+    let mut budget = Budget::new(&Policy::default());
+    let Poll::Ready(Ok(program)) = poll(lower(
+        &Storage::default(),
+        &mut budget,
+        source,
+        CompileOptions::default(),
+        &nodes,
+    )) else {
+        panic!("lowering failed")
+    };
+    let text = |name| {
+        let Some(Constant::String(text)) = program.constant(name) else {
+            panic!("expected text")
+        };
+        program.text(text).unwrap().collect::<Vec<_>>()
+    };
+    let code = |at| program.instruction(Target(at)).unwrap();
+    let Instruction::Declare {
+        name,
+        kind: Declaration::Var,
+    } = code(0)
+    else {
+        panic!("var")
+    };
+    assert_eq!(text(name), [98]);
+    assert_eq!(code(1), Instruction::EnterScope);
+    let Instruction::Declare {
+        name,
+        kind: Declaration::Let,
+    } = code(2)
+    else {
+        panic!("let")
+    };
+    assert_eq!(text(name), [97]);
+    let Instruction::LoadConstant { dst, constant } = code(3) else {
+        panic!("load")
+    };
+    assert_eq!(text(constant), [0xd800]);
+    assert_eq!(dst, Register(1));
+    assert!(matches!(
+        code(4),
+        Instruction::Initialize {
+            src: Register(1),
+            ..
+        }
+    ));
+    assert!(matches!(
+        code(5),
+        Instruction::TypeofName {
+            dst: Register(0),
+            ..
+        }
+    ));
+    assert_eq!(code(6), Instruction::LeaveScope);
 }

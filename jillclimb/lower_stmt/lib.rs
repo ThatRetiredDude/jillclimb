@@ -10,7 +10,7 @@
 
 use bytecode::{BinaryOp, CodeHost, Condition, Constant, Instruction, Register, Target};
 use lexer::identifier_chars;
-use lower_core::{Pass, Slot, Task};
+use lower_core::{Exit, Pass, Slot, Task};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -396,10 +396,14 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
         Err(Fault::InvalidState)
     }
 
-    fn unwind(&mut self, _destination: usize, target: Target) -> Result<(), Fault<H::Error>> {
-        // TODO(anp) emit scope cleanup on abrupt jumps when lexical scopes land.
-        self.pass.emit(Instruction::Jump { target })?;
-        Ok(())
+    fn unwind(&mut self, destination: usize, target: Target) -> Result<(), Fault<H::Error>> {
+        self.pass.push(
+            self.dst,
+            Task::Abrupt(Exit::Jump {
+                destination,
+                target,
+            }),
+        )
     }
 
     // One forward exit jump serves any number of breaks without a

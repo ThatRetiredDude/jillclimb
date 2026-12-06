@@ -35,9 +35,30 @@ where
         let value = if pass.sizing() {
             0.0
         } else {
-            number(token.as_bytes(), || pass.charge(1))?
+            let (radix, digits) = lexer::numeric_parts(token);
+            number_parse::literal(digits.as_bytes(), radix, || pass.charge(1))?
+                .ok_or(Fault::InvalidState)?
         };
         return pass.load(dst, Constant::Number(value));
+    }
+    if matches!(node.kind, Kind::String | Kind::TemplatePart) {
+        let scanned = literal::scan(token).map_err(|_| Fault::InvalidState)?;
+        let constant = pass.string(scanned.cooked().ok_or(Fault::InvalidState)?)?;
+        pass.emit(Instruction::LoadConstant { dst, constant })?;
+        return Ok(());
+    }
+    if node.kind == Kind::Identifier {
+        let name = pass.name(node)?;
+        pass.emit(Instruction::LoadName { dst, name })?;
+        return Ok(());
+    }
+    if node.kind == Kind::PropertyName {
+        let constant = pass.name(node)?;
+        pass.emit(Instruction::LoadConstant { dst, constant })?;
+        return Ok(());
+    }
+    if node.kind == Kind::ComputedName {
+        return pass.push(dst, Task::Node(first()?));
     }
     if node.kind == Kind::Null {
         return pass.load(dst, Constant::Null);
@@ -50,6 +71,16 @@ where
         };
     }
     if node.kind == Kind::Unary {
+        let mut operand = first()?;
+        if token == "typeof" {
+            operand = pass.ungroup(operand)?;
+            if pass.node(operand)?.kind == Kind::Identifier {
+                let id = pass.take(operand)?;
+                let name = pass.name(id)?;
+                pass.emit(Instruction::TypeofName { dst, name })?;
+                return Ok(());
+            }
+        }
         let op = match token {
             "+" => UnaryOp::Plus,
             "-" => UnaryOp::Minus,
@@ -60,7 +91,7 @@ where
             _ => return Err(Fault::Unsupported),
         };
         pass.push(dst, Task::Emit(Instruction::Unary { dst, op, src: dst }))?;
-        return pass.push(dst, Task::Node(first()?));
+        return pass.push(dst, Task::Node(operand));
     }
     if node.kind == Kind::Binary {
         let left = first()?;
@@ -167,29 +198,4 @@ fn binary(token: &str) -> Option<BinaryOp> {
         "instanceof" => BinaryOp::InstanceOf,
         _ => return None,
     })
-}
-
-/// The scanner validates separators and excludes legacy numerals in strict code.
-fn number<E>(
-    token: &[u8],
-    mut charge: impl FnMut() -> Result<(), Fault<E>>,
-) -> Result<f64, Fault<E>> {
-    let (digits, radix) = match token {
-        [b'0', b'x' | b'X', digits @ ..] => (digits, 16),
-        [b'0', b'b' | b'B', digits @ ..] => (digits, 2),
-        [b'0', b'o' | b'O', digits @ ..] => (digits, 8),
-        [b'0', b'0'..=b'7', rest @ ..] => {
-            let mut radix = 8;
-            for digit in rest {
-                charge()?;
-                if !matches!(digit, b'0'..=b'7') {
-                    radix = 10;
-                    break;
-                }
-            }
-            (token, radix)
-        }
-        _ => (token, 10),
-    };
-    number_parse::literal(digits, radix, charge)?.ok_or(Fault::InvalidState)
 }
