@@ -419,3 +419,45 @@ pub fn raw<E>(source: &[u16], charge: impl FnMut() -> Result<(), E>) -> Result<(
     }
     Ok(())
 }
+
+/// ECMA-262 `QuoteJSONString`. Charge each output unit in the supplied sink.
+/// All input units produce output, including both halves of a surrogate pair.
+pub fn quote<E>(input: &[u16], mut write: impl FnMut(u16) -> Result<(), E>) -> Result<(), E> {
+    write(u16::from(b'"'))?;
+    let mut remaining = input;
+    while let Some((&unit, rest)) = remaining.split_first() {
+        remaining = rest;
+        if (0xd800..=0xdbff).contains(&unit)
+            && let Some((&low @ 0xdc00..=0xdfff, rest)) = remaining.split_first()
+        {
+            write(unit)?;
+            write(low)?;
+            remaining = rest;
+            continue;
+        }
+        let escape = match unit {
+            8 => b'b',
+            9 => b't',
+            10 => b'n',
+            12 => b'f',
+            13 => b'r',
+            0x22 => b'"',
+            0x5c => b'\\',
+            0..=0x1f | 0xd800..=0xdfff => b'u',
+            _ => {
+                write(unit)?;
+                continue;
+            }
+        };
+        write(u16::from(b'\\'))?;
+        write(u16::from(escape))?;
+        if escape == b'u' {
+            for shift in [12, 8, 4, 0] {
+                let digit = (unit >> shift) & 0xf;
+                let base = if digit < 10 { b'0' } else { b'a' - 10 };
+                write(u16::from(base).saturating_add(digit))?;
+            }
+        }
+    }
+    write(u16::from(b'"'))
+}

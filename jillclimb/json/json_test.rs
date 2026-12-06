@@ -216,3 +216,46 @@ fn raw_json_is_primitive() {
         ));
     }
 }
+
+fn quote(input: &[u16]) -> Vec<u16> {
+    let mut out = Vec::new();
+    json::quote(input, |unit| {
+        out.push(unit);
+        Ok::<_, Infallible>(())
+    })
+    .unwrap();
+    out
+}
+
+/// Short escapes and lower-case hex follow the ECMAScript spelling. Pairs
+/// survive, lone surrogates are escaped and forward slashes stay literal.
+#[test]
+fn quoted_strings_are_well_formed() {
+    let input = [
+        8, 9, 10, 12, 13, 34, 92, 47, 0, 31, 0xdacb, 0xd800, 0xdc00, 0xdefa,
+    ];
+    let expected = units(r#""\b\t\n\f\r\"\\/\u0000\u001f\udacb𐀀\udefa""#);
+    assert_eq!(quote(&input), expected);
+    for stop in 0..expected.len() {
+        let mut at = 0;
+        let result = json::quote(&input, |_| {
+            if at == stop {
+                return Err(at);
+            }
+            at += 1;
+            Ok(())
+        });
+        assert_eq!(result, Err(stop));
+    }
+}
+
+/// Every UTF-16 code unit survives the quote/parse/decode cycle.
+#[test]
+fn every_code_unit_round_trips() {
+    let input: Vec<_> = (0..=u16::MAX).collect();
+    let quoted = quote(&input);
+    let Kind::String(text) = read(&quoted).unwrap()[0].kind() else {
+        panic!("expected string")
+    };
+    assert_eq!(decode(text, &quoted), input);
+}
