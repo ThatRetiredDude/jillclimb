@@ -7,8 +7,11 @@ use core::mem::discriminant;
 
 use binary::{to_int32, to_uint32};
 use bytecode::{BinaryOp, UnaryOp};
+use immediate::to_number;
 use policy::Fault;
 use value::Value;
+
+pub use immediate::to_boolean;
 
 pub fn unary<E>(op: UnaryOp, value: Value) -> Result<Value, Fault<E>> {
     match op {
@@ -108,29 +111,6 @@ pub const fn comparison(op: BinaryOp, order: Option<Ordering>) -> bool {
             BinaryOp::Greater | BinaryOp::GreaterEqual | BinaryOp::NotEqual
         ),
         None => matches!(op, BinaryOp::NotEqual),
-    }
-}
-
-pub fn to_boolean<E>(value: Value) -> Result<bool, Fault<E>> {
-    match value {
-        Value::Undefined | Value::Null => Ok(false),
-        Value::Boolean(boolean) => Ok(boolean),
-        Value::Number(value) => Ok(!value.is_nan() && value != 0.0),
-        Value::Object(_) | Value::Symbol(_) => Ok(true),
-        Value::String(_) | Value::BigInt(_) => Err(Fault::Unsupported),
-    }
-}
-
-fn to_number<E>(value: Value) -> Result<f64, Fault<E>> {
-    match value {
-        Value::Undefined => Ok(f64::NAN),
-        Value::Null => Ok(0.0),
-        Value::Boolean(boolean) => Ok(f64::from(u8::from(boolean))),
-        Value::Number(value) => Ok(value),
-        // TODO(anp) Delegate these conversions to the heap-aware dispatcher.
-        Value::String(_) | Value::Object(_) | Value::Symbol(_) | Value::BigInt(_) => {
-            Err(Fault::Unsupported)
-        }
     }
 }
 

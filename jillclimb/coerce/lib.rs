@@ -251,16 +251,16 @@ where
 {
     budget.check(host)?;
     let number = match value {
-        Value::Undefined => f64::NAN,
-        Value::Null => 0.0,
-        Value::Boolean(boolean) => f64::from(u8::from(boolean)),
-        Value::Number(number) => number,
         Value::String(id) => {
             let units = strings.get(id).ok_or(Fault::InvalidState)?;
             number_parse::string_to_number(units, || budget.charge(host, Resource::Fuel, 1))?
         }
         Value::Symbol(_) | Value::BigInt(_) => return Ok(None),
-        Value::Object(_) => return Err(Fault::Unsupported),
+        Value::Undefined
+        | Value::Null
+        | Value::Boolean(_)
+        | Value::Number(_)
+        | Value::Object(_) => immediate::to_number(value)?,
     };
     Ok(Some(number))
 }
@@ -269,15 +269,16 @@ pub fn to_boolean<H>(heap: &Heap<H>, value: Value) -> Result<bool, Fault<H::Erro
 where
     H: HeapHost,
 {
-    Ok(match value {
-        Value::Undefined | Value::Null => false,
-        Value::Boolean(boolean) => boolean,
-        Value::Number(number) => !number.is_nan() && number != 0.0,
-        Value::String(id) => !heap.string(id)?.is_empty(),
-        Value::BigInt(id) => id != BigIntId::new(0),
-        Value::Object(id) => !heap.kind(id)?.is_html_dda(),
-        Value::Symbol(_) => true,
-    })
+    match value {
+        Value::String(id) => Ok(!heap.string(id)?.is_empty()),
+        Value::BigInt(id) => Ok(id != BigIntId::new(0)),
+        Value::Object(id) => Ok(!heap.kind(id)?.is_html_dda()),
+        Value::Undefined
+        | Value::Null
+        | Value::Boolean(_)
+        | Value::Number(_)
+        | Value::Symbol(_) => immediate::to_boolean(value),
+    }
 }
 
 /// Compare strings in UTF-16 code-unit order, charging each position examined.
