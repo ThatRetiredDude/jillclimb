@@ -203,13 +203,12 @@ impl<'a> Localized<'a> {
         {
             let code = code.code().ok_or(Fault::InvalidState)?;
             let name = if let Some(data) = table.currency(code) {
-                if data.one != data.other
-                    && self.label_category(table, false, end)? == PluralCategory::One
-                {
-                    data.one
+                let category = if data.varies() {
+                    self.label_category(table, false, end)?
                 } else {
-                    data.other
-                }
+                    PluralCategory::Other
+                };
+                data.name(category)
             } else {
                 code
             };
@@ -588,14 +587,12 @@ impl<'a> Localized<'a> {
                 if power != 0 {
                     let scale = number_round::compact_label(self.options, power, position)
                         .ok_or(Fault::InvalidState)?;
-                    let text = if scale.one != scale.other
-                        && self.label_category(table, true, None)? == PluralCategory::One
-                    {
-                        scale.one
+                    let category = if scale.varies() {
+                        self.label_category(table, true, None)?
                     } else {
-                        scale.other
+                        PluralCategory::Other
                     };
-                    label("compact", text, &mut emit)?;
+                    label("compact", scale.label(category), &mut emit)?;
                 }
             }
         }
@@ -843,20 +840,13 @@ fn unit_label<'a>(
             UnitDisplay::Long => &data.long,
         })
     };
-    let label = |p: &Patterns| {
-        if category == PluralCategory::One {
-            p.one
-        } else {
-            p.other
-        }
-    };
     let mut name = [0; UNIT_WIDTH];
     if let Some(complete) = patterns(unit.identifier(&mut name)?) {
-        let direct = label(complete);
+        let direct = complete.label(category);
         return Some((direct.before, direct.after));
     }
     let (first, last) = unit.names()?;
-    let first = label(patterns(first)?);
+    let first = patterns(first)?.label(category);
     let last = patterns(last?)?.per;
     let split = last.before.len().checked_add(first.before.len())?;
     let mut end = 0_usize;
