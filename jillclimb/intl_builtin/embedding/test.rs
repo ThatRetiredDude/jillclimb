@@ -131,3 +131,26 @@ fn numbering_systems() {
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
     }
 }
+
+/// Primary time zone identifiers include UTC and preserve country boundaries.
+/// Link spellings such as US/Eastern are absent from this sorted inventory.
+#[test]
+fn primary_time_zones() {
+    let source = r"
+        const zones = Intl.supportedValuesOf('timeZone');
+        let valid = true;
+        let found = 0;
+        for (let i = 0; i < zones.length; ++i) {
+            const zone = zones[i];
+            if (i > 0 && zones[i - 1] >= zone) valid = false;
+            if (zone === 'UTC' || zone === 'America/New_York' ||
+                zone === 'Atlantic/Reykjavik') found += 1;
+            if (zone === 'US/Eastern' || zone === 'Etc/GMT') valid = false;
+        }
+        valid && found === 3 && zones.length === 450;
+    ";
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}

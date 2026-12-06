@@ -193,8 +193,7 @@ where
         } else if name == b"numberingSystem".map(u16::from) {
             Inventory::NumberingSystem
         } else if name == b"timeZone".map(u16::from) {
-            // TODO(anp) integrate the primary identifiers from pinned IANA data.
-            Inventory::Fixed(&["UTC"])
+            Inventory::Fixed(time_zone::primary_names())
         } else if name == b"collation".map(u16::from) {
             // TODO(anp) use the available collations from Intl.Collator.
             return Err(Fault::Unsupported);

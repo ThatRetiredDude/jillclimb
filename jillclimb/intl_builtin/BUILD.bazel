@@ -19,6 +19,7 @@ interpreter_library(
         "//jillclimb/numbering_system",
         "//jillclimb/policy",
         "//jillclimb/segment",
+        "//jillclimb/time_zone",
         "//jillclimb/to_object",
         "//jillclimb/value",
     ],
