@@ -373,3 +373,40 @@ fn detach_buffer_from_callback() {
         ));
     }
 }
+
+/// The web slot does not propagate to bound functions or prototypes.
+/// Consumers of `ToBoolean` and `IsCallable` have distinct results for it.
+#[test]
+fn web_consumers() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let realm = Realm::new(&host, &policy);
+        let binding = HostBinding::HtmlDda {
+            service: ExtensionId::new(1),
+        };
+        run(realm.install(None, "legacy", binding)).unwrap();
+        for source in [
+            "typeof legacy === 'undefined' && (legacy && 1) === legacy && (legacy || 7) === 7",
+            "let obj = {}; obj.slot = legacy; obj.slot ??= 2; obj.slot === legacy",
+            "var calls = 0; legacy.valueOf = function() {calls++;return 0}; legacy == null && null == legacy && legacy == undefined && undefined == legacy && calls === 0",
+            "legacy == false && 0 == legacy && calls === 2 && legacy !== false",
+            "!!Object.create(legacy) && typeof Object.create(legacy) === 'object'",
+            "Object.is(legacy, legacy) && !Object.is(legacy, undefined)",
+            "Object.defineProperty(obj, 'hidden', {value:legacy,enumerable:legacy}); !Object.getOwnPropertyDescriptor(obj, 'hidden').enumerable",
+            "Array.isArray([1]) && [1,2].filter(function(){return legacy}).length === 0",
+            "[0,4].filter(legacy)[0] === 4",
+            "Promise.resolve(11).then(legacy); true",
+        ] {
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy))
+                .unwrap_or_else(|err| panic!("{source}: {err:?}"));
+            let result = run(realm.execute(&program));
+            assert!(
+                matches!(result, Ok(Value::Boolean(true))),
+                "{source}: {result:?}"
+            );
+        }
+        assert_eq!(host.requests.get(), 2);
+        run(realm.run_next_job()).unwrap();
+        assert_eq!(host.requests.get(), 3);
+    }
+}
