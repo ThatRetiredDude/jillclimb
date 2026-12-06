@@ -931,6 +931,18 @@ pub fn parse<'n, E>(
     Parser::new(Cursor::pattern(pattern), flags, slots, step)?.parse(flags)
 }
 
+/// Parse packed little-endian UTF-16 literal operands. Truncated units
+/// are rejected and lone surrogates keep their exact spelling.
+pub fn parse_encoded<'n, E>(
+    pattern: &[u8],
+    flags: &[u8],
+    slots: &'n mut [Slot],
+    step: impl FnMut() -> Result<(), E>,
+) -> Result<Pattern<'n>, Error<E>> {
+    let (cursor, flags) = Cursor::encoded(pattern, flags).ok_or(Error::Syntax)?;
+    Parser::new(cursor, flags, slots, step)?.parse(flags)
+}
+
 /// Parse one complete token including both slash delimiters and flags.
 pub fn parse_literal<'n, E>(
     literal: &str,

@@ -260,3 +260,68 @@ fn context_sensitive_punctuation() {
         assert_eq!(syntax(invalid), Err(Error::Syntax), "{invalid}");
     }
 }
+
+/// Packed, unaligned pool operands preserve surrogate units and Unicode
+/// pairs. Invalid flags, truncated units and malformed syntax fail early.
+#[test]
+fn bytecode_operands() {
+    let mut slots = [Slot::default(); 12];
+    let bytes = [0, 0, 216, 0, 220];
+    let p = regexp::parse_encoded(&bytes[1..], &[b'u', 0], &mut slots, STEP).unwrap();
+    assert_eq!(p.node(p.root()), Some(Node::Literal(0x10000, p.flags())));
+    let p = regexp::parse_encoded(&bytes[1..3], &[b'v', 0], &mut slots, STEP).unwrap();
+    assert_eq!(p.node(p.root()), Some(Node::Literal(0xd800, p.flags())));
+    for (source, flags) in [
+        (&bytes[..], &[][..]),
+        (&bytes[1..], b"u".as_slice()),
+        (&bytes[1..], &[b'g', 1]),
+        (&bytes[1..], &[b'u', 0, b'v', 0]),
+        (&bytes[1..], &[b'y', 0, b'y', 0]),
+        (&[b'[', 0], &[]),
+    ] {
+        assert!(matches!(
+            regexp::parse_encoded(source, flags, &mut slots, STEP),
+            Err(Error::Syntax)
+        ));
+    }
+    assert!(matches!(
+        regexp::parse_encoded(&bytes[1..], &[], &mut slots, || Err(7)),
+        Err(Error::Work(7))
+    ));
+}
+
+/// The packed literal reader uses lexical delimiter constraints. Runtime
+/// constructor patterns may instead be empty or contain raw slash or LF.
+#[test]
+fn packed_literal_delimiters() {
+    let mut slots = [Slot::default(); 16];
+    for input in [
+        "",
+        "/",
+        "a/b",
+        "\n",
+        "\\\n",
+        "\r",
+        "\\\r",
+        "\u{2028}",
+        "\\\u{2029}",
+    ] {
+        let units = input.encode_utf16().collect::<Vec<_>>();
+        let bytes = units
+            .iter()
+            .flat_map(|u| u.to_le_bytes())
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            regexp::parse_encoded(&bytes, &[], &mut slots, STEP),
+            Err(Error::Syntax)
+        ));
+        parse(&units, Flags::default(), &mut slots, STEP).unwrap();
+    }
+    for input in [r"\/", "[/]", r"\n", r"\u2028"] {
+        let bytes = input
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        regexp::parse_encoded(&bytes, &[b'u', 0], &mut slots, STEP).unwrap();
+    }
+}

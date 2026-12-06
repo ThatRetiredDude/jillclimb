@@ -97,6 +97,21 @@ impl<'a> Cursor<'a> {
         Self::new(Source::Units(units))
     }
 
+    /// Read packed UTF-16 pool entries without assuming alignment or
+    /// allocating a second copy of an untrusted pattern.
+    pub fn encoded(bytes: &'a [u8], letters: &[u8]) -> Option<(Self, Flags)> {
+        let (units, tail) = bytes.as_chunks::<2>();
+        let (letters, end) = letters.as_chunks::<2>();
+        if units.is_empty() || !tail.is_empty() || !end.is_empty() {
+            return None;
+        }
+        let mut flags = Flags::default();
+        for &unit in letters {
+            flags.add(u8::try_from(u16::from_le_bytes(unit)).ok()?)?;
+        }
+        Some((Self::new(Source::Encoded(units)), flags))
+    }
+
     /// Expects one lexically complete `RegularExpressionLiteral`.
     pub fn literal(text: &'a str) -> Option<(Self, Flags)> {
         let body = text.strip_prefix('/')?;
@@ -142,6 +157,14 @@ impl<'a> Cursor<'a> {
                     None
                 }
             }
+            Source::Encoded(units) => {
+                if let Some((&first, rest)) = units.split_first() {
+                    *units = rest;
+                    Some(u16::from_le_bytes(first))
+                } else {
+                    None
+                }
+            }
             Source::Literal(units) => units.next(),
         };
     }
@@ -174,7 +197,7 @@ impl<'a> Cursor<'a> {
         let mut captures = Captures::default();
         let mut class_depth = 0usize;
         let mut escaped = false;
-        let literal = matches!(self.rest, Source::Literal(_));
+        let literal = matches!(self.rest, Source::Literal(_) | Source::Encoded(_));
         while let Some(unit) = self.head {
             step().map_err(Error::Work)?;
             let ch = self.ascii();
@@ -505,6 +528,7 @@ impl<'a> Cursor<'a> {
 #[derive(Clone)]
 enum Source<'a> {
     Units(&'a [u16]),
+    Encoded(&'a [[u8; 2]]),
     Literal(EncodeUtf16<'a>),
 }
 
