@@ -11,6 +11,7 @@ use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, Integrity};
 use intrinsic::ObjectMethod;
 use object_definitions::Target;
+use object_integrity::Request;
 use own_properties::Properties;
 use policy::{Budget, Fault, Resource};
 use to_object::to_object;
@@ -42,6 +43,7 @@ impl Resume {
     {
         match self.0 {
             Action::Prototype(_)
+            | Action::Integrity(_)
             | Action::Value(_)
             | Action::Tag(_)
             | Action::Property(_)
@@ -56,6 +58,7 @@ impl Resume {
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Prototype(object_prototype::Resume),
+    Integrity(object_integrity::Resume),
     Value(Returned),
     Tag(object_tag::Resume),
     Property(object_property::Resume),
@@ -79,6 +82,7 @@ enum Returned {
 
 enum Operation {
     Prototype,
+    Integrity(Request),
     Assign,
     Property,
     Done(BuiltinStep),
@@ -122,7 +126,12 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    match prepare(host, budget, heap, method, call)? {
+    budget.check(host)?;
+    match prepare(method, call) {
+        Operation::Integrity(request) => {
+            let step = request.begin(host, budget, heap, call.arg(0))?;
+            Ok(step.map_resume(|next| Resume(Action::Integrity(next))))
+        }
         Operation::Prototype => invoke!(
             Prototype,
             object_prototype::begin(host, budget, heap, method, call)
@@ -150,84 +159,42 @@ where
     }
 }
 
-fn prepare<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    method: ObjectMethod,
-    call: Call<'_>,
-) -> Result<Operation, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    budget.check(host)?;
+fn prepare(method: ObjectMethod, call: Call<'_>) -> Operation {
     if call.new_target.is_some() && method != ObjectMethod::Constructor {
-        return Ok(Operation::Done(TYPE_ERROR));
+        return Operation::Done(TYPE_ERROR);
     }
     let arg = call.arg(0);
-    let step = match method {
+    match method {
         ObjectMethod::Create => {
             let prototype = if let Value::Object(id) = arg {
                 Some(id)
             } else if matches!(arg, Value::Null) {
                 None
             } else {
-                return Ok(Operation::Done(TYPE_ERROR));
+                return Operation::Done(TYPE_ERROR);
             };
-            return Ok(Operation::Definitions(Target::Create(prototype)));
+            Operation::Definitions(Target::Create(prototype))
         }
         ObjectMethod::DefineProperties => {
             let Value::Object(object) = arg else {
-                return Ok(Operation::Done(TYPE_ERROR));
+                return Operation::Done(TYPE_ERROR);
             };
-            return Ok(Operation::Definitions(Target::Existing(object)));
+            Operation::Definitions(Target::Existing(object))
         }
-        ObjectMethod::Is => Return(Value::Boolean(arg.same_value(call.arg(1)))),
-        ObjectMethod::IsExtensible => {
-            let extensible = if let Value::Object(id) = arg {
-                heap.extensible(id)?
-            } else {
-                false
-            };
-            Return(Value::Boolean(extensible))
-        }
-        ObjectMethod::PreventExtensions => {
-            if let Value::Object(id) = arg {
-                heap.prevent_extensions(host, budget, id)?;
-            }
-            Return(arg)
-        }
-        ObjectMethod::Seal | ObjectMethod::Freeze => {
-            if let Value::Object(id) = arg {
-                let level = if method == ObjectMethod::Seal {
-                    Integrity::Sealed
-                } else {
-                    Integrity::Frozen
-                };
-                heap.set_integrity(host, budget, id, level)?;
-            }
-            Return(arg)
-        }
-        ObjectMethod::IsSealed | ObjectMethod::IsFrozen => {
-            let level = if method == ObjectMethod::IsSealed {
-                Integrity::Sealed
-            } else {
-                Integrity::Frozen
-            };
-            let holds = if let Value::Object(id) = arg {
-                heap.test_integrity(host, budget, id, level)?
-            } else {
-                true
-            };
-            Return(Value::Boolean(holds))
-        }
+        ObjectMethod::Is => Operation::Done(Return(Value::Boolean(arg.same_value(call.arg(1))))),
+        ObjectMethod::IsExtensible => Operation::Integrity(Request::IsExtensible),
+        ObjectMethod::PreventExtensions => Operation::Integrity(Request::Prevent),
+        ObjectMethod::Seal => Operation::Integrity(Request::Set(Integrity::Sealed)),
+        ObjectMethod::Freeze => Operation::Integrity(Request::Set(Integrity::Frozen)),
+        ObjectMethod::IsSealed => Operation::Integrity(Request::Test(Integrity::Sealed)),
+        ObjectMethod::IsFrozen => Operation::Integrity(Request::Test(Integrity::Frozen)),
         ObjectMethod::Constructor
         | ObjectMethod::GetPrototypeOf
         | ObjectMethod::SetPrototypeOf
         | ObjectMethod::ProtoGet
         | ObjectMethod::ProtoSet
         | ObjectMethod::IsPrototypeOf
-        | ObjectMethod::ValueOf => return Ok(Operation::Prototype),
+        | ObjectMethod::ValueOf => Operation::Prototype,
         ObjectMethod::HasOwn
         | ObjectMethod::HasOwnProperty
         | ObjectMethod::PropertyIsEnumerable
@@ -236,23 +203,18 @@ where
         | ObjectMethod::DefineGetter
         | ObjectMethod::DefineSetter
         | ObjectMethod::LookupGetter
-        | ObjectMethod::LookupSetter => return Ok(Operation::Property),
-        ObjectMethod::ToString => return Ok(Operation::Tag),
-        ObjectMethod::ToLocaleString => return Ok(Operation::LocaleString),
-        ObjectMethod::GetOwnPropertyNames => return Ok(Operation::Own(Properties::Names)),
-        ObjectMethod::GetOwnPropertySymbols => return Ok(Operation::Own(Properties::Symbols)),
-        ObjectMethod::GetOwnPropertyDescriptors => {
-            return Ok(Operation::Own(Properties::Descriptors));
-        }
-        ObjectMethod::Keys => return Ok(Operation::Own(Properties::Keys)),
-        ObjectMethod::Entries => return Ok(Operation::Own(Properties::Entries)),
-        ObjectMethod::Values => return Ok(Operation::Own(Properties::Values)),
-        ObjectMethod::Assign => return Ok(Operation::Assign),
-        ObjectMethod::FromEntries | ObjectMethod::GroupBy => {
-            return Ok(Operation::Iterable);
-        }
-    };
-    Ok(Operation::Done(step))
+        | ObjectMethod::LookupSetter => Operation::Property,
+        ObjectMethod::ToString => Operation::Tag,
+        ObjectMethod::ToLocaleString => Operation::LocaleString,
+        ObjectMethod::GetOwnPropertyNames => Operation::Own(Properties::Names),
+        ObjectMethod::GetOwnPropertySymbols => Operation::Own(Properties::Symbols),
+        ObjectMethod::GetOwnPropertyDescriptors => Operation::Own(Properties::Descriptors),
+        ObjectMethod::Keys => Operation::Own(Properties::Keys),
+        ObjectMethod::Entries => Operation::Own(Properties::Entries),
+        ObjectMethod::Values => Operation::Own(Properties::Values),
+        ObjectMethod::Assign => Operation::Assign,
+        ObjectMethod::FromEntries | ObjectMethod::GroupBy => Operation::Iterable,
+    }
 }
 
 pub async fn resume<H>(
@@ -267,6 +229,12 @@ where
     H: HeapHost,
 {
     let use_value = match state.0 {
+        Action::Integrity(next) => {
+            return invoke!(
+                Integrity,
+                object_integrity::resume(host, budget, heap, next, result)
+            );
+        }
         Action::Prototype(next) => {
             return invoke!(
                 Prototype,

@@ -105,6 +105,28 @@ impl Realm {
         Value::Object(attrs)
     }
 
+    fn definition(
+        &self,
+        step: CallStep<object_builtin::Resume>,
+        target: Value,
+        key: Value,
+    ) -> (object_builtin::Resume, ObjectId) {
+        let CallStep::Call {
+            args: Arguments::Three([_, _, Value::Object(attrs)]),
+            ..
+        } = step
+        else {
+            panic!("missing internal definition")
+        };
+        let next = self.request(
+            step,
+            Intrinsic::ReflectDefineProperty,
+            &[target, key, Value::Object(attrs)],
+        );
+        assert_eq!(self.heap.prototype(attrs).unwrap(), None);
+        (next, attrs)
+    }
+
     fn put(&mut self, object: ObjectId, name: &str, value: Value) {
         ready(self.heap.reserve(&Local, &mut self.budget, 2, name.len())).unwrap();
         let key = PropertyKey::String(
@@ -1538,4 +1560,138 @@ fn primitive_prototype_queries() {
     ));
     assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
     assert_eq!(r.heap.slot_count().unwrap(), slots);
+}
+
+/// Seal defines every key without a descriptor read. Freeze skips a
+/// missing property and writes the writable flag only for data properties.
+#[test]
+fn proxy_integrity_changes() {
+    let mut r = Realm::new();
+    let target = r.proxy();
+    let sym = Value::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let data = r.text("data");
+    let gone = r.text("gone");
+    let keys = r.array(&[gone, data, sym]);
+    let desc = r.attrs(false);
+    let accessor = r.object(Value::Null);
+    r.put(accessor, "configurable", Value::Boolean(true));
+    r.put(accessor, "enumerable", Value::Boolean(false));
+    r.put(accessor, "get", Value::Undefined);
+    r.put(accessor, "set", Value::Undefined);
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[target],
+    };
+    for method in [ObjectMethod::Seal, ObjectMethod::Freeze] {
+        let step = r.begin(method, call);
+        let next = r.request(step, Intrinsic::ReflectPreventExtensions, &[target]);
+        let step = r.resume(next, call, Ok(Value::Boolean(true)));
+        let next = r.request(step, Intrinsic::ReflectOwnKeys, &[target]);
+        let mut step = r.resume(next, call, Ok(keys));
+        for (key, attrs) in [
+            (gone, Value::Undefined),
+            (data, desc),
+            (sym, Value::Object(accessor)),
+        ] {
+            if method == ObjectMethod::Freeze {
+                let next = r.request(
+                    step,
+                    Intrinsic::ReflectGetOwnPropertyDescriptor,
+                    &[target, key],
+                );
+                step = r.resume(next, call, Ok(attrs));
+                if key == gone {
+                    continue;
+                }
+            }
+            let (next, attrs) = r.definition(step, target, key);
+            let flag = r.key("configurable");
+            assert_eq!(r.read(attrs, flag), Value::Boolean(false));
+            let locked = method == ObjectMethod::Freeze && key == data;
+            assert_eq!(
+                r.heap.own_key_count(&Local, &mut r.budget, attrs).unwrap(),
+                if locked { 2 } else { 1 }
+            );
+            if locked {
+                let flag = r.key("writable");
+                assert_eq!(r.read(attrs, flag), Value::Boolean(false));
+            }
+            step = r.resume(next, call, Ok(Value::Boolean(true)));
+        }
+        let CallStep::Complete(outcome) = step else {
+            panic!()
+        };
+        assert_eq!(outcome, Return(target));
+    }
+}
+
+/// A rejected prevention or definition raises `TypeError`. Integrity tests
+/// stop at the first disqualifying property, including a writable symbol.
+#[test]
+fn proxy_integrity_short_circuits() {
+    let mut r = Realm::new();
+    let target = r.proxy();
+    let sym = Value::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let tail = r.text("tail");
+    let keys = r.array(&[sym, tail]);
+    let desc = r.attrs(false);
+    let Value::Object(id) = desc else { panic!() };
+    r.put(id, "configurable", Value::Boolean(false));
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[target],
+    };
+    for method in [
+        ObjectMethod::Seal,
+        ObjectMethod::Freeze,
+        ObjectMethod::PreventExtensions,
+    ] {
+        let step = r.begin(method, call);
+        let next = r.request(step, Intrinsic::ReflectPreventExtensions, &[target]);
+        let CallStep::Complete(outcome) = r.resume(next, call, Ok(Value::Boolean(false))) else {
+            panic!()
+        };
+        assert_eq!(outcome, TYPE_ERROR);
+    }
+    let step = r.begin(ObjectMethod::Seal, call);
+    let next = r.request(step, Intrinsic::ReflectPreventExtensions, &[target]);
+    let step = r.resume(next, call, Ok(Value::Boolean(true)));
+    let next = r.request(step, Intrinsic::ReflectOwnKeys, &[target]);
+    let step = r.resume(next, call, Ok(keys));
+    let (next, _) = r.definition(step, target, sym);
+    let CallStep::Complete(outcome) = r.resume(next, call, Ok(Value::Boolean(false))) else {
+        panic!()
+    };
+    assert_eq!(outcome, TYPE_ERROR);
+    for method in [ObjectMethod::IsFrozen, ObjectMethod::IsSealed] {
+        let step = r.begin(method, call);
+        let next = r.request(step, Intrinsic::ReflectIsExtensible, &[target]);
+        let step = r.resume(next, call, Ok(Value::Boolean(false)));
+        let next = r.request(step, Intrinsic::ReflectOwnKeys, &[target]);
+        let step = r.resume(next, call, Ok(keys));
+        let next = r.request(
+            step,
+            Intrinsic::ReflectGetOwnPropertyDescriptor,
+            &[target, sym],
+        );
+        let step = r.resume(next, call, Ok(desc));
+        if method == ObjectMethod::IsFrozen {
+            assert!(matches!(
+                step,
+                CallStep::Complete(Return(Value::Boolean(false)))
+            ));
+        } else {
+            let next = r.request(
+                step,
+                Intrinsic::ReflectGetOwnPropertyDescriptor,
+                &[target, tail],
+            );
+            assert!(matches!(
+                r.resume(next, call, Ok(Value::Undefined)),
+                CallStep::Complete(Return(Value::Boolean(true)))
+            ));
+        }
+    }
 }

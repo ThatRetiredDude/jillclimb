@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/object_definitions",
+        "//jillclimb/object_integrity",
         "//jillclimb/object_iterable",
         "//jillclimb/object_property",
         "//jillclimb/object_prototype",
