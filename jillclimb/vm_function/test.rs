@@ -618,6 +618,28 @@ fn paired_private_accessors() {
     );
 }
 
+/// Freezing ordinary properties leaves private elements independent.
+/// A setter-only accessor still participates in a private brand check.
+#[test]
+fn frozen_private_receiver() {
+    expect(
+        "
+        class Base { constructor(o) { return o } }
+        class Derived extends Base {
+            #value = 41;
+            set #write(v) { this.#value = v }
+            static update(o) {
+                if (!(#write in o)) return false;
+                o.#write = o.#value + 1;
+                return o.#value === 42;
+            }
+        }
+        const o = Object.freeze({});
+        new Derived(o) === o && Derived.update(o) && Object.isFrozen(o)
+    ",
+    );
+}
+
 /// A substituted receiver may be the class itself. Reinstalling its
 /// brand fails after binding this and before running the fields again.
 #[test]
