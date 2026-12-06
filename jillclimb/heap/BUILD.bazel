@@ -39,6 +39,7 @@ host_test(
         "//jillclimb/bootstrap",
         "//jillclimb/collator_style",
         "//jillclimb/date_style",
+        "//jillclimb/display_style",
         "//jillclimb/disposal",
         "//jillclimb/duration",
         "//jillclimb/duration_style",

@@ -4918,3 +4918,53 @@ fn reject_executing_helper() {
         Err(SnapshotError::Invalid)
     ));
 }
+
+/// Display names carry one of 42 language, style and fallback combinations.
+/// Every reserved encoding must release the staged heap under either preset.
+#[test]
+fn restored_display_names() {
+    use display_style::{Fallback, LanguageDisplay, Settings, Style};
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        let settings = Settings {
+            kind: display_style::Kind::Language(LanguageDisplay::Standard),
+            style: Style::Narrow,
+            fallback: Fallback::None,
+        };
+        let kind = ObjectKind::DisplayNames(settings);
+        let object = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+        assert_eq!(saved.0.back(), Some(&Atom::U8(49)));
+        let mut accepted = 0;
+        for token in 0..=u8::MAX {
+            let mut data = saved.clone();
+            *data.0.back_mut().unwrap() = Atom::U8(token);
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            let result = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
+            if matches!(token, 0..=6 | 8..=14 | 16..=22 | 32..=38 | 40..=46 | 48..=54) {
+                let restored = result.unwrap();
+                input.finish().unwrap();
+                let ObjectKind::DisplayNames(decoded) = restored.kind(object).unwrap() else {
+                    panic!("lost display names")
+                };
+                assert_eq!(decoded.token(), token);
+                if token == 49 {
+                    assert_eq!(decoded, settings);
+                    assert_eq!(Packet::capture(&host, &staging, &restored).0.0, saved.0);
+                }
+                accepted += 1;
+            } else {
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
+                assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            }
+            assert_eq!(host.live.get(), 0);
+        }
+        assert_eq!(accepted, 42);
+    }
+}

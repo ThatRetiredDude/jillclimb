@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/collection",
         "//jillclimb/date",
         "//jillclimb/date_record",
+        "//jillclimb/display_style",
         "//jillclimb/disposal",
         "//jillclimb/duration_record",
         "//jillclimb/intrinsic",

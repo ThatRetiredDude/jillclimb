@@ -107,6 +107,7 @@ pub enum ObjectKind {
         buffer: ObjectId,
         view: DataView,
     },
+    DisplayNames(display_style::Settings),
     Locale(StringId),
     DateTimeFormat {
         locale: StringId,

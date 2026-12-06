@@ -483,6 +483,10 @@ where
             out.u8(7)?;
             out.u32(id.index())
         }
+        ObjectKind::DisplayNames(settings) => {
+            out.u8(73)?;
+            out.u8(settings.token())
+        }
         ObjectKind::Locale(id) => {
             out.u8(23)?;
             out.u32(id.index())
@@ -729,6 +733,9 @@ where
         77 => ObjectKind::DurationFormat(duration_record::read(input)?),
         81 => ObjectKind::Duration(duration_fields(input)?),
         7 => ObjectKind::String(StringId::new(input.u32()?)),
+        73 => ObjectKind::DisplayNames(
+            display_style::Settings::from_token(input.u8()?).ok_or(SnapshotError::Invalid)?,
+        ),
         23 => ObjectKind::Locale(StringId::new(input.u32()?)),
         24 => ObjectKind::DateTimeFormat {
             locale: StringId::new(input.u32()?),

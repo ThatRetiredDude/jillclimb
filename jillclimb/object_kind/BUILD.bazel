@@ -9,6 +9,7 @@ interpreter_library(
         "//jillclimb/collator_style",
         "//jillclimb/collection",
         "//jillclimb/date_style",
+        "//jillclimb/display_style",
         "//jillclimb/disposal",
         "//jillclimb/duration_style",
         "//jillclimb/intrinsic",
