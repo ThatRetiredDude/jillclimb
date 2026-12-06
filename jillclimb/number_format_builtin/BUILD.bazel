@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "number_format_builtin",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/locale_list",
+        "//jillclimb/number_localize",
+        "//jillclimb/number_round",
+        "//jillclimb/number_style",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)

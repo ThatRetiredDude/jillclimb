@@ -330,3 +330,32 @@ fn zero_storage() {
     );
     assert_eq!(realm.budget.used(Resource::MemoryBytes), 0);
 }
+
+/// Locale validation follows receiver validation and precedes options.
+/// The English default groups digits and preserves negative zero.
+#[test]
+fn locale_strings() {
+    let mut realm = Realm::new(&Policy::default());
+    let method = NumberMethod::ToLocaleString;
+    for (number, expected) in [
+        (-0.0, "-0"),
+        (12_345.678_5, "12,345.679"),
+        (f64::NEG_INFINITY, "-∞"),
+    ] {
+        let value = realm.call(method, Value::Number(number), &[]);
+        assert_eq!(value, BuiltinStep::Return(realm.text(expected)));
+    }
+    let invalid = realm.text("en_US");
+    assert_eq!(
+        realm.call(method, Value::Null, &[invalid]),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    assert_eq!(
+        realm.call(method, Value::Number(0.0), &[invalid, Value::Null]),
+        BuiltinStep::Error(ErrorKind::Range)
+    );
+    assert_eq!(
+        realm.call(method, Value::Number(0.0), &[Value::Undefined, Value::Null]),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+}

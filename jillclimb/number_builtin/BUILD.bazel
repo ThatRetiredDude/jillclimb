@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/number",
         "//jillclimb/number_format",
+        "//jillclimb/number_format_builtin",
         "//jillclimb/number_parse",
         "//jillclimb/policy",
         "//jillclimb/to_object",
