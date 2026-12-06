@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = [
         "//jillclimb/runtime/bytecode:__subpackages__",
+        "//tests/suites/bytecode/cache_history:__pkg__",
         "//tests/suites/bytecode/records:__pkg__",
     ],
     deps = ["//jillclimb/runtime/bytecode/code_history"],

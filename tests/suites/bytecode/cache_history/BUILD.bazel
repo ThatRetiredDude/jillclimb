@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "cache_history_test",
+    src = "replay.rs",
+    compile_data = [
+        "SHA256SUMS",
+        "bodies.tsv",
+        "cases.tsv",
+        "headers.tsv",
+    ],
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode/records",
+        "//tests/conformance/host",
+    ],
+)
