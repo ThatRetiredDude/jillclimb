@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::pending;
+use std::num::NonZeroU32;
 use std::pin::pin;
 use std::rc::Rc;
 use std::str::ParseBoolError;
@@ -19,7 +20,7 @@ use heap::{
 };
 use heap_record::{KeyRole, Record};
 use intrinsic::{Builtin, FunctionMethod, Intrinsic, IteratorField, WellKnownSymbol};
-use iterator_state::{Cursor, Operation, State};
+use iterator_state::{BufferKind, Buffered, Cursor, Operation, State};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -5338,6 +5339,92 @@ fn iterator_helper_states() {
                 ..live
             },
             operation == Operation::Take,
+        );
+    }
+}
+
+/// A sliding window needs one full block and at most one strictly
+/// shorter tail. Neither list may cross an earlier ownership boundary.
+#[test]
+fn buffered_iterator_states() {
+    let object = |kind| Record::Object {
+        kind,
+        prototype: None,
+        extensible: true,
+    };
+    let item = |previous| Record::Argument(Some((previous, Value::Object(ObjectId::new(0)))));
+    let image = |buffer, valid| {
+        let entries = [
+            object(ObjectKind::Ordinary),
+            object(ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call))),
+            Record::Argument(None),
+            object(ObjectKind::IteratorHelper(State::Buffered(buffer))),
+            Record::Argument(None),
+            item(4),
+            item(5),
+            item(4),
+            Record::Argument(None),
+            item(8),
+            item(9),
+            item(2),
+            item(11),
+        ];
+        check_image(&entries, &[], valid);
+    };
+    let initial = Buffered {
+        iterator: ObjectId::new(0),
+        next: Some(ObjectId::new(1)),
+        width: NonZeroU32::new(3).unwrap(),
+        kind: BufferKind::Windows { partial: true },
+    };
+    let sliding = |full, tail| Buffered {
+        kind: BufferKind::Sliding { full, tail },
+        ..initial
+    };
+    let live = sliding(6, Some(9));
+    image(initial, true);
+    image(sliding(6, None), true);
+    image(live, true);
+    for full in [0, 1, 2, 3, 4, 5, 9, 12, u32::MAX] {
+        image(sliding(full, None), false);
+    }
+    for tail in [1, 5, 6, 7, 8, 10, 11, u32::MAX] {
+        image(sliding(6, Some(tail)), false);
+    }
+    for width in [1, 2, 4, u32::MAX] {
+        let width = NonZeroU32::new(width).unwrap();
+        image(Buffered { width, ..initial }, true);
+        image(Buffered { width, ..live }, false);
+    }
+    for next in [None, Some(ObjectId::new(0))] {
+        image(Buffered { next, ..initial }, true);
+        image(Buffered { next, ..live }, false);
+        for yielded in [true, false] {
+            image(
+                Buffered {
+                    kind: BufferKind::Chunks { yielded },
+                    next,
+                    ..initial
+                },
+                !yielded,
+            );
+        }
+    }
+    for index in [2, 3, 6, u32::MAX] {
+        let id = ObjectId::new(index);
+        image(
+            Buffered {
+                iterator: id,
+                ..initial
+            },
+            false,
+        );
+        image(
+            Buffered {
+                next: Some(id),
+                ..initial
+            },
+            false,
         );
     }
 }

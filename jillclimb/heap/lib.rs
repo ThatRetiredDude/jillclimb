@@ -4,7 +4,7 @@
 #![no_std]
 
 use core::num::NonZeroU32;
-use core::ops::{Deref, DerefMut};
+use core::ops::{Deref, DerefMut, Range};
 use core::pin::pin;
 
 use disposal::{Action, List, Mode, ResourceId, Stack};
@@ -1054,7 +1054,12 @@ impl<H: HeapHost> Heap<H> {
         let Value::Object(id) = token else {
             return Err(Fault::InvalidState);
         };
-        let list = ArgumentList(id.index());
+        self.argument_list_at(id.index())
+    }
+
+    /// Resolve a private list link stored by an iterator window.
+    pub fn argument_list_at(&self, index: u32) -> Result<ArgumentList, Fault<H::Error>> {
+        let list = ArgumentList(index);
         self.argument_count(list)?;
         Ok(list)
     }
@@ -3729,7 +3734,11 @@ impl<H: HeapHost> Heap<H> {
                 }
             }
             ObjectKind::IteratorHelper(state) => {
-                if !state.valid(index, |id| self.kind(id).map(ObjectKind::is_callable))? {
+                if !state.valid(
+                    index,
+                    |id| Ok(self.kind(id)?.is_callable()),
+                    |floor, head, counts| self.check_window_block(input, floor, head, counts),
+                )? {
                     return Err(SnapshotError::Invalid);
                 }
             }
@@ -3904,6 +3913,38 @@ impl<H: HeapHost> Heap<H> {
             }
         }
         Ok(())
+    }
+
+    /// List counts are rebuilt from earlier links during restore.
+    /// Every link in a window block must postdate the preceding block.
+    fn check_window_block<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        floor: u32,
+        head: u32,
+        counts: Range<u32>,
+    ) -> Result<bool, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let mut index = head;
+        while index > floor {
+            input.work(1)?;
+            let Entry::Argument { count, item } = self.slot(index)? else {
+                return Ok(false);
+            };
+            if index == head && !counts.contains(&count) {
+                return Ok(false);
+            }
+            let Some((previous, _)) = item else {
+                return Ok(count == 0);
+            };
+            if previous.0 >= index {
+                return Ok(false);
+            }
+            index = previous.0;
+        }
+        Ok(false)
     }
 
     fn check_joint_iterator<R>(
@@ -5321,6 +5362,10 @@ struct Cursor {
 pub struct ArgumentList(u32);
 
 impl ArgumentList {
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+
     pub const fn token(self) -> Value {
         Value::Object(ObjectId::new(self.0))
     }

@@ -188,6 +188,8 @@ where
         let cursor = match state {
             State::Completed => return Ok(Work::Done(helper)),
             State::Executing => return Ok(Work::Step(Step::Complete(TYPE_ERROR))),
+            // Buffered helpers use metered frame registers while collecting a row.
+            State::Buffered(_) => return Err(Fault::InvalidState),
             State::Suspended(cursor) => cursor,
         };
         let visit = Visit { helper, cursor };

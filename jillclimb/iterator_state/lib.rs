@@ -2,6 +2,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroU32;
+use core::ops::Range;
+
 use policy::Host;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::ObjectId;
@@ -14,33 +17,44 @@ const LAST_COUNTER: f64 = 9_007_199_254_740_992.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum State {
     Suspended(Cursor),
+    Buffered(Buffered),
     Executing,
     Completed,
 }
 
 impl State {
     /// The source, its captured next and the callback predate the
-    /// helper. A flattened inner iterator may have been created later.
-    /// The predicate checks an object handle and returns its callability.
+    /// helper. A flattened inner iterator and window history may be newer.
+    /// Check object callability and private list lengths independently.
     pub fn valid<E>(
         self,
         owner: u32,
         callable: impl Fn(ObjectId) -> Result<bool, E>,
+        check_block: impl FnMut(u32, u32, Range<u32>) -> Result<bool, E>,
     ) -> Result<bool, E> {
+        let captured = |iterator: ObjectId, next: Option<ObjectId>, yielded: bool| {
+            if iterator.index() >= owner {
+                return Ok(false);
+            }
+            callable(iterator)?;
+            if let Some(next) = next {
+                Ok(next.index() < owner && (callable(next)? || !yielded))
+            } else {
+                Ok(!yielded)
+            }
+        };
         let cursor = match self {
             Self::Executing => return Ok(false),
             Self::Completed => return Ok(true),
+            Self::Buffered(buffer) => {
+                if !captured(buffer.iterator, buffer.next, buffer.yielded())? {
+                    return Ok(false);
+                }
+                return buffer.valid(owner, check_block);
+            }
             Self::Suspended(cursor) => cursor,
         };
-        if !cursor.valid() || cursor.iterator.index() >= owner {
-            return Ok(false);
-        }
-        callable(cursor.iterator)?;
-        if let Some(next) = cursor.next {
-            if next.index() >= owner || (!callable(next)? && cursor.yielded) {
-                return Ok(false);
-            }
-        } else if cursor.yielded {
+        if !cursor.valid() || !captured(cursor.iterator, cursor.next, cursor.yielded)? {
             return Ok(false);
         }
         let callback = match cursor.operation {
@@ -72,6 +86,10 @@ impl State {
         let cursor = match self {
             Self::Executing => return Err(SnapshotError::Invalid),
             Self::Completed => return out.u8(0),
+            Self::Buffered(buffer) => {
+                out.u8(3)?;
+                return buffer.write(out);
+            }
             Self::Suspended(cursor) => cursor,
         };
         out.u8(if cursor.yielded { 2 } else { 1 })?;
@@ -121,6 +139,7 @@ impl State {
             0 => return Ok(Self::Completed),
             1 => false,
             2 => true,
+            3 => return Ok(Self::Buffered(Buffered::read(input)?)),
             _ => return Err(SnapshotError::Invalid),
         };
         let iterator = ObjectId::new(input.u32()?);
@@ -213,5 +232,135 @@ pub enum Operation {
         mapper: ObjectId,
         iterator: ObjectId,
         next: ObjectId,
+    },
+}
+
+/// The first window accumulates in frame registers. Only completed
+/// full windows retain private history across yields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Buffered {
+    pub iterator: ObjectId,
+    pub next: Option<ObjectId>,
+    pub width: NonZeroU32,
+    pub kind: BufferKind,
+}
+
+impl Buffered {
+    pub const fn yielded(self) -> bool {
+        match self.kind {
+            BufferKind::Chunks { yielded } => yielded,
+            BufferKind::Windows { .. } => false,
+            BufferKind::Sliding { .. } => true,
+        }
+    }
+
+    fn valid<E>(
+        self,
+        owner: u32,
+        mut check: impl FnMut(u32, u32, Range<u32>) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let BufferKind::Sliding { full, tail } = self.kind else {
+            return Ok(true);
+        };
+        let width = self.width.get();
+        let Some(retained) = width.checked_sub(1) else {
+            return Ok(false);
+        };
+        if retained == 0 || !check(owner, full, retained..width)? {
+            return Ok(false);
+        }
+        if let Some(tail) = tail {
+            return check(full, tail, 1..retained);
+        }
+        Ok(true)
+    }
+
+    fn write<H, W>(
+        self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        out.u32(self.iterator.index())?;
+        out.flag(self.next.is_some())?;
+        if let Some(next) = self.next {
+            out.u32(next.index())?;
+        }
+        out.u32(self.width.get())?;
+        match self.kind {
+            BufferKind::Chunks { yielded } => {
+                out.u8(0)?;
+                out.flag(yielded)
+            }
+            BufferKind::Windows { partial } => {
+                out.u8(1)?;
+                out.flag(partial)
+            }
+            BufferKind::Sliding { full, tail } => {
+                out.u8(2)?;
+                out.u32(full)?;
+                out.flag(tail.is_some())?;
+                if let Some(tail) = tail {
+                    out.u32(tail)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn read<H, R>(input: &mut Decoder<'_, H, R>) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let iterator = ObjectId::new(input.u32()?);
+        let next = if input.flag()? {
+            Some(ObjectId::new(input.u32()?))
+        } else {
+            None
+        };
+        let width = NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
+        let kind = match input.u8()? {
+            0 => BufferKind::Chunks {
+                yielded: input.flag()?,
+            },
+            1 => BufferKind::Windows {
+                partial: input.flag()?,
+            },
+            2 => {
+                let full = input.u32()?;
+                let tail = if input.flag()? {
+                    Some(input.u32()?)
+                } else {
+                    None
+                };
+                BufferKind::Sliding { full, tail }
+            }
+            _ => return Err(SnapshotError::Invalid),
+        };
+        Ok(Self {
+            iterator,
+            next,
+            width,
+            kind,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferKind {
+    Chunks {
+        yielded: bool,
+    },
+    Windows {
+        partial: bool,
+    },
+    /// Each block is an immutable argument list. The newer block
+    /// replaces the older one when it reaches width minus one entries.
+    Sliding {
+        full: u32,
+        tail: Option<u32>,
     },
 }
