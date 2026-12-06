@@ -5,8 +5,12 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/access",
         "//jillclimb/bytecode",
+        "//jillclimb/call",
+        "//jillclimb/environment",
         "//jillclimb/heap",
+        "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/value",
     ],
@@ -18,7 +22,12 @@ host_test(
     deps = [
         ":lexical",
         "//jillclimb/bytecode",
+        "//jillclimb/call",
+        "//jillclimb/environment",
         "//jillclimb/heap",
+        "//jillclimb/intrinsic",
         "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/value",
     ],
 )

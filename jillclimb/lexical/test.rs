@@ -9,9 +9,14 @@ use bytecode::{
     Builder, CodeHost, CompileOptions, Constant, ConstantId, Instruction, Layout, Program,
     Register, Text,
 };
-use heap::{Heap, HeapHost, HeapSlot};
-use lexical::{intern_name, intern_text};
+use call::ErrorKind;
+use environment::{BindingKind, EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments};
+use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use intrinsic::{Intrinsic, WellKnownSymbol};
+use lexical::{Access, Bindings, intern_name, intern_text};
 use policy::{Budget, Fault, Host, Policy};
+use property::{Descriptor, Kind};
+use value::{PropertyKey, Value};
 
 struct Local;
 
@@ -40,6 +45,16 @@ impl HeapHost for Local {
     }
     async fn string_units(&self, units: usize) -> Result<Self::StringUnits, Self::Error> {
         Ok(vec![0; units])
+    }
+}
+
+impl EnvironmentHost for Local {
+    type EnvironmentBuffer = Vec<EnvironmentSlot>;
+    async fn environment_buffer(
+        &self,
+        slots: usize,
+    ) -> Result<Self::EnvironmentBuffer, Self::Error> {
+        Ok(vec![EnvironmentSlot::default(); slots])
     }
 }
 
@@ -120,4 +135,110 @@ fn decoded_names_and_literals() {
     let third = run(intern_text(&Local, &mut budget, &mut other, &code, a)).unwrap();
     assert_ne!(first, third);
     assert_eq!(heap.string(first), other.string(third));
+}
+
+fn global() -> (Heap<Local>, Environments<Local>, Budget) {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    run(heap.reserve(&Local, &mut budget, roots + 8, 12)).unwrap();
+    heap.initialize_roots(&Local, &mut budget).unwrap();
+    let global = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::Global, global).unwrap();
+    (heap, Environments::new(), budget)
+}
+
+/// Missing, initialized and uninitialized names behave differently in
+/// strict writes and typeof. Lexicals mask configurable properties.
+#[test]
+fn local_and_global() {
+    let (mut heap, mut env, mut budget) = global();
+    let name = heap.intern_str(&Local, &mut budget, "unknown").unwrap();
+    run(env.reserve(&Local, &mut budget, 1)).unwrap();
+    let mut b = Bindings {
+        host: &Local,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: EnvironmentId::GLOBAL,
+    };
+    assert_eq!(b.load(name, true).unwrap(), Access::Value(Value::Undefined));
+    assert_eq!(
+        b.load(name, false).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+    assert_eq!(
+        run(b.store(name, Value::Null, true)).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+    assert_eq!(
+        run(b.store(name, Value::Null, false)).unwrap(),
+        Access::Value(Value::Null)
+    );
+    assert_eq!(b.load(name, true).unwrap(), Access::Value(Value::Null));
+    assert!(b.delete(name).unwrap());
+    run(b.store(name, Value::Null, false)).unwrap();
+    b.env
+        .create(b.host, b.budget, b.scope, name, BindingKind::Immutable)
+        .unwrap();
+    assert_eq!(
+        b.load(name, true).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+    assert!(!b.delete(name).unwrap());
+    b.initialize(name, Value::Undefined).unwrap();
+    assert_eq!(
+        run(b.store(name, Value::Null, false)).unwrap(),
+        Access::Error(ErrorKind::Type)
+    );
+    assert_eq!(
+        b.load(name, false).unwrap(),
+        Access::Value(Value::Undefined)
+    );
+}
+
+/// Read-only global properties ignore sloppy writes, reject strict
+/// writes, and cannot be deleted when non-configurable.
+#[test]
+fn global_attributes() {
+    let (mut heap, mut env, mut budget) = global();
+    let name = heap.intern_str(&Local, &mut budget, "locked").unwrap();
+    let global = heap.intrinsic(Intrinsic::Global).unwrap();
+    let data = Descriptor {
+        enumerable: true,
+        configurable: false,
+        kind: Kind::Data {
+            value: Value::Null,
+            writable: false,
+        },
+    };
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            global,
+            PropertyKey::String(name),
+            data.into()
+        )
+        .unwrap()
+    );
+    let mut b = Bindings {
+        host: &Local,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: EnvironmentId::GLOBAL,
+    };
+    assert_eq!(
+        run(b.store(name, Value::Undefined, true)).unwrap(),
+        Access::Error(ErrorKind::Type)
+    );
+    assert_eq!(
+        run(b.store(name, Value::Undefined, false)).unwrap(),
+        Access::Value(Value::Undefined)
+    );
+    assert_eq!(b.load(name, true).unwrap(), Access::Value(Value::Null));
+    assert!(!b.delete(name).unwrap());
 }
