@@ -138,3 +138,15 @@ fn compare_by_sum() {
         "#,
     );
 }
+
+/// At -2^53 the neighbor toward zero is one unit away, the other two.
+/// Round the exact sum once, including a subnormal term beyond a tie.
+#[test]
+fn negative_rounding_boundary() {
+    check(
+        "const x = -9007199254740992;
+         Math.sumPrecise([x, 1]) === -9007199254740991 &&
+         Math.sumPrecise([x, -1]) === x &&
+         Math.sumPrecise([x, -1, -Number.MIN_VALUE]) === -9007199254740994",
+    );
+}
