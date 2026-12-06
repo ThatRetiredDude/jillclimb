@@ -76,7 +76,17 @@ fn parse_comparison() {
 fn consecutive_requests() {
     let output = send(b"\x09\0\0\0json 2\n\n\xff\x09\0\0\0greeting\n");
     assert!(output.status.success());
-    assert_eq!(output.stdout, b"unsupported\nhello world\n");
+    assert_eq!(output.stdout, b"throw SyntaxError\nhello world\n");
+}
+
+/// Only an actual JSON rejection produces a runtime syntax error.
+/// The bytes are data, never JavaScript source.
+#[test]
+fn json() {
+    assert_eq!(request("json", r#"{"x":[1,"\uD800"]}"#), "ok\n");
+    for input in ["", "[1,]", "0; throw 1"] {
+        assert_eq!(request("json", input), "throw SyntaxError\n");
+    }
 }
 
 /// A partial header, missing payload or oversized frame is a transport error.

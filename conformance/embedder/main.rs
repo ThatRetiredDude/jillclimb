@@ -7,7 +7,8 @@ use std::io::{self, BufRead, Read, Write};
 
 use host::{Local, run};
 use jillclimb::{
-    CompileError, CompileOptions, ExecutionError, Fault, Goal, Policy, Realm, Value, compile, parse,
+    CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Policy, Pristine, Realm,
+    Value, compile, parse,
 };
 
 enum Reply {
@@ -15,7 +16,9 @@ enum Reply {
     Ok,
     Parsed(u64),
     SyntaxError,
+    Throw(ErrorKind),
     Unsupported,
+    Terminal(Fault<TryReserveError>),
     Failure,
 }
 
@@ -27,12 +30,28 @@ impl Reply {
         }
     }
 
-    fn fault(error: Fault<TryReserveError>) -> Self {
-        if matches!(error, Fault::Unsupported) {
-            return Self::Unsupported;
+    fn execution(
+        realm: &Realm<'_, Local>,
+        result: Result<Value, ExecutionError<TryReserveError>>,
+    ) -> Self {
+        match result {
+            Ok(_) => Self::Ok,
+            Err(ExecutionError::Exception(value)) => match realm.error_kind(value) {
+                Ok(Some(kind)) => Self::Throw(kind),
+                Ok(None) => Self::Failure,
+                Err(ExecutionError::Fault(error)) => Self::fault(error),
+                Err(_) => Self::Terminal(Fault::InvalidState),
+            },
+            Err(ExecutionError::Fault(error)) => Self::fault(error),
+            Err(ExecutionError::Busy) => Self::Terminal(Fault::InvalidState),
         }
-        eprintln!("{error}");
-        Self::Failure
+    }
+
+    fn fault(error: Fault<TryReserveError>) -> Self {
+        match error {
+            Fault::Unsupported | Fault::MissingCapability(_) => Self::Unsupported,
+            _ => Self::Terminal(error),
+        }
     }
 }
 
@@ -43,8 +62,9 @@ impl fmt::Display for Reply {
             Self::Ok => f.write_str("ok"),
             Self::Parsed(hash) => write!(f, "ok {hash:016x}"),
             Self::SyntaxError => f.write_str("parse SyntaxError"),
+            Self::Throw(kind) => write!(f, "throw {kind}"),
             Self::Unsupported => f.write_str("unsupported"),
-            Self::Failure => f.write_str("failure"),
+            Self::Terminal(_) | Self::Failure => f.write_str("failure"),
         }
     }
 }
@@ -105,9 +125,12 @@ fn main() -> io::Result<()> {
 
 /// Each request is a little-endian u32 byte count followed by an opaque payload.
 fn run_cases() -> io::Result<()> {
+    let policy = Policy::default();
+    let template = run(Pristine::new(&Local, &policy)).map_err(io::Error::other)?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut payload = Vec::new();
+    let mut ordinal = 0_u64;
     while !input.fill_buf()?.is_empty() {
         let mut header = [0; 4];
         input.read_exact(&mut header)?;
@@ -119,7 +142,13 @@ fn run_cases() -> io::Result<()> {
         payload.try_reserve(size).map_err(io::Error::other)?;
         payload.resize(size, 0);
         input.read_exact(&mut payload)?;
-        writeln!(output, "{}", request(&payload)?)?;
+        ordinal += 1;
+        let realm = Realm::from_template(&Local, &policy, &template);
+        let reply = request(&payload, &realm, &policy)?;
+        if let Reply::Terminal(error) = &reply {
+            eprintln!("request {ordinal}: {error}");
+        }
+        writeln!(output, "{reply}")?;
         output.flush()?;
     }
     Ok(())
@@ -127,7 +156,7 @@ fn run_cases() -> io::Result<()> {
 
 /// The harness sends a mode followed by decimal byte counts, LF and the
 /// concatenated parts. Source bytes can contain LF or invalid UTF-8.
-fn request(payload: &[u8]) -> io::Result<Reply> {
+fn request(payload: &[u8], realm: &Realm<'_, Local>, policy: &Policy) -> io::Result<Reply> {
     let mut lines = payload.splitn(2, |byte| *byte == b'\n');
     let header = lines.next().ok_or_else(invalid)?;
     let body = lines.next().ok_or_else(invalid)?;
@@ -139,7 +168,7 @@ fn request(payload: &[u8]) -> io::Result<Reply> {
         ("greeting", None, None) => Ok(Reply::Greeting),
         ("script", Some(code), None) => {
             let source = str::from_utf8(code).map_err(|_| invalid())?;
-            Ok(script(source))
+            Ok(script(realm, policy, source))
         }
         ("parse-script" | "parse-module", Some(code), None) => {
             let goal = if mode == "parse-module" {
@@ -148,10 +177,11 @@ fn request(payload: &[u8]) -> io::Result<Reply> {
                 Goal::Script
             };
             let source = str::from_utf8(code).map_err(|_| invalid())?;
-            Ok(syntax(source, goal))
+            Ok(syntax(source, goal, policy))
         }
+        ("json", Some(bytes), None) => Ok(Reply::execution(realm, run(realm.parse_json(bytes)))),
         // TODO(anp) Connect these modes to their adapters.
-        ("json" | "promises", Some(_), None) => Ok(Reply::Unsupported),
+        ("promises", Some(_), None) => Ok(Reply::Unsupported),
         ("script" | "module" | "async-script" | "async-module", Some(_), Some(_)) => {
             let can_block = parts.next()?.ok_or_else(invalid)?;
             if !matches!(can_block, b"default" | b"true" | b"false") {
@@ -166,12 +196,12 @@ fn request(payload: &[u8]) -> io::Result<Reply> {
     }
 }
 
-fn syntax(source: &str, goal: Goal) -> Reply {
+fn syntax(source: &str, goal: Goal, policy: &Policy) -> Reply {
     let options = CompileOptions {
         goal,
         ..CompileOptions::default()
     };
-    let tree = match run(parse(&Local, source, options, &Policy::default())) {
+    let tree = match run(parse(&Local, source, options, policy)) {
         Ok(tree) => tree,
         Err(error) => return Reply::compilation(error),
     };
@@ -184,18 +214,10 @@ fn syntax(source: &str, goal: Goal) -> Reply {
     }
 }
 
-fn script(source: &str) -> Reply {
-    let policy = Policy::default();
-    let program = match run(compile(&Local, source, CompileOptions::default(), &policy)) {
+fn script(realm: &Realm<'_, Local>, policy: &Policy, source: &str) -> Reply {
+    let program = match run(compile(&Local, source, CompileOptions::default(), policy)) {
         Ok(program) => program,
         Err(error) => return Reply::compilation(error),
     };
-    let realm = Realm::new(&Local, &policy);
-    match run(realm.execute(&program)) {
-        Ok(_) => Reply::Ok,
-        Err(ExecutionError::Fault(error)) => Reply::fault(error),
-        // TODO(anp) Report the observed guest exception class.
-        Err(ExecutionError::Exception(_)) => Reply::Unsupported,
-        Err(ExecutionError::Busy) => Reply::Failure,
-    }
+    Reply::execution(realm, run(realm.execute(&program)))
 }
