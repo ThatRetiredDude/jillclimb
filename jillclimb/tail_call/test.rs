@@ -3,9 +3,14 @@
 #![cfg(test)]
 
 use host::{Local, run};
-use jillclimb::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+use jillclimb::bytecode::{
+    Builder, Function, FunctionId, FunctionKind, Instruction, Layout, Register, Sections, Target,
 };
+use jillclimb::{
+    Budget, CompileOptions, ExecutionError, Fault, Limit, Policy, Program, Realm, Resource, Value,
+    compile, export_cache, import_cache,
+};
+use snapshot_examples::{Encoding, Output};
 
 /// Strict tail calls transfer the pending return register across different
 /// functions, receivers, control-flow joins and lexical depths.
@@ -118,5 +123,121 @@ fn forwarded_calls() {
         let realm = Realm::new(&Local, &policy);
         let value = run(realm.execute(&p)).unwrap_or_else(|e| panic!("{call}: {e}"));
         assert_eq!(value, Value::Number(f64::from(effects)), "{call}");
+    }
+}
+
+fn caller(end: Target, later: bool) -> Program<Vec<u8>> {
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let options = CompileOptions::default();
+    let layout = Layout {
+        registers: 1,
+        constants: 0,
+        instructions: 8,
+    };
+    let sections = Sections {
+        functions: 2,
+        ..Sections::default()
+    };
+    let (mut builder, mut guard) = run(Builder::with_sections(
+        &Local,
+        &mut budget,
+        "",
+        options,
+        layout,
+        sections,
+    ))
+    .unwrap();
+    for entry in [Target(2), Target(6)] {
+        builder
+            .function(Function {
+                kind: FunctionKind::Normal,
+                strict: true,
+                entry,
+                registers: 2,
+                length: 1,
+                name: None,
+                source_start: 0,
+                source_end: 0,
+            })
+            .unwrap();
+    }
+    let r = Register(0);
+    for instruction in [
+        Instruction::Closure {
+            dst: r,
+            function: FunctionId(0),
+        },
+        Instruction::Return { src: r },
+        Instruction::Handler {
+            target: end,
+            dst: r,
+            scopes: 0,
+        },
+        Instruction::Argument { dst: r, index: 0 },
+        Instruction::Call {
+            dst: r,
+            callee: r,
+            count: 0,
+        },
+        Instruction::Return { src: r },
+        if later {
+            Instruction::Handler {
+                target: Target(7),
+                dst: r,
+                scopes: 0,
+            }
+        } else {
+            Instruction::Move { dst: r, src: r }
+        },
+        Instruction::Return { src: r },
+    ] {
+        builder.emit(instruction).unwrap();
+    }
+    let raw = run(builder.finish(&Local, &mut guard)).unwrap();
+    run(import_cache(
+        &Local,
+        "",
+        options,
+        &policy,
+        &mut export_cache(&raw),
+    ))
+    .unwrap()
+}
+
+/// On unwind, a call before the handler's exclusive end must still catch.
+/// A later function's handler cannot intercept a call at or beyond that end.
+#[test]
+fn handler_bound_survives_import_and_restore() {
+    let policy = Policy::default();
+    let source = "(() => { throw 17 })";
+    let thrower = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for end in [3, 4, 5] {
+        for later in [false, true] {
+            let code = caller(Target(end), later);
+            assert_eq!(code.may_have_handler(Target(4)), end > 4 || later);
+            let realm = Realm::new(&Local, &policy);
+            let Value::Object(f) = run(realm.execute(&code)).unwrap() else {
+                panic!("expected a function");
+            };
+            let args = [run(realm.execute(&thrower)).unwrap()];
+            for encoding in [Encoding::Fixed, Encoding::Varint] {
+                let mut out = Output::new(encoding);
+                let saved = realm.snapshot(&mut out).unwrap();
+                let restored =
+                    run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+                for current in [&realm, &restored] {
+                    let result = run(current.call(f, Value::Undefined, &args));
+                    if end > 4 {
+                        assert_eq!(result.unwrap(), Value::Number(17.0));
+                    } else {
+                        assert!(matches!(
+                            result,
+                            Err(ExecutionError::Exception(Value::Number(17.0)))
+                        ));
+                    }
+                }
+            }
+        }
     }
 }
