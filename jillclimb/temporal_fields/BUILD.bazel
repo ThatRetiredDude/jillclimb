@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "temporal_fields",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bigint_store",
+        "//jillclimb/binary",
+        "//jillclimb/calendar_fields",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/policy",
+        "//jillclimb/temporal",
+        "//jillclimb/temporal_object",
+        "//jillclimb/temporal_parse",
+        "//jillclimb/temporal_source",
+        "//jillclimb/value",
+    ],
+)

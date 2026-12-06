@@ -4,6 +4,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::cmp::Ordering;
 use core::pin::pin;
 
 use bigint_store::BigIntHost;
@@ -12,6 +13,7 @@ use heap::HeapHost;
 use intrinsic::{Builtin, Key};
 use policy::Fault;
 use temporal::{Calendar, DateTime, Offset, Overflow, Slots, Time, Zone};
+use temporal_input::Input;
 use temporal_object::{Class, Context, Error, Identifier, Instance, options};
 use temporal_read::{Cast, Request};
 use value::Value;
@@ -26,6 +28,9 @@ pub struct Resume {
 enum State {
     Start(Class, &'static str),
     Display(temporal_display::State),
+    Operand(Action, Input),
+    DateZone,
+    DateTime(Zone),
     Transition,
     ToZoned(Zone),
 }
@@ -46,11 +51,111 @@ impl State {
                 plan.accept(cx, input.ok_or(Fault::InvalidState)?)?;
                 Ok(self.display(plan))
             }
+            Self::Operand(action, ref mut source) => {
+                let opts = if matches!(action, Action::From) {
+                    call.arg(1)
+                } else {
+                    Value::Undefined
+                };
+                if let Some(request) = source.advance(cx, opts, input)? {
+                    return Ok(Step::Read(request));
+                }
+                let value = source.finish(cx)?;
+                self.apply(cx, call, action, value)
+            }
+            Self::DateZone => {
+                let value = input.ok_or(Fault::InvalidState)?;
+                if matches!(value, Value::Undefined) {
+                    let zone = cx.zone(call.arg(0), Identifier::Like)?;
+                    return self.clock(cx, call, Some(zone), Value::Undefined);
+                }
+                let zone = cx.zone(value, Identifier::Like)?;
+                let Value::Object(id) = call.arg(0) else {
+                    return Err(Fault::InvalidState.into());
+                };
+                *self = Self::DateTime(zone);
+                Ok(Step::Read(Request::Property(id, "plainTime", Cast::Raw)))
+            }
+            Self::DateTime(zone) => {
+                self.clock(cx, call, Some(zone), input.ok_or(Fault::InvalidState)?)
+            }
             Self::Transition => transition(cx, call.receiver, input.ok_or(Fault::InvalidState)?),
             Self::ToZoned(zone) => {
                 to_zoned(cx, call.receiver, zone, input.ok_or(Fault::InvalidState)?)
             }
         }
+    }
+
+    const fn operand(&mut self, action: Action, source: Input) -> Step {
+        *self = Self::Operand(action, source);
+        Step::Continue
+    }
+
+    fn apply<H>(
+        &mut self,
+        cx: &mut Context<'_, H>,
+        call: Call<'_>,
+        action: Action,
+        value: Instance,
+    ) -> Result<Step, Error<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        match action {
+            Action::From | Action::Create => Ok(Step::Create(value)),
+            Action::First => {
+                let left = Position::new(value).ok_or(Fault::InvalidState)?;
+                Ok(self.operand(
+                    Action::Last {
+                        day: left.day,
+                        ns: left.ns,
+                    },
+                    Input::new(cx, value.class(), call.arg(1))?,
+                ))
+            }
+            Action::Last { day, ns } => {
+                let left = Position { day, ns };
+                let right = Position::new(value).ok_or(Fault::InvalidState)?;
+                let number = match left.cmp(&right) {
+                    Ordering::Less => -1.0,
+                    Ordering::Equal => 0.0,
+                    Ordering::Greater => 1.0,
+                };
+                Ok(Step::Return(Value::Number(number)))
+            }
+            Action::Equal => {
+                let original = cx.instance(call.receiver)?.ok_or(Fault::InvalidState)?;
+                Ok(Step::Return(Value::Boolean(equal(original, value))))
+            }
+            Action::Clock(zone) => {
+                let Instance::Value(t) = value else {
+                    return Err(Fault::InvalidState.into());
+                };
+                let Slots::PlainTime(time) = t.slots() else {
+                    return Err(Fault::InvalidState.into());
+                };
+                with_time(cx, call.receiver, zone, Some(time))
+            }
+        }
+    }
+
+    fn clock<H>(
+        &mut self,
+        cx: &mut Context<'_, H>,
+        call: Call<'_>,
+        zone: Option<Zone>,
+        value: Value,
+    ) -> Result<Step, Error<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        if matches!(value, Value::Undefined) {
+            return with_time(cx, call.receiver, zone, None);
+        }
+        Ok(self.operand(
+            Action::Clock(zone),
+            Input::new(cx, Class::PlainTime, value)?,
+        ))
     }
 
     fn display(&mut self, plan: temporal_display::State) -> Step {
@@ -108,11 +213,40 @@ impl State {
             }
             return to_zoned(cx, call.receiver, zone, Value::Undefined);
         }
-        if matches!(key, "from" | "compare") {
-            // TODO(anp) Read Temporal operands and options in order.
-            return Err(Fault::Unsupported.into());
+        if key == "from" {
+            return Ok(self.operand(Action::From, Input::new(cx, class, arg)?));
+        }
+        if key == "compare" {
+            if class == Class::Duration {
+                // TODO(anp) Route duration comparison through metered VM work registers.
+                return Err(Fault::Unsupported.into());
+            }
+            return Ok(self.operand(Action::First, Input::new(cx, class, arg)?));
+        }
+        if key == "equals" {
+            return Ok(self.operand(Action::Equal, Input::new(cx, class, arg)?));
+        }
+        if key == "toZonedDateTime" && class == Class::PlainDate {
+            if let Value::Object(id) = arg {
+                *self = Self::DateZone;
+                return Ok(Step::Read(Request::Property(id, "timeZone", Cast::Raw)));
+            }
+            let zone = cx.zone(arg, Identifier::Like)?;
+            return self.clock(cx, call, Some(zone), Value::Undefined);
+        }
+        if key == "withPlainTime" || (key == "toPlainDateTime" && class == Class::PlainDate) {
+            return self.clock(cx, call, None, arg);
         }
         let receiver = cx.instance(call.receiver)?.ok_or(Fault::InvalidState)?;
+        if key == "with" {
+            return Ok(self.operand(Action::From, Input::partial(cx, receiver, arg)?));
+        }
+        if key == "toPlainDate"
+            && matches!(class, Class::PlainMonthDay | Class::PlainYearMonth)
+            && let Instance::Value(t) = receiver
+        {
+            return Ok(self.operand(Action::Create, Input::to_date(t.slots(), arg)?));
+        }
         if key == "valueOf" {
             return Err(ErrorKind::Type.into());
         }
@@ -130,7 +264,55 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    From,
+    Create,
+    First,
+    Last { day: i32, ns: i64 },
+    Equal,
+    Clock(Option<Zone>),
+}
+
+/// Calendar and zone identities do not affect ordering. Split days and
+/// nanoseconds keep the suspended method aligned to a machine word.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Position {
+    day: i32,
+    ns: i64,
+}
+
+impl Position {
+    const fn new(instance: Instance) -> Option<Self> {
+        let Instance::Value(t) = instance else {
+            return None;
+        };
+        let dt = match t.slots() {
+            Slots::Instant(i) | Slots::ZonedDateTime(i, ..) => i.utc(),
+            Slots::PlainDateTime(dt, _) => dt,
+            Slots::PlainTime(t) => {
+                return Some(Self {
+                    day: 0,
+                    ns: t.nanoseconds(),
+                });
+            }
+            Slots::PlainDate(d, _) | Slots::PlainYearMonth(d, _) => {
+                return Some(Self {
+                    day: d.epoch_days(),
+                    ns: 0,
+                });
+            }
+            Slots::PlainMonthDay(..) => return None,
+        };
+        Some(Self {
+            day: dt.date.epoch_days(),
+            ns: dt.time.nanoseconds(),
+        })
+    }
+}
+
 enum Step {
+    Continue,
     Read(Request),
     Create(Instance),
     Display(temporal_display::State),
@@ -200,6 +382,7 @@ where
                 };
                 input = Some(value);
             }
+            Step::Continue => {}
             Step::Create(instance) => break pin!(cx.create(instance, None)).await?,
             Step::Display(plan) => {
                 let receiver = cx.instance(call.receiver)?.ok_or(Fault::InvalidState)?;
@@ -262,16 +445,7 @@ where
             let date = z.local(i).ok_or(Fault::InvalidState)?.date;
             Slots::ZonedDateTime(z.start_of_day(date).ok_or(ErrorKind::Range)?, z, c)
         }
-        ("toPlainDateTime", Slots::PlainDate(date, c)) if matches!(arg, Value::Undefined) => {
-            Slots::PlainDateTime(
-                DateTime {
-                    date,
-                    time: Time::MIDNIGHT,
-                },
-                c,
-            )
-        }
-        // TODO(anp) Support property bags and remaining prototype operations.
+        // TODO(anp) Add arithmetic and locale-sensitive formatting.
         _ => return Err(Fault::Unsupported.into()),
     };
     Ok(Step::new(result)?)
@@ -322,4 +496,53 @@ where
         .resolve(dt, cx.disambiguation(option)?, Offset::Wall)
         .ok_or(ErrorKind::Range)?;
     Ok(Step::new(Slots::ZonedDateTime(when, zone, c))?)
+}
+
+fn equal(a: Instance, b: Instance) -> bool {
+    if let (Instance::Value(a), Instance::Value(b)) = (a, b)
+        && let (Slots::ZonedDateTime(x, z, c), Slots::ZonedDateTime(y, w, d)) =
+            (a.slots(), b.slots())
+    {
+        return x == y && c == d && z.equivalent(w);
+    }
+    a == b
+}
+
+fn with_time<H>(
+    cx: &Context<'_, H>,
+    receiver: Value,
+    zone: Option<Zone>,
+    time: Option<Time>,
+) -> Result<Step, Error<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    let Some(Instance::Value(t)) = cx.instance(receiver)? else {
+        return Err(Fault::InvalidState.into());
+    };
+    let (date, c, zone) = match t.slots() {
+        Slots::PlainDate(date, c) => (date, c, zone),
+        Slots::PlainDateTime(dt, c) => (dt.date, c, None),
+        Slots::ZonedDateTime(i, z, c) => (z.local(i).ok_or(Fault::InvalidState)?.date, c, Some(z)),
+        Slots::Instant(_)
+        | Slots::PlainYearMonth(..)
+        | Slots::PlainMonthDay(..)
+        | Slots::PlainTime(_) => return Err(Fault::InvalidState.into()),
+    };
+    let dt = DateTime {
+        date,
+        time: time.unwrap_or(Time::MIDNIGHT),
+    };
+    let slots = if let Some(zone) = zone {
+        let instant = if time.is_some() {
+            zone.instant(dt)
+        } else {
+            zone.start_of_day(date)
+        }
+        .ok_or(ErrorKind::Range)?;
+        Slots::ZonedDateTime(instant, zone, c)
+    } else {
+        Slots::PlainDateTime(dt, c)
+    };
+    Ok(Step::new(slots)?)
 }

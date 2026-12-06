@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/temporal",
         "//jillclimb/temporal_display",
+        "//jillclimb/temporal_input",
         "//jillclimb/temporal_object",
         "//jillclimb/temporal_read",
         "//jillclimb/value",
