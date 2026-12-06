@@ -44,6 +44,7 @@ enum Phase {
     Concat(array_concat::Resume),
     Deque(array_deque::Resume),
     Slice(array_slice::Resume),
+    Splice(array_splice::Resume),
     Length(Search, array_length::Resume),
     Index(Search, Length, primitive::Resume),
     Element(Cursor),
@@ -267,6 +268,12 @@ where
         ArrayMethod::Concat => {
             return invoke!(Concat, array_concat::begin(host, budget, heap, call));
         }
+        ArrayMethod::Splice | ArrayMethod::ToSpliced => {
+            return invoke!(
+                Splice,
+                array_splice::begin(host, budget, heap, method, call)
+            );
+        }
         ArrayMethod::Push => {
             return pin!(deque(host, budget, heap, array_deque::Method::Push, call)).await;
         }
@@ -313,11 +320,9 @@ where
         | ArrayMethod::Reverse
         | ArrayMethod::Some
         | ArrayMethod::Sort
-        | ArrayMethod::Splice
         | ArrayMethod::ToLocaleString
         | ArrayMethod::ToReversed
         | ArrayMethod::ToSorted
-        | ArrayMethod::ToSpliced
         | ArrayMethod::ToString
         | ArrayMethod::Values
         | ArrayMethod::With
@@ -354,6 +359,10 @@ where
         Phase::Concat(next) => invoke!(
             Concat,
             array_concat::resume(host, budget, heap, next, call, value)
+        ),
+        Phase::Splice(next) => invoke!(
+            Splice,
+            array_splice::resume(host, budget, heap, next, call, value)
         ),
         Phase::Slice(next) => invoke!(
             Slice,
