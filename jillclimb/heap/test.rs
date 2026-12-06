@@ -980,7 +980,7 @@ fn global_declarations() {
     for name in [x, y, y] {
         assert!(batch.stage_global_var(&host, &mut budget, name).unwrap());
     }
-    batch.commit().unwrap();
+    batch.commit(&host, &mut budget).unwrap();
     let property = heap.own(&host, &mut budget, global, new).unwrap().unwrap();
     assert!(!property.configurable && property.enumerable);
     assert!(matches!(

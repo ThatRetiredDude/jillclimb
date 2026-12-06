@@ -76,7 +76,7 @@ impl<H: HeapHost> Heap<H> {
             u32::MAX,
         )?;
         if slots.next == 0 && units.next == 0 {
-            return Ok(());
+            return budget.check(host);
         }
         if self.floor.is_some() {
             return Err(Fault::InvalidState);
@@ -201,12 +201,19 @@ impl<H: HeapHost> Heap<H> {
         Ok(&mut all.get_mut(index).ok_or(Fault::Capacity)?.0)
     }
 
-    fn push(&mut self, entry: Entry) -> Result<u32, Fault<H::Error>> {
+    fn push(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        entry: Entry,
+    ) -> Result<u32, Fault<H::Error>> {
         let index = self.cursor.slots;
         let id = encode(index)?;
         let next = index.checked_add(1).ok_or(Fault::Overflow)?;
         let all = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
-        all.get_mut(index).ok_or(Fault::Capacity)?.0 = entry;
+        let slot = all.get_mut(index).ok_or(Fault::Capacity)?;
+        budget.check(host)?;
+        slot.0 = entry;
         self.cursor.slots = next;
         Ok(id)
     }
@@ -231,6 +238,7 @@ impl<H: HeapHost> Heap<H> {
             .as_mut()
             .get_mut(..n)
             .ok_or(Fault::Capacity)?;
+        budget.check(host)?;
         roots.fill(HeapSlot(Entry::Root(None)));
         self.cursor.slots = n;
         Ok(())
@@ -290,7 +298,11 @@ impl<H: HeapHost> Heap<H> {
         if let Some(id) = description {
             self.string(id)?;
         }
-        Ok(SymbolId::new(self.push(Entry::Symbol(description))?))
+        Ok(SymbolId::new(self.push(
+            host,
+            budget,
+            Entry::Symbol(description),
+        )?))
     }
 
     pub fn symbol(&self, id: SymbolId) -> Result<Option<StringId>, Fault<H::Error>> {
@@ -315,7 +327,11 @@ impl<H: HeapHost> Heap<H> {
         if let Some(symbol) = self.find_registered_symbol(host, budget, key)? {
             return Ok(symbol);
         }
-        Ok(SymbolId::new(self.push(Entry::RegisteredSymbol(key))?))
+        Ok(SymbolId::new(self.push(
+            host,
+            budget,
+            Entry::RegisteredSymbol(key),
+        )?))
     }
 
     pub fn find_registered_symbol(
@@ -405,7 +421,7 @@ impl<H: HeapHost> Heap<H> {
             end: encode(end)?,
             previous: self.cursor.last_string,
         };
-        let id = StringId::new(self.push(entry)?);
+        let id = StringId::new(self.push(host, budget, entry)?);
         self.cursor.last_string = Some(id);
         self.cursor.units = end;
         Ok(id)
@@ -484,7 +500,11 @@ impl<H: HeapHost> Heap<H> {
             extensible: true,
             last: None,
         };
-        Ok(ObjectId::new(self.push(Entry::Object(object))?))
+        Ok(ObjectId::new(self.push(
+            host,
+            budget,
+            Entry::Object(object),
+        )?))
     }
 
     fn object(&self, id: ObjectId) -> Result<Object, Fault<H::Error>> {
@@ -505,9 +525,26 @@ impl<H: HeapHost> Heap<H> {
         Ok(self.object(id)?.kind)
     }
 
-    /// Only for trusted VM transitions of internal slots.
+    /// Initialize unpublished internal slots. The enclosing transaction
+    /// must check cancellation before making the object visible.
     pub fn set_kind(&mut self, id: ObjectId, kind: ObjectKind) -> Result<(), Fault<H::Error>> {
         self.object_mut(id)?.kind = kind;
+        Ok(())
+    }
+
+    /// Obtain the destination and check cancellation before a synchronous
+    /// transition commits related state, such as a queue of promise reactions.
+    /// The callback must meter its work and publish nothing on error.
+    pub fn transition(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        update: impl FnOnce(&mut Budget) -> Result<ObjectKind, Fault<H::Error>>,
+    ) -> Result<(), Fault<H::Error>> {
+        let object = self.object_mut(id)?;
+        budget.check(host)?;
+        object.kind = update(budget)?;
         Ok(())
     }
 
@@ -526,7 +563,9 @@ impl<H: HeapHost> Heap<H> {
         id: ObjectId,
     ) -> Result<(), Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
-        self.object_mut(id)?.extensible = false;
+        let object = self.object_mut(id)?;
+        budget.check(host)?;
+        object.extensible = false;
         Ok(())
     }
 
@@ -556,7 +595,9 @@ impl<H: HeapHost> Heap<H> {
             }
             next = self.prototype(parent)?;
         }
-        self.object_mut(id)?.prototype = prototype;
+        let object = self.object_mut(id)?;
+        budget.check(host)?;
+        object.prototype = prototype;
         Ok(true)
     }
 
@@ -741,7 +782,9 @@ impl<H: HeapHost> Heap<H> {
         };
         if let Some(current) = current {
             if let Some(index) = current.index {
-                self.property_mut(id, index)?.descriptor = Some(updated);
+                let property = self.property_mut(id, index)?;
+                budget.check(host)?;
+                property.descriptor = Some(updated);
             }
             return Ok(true);
         }
@@ -770,6 +813,7 @@ impl<H: HeapHost> Heap<H> {
         let [obj, prop] = slots
             .get_disjoint_mut([offset(id.index())?, index])
             .map_err(|_| Fault::Capacity)?;
+        budget.check(host)?;
         prop.0 = Entry::Property(property);
         obj.0 = Entry::Object(object);
         self.cursor.slots = next;
@@ -817,7 +861,9 @@ impl<H: HeapHost> Heap<H> {
         if length < old {
             return self.truncate(host, budget, id, length, writable);
         }
-        self.set_kind(id, ObjectKind::Array { length, writable })?;
+        self.transition(host, budget, id, |_| {
+            Ok(ObjectKind::Array { length, writable })
+        })?;
         Ok(true)
     }
 
@@ -927,7 +973,9 @@ impl<H: HeapHost> Heap<H> {
             return Ok(false);
         }
         let index = index.ok_or(Fault::InvalidState)?;
-        self.property_mut(id, index)?.descriptor = None;
+        let property = self.property_mut(id, index)?;
+        budget.check(host)?;
+        property.descriptor = None;
         Ok(true)
     }
 
@@ -1594,8 +1642,20 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         kind: ObjectKind,
     ) -> Result<(), Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
+        self.commit_transition(host, budget, id, |_| Ok(kind))
+    }
+
+    /// Publish the batch and an atomic transition of related state.
+    /// See [`Heap::transition`] for the callback's obligations.
+    pub fn commit_transition(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        update: impl FnOnce(&mut Budget) -> Result<ObjectKind, Fault<H::Error>>,
+    ) -> Result<(), Fault<H::Error>> {
         self.heap.floor = self.floor;
-        self.heap.set_kind(id, kind)?;
+        self.heap.transition(host, budget, id, update)?;
         self.commit();
         Ok(())
     }
@@ -1628,7 +1688,9 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         self.heap.check_value(value)?;
         *current = value;
         self.heap.floor = self.floor;
-        self.heap.property_mut(id, index)?.descriptor = Some(descriptor);
+        let property = self.heap.property_mut(id, index)?;
+        budget.check(host)?;
+        property.descriptor = Some(descriptor);
         self.commit();
         Ok(())
     }
@@ -1722,13 +1784,15 @@ impl<H: HeapHost> GlobalBatch<'_, H> {
             descriptor: Some(descriptor),
             previous: self.global.last,
         };
-        self.global.last = Some(self.batch.push(Entry::Property(property))?);
+        self.global.last = Some(self.batch.push(host, budget, Entry::Property(property))?);
         Ok(true)
     }
 
-    pub fn commit(self) -> Result<(), Fault<H::Error>> {
+    pub fn commit(self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>> {
         self.batch.heap.floor = None;
-        self.batch.heap.object_mut(self.id)?.last = self.global.last;
+        let global = self.batch.heap.object_mut(self.id)?;
+        budget.check(host)?;
+        global.last = self.global.last;
         self.batch.commit();
         Ok(())
     }

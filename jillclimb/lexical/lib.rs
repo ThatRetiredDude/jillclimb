@@ -136,8 +136,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         if prohibited {
             return Ok(Err(ErrorKind::Type));
         }
-        self.budget.check(self.host)?;
-        properties.commit()?;
+        properties.commit(self.host, self.budget)?;
         declarations.commit()?;
         Ok(Ok(end))
     }
