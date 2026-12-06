@@ -1,0 +1,182 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use call::ErrorKind;
+use descriptor_value::{SLOTS, UNITS, from_descriptor, normalize_length, to_descriptor};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
+use policy::{Budget, Policy};
+use property::{Change, Descriptor, Kind, Partial};
+use value::{PropertyKey, Value};
+
+/// Only an explicit data value on an array's length undergoes numeric
+/// conversion. Invalid or incompatible values preserve the original update.
+#[test]
+fn array_length() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    ready(heap.reserve(&Local, &mut budget, 4, 6)).unwrap();
+    let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, "length").unwrap());
+    let array = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Array {
+                length: 0,
+                writable: false,
+            },
+            None,
+        )
+        .unwrap();
+    let object = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
+    for (input, expected) in [
+        (Value::Null, Ok(0.0)),
+        (Value::Number(-0.0), Ok(0.0)),
+        (Value::Boolean(true), Ok(1.0)),
+        (Value::Number(f64::from(u32::MAX)), Ok(f64::from(u32::MAX))),
+        (Value::Number(4_294_967_296.0), Err(ErrorKind::Range)),
+        (Value::Number(1.2), Err(ErrorKind::Range)),
+        (Value::Number(-1.0), Err(ErrorKind::Range)),
+        (Value::Undefined, Err(ErrorKind::Range)),
+        (Value::Symbol(symbol), Err(ErrorKind::Type)),
+    ] {
+        let mut update = Partial::value(input);
+        assert_eq!(
+            normalize_length(&Local, &mut budget, &heap, object, key, &mut update).unwrap(),
+            None
+        );
+        assert!(
+            matches!(update.change, Change::Data { value: Some(v), .. } if v.same_value(input))
+        );
+        let error = normalize_length(&Local, &mut budget, &heap, array, key, &mut update).unwrap();
+        let Change::Data {
+            value: Some(after), ..
+        } = update.change
+        else {
+            panic!()
+        };
+        match expected {
+            Ok(n) => {
+                assert_eq!(error, None);
+                assert!(after.same_value(Value::Number(n)));
+            }
+            Err(kind) => {
+                assert_eq!(error, Some(kind));
+                assert!(after.same_value(input));
+            }
+        }
+    }
+}
+
+/// Conversion includes inherited fields, even when non-enumerable. Explicit
+/// undefined is present, so mixing it with accessor fields is invalid.
+#[test]
+fn inherited_attributes() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    ready(heap.reserve(&Local, &mut budget, 12, 30)).unwrap();
+    let parent = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let object = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(parent))
+        .unwrap();
+    let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, "enumerable").unwrap());
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            parent,
+            key,
+            Partial::value(Value::Number(1.0))
+        )
+        .unwrap()
+    );
+    let get = PropertyKey::String(heap.intern_str(&Local, &mut budget, "get").unwrap());
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            object,
+            get,
+            Partial::value(Value::Undefined)
+        )
+        .unwrap()
+    );
+    let descriptor = to_descriptor(&Local, &mut budget, &heap, object)
+        .unwrap()
+        .unwrap();
+    assert_eq!(descriptor.enumerable, Some(true));
+    assert_eq!(descriptor.configurable, None);
+    assert!(matches!(
+        descriptor.change,
+        Change::Accessor {
+            get: Some(None),
+            set: None
+        }
+    ));
+    let value = PropertyKey::String(heap.intern_str(&Local, &mut budget, "value").unwrap());
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            parent,
+            value,
+            Partial::value(Value::Undefined)
+        )
+        .unwrap()
+    );
+    assert!(
+        to_descriptor(&Local, &mut budget, &heap, object)
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Materializing an accessor descriptor preserves the function's identity
+/// without calling it. Missing accessors become explicit undefined values.
+#[test]
+fn accessor_roundtrip() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    ready(heap.reserve(&Local, &mut budget, roots + 2 + SLOTS, UNITS)).unwrap();
+    heap.initialize_roots(&Local, &mut budget).unwrap();
+    let proto = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::ObjectPrototype, proto)
+        .unwrap();
+    let function = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Builtin(Builtin::Object(ObjectMethod::Is)),
+            None,
+        )
+        .unwrap();
+    let descriptor = Descriptor {
+        configurable: true,
+        enumerable: false,
+        kind: Kind::Accessor {
+            get: Some(function),
+            set: None,
+        },
+    };
+    let mut batch = heap.batch();
+    let object = from_descriptor(&Local, &mut budget, &mut batch, descriptor).unwrap();
+    batch.commit();
+    assert_eq!(heap.prototype(object).unwrap(), Some(proto));
+    let converted = to_descriptor(&Local, &mut budget, &heap, object)
+        .unwrap()
+        .unwrap();
+    assert_eq!(converted.configurable, Some(true));
+    assert_eq!(converted.enumerable, Some(false));
+    assert!(
+        matches!(converted.change, Change::Accessor { get: Some(Some(id)), set: Some(None) } if id == function)
+    );
+}
