@@ -1,0 +1,347 @@
+//! Resource accounting shared by compilation, verification and execution.
+#![forbid(unsafe_code)]
+#![no_std]
+
+use core::error::Error;
+use core::fmt::{self, Display, Formatter};
+use core::ops::{Deref, DerefMut};
+
+// Keep the inventory, finite defaults and exhaustive field access in sync.
+// New resources automatically participate in both presets and boundary tests.
+macro_rules! resources {
+    ($( $(#[$doc:meta])* $name:ident, $field:ident, $default:literal; )+) => {
+        /// Independently configurable quotas, identified by their units and scope.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum Resource {
+            $( $(#[$doc])* $name, )+
+        }
+
+        impl Resource {
+            pub const ALL: &[Self] = &[$(Self::$name,)+];
+        }
+
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        struct Entries<T> {
+            $($field: T,)+
+        }
+
+        impl<T: Copy> Entries<T> {
+            const fn uniform(value: T) -> Self {
+                Self { $($field: value,)+ }
+            }
+
+            const fn get(&self, resource: Resource) -> T {
+                match resource {
+                    $(Resource::$name => self.$field,)+
+                }
+            }
+
+            const fn set(&mut self, resource: Resource, value: T) {
+                match resource {
+                    $(Resource::$name => self.$field = value,)+
+                }
+            }
+        }
+
+        impl Default for Policy {
+            fn default() -> Self {
+                Self { limits: Entries { $($field: Limit::Finite($default),)+ } }
+            }
+        }
+    };
+}
+
+/// Services shared by all host interfaces.
+pub trait Host {
+    type Error: Error + 'static;
+
+    /// Polled even when every quota is unlimited.
+    fn cancelled(&self) -> bool;
+}
+
+/// Authority supplied by the embedder. The default bounds all resources.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Policy {
+    limits: Entries<Limit>,
+}
+
+impl Policy {
+    /// Trusted code only. Execution may never finish or may exhaust process resources.
+    pub const fn permissive() -> Self {
+        Self {
+            limits: Entries::uniform(Limit::Unlimited),
+        }
+    }
+
+    pub const fn set(&mut self, resource: Resource, limit: Limit) {
+        self.limits.set(resource, limit);
+    }
+
+    pub const fn limit(&self, resource: Resource) -> Limit {
+        self.limits.get(resource)
+    }
+}
+
+/// Ordered from most restrictive to least restrictive.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Limit {
+    /// Inclusive maximum. A limit of zero permits no usage.
+    Finite(usize),
+    /// Representation bounds, cancellation and capability checks still apply.
+    Unlimited,
+}
+
+resources! {
+    /// UTF-8 source bytes per compilation or cache import.
+    SourceBytes, source_bytes, 1_048_576;
+    /// Scanner and parser work units per compilation.
+    ParseWork, parse_work, 8_388_608;
+    /// Lowering and emission work units per compilation.
+    CompileWork, compile_work, 8_388_608;
+    /// Program storage bytes per compilation or cache import.
+    BytecodeBytes, bytecode_bytes, 16_777_216;
+    /// Input bytes per cache import.
+    ImportBytes, import_bytes, 16_777_216;
+    /// Structural verification work units per compilation or import.
+    VerifyWork, verify_work, 16_777_216;
+    /// Dispatched instructions and metered builtin work units over the realm lifetime.
+    Fuel, fuel, 10_000_000;
+    /// Simultaneously reserved guest and scratch bytes per compilation, import or realm.
+    MemoryBytes, memory_bytes, 67_108_864;
+    /// Live guest stack frames per realm.
+    Frames, frames, 1024;
+    /// Retained modules per realm.
+    Modules, modules, 1024;
+    /// Queued jobs per realm.
+    Jobs, jobs, 4096;
+    /// Simultaneously outstanding host operations per compilation, import or realm.
+    HostOperations, host_operations, 64;
+    /// Snapshot bytes per export or restore.
+    SnapshotBytes, snapshot_bytes, 67_108_864;
+    /// Snapshot traversal and validation work units per export or restore.
+    SnapshotWork, snapshot_work, 16_777_216;
+}
+
+impl Resource {
+    /// Live resources may be released. Cumulative work is never refunded.
+    pub const fn is_live(self) -> bool {
+        matches!(
+            self,
+            Self::MemoryBytes | Self::Frames | Self::Modules | Self::Jobs | Self::HostOperations
+        )
+    }
+}
+
+/// One meter for the lifetime of an operation or realm, retained across suspension.
+#[derive(Debug)]
+pub struct Budget {
+    policy: Policy,
+    used: Entries<usize>,
+    reserved: Entries<usize>,
+    stopped: Option<Stop>,
+}
+
+impl Budget {
+    pub fn new(policy: &Policy) -> Self {
+        Self {
+            policy: policy.clone(),
+            used: Entries::uniform(0),
+            reserved: Entries::uniform(0),
+            stopped: None,
+        }
+    }
+
+    pub const fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    pub const fn used(&self, resource: Resource) -> usize {
+        self.used.get(resource)
+    }
+
+    /// Latch cancellation and repeat the first terminal failure.
+    pub fn check<H>(&mut self, host: &H) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        if let Some(stop) = self.stopped {
+            return Err(stop.fault());
+        }
+        if host.cancelled() {
+            return Err(self.stop(Stop::Cancelled));
+        }
+        Ok(())
+    }
+
+    /// Charge before doing work or reserving storage. A failed charge is atomic.
+    pub fn charge<H>(
+        &mut self,
+        host: &H,
+        resource: Resource,
+        amount: usize,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        self.check(host)?;
+        let Some(next) = self.used(resource).checked_add(amount) else {
+            return Err(self.stop(Stop::Overflow));
+        };
+        if let Limit::Finite(limit) = self.policy.limit(resource)
+            && next > limit
+        {
+            return Err(self.stop(Stop::Exhausted(resource)));
+        }
+        self.used.set(resource, next);
+        Ok(())
+    }
+
+    /// Count live resources until the guard drops, including while a future
+    /// is suspended. Commit with [`Reservation::keep`] when ownership moves.
+    pub fn reserve<H>(
+        &mut self,
+        host: &H,
+        resource: Resource,
+        amount: usize,
+    ) -> Result<Reservation<'_>, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        if !resource.is_live() {
+            return Err(self.stop(Stop::InvalidState));
+        }
+        let previous = self.reserved.get(resource);
+        let Some(next) = previous.checked_add(amount) else {
+            return Err(self.stop(Stop::Overflow));
+        };
+        self.charge(host, resource, amount)?;
+        self.reserved.set(resource, next);
+        Ok(Reservation {
+            budget: self,
+            resource,
+            amount,
+            previous,
+        })
+    }
+
+    /// Return a live charge. Cleanup remains possible even after termination.
+    pub fn release<E>(&mut self, resource: Resource, amount: usize) -> Result<(), Fault<E>> {
+        if !resource.is_live() {
+            return Err(self.stop(Stop::InvalidState));
+        }
+        let Some(next) = self.used(resource).checked_sub(amount) else {
+            return Err(self.stop(Stop::InvalidState));
+        };
+        if next < self.reserved.get(resource) {
+            return Err(self.stop(Stop::InvalidState));
+        }
+        self.used.set(resource, next);
+        Ok(())
+    }
+
+    fn stop<E>(&mut self, stop: Stop) -> Fault<E> {
+        self.stopped.get_or_insert(stop).fault()
+    }
+}
+
+/// A reservation can only be refunded by dropping its guard. Nested guards
+/// release in reverse order and do not roll back charges for work performed.
+#[derive(Debug)]
+#[must_use]
+pub struct Reservation<'a> {
+    budget: &'a mut Budget,
+    resource: Resource,
+    amount: usize,
+    previous: usize,
+}
+
+impl Reservation<'_> {
+    /// Transfer the charge to the caller. Release it when storage is freed.
+    pub fn keep(mut self) {
+        self.amount = 0;
+    }
+}
+
+impl Deref for Reservation<'_> {
+    type Target = Budget;
+
+    fn deref(&self) -> &Budget {
+        self.budget
+    }
+}
+
+impl DerefMut for Reservation<'_> {
+    fn deref_mut(&mut self) -> &mut Budget {
+        self.budget
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.budget.reserved.set(self.resource, self.previous);
+        // A protected reservation cannot be released through Budget. If
+        // a caller replaced the entire meter, fail closed on underflow.
+        if let Some(next) = self.budget.used(self.resource).checked_sub(self.amount)
+            && next >= self.previous
+        {
+            self.budget.used.set(self.resource, next);
+        } else {
+            self.budget.stopped.get_or_insert(Stop::InvalidState);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    Cancelled,
+    Exhausted(Resource),
+    Overflow,
+    InvalidState,
+}
+
+impl Stop {
+    const fn fault<E>(self) -> Fault<E> {
+        match self {
+            Self::Cancelled => Fault::Cancelled,
+            Self::Exhausted(resource) => Fault::Exhausted(resource),
+            Self::Overflow => Fault::Overflow,
+            Self::InvalidState => Fault::InvalidState,
+        }
+    }
+}
+
+/// Interpreter failures bypass guest exception handling.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Fault<E> {
+    Host(E),
+    Cancelled,
+    Exhausted(Resource),
+    Capacity,
+    Overflow,
+    InvalidState,
+    Unsupported,
+}
+
+impl<E: Display> Display for Fault<E> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Host(error) => write!(f, "host failure: {error}"),
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Exhausted(resource) => write!(f, "resource exhausted: {resource:?}"),
+            Self::Capacity => f.write_str("invalid host storage capacity"),
+            Self::Overflow => f.write_str("representation bound exceeded"),
+            Self::InvalidState => f.write_str("invalid interpreter state"),
+            Self::Unsupported => f.write_str("unsupported operation"),
+        }
+    }
+}
+
+impl<E: Error + 'static> Error for Fault<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        if let Self::Host(error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
