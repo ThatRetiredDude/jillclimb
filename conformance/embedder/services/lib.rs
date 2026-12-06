@@ -46,6 +46,13 @@ impl Services {
         realm
             .install(
                 Some(object),
+                "AbstractModuleSource",
+                HostBinding::AbstractModuleSource,
+            )
+            .await?;
+        realm
+            .install(
+                Some(object),
                 "IsHTMLDDA",
                 HostBinding::HtmlDda { service: HTML_DDA },
             )
@@ -53,8 +60,7 @@ impl Services {
         let agent = realm
             .install(Some(object), "agent", HostBinding::Object)
             .await?;
-        // TODO(anp) Enable additional realms and agents and expose
-        // the AbstractModuleSource intrinsic when the runtime supports them.
+        // TODO(anp) Enable additional realms and agents when supported.
         for (parent, name, arity, service) in [
             (object, "createRealm", 0, UNAVAILABLE),
             (object, "detachArrayBuffer", 1, DETACH),

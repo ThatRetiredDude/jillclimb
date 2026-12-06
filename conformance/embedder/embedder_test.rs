@@ -211,6 +211,28 @@ fn helper_identity() {
     assert_eq!(output.stdout, b"ok\nok\nunsupported\nok\n");
 }
 
+/// Module tests receive the original hidden constructor only on the host
+/// object. Invocation and construction both produce guest type errors.
+#[test]
+fn hidden_constructor() {
+    let module = |source| request_parts("module", &[source, "x.js", "default"]);
+    assert_eq!(
+        module(
+            "
+        if ('AbstractModuleSource' in globalThis) throw 1;
+        let source = $262.AbstractModuleSource;
+        if (typeof source !== 'function' || source.prototype.constructor !== source) throw 2;
+    "
+        ),
+        "ok\n"
+    );
+    assert_eq!(module("$262.AbstractModuleSource()"), "throw TypeError\n");
+    assert_eq!(
+        module("new $262.AbstractModuleSource()"),
+        "throw TypeError\n"
+    );
+}
+
 /// A missing HTMLDDA property is also falsy. Require the actual callable
 /// object, including strict identity, nullish handling and method dispatch.
 #[test]
