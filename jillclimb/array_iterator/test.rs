@@ -3,10 +3,10 @@
 
 use std::collections::TryReserveError;
 
-use call::{BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{Heap, ObjectKind};
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
-use intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
+use intrinsic::{ArrayMethod, Builtin, Intrinsic, ReflectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, Value};
@@ -437,4 +437,102 @@ fn interrupted_getter() {
     assert!(matches!(r.heap.kind(next), Err(Fault::InvalidState)));
     assert_eq!(r.heap.kind(iterator).unwrap(), advanced);
     assert_eq!(r.next(iterator), None);
+}
+
+/// An intercepted element Get carries the original receiver and the
+/// already advanced cursor even when the proxy is on the prototype chain.
+#[test]
+fn inherited_index_trap() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::new(&policy);
+        let get = r
+            .heap
+            .create_object(
+                &Local,
+                &mut r.budget,
+                ObjectKind::Builtin(Builtin::Reflect(ReflectMethod::Get)),
+                None,
+            )
+            .unwrap();
+        r.heap
+            .install_intrinsic(Intrinsic::ReflectGet, get)
+            .unwrap();
+        let array = r.array(4124);
+        let root = r.heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+        let proxy = r
+            .heap
+            .create_object(
+                &Local,
+                &mut r.budget,
+                ObjectKind::Proxy {
+                    kind: ProxyKind::Object,
+                    slots: Some(ProxySlots {
+                        target: root,
+                        handler: root,
+                    }),
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            r.heap
+                .set_prototype(&Local, &mut r.budget, array, Some(proxy))
+                .unwrap()
+        );
+        let iter = r.object(ArrayMethod::Values, Value::Object(array));
+        let call = Call {
+            receiver: Value::Object(iter),
+            new_target: None,
+            args: &[],
+        };
+        let mut kind = r.heap.kind(iter).unwrap();
+        let ObjectKind::ArrayIterator { index, .. } = &mut kind else {
+            panic!("iterator")
+        };
+        *index = 4123;
+        r.heap.set_kind(iter, kind).unwrap();
+        let before = r.heap.slot_count().unwrap();
+        let initial = r.heap.kind(iter).unwrap();
+        let mut limited = policy;
+        let mut step = None;
+        for fuel in 0..1024 {
+            limited.set(Resource::Fuel, Limit::Finite(fuel));
+            match ready(array_iterator::begin(
+                &Local,
+                &mut Budget::new(&limited),
+                &mut r.heap,
+                ArrayMethod::Next,
+                call,
+            )) {
+                Err(Fault::Exhausted(Resource::Fuel)) => {
+                    assert_eq!(r.heap.slot_count().unwrap(), before, "fuel {fuel}");
+                    assert_eq!(r.heap.kind(iter).unwrap(), initial);
+                }
+                result => {
+                    step = Some(result.unwrap());
+                    break;
+                }
+            }
+        }
+        let step = step.expect("expected success within test budget");
+        let CallStep::Call {
+            callee,
+            args: Arguments::Three([owner, Value::String(name), receiver]),
+            resume,
+            ..
+        } = step
+        else {
+            panic!("expected intercepted get")
+        };
+        assert_eq!(callee, get);
+        assert_eq!(owner, Value::Object(proxy));
+        assert_eq!(r.heap.string(name).unwrap(), b"4123".map(u16::from));
+        assert_eq!(receiver, Value::Object(array));
+        assert_eq!(r.next(iter), None);
+        assert_eq!(
+            r.resume(resume, Err(Value::Null)),
+            BuiltinStep::Throw(Value::Null)
+        );
+        assert_eq!(r.next(iter), None);
+    }
 }

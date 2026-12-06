@@ -4,8 +4,8 @@
 
 use core::pin::pin;
 
-use access::Get;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use array_read::{Mode, Step};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{ArrayIteration, Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::{ArrayMethod, Intrinsic};
 use length::Length;
@@ -60,28 +60,34 @@ impl Cursor {
         }
         let item = Item::advance(&mut advanced, self.position, length)?;
         let value = if let Some(index) = item.element() {
-            let got = pin!(array_like::element_get(
+            // An intercepted Get may intern this name. Make room
+            // before opening the batch so it can be published with
+            // the cursor or rolled back. Single units are immediate.
+            if index >= 10 {
+                let mut digits = [0; 20];
+                let units = heap::index_units(index, &mut digits)
+                    .ok_or(Fault::InvalidState)?
+                    .len();
+                pin!(heap.reserve(host, budget, 1, units)).await?;
+            }
+            let mut batch = heap.batch();
+            let got = pin!(array_read::begin(
                 host,
                 budget,
-                heap,
+                &mut batch,
                 self.source,
-                index
+                index,
+                Mode::Dense
             ))
             .await?;
             match got {
-                None => Value::Undefined,
-                Some(Get::Value(value)) => value,
-                Some(Get::Getter(callee)) => {
-                    // The getter can advance the iterator or throw. In
-                    // either case its caller must not undo this advance.
-                    heap.batch()
-                        .commit_kind(host, budget, self.iterator, advanced)?;
-                    return Ok(CallStep::Call {
-                        callee,
-                        receiver: Value::Object(self.source),
-                        args: Arguments::None,
-                        resume: Resume(Phase::Element(item)),
-                    });
+                Step::Absent => return Err(Fault::InvalidState),
+                Step::Value(value) => value,
+                Step::Invoke(step) => {
+                    // Dense Get never tests presence. Advance before any
+                    // trap or getter, including one that re-enters or throws.
+                    batch.commit_kind(host, budget, self.iterator, advanced)?;
+                    return Ok(step.map_resume(|_| Resume(Phase::Element(item))));
                 }
             }
         } else {
