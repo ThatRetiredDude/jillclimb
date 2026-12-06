@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "json_work",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/access",
+        "//jillclimb/coerce",
+        "//jillclimb/heap",
+        "//jillclimb/json",
+        "//jillclimb/number",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)

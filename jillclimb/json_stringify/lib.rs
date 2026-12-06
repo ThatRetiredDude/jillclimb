@@ -4,165 +4,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::future::Future;
+use core::pin::pin;
 
 use array_like::element;
 use call::{BuiltinStep, Call, ErrorKind};
-use coerce::Text;
-use heap::{Heap, HeapHost, ObjectKind, OwnKeys};
+use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
-use json::{Record, Slot};
-use policy::{Budget, Fault, Reservation, Resource};
+use json_work::{Content, Cursor, Entry, Frame, JsonHost, JsonRecord, Key, Part, Scalar, Work};
+use policy::{Budget, Fault, Resource};
 use value::{ObjectId, PropertyKey, StringId, Value};
-
-/// Storage for JSON parse and serialization records, live only for the duration of the call.
-pub trait JsonHost: HeapHost {
-    type JsonBuffer: AsRef<[JsonRecord]> + AsMut<[JsonRecord]>;
-
-    fn json_buffer(
-        &self,
-        count: usize,
-    ) -> impl Future<Output = Result<Self::JsonBuffer, Self::Error>>;
-}
-
-/// Opaque scratch, overwritten before use.
-#[derive(Clone, Copy, Default)]
-pub struct JsonRecord(Entry);
-
-impl JsonRecord {
-    pub const fn parsed(&self) -> Option<&Record<Value>> {
-        if let Entry::Parsed(ref record) = self.0 {
-            Some(record)
-        } else {
-            None
-        }
-    }
-}
-
-impl From<Record<Value>> for JsonRecord {
-    fn from(value: Record<Value>) -> Self {
-        Self(Entry::Parsed(value))
-    }
-}
-
-impl Slot<Value> for JsonRecord {
-    fn parsed_mut(&mut self) -> Option<&mut Record<Value>> {
-        if let Entry::Parsed(ref mut record) = self.0 {
-            Some(record)
-        } else {
-            None
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-enum Entry {
-    #[default]
-    Empty,
-    Parsed(Record<Value>),
-    Key(Key),
-    Part(Part),
-}
-
-/// A numeric replacer entry may name an inherited virtual string index
-/// even when the name itself is absent from the string store.
-#[derive(Clone, Copy)]
-enum Key {
-    Name(StringId),
-    Number(f64),
-}
-
-impl Key {
-    fn number<H>(
-        host: &H,
-        budget: &mut Budget,
-        heap: &Heap<H>,
-        n: f64,
-    ) -> Result<Self, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let text = Text::new(Value::Number(n))?.ok_or(Fault::InvalidState)?;
-        Ok(
-            match heap.find(host, budget, text.units(heap.strings()?)?)? {
-                Some(id) => Self::Name(id),
-                None => Self::Number(n),
-            },
-        )
-    }
-
-    fn same(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Name(a), Self::Name(b)) => a == b,
-            (Self::Number(a), Self::Number(b)) => {
-                Value::Number(a).same_value_zero(Value::Number(b))
-            }
-            _ => false,
-        }
-    }
-
-    async fn read<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        object: ObjectId,
-    ) -> Result<Value, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        match self {
-            Self::Name(id) => get(host, budget, heap, object, id),
-            Self::Number(n) => {
-                let text = Text::new(Value::Number(n))?.ok_or(Fault::InvalidState)?;
-                let len = text.units(heap.strings()?)?.len();
-                heap.reserve(host, budget, 1, len).await?;
-                let mut batch = heap.batch();
-                let id = text.intern(host, budget, &mut batch)?;
-                get(host, budget, &batch, object, id)
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Scalar {
-    Null,
-    Boolean(bool),
-    Number(f64),
-    String(StringId),
-    Raw(StringId),
-}
-
-impl Scalar {
-    fn write<'a, E>(
-        self,
-        string: impl Fn(StringId) -> Result<&'a [u16], Fault<E>>,
-        mut put: impl FnMut(u16) -> Result<(), Fault<E>>,
-    ) -> Result<(), Fault<E>> {
-        let decimal;
-        let bytes: &[u8] = match self {
-            Self::Null => b"null",
-            Self::Boolean(true) => b"true",
-            Self::Boolean(false) => b"false",
-            Self::Number(number) => {
-                decimal = number::decimal(number).map_err(|_| Fault::InvalidState)?;
-                decimal.as_bytes()
-            }
-            Self::String(id) => return json::quote(string(id)?, put),
-            Self::Raw(id) => {
-                for &unit in string(id)? {
-                    put(unit)?;
-                }
-                return Ok(());
-            }
-        };
-        for &byte in bytes {
-            put(u16::from(byte))?;
-        }
-        Ok(())
-    }
-}
 
 enum Item {
     Scalar(Scalar),
@@ -171,113 +21,26 @@ enum Item {
     TypeError,
 }
 
-#[derive(Clone, Copy)]
-struct Part {
-    depth: usize,
-    key: Option<Key>,
-    comma: bool,
-    content: Content,
-}
-
-impl Part {
-    fn write<'a, E>(
-        self,
-        gap: &[u16],
-        string: impl Fn(StringId) -> Result<&'a [u16], Fault<E>>,
-        mut put: impl FnMut(u16) -> Result<(), Fault<E>>,
-    ) -> Result<(), Fault<E>> {
-        if self.comma {
-            put(u16::from(b','))?;
-        }
-        let separate = if let Content::Close { populated, .. } = self.content {
-            populated
-        } else {
-            self.depth != 0
-        };
-        if separate && !gap.is_empty() {
-            put(u16::from(b'\n'))?;
-            for _ in 0..self.depth {
-                for &unit in gap {
-                    put(unit)?;
-                }
-            }
-        }
-        if let Some(key) = self.key {
-            match key {
-                Key::Name(id) => json::quote(string(id)?, &mut put)?,
-                Key::Number(n) => {
-                    put(u16::from(b'"'))?;
-                    Scalar::Number(n).write(&string, &mut put)?;
-                    put(u16::from(b'"'))?;
-                }
-            }
-            put(u16::from(b':'))?;
-            if !gap.is_empty() {
-                put(u16::from(b' '))?;
-            }
-        }
-        match self.content {
-            Content::Scalar(value) => value.write(string, put),
-            Content::Open(frame) => put(u16::from(if frame.array() { b'[' } else { b'{' })),
-            Content::Close { array, .. } => put(u16::from(if array { b']' } else { b'}' })),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Content {
-    Scalar(Scalar),
-    Open(Frame),
-    Close { array: bool, populated: bool },
-}
-
-#[derive(Clone, Copy)]
-struct Frame {
-    parent: Option<usize>,
-    object: ObjectId,
-    cursor: Cursor,
-    populated: bool,
-}
-
-impl Frame {
-    const fn array(&self) -> bool {
-        matches!(self.cursor, Cursor::Array { .. })
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Cursor {
-    Array { next: u32, end: u32 },
-    Keys(OwnKeys),
-    List(usize),
-}
-
 /// The replacer's ordered property list, followed by one part for each
 /// emitted value or closing delimiter. Opening records double as the stack.
-struct Plan<H: JsonHost> {
-    buffer: Option<H::JsonBuffer>,
-    used: usize,
+struct Plan<'a, H: JsonHost> {
+    work: &'a mut Work<H>,
+    base: usize,
     list: Option<usize>,
 }
 
-impl<H: JsonHost> Plan<H> {
-    const fn new() -> Self {
+impl<'a, H: JsonHost> Plan<'a, H> {
+    const fn new(work: &'a mut Work<H>) -> Self {
         Self {
-            buffer: None,
-            used: 0,
+            base: work.end(),
+            work,
             list: None,
         }
     }
 
-    fn records(&self) -> Result<&[JsonRecord], Fault<H::Error>> {
-        let records: &[JsonRecord] = self.buffer.as_ref().map_or(&[], AsRef::as_ref);
-        records.get(..self.used).ok_or(Fault::Capacity)
-    }
-
     fn parts(&self) -> Result<&[JsonRecord], Fault<H::Error>> {
-        self.records()?
-            .get(self.list.unwrap_or_default()..)
-            .ok_or(Fault::InvalidState)
+        self.work
+            .records(self.list.unwrap_or(self.base)..self.work.end())
     }
 
     fn frame(&self, position: usize) -> Result<(usize, Frame), Fault<H::Error>> {
@@ -285,70 +48,34 @@ impl<H: JsonHost> Plan<H> {
             depth,
             content: Content::Open(frame),
             ..
-        }) = self.records()?.get(position).ok_or(Fault::InvalidState)?.0
+        }) = self.work.read(position)?
         else {
             return Err(Fault::InvalidState);
         };
-        if frame.parent.is_some_and(|parent| parent >= position) {
+        if position < self.base || frame.parent.is_some_and(|p| p >= position) {
             return Err(Fault::InvalidState);
         }
         Ok((depth, frame))
     }
 
-    fn update(&mut self, position: usize, frame: Frame) -> Result<(), Fault<H::Error>> {
-        let record = self
-            .buffer
-            .as_mut()
-            .and_then(|buffer| buffer.as_mut().get_mut(position))
-            .ok_or(Fault::Capacity)?;
-        let Entry::Part(part) = &mut record.0 else {
+    fn update(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        position: usize,
+        frame: Frame,
+    ) -> Result<(), Fault<H::Error>> {
+        let Entry::Part(mut part) = self.work.read(position)? else {
             return Err(Fault::InvalidState);
         };
         part.content = Content::Open(frame);
-        Ok(())
-    }
-
-    async fn push(
-        &mut self,
-        host: &H,
-        memory: &mut Reservation<'_>,
-        entry: Entry,
-    ) -> Result<(), Fault<H::Error>> {
-        memory.charge(host, Resource::Fuel, 1)?;
-        let next = self.used.checked_add(1).ok_or(Fault::Overflow)?;
-        let capacity = self.buffer.as_ref().map_or(0, |b| b.as_ref().len());
-        if capacity < next {
-            let count = memory.growth::<JsonRecord, _>(capacity, next, usize::MAX)?;
-            let mut fresh = memory
-                .extend_storage(host, count, || host.json_buffer(count))
-                .await?;
-            let old = self.records()?;
-            let prefix = fresh.as_mut().get_mut(..old.len()).ok_or(Fault::Capacity)?;
-            for (dst, src) in prefix.iter_mut().zip(old) {
-                memory.charge(host, Resource::Fuel, 1)?;
-                *dst = *src;
-            }
-            self.buffer = Some(fresh);
-            memory.shrink(
-                capacity
-                    .checked_mul(size_of::<JsonRecord>())
-                    .ok_or(Fault::Overflow)?,
-            )?;
-        }
-        let slot = self
-            .buffer
-            .as_mut()
-            .and_then(|buffer| buffer.as_mut().get_mut(self.used))
-            .ok_or(Fault::Capacity)?;
-        *slot = JsonRecord(entry);
-        self.used = next;
-        Ok(())
+        self.work.set(host, budget, position, Entry::Part(part))
     }
 
     async fn replacer(
         &mut self,
         host: &H,
-        memory: &mut Reservation<'_>,
+        budget: &mut Budget,
         heap: &mut Heap<H>,
         replacer: Value,
     ) -> Result<(), Fault<H::Error>> {
@@ -364,14 +91,14 @@ impl<H: JsonHost> Plan<H> {
             return Ok(());
         };
         for index in 0..length {
-            memory.charge(host, Resource::Fuel, 1)?;
+            budget.charge(host, Resource::Fuel, 1)?;
             let index = usize::try_from(index).map_err(|_| Fault::Overflow)?;
-            let value = element(host, memory, heap, array, index)
+            let value = element(host, budget, heap, array, index)
                 .await?
                 .unwrap_or(Value::Undefined);
             let key = match value {
                 Value::String(key) => Key::Name(key),
-                Value::Number(n) => Key::number(host, memory, heap, n)?,
+                Value::Number(n) => Key::number(host, budget, heap, n)?,
                 Value::Object(id)
                     if matches!(
                         heap.kind(id)?,
@@ -388,18 +115,18 @@ impl<H: JsonHost> Plan<H> {
                 | Value::BigInt(_) => continue,
             };
             let mut found = false;
-            for slot in self.records()? {
-                memory.charge(host, Resource::Fuel, 1)?;
-                if matches!(slot.0, Entry::Key(existing) if existing.same(key)) {
+            for slot in self.work.records(self.base..self.work.end())? {
+                budget.charge(host, Resource::Fuel, 1)?;
+                if matches!(slot.entry(), Entry::Key(existing) if existing.same(key,heap)?) {
                     found = true;
                     break;
                 }
             }
             if !found {
-                self.push(host, memory, Entry::Key(key)).await?;
+                self.work.push(host, budget, Entry::Key(key)).await?;
             }
         }
-        self.list = Some(self.used);
+        self.list = Some(self.work.end());
         Ok(())
     }
 
@@ -426,7 +153,7 @@ impl<H: JsonHost> Plan<H> {
                 end: length,
             }
         } else if self.list.is_some() {
-            Cursor::List(0)
+            Cursor::List(self.base)
         } else {
             Cursor::Keys(heap.own_keys(host, budget, object)?)
         };
@@ -454,7 +181,7 @@ impl<H: JsonHost> Plan<H> {
                 }
                 let index = usize::try_from(*next).map_err(|_| Fault::Overflow)?;
                 *next = next.checked_add(1).ok_or(Fault::Overflow)?;
-                self.update(position, frame)?;
+                self.update(host, budget, position, frame)?;
                 return Ok(Some((
                     None,
                     element(host, budget, heap, object, index)
@@ -466,8 +193,7 @@ impl<H: JsonHost> Plan<H> {
                 if self.list == Some(*next) {
                     return Ok(None);
                 }
-                let Entry::Key(key) = self.records()?.get(*next).ok_or(Fault::InvalidState)?.0
-                else {
+                let Entry::Key(key) = self.work.read(*next)? else {
                     return Err(Fault::InvalidState);
                 };
                 *next = next.checked_add(1).ok_or(Fault::Overflow)?;
@@ -487,23 +213,25 @@ impl<H: JsonHost> Plan<H> {
                 }
             },
         };
-        self.update(position, frame)?;
-        let value = key.read(host, budget, heap, object).await?;
+        self.update(host, budget, position, frame)?;
+        let access::Get::Value(value) = key.read(host, budget, heap, object)? else {
+            return Err(Fault::Unsupported);
+        };
         Ok(Some((Some(key), value)))
     }
 
     async fn visit(
         &mut self,
         host: &H,
-        memory: &mut Reservation<'_>,
+        budget: &mut Budget,
         heap: &mut Heap<H>,
         root: Value,
     ) -> Result<Option<BuiltinStep>, Fault<H::Error>> {
         let mut parent = None;
         loop {
-            memory.charge(host, Resource::Fuel, 1)?;
+            budget.charge(host, Resource::Fuel, 1)?;
             let (key, value) = if let Some(index) = parent {
-                let Some(member) = self.next(host, memory, heap, index).await? else {
+                let Some(member) = self.next(host, budget, heap, index).await? else {
                     let (depth, frame) = self.frame(index)?;
                     let close = Part {
                         depth,
@@ -514,7 +242,7 @@ impl<H: JsonHost> Plan<H> {
                             populated: frame.populated,
                         },
                     };
-                    self.push(host, memory, Entry::Part(close)).await?;
+                    self.work.push(host, budget, Entry::Part(close)).await?;
                     parent = frame.parent;
                     if parent.is_none() {
                         break;
@@ -525,7 +253,7 @@ impl<H: JsonHost> Plan<H> {
             } else {
                 (None, root)
             };
-            let content = match classify(host, memory, heap, value)? {
+            let content = match classify(host, budget, heap, value)? {
                 Item::Omit if parent.is_none() => {
                     return Ok(Some(BuiltinStep::Return(Value::Undefined)));
                 }
@@ -534,7 +262,7 @@ impl<H: JsonHost> Plan<H> {
                 Item::Scalar(scalar) => Content::Scalar(scalar),
                 Item::TypeError => return Ok(Some(BuiltinStep::Error(ErrorKind::Type))),
                 Item::Object(id) => {
-                    let Some(frame) = self.open(host, memory, heap, parent, id)? else {
+                    let Some(frame) = self.open(host, budget, heap, parent, id)? else {
                         return Ok(Some(BuiltinStep::Error(ErrorKind::Type)));
                     };
                     Content::Open(frame)
@@ -544,7 +272,7 @@ impl<H: JsonHost> Plan<H> {
                 let (depth, mut frame) = self.frame(index)?;
                 let comma = frame.populated;
                 frame.populated = true;
-                self.update(index, frame)?;
+                self.update(host, budget, index, frame)?;
                 (depth.checked_add(1).ok_or(Fault::Overflow)?, comma)
             } else {
                 (0, false)
@@ -556,9 +284,9 @@ impl<H: JsonHost> Plan<H> {
                 content,
             };
             if matches!(content, Content::Open(_)) {
-                parent = Some(self.used);
+                parent = Some(self.work.end());
             }
-            self.push(host, memory, Entry::Part(part)).await?;
+            self.work.push(host, budget, Entry::Part(part)).await?;
             if parent.is_none() {
                 break;
             }
@@ -571,29 +299,22 @@ pub async fn stringify<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    work: &mut Work<H>,
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
     H: JsonHost,
 {
-    let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
-    let mut plan = Plan::<H>::new();
-    plan.replacer(host, &mut memory, heap, call.arg(1)).await?;
+    let mut plan = Plan::new(work);
+    pin!(plan.replacer(host, budget, heap, call.arg(1))).await?;
     let mut padding = [0; 10];
     let gap = indent(heap, call.arg(2), &mut padding)?;
-    if let Some(outcome) = plan.visit(host, &mut memory, heap, call.arg(0)).await? {
+    if let Some(outcome) = pin!(plan.visit(host, budget, heap, call.arg(0))).await? {
         return Ok(outcome);
     }
-    let len = render(
-        host,
-        &mut memory,
-        plan.parts()?,
-        gap,
-        |id| heap.string(id),
-        None,
-    )?;
-    heap.reserve(host, &mut memory, 1, len).await?;
-    let result = heap.create_string(host, &mut memory, len, |strings, output, budget| {
+    let len = render(host, budget, plan.parts()?, gap, |id| heap.string(id), None)?;
+    heap.reserve(host, budget, 1, len).await?;
+    let result = heap.create_string(host, budget, len, |strings, output, budget| {
         render(
             host,
             budget,
@@ -667,7 +388,7 @@ where
         Ok(())
     };
     for record in parts {
-        let Entry::Part(part) = record.0 else {
+        let Entry::Part(part) = record.entry() else {
             return Err(Fault::InvalidState);
         };
         part.write(gap, &string, &mut put)?;

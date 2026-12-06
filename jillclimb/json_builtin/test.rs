@@ -812,10 +812,13 @@ fn conversion_precedes_json_syntax() {
         (JsonMethod::Parse, Ok(Value::Boolean(false))),
         (JsonMethod::RawJson, Ok(Value::Number(27.0))),
     ] {
+        let mut scope = json_builtin::WorkScope::new(&mut test.budget);
+        let (budget, work) = scope.split();
         let step = ready(json_builtin::begin(
             &test.host,
-            &mut test.budget,
+            budget,
             &mut test.heap,
+            work,
             method,
             arguments(&params),
         ))
@@ -837,8 +840,9 @@ fn conversion_precedes_json_syntax() {
         assert_eq!(test.heap.string(*hint).unwrap(), b"string".map(u16::from));
         let step = ready(json_builtin::resume(
             &test.host,
-            &mut test.budget,
+            budget,
             &mut test.heap,
+            work,
             resume,
             arguments(&params),
             response,
@@ -847,6 +851,7 @@ fn conversion_precedes_json_syntax() {
         let CallStep::Complete(outcome) = step else {
             panic!("{step:?}")
         };
+        drop(scope);
         match response {
             Err(thrown) => assert_eq!(outcome, BuiltinStep::Throw(thrown)),
             Ok(value) if method == JsonMethod::Parse => {
@@ -859,5 +864,63 @@ fn conversion_precedes_json_syntax() {
                 assert_eq!(stringify(&mut test, &[raw]), [50, 55]);
             }
         }
+    }
+}
+
+/// Nested calls reuse capacity without consuming an enclosing frame's
+/// records. Dropping an interrupted evaluation refunds the whole buffer.
+#[test]
+fn scoped_work() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut test = Fixture::new(&policy);
+        let value = test.parse(r#"{"x":[1,2]}"#);
+        let list = test.parse(r#"["x"]"#);
+        let params = [value, list];
+        ready(test.heap.reserve(&test.host, &mut test.budget, 2, 32)).unwrap();
+        let memory = test.budget.used(Resource::MemoryBytes);
+        {
+            let mut scope = json_builtin::WorkScope::new(&mut test.budget);
+            let (budget, work) = scope.split();
+            let outer = ready(work.extend(&test.host, budget, 2)).unwrap();
+            test.host.request.set(Request::Suspend);
+            {
+                let future = json_builtin::begin(
+                    &test.host,
+                    budget,
+                    &mut test.heap,
+                    work,
+                    JsonMethod::Stringify,
+                    arguments(&params),
+                );
+                assert!(
+                    pin!(future)
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            assert_eq!(work.end(), outer.end);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            test.host.request.set(Request::Exact);
+            let step = ready(json_builtin::begin(
+                &test.host,
+                budget,
+                &mut test.heap,
+                work,
+                JsonMethod::Stringify,
+                arguments(&params),
+            ))
+            .unwrap();
+            let CallStep::Complete(BuiltinStep::Return(Value::String(result))) = step else {
+                panic!("{step:?}")
+            };
+            assert_eq!(
+                test.heap.string(result).unwrap(),
+                r#"{"x":[1,2]}"#.encode_utf16().collect::<Vec<_>>()
+            );
+            assert_eq!(work.end(), outer.end);
+            assert_eq!(work.records(outer).unwrap().len(), 2);
+            assert!(budget.used(Resource::MemoryBytes) > memory);
+        }
+        assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
     }
 }

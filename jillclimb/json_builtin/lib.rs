@@ -16,7 +16,7 @@ use primitive::Hint;
 use property::Descriptor;
 use value::{PropertyKey, StringId, Value};
 
-pub use json_stringify::{JsonHost, JsonRecord};
+pub use json_work::{JsonHost, JsonRecord, Work, WorkScope};
 
 /// Conversion of the first argument can invoke a getter or a guest function.
 #[derive(Clone, Copy, Debug)]
@@ -78,24 +78,14 @@ pub async fn call<H>(
 where
     H: JsonHost,
 {
-    budget.check(host)?;
-    if call.new_target.is_some() {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
-    }
-    let value = call.arg(0);
-    match method {
-        JsonMethod::IsRawJson => {
-            let raw = if let Value::Object(object) = value {
-                matches!(heap.kind(object)?, ObjectKind::RawJson)
-            } else {
-                false
-            };
-            Ok(BuiltinStep::Return(Value::Boolean(raw)))
-        }
-        JsonMethod::Parse | JsonMethod::RawJson => {
-            pin!(input(host, budget, heap, method, value, call.arg(1))).await
-        }
-        JsonMethod::Stringify => pin!(json_stringify::stringify(host, budget, heap, call)).await,
+    let mut scope = WorkScope::new(budget);
+    let (budget, work) = scope.split();
+    let step = pin!(begin(host, budget, heap, work, method, call)).await?;
+    if let CallStep::Complete(outcome) = step {
+        Ok(outcome)
+    } else {
+        // The direct embedder path has no guest frame to service a callback.
+        Err(Fault::Unsupported)
     }
 }
 
@@ -104,56 +94,91 @@ pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    work: &mut Work<H>,
     method: JsonMethod,
-    args: Call<'_>,
+    call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: JsonHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
-    if args.new_target.is_none() && matches!(method, JsonMethod::Parse | JsonMethod::RawJson) {
-        let step = pin!(primitive::begin(
-            host,
-            budget,
-            heap,
-            args.arg(0),
-            Hint::String
-        ))
-        .await?;
-        return pin!(converted(host, budget, heap, method, args.arg(1), step)).await;
+    if call.new_target.is_some() {
+        return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
-    Ok(CallStep::Complete(
-        pin!(call(host, budget, heap, method, args)).await?,
-    ))
+    let mut guard = work.guard(budget, work.end())?;
+    let (budget, work) = guard.split();
+    let value = call.arg(0);
+    let step = match method {
+        JsonMethod::IsRawJson => {
+            let raw = if let Value::Object(object) = value {
+                matches!(heap.kind(object)?, ObjectKind::RawJson)
+            } else {
+                false
+            };
+            CallStep::Complete(BuiltinStep::Return(Value::Boolean(raw)))
+        }
+        JsonMethod::Stringify => {
+            let result = pin!(json_stringify::stringify(host, budget, heap, work, call)).await?;
+            CallStep::Complete(result)
+        }
+        JsonMethod::Parse | JsonMethod::RawJson => {
+            let input = pin!(primitive::begin(host, budget, heap, value, Hint::String)).await?;
+            pin!(converted(
+                host,
+                budget,
+                heap,
+                work,
+                method,
+                call.arg(1),
+                input
+            ))
+            .await?
+        }
+    };
+    budget.check(host)?;
+    if !matches!(step, CallStep::Complete(_)) {
+        guard.suspend();
+    }
+    Ok(step)
 }
 
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    work: &mut Work<H>,
     resume: Resume,
-    args: Call<'_>,
+    call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: JsonHost,
 {
-    let step = pin!(primitive::resume(host, budget, heap, resume.input, result)).await?;
-    pin!(converted(
+    let mut guard = work.guard(budget, work.end())?;
+    let (budget, work) = guard.split();
+    let input = pin!(primitive::resume(host, budget, heap, resume.input, result)).await?;
+    let step = pin!(converted(
         host,
         budget,
         heap,
+        work,
         resume.method,
-        args.arg(1),
-        step
+        call.arg(1),
+        input
     ))
-    .await
+    .await?;
+    budget.check(host)?;
+    if !matches!(step, CallStep::Complete(_)) {
+        guard.suspend();
+    }
+    Ok(step)
 }
 
 async fn converted<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    work: &mut Work<H>,
     method: JsonMethod,
     reviver: Value,
     step: CallStep<primitive::Resume>,
@@ -161,46 +186,27 @@ async fn converted<H>(
 where
     H: JsonHost,
 {
-    if let CallStep::Complete(BuiltinStep::Return(value)) = step {
-        let outcome = pin!(input(host, budget, heap, method, value, reviver)).await?;
-        return Ok(CallStep::Complete(outcome));
-    }
-    Ok(step.map_resume(|input| Resume { method, input }))
-}
-
-async fn input<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    method: JsonMethod,
-    value: Value,
-    reviver: Value,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: JsonHost,
-{
+    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+        return Ok(step.map_resume(|input| Resume { method, input }));
+    };
     budget.charge(host, Resource::Fuel, 1)?;
     let Some(source) = Source::new(value)? else {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
+        return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     };
-    if method == JsonMethod::Parse {
-        pin!(parse(host, budget, heap, &source, reviver)).await
+    let outcome = if method == JsonMethod::Parse {
+        pin!(parse(host, budget, heap, work, &source, reviver)).await?
     } else {
-        pin!(raw(
-            host,
-            budget,
-            heap,
-            &source,
-            matches!(value, Value::String(_))
-        ))
-        .await
-    }
+        let interned = matches!(value, Value::String(_));
+        pin!(raw(host, budget, heap, &source, interned)).await?
+    };
+    Ok(CallStep::Complete(outcome))
 }
 
 async fn parse<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    work: &mut Work<H>,
     source: &Source,
     reviver: Value,
 ) -> Result<BuiltinStep, Fault<H::Error>>
@@ -213,15 +219,10 @@ where
         Ok(count) => count,
         Err(error) => return parse_error(error),
     };
-    let (mut buffer, mut reserved) = budget
-        .storage(host, count, || host.json_buffer(count))
-        .await?;
-    let records = buffer.as_mut();
-    if records.len() != count {
-        return Err(Fault::Capacity);
-    }
+    let range = pin!(work.extend(host, budget, count)).await?;
+    let records = work.records_mut(host, budget, range.clone())?;
     match json::parse(source.units(heap.strings()?)?, records, || {
-        reserved.charge(host, Resource::Fuel, 1)
+        budget.charge(host, Resource::Fuel, 1)
     }) {
         Ok(parsed) if parsed == count => {}
         Ok(_) => return Err(Fault::InvalidState),
@@ -233,16 +234,13 @@ where
     {
         return Err(Fault::Unsupported);
     }
-    let layout = Layout::measure(host, &mut reserved, records)?;
-    heap.reserve(host, &mut reserved, layout.slots, layout.units)
+    let layout = Layout::measure(host, budget, records)?;
+    heap.reserve(host, budget, layout.slots, layout.units)
         .await?;
     let mut batch = heap.batch();
-    let records = buffer.as_mut();
-    if records.len() != count {
-        return Err(Fault::Capacity);
-    }
-    let value = materialize(host, &mut reserved, &mut batch, source, records)?;
-    reserved.check(host)?;
+    let records = work.records_mut(host, budget, range)?;
+    let value = materialize(host, budget, &mut batch, source, records)?;
+    budget.check(host)?;
     batch.commit();
     Ok(BuiltinStep::Return(value))
 }
