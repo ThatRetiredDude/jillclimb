@@ -23,9 +23,7 @@ pub async fn length_of<H>(
 where
     H: HeapHost,
 {
-    let key = length_key(host, budget, heap).await?;
-    let Get::Value(value) = access::get(host, budget, heap, object, PropertyKey::String(key))?
-    else {
+    let Get::Value(value) = length_get(host, budget, heap, object).await? else {
         // TODO(anp) resume length conversion after running the getter.
         return Err(Fault::Unsupported);
     };
@@ -44,13 +42,67 @@ pub async fn element<H>(
 where
     H: HeapHost,
 {
-    let key = index_key(host, budget, heap, index).await?;
-    match access::lookup(host, budget, heap, object, PropertyKey::String(key))? {
+    match element_get(host, budget, heap, object, index).await? {
         None => Ok(None),
         Some(Get::Value(value)) => Ok(Some(value)),
         // TODO(anp) resume indexed reads after running the getter.
         Some(Get::Getter(_)) => Err(Fault::Unsupported),
     }
+}
+
+/// Read the length property, deferring any getter to the caller.
+pub async fn length_get<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+) -> Result<Get, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(
+        lookup(host, budget, heap, object, &b"length".map(u16::from))
+            .await?
+            .unwrap_or(Get::Value(Value::Undefined)),
+    )
+}
+
+/// Read an index, distinguishing absence, a value and a getter.
+pub async fn element_get<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    index: usize,
+) -> Result<Option<Get>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let mut digits = [0; 20];
+    let units = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
+    lookup(host, budget, heap, object, units).await
+}
+
+async fn lookup<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    units: &[u16],
+) -> Result<Option<Get>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Some(id) = heap.find(host, budget, units)? {
+        return access::lookup(host, budget, heap, object, PropertyKey::String(id));
+    }
+    // A virtual length or string index can exist without an interned name.
+    // Its value is a number or a canonical single-unit string. Neither can
+    // refer to the temporary key. Roll that key back even on success.
+    heap.reserve(host, budget, 1, units.len()).await?;
+    let mut batch = heap.batch();
+    let id = batch.intern(host, budget, units)?;
+    access::lookup(host, budget, &batch, object, PropertyKey::String(id))
 }
 
 pub async fn length_key<H>(

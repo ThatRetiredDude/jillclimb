@@ -138,3 +138,25 @@ fn batch_rollback() {
     batch.commit();
     assert_eq!(id, expected);
 }
+
+/// An interrupted indexed read of a missing property must not publish
+/// a temporary name in the realm's string store.
+#[test]
+fn absent_property_cleanup() {
+    for fuel in 0..40 {
+        let (mut inspection, mut heap, object) = realm();
+        ready(heap.reserve(&Local, &mut inspection, 1, 2)).unwrap();
+        let mut policy = Policy::permissive();
+        policy.set(policy::Resource::Fuel, policy::Limit::Finite(fuel));
+        let mut budget = Budget::new(&policy);
+        let result = ready(element(&Local, &mut budget, &mut heap, object, 23));
+        if result.is_err() {
+            assert!(
+                heap.find_index(&Local, &mut inspection, 23)
+                    .unwrap()
+                    .is_none(),
+                "temporary key retained after {result:?} at fuel={fuel}"
+            );
+        }
+    }
+}
