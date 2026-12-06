@@ -7,7 +7,7 @@ use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, ObjectMethod, RegExpMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind, Partial};
-use regexp_exec::{Resume, begin, begin_primitive, method, resume};
+use regexp_exec::{MatchFrame, MatchStack, Resume, begin, begin_primitive, method, resume};
 use regexp_instance::{LastIndex, compile, create};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -333,6 +333,54 @@ fn primitive_subjects() {
                 assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
                 assert_eq!(f.heap.slot_count().unwrap(), before);
                 assert_eq!(last.value, Value::Number(0.0));
+            }
+        }
+    }
+}
+
+/// Matcher growth charges both buffers until the old allocation is freed.
+/// Nested transfer and failure recover exactly the enclosing reservation.
+#[test]
+fn replacement_peak() {
+    let frame = size_of::<MatchFrame>();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for previous in [0, 3, 257] {
+            for (extra, expected) in [
+                (9 * frame - 1, None),
+                (9 * frame, Some(5)),
+                (12 * frame - 1, Some(5)),
+                (12 * frame, Some(8)),
+            ] {
+                policy.set(Resource::MemoryBytes, Limit::Finite(previous + extra));
+                let mut budget = Budget::new(&policy);
+                {
+                    let mut outer = budget
+                        .reserve(&Local, Resource::MemoryBytes, previous)
+                        .unwrap();
+                    {
+                        let mut guard = outer.reserve(&Local, Resource::MemoryBytes, 0).unwrap();
+                        let mut stack = MatchStack::empty();
+                        ready(stack.grow(&Local, &mut guard, 4)).unwrap();
+                        assert_eq!(guard.storage_bytes(), Some(4 * frame));
+                        let result = ready(stack.grow(&Local, &mut guard, 5));
+                        if let Some(count) = expected {
+                            result.unwrap();
+                            assert_eq!(stack.frames(&Local, &mut guard).unwrap().len(), count);
+                            assert_eq!(guard.storage_bytes(), Some(count * frame));
+                            assert_eq!(guard.used(Resource::MemoryBytes), previous + count * frame);
+                        } else {
+                            assert!(matches!(
+                                result,
+                                Err(Fault::Exhausted(Resource::MemoryBytes))
+                            ));
+                            assert_eq!(guard.storage_bytes(), Some(4 * frame));
+                            assert_eq!(guard.used(Resource::MemoryBytes), previous + 4 * frame);
+                        }
+                    }
+                    assert_eq!(outer.used(Resource::HostOperations), 0);
+                    assert_eq!(outer.used(Resource::MemoryBytes), previous);
+                }
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
             }
         }
     }
