@@ -494,3 +494,21 @@ fn function_body_order() {
         assert_eq!(source(&program, function), text);
     }
 }
+
+/// Simple parameter stores inherit the function's final strictness,
+/// including a directive parsed after the parameter list.
+#[test]
+fn parameter_store_strictness() {
+    for (source, expected) in [
+        ("function f(x) { return x; }", false),
+        ("function f(x) { 'use strict'; return x; }", true),
+        ("'use strict'; function f(x) { return x; }", true),
+    ] {
+        let compiled = program(source);
+        let code = region(&compiled, Some(FunctionId(0)));
+        assert!(code.iter().any(|op| matches!(op,
+            Instruction::StoreName { strict, name, .. }
+                if *strict == expected && string(&compiled, *name) == "x"
+        )));
+    }
+}

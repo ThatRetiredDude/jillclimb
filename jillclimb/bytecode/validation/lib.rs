@@ -160,9 +160,7 @@ impl Verifier<'_> {
                 return false;
             }
             if matches!(kind, Declaration::LegacyVar | Declaration::GlobalFunction)
-                && (self.kind.is_some()
-                    || self.prologue != Prologue::Entry
-                    || (self.strict && kind == Declaration::LegacyVar))
+                && (self.kind.is_some() || self.prologue != Prologue::Entry)
             {
                 return false;
             }
@@ -208,7 +206,7 @@ impl Verifier<'_> {
         {
             return false;
         }
-        if !self.advance_prologue(instruction, index) {
+        if (self.strict && sloppy_only(instruction)) || !self.advance_prologue(instruction, index) {
             return false;
         }
         let mut register = |id: Register| frame.register(id);
@@ -226,7 +224,6 @@ impl Verifier<'_> {
             } => {
                 let last = match kind {
                     CallKind::Construct => Some(callee.0),
-                    CallKind::Eval if self.strict => None,
                     CallKind::Call | CallKind::Eval | CallKind::StrictEval => {
                         callee.0.checked_add(1)
                     }
@@ -244,11 +241,9 @@ impl Verifier<'_> {
                 register(dst) && frame.reference(reference)
             }
             Instruction::PutResolved {
-                reference,
-                value,
-                strict,
-            } => (!self.strict || strict) && register(value) && frame.reference(reference),
-            Instruction::EnterWith { object } => !self.strict && register(object),
+                reference, value, ..
+            } => register(value) && frame.reference(reference),
+            Instruction::EnterWith { object } => register(object),
             Instruction::GetPrivate { dst, object, name }
             | Instruction::HasPrivate { dst, object, name } => {
                 register(dst) && register(object) && self.private_name(name)
@@ -365,7 +360,7 @@ impl Verifier<'_> {
                 };
                 register(dst)
                     && self.phases.marker.is_none()
-                    && (!mapped || (!self.strict && self.var_prefix >= length))
+                    && (!mapped || self.var_prefix >= length)
             }
             Instruction::CopyDataProperties { dst, src, count } => {
                 register(dst)
@@ -381,9 +376,6 @@ impl Verifier<'_> {
                 (self.kind.is_some() || self.goal == Goal::Eval) && register(dst)
             }
             Instruction::ImportMeta { dst } => self.goal == Goal::Module && register(dst),
-            Instruction::DeleteName { dst, name } => {
-                !self.strict && register(dst) && self.name(name)
-            }
             Instruction::GetProperty { dst, object, key }
             | Instruction::DeleteProperty {
                 dst, object, key, ..
@@ -399,10 +391,6 @@ impl Verifier<'_> {
                 dst, callee, count, ..
             }
             | Instruction::Construct { dst, callee, count } => {
-                if self.strict && matches!(instruction, Instruction::CallEval { strict: false, .. })
-                {
-                    return false;
-                }
                 let receiver = u32::from(!matches!(instruction, Instruction::Construct { .. }));
                 let last = callee
                     .0
@@ -429,15 +417,12 @@ impl Verifier<'_> {
                 kind: Declaration::PrivateName,
             } => self.private_name(name),
             Instruction::Declare { name, .. } => self.name(name),
-            Instruction::StoreBlockFunction { name, src } => {
-                !self.strict && self.name(name) && register(src)
-            }
-            Instruction::Initialize { name, src } | Instruction::StoreName { name, src, .. } => {
-                self.name(name) && register(src)
-            }
-            Instruction::LoadName { dst, name } | Instruction::TypeofName { dst, name } => {
-                self.name(name) && register(dst)
-            }
+            Instruction::StoreBlockFunction { name, src }
+            | Instruction::Initialize { name, src }
+            | Instruction::StoreName { name, src, .. } => self.name(name) && register(src),
+            Instruction::DeleteName { dst, name }
+            | Instruction::LoadName { dst, name }
+            | Instruction::TypeofName { dst, name } => self.name(name) && register(dst),
             // The VM must also enforce the current frame's dynamic scope boundary.
             Instruction::RunField { .. }
             | Instruction::EnterScope
@@ -633,6 +618,31 @@ where
     }
     budget.check(host)?;
     Ok(verifier.depths)
+}
+
+/// A strict region cannot opt out of strict behavior at a single site.
+/// Sloppy regions can still contain strict operations such as class bodies.
+const fn sloppy_only(instruction: Instruction) -> bool {
+    matches!(
+        instruction,
+        Instruction::StoreName { strict: false, .. }
+            | Instruction::SetProperty { strict: false, .. }
+            | Instruction::DeleteProperty { strict: false, .. }
+            | Instruction::PutResolved { strict: false, .. }
+            | Instruction::CallEval { strict: false, .. }
+            | Instruction::CallList {
+                kind: CallKind::Eval,
+                ..
+            }
+            | Instruction::Arguments { mapped: true, .. }
+            | Instruction::Declare {
+                kind: Declaration::LegacyVar,
+                ..
+            }
+            | Instruction::StoreBlockFunction { .. }
+            | Instruction::DeleteName { .. }
+            | Instruction::EnterWith { .. }
+    )
 }
 
 fn valid_span(function: Function, source: &[u8]) -> bool {

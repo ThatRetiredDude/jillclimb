@@ -128,7 +128,7 @@ impl Body {
             if end > id.index() {
                 return Err(Fault::InvalidState);
             }
-            let parameter = Parameter::declare(pass, id, simple)?;
+            let parameter = Parameter::declare(pass, id, simple, function.strict)?;
             pass.push(dst, Step(Operation::Parameter(parameter, index)))?;
         }
         if let Some(name) = arguments {
@@ -207,7 +207,7 @@ impl Body {
 
 #[derive(Clone, Copy)]
 enum Parameter {
-    Simple(ConstantId),
+    Simple { name: ConstantId, strict: bool },
     Pattern(Id),
     Rest(Id),
 }
@@ -217,6 +217,7 @@ impl Parameter {
         pass: &mut Pass<'_, H, F>,
         id: Id,
         simple: bool,
+        strict: bool,
     ) -> Result<Self, Fault<H::Error>>
     where
         H: CodeHost,
@@ -229,7 +230,7 @@ impl Parameter {
                 name,
                 kind: Declaration::Var,
             })?;
-            return Ok(Self::Simple(name));
+            return Ok(Self::Simple { name, strict });
         }
         lower_pattern::declare(pass, id, Declaration::Let)?;
         if pass.node(id)?.kind == Kind::Rest {
@@ -257,13 +258,13 @@ impl Parameter {
         };
         pass.emit(argument)?;
         match self {
-            Self::Simple(name) => {
+            Self::Simple { name, strict } => {
                 // Each occurrence replaces the previous value even when
                 // the last argument for a duplicate name is absent.
                 pass.emit(Instruction::StoreName {
                     name,
                     src: dst,
-                    strict: false,
+                    strict,
                 })?;
                 Ok(())
             }

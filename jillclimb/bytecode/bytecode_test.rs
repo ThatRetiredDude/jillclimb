@@ -1736,3 +1736,55 @@ fn import_meta_is_module_local() {
         assert!(verify_regions(module, &[ret], &invalid).is_err());
     }
 }
+
+/// Explicit strict regions cannot import sloppy selectors. Strict operations
+/// remain usable in a sloppy program, for example inside a class definition.
+#[test]
+fn strict_selectors() {
+    let src = Register(0);
+    let name = ConstantId(0);
+    let ret = Instruction::Return { src };
+    for goal in [Goal::Script, Goal::Module, Goal::Eval] {
+        for forced in [false, true] {
+            let options = CompileOptions {
+                goal,
+                strict: forced,
+            };
+            for strict in [false, true] {
+                let valid = strict || (!forced && goal != Goal::Module);
+                for op in [
+                    Instruction::StoreName { name, src, strict },
+                    Instruction::PutResolved {
+                        reference: Cursor(0),
+                        value: src,
+                        strict,
+                    },
+                    Instruction::SetProperty {
+                        object: src,
+                        key: src,
+                        value: src,
+                        strict,
+                    },
+                    Instruction::DeleteProperty {
+                        dst: src,
+                        object: src,
+                        key: src,
+                        strict,
+                    },
+                    Instruction::CallEval {
+                        dst: src,
+                        callee: src,
+                        count: 0,
+                        strict,
+                    },
+                ] {
+                    assert_eq!(verify_regions(options, &[op, ret], &[]).is_ok(), valid);
+                    assert_eq!(
+                        verify_regions(options, &[ret], &[ret, op, ret]).is_ok(),
+                        valid
+                    );
+                }
+            }
+        }
+    }
+}
