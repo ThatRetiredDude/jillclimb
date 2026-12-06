@@ -33,25 +33,26 @@ macro_rules! operators {
     };
 }
 
-/// One opcode, up to three ordered words and an optional selector after `;`.
+/// A record tag, ordered words and an optional selector after `;`.
 /// Generate both directions from one inventory. Unused storage is always zero.
-macro_rules! instructions {
+macro_rules! records {
     (@encode u32, $field:ident) => { $field };
     (@encode $ty:ident, $field:ident) => { $field.0 };
     (@decode u32, $word:expr) => { $word };
     (@decode $ty:ident, $word:expr) => { $ty($word) };
-    ($($tag:literal => $name:ident $({
+    ($(#[$doc:meta])* $kind:ident, $width:ident, $($tag:literal => $name:ident $({
         $($field:ident: $ty:ident),* $(; $extra:ident: $selector:ident)?
     })?,)+) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         #[non_exhaustive]
-        pub enum Instruction {
+        $(#[$doc])*
+        pub enum $kind {
             $( $name $( { $( $field: $ty, )* $( $extra: $selector, )? } )?, )+
         }
 
-        impl Instruction {
+        impl $kind {
             fn encode(self, slot: &mut [u8]) -> Option<()> {
-                let slot = slot.first_chunk_mut::<INSTRUCTION_BYTES>()?;
+                let slot = slot.first_chunk_mut::<$width>()?;
                 let ([opcode, selector], payload) = slot.split_first_chunk_mut::<2>()?;
                 let mut words = payload.as_chunks_mut::<4>().0.iter_mut();
                 *selector = 0;
@@ -59,7 +60,7 @@ macro_rules! instructions {
                     $( Self::$name $( { $($field,)* $($extra,)? } )? => {
                         *opcode = $tag;
                         $(
-                            $( *words.next()? = instructions!(@encode $ty, $field).to_le_bytes(); )*
+                            $( *words.next()? = records!(@encode $ty, $field).to_le_bytes(); )*
                             $( *selector = $extra.encode(); )?
                         )?
                     }, )+
@@ -71,12 +72,12 @@ macro_rules! instructions {
             }
 
             fn decode(slot: &[u8]) -> Option<Self> {
-                let slot = slot.first_chunk::<INSTRUCTION_BYTES>()?;
+                let slot = slot.first_chunk::<$width>()?;
                 let (&[opcode, mut selector], payload) = slot.split_first_chunk::<2>()?;
                 let mut words = payload.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
                 let instruction = match opcode {
                     $( $tag => Self::$name $( {
-                        $( $field: instructions!(@decode $ty, words.next()?), )*
+                        $( $field: records!(@decode $ty, words.next()?), )*
                         $( $extra: $selector::decode(core::mem::take(&mut selector))?, )?
                     } )?, )+
                     _ => return None,
@@ -96,6 +97,7 @@ pub const BYTECODE_VERSION: u32 = 1;
 
 const INSTRUCTION_BYTES: usize = 14;
 const FUNCTION_BYTES: usize = 26;
+const MODULE_ENTRY_BYTES: usize = 10;
 const CONSTANT_BYTES: usize = 9;
 
 /// The two slice views must refer to the same exclusively owned, stable bytes.
@@ -237,6 +239,11 @@ impl<B: AsRef<[u8]>> Program<B> {
         Constant::decode(self.buffer.as_ref().get(slot)?)
     }
 
+    pub fn module_entry(&self, id: ModuleEntryId) -> Option<ModuleEntry> {
+        let slot = self.image.module_entry(id)?;
+        ModuleEntry::decode(self.buffer.as_ref().get(slot)?)
+    }
+
     pub fn function(&self, id: FunctionId) -> Option<Function> {
         let slot = self.image.function(id)?;
         Function::decode(self.buffer.as_ref().get(slot)?)
@@ -295,7 +302,54 @@ pub struct Sections {
     pub module_entries: u32,
 }
 
-instructions! {
+records! {
+    /// The order of requests is observable. Each request is followed by its
+    /// attributes, then the imports or indirect exports from that request.
+    /// Local bindings and exports stand alone. No row contains host identity.
+    ModuleEntry, MODULE_ENTRY_BYTES,
+    0 => Request { specifier: ConstantId },
+    1 => Attribute { key: ConstantId, value: ConstantId },
+    2 => Import { local: ConstantId, imported: ConstantId },
+    3 => ImportNamespace { local: ConstantId },
+    4 => ExportFrom { imported: ConstantId, exported: ConstantId },
+    5 => ExportNamespace { exported: ConstantId },
+    6 => ExportStar,
+    7 => Export { local: ConstantId, exported: ConstantId },
+    8 => Binding { name: ConstantId; kind: Declaration },
+    9 => Function { name: ConstantId, function: FunctionId },
+}
+
+impl ModuleEntry {
+    const fn is_var(self) -> bool {
+        matches!(
+            self,
+            Self::Binding {
+                kind: Declaration::Var,
+                ..
+            }
+        )
+    }
+
+    const fn key(self) -> Option<(Domain, ConstantId)> {
+        match self {
+            Self::Request { .. } | Self::ExportStar => None,
+            Self::Attribute { key, .. } => Some((Domain::Attribute, key)),
+            Self::Import { local, .. } | Self::ImportNamespace { local } => {
+                Some((Domain::Local, local))
+            }
+            Self::Binding { name, .. } | Self::Function { name, .. } => Some((Domain::Local, name)),
+            Self::ExportFrom { exported, .. }
+            | Self::ExportNamespace { exported }
+            | Self::Export { exported, .. } => Some((Domain::Export, exported)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModuleEntryId(pub u32);
+
+records! {
+    Instruction, INSTRUCTION_BYTES,
     0 => LoadConstant { dst: Register, constant: ConstantId },
     1 => Unary { dst: Register, src: Register; op: UnaryOp },
     2 => Binary { dst: Register, left: Register, right: Register; op: BinaryOp },
@@ -572,6 +626,7 @@ pub struct Builder<B> {
     buffer: B,
     options: CompileOptions,
     functions: u32,
+    module_entries: u32,
     units: u32,
     constants: u32,
     instructions: u32,
@@ -626,9 +681,8 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         if layout.registers == 0 || sections.functions >= layout.instructions {
             return Err(Fault::InvalidState);
         }
-        // TODO(anp) verify module declaration rows when linking is available.
-        if sections.module_entries != 0 {
-            return Err(Fault::Unsupported);
+        if sections.module_entries != 0 && options.goal != Goal::Module {
+            return Err(Fault::InvalidState);
         }
         let image = Image::new(source.len(), layout, sections).ok_or(Fault::Overflow)?;
         budget.charge(host, Resource::BytecodeBytes, image.bytes)?;
@@ -646,6 +700,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
             buffer,
             options,
             functions: 0,
+            module_entries: 0,
             units: 0,
             constants: 0,
             instructions: 0,
@@ -710,6 +765,14 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         Some(id)
     }
 
+    pub fn module_entry(&mut self, value: ModuleEntry) -> Option<ModuleEntryId> {
+        let id = ModuleEntryId(self.module_entries);
+        let slot = self.image.module_entry(id)?;
+        value.encode(self.buffer.as_mut().get_mut(slot)?)?;
+        self.module_entries = self.module_entries.checked_add(1)?;
+        Some(id)
+    }
+
     pub fn function(&mut self, value: Function) -> Option<FunctionId> {
         let id = FunctionId(self.functions);
         let slot = self.image.function(id)?;
@@ -757,6 +820,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         let layout = self.image.layout;
         if self.units != self.image.sections.text_units
             || self.functions != self.image.sections.functions
+            || self.module_entries != self.image.sections.module_entries
             || self.constants != layout.constants
             || self.instructions != layout.instructions
         {
@@ -780,6 +844,7 @@ struct Image {
     source: usize,
     constants: usize,
     functions: usize,
+    module_entries: usize,
     code: usize,
     bytes: usize,
     work: usize,
@@ -794,10 +859,13 @@ impl Image {
         let text_len = usize::try_from(sections.text_units).ok()?;
         let pool_end = source.checked_add(text_len.checked_mul(2)?)?;
         let constants_end = pool_end.checked_add(constants.checked_mul(CONSTANT_BYTES)?)?;
-        let code = constants_end.checked_add(functions.checked_mul(FUNCTION_BYTES)?)?;
+        let entries = usize::try_from(sections.module_entries).ok()?;
+        let module_entries = constants_end.checked_add(functions.checked_mul(FUNCTION_BYTES)?)?;
+        let code = module_entries.checked_add(entries.checked_mul(MODULE_ENTRY_BYTES)?)?;
         let bytes = code.checked_add(instructions.checked_mul(INSTRUCTION_BYTES)?)?;
         let work = registers
             .checked_add(functions)?
+            .checked_add(entries)?
             .checked_add(text_len)?
             .checked_add(constants)?
             .checked_add(instructions)?;
@@ -807,6 +875,7 @@ impl Image {
             sections,
             constants: pool_end,
             functions: constants_end,
+            module_entries,
             code,
             bytes,
             work,
@@ -854,7 +923,7 @@ impl Image {
         };
 
         let functions = bytes
-            .get(self.functions..self.code)
+            .get(self.functions..self.module_entries)
             .ok_or(Fault::Capacity)?;
         let (functions, []) = functions.as_chunks::<FUNCTION_BYTES>() else {
             return Err(Fault::InvalidState);
@@ -900,6 +969,15 @@ impl Image {
             registers = function.registers;
         }
         verifier.region(host, budget, self.layout.instructions, registers)?;
+        if self.sections.module_entries != 0 {
+            ModuleVerifier {
+                image: self,
+                bytes,
+                host,
+                budget,
+            }
+            .verify()?;
+        }
         budget.check(host)
     }
 
@@ -929,6 +1007,17 @@ impl Image {
         let offset = usize::try_from(id.0).ok()?.checked_mul(CONSTANT_BYTES)?;
         let start = self.constants.checked_add(offset)?;
         Some(start..start.checked_add(CONSTANT_BYTES)?)
+    }
+
+    fn module_entry(&self, id: ModuleEntryId) -> Option<Range<usize>> {
+        if id.0 >= self.sections.module_entries {
+            return None;
+        }
+        let offset = usize::try_from(id.0)
+            .ok()?
+            .checked_mul(MODULE_ENTRY_BYTES)?;
+        let start = self.module_entries.checked_add(offset)?;
+        Some(start..start.checked_add(MODULE_ENTRY_BYTES)?)
     }
 
     fn function(&self, id: FunctionId) -> Option<Range<usize>> {
@@ -1176,6 +1265,204 @@ impl Verifier<'_> {
             None | Some(Instruction::Declare { .. })
         )
     }
+}
+
+/// Compare pool contents for name equality. Different constants can
+/// designate equal strings. Meter every scan, including forward references.
+struct ModuleVerifier<'a, H> {
+    image: &'a mut Image,
+    bytes: &'a [u8],
+    host: &'a H,
+    budget: &'a mut Budget,
+}
+
+impl<'a, H: Host> ModuleVerifier<'a, H> {
+    fn verify(&mut self) -> Result<(), Fault<H::Error>> {
+        let mut group = Group::Closed;
+        for index in 0..self.image.sections.module_entries {
+            self.budget.check(self.host)?;
+            let entry = self.entry(index)?;
+            group = self.validate(entry, group)?;
+            if let Some((domain, key)) = entry.key() {
+                if domain == Domain::Attribute {
+                    self.text(key)?;
+                } else {
+                    self.name(key)?;
+                }
+                for previous in (0..index).rev() {
+                    self.work(1)?;
+                    let other = self.entry(previous)?;
+                    if domain == Domain::Attribute
+                        && !matches!(other, ModuleEntry::Attribute { .. })
+                    {
+                        break;
+                    }
+                    if let Some((kind, name)) = other.key()
+                        && domain == kind
+                        && self.equal(key, name)?
+                        && !(entry.is_var() && other.is_var())
+                    {
+                        return Err(Fault::InvalidState);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(&mut self, entry: ModuleEntry, group: Group) -> Result<Group, Fault<H::Error>> {
+        match entry {
+            ModuleEntry::Request { specifier } => {
+                self.text(specifier)?;
+                Ok(Group::Request)
+            }
+            ModuleEntry::Attribute { value, .. } => {
+                self.text(value)?;
+                if group != Group::Request {
+                    return Err(Fault::InvalidState);
+                }
+                Ok(group)
+            }
+            ModuleEntry::Import { .. } | ModuleEntry::ImportNamespace { .. } => {
+                if !matches!(group, Group::Request | Group::Imports) {
+                    return Err(Fault::InvalidState);
+                }
+                if let ModuleEntry::Import { imported, .. } = entry {
+                    self.name(imported)?;
+                }
+                Ok(Group::Imports)
+            }
+            ModuleEntry::ExportFrom { imported, .. } => {
+                self.name(imported)?;
+                if !matches!(group, Group::Request | Group::Exports) {
+                    return Err(Fault::InvalidState);
+                }
+                Ok(Group::Exports)
+            }
+            ModuleEntry::ExportStar | ModuleEntry::ExportNamespace { .. } => {
+                if group != Group::Request {
+                    return Err(Fault::InvalidState);
+                }
+                Ok(Group::Closed)
+            }
+            ModuleEntry::Export { local, .. } => {
+                self.name(local)?;
+                for index in 0..self.image.sections.module_entries {
+                    self.work(1)?;
+                    if let Some((Domain::Local, name)) = self.entry(index)?.key()
+                        && self.equal(local, name)?
+                    {
+                        return Ok(Group::Closed);
+                    }
+                }
+                Err(Fault::InvalidState)
+            }
+            ModuleEntry::Binding { kind, .. } => {
+                if !matches!(
+                    kind,
+                    Declaration::Var | Declaration::Let | Declaration::Const
+                ) {
+                    return Err(Fault::InvalidState);
+                }
+                Ok(Group::Closed)
+            }
+            ModuleEntry::Function { function, .. } => {
+                let range = self.image.function(function).ok_or(Fault::InvalidState)?;
+                let body = self
+                    .bytes
+                    .get(range)
+                    .and_then(Function::decode)
+                    .ok_or(Fault::InvalidState)?;
+                if !matches!(
+                    body.kind,
+                    FunctionKind::Normal
+                        | FunctionKind::Async
+                        | FunctionKind::Generator
+                        | FunctionKind::AsyncGenerator
+                ) {
+                    return Err(Fault::InvalidState);
+                }
+                Ok(Group::Closed)
+            }
+        }
+    }
+
+    fn entry(&self, index: u32) -> Result<ModuleEntry, Fault<H::Error>> {
+        let range = self
+            .image
+            .module_entry(ModuleEntryId(index))
+            .ok_or(Fault::InvalidState)?;
+        self.bytes
+            .get(range)
+            .and_then(ModuleEntry::decode)
+            .ok_or(Fault::InvalidState)
+    }
+
+    fn work(&mut self, amount: usize) -> Result<(), Fault<H::Error>> {
+        self.budget
+            .charge(self.host, Resource::VerifyWork, amount)?;
+        self.image.work = self.image.work.checked_add(amount).ok_or(Fault::Overflow)?;
+        Ok(())
+    }
+
+    fn text(&self, id: ConstantId) -> Result<&'a [u8], Fault<H::Error>> {
+        let slot = self.image.constant(id).ok_or(Fault::InvalidState)?;
+        let Some(Constant::String(text)) = self.bytes.get(slot).and_then(Constant::decode) else {
+            return Err(Fault::InvalidState);
+        };
+        let range = self.image.text(text).ok_or(Fault::InvalidState)?;
+        self.bytes.get(range).ok_or(Fault::Capacity)
+    }
+
+    /// Export names are well-formed Unicode. Specifiers and attribute keys
+    /// and values need only be strings.
+    fn name(&mut self, id: ConstantId) -> Result<(), Fault<H::Error>> {
+        let text = self.text(id)?;
+        let (units, []) = text.as_chunks::<2>() else {
+            return Err(Fault::InvalidState);
+        };
+        self.work(units.len())?;
+        for ch in char::decode_utf16(units.iter().copied().map(u16::from_le_bytes)) {
+            self.budget.check(self.host)?;
+            if ch.is_err() {
+                return Err(Fault::InvalidState);
+            }
+        }
+        Ok(())
+    }
+
+    fn equal(&mut self, left: ConstantId, right: ConstantId) -> Result<bool, Fault<H::Error>> {
+        if left == right {
+            return Ok(true);
+        }
+        let left = self.text(left)?;
+        let right = self.text(right)?;
+        if left.len() != right.len() {
+            return Ok(false);
+        }
+        for (a, b) in left.chunks(1024).zip(right.chunks(1024)) {
+            self.work(a.len())?;
+            if a != b {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Domain {
+    Attribute,
+    Local,
+    Export,
+}
+
+#[derive(PartialEq)]
+enum Group {
+    Closed,
+    Request,
+    Imports,
+    Exports,
 }
 
 fn copy_bytes<H>(

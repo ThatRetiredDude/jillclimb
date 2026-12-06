@@ -11,6 +11,7 @@ use bytecode::{
     Function, FunctionId, FunctionKind, Instruction, Layout, Limbs, MethodKind, Register, Sections,
     Target, Text, UnaryOp,
 };
+use bytecode::{Goal, ModuleEntry, ModuleEntryId, Program};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 
 struct Storage;
@@ -40,6 +41,266 @@ where
     match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => result,
         Poll::Pending => panic!("test storage must complete immediately"),
+    }
+}
+
+fn module(
+    entries: &[ModuleEntry],
+    goal: Goal,
+    budget: &mut Budget,
+) -> Result<Program<Vec<u8>>, Fault<TryReserveError>> {
+    let options = CompileOptions {
+        goal,
+        strict: false,
+    };
+    let layout = Layout {
+        registers: 1,
+        constants: 5,
+        instructions: 2,
+    };
+    let sections = Sections {
+        text_units: 4,
+        functions: 1,
+        module_entries: u32::try_from(entries.len()).unwrap(),
+    };
+    let (mut builder, mut memory) = ready(Builder::with_sections(
+        &Storage,
+        budget,
+        "export {};",
+        options,
+        layout,
+        sections,
+    ))?;
+    for (start, unit) in (0..).zip([120, 121, 120, 0xd800]) {
+        builder.unit(unit).unwrap();
+        builder
+            .constant(Constant::String(Text { start, len: 1 }))
+            .unwrap();
+    }
+    builder.constant(Constant::Undefined).unwrap();
+    builder
+        .function(Function {
+            kind: FunctionKind::Normal,
+            strict: true,
+            entry: Target(1),
+            registers: 1,
+            length: 0,
+            name: Some(ConstantId(0)),
+            source_start: 0,
+            source_end: 0,
+        })
+        .unwrap();
+    for &entry in entries {
+        builder.module_entry(entry).unwrap();
+    }
+    assert!(builder.module_entry(ModuleEntry::ExportStar).is_none());
+    for _ in 0..2 {
+        builder
+            .emit(Instruction::Return { src: Register(0) })
+            .unwrap();
+    }
+    builder.finish(&Storage, &mut memory)
+}
+
+/// Forward local references, re-exported imports, function bindings and
+/// request attributes survive encoding and have no host identity.
+#[test]
+fn module_rows() {
+    let x = ConstantId(0);
+    let y = ConstantId(1);
+    let request = ModuleEntry::Request {
+        specifier: ConstantId(3),
+    };
+    let attribute = ModuleEntry::Attribute {
+        key: ConstantId(3),
+        value: x,
+    };
+    let var = ModuleEntry::Binding {
+        name: x,
+        kind: Declaration::Var,
+    };
+    let export = ModuleEntry::Export {
+        local: x,
+        exported: y,
+    };
+    for entries in [
+        &[
+            export,
+            request,
+            attribute,
+            ModuleEntry::ImportNamespace { local: x },
+        ][..],
+        &[
+            request,
+            attribute,
+            ModuleEntry::Import {
+                local: x,
+                imported: y,
+            },
+            export,
+        ],
+        &[
+            request,
+            ModuleEntry::ExportFrom {
+                imported: y,
+                exported: x,
+            },
+            request,
+            ModuleEntry::ExportStar,
+        ],
+        &[
+            request,
+            attribute,
+            ModuleEntry::ExportNamespace { exported: x },
+            request,
+            attribute,
+        ],
+        &[export, var, var],
+        &[
+            export,
+            ModuleEntry::Function {
+                name: x,
+                function: FunctionId(0),
+            },
+        ],
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let program = module(entries, Goal::Module, &mut budget).unwrap();
+        for (index, entry) in (0..).zip(entries) {
+            assert_eq!(program.module_entry(ModuleEntryId(index)), Some(*entry));
+        }
+        assert!(
+            program
+                .module_entry(ModuleEntryId(program.sections().module_entries))
+                .is_none()
+        );
+        assert_eq!(program.verify_work(), budget.used(Resource::VerifyWork));
+        assert!(program.function(FunctionId(0)).is_some());
+        assert!(program.instruction(Target(1)).is_some());
+    }
+}
+
+/// A cache cannot smuggle bad operands, duplicate decoded names, dangling
+/// locals, an orphaned request member or a static import into a script.
+#[test]
+fn reject_module_rows() {
+    let x = ConstantId(0);
+    let alias = ConstantId(2);
+    let request = ModuleEntry::Request { specifier: x };
+    let attribute = ModuleEntry::Attribute { key: x, value: x };
+    let import = ModuleEntry::ImportNamespace { local: x };
+    let export = ModuleEntry::Export {
+        local: x,
+        exported: x,
+    };
+    for entries in [
+        &[attribute][..],
+        &[import],
+        &[export],
+        &[ModuleEntry::ExportStar],
+        &[request, import, attribute],
+        &[request, import, ModuleEntry::ExportStar],
+        &[
+            request,
+            attribute,
+            ModuleEntry::Attribute {
+                key: alias,
+                value: x,
+            },
+        ],
+        &[
+            request,
+            import,
+            export,
+            ModuleEntry::Export {
+                local: x,
+                exported: alias,
+            },
+        ],
+        &[
+            request,
+            import,
+            ModuleEntry::Binding {
+                name: alias,
+                kind: Declaration::Let,
+            },
+        ],
+        &[ModuleEntry::Function {
+            name: x,
+            function: FunctionId(1),
+        }],
+        &[ModuleEntry::Binding {
+            name: x,
+            kind: Declaration::FunctionName,
+        }],
+        &[ModuleEntry::Request {
+            specifier: ConstantId(4),
+        }],
+        &[ModuleEntry::Request {
+            specifier: ConstantId(u32::MAX),
+        }],
+        &[
+            request,
+            ModuleEntry::Import {
+                imported: ConstantId(3),
+                local: x,
+            },
+        ],
+        &[
+            request,
+            ModuleEntry::ExportNamespace {
+                exported: ConstantId(3),
+            },
+        ],
+    ] {
+        let mut budget = Budget::new(&Policy::permissive());
+        assert!(
+            matches!(
+                module(entries, Goal::Module, &mut budget),
+                Err(Fault::InvalidState)
+            ),
+            "{entries:?}"
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+    let mut budget = Budget::new(&Policy::permissive());
+    assert!(matches!(
+        module(&[request], Goal::Script, &mut budget),
+        Err(Fault::InvalidState)
+    ));
+}
+
+/// Dynamic verification work remains part of the sealed program's admission
+/// cost, including comparison of two different constants with equal content.
+#[test]
+fn module_verification_budget() {
+    let entries = [
+        ModuleEntry::Export {
+            local: ConstantId(2),
+            exported: ConstantId(0),
+        },
+        ModuleEntry::Binding {
+            name: ConstantId(0),
+            kind: Declaration::Const,
+        },
+    ];
+    let mut policy = Policy::permissive();
+    let program = module(&entries, Goal::Module, &mut Budget::new(&policy)).unwrap();
+    let work = program.verify_work();
+    for limit in [0, work - 1, work] {
+        policy.set(Resource::VerifyWork, Limit::Finite(limit));
+        let mut budget = Budget::new(&policy);
+        assert_eq!(program.admit(&Storage, &mut budget).is_ok(), limit == work);
+        let result = module(&entries, Goal::Module, &mut budget);
+        if limit == work {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(Fault::Exhausted(Resource::VerifyWork))
+            ));
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
     }
 }
 
