@@ -148,6 +148,10 @@
   live guest memory. Never reset these counters on suspension or restore.
   Keep `Goal::Eval` internal. Preserve it for retained code in snapshots
   and reject it in public compilation, cache import and top-level execution.
+- Pin nested host storage futures before awaiting them. Generic stack
+  estimates can miss large copies when a host implements a service with
+  its own inline state. Test the linked interpreter with representative
+  host futures, errors and buffer types on a bounded native stack.
 - Use bounded explicit stacks. Eliminate recursion throughout the interpreter,
   including mutual calls, traversal and destruction.
 - Design for panic freedom. Allocate fallibly and reserve wrapping arithmetic

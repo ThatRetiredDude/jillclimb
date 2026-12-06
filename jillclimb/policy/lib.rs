@@ -359,7 +359,7 @@ impl Budget {
     {
         let bytes = storage_bytes::<T>(slots).map_err(|stop| self.stop(stop))?;
         let mut guard = self.reserve(host, Resource::MemoryBytes, bytes)?;
-        let mut buffer = guard.host_call(host, start).await?;
+        let mut buffer = pin!(guard.host_call(host, start)).await?;
         let read = buffer.as_ref();
         guard.check(host)?;
         if read.len() != slots {
@@ -429,7 +429,7 @@ impl Reservation<'_> {
         if self.resource != Resource::MemoryBytes {
             return Err(self.budget.stop(Stop::InvalidState));
         }
-        let (buffer, mut inner) = self.budget.storage(host, slots, start).await?;
+        let (buffer, mut inner) = pin!(self.budget.storage(host, slots, start)).await?;
         let Some(total) = self.amount.checked_add(inner.amount) else {
             return Err(inner.stop(Stop::Overflow));
         };

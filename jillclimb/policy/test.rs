@@ -586,3 +586,42 @@ fn cancellation_on_completion() {
     assert_eq!(result, Err(Fault::Cancelled));
     assert_eq!(budget.used(Resource::HostOperations), 0);
 }
+
+// One page of host-owned scratch lives across the suspension.
+async fn staged_page() -> Result<[u8; 1], Infallible> {
+    let page = [19u8; 4096];
+    let mut first = true;
+    poll_fn(|context| {
+        if first {
+            context.waker().wake_by_ref();
+            first = false;
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    Ok([std::hint::black_box(&page)[7]])
+}
+
+/// A host may have its own state across a wait. The storage request
+/// resumes under one permit and refunds its charge when released.
+#[test]
+fn bounded_staging_future() {
+    let host = TestHost(false);
+    let mut policy = Policy::default();
+    policy.set(Resource::HostOperations, Limit::Finite(1));
+    let mut budget = Budget::new(&policy);
+    {
+        let mut guard = budget.reserve(&host, Resource::MemoryBytes, 0).unwrap();
+        {
+            let mut request = pin!(guard.extend_storage(&host, 1, staged_page));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(request.as_mut().poll(&mut context).is_pending());
+            assert_eq!(request.as_mut().poll(&mut context), Poll::Ready(Ok([19])));
+        }
+        assert_eq!(guard.storage_bytes(), Some(1));
+        assert_eq!(guard.used(Resource::HostOperations), 0);
+    }
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+}
