@@ -79,22 +79,16 @@ where
             .ok_or(Fault::InvalidState);
     }
     if let Builtin::DataView(method) = method {
-        let step = pin!(data_builtin::begin(&mut state, method, call)).await?;
-        let CallStep::Complete(done) = step else {
-            // Direct callers have no callback stack. The VM enters data_builtin directly.
-            return Err(Fault::Unsupported);
-        };
-        return Ok(done);
+        return direct(pin!(data_builtin::begin(&mut state, method, call)).await?);
     }
     let Builtin::TypedArray(method) = method else {
         return Err(Fault::InvalidState);
     };
     if let Some(op) = typed_slice::Method::select(method) {
-        let step = pin!(op.begin(&mut state, call)).await?;
-        let CallStep::Complete(done) = step else {
-            return Err(Fault::Unsupported);
-        };
-        return Ok(done);
+        return direct(pin!(op.begin(&mut state, call)).await?);
+    }
+    if let Some(edit) = typed_mutation::Method::select(method) {
+        return direct(pin!(edit.begin(&mut state, call)).await?);
     }
     let value = match typed(&mut state, method, call) {
         Err(error) => return error.completion(),
@@ -213,17 +207,21 @@ where
             state, indexed, object, method, call,
         )?));
     }
-    if matches!(
-        method,
-        TypedArrayMethod::Set
-            | TypedArrayMethod::CopyWithin
-            | TypedArrayMethod::Fill
-            | TypedArrayMethod::Reverse
-    ) {
-        return Ok(Action::Update(Update::prepare(
-            state, indexed, method, call,
-        )?));
+    if method == TypedArrayMethod::Reverse {
+        return Ok(Action::Update(Update::reverse(indexed, call.receiver)?));
     }
     // TODO(anp) dispatch remaining prototype methods and guest callbacks.
     Err(Fault::Unsupported.into())
+}
+
+/// Direct callers have no callback stack. The VM enters resumable
+/// handlers through the dispatch that saves their pending steps.
+const fn direct<E, R>(step: CallStep<R>) -> Result<BuiltinStep, Fault<E>>
+where
+    R: Copy,
+{
+    let CallStep::Complete(done) = step else {
+        return Err(Fault::Unsupported);
+    };
+    Ok(done)
 }

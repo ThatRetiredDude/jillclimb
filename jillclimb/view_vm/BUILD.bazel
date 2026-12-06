@@ -15,6 +15,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/typed_arguments",
+        "//jillclimb/typed_mutation",
         "//jillclimb/typed_slice",
         "//jillclimb/typed_visit",
         "//jillclimb/uint8_builtin",

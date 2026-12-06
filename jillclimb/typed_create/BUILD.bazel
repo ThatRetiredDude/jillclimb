@@ -15,7 +15,6 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/length",
         "//jillclimb/policy",
-        "//jillclimb/string_unit",
         "//jillclimb/to_object",
         "//jillclimb/typed_array",
         "//jillclimb/uint8_codec",

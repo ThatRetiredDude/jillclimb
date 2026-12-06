@@ -26,6 +26,7 @@ pub enum Resume {
     Codec(uint8_builtin::Resume),
     Visit(typed_visit::Resume),
     Slice(typed_slice::Resume),
+    Mutation(typed_mutation::Resume),
     Reflect(view_reflect::Resume),
     Atomics(atomics_builtin::Resume),
     Data(data_builtin::Resume),
@@ -82,6 +83,10 @@ where
             invoke!(output, Visit, visit.begin(state, call));
             return output;
         }
+        if let Some(edit) = typed_mutation::Method::select(m) {
+            invoke!(output, Mutation, edit.begin(state, call));
+            return output;
+        }
     }
     if matches!(
         method,
@@ -120,6 +125,7 @@ where
     match next {
         Resume::Slice(next) => invoke!(output, Slice, next.resume(state, call, result)),
         Resume::Visit(next) => invoke!(output, Visit, next.resume(state, result)),
+        Resume::Mutation(next) => invoke!(output, Mutation, next.resume(state, call, result)),
         Resume::Reflect(next) => invoke!(
             output,
             Reflect,

@@ -108,7 +108,6 @@ impl Creation<'_> {
 pub enum Source<'a> {
     Zeros,
     Fill(Numeric),
-    Text(StringId),
     Decoded(StringId, Decoded),
     View(Indexed, Selection),
     Object(ObjectId),
@@ -189,18 +188,6 @@ impl Source<'_> {
                     src_type.get(raw, ORDER).map_err(|_| Fault::InvalidState)?
                 }
                 Self::Fill(value) => value,
-                Self::Text(id) => {
-                    let unit = input.heap.string(id)?.get(k).ok_or(Fault::InvalidState)?;
-                    let value = Value::String(string_unit::id(*unit));
-                    numeric(
-                        input.host,
-                        input.budget,
-                        input.heap,
-                        integers,
-                        element,
-                        value,
-                    )?
-                }
                 Self::Object(object) => {
                     let value = item(input, object, k)?;
                     numeric(

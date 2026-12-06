@@ -1,0 +1,34 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "typed_mutation",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/array_length",
+        "//jillclimb/bigint_store",
+        "//jillclimb/buffer_builtin",
+        "//jillclimb/buffers",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/length",
+        "//jillclimb/object_receiver",
+        "//jillclimb/policy",
+        "//jillclimb/primitive",
+        "//jillclimb/typed_items",
+        "//jillclimb/typed_write",
+        "//jillclimb/value",
+        "//jillclimb/view_access",
+    ],
+)
+
+host_test(
+    name = "mutation_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
