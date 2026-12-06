@@ -552,14 +552,31 @@ fn inherited_module_binding() {
         let mut batch = heap.batch();
         let cell = batch.create_export(&Local, &mut budget, 1, None).unwrap();
         batch.commit();
-        heap.prepend_export(&Local, &mut budget, ns, name, heap::NamespaceTarget::Cell(cell)).unwrap();
-        let target = heap.create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(ns)).unwrap();
+        heap.prepend_export(
+            &Local,
+            &mut budget,
+            ns,
+            name,
+            heap::NamespaceTarget::Cell(cell),
+        )
+        .unwrap();
+        let target = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(ns))
+            .unwrap();
         assert!(matches!(
             has_key(&Local, &mut budget, &heap, target, key).unwrap(),
             CallStep::Complete(BuiltinStep::Return(Value::Boolean(true)))
         ));
         assert!(matches!(
-            read_key(&Local, &mut budget, &heap, target, key, Value::Object(target)).unwrap(),
+            read_key(
+                &Local,
+                &mut budget,
+                &heap,
+                target,
+                key,
+                Value::Object(target)
+            )
+            .unwrap(),
             CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference))
         ));
         for value in [Value::Undefined, Value::Number(9.0)] {

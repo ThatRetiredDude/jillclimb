@@ -4536,7 +4536,7 @@ struct Located {
 #[derive(Clone, Copy, Debug)]
 pub enum Selection {
     Absent,
-    /// HasProperty succeeds, while Get throws before the binding initializes.
+    /// `HasProperty` succeeds, while `Get` throws before the binding initializes.
     Uninitialized,
     Own(Descriptor),
     Proxy(ObjectId),

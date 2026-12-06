@@ -34,7 +34,9 @@ impl Read {
         let get = match selection {
             Selection::Absent => Get::Value(Value::Undefined),
             Selection::Uninitialized => {
-                return Self::Ordinary(CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference)));
+                return Self::Ordinary(CallStep::Complete(BuiltinStep::Error(
+                    ErrorKind::Reference,
+                )));
             }
             Selection::Own(desc) => Get::from_descriptor(desc),
             Selection::Proxy(owner) | Selection::Indexed(owner, _) => {
