@@ -24,6 +24,16 @@ pub fn abandon<L: Lock<Option<u32>>>(slot: &L) -> Option<()> {
 }
 ";
 
+const MOVABLE: &str = r"
+use realm_lease::{Lock, ReadLease, WriteLease};
+pub fn transfer<T: Send, L: Lock<Option<T>> + Sync>(slot: &L) {
+    fn movable(_: impl Send) {}
+    movable(ReadLease::new(slot));
+    movable(WriteLease::new(slot));
+    let _ = <L as Lock<Option<T>>>::occupied(None);
+}
+";
+
 /// Holding the read lease prevents upgrading or mutating a borrowed
 /// value. The value cannot survive release of the slot.
 #[test]
@@ -41,5 +51,17 @@ fn pending_flag_is_private() {
         "changes.mark();",
         "changes.pending = false;",
         "E0616",
+    );
+}
+
+/// Both lease kinds can move even if the state is only Send.
+/// An unsynchronized Cell cannot supply a realm lock.
+#[test]
+fn synchronized_slot() {
+    check(
+        MOVABLE,
+        "<L as Lock<Option<T>>>",
+        "<core::cell::Cell<Option<Option<T>>> as Lock<Option<T>>>",
+        "E0277",
     );
 }

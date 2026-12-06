@@ -2,8 +2,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::cell::Cell;
-
 use policy::{Budget, Fault, Host};
 
 /// An initially occupied slot. Both operations must be atomic with respect
@@ -13,20 +11,6 @@ pub trait Lock<T> {
     fn occupied(value: T) -> Self;
     fn acquire(&self) -> Option<T>;
     fn release(&self, value: T);
-}
-
-impl<T> Lock<T> for Cell<Option<T>> {
-    fn occupied(value: T) -> Self {
-        Self::new(Some(value))
-    }
-
-    fn acquire(&self) -> Option<T> {
-        self.take()
-    }
-
-    fn release(&self, value: T) {
-        self.set(Some(value));
-    }
 }
 
 /// A read operation owns the slot but cannot replace, mutate or retire it.
