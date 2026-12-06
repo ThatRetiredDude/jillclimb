@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use call::ErrorKind;
-use coerce::{to_boolean, to_number};
+use coerce::to_number;
+use descriptor_read::Read;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use length::array_length;
@@ -90,59 +91,12 @@ pub fn to_descriptor<H>(
 where
     H: HeapHost,
 {
-    heap.check_value(Value::Object(object))?;
-    let mut read = |name: &[u16]| {
-        let Some(id) = heap.find(host, budget, name)? else {
-            return Ok(None);
-        };
-        let Some(field) = heap.lookup(host, budget, object, PropertyKey::String(id))? else {
-            return Ok(None);
-        };
-        match field.kind {
-            Kind::Data { value, .. } => Ok(Some(value)),
-            Kind::Accessor { get: None, .. } => Ok(Some(Value::Undefined)),
-            // TODO(anp) resume descriptor conversion after calling the getter in the VM.
-            Kind::Accessor { get: Some(_), .. } => Err(Fault::Unsupported),
-        }
-    };
-    let flag = |field: Option<Value>| field.map(|value| to_boolean(heap, value)).transpose();
-    let enumerable = flag(read(&b"enumerable".map(u16::from))?)?;
-    let configurable = flag(read(&b"configurable".map(u16::from))?)?;
-    let value = read(&b"value".map(u16::from))?;
-    let writable = flag(read(&b"writable".map(u16::from))?)?;
-    let mut get = None;
-    let mut set = None;
-    for (name, slot) in [(b"get", &mut get), (b"set", &mut set)] {
-        let Some(field) = read(&name.map(u16::from))? else {
-            continue;
-        };
-        if let Value::Object(id) = field {
-            if !heap.kind(id)?.is_callable() {
-                return Ok(None);
-            }
-            *slot = Some(Some(id));
-        } else if matches!(field, Value::Undefined) {
-            *slot = Some(None);
-        } else {
-            return Ok(None);
-        }
+    match descriptor_read::read(host, budget, heap, object)? {
+        Read::Complete(descriptor) => Ok(Some(descriptor)),
+        Read::Invalid => Ok(None),
+        // TODO(anp) migrate direct callers to resumable descriptor conversion.
+        Read::Getter { .. } => Err(Fault::Unsupported),
     }
-    // Reject mixed properties only after both accessors have been read.
-    let change = if get.is_some() || set.is_some() {
-        if value.is_some() || writable.is_some() {
-            return Ok(None);
-        }
-        Change::Accessor { get, set }
-    } else if value.is_some() || writable.is_some() {
-        Change::Data { value, writable }
-    } else {
-        Change::Generic
-    };
-    Ok(Some(Partial {
-        enumerable,
-        configurable,
-        change,
-    }))
 }
 
 /// Convert the proposed value of an array's length before checking descriptor

@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/call",
         "//jillclimb/coerce",
+        "//jillclimb/descriptor_read",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/length",
@@ -23,6 +24,7 @@ host_test(
     deps = [
         ":descriptor_value",
         "//jillclimb/call",
+        "//jillclimb/descriptor_read",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",

@@ -2,6 +2,7 @@
 #![cfg(test)]
 
 use call::ErrorKind;
+use descriptor_read::Read;
 use descriptor_value::{
     Definition, SLOTS, UNITS, define, from_descriptor, normalize_length, to_descriptor,
 };
@@ -222,4 +223,94 @@ fn definition_without_growth() {
         assert_eq!(result, expected);
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
     }
+}
+
+/// Read inherited fields in specification order. A malformed getter value
+/// throws immediately, but a mixed descriptor is rejected only after set.
+#[test]
+fn getter_order() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    ready(heap.reserve(&Local, &mut budget, 20, 64)).unwrap();
+    let parent = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let object = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(parent))
+        .unwrap();
+    let getters = [
+        "enumerable",
+        "configurable",
+        "value",
+        "writable",
+        "get",
+        "set",
+    ]
+    .map(|name| {
+        let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, name).unwrap());
+        let callee = heap
+            .create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::Builtin(Builtin::Object(ObjectMethod::Is)),
+                None,
+            )
+            .unwrap();
+        let descriptor = Descriptor {
+            configurable: true,
+            enumerable: false,
+            kind: Kind::Accessor {
+                get: Some(callee),
+                set: None,
+            },
+        };
+        assert!(
+            heap.define(&Local, &mut budget, parent, key, descriptor.into())
+                .unwrap()
+        );
+        (key, callee)
+    });
+    let mut read = descriptor_read::read(&Local, &mut budget, &heap, object).unwrap();
+    for (index, (_, expected)) in getters.into_iter().enumerate() {
+        let Read::Getter {
+            callee,
+            receiver,
+            resume,
+        } = read
+        else {
+            panic!("missing getter {index}");
+        };
+        assert_eq!(callee, expected);
+        assert_eq!(receiver, object);
+        if index == 4 {
+            assert!(matches!(
+                resume
+                    .read(&Local, &mut budget, &heap, Value::Null)
+                    .unwrap(),
+                Read::Invalid
+            ));
+        }
+        read = resume
+            .read(&Local, &mut budget, &heap, Value::Undefined)
+            .unwrap();
+    }
+    assert!(matches!(read, Read::Invalid));
+
+    let Read::Getter { resume, .. } =
+        descriptor_read::read(&Local, &mut budget, &heap, object).unwrap()
+    else {
+        panic!("missing enumerable getter");
+    };
+    for (key, _) in getters {
+        assert!(heap.delete(&Local, &mut budget, parent, key).unwrap());
+    }
+    let Read::Complete(update) = resume
+        .read(&Local, &mut budget, &heap, Value::Object(parent))
+        .unwrap()
+    else {
+        panic!("observed stale attributes");
+    };
+    assert_eq!(update.enumerable, Some(true));
+    assert_eq!(update.configurable, None);
+    assert!(matches!(update.change, Change::Generic));
 }
