@@ -467,3 +467,243 @@ fn mapped_parameters_and_capture() {
     );
     assert!(b.heap.own(b.host, b.budget, args, key).unwrap().is_none());
 }
+
+fn prologue(names: &[(u8, bytecode::Declaration)]) -> Program<Vec<u8>> {
+    let mut units = Vec::new();
+    let mut constants = Vec::new();
+    let mut instructions = Vec::new();
+    for &(name, kind) in names {
+        let start = u32::try_from(units.len()).unwrap();
+        units.push(u16::from(name));
+        constants.push(Constant::String(Text { start, len: 1 }));
+        instructions.push(Instruction::Declare {
+            name: ConstantId(start),
+            kind,
+        });
+    }
+    program(&units, &constants, &instructions)
+}
+
+/// Sloppy eval may extend its caller's variable environment. An
+/// intervening lexical blocks hoisting and aborts the whole group.
+#[test]
+fn direct_eval_in_a_function() {
+    use bytecode::{Declaration as D, Target};
+    let (mut heap, mut env, mut budget) = global();
+    let x = heap.intern_str(&READY, &mut budget, "x").unwrap();
+    let y = heap.intern_str(&READY, &mut budget, "y").unwrap();
+    let z = heap.intern_str(&READY, &mut budget, "z").unwrap();
+    run(env.reserve(&READY, &mut budget, 10)).unwrap();
+    let caller = env
+        .nest_function(EnvironmentId::GLOBAL, Value::Null, None)
+        .unwrap();
+    let block = env.nest(caller).unwrap();
+    let base = env.nest(block).unwrap();
+    let mut b = Bindings {
+        host: &READY,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: block,
+    };
+    run(b.instantiate(&prologue(&[(b'x', D::Let)]), Target(0)))
+        .unwrap()
+        .unwrap();
+    b.initialize(x, Value::Number(4.0)).unwrap();
+    b.scope = base;
+    assert_eq!(
+        run(b.instantiate_eval(&prologue(&[]), caller)),
+        Ok(Ok(Target(0)))
+    );
+    let invalid = prologue(&[(b'y', D::Var), (b'z', D::Let), (b'x', D::Var)]);
+    assert_eq!(
+        run(b.instantiate_eval(&invalid, caller)),
+        Ok(Err(ErrorKind::Syntax))
+    );
+    assert_eq!(b.env.own(b.host, b.budget, caller, y), Ok(None));
+    assert_eq!(b.env.own(b.host, b.budget, base, z), Ok(None));
+    let valid = prologue(&[(b'y', D::Var), (b'z', D::Const), (b'x', D::LegacyVar)]);
+    assert_eq!(run(b.instantiate_eval(&valid, caller)), Ok(Ok(Target(3))));
+    b.initialize(z, Value::Boolean(true)).unwrap();
+    run(b.store(y, Value::Null, false)).unwrap();
+    b.scope = caller;
+    assert_eq!(b.load(y, false).unwrap(), Access::Value(Value::Null));
+    assert_eq!(
+        b.load(z, false).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+    run(b.store_block_function(base, x, Value::Null)).unwrap();
+    assert_eq!(b.env.own(b.host, b.budget, caller, x), Ok(None));
+    assert!(b.delete(y).unwrap());
+    run(b.store_block_function(base, y, Value::Null)).unwrap();
+    assert!(b.delete(y).unwrap());
+    b.scope = base;
+    assert_eq!(b.load(x, false).unwrap(), Access::Value(Value::Number(4.0)));
+    assert_eq!(
+        b.load(y, false).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+    assert!(!b.delete(z).unwrap());
+}
+
+/// Strict eval keeps variables local. Sloppy eval preserves existing
+/// bindings but creates configurable properties for new global names.
+#[test]
+fn global_and_strict_eval() {
+    use bytecode::{Declaration as D, Target};
+    let (mut heap, mut env, mut budget) = global();
+    let x = heap.intern_str(&READY, &mut budget, "x").unwrap();
+    let y = heap.intern_str(&READY, &mut budget, "y").unwrap();
+    run(env.reserve(&READY, &mut budget, 10)).unwrap();
+    let global = EnvironmentId::GLOBAL;
+    let mut b = Bindings {
+        host: &READY,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: global,
+    };
+    let var_x = prologue(&[(b'x', D::Var)]);
+    run(b.instantiate(&var_x, Target(0))).unwrap().unwrap();
+    run(b.store(x, Value::Number(9.0), true)).unwrap();
+    b.scope = b.env.nest(global).unwrap();
+    run(b.instantiate_eval(&var_x, b.scope)).unwrap().unwrap();
+    assert_eq!(b.load(x, false).unwrap(), Access::Value(Value::Undefined));
+    b.scope = b.env.nest(global).unwrap();
+    let var_y = prologue(&[(b'y', D::Var), (b'x', D::Var)]);
+    run(b.instantiate_eval(&var_y, global)).unwrap().unwrap();
+    assert_eq!(b.load(x, false).unwrap(), Access::Value(Value::Number(9.0)));
+    assert!(!b.delete(x).unwrap());
+    assert!(b.delete(y).unwrap());
+    b.scope = b.env.nest(global).unwrap();
+    run(b.instantiate_eval(
+        &prologue(&[(b'x', D::Let), (b'y', D::GlobalFunction)]),
+        global,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        b.load(x, true).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+    b.scope = global;
+    assert_eq!(b.load(x, false).unwrap(), Access::Value(Value::Number(9.0)));
+    assert!(b.delete(y).unwrap());
+}
+
+/// A legacy block function silently skips a forbidden global. A
+/// top-level function throws before publishing any lexical or property.
+#[test]
+fn restricted_global_functions() {
+    use bytecode::{Declaration as D, Target};
+    let (mut heap, mut env, mut budget) = global();
+    let x = heap.intern_str(&READY, &mut budget, "x").unwrap();
+    let y = heap.intern_str(&READY, &mut budget, "y").unwrap();
+    let object = heap.intrinsic(Intrinsic::Global).unwrap();
+    heap.prevent_extensions(&READY, &mut budget, object)
+        .unwrap();
+    let global = EnvironmentId::GLOBAL;
+    let mut b = Bindings {
+        host: &READY,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: global,
+    };
+    let ordinary = prologue(&[(b'y', D::Let), (b'x', D::GlobalFunction)]);
+    assert_eq!(
+        run(b.instantiate(&ordinary, Target(0))),
+        Ok(Err(ErrorKind::Type))
+    );
+    assert_eq!(b.env.own(b.host, b.budget, global, y), Ok(None));
+    let legacy = prologue(&[(b'y', D::Let), (b'x', D::LegacyVar)]);
+    assert_eq!(run(b.instantiate(&legacy, Target(0))), Ok(Ok(Target(2))));
+    b.initialize(y, Value::Boolean(false)).unwrap();
+    let blocked = prologue(&[(b'y', D::LegacyVar)]);
+    run(b.instantiate(&blocked, Target(0))).unwrap().unwrap();
+    for name in [x, y] {
+        run(b.store_block_function(global, name, Value::Null)).unwrap();
+    }
+    assert_eq!(
+        b.load(x, false).unwrap(),
+        Access::Error(ErrorKind::Reference)
+    );
+    assert_eq!(
+        b.load(y, false).unwrap(),
+        Access::Value(Value::Boolean(false))
+    );
+}
+
+/// Replacement of a configurable accessor is delayed until every name
+/// has been approved. A later failure changes neither value nor attributes.
+#[test]
+fn replace_existing_global_after_all_checks() {
+    use bytecode::{Declaration as D, Target};
+    for eval in [false, true] {
+        let (mut heap, mut env, mut budget) = global();
+        let name = heap.intern_str(&READY, &mut budget, "x").unwrap();
+        let key = PropertyKey::String(name);
+        let object = heap.intrinsic(Intrinsic::Global).unwrap();
+        let initial = Descriptor {
+            configurable: true,
+            enumerable: false,
+            kind: Kind::Accessor {
+                get: None,
+                set: None,
+            },
+        };
+        assert!(
+            heap.define(&READY, &mut budget, object, key, initial.into())
+                .unwrap()
+        );
+        heap.prevent_extensions(&READY, &mut budget, object)
+            .unwrap();
+        run(env.reserve(&READY, &mut budget, 1)).unwrap();
+        let parent = EnvironmentId::GLOBAL;
+        let scope = if eval {
+            env.nest(parent).unwrap()
+        } else {
+            parent
+        };
+        let mut b = Bindings {
+            host: &READY,
+            budget: &mut budget,
+            heap: &mut heap,
+            env: &mut env,
+            scope,
+        };
+        let names = [(b'x', D::GlobalFunction), (b'y', D::Var)];
+        for n in [2, 1] {
+            let script = prologue(&names[..n]);
+            let result = if eval {
+                run(b.instantiate_eval(&script, parent))
+            } else {
+                run(b.instantiate(&script, Target(0)))
+            }
+            .unwrap();
+            let actual = b.heap.own(b.host, b.budget, object, key).unwrap().unwrap();
+            if n == 2 {
+                assert_eq!(result, Err(ErrorKind::Type));
+                assert!(actual.configurable && !actual.enumerable);
+                assert!(matches!(
+                    actual.kind,
+                    Kind::Accessor {
+                        get: None,
+                        set: None
+                    }
+                ));
+            } else {
+                assert_eq!(result, Ok(Target(1)));
+                assert_eq!(actual.configurable, eval);
+                assert!(actual.enumerable);
+                assert!(matches!(
+                    actual.kind,
+                    Kind::Data {
+                        value: Value::Undefined,
+                        writable: true
+                    }
+                ));
+            }
+        }
+    }
+}
