@@ -1,0 +1,301 @@
+//! Array.prototype.concat. Determine spreadability and length separately
+//! for each item, after any observable work on the previous item.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use access::Get;
+use array_copy::{Mode, Range};
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use heap::{Heap, HeapHost, ObjectKind};
+use intrinsic::WellKnownSymbol;
+use length::Length;
+use policy::{Budget, Fault, Resource};
+use value::{ObjectId, PropertyKey, Value};
+
+const TYPE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
+
+type Step = CallStep<Resume>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Phase);
+
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Species(ObjectId, array_species::Resume),
+    Spread(Target, ObjectId),
+    Length(Target, ObjectId, array_length::Resume),
+    Copy(Target, array_copy::Resume),
+    Setter(ObjectId),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Target {
+    object: ObjectId,
+    index: usize,
+    argument: usize,
+}
+
+impl Target {
+    const fn getter(self, source: ObjectId, callee: ObjectId) -> Step {
+        Step::Call {
+            callee,
+            receiver: Value::Object(source),
+            args: Arguments::None,
+            resume: Resume(Phase::Spread(self, source)),
+        }
+    }
+
+    async fn run<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        args: &[Value],
+        mut item: Item,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        loop {
+            budget.charge(host, Resource::Fuel, 1)?;
+            item = match item {
+                Item::Next => {
+                    let Some(&value) = args.get(self.argument) else {
+                        break;
+                    };
+                    self.argument = self.argument.checked_add(1).ok_or(Fault::Overflow)?;
+                    Item::Check(value)
+                }
+                Item::Check(Value::Object(source)) => match flag(host, budget, heap, source)? {
+                    Get::Value(flag) => Item::Spread(source, flag),
+                    Get::Getter(callee) => return Ok(self.getter(source, callee)),
+                },
+                Item::Check(value) => Item::Append(value),
+                Item::Spread(source, flag) => {
+                    let spread = if matches!(flag, Value::Undefined) {
+                        matches!(heap.kind(source)?, ObjectKind::Array { .. })
+                    } else {
+                        coerce::to_boolean(heap, flag)?
+                    };
+                    if spread {
+                        let length = pin!(array_length::begin(host, budget, heap, source)).await?;
+                        Item::Length(source, length)
+                    } else {
+                        Item::Append(Value::Object(source))
+                    }
+                }
+                Item::Length(source, length) => {
+                    let count = match length {
+                        array_length::Step::Length(length) => length.get(),
+                        array_length::Step::Invoke(step) => {
+                            return Ok(step.map_resume(|r| Resume(Phase::Length(self, source, r))));
+                        }
+                    };
+                    let to = self.index;
+                    self.index = to.checked_add(count).ok_or(Fault::Overflow)?;
+                    if self.index > Length::MAX.get() {
+                        return Ok(TYPE_ERROR);
+                    }
+                    let range = Range {
+                        source,
+                        target: self.object,
+                        from: 0,
+                        to,
+                        count,
+                        mode: Mode::Sparse,
+                    };
+                    if let Some(step) = pin!(range.begin(host, budget, heap)).await? {
+                        return Ok(step.map_resume(|r| Resume(Phase::Copy(self, r))));
+                    }
+                    Item::Next
+                }
+                Item::Append(value) => {
+                    if self.index >= Length::MAX.get()
+                        || !pin!(array_write::define(
+                            host,
+                            budget,
+                            heap,
+                            self.object,
+                            self.index,
+                            value
+                        ))
+                        .await?
+                    {
+                        return Ok(TYPE_ERROR);
+                    }
+                    self.index = self.index.checked_add(1).ok_or(Fault::Overflow)?;
+                    Item::Next
+                }
+            }
+        }
+        let length = Length::new(self.index).ok_or(Fault::InvalidState)?;
+        let write = pin!(array_write::set_length(
+            host,
+            budget,
+            heap,
+            self.object,
+            length
+        ))
+        .await?;
+        if let Some(step) = write.step(
+            self.object,
+            Value::Number(length.number()),
+            Resume(Phase::Setter(self.object)),
+        ) {
+            return Ok(step);
+        }
+        Ok(Step::Complete(BuiltinStep::Return(Value::Object(
+            self.object,
+        ))))
+    }
+}
+
+enum Item {
+    Next,
+    Check(Value),
+    Spread(ObjectId, Value),
+    Length(ObjectId, array_length::Step),
+    Append(Value),
+}
+
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Value::Object(first) = call.receiver else {
+        if matches!(call.receiver, Value::Null | Value::Undefined) {
+            return Ok(TYPE_ERROR);
+        }
+        return pin!(primitive(host, budget, heap, call)).await;
+    };
+    let step = pin!(array_species::begin(host, budget, heap, first, 0)).await?;
+    pin!(constructed(host, budget, heap, first, call, step)).await
+}
+
+fn flag<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    source: ObjectId,
+) -> Result<Get, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::IsConcatSpreadable)?);
+    access::get(host, budget, heap, source, key)
+}
+
+/// The receiver, unlike primitive arguments, is boxed. Until a getter
+/// sees the wrapper, publish it together with the fresh result and
+/// its first property when the wrapper is not spread.
+async fn primitive<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    // Two objects, one property and the one-digit index name.
+    pin!(heap.reserve(host, budget, 4, 1)).await?;
+    let mut batch = heap.batch();
+    let (source, object) = array_species::boxed_in(host, budget, &mut batch, call.receiver, 0)?;
+    let mut target = Target {
+        object,
+        index: 0,
+        argument: 0,
+    };
+    let item = match flag(host, budget, &batch, source)? {
+        Get::Getter(callee) => {
+            budget.check(host)?;
+            batch.commit();
+            return Ok(target.getter(source, callee));
+        }
+        Get::Value(flag) if coerce::to_boolean(&batch, flag)? => Item::Spread(source, flag),
+        Get::Value(_) => {
+            array_like::create_index(host, budget, &mut batch, object, 0, Value::Object(source))?;
+            target.index = 1;
+            Item::Next
+        }
+    };
+    budget.check(host)?;
+    batch.commit();
+    if target.index == 1 && call.args.is_empty() {
+        return Ok(Step::Complete(BuiltinStep::Return(Value::Object(object))));
+    }
+    pin!(target.run(host, budget, heap, call.args, item)).await
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    call: Call<'_>,
+    value: Value,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let (target, item) = match resume.0 {
+        Phase::Species(first, next) => {
+            let step = pin!(array_species::resume(host, budget, heap, next, Ok(value))).await?;
+            return pin!(constructed(host, budget, heap, first, call, step)).await;
+        }
+        Phase::Spread(target, source) => (target, Item::Spread(source, value)),
+        Phase::Length(target, source, next) => {
+            let step = pin!(array_length::resume(host, budget, heap, next, Ok(value))).await?;
+            (target, Item::Length(source, step))
+        }
+        Phase::Copy(target, next) => {
+            if let Some(step) = pin!(next.resume(host, budget, heap, value)).await? {
+                return Ok(step.map_resume(|r| Resume(Phase::Copy(target, r))));
+            }
+            (target, Item::Next)
+        }
+        Phase::Setter(target) => {
+            return Ok(Step::Complete(BuiltinStep::Return(Value::Object(target))));
+        }
+    };
+    pin!(target.run(host, budget, heap, call.args, item)).await
+}
+
+async fn constructed<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    first: ObjectId,
+    call: Call<'_>,
+    step: CallStep<array_species::Resume>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let CallStep::Complete(BuiltinStep::Return(result)) = step else {
+        return Ok(step.map_resume(|r| Resume(Phase::Species(first, r))));
+    };
+    let Value::Object(object) = result else {
+        return Err(Fault::InvalidState);
+    };
+    let target = Target {
+        object,
+        index: 0,
+        argument: 0,
+    };
+    pin!(target.run(
+        host,
+        budget,
+        heap,
+        call.args,
+        Item::Check(Value::Object(first))
+    ))
+    .await
+}

@@ -7,7 +7,7 @@ use core::pin::pin;
 use access::Get;
 use array_like::{array_with_prototype, list_capacity};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind, Source};
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -48,7 +48,44 @@ where
     };
     heap.reserve(host, budget, 1, 0).await?;
     let mut batch = heap.batch();
-    let array = batch.create_object(
+    let array = create_in(host, budget, &mut batch, length, prototype)?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(BuiltinStep::Return(Value::Object(array)))
+}
+
+/// A primitive receiver cannot select a species. Stage its wrapper and
+/// intrinsic result in two slots of the caller's unpublished batch.
+pub fn boxed_in<H>(
+    host: &H,
+    budget: &mut Budget,
+    batch: &mut Batch<'_, H>,
+    value: Value,
+    length: u32,
+) -> Result<(ObjectId, ObjectId), Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if matches!(value, Value::Object(_)) {
+        return Err(Fault::InvalidState);
+    }
+    let source = to_object::to_object_in(host, budget, batch, value)?.ok_or(Fault::InvalidState)?;
+    let prototype = batch.intrinsic(Intrinsic::ArrayPrototype)?;
+    let result = create_in(host, budget, batch, length, prototype)?;
+    Ok((source, result))
+}
+
+fn create_in<H>(
+    host: &H,
+    budget: &mut Budget,
+    batch: &mut Batch<'_, H>,
+    length: u32,
+    prototype: ObjectId,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    batch.create_object(
         host,
         budget,
         ObjectKind::Array {
@@ -56,10 +93,7 @@ where
             writable: true,
         },
         Some(prototype),
-    )?;
-    budget.check(host)?;
-    batch.commit();
-    Ok(BuiltinStep::Return(Value::Object(array)))
+    )
 }
 
 /// Create a dense Array in a single transaction. Its initial elements

@@ -15,6 +15,20 @@ use policy::{Budget, Fault, Resource};
 use primitive::Hint;
 use value::{ObjectId, Value};
 
+// Poll into one result slot to bound the size of the native frame.
+macro_rules! invoke {
+    ($family:ident, $handler:expr) => {{
+        let mut output = Err(Fault::InvalidState);
+        pin!(call::wrap(
+            pin!($handler),
+            |r| Resume(Phase::$family(r)),
+            &mut output
+        ))
+        .await;
+        output
+    }};
+}
+
 const TYPE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
 const RANGE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Range));
 
@@ -27,6 +41,7 @@ pub struct Resume(Phase);
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Prototype,
+    Concat(array_concat::Resume),
     Deque(array_deque::Resume),
     Slice(array_slice::Resume),
     Length(Search, array_length::Resume),
@@ -247,9 +262,10 @@ where
             ));
         }
         ArrayMethod::Slice => {
-            return Ok(pin!(array_slice::begin(host, budget, heap, call))
-                .await?
-                .map_resume(|next| Resume(Phase::Slice(next))));
+            return invoke!(Slice, array_slice::begin(host, budget, heap, call));
+        }
+        ArrayMethod::Concat => {
+            return invoke!(Concat, array_concat::begin(host, budget, heap, call));
         }
         ArrayMethod::Push => {
             return pin!(deque(host, budget, heap, array_deque::Method::Push, call)).await;
@@ -277,7 +293,6 @@ where
         // TODO(anp) extend with more intrinsic Array operations.
         ArrayMethod::From
         | ArrayMethod::FromAsync
-        | ArrayMethod::Concat
         | ArrayMethod::CopyWithin
         | ArrayMethod::Entries
         | ArrayMethod::Every
@@ -336,21 +351,18 @@ where
     };
     heap.check_value(value)?;
     match resume.0 {
-        Phase::Slice(next) => Ok(
-            pin!(array_slice::resume(host, budget, heap, next, call, value))
-                .await?
-                .map_resume(|next| Resume(Phase::Slice(next))),
+        Phase::Concat(next) => invoke!(
+            Concat,
+            array_concat::resume(host, budget, heap, next, call, value)
         ),
-        Phase::Deque(next) => Ok(pin!(array_deque::resume(
-            host,
-            budget,
-            heap,
-            next,
-            call,
-            Ok(value)
-        ))
-        .await?
-        .map_resume(|next| Resume(Phase::Deque(next)))),
+        Phase::Slice(next) => invoke!(
+            Slice,
+            array_slice::resume(host, budget, heap, next, call, value)
+        ),
+        Phase::Deque(next) => invoke!(
+            Deque,
+            array_deque::resume(host, budget, heap, next, call, Ok(value))
+        ),
         Phase::Prototype => pin!(construct(host, budget, heap, call, value)).await,
         Phase::Length(search, next) => {
             let step = pin!(array_length::resume(host, budget, heap, next, Ok(value))).await?;

@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/length",
         "//jillclimb/policy",
+        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )
