@@ -8,8 +8,8 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
 use heap::ObjectKind;
 use heap_test_host::{Local, ready};
 use intrinsic::{
-    ArrayMethod, BooleanMethod, Builtin, DateMethod, FunctionMethod, IntlMethod, Intrinsic,
-    MathMethod, NumberMethod, ObjectMethod, ReflectMethod, RegExpMethod, StringMethod,
+    ArrayMethod, BooleanMethod, Builtin, DateMethod, ErrorMethod, FunctionMethod, IntlMethod,
+    Intrinsic, MathMethod, NumberMethod, ObjectMethod, ReflectMethod, RegExpMethod, StringMethod,
     SymbolMethod, UriMethod,
 };
 use policy::{Budget, Fault, Limit, Policy, Resource};
@@ -484,4 +484,58 @@ fn reflect_throw() {
         panic!("missing exception");
     };
     assert_eq!(outcome, BuiltinStep::Throw(target));
+}
+
+/// Converting an error through String invokes the inherited error
+/// formatter in its own frame and returns that exact string.
+#[test]
+fn converted_error() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let constructor = Builtin::Error(ErrorMethod::TypeError);
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[Value::Number(42.0)],
+    };
+    let BuiltinStep::Return(error) =
+        ready(dispatch(&Local, &mut budget, &mut heap, constructor, call)).unwrap()
+    else {
+        panic!("missing error")
+    };
+    let method = Builtin::String(StringMethod::Constructor);
+    let call = Call {
+        args: &[error],
+        ..call
+    };
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume: then,
+    } = ready(begin(&Local, &mut budget, &mut heap, method, call)).unwrap()
+    else {
+        panic!("missing coercion")
+    };
+    assert_eq!(receiver, error);
+    let ObjectKind::Builtin(format) = heap.kind(callee).unwrap() else {
+        panic!("missing formatter")
+    };
+    let inner = Call {
+        receiver,
+        new_target: None,
+        args: args.as_ref(),
+    };
+    let BuiltinStep::Return(text @ Value::String(id)) =
+        ready(dispatch(&Local, &mut budget, &mut heap, format, inner)).unwrap()
+    else {
+        panic!("missing text")
+    };
+    assert_eq!(heap.string(id).unwrap(), &b"TypeError: 42".map(u16::from));
+    let CallStep::Complete(result) =
+        ready(resume(&Local, &mut budget, &mut heap, then, call, Ok(text))).unwrap()
+    else {
+        panic!("conversion still suspended")
+    };
+    assert_eq!(result, BuiltinStep::Return(text));
 }

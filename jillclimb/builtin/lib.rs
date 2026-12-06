@@ -6,9 +6,7 @@ use core::pin::pin;
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::Heap;
-use intrinsic::{
-    ArrayMethod, Builtin, FunctionMethod, IteratorMethod, Key, Role, StringMethod, WellKnownSymbol,
-};
+use intrinsic::{ArrayMethod, Builtin, FunctionMethod, IteratorMethod, Key, Role, WellKnownSymbol};
 use policy::{Budget, Fault, Resource};
 use value::Value;
 
@@ -28,9 +26,11 @@ enum Next {
     Forward,
     Array(array_callback::Resume),
     ArrayIterator(array_iterator::Resume),
+    Error(error_builtin::Resume),
     Math(math_builtin::Resume),
     Object(object_builtin::Resume),
     Reflect(reflect_builtin::Resume),
+    String(string_call::Resume),
 }
 
 /// Single-step adapter for callers without a guest callback stack.
@@ -87,6 +87,18 @@ where
             );
         }
     }
+    if let Builtin::Error(method) = builtin {
+        return wrap(
+            pin!(error_builtin::begin(host, budget, heap, method, call)).await,
+            Next::Error,
+        );
+    }
+    if let Builtin::String(method) = builtin {
+        return wrap(
+            pin!(string_call::begin(host, budget, heap, method, call)).await,
+            Next::String,
+        );
+    }
     if let Builtin::Math(method) = builtin {
         return wrap(
             pin!(math_builtin::begin(host, budget, heap, method, call)).await,
@@ -137,6 +149,17 @@ where
         Next::ArrayIterator(next) => wrap(
             pin!(array_iterator::resume(host, budget, heap, next, result)).await,
             Next::ArrayIterator,
+        ),
+        Next::Error(next) => wrap(
+            pin!(error_builtin::resume(
+                host, budget, heap, next, call, result
+            ))
+            .await,
+            Next::Error,
+        ),
+        Next::String(next) => wrap(
+            pin!(string_call::resume(host, budget, heap, next, call, result)).await,
+            Next::String,
         ),
         Next::Math(next) => wrap(
             pin!(math_builtin::resume(host, budget, heap, next, call, result)).await,
@@ -215,12 +238,6 @@ where
     // IntoFuture temporaries would otherwise reserve stack space for every arm.
     if let Builtin::Intl(method) = builtin {
         return pin!(intl_builtin::call(host, budget, heap, method, call)).await;
-    }
-    if builtin == Builtin::String(StringMethod::Normalize) {
-        return pin!(intl_builtin::normalize(host, budget, heap, call)).await;
-    }
-    if let Builtin::String(method) = builtin {
-        return pin!(string_builtin::call(host, budget, heap, method, call)).await;
     }
     if let Builtin::Uri(method) = builtin {
         return pin!(uri_builtin::call(host, budget, heap, method, call)).await;
