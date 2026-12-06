@@ -1,12 +1,118 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
+use intrinsic::{Builtin, Intrinsic, ObjectMethod, RegExpMethod, WellKnownSymbol};
 use policy::{Budget, Policy};
 use property::{Descriptor, Kind, Partial};
-use regexp_instance::reset;
-use value::{PropertyKey, Value};
+use regexp_instance::{Resume, begin, reset, resume};
+use value::{ObjectId, PropertyKey, Value};
+
+struct Realm {
+    heap: Heap<Local>,
+    budget: Budget,
+}
+
+impl Realm {
+    fn new(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 36, 128)).unwrap();
+        Self { heap, budget }
+    }
+
+    fn object(&mut self, kind: ObjectKind) -> ObjectId {
+        self.heap
+            .create_object(&Local, &mut self.budget, kind, None)
+            .unwrap()
+    }
+
+    fn text(&mut self, text: &str) -> Value {
+        Value::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, text)
+                .unwrap(),
+        )
+    }
+
+    fn getter(&mut self, id: ObjectId, key: PropertyKey) -> ObjectId {
+        let fun = self.object(ObjectKind::Builtin(Builtin::Object(ObjectMethod::ValueOf)));
+        let desc = Descriptor {
+            configurable: true,
+            enumerable: false,
+            kind: Kind::Accessor {
+                get: Some(fun),
+                set: None,
+            },
+        };
+        assert!(
+            self.heap
+                .define(&Local, &mut self.budget, id, key, desc.into())
+                .unwrap()
+        );
+        fun
+    }
+
+    fn named(&mut self, id: ObjectId, name: &str) -> ObjectId {
+        let key = PropertyKey::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, name)
+                .unwrap(),
+        );
+        self.getter(id, key)
+    }
+
+    fn start(&mut self, args: &[Value], new_target: Option<ObjectId>) -> CallStep<Resume> {
+        ready(begin(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            RegExpMethod::Constructor,
+            Call {
+                receiver: Value::Undefined,
+                args,
+                new_target,
+            },
+        ))
+        .unwrap()
+    }
+
+    fn send(&mut self, state: Resume, value: Result<Value, Value>) -> CallStep<Resume> {
+        ready(resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            state,
+            value,
+        ))
+        .unwrap()
+    }
+}
+
+fn call(step: CallStep<Resume>, fun: ObjectId, id: ObjectId, expected: &[Value]) -> Resume {
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = step
+    else {
+        panic!("{step:?}")
+    };
+    assert_eq!(callee, fun);
+    assert_eq!(receiver, Value::Object(id));
+    assert_eq!(args.as_ref(), expected);
+    resume
+}
+
+fn returned(step: CallStep<Resume>) -> ObjectId {
+    let CallStep::Complete(BuiltinStep::Return(Value::Object(id))) = step else {
+        panic!("{step:?}")
+    };
+    id
+}
 
 /// Ordinary strict assignment creates an own data property without
 /// changing a writable inherited lastIndex.
@@ -93,5 +199,110 @@ fn rejected_writes() {
         );
         assert!(!ready(reset(&Local, &mut budget, &mut heap, child)).unwrap());
         assert!(heap.own(&Local, &mut budget, child, key).unwrap().is_none());
+    }
+}
+
+/// Read all public fields and the new prototype before source conversion.
+/// A converted undefined is text. Each throwing getter aborts publication.
+#[test]
+fn observable_constructor_order() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::new(&policy);
+        let p = r.object(ObjectKind::Ordinary);
+        let source = r.object(ObjectKind::Ordinary);
+        let flags = r.object(ObjectKind::Ordinary);
+        let target = r.object(ObjectKind::Builtin(Builtin::RegExp(
+            RegExpMethod::Constructor,
+        )));
+        let proto = r.object(ObjectKind::Ordinary);
+        let key = PropertyKey::Symbol(r.heap.well_known(WellKnownSymbol::Match).unwrap());
+        let hint = r.text("string");
+        let convert = r.object(ObjectKind::Builtin(Builtin::Object(ObjectMethod::ValueOf)));
+        let primitive =
+            PropertyKey::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+        for id in [source, flags] {
+            let descriptor = Descriptor::data(Value::Object(convert));
+            assert!(
+                r.heap
+                    .define(&Local, &mut r.budget, id, primitive, descriptor.into())
+                    .unwrap()
+            );
+        }
+        let reads = [
+            (r.getter(p, key), p, Value::Boolean(true)),
+            (r.named(p, "source"), p, Value::Object(source)),
+            (r.named(p, "flags"), p, Value::Object(flags)),
+            (r.named(target, "prototype"), target, Value::Object(proto)),
+        ];
+        let slots = r.heap.slot_count().unwrap();
+        let mut step = r.start(&[Value::Object(p)], Some(target));
+        for (fun, id, value) in reads {
+            let state = call(step, fun, id, &[]);
+            assert!(matches!(
+                r.send(state, Err(Value::Null)),
+                CallStep::Complete(BuiltinStep::Throw(Value::Null))
+            ));
+            assert_eq!(r.heap.slot_count().unwrap(), slots);
+            step = r.send(state, Ok(value));
+        }
+        let state = call(step, convert, source, &[hint]);
+        let step = r.send(state, Ok(Value::Undefined));
+        let state = call(step, convert, flags, &[hint]);
+        assert!(matches!(
+            r.send(state, Ok(Value::Undefined)),
+            CallStep::Complete(BuiltinStep::Error(ErrorKind::Syntax))
+        ));
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+        let y = r.text("y");
+        let id = returned(r.send(state, Ok(y)));
+        assert_eq!(r.heap.prototype(id).unwrap(), Some(proto));
+        let ObjectKind::RegExp { source, flags } = r.heap.kind(id).unwrap() else {
+            panic!()
+        };
+        assert_eq!(r.heap.string(source).unwrap(), b"undefined".map(u16::from));
+        assert_eq!(Value::String(flags), y);
+    }
+}
+
+/// A call may return its argument after reading its constructor. If
+/// cloning proceeds, the most recent internal slots override public fields.
+#[test]
+fn branded_after_guest_mutation() {
+    let mut r = Realm::new(&Policy::default());
+    let initial = [r.text("old"), r.text("u")];
+    let id = returned(r.start(&initial, None));
+    let match_key = PropertyKey::Symbol(r.heap.well_known(WellKnownSymbol::Match).unwrap());
+    let matcher = r.getter(id, match_key);
+    let ctor = r.named(id, "constructor");
+    r.named(id, "source");
+    r.named(id, "flags");
+    let active = r.heap.intrinsic(Intrinsic::RegExp).unwrap();
+    let step = r.start(&[Value::Object(id)], None);
+    let state = call(step, matcher, id, &[]);
+    let step = r.send(state, Ok(Value::Undefined));
+    let ctor_state = call(step, ctor, id, &[]);
+    assert_eq!(returned(r.send(ctor_state, Ok(Value::Object(active)))), id);
+    let args = [r.text("changed"), r.text("g")];
+    let recompile = Call {
+        receiver: Value::Object(id),
+        new_target: None,
+        args: &args,
+    };
+    let step = ready(begin(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        RegExpMethod::Compile,
+        recompile,
+    ))
+    .unwrap();
+    assert_eq!(returned(step), id);
+    for step in [
+        r.send(ctor_state, Ok(Value::Null)),
+        r.send(state, Ok(Value::Boolean(false))),
+    ] {
+        let copy = returned(step);
+        assert_ne!(copy, id);
+        assert_eq!(r.heap.kind(copy).unwrap(), r.heap.kind(id).unwrap());
     }
 }
