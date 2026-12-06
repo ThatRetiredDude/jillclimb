@@ -238,3 +238,25 @@ fn deep_nesting() {
         .join()
         .unwrap();
 }
+
+/// Mode-specific restrictions apply only in their grammar context. These
+/// cases reduce disagreements found by bounded seeded constructor probes.
+#[test]
+fn context_sensitive_punctuation() {
+    let mut slots = [Slot::default(); 32];
+    let flags = Flags::parse(&[u16::from(b'v')]).unwrap();
+    let raw = "/!!--".encode_utf16().collect::<Vec<_>>();
+    parse(&raw, flags, &mut slots, STEP).unwrap();
+    // The triple of atoms \D, dash, dash forms an Annex B union.
+    assert_eq!(syntax(r"/[\D--+]/"), Ok(()));
+    assert_eq!(syntax(r"/[\k]/"), Ok(()));
+    for invalid in [
+        r"/(?<x>)[\k]/",
+        r"/[\🐛]/u",
+        r"/[\ä]/v",
+        r"/[\q{\D}]/v",
+        r"/[;\b&&$]/v",
+    ] {
+        assert_eq!(syntax(invalid), Err(Error::Syntax), "{invalid}");
+    }
+}
