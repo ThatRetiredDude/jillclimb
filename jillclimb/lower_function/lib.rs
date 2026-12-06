@@ -25,6 +25,39 @@ enum Operation {
     MapArguments(ConstantId),
 }
 
+/// An enclosing expression can name a function or class without binding it.
+#[derive(Clone, Copy)]
+pub enum InferredName {
+    Anonymous,
+    Fixed(ConstantId),
+    Computed(Register),
+}
+
+/// An explicit binding takes precedence over any inferred name.
+#[derive(Clone, Copy)]
+pub enum Name {
+    Binding(ConstantId),
+    Inferred(InferredName),
+}
+
+impl Name {
+    pub const fn fixed(self) -> Option<ConstantId> {
+        match self {
+            Self::Binding(id) | Self::Inferred(InferredName::Fixed(id)) => Some(id),
+            Self::Inferred(InferredName::Anonymous | InferredName::Computed(_)) => None,
+        }
+    }
+
+    /// Computed names retain the evaluated property key, including Symbols.
+    pub const fn key(self) -> Option<Register> {
+        if let Self::Inferred(InferredName::Computed(key)) = self {
+            Some(key)
+        } else {
+            None
+        }
+    }
+}
+
 /// Instance elements run at entry for a base class and at this binding
 /// after a successful super call for a derived class.
 #[derive(Clone, Copy)]
@@ -285,54 +318,6 @@ impl Parameter {
     }
 }
 
-enum Name {
-    Anonymous,
-    Fixed(ConstantId),
-    Computed(Register),
-    Declaration(ConstantId),
-}
-
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    node: Node,
-) -> Result<(), Fault<H::Error>>
-where
-    H: CodeHost,
-    F: Slot<Task> + Slot<Step>,
-{
-    create(pass, dst, node, Name::Anonymous)
-}
-
-/// An inferred name does not introduce a lexical binding.
-pub fn named<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    node: Node,
-    name: ConstantId,
-) -> Result<(), Fault<H::Error>>
-where
-    H: CodeHost,
-    F: Slot<Task> + Slot<Step>,
-{
-    create(pass, dst, node, Name::Fixed(name))
-}
-
-/// Infer an anonymous function's name from a previously evaluated key.
-/// Named function expressions keep their explicit binding.
-pub fn computed<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    node: Node,
-    key: Register,
-) -> Result<(), Fault<H::Error>>
-where
-    H: CodeHost,
-    F: Slot<Task> + Slot<Step>,
-{
-    create(pass, dst, node, Name::Computed(key))
-}
-
 /// The enclosing declaration prologue stores the closure in its existing binding.
 pub fn declaration<H, F>(
     pass: &mut Pass<'_, H, F>,
@@ -344,7 +329,7 @@ where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
 {
-    create(pass, dst, node, Name::Declaration(name))
+    start(pass, dst, node, Name::Binding(name))
 }
 
 /// Reserve an anonymous method for a property definition. The method's
@@ -417,7 +402,9 @@ where
     }
 }
 
-fn create<H, F>(
+/// Create a closure in its declaration scope or infer an expression's name.
+/// A named expression introduces its own immutable binding.
+pub fn start<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
@@ -432,9 +419,9 @@ where
     let mut binding = None;
     if first.kind == Kind::BindingIdentifier {
         let identifier = pass.take(parameters)?;
-        if !matches!(name, Name::Declaration(_)) {
+        if matches!(name, Name::Inferred(_)) {
             let local = pass.name(identifier)?;
-            name = Name::Fixed(local);
+            name = Name::Binding(local);
             binding = Some(local);
             pass.emit(Instruction::EnterScope)?;
             pass.emit(Instruction::Declare {
@@ -448,12 +435,8 @@ where
         pass.take(parameters)?;
         parameters = first.next.ok_or(Fault::InvalidState)?;
     }
-    let fixed = match name {
-        Name::Anonymous | Name::Computed(_) => None,
-        Name::Fixed(name) | Name::Declaration(name) => Some(name),
-    };
-    let function = defer(pass, parameters, fixed)?;
-    let closure = if let Name::Computed(key) = name {
+    let function = defer(pass, parameters, name.fixed())?;
+    let closure = if let Some(key) = name.key() {
         Instruction::NamedClosure { dst, function, key }
     } else {
         Instruction::Closure { dst, function }
@@ -523,7 +506,7 @@ where
         statement = node.next;
         let node = pass.unlabel(node)?;
         if is_declaration(node.kind) || node.kind == Kind::ClassDeclaration {
-            let name = node.first_child.ok_or(Fault::InvalidState)?;
+            let name = pass.definition_head(node)?;
             if lower_pattern::inspect(pass, name)?.binds_arguments {
                 return Ok(true);
             }

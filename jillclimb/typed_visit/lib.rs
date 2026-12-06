@@ -8,7 +8,7 @@ use array_visit::{Indices, Visit};
 use bigint_store::BigIntHost;
 use buffers::BufferHost;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{HeapHost, ObjectKind};
+use heap::HeapHost;
 use intrinsic::TypedArrayMethod;
 use length::Length;
 use policy::{Fault, Resource};
@@ -64,16 +64,7 @@ impl Method {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        views.budget.charge(views.host, Resource::Fuel, 1)?;
-        let Value::Object(object) = call.receiver else {
-            return Ok(TYPE_ERROR);
-        };
-        if call.new_target.is_some()
-            || !matches!(views.heap.kind(object)?, ObjectKind::TypedArray { .. })
-        {
-            return Ok(TYPE_ERROR);
-        }
-        let Some(length) = views.length(object)? else {
+        let Some((object, length)) = views.receiver(call)? else {
             return Ok(TYPE_ERROR);
         };
         let Value::Object(callback) = call.arg(0) else {

@@ -4,7 +4,10 @@
 #![cfg(test)]
 
 use host::{Local, run};
-use jillclimb::{CompileOptions, ErrorKind, ExecutionError, Policy, Realm, Value, compile};
+use jillclimb::{
+    CompileOptions, ErrorKind, ExecutionError, Policy, Realm, Value, compile, export_cache,
+    import_cache,
+};
 
 /// One program can run in independent realms after dropping its input.
 /// The boundary on the astral character uses its UTF-16 offset.
@@ -55,6 +58,46 @@ fn canonical_lists() {
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// A proxy's prototype trap precedes locale reads. A revoked new target
+/// can provide an object but cannot supply the realm for a default prototype.
+#[test]
+fn segmenter_prototype() {
+    let source = r"
+        const S = Intl.Segmenter, sentinel = {}, custom = Object.create(S.prototype);
+        let trace = '';
+        const locales = {get length(){ trace += 'L'; return 0; }};
+        const options = {get granularity(){ trace += 'G'; return 'word'; }};
+        function make(value) {
+            const rev = Proxy.revocable(function(){}, {
+                get(target, key, receiver) {
+                    if (key !== 'prototype' || receiver !== rev.proxy) throw 1;
+                    trace += 'P';
+                    rev.revoke();
+                    if (value === sentinel) throw sentinel;
+                    return value;
+                }
+            });
+            return Reflect.construct(S, [locales, options], rev.proxy);
+        }
+        try { make(sentinel); throw 2; } catch (e) { if (e !== sentinel) throw e; }
+        try { make(42); throw 3; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+        const s = make(custom);
+        Object.getPrototypeOf(s) === custom && s.resolvedOptions().granularity === 'word'
+            && trace === 'PPPLG';
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
 }
 
 /// Language and option errors reach the embedder as typed guest
@@ -190,4 +233,94 @@ fn primary_time_zones() {
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Prefix selection retains the canonical supported profile. All locale
+/// reads precede the option getters, including after the first match.
+#[test]
+fn segmenter_selection() {
+    let source = r"
+        var order = '';
+        var tags = {length:3, 0:'qaa', get 1(){order += 'a'; return 'sh-RS'},
+                    get 2(){order += 'b'; return 'de'}};
+        var s = new Intl.Segmenter(tags, {
+            get localeMatcher(){order += 'c'; return 'lookup'},
+            get granularity(){order += 'd'; return 'word'}
+        });
+        var first = s.segment('људи, džak').containing(1);
+        var full = Intl.Segmenter.supportedLocalesOf(['sh-RS-u-ss-standard', 'qaa', 'AR']);
+        order === 'abcd' && s.resolvedOptions().locale === 'sr-Latn' &&
+            first.segment === 'људи' && first.isWordLike &&
+            full.join() === 'sr-Latn-RS-u-ss-standard,ar' &&
+            new Intl.Segmenter('en-us-u-ss-standard').resolvedOptions().locale === 'en-US' &&
+            new Intl.Segmenter('qaa').resolvedOptions().locale === 'en';
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// A suspended presence check can change a later element. An early locale
+/// match cannot hide a subsequent thrown identity or run option getters.
+#[test]
+fn iterate_past_a_resumed_match() {
+    let options = CompileOptions::default();
+    let policy = Policy::default();
+    let source = String::from(
+        r"
+        let log = '';
+        const marker = {};
+        const target = {
+            get length() {
+                log += 'L';
+                return {valueOf() { log += 'N'; return 3; }};
+            },
+            0: { toString() {
+                log += 'S';
+                return new Intl.ListFormat(['en']).resolvedOptions().locale;
+            }}
+        };
+        const list = new Proxy(target, {
+            has(t,k) {
+                log += 'h' + k;
+                if (k === '1') t[2] = {toString() { log += 'X'; throw marker; }};
+                return k in t;
+            },
+            get(t,k) { if (k !== 'length') log += 'g' + k; return t[k]; }
+        });
+        const opts = {get localeMatcher() { log += 'M'; return 'lookup'; }};
+        let first = false;
+        try { new Intl.NumberFormat(list, opts); }
+        catch(e) { first = e === marker && log === 'LNh0g0Sh1h2g2X'; }
+        log = '';
+        let second = false;
+        try { Intl.ListFormat.supportedLocalesOf(list, opts); }
+        catch(e) { second = e === marker && log === 'LNh0g0Sh1h2g2X'; }
+        first && second
+    ",
+    );
+    let fresh = run(compile(&Local, &source, options, &policy)).unwrap();
+    let cached = run(import_cache(
+        &Local,
+        &source,
+        options,
+        &policy,
+        &mut export_cache(&fresh),
+    ))
+    .unwrap();
+    drop(source);
+    for program in [&fresh, &cached] {
+        for preset in [Policy::default(), Policy::permissive()] {
+            let realm = Realm::new(&Local, &preset);
+            assert_eq!(run(realm.execute(program)).unwrap(), Value::Boolean(true));
+        }
+    }
 }

@@ -16,6 +16,7 @@ interpreter_library(
         "//jillclimb/date_style",
         "//jillclimb/format_object",
         "//jillclimb/heap",
+        "//jillclimb/intl_legacy",
         "//jillclimb/intrinsic",
         "//jillclimb/locale_list",
         "//jillclimb/policy",

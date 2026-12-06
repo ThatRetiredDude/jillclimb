@@ -8,7 +8,7 @@ use access_vm::Action;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, KeyBuilder, Keys, ObjectKind, PropertyRead, snapshot_keys};
 use intrinsic::ReflectMethod;
-use key_list::{Array, as_key, as_value};
+use key_list::Array;
 use key_scope::KeyScope;
 use policy::{Budget, Fault, Resource};
 use proxy_trap::reflect;
@@ -189,7 +189,7 @@ impl Cursor {
                             return reflect(
                                 heap,
                                 ReflectMethod::GetOwnPropertyDescriptor,
-                                Arguments::Two([Value::Object(self.source), as_value(key)]),
+                                Arguments::Two([Value::Object(self.source), key.value()]),
                                 Resume {
                                     cursor: self,
                                     pending: Pending::Descriptor(key),
@@ -310,7 +310,7 @@ where
         let mut scope = KeyScope::new(keys, budget, heap)?;
         let (budget, heap) = scope.parts();
         for &value in excluded {
-            let key = as_key(value).ok_or(Fault::InvalidState)?;
+            let key = PropertyKey::from_value(value).ok_or(Fault::InvalidState)?;
             pin!(builder.push(host, budget, heap, key)).await?;
         }
         budget.check(host)?;

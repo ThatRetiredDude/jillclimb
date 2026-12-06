@@ -12,8 +12,9 @@ use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
 use jillclimb::{
-    CacheError, CompileError, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy,
-    Pristine, Program, Realm, SnapshotError, Value, compile, export_cache, import_cache,
+    CacheError, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault,
+    Host, HostBinding, OwnValue, Policy, Pristine, Program, Realm, Resource, SnapshotError, Value,
+    compile, export_cache, import_cache,
 };
 use snapshot_examples::{Encoding, Output};
 
@@ -59,11 +60,12 @@ enum Mode {
 struct Probe {
     live: Rc<Cell<usize>>,
     cancelled: Rc<Cell<bool>>,
+    clock: Cell<Option<i64>>,
     trace: RefCell<Vec<(&'static str, usize)>>,
     target: usize,
     mode: Mode,
     short_job_link: usize,
-    heap_read: Rc<Cell<usize>>,
+    heap_read: Rc<HeapRead>,
 }
 
 impl Probe {
@@ -103,7 +105,7 @@ impl Probe {
         };
         self.live.set(self.live.get() + 1);
         if name == "job_buffer" {
-            self.heap_read.set(self.short_job_link);
+            self.heap_read.remaining.set(self.short_job_link);
         }
         let buffer = Buffer {
             live: Rc::clone(&self.live),
@@ -188,10 +190,16 @@ impl Probe {
     }
 }
 
+#[derive(Default)]
+struct HeapRead {
+    remaining: Cell<usize>,
+    cancel: Cell<bool>,
+}
+
 struct Buffer<T> {
     live: Rc<Cell<usize>>,
     cancelled: Rc<Cell<bool>>,
-    heap_read: Option<Rc<Cell<usize>>>,
+    heap_read: Option<Rc<HeapRead>>,
     data: Vec<T>,
     other: Vec<T>,
     mode: Mode,
@@ -209,10 +217,14 @@ impl<T> AsRef<[T]> for Buffer<T> {
             self.cancelled.set(true);
         }
         if let Some(read) = &self.heap_read
-            && let Some(left) = read.get().checked_sub(1)
+            && let Some(left) = read.remaining.get().checked_sub(1)
         {
-            read.set(left);
+            read.remaining.set(left);
             if left == 0 {
+                if read.cancel.get() {
+                    self.cancelled.set(true);
+                    return &self.data;
+                }
                 return &self.data[..self.data.len() - 1];
             }
         }
@@ -235,6 +247,10 @@ impl<T> AsMut<[T]> for Buffer<T> {
 
 impl Host for Probe {
     type Error = io::Error;
+
+    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
+        Ok(self.clock.get())
+    }
 
     fn allow_string_compilation(&self) -> bool {
         true
@@ -370,6 +386,41 @@ fn initial_storage() {
                     .map(|r| r.map(drop))
             },
         );
+    }
+}
+
+/// Installing a host binding can initialize the realm and grow string storage.
+/// A suspended request excludes reentry and a failed one leaks no storage.
+#[test]
+fn installation_storage() {
+    let name = "𝛼".repeat(8192);
+    let key: Vec<_> = name.encode_utf16().collect();
+    let binding = HostBinding::Function {
+        arity: 1,
+        service: ExtensionId::new(3),
+    };
+    for (preset, policy) in presets() {
+        exercise(preset, "install", &["heap_slots", "string_units"], |host| {
+            let realm = Realm::new(host, &policy);
+            let install = async {
+                let parent = pin!(realm.install(None, "hooks", HostBinding::Object)).await?;
+                let id = pin!(realm.install(Some(parent), &name, binding)).await?;
+                let property = realm.inspect_ordinary(parent, &key)?.unwrap();
+                assert_eq!(property.value(), OwnValue::Data(Value::Object(id)));
+                realm.bind_function(id, None)
+            };
+            let busy = || {
+                assert!(matches!(
+                    run(realm.run_next_job()),
+                    Err(ExecutionError::Busy)
+                ))
+            };
+            host.drive(install, busy).map(|r| match r {
+                Ok(()) => Ok(()),
+                Err(ExecutionError::Fault(error)) => Err(error),
+                Err(error) => panic!("{error:?}"),
+            })
+        });
     }
 }
 
@@ -536,12 +587,16 @@ fn restored_job_links() {
 }
 
 /// Restore privately stages every decoded store before publication.
-/// A failed or abandoned restore leaves the original checkpoint reusable.
+/// A failed or abandoned second generator window also releases the first
+/// and leaves the original checkpoint reusable.
 #[test]
 fn restore_storage() {
     let source = "
         let m=new Map(); let buf=new ArrayBuffer(16);
         let a={t:/a+/, n:9999999999n}; m.set(a,buf);
+        function* g(x) { yield x; return x; }
+        let first=g(a), second=g(buf);
+        first.next(); second.next();
         Promise.resolve(a).then(function(x){ x.n += 1n; });";
     for (preset, policy) in presets() {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
@@ -551,6 +606,7 @@ fn restore_storage() {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut out = Output::new(encoding);
             let cp = realm.snapshot(&mut out).unwrap();
+            assert_eq!(cp.budget().used(Resource::Frames), 2);
             exercise(
                 preset,
                 match encoding {
@@ -566,6 +622,9 @@ fn restore_storage() {
                     "heap_slots",
                     "environment_buffer",
                     "job_buffer",
+                    "suspensions",
+                    "verification_slots",
+                    "registers",
                 ],
                 |host| {
                     let mut input = out.input();
@@ -573,7 +632,8 @@ fn restore_storage() {
                     result.map(|r| match r {
                         Ok(restored) => {
                             let mut replay = Output::new(encoding);
-                            restored.snapshot(&mut replay).unwrap();
+                            let after = restored.snapshot(&mut replay).unwrap();
+                            assert_eq!(after.budget().used(Resource::Frames), 2);
                             assert_eq!(out.bytes(), replay.bytes());
                             Ok(())
                         }
@@ -583,5 +643,92 @@ fn restore_storage() {
                 },
             );
         }
+    }
+}
+
+/// Even an idle timer poll must latch cancellation during its final heap
+/// read and leave pending promise jobs unable to run.
+#[test]
+fn cancelled_timer_scan() {
+    for (_, policy) in presets() {
+        let host = Probe::default();
+        let realm = Realm::new(&host, &policy);
+        let code = run(compile(
+            &Local,
+            "Promise.resolve().then(() => 1)",
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        run(realm.execute(&code)).unwrap();
+        let remaining = &host.heap_read.remaining;
+        remaining.set(usize::MAX);
+        assert_eq!(run(realm.poll_timeout()).unwrap(), jillclimb::Timeout::Idle);
+        let reads = usize::MAX - remaining.get();
+        assert_ne!(reads, 0);
+        host.heap_read.cancel.set(true);
+        remaining.set(reads);
+        assert!(matches!(
+            run(realm.poll_timeout()),
+            Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
+        host.cancelled.set(false);
+        assert!(matches!(
+            run(realm.run_next_job()),
+            Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
+    }
+}
+
+/// Interrupt each storage site while registering a deadline, expiring it
+/// through the embedder, and invoking the resulting guest reaction.
+#[test]
+fn finite_wait_storage() {
+    let setup = "
+        const a=new Int32Array(new SharedArrayBuffer(4));
+        let observed='waiting';
+        try {
+            const wait=Atomics.waitAsync(a,0,0,1);
+            wait.value.then(v=>{ observed=v; });
+        } catch (_) { observed='caught'; }";
+    for (preset, policy) in presets() {
+        let options = CompileOptions::default();
+        let code = run(compile(&Local, setup, options, &policy)).unwrap();
+        let check = run(compile(&Local, "observed==='timed-out'", options, &policy)).unwrap();
+        let owner = Probe::default();
+        let template = run(Pristine::new(&owner, &policy)).unwrap();
+        exercise(
+            preset,
+            "finite-wait",
+            &["buffer_bytes", "job_buffer", "frames"],
+            |host| {
+                let realm = Realm::from_template(host, &policy, &template);
+                host.clock.set(Some(0));
+                let trial = async {
+                    pin!(realm.execute(&code)).await?;
+                    host.clock.set(Some(1));
+                    assert!(matches!(
+                        pin!(realm.poll_timeout()).await?,
+                        jillclimb::Timeout::Fired
+                    ));
+                    assert!(pin!(realm.run_next_job()).await?);
+                    pin!(realm.execute(&check)).await
+                };
+                let busy = || {
+                    assert!(matches!(
+                        run(realm.poll_timeout()),
+                        Err(ExecutionError::Busy)
+                    ))
+                };
+                host.drive(trial, busy).map(|result| match result {
+                    Ok(value) => {
+                        assert_eq!(value, Value::Boolean(true));
+                        Ok(())
+                    }
+                    Err(ExecutionError::Fault(error)) => Err(error),
+                    Err(error) => panic!("{error:?}"),
+                })
+            },
+        );
     }
 }

@@ -5,7 +5,7 @@ use coerce::{Text, ascii_string, to_boolean, to_number, to_number_in, to_propert
 use heap::Heap;
 use heap_test_host::{Local, ready};
 use policy::{Budget, Fault, Limit, Policy, Resource};
-use value::{BigIntId, PropertyKey, StringId, Value};
+use value::{BigIntId, ObjectId, PropertyKey, StringId, SymbolId, Value};
 
 /// Inline text, allocated text and property keys must agree, including
 /// the sign of zero, NaN and the longest decimal form.
@@ -66,6 +66,29 @@ fn symbol_and_bigint() {
         assert_eq!(to_number(&Local, &mut budget, &heap, value).unwrap(), None);
         assert_eq!(to_boolean(&heap, value).unwrap(), truth);
     }
+}
+
+/// Subject conversion already completed. Preserve a terminal inconsistency
+/// for Symbols and defer objects and nonzero `BigInt` values to the VM.
+#[test]
+fn converted_subjects() {
+    let symbol = Value::Symbol(SymbolId::new(0));
+    assert!(matches!(Text::new::<()>(symbol), Ok(None)));
+    assert!(matches!(
+        Text::converted::<()>(symbol),
+        Err(Fault::InvalidState)
+    ));
+    for pending in [
+        Value::Object(ObjectId::new(0)),
+        Value::BigInt(BigIntId::new(1)),
+    ] {
+        assert!(matches!(
+            Text::converted::<()>(pending),
+            Err(Fault::Unsupported)
+        ));
+    }
+    let decimal = Text::converted::<()>(Value::Number(-0.0)).unwrap();
+    assert_eq!(decimal.inline(), Some([u16::from(b'0')].as_slice()));
 }
 
 /// String input preserves identity and lone surrogates. Numeric parsing

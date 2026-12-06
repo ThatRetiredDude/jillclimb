@@ -4,25 +4,28 @@
 
 use core::pin::pin;
 
-use atomics::{Access, Array, Mode, Modify};
+use atomics::{Access, Address, Array, Mode, Modify};
+use atomics_wait::{Notify, Outcome};
 use bigint_store::BigIntHost;
 use buffer_builtin::Failure;
 use buffers::BufferHost;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{HeapHost, ObjectKind};
-use intrinsic::{AtomicsMethod as Method, Intrinsic};
+use heap::HeapHost;
+use intrinsic::AtomicsMethod as Method;
 use policy::{Fault, Resource};
 use primitive::Hint;
-use property::Descriptor;
-use value::{PropertyKey, Value};
+use value::Value;
 use view_access::Views;
 
 const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
-    primitive: primitive::Resume,
-    pending: Pending,
+pub struct Resume(Next);
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    Convert(primitive::Resume, Pending),
+    Notify(Notify),
 }
 
 /// Record the original length and arguments, then revalidate the element
@@ -32,6 +35,7 @@ enum Pending {
     Size,
     Index(Method, Array, [Value; 2]),
     Operand(Method, Access, Value),
+    Count(Option<Address>),
     Replacement(Access, u64),
     Timeout(Access, u64, bool),
 }
@@ -47,10 +51,7 @@ impl Pending {
     {
         loop {
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|primitive| Resume {
-                    primitive,
-                    pending: self,
-                }));
+                return Ok(step.map_resume(|primitive| Resume(Next::Convert(primitive, self))));
             };
             let outcome = match self.select(state, value) {
                 Ok(Action::Convert(next, operand)) => {
@@ -67,7 +68,15 @@ impl Pending {
                 }
                 Ok(Action::Store(access, value)) => pin!(access.store(state, value)).await,
                 Ok(Action::Modify(access, modify)) => pin!(access.modify(state, modify)).await,
-                Ok(Action::WaitResult(message)) => Ok(pin!(immediate(state, message)).await?),
+                Ok(Action::Wait(result)) => {
+                    Ok(pin!(result.publish(state.host, state.budget, state.heap)).await?)
+                }
+                Ok(Action::Notify(None, _)) => Ok(Value::Number(0.0)),
+                Ok(Action::Notify(Some(address), count)) => {
+                    let next = Notify::new(state.heap, address, count)?;
+                    let step = pin!(next.advance(state.host, state.budget, state.heap)).await?;
+                    return Ok(step.map_resume(|next| Resume(Next::Notify(next))));
+                }
                 Ok(Action::Return(value)) => Ok(value),
                 Err(error) => Err(error),
             };
@@ -97,20 +106,33 @@ impl Pending {
                 if method == Method::Load {
                     return Ok(Action::Modify(access, Modify::Load));
                 }
+                if method == Method::Notify {
+                    // A non-shared receiver still converts count, but
+                    // neither detachment nor shrinking requires a recheck.
+                    let key = if array.shared() {
+                        Some(access.address(state)?)
+                    } else {
+                        None
+                    };
+                    if matches!(operand, Value::Undefined) {
+                        return Ok(Action::Notify(key, u32::MAX));
+                    }
+                    return Ok(Action::Convert(Self::Count(key), operand));
+                }
                 Ok(Action::Convert(
                     Self::Operand(method, access, extra),
                     operand,
                 ))
             }
+            Self::Count(key) => {
+                let count = state.inputs().integer(value)?.max(0);
+                // The append-only heap cannot contain more than u32::MAX promises.
+                Ok(Action::Notify(
+                    key,
+                    u32::try_from(count).unwrap_or(u32::MAX),
+                ))
+            }
             Self::Operand(method, access, extra) => {
-                if method == Method::Notify {
-                    // There are no waiters. Count conversion is still observable,
-                    // including for non-shared buffers. Notify never rechecks bounds.
-                    if !matches!(value, Value::Undefined) {
-                        state.inputs().integer(value)?;
-                    }
-                    return Ok(Action::Return(Value::Number(0.0)));
-                }
                 if method == Method::Store {
                     return Ok(Action::Store(access, value));
                 }
@@ -154,14 +176,15 @@ impl Pending {
                     return Err(Failure::Guest(ErrorKind::Type));
                 }
                 if !access.matches(state, expected)? {
-                    return Ok(Action::WaitResult("not-equal"));
+                    return Ok(Action::Wait(Outcome::NotEqual));
                 }
                 if timeout <= 0.0 {
-                    return Ok(Action::WaitResult("timed-out"));
+                    return Ok(Action::Wait(Outcome::TimedOut));
                 }
-                // TODO(anp) enqueue suspended waiters when the embedder
-                // can schedule and snapshot notifications and deadlines.
-                Err(Fault::Unsupported.into())
+                Ok(Action::Wait(Outcome::Pending(
+                    access.address(state)?,
+                    timeout,
+                )))
             }
         }
     }
@@ -171,7 +194,8 @@ enum Action {
     Convert(Pending, Value),
     Modify(Access, Modify),
     Store(Access, Value),
-    WaitResult(&'static str),
+    Wait(Outcome),
+    Notify(Option<Address>, u32),
     Return(Value),
 }
 
@@ -233,37 +257,24 @@ pub async fn resume<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
+    let (primitive, pending) = match resume.0 {
+        Next::Convert(primitive, pending) => (primitive, pending),
+        Next::Notify(next) => {
+            state.budget.charge(state.host, Resource::Fuel, 1)?;
+            if !matches!(result, Ok(Value::Undefined)) {
+                return Err(Fault::InvalidState);
+            }
+            let step = pin!(next.advance(state.host, state.budget, state.heap)).await?;
+            return Ok(step.map_resume(|next| Resume(Next::Notify(next))));
+        }
+    };
     let step = pin!(primitive::resume(
         state.host,
         state.budget,
         state.heap,
-        resume.primitive,
+        primitive,
         result
     ))
     .await?;
-    pin!(resume.pending.advance(state, step)).await
-}
-
-async fn immediate<H>(state: &mut Views<'_, H>, message: &str) -> Result<Value, Fault<H::Error>>
-where
-    H: HeapHost + BufferHost + BigIntHost,
-{
-    let host = state.host;
-    let budget = &mut *state.budget;
-    // Object, three strings and two data properties.
-    let units = message.len().checked_add(10).ok_or(Fault::Overflow)?;
-    pin!(state.heap.reserve(host, budget, 6, units)).await?;
-    let mut batch = state.heap.batch();
-    let prototype = batch.intrinsic(Intrinsic::ObjectPrototype)?;
-    let object = batch.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
-    let value = Value::String(batch.intern_str(host, budget, message)?);
-    for (name, data) in [("async", Value::Boolean(false)), ("value", value)] {
-        let key = PropertyKey::String(batch.intern_str(host, budget, name)?);
-        if !batch.define(host, budget, object, key, Descriptor::data(data).into())? {
-            return Err(Fault::InvalidState);
-        }
-    }
-    budget.check(host)?;
-    batch.commit();
-    Ok(Value::Object(object))
+    pin!(pending.advance(state, step)).await
 }

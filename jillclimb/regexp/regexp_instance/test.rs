@@ -147,6 +147,36 @@ fn pattern_view_must_match_reservation() {
     }
 }
 
+/// Invalid syntax in a previously initialized matcher is terminal.
+/// A failed parse still releases the entire pattern reservation.
+#[test]
+fn malformed_stored_pattern() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::new(&policy);
+        let [
+            Value::String(source),
+            Value::String(flags),
+            Value::String(invalid),
+        ] = [r.text("["), r.text("i"), r.text("ii")]
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            PatternSource::original(&r.heap, source, invalid),
+            Err(Fault::InvalidState)
+        ));
+        let saved = PatternSource::original(&r.heap, source, flags).unwrap();
+        let memory = r.budget.used(Resource::MemoryBytes);
+        let (mut slots, mut guard) = ready(saved.reserve(&Local, &mut r.budget)).unwrap();
+        assert!(matches!(
+            saved.parse_original(&Local, &mut guard, &mut slots),
+            Err(Fault::InvalidState)
+        ));
+        drop((slots, guard));
+        assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
+    }
+}
+
 /// Ordinary strict assignment creates an own data property without
 /// changing a writable inherited lastIndex.
 #[test]

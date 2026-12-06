@@ -3,18 +3,34 @@ load("//build:rust.bzl", "host_binary", "interpreter_library")
 host_binary(
     name = "generate",
     src = "generate.rs",
-    deps = ["//jillclimb/ucd/cldr_xml"],
+    deps = [
+        "//jillclimb/date_language",
+        "//jillclimb/ucd/cldr_xml",
+    ],
+)
+
+filegroup(
+    name = "locales",
+    srcs = [
+        "@cldr//:common/main/ar.xml",
+        "@cldr//:common/main/de.xml",
+        "@cldr//:common/main/de_AT.xml",
+        "@cldr//:common/main/en.xml",
+        "@cldr//:common/main/fr.xml",
+        "@cldr//:common/main/ja.xml",
+        "@cldr//:common/main/root.xml",
+        "@cldr//:common/main/zh.xml",
+    ],
 )
 
 genrule(
     name = "tables",
     srcs = [
-        "@cldr//:common/main/en.xml",
-        "@cldr//:common/main/root.xml",
+        ":locales",
+        "@cldr//:common/supplemental/dayPeriods.xml",
     ],
     outs = ["tables.in"],
-    cmd = "$(location :generate) $(location @cldr//:common/main/en.xml) " +
-          "$(location @cldr//:common/main/root.xml) > $@",
+    cmd = "$(location :generate) $(location @cldr//:common/supplemental/dayPeriods.xml) $(locations :locales) > $@",
     tools = [":generate"],
 )
 

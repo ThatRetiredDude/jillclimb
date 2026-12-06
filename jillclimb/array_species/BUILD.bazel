@@ -7,7 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/array_like",
         "//jillclimb/call",
-        "//jillclimb/constructor_prototype",
+        "//jillclimb/function_realm",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/length",

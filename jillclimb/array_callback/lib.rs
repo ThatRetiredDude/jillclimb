@@ -4,7 +4,7 @@
 
 use core::pin::pin;
 
-use array_visit::{Indices, Visit};
+use array_visit::{Holes, Indices, Visit};
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::to_boolean;
 use heap::{Heap, HeapHost};
@@ -247,6 +247,7 @@ impl Work {
     where
         H: HeapHost,
     {
+        let mut holes = Holes::default();
         loop {
             budget.charge(host, Resource::Fuel, 1)?;
             self = match self {
@@ -290,6 +291,14 @@ impl Work {
                         mode
                     ))
                     .await?;
+                    if matches!(step, array_read::Step::Absent) {
+                        iteration
+                            .items
+                            .indices
+                            .skip_holes(host, budget, heap, &mut holes)?;
+                    } else {
+                        holes = Holes::default();
+                    }
                     iteration.element(index, step)
                 }
                 Self::Write(mut iteration, value) => {

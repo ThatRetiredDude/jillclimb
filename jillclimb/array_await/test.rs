@@ -100,7 +100,12 @@ impl Case {
             point,
         };
         let state = Resume::restore(self.cap, parked).unwrap();
-        Native::awaiting_array(self.callee, Value::Object(self.receiver), state)
+        Native::awaiting_array(
+            value::RealmId::PRIMARY,
+            self.callee,
+            Value::Object(self.receiver),
+            state,
+        )
     }
 
     fn indexed(&self, mapped: bool) -> AwaitPoint {
@@ -174,7 +179,13 @@ fn await_points() {
         }
         let mut fields = Fields::default();
         let mut out = Encoder::new(&Local, &mut fields, &case.budget, VERSION).unwrap();
-        assert!(array_await::write(&mut out, &Native::awaiting_return(case.owner)).is_err());
+        assert!(
+            array_await::write(
+                &mut out,
+                &Native::awaiting_return(value::RealmId::PRIMARY, case.owner)
+            )
+            .is_err()
+        );
     }
 }
 

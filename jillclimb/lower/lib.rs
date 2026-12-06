@@ -10,7 +10,8 @@ use bytecode::{
 };
 use lower_binding::Scope;
 use lower_core::{Exit, Pass, Slot, Task};
-use policy::{Budget, Fault};
+use lower_function::{InferredName, Name};
+use policy::{Budget, Fault, Resource};
 use syntax::{Id, Kind, Legacy, Node};
 
 /// Keep the host stack opaque while each lowering crate owns its steps.
@@ -65,6 +66,8 @@ impl Default for LowerFrame {
 
 steps! {
     Core(Task),
+    Accessor(lower_class_method::Step),
+    Decorator(lower_decorator::Step),
     Class(lower_class::Step),
     Expression(lower_expr::Step),
     Function(lower_function::Step),
@@ -94,8 +97,15 @@ where
     ) {
         return Err(Fault::InvalidState);
     }
-    // Each suspended operation represents a distinct node in the tree.
-    let slots = nodes.len();
+    // A class decorator list and an auto-accessor each introduce two
+    // synthetic bodies in addition to their own suspended operation.
+    let mut slots = nodes.len();
+    for node in children {
+        budget.charge(host, Resource::CompileWork, 1)?;
+        if matches!(node.kind, Kind::AutoAccessor | Kind::Decorators) {
+            slots = slots.checked_add(2).ok_or(Fault::Overflow)?;
+        }
+    }
     let (mut storage, mut memory) =
         pin!(budget.storage(host, slots, || host.lower_frames(slots))).await?;
     // Keep one checked view across both passes and the intervening host call.
@@ -150,6 +160,8 @@ where
     scope.start(&mut pass, COMPLETION, *root)?;
     while let Some(LowerFrame { dst, step }) = pass.pop()? {
         match step {
+            Step::Accessor(step) => step.resume(&mut pass, dst)?,
+            Step::Decorator(step) => step.resume(&mut pass, dst)?,
             Step::Class(step) => lower_class::resume(&mut pass, dst, step)?,
             Step::Member(step) => lower_member::resume(&mut pass, dst, step)?,
             Step::Statement(step) => lower_stmt::resume(&mut pass, dst, step)?,
@@ -166,9 +178,17 @@ where
                     }
                     pass.emit(Instruction::Return { src: dst })?;
                 }
-                Task::Statements(id) => {
+                Task::Statements(id, mut resources) => {
+                    // The lexical names already exist. Calls preceding
+                    // the first using can still be tail calls (§15.10.2).
+                    let dst = if resources == Some(id) {
+                        resources = None;
+                        lower_try::resources(&mut pass, dst, lower_try::Resources::Statements(id))?
+                    } else {
+                        dst
+                    };
                     if let Some(next) = pass.node(id)?.next {
-                        pass.push(dst, Task::Statements(next))?;
+                        pass.push(dst, Task::Statements(next, resources))?;
                     }
                     pass.push(dst, Task::Node(id))?;
                 }
@@ -180,27 +200,12 @@ where
                     .start(&mut pass, dst, body)?;
                 }
                 Task::Named(id, name) => {
-                    let id = pass.ungroup(id)?;
-                    let node = pass.take(id)?;
-                    if matches!(node.kind, Kind::ClassExpression | Kind::ClassDeclaration) {
-                        lower_class::named(&mut pass, dst, node, name)?;
-                    } else if function_expression(node.kind) {
-                        lower_function::named(&mut pass, dst, node, name)?;
-                    } else {
-                        visit(&mut pass, dst, node)?;
-                    }
+                    named(&mut pass, dst, id, InferredName::Fixed(name))?;
                 }
                 Task::Computed(id, key) => {
-                    let id = pass.ungroup(id)?;
-                    let node = pass.take(id)?;
-                    if node.kind == Kind::ClassExpression {
-                        lower_class::computed(&mut pass, dst, node, key)?;
-                    } else if function_expression(node.kind) {
-                        lower_function::computed(&mut pass, dst, node, key)?;
-                    } else {
-                        visit(&mut pass, dst, node)?;
-                    }
+                    named(&mut pass, dst, id, InferredName::Computed(key))?;
                 }
+                Task::Callee(id) => lower_member::capture(&mut pass, dst, id)?,
                 Task::Node(id) => {
                     let node = pass.take(id)?;
                     if node.legacy == Legacy::Overridden {
@@ -216,7 +221,7 @@ where
                             pass.take(Id::new(index).ok_or(Fault::Overflow)?)?;
                         }
                     } else {
-                        visit(&mut pass, dst, node)?;
+                        definition(&mut pass, dst, node, InferredName::Anonymous)?;
                     }
                 }
                 Task::Patch(branch) => pass.patch(branch, pass.current())?,
@@ -232,6 +237,43 @@ where
     pass.finish()
 }
 
+/// Parentheses preserve name inference. A compound expression consumes the
+/// name here without passing it on to any nested function or class.
+fn named<H>(
+    pass: &mut Pass<'_, H, LowerFrame>,
+    dst: Register,
+    id: Id,
+    name: InferredName,
+) -> Result<(), Fault<H::Error>>
+where
+    H: LowerHost,
+{
+    let id = pass.ungroup(id)?;
+    let node = pass.take(id)?;
+    definition(pass, dst, node, name)
+}
+
+fn definition<H>(
+    pass: &mut Pass<'_, H, LowerFrame>,
+    dst: Register,
+    node: Node,
+    name: InferredName,
+) -> Result<(), Fault<H::Error>>
+where
+    H: LowerHost,
+{
+    if matches!(node.kind, Kind::ClassDeclaration | Kind::ClassExpression) {
+        return lower_class::start(pass, dst, node, name);
+    }
+    if lower_function::is_declaration(node.kind) {
+        return lower_binding::evaluate_function(pass, dst, node);
+    }
+    if node.kind.is_function() {
+        return lower_function::start(pass, dst, node, Name::Inferred(name));
+    }
+    visit(pass, dst, node)
+}
+
 fn visit<H>(
     pass: &mut Pass<'_, H, LowerFrame>,
     dst: Register,
@@ -240,17 +282,8 @@ fn visit<H>(
 where
     H: LowerHost,
 {
-    if matches!(node.kind, Kind::ClassDeclaration | Kind::ClassExpression) {
-        return lower_class::start(pass, dst, node);
-    }
     if node.kind == Kind::Block {
         return Scope::Block.start(pass, dst, node);
-    }
-    if function_expression(node.kind) {
-        return lower_function::start(pass, dst, node);
-    }
-    if lower_function::is_declaration(node.kind) {
-        return lower_binding::evaluate_function(pass, dst, node);
     }
     // TODO(anp) Encode source and deferred requests when the module
     // linker and dynamic loader implement their distinct semantics.
@@ -305,7 +338,7 @@ where
     ) {
         return pass.push(
             dst,
-            Task::Statements(node.first_child.ok_or(Fault::InvalidState)?),
+            Task::Statements(node.first_child.ok_or(Fault::InvalidState)?, None),
         );
     }
     if node.kind == Kind::Binding {
@@ -354,8 +387,4 @@ where
         return lower_member::start(pass, dst, node);
     }
     lower_expr::start(pass, dst, node)
-}
-
-const fn function_expression(kind: Kind) -> bool {
-    kind.is_function() && !lower_function::is_declaration(kind)
 }

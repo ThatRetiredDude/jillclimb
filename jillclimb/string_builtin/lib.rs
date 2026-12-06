@@ -553,29 +553,20 @@ impl<H: HeapHost> Context<'_, H> {
                 string,
                 index,
                 point,
-            } => {
-                let mut batch = self.heap.batch();
-                let value = if let Some(point) = point {
+            } => iterator_result::advance(
+                self.host,
+                self.budget,
+                self.heap,
+                iterator,
+                ObjectKind::StringIterator { string, index },
+                point,
+                |host, budget, heap, point| {
                     let mut pair = [0; 2];
-                    Value::String(batch.intern(self.host, self.budget, point.encode(&mut pair))?)
-                } else {
-                    Value::Undefined
-                };
-                let result = iterator_result::create(
-                    self.host,
-                    self.budget,
-                    &mut batch,
-                    value,
-                    point.is_none(),
-                )?;
-                batch.commit_kind(
-                    self.host,
-                    self.budget,
-                    iterator,
-                    ObjectKind::StringIterator { string, index },
-                )?;
-                Ok(Value::Object(result))
-            }
+                    heap.intern(host, budget, point.encode(&mut pair))
+                        .map(Value::String)
+                },
+            )
+            .map(Value::Object),
         }
     }
 }
@@ -841,7 +832,8 @@ where
         };
     }
     if method == StringMethod::Raw {
-        return pin!(string_raw::call(host, budget, heap, call)).await;
+        // string_arguments owns the reads, guest calls and register window.
+        return Err(Fault::InvalidState);
     }
     if matches!(method, StringMethod::Replace | StringMethod::ReplaceAll) {
         return pin!(string_replace::call(host, budget, heap, method, call)).await;

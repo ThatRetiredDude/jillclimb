@@ -338,3 +338,22 @@ fn nested_mapping() {
         .join()
         .unwrap();
 }
+
+/// A resumed parent retains its full array-like length, even beyond the
+/// Array length limit. The next getter can still end traversal abruptly.
+#[test]
+fn wide_parent_length() {
+    check(
+        r#"
+        const marker = {};
+        const source = {
+            length: 4294967297.5,
+            0: [42],
+            get 1() { throw marker; }
+        };
+        let seen;
+        try { Array.prototype.flat.call(source); } catch (e) { seen = e; }
+        seen === marker;
+    "#,
+    );
+}

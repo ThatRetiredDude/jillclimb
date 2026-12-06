@@ -635,12 +635,12 @@ fn locale_filter_order() {
     let second = js.invoke(method, Value::Null, &[]);
     assert_ne!(first, second);
     assert_eq!(js.get(first, "length"), Value::Number(0.0));
-    let unsupported = js.text("SH");
+    let unsupported = js.text("IW-IL");
     let empty = js.invoke(method, Value::Null, &[unsupported]);
     assert_eq!(js.get(empty, "length"), Value::Number(0.0));
     assert!(
         js.heap
-            .find(&js.host, &mut js.budget, &b"sr-Latn".map(u16::from))
+            .find(&js.host, &mut js.budget, &b"he-IL".map(u16::from))
             .unwrap()
             .is_none()
     );

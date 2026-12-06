@@ -21,7 +21,6 @@ host_test(
     src = "test.rs",
     deps = [
         ":object_receiver",
-        "//jillclimb/access",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",

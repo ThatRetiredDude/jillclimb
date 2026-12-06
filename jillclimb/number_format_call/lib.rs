@@ -8,6 +8,7 @@ use bigint_store::{BigIntHost, BigInts};
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use constructor_prototype::Step as Prototype;
 use heap::{Heap, HeapHost, ObjectKind};
+use intl_legacy::{Access, Formatter, Request as Legacy};
 use intrinsic::{Intrinsic, NumberFormatMethod, PluralRulesMethod};
 use locale_list::{Available, Locales};
 use number_format_builtin::{Output, Values};
@@ -25,6 +26,7 @@ pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
+    Legacy(intl_legacy::Resume),
     Prototype(Service, ObjectId),
     Options(Purpose, number_options::Resume),
     Convert(Display, primitive::Resume),
@@ -206,22 +208,22 @@ where
     let Value::Object(id) = call.receiver else {
         return Ok(TYPE_ERROR);
     };
-    let ObjectKind::NumberFormat {
-        locale, options, ..
-    } = heap.kind(id)?
-    else {
-        return Ok(TYPE_ERROR);
-    };
     let (endpoint, output) = match method {
-        NumberFormatMethod::ResolvedOptions => {
-            let value = pin!(number_resolved::number(host, budget, heap, locale, options)).await?;
-            return Ok(CallStep::Complete(BuiltinStep::Return(value)));
-        }
-        NumberFormatMethod::Format => {
-            let function = pin!(format_object::bound(host, budget, heap, id)).await?;
-            return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
-                function,
-            ))));
+        NumberFormatMethod::Format | NumberFormatMethod::ResolvedOptions => {
+            let access = if method == NumberFormatMethod::Format {
+                Access::Format
+            } else {
+                Access::ResolvedOptions
+            };
+            let step = intl_legacy::begin(
+                host,
+                budget,
+                heap,
+                Formatter::Number,
+                call,
+                Legacy::Unwrap(access),
+            )?;
+            return pin!(legacy(host, budget, heap, step)).await;
         }
         NumberFormatMethod::FormatToParts => (Endpoint::Single, Output::Parts),
         NumberFormatMethod::FormatRange => (Endpoint::Start(call.arg(1)), Output::Text),
@@ -229,6 +231,9 @@ where
         NumberFormatMethod::Constructor | NumberFormatMethod::SupportedLocalesOf => {
             return Err(Fault::InvalidState);
         }
+    };
+    let ObjectKind::NumberFormat { options, .. } = heap.kind(id)? else {
+        return Ok(TYPE_ERROR);
     };
     let display = Display {
         options,
@@ -375,6 +380,10 @@ where
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
     match state.0 {
+        Next::Legacy(next) => {
+            let step = intl_legacy::resume(host, budget, heap, next, value)?;
+            pin!(legacy(host, budget, heap, step)).await
+        }
         Next::Prototype(service, target) => {
             let Some(id) = constructor_prototype::finish(
                 host,
@@ -399,13 +408,50 @@ where
         }
         Next::Options(purpose, next) => {
             let step = pin!(number_options::resume(host, budget, heap, next, Ok(value))).await?;
-            pin!(configured(host, budget, heap, integers, purpose, step)).await
+            pin!(configured(
+                host, budget, heap, integers, purpose, call, step
+            ))
+            .await
         }
         Next::Convert(display, next) => {
             let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
             pin!(display.advance(host, budget, heap, integers, step)).await
         }
     }
+}
+
+async fn legacy<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    step: intl_legacy::Step,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let (access, id) = match step {
+        intl_legacy::Step::Invoke(call) => {
+            return Ok(call.map_resume(|next| Resume(Next::Legacy(next))));
+        }
+        intl_legacy::Step::Define(fallback) => {
+            let call = pin!(fallback.define(host, budget, heap)).await?;
+            return Ok(call.map_resume(|next| Resume(Next::Legacy(next))));
+        }
+        intl_legacy::Step::Receiver(access, id) => (access, id),
+    };
+    let ObjectKind::NumberFormat {
+        locale, options, ..
+    } = heap.kind(id)?
+    else {
+        return Ok(TYPE_ERROR);
+    };
+    let value = match access {
+        Access::Format => Value::Object(pin!(format_object::bound(host, budget, heap, id)).await?),
+        Access::ResolvedOptions => {
+            pin!(number_resolved::number(host, budget, heap, locale, options)).await?
+        }
+    };
+    Ok(CallStep::Complete(BuiltinStep::Return(value)))
 }
 
 async fn configure<H>(
@@ -432,7 +478,10 @@ where
         service,
     ))
     .await?;
-    pin!(configured(host, budget, heap, integers, purpose, step)).await
+    pin!(configured(
+        host, budget, heap, integers, purpose, call, step
+    ))
+    .await
 }
 
 async fn configured<H>(
@@ -441,6 +490,7 @@ async fn configured<H>(
     heap: &mut Heap<H>,
     integers: &BigInts<H>,
     purpose: Purpose,
+    call: Call<'_>,
     step: number_options::Step,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -473,10 +523,22 @@ where
     let outcome = match purpose {
         Purpose::Construct(Service::PluralRules, _) => return Err(Fault::InvalidState),
         Purpose::Construct(Service::NumberFormat, prototype) => {
-            pin!(number_format_builtin::construct(
+            let outcome = pin!(number_format_builtin::construct(
                 host, budget, heap, prototype, resolved
             ))
-            .await?
+            .await?;
+            let BuiltinStep::Return(Value::Object(id)) = outcome else {
+                return Ok(CallStep::Complete(outcome));
+            };
+            let step = intl_legacy::begin(
+                host,
+                budget,
+                heap,
+                Formatter::Number,
+                call,
+                Legacy::Chain(id),
+            )?;
+            return pin!(legacy(host, budget, heap, step)).await;
         }
         Purpose::LocaleString(value) => {
             pin!(number_format_builtin::format_with_integers(

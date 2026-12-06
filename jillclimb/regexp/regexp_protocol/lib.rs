@@ -24,10 +24,73 @@ pub struct Resume(After);
 
 #[derive(Clone, Copy, Debug)]
 enum After {
+    Input(Input, regexp_steps::Resume),
     Property(Then, regexp_steps::Resume),
     Exec(Then, regexp_exec::Resume),
     Species(Subject, regexp_species::Resume),
     Construct(Subject, Modes),
+}
+
+/// Convert the subject before entering the property and execution loop.
+/// The native path needs no loop frame, even after a suspended conversion.
+#[derive(Clone, Copy, Debug)]
+struct Input {
+    method: RegExpMethod,
+    receiver: ObjectId,
+}
+
+impl Input {
+    async fn start<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        value: Value,
+        after: Option<regexp_steps::Resume>,
+        check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost + MatchHost,
+    {
+        let step = if let Some(after) = after {
+            pin!(regexp_steps::resume(host, budget, heap, after, Ok(value))).await
+        } else {
+            budget.check(host)?;
+            pin!(regexp_steps::begin(host, budget, heap, Op::Text(value))).await
+        }?;
+        let CallStep::Complete(BuiltinStep::Return(input)) = step else {
+            return Ok(step.map_resume(|r| Resume(After::Input(self, r))));
+        };
+        budget.check(host)?;
+        let Self { method, receiver } = self;
+        // Native search on a branded object keeps the original index intact.
+        // Native matchAll stages all work in a batch. Neither has issued a
+        // guest call or published an effect when it reports Unsupported.
+        if matches!(heap.kind(receiver)?, ObjectKind::RegExp { .. }) {
+            let args = [input];
+            let call = Call {
+                receiver: Value::Object(receiver),
+                new_target: None,
+                args: &args,
+            };
+            let outcome = pin!(regexp_symbols::call(host, budget, heap, method, call)).await;
+            match outcome {
+                Err(Fault::Unsupported) => budget.check(host)?,
+                result => return Ok(CallStep::Complete(result?)),
+            }
+        }
+        let subject = Subject { receiver, input };
+        if method == RegExpMethod::Search {
+            let action = Action::Get(Op::LastIndex(receiver), Then::Previous(subject));
+            pin!(drive(host, budget, heap, action)).await
+        } else {
+            let step = pin!(regexp_species::begin_with(
+                host, budget, heap, receiver, check
+            ))
+            .await?;
+            Ok(selected(subject, step))
+        }
+    }
 }
 
 /// The input has already undergone all observable string conversions.
@@ -39,7 +102,6 @@ struct Subject {
 
 #[derive(Clone, Copy, Debug)]
 enum Then {
-    Input(RegExpMethod, ObjectId),
     Previous(Subject),
     Reset(Subject, Value),
     Searched(ObjectId, Value),
@@ -55,9 +117,9 @@ enum Then {
 }
 
 enum Action {
+    Call(CallStep<Resume>),
     Get(Op, Then),
     Exec(Subject, Then),
-    Input(RegExpMethod, Subject),
     Create(Subject, Modes, Option<Value>),
     Advance(ObjectId, ObjectId, Value),
     Yield(ObjectId, Option<ObjectId>),
@@ -75,18 +137,30 @@ impl Action {
 }
 
 impl Then {
+    /// Both new and resumed operations can complete here or park another call.
+    fn handle<H, R>(
+        self,
+        heap: &Heap<H>,
+        result: Result<CallStep<R>, Fault<H::Error>>,
+        after: impl FnOnce(Self, R) -> After,
+    ) -> Result<Action, Fault<H::Error>>
+    where
+        H: HeapHost,
+        R: Copy,
+    {
+        let step = result?;
+        if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+            self.receive(heap, value)
+        } else {
+            Ok(Action::Call(step.map_resume(|r| Resume(after(self, r)))))
+        }
+    }
+
     fn receive<H>(self, heap: &Heap<H>, value: Value) -> Result<Action, Fault<H::Error>>
     where
         H: HeapHost,
     {
         Ok(match self {
-            Self::Input(method, receiver) => Action::Input(
-                method,
-                Subject {
-                    receiver,
-                    input: value,
-                },
-            ),
             Self::Previous(subject) => {
                 if value.same_value(ZERO) {
                     Action::Exec(subject, Self::Searched(subject.receiver, value))
@@ -202,11 +276,12 @@ where
         };
         Action::Exec(subject, Then::Matched(receiver))
     } else if matches!(method, RegExpMethod::Search | RegExpMethod::MatchAll) {
-        Action::Get(Op::Text(call.arg(0)), Then::Input(method, receiver))
+        let input = Input { method, receiver };
+        return pin!(input.start(host, budget, heap, call.arg(0), None, check)).await;
     } else {
         return Err(Fault::InvalidState);
     };
-    pin!(drive(host, budget, heap, action, check)).await
+    pin!(drive(host, budget, heap, action)).await
 }
 
 /// An abrupt guest completion bypasses all remaining protocol steps.
@@ -232,19 +307,16 @@ where
     };
     heap.check_value(value)?;
     let action = match state.0 {
+        After::Input(input, after) => {
+            return pin!(input.start(host, budget, heap, value, Some(after), check)).await;
+        }
         After::Property(then, after) => {
-            let step = pin!(regexp_steps::resume(host, budget, heap, after, Ok(value))).await?;
-            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|r| Resume(After::Property(then, r))));
-            };
-            then.receive(heap, value)?
+            let step = pin!(regexp_steps::resume(host, budget, heap, after, Ok(value))).await;
+            then.handle(heap, step, After::Property)
         }
         After::Exec(then, after) => {
-            let step = pin!(regexp_exec::resume(host, budget, heap, after, Ok(value))).await?;
-            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|r| Resume(After::Exec(then, r))));
-            };
-            then.receive(heap, value)?
+            let step = pin!(regexp_exec::resume(host, budget, heap, after, Ok(value))).await;
+            then.handle(heap, step, After::Exec)
         }
         After::Species(subject, after) => {
             let step = pin!(regexp_species::resume_with(
@@ -266,10 +338,13 @@ where
                 receiver,
                 ..subject
             };
-            Action::Get(Op::LastLength(subject.receiver), Then::Copy(target, modes))
+            Ok(Action::Get(
+                Op::LastLength(subject.receiver),
+                Then::Copy(target, modes),
+            ))
         }
-    };
-    pin!(drive(host, budget, heap, action, check)).await
+    }?;
+    pin!(drive(host, budget, heap, action)).await
 }
 
 async fn drive<H>(
@@ -277,20 +352,19 @@ async fn drive<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     mut action: Action,
-    check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + MatchHost,
 {
     loop {
-        budget.check(host)?;
+        if !matches!(action, Action::Call(_)) {
+            budget.check(host)?;
+        }
         action = match action {
+            Action::Call(step) => return Ok(step),
             Action::Get(op, then) => {
-                let step = pin!(regexp_steps::begin(host, budget, heap, op)).await?;
-                let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    return Ok(step.map_resume(|r| Resume(After::Property(then, r))));
-                };
-                then.receive(heap, value)?
+                let step = pin!(regexp_steps::begin(host, budget, heap, op)).await;
+                then.handle(heap, step, After::Property)
             }
             Action::Exec(subject, then) => {
                 let step = pin!(regexp_exec::begin_primitive(
@@ -300,18 +374,8 @@ where
                     subject.receiver,
                     subject.input
                 ))
-                .await?;
-                let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    return Ok(step.map_resume(|r| Resume(After::Exec(then, r))));
-                };
-                then.receive(heap, value)?
-            }
-            Action::Input(method, subject) => {
-                if let Some(step) = pin!(start(host, budget, heap, method, subject, &check)).await?
-                {
-                    return Ok(step);
-                }
-                Action::Get(Op::LastIndex(subject.receiver), Then::Previous(subject))
+                .await;
+                then.handle(heap, step, After::Exec)
             }
             Action::Create(subject, modes, copy) => {
                 return pin!(publish(host, budget, heap, subject, modes, copy)).await;
@@ -325,46 +389,7 @@ where
                 return Ok(CallStep::Complete(outcome));
             }
             Action::Return(value) => return Ok(CallStep::Complete(BuiltinStep::Return(value))),
-        };
-    }
-}
-
-async fn start<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    method: RegExpMethod,
-    subject: Subject,
-    check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
-) -> Result<Option<CallStep<Resume>>, Fault<H::Error>>
-where
-    H: HeapHost + MatchHost,
-{
-    // Native search on a branded object keeps the original index intact.
-    // Native matchAll stages all work in a batch. Neither has issued a
-    // guest call or published an effect when it reports Unsupported.
-    let Subject { receiver, input } = subject;
-    if matches!(heap.kind(receiver)?, ObjectKind::RegExp { .. }) {
-        let args = [input];
-        let call = Call {
-            receiver: Value::Object(receiver),
-            new_target: None,
-            args: &args,
-        };
-        let outcome = pin!(regexp_symbols::call(host, budget, heap, method, call)).await;
-        match outcome {
-            Err(Fault::Unsupported) => budget.check(host)?,
-            result => return Ok(Some(CallStep::Complete(result?))),
-        }
-    }
-    if method == RegExpMethod::Search {
-        Ok(None)
-    } else {
-        let step = pin!(regexp_species::begin_with(
-            host, budget, heap, receiver, check
-        ))
-        .await?;
-        Ok(Some(selected(subject, step)))
+        }?;
     }
 }
 

@@ -24,6 +24,11 @@ const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 pub struct Resume(Phase);
 
 impl Resume {
+    /// Reflect.apply only passes through the target's completion.
+    pub const fn forwards(&self) -> bool {
+        matches!(self.0, Phase::Apply)
+    }
+
     /// An abandoned ownKeys call must release its metered temporary list.
     pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
     where
@@ -38,6 +43,7 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
+    Apply,
     Return,
     Setter,
     Key {
@@ -124,7 +130,7 @@ where
                 receiver: call.arg(1),
                 new_target: None,
                 args: Source::ArrayLike(list),
-                resume: Resume(Phase::Return),
+                resume: Resume(Phase::Apply),
             });
         }
         ReflectMethod::Construct => {
@@ -265,7 +271,7 @@ where
             .await?;
             Ok(step.map_resume(|next| Resume(Phase::Describe(next))))
         }
-        Phase::Return => Ok(Complete(Return(value))),
+        Phase::Apply | Phase::Return => Ok(Complete(Return(value))),
         Phase::Setter => Ok(Complete(Return(Value::Boolean(true)))),
         Phase::Key {
             target,

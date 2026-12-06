@@ -7,6 +7,7 @@ use core::cmp::Ordering;
 use core::mem;
 
 use bigint::{BigInt, Error};
+use binary_round::Magnitude;
 use character::{is_line_terminator, is_white_space};
 
 const SIGN: u64 = 1 << 63;
@@ -201,43 +202,17 @@ fn nearest<E>(
             (f64::INFINITY, Ordering::Less)
         });
     }
-    // Three high limbs contain at least 65 bits, or the entire magnitude.
-    // Once left-aligned, the top 53 bits form the significand, followed by
-    // the rounding bit. All bits below that contribute to a single sticky bit.
-    let mut words = limbs.iter().rev();
-    let mut head = 0_u128;
-    for word in words.by_ref().take(3) {
+    let mut magnitude = Magnitude::default();
+    for word in limbs.iter().rev() {
         tick().map_err(Error::Interrupted)?;
-        head = (head << 32) | u128::from(*word);
+        magnitude.push_limb(*word);
     }
-    let head = head
-        .checked_shl(head.leading_zeros())
-        .ok_or(Error::SizeOverflow)?;
-    let significand = u64::try_from(head >> 75).map_err(|_| Error::SizeOverflow)?;
-    let round = head & (1 << 74) != 0;
-    let mut sticky = head & ((1 << 74) - 1) != 0;
-    for word in words {
-        tick().map_err(Error::Interrupted)?;
-        sticky |= *word != 0;
-    }
-    let exponent = u64::try_from(value.bit_length().ok_or(Error::SizeOverflow)?)
-        .map_err(|_| Error::SizeOverflow)?
-        .checked_add(u64::from(BIAS - 1))
-        .ok_or(Error::SizeOverflow)?;
-    let mut bits = (exponent << 52) | (significand & FRACTION);
-    let mut order = Ordering::Equal;
-    if round && (sticky || significand & 1 != 0) {
-        // A carry into the exponent also handles rounding to infinity.
-        bits = bits.checked_add(1).ok_or(Error::SizeOverflow)?;
-        order = Ordering::Less;
-    } else if round || sticky {
-        order = Ordering::Greater;
-    }
-    if value.negative() {
-        bits |= SIGN;
-        order = order.reverse();
-    }
-    Ok((f64::from_bits(bits), order))
+    let (rounded, order) = magnitude.integer();
+    Ok(if value.negative() {
+        (-rounded, order.reverse())
+    } else {
+        (rounded, order)
+    })
 }
 
 /// Sufficient limb count for a string or literal. A hexadecimal digit

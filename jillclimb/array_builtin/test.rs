@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use access::{Get, indexed};
 use array_builtin::{Resume, begin, resume};
 use bootstrap::initialize;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
@@ -83,17 +84,7 @@ fn construct() {
                 writable: true
             }
         );
-        assert_eq!(
-            ready(array_like::element(
-                &Local,
-                &mut budget,
-                &mut heap,
-                array,
-                0
-            ))
-            .unwrap(),
-            None
-        );
+        assert_eq!(indexed(&Local, &mut budget, &heap, array, 0).unwrap(), None);
     }
     for (method, value) in [(Constructor, Value::Null), (Of, Value::Number(7.0))] {
         let array = object(run(&mut heap, &mut budget, method, ctor, &[value]));
@@ -105,15 +96,8 @@ fn construct() {
             }
         );
         assert_eq!(
-            ready(array_like::element(
-                &Local,
-                &mut budget,
-                &mut heap,
-                array,
-                0
-            ))
-            .unwrap(),
-            Some(value)
+            indexed(&Local, &mut budget, &heap, array, 0).unwrap(),
+            Some(Get::Value(value))
         );
         assert_eq!(
             run(

@@ -6,9 +6,12 @@
 use core::cmp::Ordering;
 
 use number_data::{Forms, Label, Table};
+use number_locale::Families;
 use number_localize::{Localized, Part};
 use number_round::WIDTH;
-use number_style::{Options as Number, PluralCategory, PluralLocale, PluralSelector, Sign};
+use number_style::{
+    Options as Number, PluralCategory as Category, PluralLocale, PluralSelector, Sign,
+};
 use policy::Fault;
 use relative_style::{Locale, Numeric, Options, Style};
 
@@ -100,16 +103,7 @@ enum Body<'a> {
 
 pub struct Unit {
     name: &'static str,
-    de: Widths,
-    en: Widths,
-    en_in: Widths,
-    es: Widths,
-    ja: Widths,
-    ko: Widths,
-    pt: Widths,
-    pt_pt: Widths,
-    zh: Widths,
-    zh_hant: Widths,
+    families: Families<Widths>,
 }
 
 impl Unit {
@@ -122,18 +116,7 @@ impl Unit {
     }
 
     const fn fields(&self, locale: Locale, style: Style) -> &'static Fields {
-        let widths = match locale {
-            Locale::German => &self.de,
-            Locale::English | Locale::AmericanEnglish => &self.en,
-            Locale::IndianEnglish => &self.en_in,
-            Locale::Spanish => &self.es,
-            Locale::Japanese => &self.ja,
-            Locale::Korean => &self.ko,
-            Locale::Portuguese => &self.pt,
-            Locale::EuropeanPortuguese => &self.pt_pt,
-            Locale::Chinese => &self.zh,
-            Locale::TraditionalChinese | Locale::Taiwan => &self.zh_hant,
-        };
+        let widths = self.families.get(locale);
         match style {
             Style::Long => widths.long,
             Style::Short => widths.short,

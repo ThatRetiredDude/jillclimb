@@ -23,7 +23,6 @@ interpreter_library(
         "//jillclimb/bigint_builtin",
         "//jillclimb/coerce",
         "//jillclimb/descriptor_value",
-        "//jillclimb/key_list",
         "//jillclimb/length",
     ],
 )

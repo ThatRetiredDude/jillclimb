@@ -3,6 +3,7 @@ load("//build:rust.bzl", "host_test", "interpreter_library")
 _DEPS = [
     "//jillclimb/buffers",
     "//jillclimb/heap",
+    "//jillclimb/jobs",
     "//jillclimb/policy",
     "//jillclimb/snapshot",
     "//jillclimb/value",

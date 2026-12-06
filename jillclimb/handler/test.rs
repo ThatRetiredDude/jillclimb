@@ -162,18 +162,20 @@ fn fuel() {
     }
 }
 
-/// Cancellation also terminates a lookup with no instructions to examine.
+/// Looking up an instruction with no possible handler costs no scan fuel
+/// and still honors cancellation.
 #[test]
-fn cancelled_at_entry() {
+fn empty_search() {
     let program = nested();
-    let mut budget = Budget::new(&Policy::permissive());
-    let host = Storage { cancelled: true };
-    let result = Handler::find(
-        &host,
-        &mut budget,
-        &program,
-        Target(0)..Target(7),
-        Target(0),
-    );
-    assert!(matches!(result, Err(Fault::Cancelled)));
+    for at in [Target(0), Target(6)] {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(0));
+        let mut budget = Budget::new(&policy);
+        let bounds = Target(0)..Target(7);
+        let result = Handler::find(&ACTIVE, &mut budget, &program, bounds.clone(), at);
+        assert_eq!(result.unwrap(), None);
+        let host = Storage { cancelled: true };
+        let result = Handler::find(&host, &mut budget, &program, bounds, at);
+        assert!(matches!(result, Err(Fault::Cancelled)));
+    }
 }

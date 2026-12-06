@@ -1,4 +1,4 @@
-//! Emit run-length encoded UAX #29 property values from the Unicode Character Database.
+//! Encode Unicode boundary and locale tailoring properties as sorted runs.
 
 #![forbid(unsafe_code)]
 
@@ -89,6 +89,8 @@ fn main() -> io::Result<()> {
     let sentence = fs::read_to_string(inputs.next().unwrap())?;
     let derived = fs::read_to_string(inputs.next().unwrap())?;
     let emoji = fs::read_to_string(inputs.next().unwrap())?;
+    let scripts = fs::read_to_string(inputs.next().unwrap())?;
+    let props = fs::read_to_string(inputs.next().unwrap())?;
     assert!(inputs.next().is_none());
     let properties = [
         Property::new("grapheme", "Gb", &grapheme, None),
@@ -96,6 +98,8 @@ fn main() -> io::Result<()> {
         Property::new("sentence", "Sb", &sentence, None),
         Property::new("conjunct", "Conjunct", &derived, Some("InCB")),
         Property::new("alphabetic", "bool", &derived, Some("Alphabetic")),
+        Property::new("hiragana", "bool", &scripts, Some("Hiragana")),
+        Property::new("ideographic", "bool", &props, Some("Ideographic")),
         Property::new(
             "pictographic",
             "bool",

@@ -1,26 +1,95 @@
-//! UTS #10 English collation with the CLDR root order.
+//! UTS #10 collation with the CLDR root order and locale tailorings.
 
 #![forbid(unsafe_code)]
 #![no_std]
 
 use core::cmp::Ordering;
 
-use collator_style::{CaseFirst, Collation, Sensitivity, Settings, Usage};
+use collator_style::{CaseFirst, Order, Sensitivity, Settings, Tailoring, Usage};
 use normalize::{Form, combining_class};
 use policy::Fault;
 use utf16::CodePoint;
+use wide_primary::{HAN, Wide};
 
 const NODES: &[[u8; 12]] = include_bytes!("nodes.bin").as_chunks::<12>().0;
 const ELEMENTS: &[[u8; 6]] = include_bytes!("elements.bin").as_chunks::<6>().0;
-const NUMERIC: u16 = u16::from_le_bytes(*include_bytes!("numeric.bin"));
-const ROOT: u16 = u16::MAX;
-const SEARCH: u16 = ROOT - 1;
-const EMOJI: u16 = ROOT - 2;
-const EOR: u16 = ROOT - 3;
+const JIS: &[[u8; 4]] = include_bytes!("jis.bin").as_chunks::<4>().0;
+const HANJA: &[[u8; 6]] = include_bytes!("hanja.bin").as_chunks::<6>().0;
+const PINYIN: &[[u8; 6]] = include_bytes!("pinyin.bin").as_chunks::<6>().0;
+const STROKE: &[[u8; 6]] = include_bytes!("stroke.bin").as_chunks::<6>().0;
+const ZHUYIN: &[[u8; 6]] = include_bytes!("zhuyin.bin").as_chunks::<6>().0;
+const UNIHAN: &[[u8; 6]] = include_bytes!("unihan.bin").as_chunks::<6>().0;
+const ANCHORS: Anchors = include!("anchors.in");
+
+struct Anchors {
+    numeric: u16,
+    greek: u16,
+    hangul: u16,
+    kana: u16,
+    bopomofo: u16,
+    yi: u16,
+    latin: u16,
+    devanagari: u16,
+    sinhala: u16,
+    meetei: u16,
+    arabic: u16,
+    syriac: u16,
+    secondary: u16,
+    tertiary: u8,
+}
+
+/// Local mappings take precedence over an import and the root. Several
+/// locales share Unihan primaries while retaining different script orders.
+#[derive(Clone, Copy)]
+struct Tables {
+    local: Option<Tailoring>,
+    imported: Option<Tailoring>,
+    scripts: Option<Tailoring>,
+}
+
+impl Tables {
+    fn new(order: Order) -> Self {
+        let local = order.tailoring();
+        let (imported, scripts) = match local {
+            Some(Tailoring::UNIHAN) => {
+                let standard = Order::sort(order.locale()).tailoring();
+                match standard {
+                    Some(Tailoring::PINYIN | Tailoring::STROKE) => {
+                        (Some(Tailoring::CHINESE_TONES), Some(Tailoring::STROKE))
+                    }
+                    Some(Tailoring::JAPANESE) => (standard, standard),
+                    _ => (None, standard),
+                }
+            }
+            Some(Tailoring::PINYIN | Tailoring::STROKE | Tailoring::ZHUYIN) => {
+                (Some(Tailoring::CHINESE_TONES), local)
+            }
+            _ => (
+                (order.usage() == Usage::Search).then_some(Tailoring::SEARCH),
+                local,
+            ),
+        };
+        Self {
+            local,
+            imported,
+            scripts,
+        }
+    }
+
+    fn first(self, point: CodePoint) -> Option<Node> {
+        for table in [self.local, self.imported].into_iter().flatten() {
+            if let Some(node) = Node::get(table.root(), point) {
+                return Some(node);
+            }
+        }
+        Node::get(Tailoring::ROOT.root(), point)
+    }
+}
 
 struct Weights<'a> {
     units: &'a [u16],
     pending: Pending<'a>,
+    previous: Option<u16>,
     shifted: bool,
 }
 
@@ -28,7 +97,8 @@ impl<'a> Weights<'a> {
     const fn new(units: &'a [u16]) -> Self {
         Self {
             units,
-            pending: Pending::Elements(&[]),
+            pending: Pending::Elements(&[], 0),
+            previous: None,
             shifted: false,
         }
     }
@@ -36,14 +106,20 @@ impl<'a> Weights<'a> {
     fn next<E>(
         &mut self,
         settings: Settings,
+        tables: Tables,
         level: Level,
         step: &mut impl FnMut() -> Result<(), Fault<E>>,
     ) -> Result<Option<Weight>, Fault<E>> {
+        let reorder = if level == Level::Primary {
+            tables.scripts
+        } else {
+            None
+        };
         loop {
             step()?;
             match self.pending {
-                Pending::Elements([first, rest @ ..]) => {
-                    self.pending = Pending::Elements(rest);
+                Pending::Elements([first, rest @ ..], after) => {
+                    self.pending = Pending::Elements(rest, after);
                     let [p, q, s, t, tertiary, flags] = *first;
                     let primary = u16::from_le_bytes([p, q]);
                     // Shift variable weights and any following primary
@@ -56,43 +132,79 @@ impl<'a> Weights<'a> {
                         let value =
                             level.weight(settings.case_first, primary, secondary, tertiary, flags);
                         if value != 0 {
-                            return Ok(Some(Weight(value, None)));
+                            if level == Level::Secondary && rest.is_empty() && after != 0 {
+                                return Ok(Some(Weight(0, value, Some(usize::from(after)))));
+                            }
+                            // A continuation belongs to the preceding wide primary.
+                            let group = if tertiary == 0 { None } else { reorder };
+                            return Ok(Some(Weight::new(value, group)));
                         }
                     }
                     continue;
                 }
                 Pending::Trail(primary) => {
-                    self.pending = Pending::Elements(&[]);
-                    return Ok(Some(Weight(primary, None)));
+                    self.pending = Pending::Elements(&[], 0);
+                    return Ok(Some(Weight::new(primary, None)));
                 }
                 Pending::Digits(units) => {
                     if let Some(point) = CodePoint::at(units, 0) {
                         let digit = Node::digit(point).ok_or(Fault::InvalidState)?;
                         self.pending =
                             Pending::Digits(units.get(point.width()..).ok_or(Fault::InvalidState)?);
-                        return Ok(Some(Weight(u16::from(digit), None)));
+                        return Ok(Some(Weight::new(u16::from(digit), None)));
                     }
                 }
-                Pending::Elements([]) => {}
+                Pending::Elements([], _) => {}
             }
             let Some(point) = CodePoint::at(self.units, 0) else {
                 return Ok(None);
             };
-            let node = Node::first(point, settings.usage);
+            let previous = self.previous.take();
+            let node = tables.first(point);
             if settings.numeric && node.is_some_and(|node| node.digit < 10) {
                 self.shifted = false;
                 return self.number(settings.case_first, level, step).map(Some);
             }
             self.units = self.units.get(point.width()..).ok_or(Fault::InvalidState)?;
             let Some(mut node) = node else {
-                let (primary, trail) = implicit(point).ok_or(Fault::Overflow)?;
+                if tables.local == Some(Tailoring::KOREAN)
+                    && let Some(expansion) = Pending::hanja(point)
+                {
+                    self.pending = expansion;
+                    continue;
+                }
+                let tailored = if level == Level::Primary {
+                    ideograph(tables.local, point)
+                } else {
+                    None
+                };
+                let (primary, trail) = tailored
+                    .or_else(|| Wide::implicit(point.value()))
+                    .ok_or(Fault::Overflow)?
+                    .split();
                 if level == Level::Primary {
                     self.pending = Pending::Trail(trail);
                 }
                 self.shifted = false;
-                let value = level.weight(settings.case_first, primary, 0x20, 2, 0);
-                return Ok(Some(Weight(value, None)));
+                let value = level.weight(
+                    settings.case_first,
+                    primary,
+                    ANCHORS.secondary,
+                    ANCHORS.tertiary,
+                    0,
+                );
+                return Ok(Some(Weight::new(value, reorder)));
             };
+            if node.repeats {
+                // A repeated-prefix mapping tests the preceding character,
+                // even if it matched the same rule. No other contraction
+                // contains these starters, as checked by the builder.
+                self.previous = Some(node.id);
+                if previous == self.previous {
+                    step()?;
+                    node = Node::get(node.id, point).ok_or(Fault::InvalidState)?;
+                }
+            }
             while let Some((next, end)) = node.extend(self.units, 0, step)? {
                 node = next;
                 self.units = self.units.get(end..).ok_or(Fault::InvalidState)?;
@@ -100,7 +212,7 @@ impl<'a> Weights<'a> {
             let elements = ELEMENTS
                 .get(usize::from(node.id)..usize::from(node.end))
                 .ok_or(Fault::InvalidState)?;
-            self.pending = Pending::Elements(elements);
+            self.pending = Pending::Elements(elements, 0);
         }
     }
 
@@ -132,19 +244,75 @@ impl<'a> Weights<'a> {
             // Numeric runs sort immediately before decimal digit primaries.
             // Unique prefix, then significant length and digits. No integer
             // conversion, run-length cap, or leading-zero tie breaker.
-            return Ok(Weight(NUMERIC, Some(length)));
+            return Ok(Weight(0, ANCHORS.numeric, Some(length)));
         }
-        Ok(Weight(level.weight(case, NUMERIC, 0x20, 2, 0), None))
+        let value = level.weight(
+            case,
+            ANCHORS.numeric,
+            ANCHORS.secondary,
+            ANCHORS.tertiary,
+            0,
+        );
+        Ok(Weight::new(value, None))
     }
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
-struct Weight(u16, Option<usize>);
+struct Weight(u8, u16, Option<usize>);
+
+impl Weight {
+    fn new(value: u16, reorder: Option<Tailoring>) -> Self {
+        // Only complete primary weights change script group. Preserve the
+        // special groups and the relative order inside each selected range.
+        let (before, first, second) = match reorder {
+            Some(Tailoring::JAPANESE) => (ANCHORS.greek, ANCHORS.kana..ANCHORS.bopomofo, HAN),
+            Some(Tailoring::SINHALA | Tailoring::DICTIONARY) => (
+                ANCHORS.latin,
+                ANCHORS.sinhala..ANCHORS.meetei,
+                ANCHORS.devanagari..ANCHORS.sinhala,
+            ),
+            Some(Tailoring::ARABIC | Tailoring::COMPAT) => {
+                (ANCHORS.latin, ANCHORS.arabic..ANCHORS.syriac, 0..0)
+            }
+            Some(Tailoring::KOREAN) => (ANCHORS.latin, ANCHORS.hangul..ANCHORS.kana, HAN),
+            Some(Tailoring::PINYIN) => (ANCHORS.latin, HAN, 0..0),
+            Some(Tailoring::STROKE | Tailoring::ZHUYIN) => {
+                (ANCHORS.latin, HAN, ANCHORS.bopomofo..ANCHORS.yi)
+            }
+            _ => return Self(0, value, None),
+        };
+        let group = if value < before {
+            0
+        } else if first.contains(&value) {
+            1
+        } else if second.contains(&value) {
+            2
+        } else {
+            3
+        };
+        Self(group, value, None)
+    }
+}
 
 enum Pending<'a> {
-    Elements(&'static [[u8; 6]]),
+    Elements(&'static [[u8; 6]], u8),
     Trail(u16),
     Digits(&'a [u16]),
+}
+
+impl Pending<'_> {
+    /// Share one Hangul expansion for each reading. Its Hanja follow
+    /// the reading in CLDR order at the final secondary weight only.
+    fn hanja(point: CodePoint) -> Option<Self> {
+        let point = u16::try_from(point.value()).ok()?;
+        let index = HANJA
+            .binary_search_by_key(&point, |&[a, b, ..]| u16::from_le_bytes([a, b]))
+            .ok()?;
+        let &[_, _, a, b, len, after] = HANJA.get(index)?;
+        let start = usize::from(u16::from_le_bytes([a, b]));
+        let elements = ELEMENTS.get(start..)?.get(..usize::from(len))?;
+        Some(Self::Elements(elements, after))
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -190,19 +358,10 @@ struct Node {
     end: u16,
     digit: u8,
     extends: bool,
+    repeats: bool,
 }
 
 impl Node {
-    fn first(point: CodePoint, usage: Usage) -> Option<Self> {
-        let root = match usage {
-            Usage::Sort => return Self::get(ROOT, point),
-            Usage::Search => SEARCH,
-            Usage::SortBy(Collation::Emoji) | Usage::Locale(Collation::Emoji) => EMOJI,
-            Usage::SortBy(Collation::Eor) | Usage::Locale(Collation::Eor) => EOR,
-        };
-        Self::get(root, point).or_else(|| Self::get(ROOT, point))
-    }
-
     /// An incomplete prefix consumes nothing until a mapped descendant
     /// matches. This keeps the last complete match on a truncated sequence.
     fn extend<E>(
@@ -239,12 +398,13 @@ impl Node {
             id: u16::from_le_bytes([a, b]),
             end: u16::from_le_bytes([c, d]),
             digit,
-            extends: children != 0,
+            extends: children == 1,
+            repeats: children == 2,
         })
     }
 
     fn digit(point: CodePoint) -> Option<u8> {
-        let digit = Self::get(ROOT, point)?.digit;
+        let digit = Self::get(Tailoring::ROOT.root(), point)?.digit;
         (digit < 10).then_some(digit)
     }
 }
@@ -273,8 +433,9 @@ pub fn compare<E>(
     let (a, b) = scratch.split_at_mut_checked(used).ok_or(Fault::Capacity)?;
     let used = Form::Nfd.write(right, b, &mut step).map_err(fault)?;
     let b = b.get_mut(..used).ok_or(Fault::Capacity)?;
-    contract(a, settings.usage, &mut step)?;
-    contract(b, settings.usage, &mut step)?;
+    let tables = Tables::new(settings.order);
+    contract(a, tables, &mut step)?;
+    contract(b, tables, &mut step)?;
     let levels: &[Level] = match settings.sensitivity {
         Sensitivity::Base => &[Level::Primary],
         Sensitivity::Accent => &[Level::Primary, Level::Secondary],
@@ -285,8 +446,8 @@ pub fn compare<E>(
         let mut a = Weights::new(a);
         let mut b = Weights::new(b);
         loop {
-            let x = a.next(settings, level, &mut step)?;
-            let y = b.next(settings, level, &mut step)?;
+            let x = a.next(settings, tables, level, &mut step)?;
+            let y = b.next(settings, tables, level, &mut step)?;
             match x.cmp(&y) {
                 Ordering::Equal if x.is_none() => break,
                 Ordering::Equal => {}
@@ -302,7 +463,7 @@ pub fn compare<E>(
 /// only need to look for contiguous matches.
 fn contract<E>(
     mut units: &mut [u16],
-    usage: Usage,
+    tables: Tables,
     step: &mut impl FnMut() -> Result<(), Fault<E>>,
 ) -> Result<(), Fault<E>> {
     while let Some(first) = CodePoint::at(units, 0) {
@@ -310,7 +471,7 @@ fn contract<E>(
         let mut end = first.width();
         let mut cursor = end;
         let mut blocked = 0;
-        let mut node = Node::first(first, usage);
+        let mut node = tables.first(first);
         while let Some(parent) = node.filter(|node| node.extends) {
             let Some(point) = CodePoint::at(units, cursor) else {
                 break;
@@ -319,6 +480,8 @@ fn contract<E>(
             let class = combining_class(point.value());
             if (cursor == end || class > blocked)
                 && let Some((child, after)) = parent.extend(units, cursor, step)?
+                // Incomplete context prefixes must match contiguously.
+                && (cursor == end || after.checked_sub(cursor) == Some(point.width()))
             {
                 let width = after.checked_sub(cursor).ok_or(Fault::InvalidState)?;
                 if cursor > end {
@@ -342,32 +505,32 @@ fn contract<E>(
     Ok(())
 }
 
-/// UTS #10 table 16. Ranges contain only assigned Unicode 18 siniform
-/// characters and unified Han. Other points include lone surrogate units.
-fn implicit(point: CodePoint) -> Option<(u16, u16)> {
-    let point = point.value();
-    let (lead, origin): (u16, u32) = match point {
-        0x17000..=0x187ff | 0x18d00..=0x18d20 => (0xfb00, 0x17000),
-        0x18800..=0x18aff | 0x18d80..=0x18df2 => (0xfb01, 0x18800),
-        0x1b170..=0x1b2fb => (0xfb02, 0x1b170),
-        0x18b00..=0x18cda | 0x18cff => (0xfb03, 0x18b00),
-        0x18e00..=0x19191 | 0x191a0..=0x191d2 => (0xfb04, 0x18e00),
-        0x3d000..=0x3fc3f => (0xfb05, 0x3d000),
-        0x4e00..=0x9fff => (0xfb40, 0),
-        0x3400..=0x4dbf
-        | 0x20000..=0x2a6df
-        | 0x2a700..=0x2b81e
-        | 0x2b820..=0x2cead
-        | 0x2ceb0..=0x2ebe0
-        | 0x2ebf0..=0x2ee5d
-        | 0x30000..=0x3134a
-        | 0x31350..=0x33479 => (0xfb80, 0),
-        _ => (0xfbc0, 0),
+fn ideograph(order: Option<Tailoring>, point: CodePoint) -> Option<Wide> {
+    let entries = match order? {
+        Tailoring::JAPANESE => return jis(point).map(Wide::jis),
+        Tailoring::PINYIN => PINYIN,
+        Tailoring::STROKE => STROKE,
+        Tailoring::ZHUYIN => ZHUYIN,
+        Tailoring::UNIHAN => UNIHAN,
+        _ => return None,
     };
-    let offset = point.checked_sub(origin)?;
-    let high = u16::try_from(offset >> 15).ok()?;
-    let low = u16::try_from(offset & 0x7fff).ok()?;
-    Some((lead.checked_add(high)?, 0x8000 | low))
+    let index = entries
+        .binary_search_by_key(&point.value(), |&[a, b, c, ..]| {
+            u32::from_le_bytes([a, b, c, 0])
+        })
+        .ok()?;
+    let &[.., a, b, c] = entries.get(index)?;
+    Wide::ideograph(u32::from_le_bytes([a, b, c, 0]))
+}
+
+/// Japanese standard inserts the JIS X 0208 list before untailored Han.
+fn jis(point: CodePoint) -> Option<u16> {
+    let point = u16::try_from(point.value()).ok()?;
+    let index = JIS
+        .binary_search_by_key(&point, |&[a, b, ..]| u16::from_le_bytes([a, b]))
+        .ok()?;
+    let &[.., a, b] = JIS.get(index)?;
+    Some(u16::from_le_bytes([a, b]))
 }
 
 fn fault<E>(error: normalize::Error<Fault<E>>) -> Fault<E> {

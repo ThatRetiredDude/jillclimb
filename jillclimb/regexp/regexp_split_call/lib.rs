@@ -467,14 +467,12 @@ fn number<E>(n: usize) -> Result<Value, Fault<E>> {
 }
 
 fn integer<E>(value: Value) -> Result<usize, Fault<E>> {
-    let Value::Number(n) = value else {
-        return Err(Fault::InvalidState);
-    };
-    let len = Length::from_number(n);
-    if !value.same_value(Value::Number(len.number())) {
-        return Err(Fault::InvalidState);
+    if let Value::Number(n) = value
+        && let Some(length) = Length::from_exact(n)
+    {
+        return Ok(length.get());
     }
-    Ok(len.get())
+    Err(Fault::InvalidState)
 }
 
 fn fill<H>(

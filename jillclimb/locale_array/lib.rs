@@ -30,10 +30,18 @@ pub enum Service {
 impl Service {
     /// Select by the function's intrinsic identity, regardless of receiver.
     pub const fn resolve(builtin: Builtin) -> Option<Self> {
+        if matches!(
+            builtin,
+            Builtin::Collator(CollatorMethod::SupportedLocalesOf)
+        ) {
+            return Some(Self::Supported(Available::Collator));
+        }
         if matches!(builtin, Builtin::Intl(IntlMethod::GetCanonicalLocales)) {
             return Some(Self::Canonical);
         }
-        let available = if matches!(
+        let available = if matches!(builtin, Builtin::Intl(IntlMethod::SupportedLocalesOf)) {
+            Available::Segmenter
+        } else if matches!(
             builtin,
             Builtin::NumberFormat(NumberFormatMethod::SupportedLocalesOf)
                 | Builtin::ListFormat(ListFormatMethod::SupportedLocalesOf)
@@ -53,11 +61,9 @@ impl Service {
             Available::Display
         } else if matches!(
             builtin,
-            Builtin::Intl(IntlMethod::SupportedLocalesOf)
-                | Builtin::DateTimeFormat(DateTimeFormatMethod::SupportedLocalesOf)
-                | Builtin::Collator(CollatorMethod::SupportedLocalesOf)
+            Builtin::DateTimeFormat(DateTimeFormatMethod::SupportedLocalesOf)
         ) {
-            Available::English
+            Available::DateTime
         } else {
             return None;
         };

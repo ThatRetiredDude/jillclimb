@@ -11,9 +11,9 @@ use value::StringId;
 
 const DEPTH: usize = 10;
 
-/// For each bit, retain the newest older string whose hash first differs
-/// at that bit, starting with the low bit. The final link is the previous
-/// string in the same bucket. A link encodes a slot index plus one.
+/// For each bucket bit, retain the newest older string whose bucket first
+/// differs at that bit, starting with the low bit. The final link is the
+/// previous string in the same bucket. A link encodes a slot index plus one.
 #[derive(Clone, Copy)]
 pub struct Index {
     hash: u32,
@@ -25,6 +25,7 @@ impl Index {
     /// leading away from the path are inherited from the previous root
     /// of each subtree. Only an exact comparison establishes identity.
     pub fn search<'a, E, F>(
+        prefix: Option<(&Self, &[u16])>,
         text: &[u16],
         mut next: Option<StringId>,
         read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
@@ -33,8 +34,13 @@ impl Index {
     where
         F: From<Fault<E>>,
     {
-        // Deterministic FNV-style mixing over UTF-16. Wrapping is intentional.
-        let mut hash = 2_166_136_261u32;
+        // A prefix is an existing immutable string. Its unfinalized FNV
+        // state is the starting state for the suffix. Wrapping is intentional.
+        let (mut hash, head) = if let Some((prefix, units)) = prefix {
+            (prefix.hash, units)
+        } else {
+            (2_166_136_261u32, &[][..])
+        };
         for chunk in text.chunks(256) {
             work(chunk.len())?;
             for &unit in chunk {
@@ -49,10 +55,20 @@ impl Index {
         while let Some(id) = next {
             work(1)?;
             let (older, candidate) = read(id).ok_or(Fault::InvalidState)?;
-            if hash == older.hash && equal(text, candidate, &mut work)? {
+            if hash == older.hash
+                && let Some((start, tail)) = candidate.split_at_checked(head.len())
+                && tail.len() == text.len()
+                && equal(head, start, &mut work)?
+                && equal(text, tail, &mut work)?
+            {
                 return Ok(Placement::Existing(id));
             }
-            let bit = usize::try_from((hash ^ older.hash).trailing_zeros())
+            // The low ten FNV bits ignore the high six bits of every
+            // UTF-16 unit. XOR-fold all 32 bits to select the radix path.
+            let diff = hash ^ older.hash;
+            let folded = diff ^ (diff >> (2 * DEPTH));
+            let bits = folded ^ (folded >> DEPTH);
+            let bit = usize::try_from(bits.trailing_zeros())
                 .map_err(|_| Fault::Overflow)?
                 .min(DEPTH);
             let inherited = older.links.get(shared..bit).ok_or(Fault::InvalidState)?;

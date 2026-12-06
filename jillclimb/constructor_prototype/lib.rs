@@ -1,25 +1,21 @@
-//! Resumable ECMA-262 `GetPrototypeFromConstructor` in an isolated realm.
+//! Resumable ECMA-262 `GetPrototypeFromConstructor`.
 #![no_std]
 #![forbid(unsafe_code)]
 
 use core::pin::pin;
 
 use call::{BuiltinStep, CallStep, ErrorKind};
-use heap::{Heap, HeapHost, ObjectKind, ProxyKind};
+use heap::{Heap, HeapHost};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, Value};
+
+pub use function_realm::{RealmCheck, get as function_realm};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
     Ready(ObjectId),
     Invoke(CallStep<()>),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RealmCheck {
-    Always,
-    IfConstructor,
 }
 
 /// Read `target.prototype` once. The caller establishes constructability,
@@ -67,47 +63,8 @@ where
     if let Value::Object(id) = value {
         return Ok(Some(id));
     }
-    if valid_realm(host, budget, heap, target, RealmCheck::Always)? {
-        Ok(Some(heap.intrinsic(default)?))
-    } else {
-        Ok(None)
-    }
-}
-
-/// In an isolated heap only a revoked proxy can make `GetFunctionRealm`
-/// fail. A bound function inherits constructability from its target, and
-/// a proxy retains this distinction even after revocation.
-pub fn valid_realm<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    mut target: ObjectId,
-    mut check: RealmCheck,
-) -> Result<bool, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    loop {
-        budget.charge(host, Resource::Fuel, 1)?;
-        let kind = heap.kind(target)?;
-        let next = if let ObjectKind::BoundFunction { target, .. } = kind {
-            target
-        } else if let ObjectKind::Proxy { kind, slots } = kind {
-            if check == RealmCheck::IfConstructor && kind != ProxyKind::Constructor {
-                return Ok(true);
-            }
-            check = RealmCheck::Always;
-            let Some(slots) = slots else {
-                return Ok(false);
-            };
-            slots.target
-        } else {
-            return Ok(true);
-        };
-        // Neither binding nor proxy creation can refer to a later object.
-        if next.index() >= target.index() {
-            return Err(Fault::InvalidState);
-        }
-        target = next;
-    }
+    let Some(realm) = function_realm(host, budget, heap, target, RealmCheck::Always)? else {
+        return Ok(None);
+    };
+    Ok(Some(heap.intrinsic_in(realm, default)?))
 }

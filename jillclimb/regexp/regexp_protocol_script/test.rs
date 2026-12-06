@@ -75,6 +75,47 @@ fn search_effects() {
     );
 }
 
+/// Nested matchAll copies a changed index after subject conversion. The
+/// outer search resumes conversion only once, even when valueOf throws.
+#[test]
+fn nested_subject_conversion() {
+    check(
+        r#"
+        const re = /x/g;
+        const marker = {};
+        let log = "", fail = false;
+        const subject = {
+            toString() {
+                log += "T";
+                const inner = re[Symbol.matchAll]({ toString() {
+                    log += "N";
+                    re.lastIndex = 1;
+                    return "xx";
+                }});
+                if (inner.next().value.index !== 1 || !inner.next().done) throw 1;
+                return {};
+            },
+            valueOf() {
+                log += "V";
+                if (fail) throw marker;
+                re.lastIndex = -0;
+                return "xy";
+            }
+        };
+        Object.defineProperty(re, "exec", { get() {
+            log += "E";
+            return RegExp.prototype.exec;
+        }});
+        const found = re[Symbol.search](subject);
+        if (found !== 0 || !Object.is(re.lastIndex, -0)) throw 2;
+        fail = true;
+        let caught = false;
+        try { re[Symbol.search](subject); } catch (e) { caught = e === marker; }
+        caught && re.lastIndex === 1 && log === "TNVETNV"
+    "#,
+    );
+}
+
 /// Changing flags and exec from an empty result getter preserves the
 /// originally observed v advancement and takes the new exec on the next pass.
 #[test]
@@ -280,6 +321,28 @@ fn intercepted_search() {
     );
 }
 
+/// Interrupted replacement and a lazy iterator retain the original
+/// pattern even when the receiver is recompiled by the first callback.
+#[test]
+fn original_pattern_survives_recompilation() {
+    check(
+        r#"
+        const re = /(q)/ig;
+        Object.defineProperty(re, 'source', { get() { throw 1; } });
+        const it = 'Qq'.matchAll(re);
+        let failed = false;
+        try { re.compile('[', 'i'); } catch(e) { failed = e instanceof SyntaxError; }
+        if (!failed || 'xQ'.search(re) !== 1) throw 2;
+        const out = 'Qq'.replace(re, (match, capture, pos) => {
+            if (pos === 0) re.compile('z', 'y');
+            return pos + capture;
+        });
+        out === '0Q1q' && re.exec('z')[0] === 'z' &&
+            it.next().value[1] === 'Q' && it.next().value[1] === 'q' && it.next().done
+    "#,
+    );
+}
+
 /// Proxied species selection precedes flags. Iterator publication waits
 /// for a successful lastIndex assignment and never repeats the write.
 #[test]
@@ -376,6 +439,34 @@ fn last_split_attempt() {
         pieces.length === 1 && pieces[0] === "ab" && first &&
             tail.length === 1 && tail[0] === "xy" && RegExp.input === "ab"
         "#,
+    );
+}
+
+/// Rejected exec writes precede match history. A rejected iterator
+/// advance after non-global exec must preserve that successful match.
+#[test]
+fn readonly_iterator_advance() {
+    check(
+        r#"
+        function step(matcher, guest) {
+            const rx = /x/g;
+            rx.constructor = { [Symbol.species]: function() { return matcher; } };
+            const it = rx[Symbol.matchAll]("q");
+            if (guest) matcher.exec = function(text) {
+                return RegExp.prototype.exec.call(this, text);
+            };
+            Object.defineProperty(matcher, "lastIndex", { writable: false });
+            if (!/(old)/.test("old")) throw 1;
+            for (let i = 0; i < 2; ++i) {
+                let caught = false;
+                try { it.next(); } catch(e) { caught = e instanceof TypeError; }
+                if (!caught || matcher.lastIndex !== 0) throw 2;
+            }
+            return RegExp.$1;
+        }
+        step(/(?=(q))/g, false) === "old" && step(/(?=(q))/g, true) === "old" &&
+            step(/(?=(q))/, false) === "q" && step(/(?=(q))/, true) === "q"
+    "#,
     );
 }
 

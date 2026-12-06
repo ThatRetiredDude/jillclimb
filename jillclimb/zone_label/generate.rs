@@ -1,4 +1,4 @@
-//! Build the English label and metazone period tables from CLDR.
+//! Build translated time-zone names and one shared metazone history.
 
 #![forbid(unsafe_code)]
 
@@ -68,32 +68,33 @@ impl Period {
 fn main() {
     let mut paths = env::args_os().skip(1);
     let mut read = || without_comments(&fs::read_to_string(paths.next().unwrap()).unwrap());
-    let english = read();
     let root = read();
     let meta = read();
-    assert!(paths.next().is_none());
-    let en = select(&english, "timeZoneNames").next().unwrap();
+    let mut locales = BTreeMap::new();
+    for path in paths {
+        let key = std::path::Path::new(&path)
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let text = without_comments(&fs::read_to_string(&path).unwrap());
+        assert!(locales.insert(key.to_owned(), text).is_none());
+    }
     let root = select(&root, "timeZoneNames").next().unwrap();
-    let territories = select(&english, "territories").next().unwrap();
-    let mut cities = locations(en, root, territories, &meta);
-
-    let mut maximum = cities.values().map(|name| width(name)).max().unwrap();
+    let mut ids = Vec::new();
     let mut forms = BTreeMap::new();
-    let inherited = standards(en, root);
-    println!("Tables {{ forms: &[");
-    for xml in select(en.body(), "metazone") {
+    // Periods index the metazone, independently of the selected language.
+    for xml in select(&locales["en"], "metazone") {
         let id = xml.attr("type").unwrap();
-        let index = u8::try_from(forms.len()).unwrap();
+        let index = u8::try_from(ids.len()).unwrap();
         assert!(forms.insert(id, index).is_none());
-        let alias = inherited.get(id).map(String::as_str);
-        let long = Names::read(select(xml.body(), "long").next().unwrap(), alias);
-        let short = select(xml.body(), "short")
-            .next()
-            .map(|s| Names::read(s, None));
-        maximum = maximum
-            .max(long.width())
-            .max(short.as_ref().map_or(0, Names::width));
-        println!("Forms {{ long: {long:?}, short: {short:?} }},");
+        ids.push(id);
+    }
+    println!("Tables {{");
+    let mut maximum = 0;
+    for (key, xml) in &locales {
+        println!("{key}:");
+        maximum = maximum.max(translations(xml, root, &meta, &ids));
     }
 
     let mut histories = BTreeMap::new();
@@ -107,15 +108,14 @@ fn main() {
         assert!(histories.insert(zone.token(), periods).is_none(), "{id}");
     }
 
-    println!("], width: {maximum}, zones: &[");
+    println!("width: {maximum}, zones: &[");
     for token in 0..=u16::MAX {
         let Some(zone) = Zone::from_token(Zone::VERSION, token) else {
             break;
         };
-        let location = cities.remove(&token);
         let periods = histories.remove(&token).unwrap_or_default();
-        assert!(zone == zone.primary() || location.is_none() && periods.is_empty());
-        println!("Entry {{ location: {location:?}, periods: &[");
+        assert!(zone == zone.primary() || periods.is_empty());
+        println!("&[");
         for Period {
             start,
             end,
@@ -129,15 +129,56 @@ fn main() {
                 "Period {{ start: {start}, end: {end}, form: {form}, offsets: {offsets:?} }},"
             );
         }
-        println!("] }},");
+        println!("],");
     }
-    assert!(cities.is_empty() && histories.is_empty());
+    assert!(histories.is_empty());
     println!("] }}");
 }
 
+fn translations(xml: &str, root: Element<'_>, meta: &str, ids: &[&str]) -> usize {
+    let zones = select(xml, "timeZoneNames").next().unwrap();
+    let territories = select(xml, "territories").next().unwrap();
+    let mut cities = locations(zones, root, territories, meta);
+    let mut maximum = cities.values().map(|name| width(name)).max().unwrap();
+    println!("Translations {{ locations: &[");
+    for token in 0..=u16::MAX {
+        let Some(zone) = Zone::from_token(Zone::VERSION, token) else {
+            break;
+        };
+        let location = cities.remove(&token);
+        assert!(zone == zone.primary() || location.is_none());
+        println!("{location:?},");
+    }
+    assert!(cities.is_empty());
+    let inherited = standards(zones, root);
+    let mut labels = BTreeMap::new();
+    for zone in select(zones.body(), "metazone") {
+        assert!(labels.insert(zone.attr("type").unwrap(), zone).is_none());
+    }
+    println!("], forms: &[");
+    for &id in ids {
+        let Some(xml) = labels.remove(id) else {
+            println!("None,");
+            continue;
+        };
+        let alias = inherited.get(id).map(String::as_str);
+        let long = Names::read(select(xml.body(), "long").next().unwrap(), alias);
+        let short = select(xml.body(), "short")
+            .next()
+            .map(|s| Names::read(s, None));
+        maximum = maximum
+            .max(long.width())
+            .max(short.as_ref().map_or(0, Names::width));
+        println!("Some(Forms {{ long: {long:?}, short: {short:?} }}),");
+    }
+    assert!(labels.is_empty());
+    println!("] }},");
+    maximum
+}
+
 // The root data supplies the standard form through a metazone alias
-// where English defines only the daylight and generic forms.
-fn standards<'a>(en: Element<'_>, root: Element<'a>) -> BTreeMap<&'a str, String> {
+// where the locale defines only the daylight and generic forms.
+fn standards<'a>(local: Element<'_>, root: Element<'a>) -> BTreeMap<&'a str, String> {
     let mut inherited = BTreeMap::new();
     for xml in select(root.body(), "metazone") {
         let alias = select(xml.body(), "alias").next().unwrap();
@@ -149,7 +190,7 @@ fn standards<'a>(en: Element<'_>, root: Element<'a>) -> BTreeMap<&'a str, String
             .unwrap()
             .strip_suffix("']/long")
             .unwrap();
-        let target = select(en.body(), "metazone")
+        let target = select(local.body(), "metazone")
             .find(|e| e.attr("type") == Some(id))
             .unwrap();
         let long = select(target.body(), "long").next().unwrap();
@@ -164,15 +205,15 @@ fn standards<'a>(en: Element<'_>, root: Element<'a>) -> BTreeMap<&'a str, String
 }
 
 fn locations(
-    en: Element<'_>,
+    local: Element<'_>,
     root: Element<'_>,
     territories: Element<'_>,
     meta: &str,
 ) -> BTreeMap<u16, String> {
-    let format = en.field("regionFormat", "type", None).unwrap();
+    let format = local.field("regionFormat", "type", None).unwrap();
     assert!(format.contains("{0}"));
     let mut cities = BTreeMap::new();
-    for names in [root, en] {
+    for names in [root, local] {
         for xml in select(names.body(), "zone") {
             if let Some(city) = xml.field("exemplarCity", "alt", None)
                 && let Some(zone) = named(xml.attr("type").unwrap())

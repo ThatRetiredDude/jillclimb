@@ -20,7 +20,8 @@ const NONE: Arguments<'static> = Arguments::Values(&[]);
 #[derive(Default)]
 struct TestHost {
     inject: Cell<Option<(Request, Failure)>>,
-    cancelled: Cell<bool>,
+    cancelled: Rc<Cell<bool>>,
+    cancel_on_drop: Rc<Cell<bool>>,
     requests: Cell<usize>,
     live: Rc<Cell<usize>>,
 }
@@ -46,6 +47,8 @@ impl TestHost {
         let buffer = Buffer {
             data: vec![initial; len],
             live: Rc::clone(&self.live),
+            cancelled: Rc::clone(&self.cancelled),
+            cancel_on_drop: Rc::clone(&self.cancel_on_drop),
         };
         if matches!(failure, Some(Failure::Pending)) {
             std::future::pending::<()>().await;
@@ -92,6 +95,8 @@ enum Failure {
 struct Buffer<T> {
     data: Vec<T>,
     live: Rc<Cell<usize>>,
+    cancelled: Rc<Cell<bool>>,
+    cancel_on_drop: Rc<Cell<bool>>,
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
@@ -109,6 +114,9 @@ impl<T> AsMut<[T]> for Buffer<T> {
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
         self.live.set(self.live.get() - 1);
+        if self.cancel_on_drop.replace(false) {
+            self.cancelled.set(true);
+        }
     }
 }
 
@@ -668,4 +676,141 @@ fn growth_boundaries() {
             clean(&host, &budget);
         }
     }
+}
+
+/// A transfer at the depth limit preserves borrowed arguments, including
+/// after an overlapping move, without allocating another frame.
+#[test]
+fn replace_live_frame() {
+    let host = TestHost::default();
+    let mut policy = Policy::default();
+    policy.set(Resource::Frames, Limit::Finite(2));
+    let mut budget = Budget::new(&policy);
+    let mut stack = Stack::new(&mut budget);
+    assert!(matches!(
+        ready(stack.replace(&host, 0, 0, NONE)),
+        Err(Fault::InvalidState)
+    ));
+    ready(stack.push(&host, 1, 2, NONE)).unwrap();
+    let parent = [Value::Boolean(true), Value::Null];
+    stack.top().unwrap().registers.copy_from_slice(&parent);
+    ready(stack.push(&host, 2, 6, Arguments::Registers { first: 0, count: 2 })).unwrap();
+    let requests = host.requests.get();
+    ready(stack.replace(&host, 3, 5, Arguments::Forward { skip: 1 })).unwrap();
+    let top = stack.top().unwrap();
+    assert_eq!(top.arguments, [Value::Null]);
+    let inputs = [
+        Value::Boolean(false),
+        Value::Number(7.0),
+        Value::Number(8.0),
+    ];
+    top.registers[..3].copy_from_slice(&inputs);
+    ready(stack.replace(&host, 4, 3, Arguments::Registers { first: 0, count: 3 })).unwrap();
+    let top = stack.top().unwrap();
+    assert_eq!(top.arguments, inputs);
+    assert_eq!(top.registers, [Value::Undefined; 3]);
+    assert_eq!(top.budget.used(Resource::Frames), 2);
+    assert_eq!(host.requests.get(), requests);
+    assert_eq!(stack.pop().unwrap(), 4);
+    assert_eq!(stack.top().unwrap().registers, parent);
+    ready(stack.replace(&host, 5, 0, Arguments::Values(&inputs))).unwrap();
+    assert_eq!(stack.top().unwrap().arguments, inputs);
+    assert_eq!(stack.pop().unwrap(), 5);
+    drop(stack);
+    clean(&host, &budget);
+}
+
+/// Refused, invalid and cancelled growth must preserve the original
+/// activation. A dropped request can be retried without reclaiming fuel.
+#[test]
+fn replace_growth_failure() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut stack = Stack::new(&mut budget);
+        ready(stack.push(&host, 1, 1, NONE)).unwrap();
+        stack.top().unwrap().registers[0] = Value::Null;
+        assert!(matches!(
+            ready(stack.replace(&host, 2, 1, Arguments::Registers { first: 1, count: 1 })),
+            Err(Fault::InvalidState)
+        ));
+        let args = Arguments::Registers { first: 0, count: 1 };
+        for failure in [
+            Failure::Short,
+            Failure::Long,
+            Failure::Refuse,
+            Failure::Pending,
+        ] {
+            let fuel = stack.budget().used(Resource::Fuel);
+            host.inject.set(Some((Request::Registers, failure)));
+            {
+                let mut replace = pin!(stack.replace(&host, 2, 3, args));
+                let result = replace
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()));
+                match failure {
+                    Failure::Short | Failure::Long => {
+                        assert!(matches!(result, Poll::Ready(Err(Fault::Capacity))))
+                    }
+                    Failure::Refuse => assert!(matches!(result, Poll::Ready(Err(Fault::Host(_))))),
+                    Failure::Pending => assert!(result.is_pending()),
+                }
+            }
+            assert_eq!(host.live.get(), 1);
+            let top = stack.top().unwrap();
+            assert_eq!(*top.context, 1);
+            assert_eq!(top.registers, [Value::Null]);
+            assert_eq!(top.budget.used(Resource::Frames), 1);
+            assert_eq!(top.budget.used(Resource::MemoryBytes), size_of::<Value>());
+            assert_eq!(top.budget.used(Resource::HostOperations), 0);
+            assert!(top.budget.used(Resource::Fuel) > fuel);
+        }
+        host.inject.set(None);
+        ready(stack.replace(&host, 2, 3, args)).unwrap();
+        host.cancelled.set(true);
+        assert!(matches!(
+            ready(stack.replace(&host, 3, 0, NONE)),
+            Err(Fault::Cancelled)
+        ));
+        assert_eq!(stack.top().unwrap().arguments, [Value::Null]);
+        assert_eq!(stack.pop().unwrap(), 2);
+        drop(stack);
+        clean(&host, &budget);
+    }
+}
+
+/// Retirement can itself cancel the run. The new window remains charged
+/// until cleanup, and resetting the host cannot clear the terminal fault.
+#[test]
+fn cancellation_on_stack_replacement() {
+    let mut missed = Vec::new();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for action in 0..4 {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut stack = Stack::new(&mut budget);
+            ready(stack.push(&host, 1, 1, NONE)).unwrap();
+            if action == 3 {
+                ready(stack.push(&host, 2, 0, NONE)).unwrap();
+            }
+            host.cancel_on_drop.set(true);
+            let result = match action {
+                0 => ready(stack.push(&host, 2, 16, NONE)),
+                1 => ready(stack.replace(&host, 3, 16, NONE)),
+                2 => ready(stack.grow(&host, 16)),
+                _ => ready(stack.prepare(&host, 16)),
+            };
+            assert!(host.cancelled.replace(false));
+            let stopped = stack.budget().check(&host);
+            if !matches!(
+                (result, stopped),
+                (Err(Fault::Cancelled), Err(Fault::Cancelled))
+            ) {
+                missed.push(action);
+            }
+            drop(stack);
+            clean(&host, &budget);
+        }
+    }
+    assert!(missed.is_empty(), "missed {missed:?}");
 }

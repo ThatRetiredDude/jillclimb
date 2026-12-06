@@ -13,6 +13,7 @@ use date_operand::{Operand, Selection};
 use date_parts::Request;
 use date_style::Options;
 use heap::{Heap, HeapHost, ObjectKind};
+use intl_legacy::{Access, Formatter, Request as Legacy};
 use intrinsic::{DateTimeFormatMethod, Intrinsic};
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
@@ -28,6 +29,7 @@ pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
+    Legacy(intl_legacy::Resume),
     Prototype(ObjectId),
     Options(Target, date_locale::Resume),
     Number(Display, primitive::Resume),
@@ -173,8 +175,8 @@ enum Output {
     Parts,
 }
 
-/// Read the new target's prototype before locales or options. Ordinary
-/// calls use the intrinsic constructor without optional legacy chaining.
+/// Read the new target's prototype before locales or options. Check
+/// for optional constructor chaining only after initialization.
 pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
@@ -208,12 +210,12 @@ where
         return Ok(TYPE);
     }
     if method == DateTimeFormatMethod::SupportedLocalesOf {
-        let step = pin!(locale_list::supported(
+        let step = pin!(locale_list::array(
             host,
             budget,
             heap,
             call.arg(0),
-            call.arg(1)
+            locale_list::Locales::Supported(locale_list::Available::DateTime, call.arg(1))
         ))
         .await?;
         return Ok(CallStep::Complete(step));
@@ -221,23 +223,22 @@ where
     let Value::Object(id) = call.receiver else {
         return Ok(TYPE);
     };
-    let ObjectKind::DateTimeFormat {
-        locale, options, ..
-    } = heap.kind(id)?
-    else {
-        return Ok(TYPE);
-    };
     let (endpoint, output) = match method {
-        DateTimeFormatMethod::Format => {
-            let id = pin!(format_object::bound(host, budget, heap, id)).await?;
-            return Ok(returned(Value::Object(id)));
-        }
-        DateTimeFormatMethod::ResolvedOptions => {
-            let data = pin!(date_format_builtin::resolved_options(
-                host, budget, heap, locale, options
-            ))
-            .await?;
-            return Ok(returned(data));
+        DateTimeFormatMethod::Format | DateTimeFormatMethod::ResolvedOptions => {
+            let access = if method == DateTimeFormatMethod::Format {
+                Access::Format
+            } else {
+                Access::ResolvedOptions
+            };
+            let step = intl_legacy::begin(
+                host,
+                budget,
+                heap,
+                Formatter::DateTime,
+                call,
+                Legacy::Unwrap(access),
+            )?;
+            return pin!(legacy(host, budget, heap, step)).await;
         }
         DateTimeFormatMethod::FormatToParts => (Endpoint::Single, Output::Parts),
         DateTimeFormatMethod::FormatRange => (Endpoint::Start, Output::Text),
@@ -245,6 +246,9 @@ where
         DateTimeFormatMethod::Constructor | DateTimeFormatMethod::SupportedLocalesOf => {
             return Err(Fault::InvalidState);
         }
+    };
+    let ObjectKind::DateTimeFormat { options, .. } = heap.kind(id)? else {
+        return Ok(TYPE);
     };
     pin!(
         Display {
@@ -322,7 +326,7 @@ where
         mode
     ))
     .await?;
-    pin!(resolved(host, budget, heap, Target::Locale(id), step)).await
+    pin!(resolved(host, budget, heap, Target::Locale(id), call, step)).await
 }
 
 pub async fn resume<H>(
@@ -342,6 +346,10 @@ where
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
     match resume.0 {
+        Next::Legacy(next) => {
+            let step = intl_legacy::resume(host, budget, heap, next, value)?;
+            pin!(legacy(host, budget, heap, step)).await
+        }
         Next::Prototype(target) => {
             let Some(id) = constructor_prototype::finish(
                 host,
@@ -358,13 +366,50 @@ where
         }
         Next::Options(target, next) => {
             let step = pin!(date_locale::resume(host, budget, heap, next, Ok(value))).await?;
-            pin!(resolved(host, budget, heap, target, step)).await
+            pin!(resolved(host, budget, heap, target, call, step)).await
         }
         Next::Number(display, next) => {
             let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
             pin!(display.advance(host, budget, heap, call, Input::Number(step))).await
         }
     }
+}
+
+async fn legacy<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    step: intl_legacy::Step,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let (access, id) = match step {
+        intl_legacy::Step::Invoke(call) => {
+            return Ok(call.map_resume(|next| Resume(Next::Legacy(next))));
+        }
+        intl_legacy::Step::Define(fallback) => {
+            let call = pin!(fallback.define(host, budget, heap)).await?;
+            return Ok(call.map_resume(|next| Resume(Next::Legacy(next))));
+        }
+        intl_legacy::Step::Receiver(access, id) => (access, id),
+    };
+    let ObjectKind::DateTimeFormat {
+        locale, options, ..
+    } = heap.kind(id)?
+    else {
+        return Ok(TYPE);
+    };
+    let value = match access {
+        Access::Format => Value::Object(pin!(format_object::bound(host, budget, heap, id)).await?),
+        Access::ResolvedOptions => {
+            pin!(date_format_builtin::resolved_options(
+                host, budget, heap, locale, options
+            ))
+            .await?
+        }
+    };
+    Ok(returned(value))
 }
 
 async fn options<H>(
@@ -391,6 +436,7 @@ where
         budget,
         heap,
         Target::Construct(prototype),
+        call,
         step
     ))
     .await
@@ -401,6 +447,7 @@ async fn resolved<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     target: Target,
+    call: Call<'_>,
     step: date_locale::Step,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -418,7 +465,15 @@ where
                 host, budget, heap, prototype, resolved
             ))
             .await?;
-            Ok(returned(Value::Object(id)))
+            let step = intl_legacy::begin(
+                host,
+                budget,
+                heap,
+                Formatter::DateTime,
+                call,
+                Legacy::Chain(id),
+            )?;
+            pin!(legacy(host, budget, heap, step)).await
         }
         Target::Locale(id) => {
             let ObjectKind::Temporal(data) = heap.kind(id)? else {

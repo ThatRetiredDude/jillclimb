@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/binary",
         "//jillclimb/bytecode",
+        "//jillclimb/coerce/immediate",
         "//jillclimb/math",
         "//jillclimb/policy",
         "//jillclimb/value",

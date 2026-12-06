@@ -10,16 +10,28 @@ host_binary(
     ],
 )
 
+filegroup(
+    name = "locales",
+    srcs = [
+        "@cldr//:common/main/ar.xml",
+        "@cldr//:common/main/de.xml",
+        "@cldr//:common/main/en.xml",
+        "@cldr//:common/main/fr.xml",
+        "@cldr//:common/main/ja.xml",
+        "@cldr//:common/main/zh.xml",
+    ],
+)
+
 genrule(
     name = "tables",
     srcs = [
-        "@cldr//:common/main/en.xml",
+        ":locales",
         "@cldr//:common/main/root.xml",
         "@cldr//:common/supplemental/metaZones.xml",
     ],
     outs = ["tables.in"],
-    cmd = "$(location :generate) $(location @cldr//:common/main/en.xml) " +
-          "$(location @cldr//:common/main/root.xml) $(location @cldr//:common/supplemental/metaZones.xml) > $@",
+    cmd = "$(location :generate) $(location @cldr//:common/main/root.xml) " +
+          "$(location @cldr//:common/supplemental/metaZones.xml) $(locations :locales) > $@",
     tools = [":generate"],
 )
 

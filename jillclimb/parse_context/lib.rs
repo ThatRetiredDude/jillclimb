@@ -216,7 +216,7 @@ where
         {
             return Err(Error::InvalidState);
         }
-        let mut first = self.node(class.first_child)?;
+        let mut first = self.node(class.definition_head(self.nodes))?;
         if first.kind == Kind::BindingIdentifier {
             first = self.node(first.next)?;
         }

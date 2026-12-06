@@ -138,3 +138,75 @@ fn seeded_property_history() {
         }
     }
 }
+
+/// Arbitrary append, rollback and branch order preserves every published
+/// UTF-16 spelling and canonical identity after repeated restores.
+#[test]
+fn mixed_string_history() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut heap = Heap::new();
+            let mut budget = Budget::new(&policy);
+            ready(heap.reserve(&Local, &mut budget, 1, 2)).unwrap();
+            let start = vec![0x61, 0xd800];
+            let first = heap.intern(&Local, &mut budget, &start).unwrap();
+            let mut values = vec![(start, first)];
+            let mut seed = 0x6fb1_722du32;
+            let mut shared = 0;
+            for i in 0u32..512 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let parent = if i.is_multiple_of(7) {
+                    (seed as usize) % values.len()
+                } else {
+                    values.len() - 1
+                };
+                let (mut text, id) = values[parent].clone();
+                let start = text.len();
+                if !i.is_multiple_of(5) {
+                    text.push([0xdc00, 65, 0, 0xd802][(seed & 3) as usize]);
+                }
+                ready(heap.reserve(&Local, &mut budget, 3, text.len())).unwrap();
+                if i.is_multiple_of(2) {
+                    heap.create_symbol(&Local, &mut budget, Some(id)).unwrap();
+                }
+                let prefix = heap.strings().unwrap().can_extend(id).then_some(id);
+                let units = if prefix.is_some() {
+                    shared += 1;
+                    &text[start..]
+                } else {
+                    text.as_slice()
+                };
+                let slots = heap.slot_count().unwrap();
+                let mut batch = heap.batch();
+                let actual = batch
+                    .write_string(&Local, &mut budget, prefix, units.len(), |_, to, _| {
+                        to.copy_from_slice(units);
+                        Ok(units.len())
+                    })
+                    .unwrap();
+                assert_eq!(batch.string(actual).unwrap(), text);
+                if let Some((_, expected)) = values.iter().find(|(t, _)| *t == text) {
+                    assert_eq!(actual, *expected);
+                    assert_eq!(batch.slot_count().unwrap(), slots);
+                }
+                if i.is_multiple_of(11) {
+                    drop(batch);
+                    assert_eq!(heap.slot_count().unwrap(), slots);
+                } else {
+                    batch.commit();
+                    values.push((text, actual));
+                }
+                if (i + 1).is_multiple_of(128) {
+                    (heap, budget) = round_trip(&heap, &budget, &policy, encoding);
+                    for (units, id) in &values {
+                        assert_eq!(heap.string(*id).unwrap(), units);
+                        assert_eq!(heap.find(&Local, &mut budget, units).unwrap(), Some(*id));
+                    }
+                }
+            }
+            assert!(shared > 256);
+        }
+    }
+}

@@ -109,6 +109,33 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         node.token.text(self.source).ok_or(Fault::InvalidState)
     }
 
+    pub fn definition_head(&self, node: Node) -> Result<Id, Fault<H::Error>> {
+        node.definition_head(self.nodes).ok_or(Fault::InvalidState)
+    }
+
+    /// A class prefix can belong to the class itself or to its enclosing
+    /// export. Only the latter lies outside the constructor's source text.
+    pub fn class_prefix(&self, node: Node) -> Result<Option<Id>, Fault<H::Error>> {
+        let first = node.first_child.ok_or(Fault::InvalidState)?;
+        if self.node(first)?.kind == Kind::Decorators {
+            return Ok(Some(first));
+        }
+        if node.kind == Kind::ClassDeclaration
+            && let Some(id) = node.parent
+            // The script or module root is outside this slice.
+            && id.index() != self.nodes.len()
+        {
+            let outer = self.node(id)?;
+            if matches!(outer.kind, Kind::ExportDeclaration | Kind::ExportDefault) {
+                let first = outer.first_child.ok_or(Fault::InvalidState)?;
+                if self.node(first)?.kind == Kind::Decorators {
+                    return Ok(Some(first));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Consume a node. The node count bounds traversal even with unlimited quotas.
     pub fn take(&mut self, id: Id) -> Result<Node, Fault<H::Error>> {
         self.remaining = self.remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
@@ -172,7 +199,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 
     /// Enqueue function bodies from the opposite end of the stack. Draining
     /// them in ID order after the current region keeps instruction ranges
-    /// disjoint even for nested functions. Each entry owns a distinct node.
+    /// disjoint even for nested functions.
     pub fn defer<T>(&mut self, dst: Register, step: T) -> Result<FunctionId, Fault<H::Error>>
     where
         F: Slot<T>,
@@ -451,11 +478,14 @@ pub enum Task {
     FunctionBody(Id, bool),
     Named(Id, ConstantId),
     Computed(Id, Register),
+    /// Evaluate a callable reference, saving its receiver for a delayed call.
+    Callee(Id),
     Pattern(Id, PatternMode),
     Abrupt(Exit),
     /// Cleanup marker consumed by the for-of compiler after its body.
     Iteration(Cleanup),
-    Statements(Id),
+    /// Current item and the first resource declaration still to be reached.
+    Statements(Id, Option<Id>),
     Emit(Instruction),
     Patch(Target),
 }

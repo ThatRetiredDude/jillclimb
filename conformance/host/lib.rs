@@ -15,10 +15,19 @@ use jillclimb::Host;
 #[macro_export]
 macro_rules! implement_storage {
     ($host:ty) => {
-        $crate::implement_storage!($host => $crate::implement_storage);
+        // The Vec allocator in these tests uses no high-address mmap hint.
+        // Linux x86-64 therefore retains its 47-bit userspace window even
+        // with five-level paging (docs.kernel.org/arch/x86/x86_64/5level-paging.html).
+        $crate::implement_storage!($host => $crate::implement_storage,
+            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                (1usize << 47) - 1
+            } else {
+                usize::MAX
+            }
+        );
     };
 
-    ($host:ty => $storage:path) => {
+    ($host:ty => $storage:path $(, $addressable:expr)?) => {
         impl jillclimb::PatternHost for $host {
             $storage!(PatternBuffer, regexp_pattern, jillclimb::PatternSlot);
         }
@@ -55,6 +64,7 @@ macro_rules! implement_storage {
         }
 
         impl jillclimb::BufferHost for $host {
+            $(const ADDRESSABLE_BYTES: usize = $addressable;)?
             $storage!(BufferBytes, buffer_bytes, u8);
             $storage!(
                 BufferSlots,

@@ -1,16 +1,12 @@
 load("//build:rust.bzl", "interpreter_library")
 
 interpreter_library(
-    name = "string_raw",
+    name = "function_realm",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
-        "//jillclimb/access",
-        "//jillclimb/call",
-        "//jillclimb/coerce",
+        "//jillclimb/await_pair",
         "//jillclimb/heap",
-        "//jillclimb/heap_storage",
-        "//jillclimb/length",
         "//jillclimb/policy",
         "//jillclimb/value",
     ],

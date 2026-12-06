@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "immediate",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/coerce:__pkg__",
+        "//jillclimb/operators:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)

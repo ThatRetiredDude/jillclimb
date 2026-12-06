@@ -1,4 +1,4 @@
-//! English labels for the shared proleptic calendars.
+//! Pinned CLDR labels for the shared proleptic calendars.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -6,20 +6,22 @@
 use core::fmt::{self, Display, Formatter};
 
 use calendar::{Calendar, Fields};
-use date_style::{Month, Name};
+use date_style::{Language, Month, Name};
 
-static TABLES: Tables = include!("tables.in");
+include!("tables.in");
 
 /// One local day. Projection uses the same rules as Temporal, including
 /// era boundaries and the distinction between month ordinals and codes.
 pub struct Date {
+    names: &'static Names,
     calendar: Calendar,
     fields: Fields,
 }
 
 impl Date {
-    pub fn new(calendar: Calendar, iso: gregorian::Date) -> Self {
+    pub fn new(names: &'static Names, calendar: Calendar, iso: gregorian::Date) -> Self {
         Self {
+            names,
             calendar,
             fields: calendar.fields(iso),
         }
@@ -35,7 +37,7 @@ impl Date {
 
     pub fn weekday(&self, width: Name) -> Option<&'static str> {
         let day = usize::try_from(self.fields.day_of_week.rem_euclid(7)).ok()?;
-        Some(TABLES.days.get(day)?.name(width))
+        Some(self.names.days.get(day)?.name(width))
     }
 
     pub fn era(&self, width: Name) -> Option<&'static str> {
@@ -50,7 +52,8 @@ impl Date {
             (Calendar::IslamicCivil | Calendar::IslamicTbla | Calendar::UmAlQura, _) => "islamic",
             (calendar, _) => calendar.name(),
         };
-        let (_, _, names) = TABLES
+        let (_, _, names) = self
+            .names
             .eras
             .iter()
             .find(|&&(c, e, _)| c == group && e == era)?;
@@ -64,7 +67,7 @@ impl Date {
             return None;
         }
         let index = self.fields.year.checked_sub(1984)?.rem_euclid(60);
-        TABLES.cycle.get(usize::try_from(index).ok()?).copied()
+        self.names.cycle.get(usize::try_from(index).ok()?).copied()
     }
 
     pub fn month(&self, width: Month) -> impl Display + '_ {
@@ -79,25 +82,92 @@ impl Date {
             | Calendar::Gregory
             | Calendar::Buddhist
             | Calendar::Japanese
-            | Calendar::Roc => TABLES.gregorian,
-            Calendar::Chinese | Calendar::Dangi => TABLES.chinese,
-            Calendar::Coptic => TABLES.coptic,
-            Calendar::Ethiopic | Calendar::Ethioaa => TABLES.ethiopic,
+            | Calendar::Roc => self.names.gregorian,
+            Calendar::Chinese | Calendar::Dangi => self.names.chinese,
+            Calendar::Coptic => self.names.coptic,
+            Calendar::Ethiopic | Calendar::Ethioaa => self.names.ethiopic,
             Calendar::Hebrew => {
                 // LDML reserves index 6 for Adar I even in common years.
                 if number == 6 && self.fields.in_leap_year {
-                    return Some(&TABLES.adar_two);
+                    return Some(&self.names.adar_two);
                 }
                 if number >= 6 || code.leap() {
                     number = number.checked_add(1)?;
                 }
-                TABLES.hebrew
+                self.names.hebrew
             }
-            Calendar::Indian => TABLES.indian,
-            Calendar::IslamicCivil | Calendar::IslamicTbla | Calendar::UmAlQura => TABLES.islamic,
-            Calendar::Persian => TABLES.persian,
+            Calendar::Indian => self.names.indian,
+            Calendar::IslamicCivil | Calendar::IslamicTbla | Calendar::UmAlQura => {
+                self.names.islamic
+            }
+            Calendar::Persian => self.names.persian,
         };
         table.get(usize::try_from(number.checked_sub(1)?).ok()?)
+    }
+}
+
+/// Localized labels for both date and clock fields.
+pub struct Names {
+    utc: &'static str,
+    gmt: &'static str,
+    am: &'static str,
+    pm: &'static str,
+    periods: &'static [(u32, u32, Labels)],
+    days: &'static [Labels],
+    gregorian: &'static [Labels],
+    chinese: &'static [Labels],
+    coptic: &'static [Labels],
+    ethiopic: &'static [Labels],
+    hebrew: &'static [Labels],
+    adar_two: Labels,
+    indian: &'static [Labels],
+    islamic: &'static [Labels],
+    persian: &'static [Labels],
+    eras: &'static [(&'static str, &'static str, Labels)],
+    cycle: &'static [&'static str],
+    leap: (&'static str, &'static str),
+    narrow_leap: (&'static str, &'static str),
+    numeric_leap: (&'static str, &'static str),
+}
+
+impl Names {
+    pub const fn get(language: Language) -> &'static Self {
+        match language {
+            Language::English => &EN,
+            Language::German => &DE,
+            Language::AustrianGerman => &DE_AT,
+            Language::French => &FR,
+            Language::Japanese => &JA,
+            Language::Chinese => &ZH,
+            Language::Arabic | Language::EgyptianArabic => &AR,
+        }
+    }
+
+    pub const fn utc(&self) -> &'static str {
+        self.utc
+    }
+
+    pub const fn gmt(&self) -> &'static str {
+        self.gmt
+    }
+
+    pub const fn half(&self, hour: u32) -> &'static str {
+        if hour < 12 { self.am } else { self.pm }
+    }
+
+    /// Exact-hour rules precede intervals. An interval can cross midnight.
+    pub fn period(&self, hour: u32, exact: bool, width: Name) -> &'static str {
+        for &(start, end, ref names) in self.periods {
+            let matched = match start.cmp(&end) {
+                core::cmp::Ordering::Equal => exact && hour == start,
+                core::cmp::Ordering::Less => (start..end).contains(&hour),
+                core::cmp::Ordering::Greater => hour >= start || hour < end,
+            };
+            if matched {
+                return names.name(width);
+            }
+        }
+        self.half(hour)
     }
 }
 
@@ -110,6 +180,18 @@ impl Display for MonthLabel<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let code = self.date.fields.month_code;
         let number = code.number();
+        let (before, after) =
+            if code.leap() && matches!(self.date.calendar, Calendar::Chinese | Calendar::Dangi) {
+                let names = self.date.names;
+                match self.width {
+                    Month::Numeric | Month::Two => names.numeric_leap,
+                    Month::Narrow => names.narrow_leap,
+                    Month::Short | Month::Long => names.leap,
+                }
+            } else {
+                ("", "")
+            };
+        f.write_str(before)?;
         match self.width {
             Month::Numeric => write!(f, "{number}")?,
             Month::Two => write!(f, "{number:02}")?,
@@ -117,15 +199,7 @@ impl Display for MonthLabel<'_> {
             Month::Short => f.write_str(self.date.labels().ok_or(fmt::Error)?.short)?,
             Month::Narrow => f.write_str(self.date.labels().ok_or(fmt::Error)?.narrow)?,
         }
-        if code.leap() && matches!(self.date.calendar, Calendar::Chinese | Calendar::Dangi) {
-            let suffix = match self.width {
-                Month::Numeric | Month::Two => TABLES.numeric_leap,
-                Month::Narrow => TABLES.narrow_leap,
-                Month::Short | Month::Long => TABLES.leap,
-            };
-            f.write_str(suffix)?;
-        }
-        Ok(())
+        f.write_str(after)
     }
 }
 
@@ -143,22 +217,4 @@ impl Labels {
             Name::Narrow => self.narrow,
         }
     }
-}
-
-struct Tables {
-    days: &'static [Labels],
-    gregorian: &'static [Labels],
-    chinese: &'static [Labels],
-    coptic: &'static [Labels],
-    ethiopic: &'static [Labels],
-    hebrew: &'static [Labels],
-    adar_two: Labels,
-    indian: &'static [Labels],
-    islamic: &'static [Labels],
-    persian: &'static [Labels],
-    eras: &'static [(&'static str, &'static str, Labels)],
-    cycle: &'static [&'static str],
-    leap: &'static str,
-    narrow_leap: &'static str,
-    numeric_leap: &'static str,
 }

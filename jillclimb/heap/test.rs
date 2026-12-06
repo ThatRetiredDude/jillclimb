@@ -204,7 +204,7 @@ impl Mapped {
             .unwrap()
         );
         let cell = heap
-            .map_parameter(&host, &mut budget, object, name)
+            .map_parameter(&host, &mut budget, object, name, 1)
             .unwrap();
         Self {
             host,
@@ -292,6 +292,7 @@ fn restored_originals() {
         Intrinsic::PromiseResolve,
         Intrinsic::Proxy,
         Intrinsic::ReflectGet,
+        Intrinsic::Intl,
     ] {
         let id = heap.intrinsic(name).unwrap();
         let original = heap.kind(id).unwrap();
@@ -346,6 +347,51 @@ fn restored_iterator_fields() {
         heap.check_realm(&mut input),
         Err(SnapshotError::Invalid)
     ));
+}
+
+/// A realm's fallback symbol has a single owner, an exact description,
+/// and no registry entry. Invalid links must release all staged storage.
+#[test]
+fn restored_intl_symbol() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (text, registered, extra, install) in [
+            (heap::INTL_FALLBACK, true, false, true),
+            ("IntlLegacyConstructedSymboL", false, false, true),
+            (heap::INTL_FALLBACK, false, true, true),
+            (heap::INTL_FALLBACK, false, false, false),
+        ] {
+            let host = Provider::default();
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+            finish(heap.reserve(&host, &mut budget, roots + 4, text.len())).unwrap();
+            heap.initialize_roots(&host, &mut budget).unwrap();
+            let name = heap.intern_str(&host, &mut budget, text).unwrap();
+            let fallback = if registered {
+                heap.registered_symbol(&host, &mut budget, name).unwrap()
+            } else {
+                heap.create_symbol(&host, &mut budget, Some(name)).unwrap()
+            };
+            if extra {
+                heap.create_symbol(&host, &mut budget, Some(name)).unwrap();
+            }
+            let kind = ObjectKind::Intl { fallback };
+            let object = heap.create_object(&host, &mut budget, kind, None).unwrap();
+            if install {
+                heap.install_intrinsic(Intrinsic::Intl, object).unwrap();
+            }
+            let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+            drop(heap);
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            assert!(matches!(
+                finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+                Err(SnapshotError::Invalid)
+            ));
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
+    }
 }
 
 /// Ordinary heap paths must never skip traps. Revocation preserves
@@ -696,6 +742,7 @@ fn regexp_history_images() {
         }
         records[Intrinsic::RegExp.index()] = Record::Root(Some(owner));
         records.push(Record::Object {
+            realm: value::RealmId::PRIMARY,
             kind: ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor)),
             prototype: None,
             extensible: true,
@@ -747,6 +794,7 @@ fn regexp_history_images() {
     check_image(&records, &units, false);
     let mut records = image(good);
     records[roots] = Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Ordinary,
         prototype: None,
         extensible: true,
@@ -854,6 +902,7 @@ fn argument_list_images() {
     let head = || Record::Argument(None);
     let append = |previous, value| Record::Argument(Some((previous, value)));
     let object = || Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Ordinary,
         prototype: None,
         extensible: true,
@@ -958,6 +1007,7 @@ fn argument_list_prefixes() {
 #[test]
 fn validate_disposable_slots() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -1185,6 +1235,7 @@ fn validate_raw_json() {
                 end: units.len().try_into().unwrap(),
             },
             Record::Object {
+                realm: value::RealmId::PRIMARY,
                 kind: ObjectKind::RawJson,
                 prototype: None,
                 extensible,
@@ -1221,12 +1272,14 @@ fn validate_raw_json() {
 #[test]
 fn validate_segment_iterator() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
     };
-    let units: Vec<_> = "graphemeena\u{301}x".encode_utf16().collect();
-    let image = |locale, granularity, segmenter, index, valid| {
+    let grapheme = "graphemeena\u{301}x";
+    let image = |text: &str, locale, granularity, segmenter, index, valid| {
+        let units: Vec<_> = text.encode_utf16().collect();
         let records = [
             Record::String { end: 8 },
             Record::String { end: 10 },
@@ -1247,12 +1300,19 @@ fn validate_segment_iterator() {
         check_image(&records, &units, valid);
     };
     for i in 0..=4 {
-        image(1, 0, 3, i, matches!(i, 0 | 2 | 3));
+        image(grapheme, 1, 0, 3, i, matches!(i, 0 | 2 | 3));
     }
-    image(1, 0, 3, usize::MAX, false);
-    image(1, 0, 4, 0, false);
-    image(0, 0, 3, 0, false);
-    image(1, 1, 3, 0, false);
+    image(grapheme, 1, 0, 3, usize::MAX, false);
+    image(grapheme, 1, 0, 4, 0, false);
+    image(grapheme, 0, 0, 3, 0, false);
+    image(grapheme, 1, 1, 3, 0, false);
+
+    // The same index belongs to the Greek profile only. A snapshot
+    // cannot request a language alias or an unsupported profile.
+    image("sentenceelΑ;α", 1, 0, 3, 2, true);
+    image("sentenceenΑ;α", 1, 0, 3, 2, false);
+    image("sentenceELΑ;α", 1, 0, 3, 0, false);
+    image("sentencezzΑ;α", 1, 0, 3, 0, false);
 }
 
 /// Nested bindings preserve object aliases, the exact receiver and private
@@ -1680,7 +1740,7 @@ fn restored_named_zone() {
         drop(heap);
 
         let start = saved.0.iter().position(|a| *a == Atom::U8(24)).unwrap();
-        assert_eq!(saved.0[start + 3], Atom::U8(4));
+        assert_eq!(saved.0[start + 3], Atom::U8(5));
         assert_eq!(saved.0[start + 4], Atom::U8(2));
         for end in start + 3..saved.0.len() {
             let mut data = saved.clone();
@@ -1702,7 +1762,8 @@ fn restored_named_zone() {
             (3, Atom::U8(1)),
             (3, Atom::U8(2)),
             (3, Atom::U8(3)),
-            (3, Atom::U8(5)),
+            (3, Atom::U8(4)),
+            (3, Atom::U8(6)),
             (4, Atom::U8(3)),
             (5, Atom::U32(0)),
             (6, Atom::U16(utc.token())),
@@ -1728,13 +1789,15 @@ fn restored_named_zone() {
 /// Reject invalid selectors and non-mutual cached function links before restore.
 #[test]
 fn restored_collator() {
-    use collator_style::{CaseFirst, Collation, Options, Sensitivity, Settings, Usage};
+    use collator_style::{
+        CaseFirst, Collation, Locale, Options, Order, Sensitivity, Settings, Usage,
+    };
     let options = Options {
         settings: Settings {
             case_first: CaseFirst::Upper,
             numeric: false,
             ignore_punctuation: true,
-            usage: Usage::Locale(Collation::Emoji),
+            order: Order::new(Locale::English, Usage::Locale(Collation::Emoji)).unwrap(),
             sensitivity: Sensitivity::Case,
         },
         retain_case_first: true,
@@ -1743,7 +1806,7 @@ fn restored_collator() {
     let mut locale = String::new();
     options.write_locale(&mut locale).unwrap();
     assert_eq!(locale, "en-u-co-emoji-kf-upper-kn-false");
-    assert_eq!(locale.len(), Options::LOCALE_WIDTH);
+    assert!(locale.len() <= Options::LOCALE_WIDTH);
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Provider::default();
         let mut budget = Budget::new(&policy);
@@ -1792,6 +1855,80 @@ fn restored_collator() {
         ] {
             let mut data = saved.clone();
             data.0[index] = atom;
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            assert!(matches!(
+                finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+                Err(SnapshotError::Invalid)
+            ));
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
+    }
+}
+
+/// The compact English prefix remains unambiguous. A localized record
+/// must name an installed locale and an order available to that locale.
+#[test]
+fn localized_collator() {
+    use collator_style::{CaseFirst, Collation, Locale, Options, Order, Settings, Usage};
+    let options = Options {
+        settings: Settings {
+            order: Order::new(Locale::German, Usage::Locale(Collation::Phonebook)).unwrap(),
+            case_first: CaseFirst::Upper,
+            ..Settings::default()
+        },
+        retain_case_first: true,
+        retain_numeric: true,
+    };
+    let mut locale = String::new();
+    options.write_locale(&mut locale).unwrap();
+    assert_eq!(locale, "de-u-co-phonebk-kf-upper-kn-false");
+    assert!(locale.len() <= Options::LOCALE_WIDTH);
+    let mut longest = options;
+    longest.settings.order =
+        Order::new(Locale::Lingala, Usage::Locale(Collation::Phonetic)).unwrap();
+    locale.clear();
+    longest.write_locale(&mut locale).unwrap();
+    assert_eq!(locale, "ln-u-co-phonetic-kf-upper-kn-false");
+    assert!(locale.len() <= Options::LOCALE_WIDTH);
+    longest.settings.order =
+        Order::new(Locale::TraditionalChinese, Usage::Locale(Collation::Stroke)).unwrap();
+    locale.clear();
+    longest.write_locale(&mut locale).unwrap();
+    assert_eq!(locale, "zh-Hant-u-co-stroke-kf-upper-kn-false");
+    assert_eq!(locale.len(), Options::LOCALE_WIDTH);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        let kind = ObjectKind::Collator {
+            options,
+            bound: None,
+        };
+        heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let (packet, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+        let start = packet.0.iter().position(|a| *a == Atom::U8(52)).unwrap();
+        assert_eq!(packet.0[start + 2], Atom::U8(0x87));
+        assert_eq!(packet.0[start + 3], Atom::U8(1));
+        for (offset, token) in [
+            (2, 7),
+            (2, 0x89),
+            (2, 0x8a),
+            (2, 0x8b),
+            (2, 0x8c),
+            (2, 0x8d),
+            (2, 0xff),
+            (3, 0),
+            (3, 2),
+            (3, 3),
+            (3, 6),
+            (3, 0xff),
+        ] {
+            let mut data = packet.clone();
+            data.0[start + offset] = Atom::U8(token);
             let (mut input, mut staging) =
                 Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
             assert!(matches!(
@@ -1899,6 +2036,7 @@ fn number_formatter_links() {
     use numbering_system::System;
 
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -2572,6 +2710,7 @@ fn regexp_last_index() {
 #[test]
 fn regexp_iterator_identities() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -2657,6 +2796,7 @@ fn regexp_iterator_flags() {
 fn joint_iterator_images() {
     let first = ObjectId::new(0);
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -2822,6 +2962,7 @@ fn joint_iterator_publication() {
 #[test]
 fn hostile_heap_records() {
     let object = |prototype: Option<u32>| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Ordinary,
         prototype: prototype.map(ObjectId::new),
         extensible: true,
@@ -2834,6 +2975,7 @@ fn hostile_heap_records() {
         descriptor: Some(Descriptor::data(value)),
     };
     let bound = |target, count| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::BoundFunction {
             target: ObjectId::new(target),
             count,
@@ -2842,6 +2984,7 @@ fn hostile_heap_records() {
         extensible: true,
     };
     let callable = || Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call)),
         prototype: None,
         extensible: true,
@@ -2949,6 +3092,7 @@ fn hostile_heap_records() {
             property(1, Value::Object(ObjectId::new(0))),
         ],
         vec![Record::Object {
+            realm: value::RealmId::PRIMARY,
             kind: ObjectKind::Date(1.5),
             prototype: None,
             extensible: true,
@@ -2965,6 +3109,7 @@ fn missing_bigint_store() {
     for number in [0, 1, u32::MAX] {
         let id = BigIntId::new(number);
         let object = |kind| Record::Object {
+            realm: value::RealmId::PRIMARY,
             kind,
             prototype: None,
             extensible: true,
@@ -3028,6 +3173,12 @@ fn restore_storage_boundaries() {
         let mut heap = Heap::new();
         finish(heap.reserve(&host, &mut budget, 2, 4)).unwrap();
         let name = heap.intern(&host, &mut budget, &[1, 2]).unwrap();
+        let longer = heap
+            .write_string(&host, &mut budget, Some(name), 2, |_, suffix, _| {
+                suffix.copy_from_slice(&[3, 4]);
+                Ok(2)
+            })
+            .unwrap();
         let (packet, checkpoint) = Packet::capture(&host, &budget, &heap);
         drop(heap);
         let mut bad = packet.clone();
@@ -3087,12 +3238,27 @@ fn restore_storage_boundaries() {
                 }
             }
         }
+        // Reading all fields and hashing the prefix is insufficient.
+        let mut stricter = policy.clone();
+        stricter.set(Resource::SnapshotWork, Limit::Finite(packet.0.len() + 2));
+        let mut data = packet.clone();
+        let (mut input, mut staging) =
+            Decoder::new(&host, &mut data, &checkpoint, &stricter, 1).unwrap();
+        assert!(matches!(
+            finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+            Err(SnapshotError::Fault(Fault::Exhausted(
+                Resource::SnapshotWork
+            )))
+        ));
+        assert_eq!(host.live.get(), 0);
+        assert_eq!(staging.used(Resource::MemoryBytes), 0);
         let mut data = packet;
         let (mut input, mut staging) =
             Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
         let restored = finish(Heap::read_snapshot(&host, &mut staging, &mut input)).unwrap();
         input.finish().unwrap();
         assert_eq!(restored.string(name).unwrap(), [1, 2]);
+        assert_eq!(restored.string(longer).unwrap(), [1, 2, 3, 4]);
     }
 }
 
@@ -4859,7 +5025,8 @@ fn reject_invalid_parameter_writes() {
         panic!("expected index")
     };
     assert_eq!(
-        m.heap.map_parameter(&m.host, &mut m.budget, m.object, name),
+        m.heap
+            .map_parameter(&m.host, &mut m.budget, m.object, name, 1),
         Err(Fault::InvalidState)
     );
     assert!(ParameterId::new(0).is_none());
@@ -4981,6 +5148,66 @@ fn restore_string_index() {
     );
 }
 
+/// A suffix must extend an earlier physical string with new units. Restore
+/// derives its start and rejects duplicates under either spelling.
+#[test]
+fn restore_string_prefixes() {
+    let string = |end| Record::String { end };
+    let append = |end| Record::StringAppend { end };
+    let units = [88, 0xd800, 0xdc00, 89];
+    check_image(
+        &[string(2), Record::Symbol(None), append(3), append(4)],
+        &units,
+        true,
+    );
+    check_image(&[append(4)], &units, false);
+    check_image(&[string(0), append(4)], &units, false);
+    for end in [1, 2, 5, u32::MAX] {
+        check_image(&[string(2), append(end)], &units, false);
+    }
+    check_image(&[string(4), append(4)], &units, false);
+    let duplicated = [1, 2, 3, 1, 2, 3];
+    check_image(&[string(2), append(3), string(6)], &duplicated, false);
+    check_image(&[string(3), string(5), append(6)], &duplicated, false);
+}
+
+/// Cancelling after the suffix is written leaves the earlier value
+/// and cursor unchanged. A subsequent writer can reuse the same space.
+#[test]
+fn cancel_string_append() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 2, 3)).unwrap();
+        let id = heap.intern(&host, &mut budget, &[65, 0xd800]).unwrap();
+        let mut attempt = Budget::new(&policy);
+        assert_eq!(
+            heap.write_string(&host, &mut attempt, Some(id), 1, |_, suffix, _| {
+                suffix[0] = 0xdc00;
+                host.cancel_on_write.set(true);
+                Ok(1)
+            }),
+            Err(Fault::Cancelled)
+        );
+        host.cancelled.set(false);
+        assert_eq!(attempt.check(&host), Err(Fault::Cancelled));
+        assert_eq!(heap.slot_count(), Ok(1));
+        assert_eq!(
+            heap.find(&host, &mut budget, &[65, 0xd800, 0xdc00]),
+            Ok(None)
+        );
+        let extended = heap
+            .write_string(&host, &mut budget, Some(id), 1, |_, suffix, _| {
+                suffix[0] = 0xdfff;
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(heap.string(id).unwrap(), &[65, 0xd800]);
+        assert_eq!(heap.string(extended).unwrap(), &[65, 0xd800, 0xdfff]);
+    }
+}
+
 /// Duration fields occupy adjacent private storage. Interruption cannot
 /// publish a partial pair and the extra slot never serves as an object ID.
 #[test]
@@ -5021,6 +5248,7 @@ fn duration_transaction() {
 #[test]
 fn restore_duration() {
     let head = |value| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Duration([value, 0.0, 0.0]),
         prototype: None,
         extensible: true,
@@ -5057,6 +5285,7 @@ fn restore_temporal() {
     ] {
         check_image(
             &[Record::Object {
+                realm: value::RealmId::PRIMARY,
                 kind: ObjectKind::Temporal(Temporal::new(slots).unwrap()),
                 prototype: None,
                 extensible: true,
@@ -5113,6 +5342,7 @@ fn restore_named_zone() {
     let kind = ObjectKind::Temporal(Temporal::new(slots).unwrap());
     check_image(
         &[Record::Object {
+            realm: value::RealmId::PRIMARY,
             kind,
             prototype: None,
             extensible: true,
@@ -5302,6 +5532,7 @@ fn private_snapshot_links() {
     check_image(
         &[
             Record::Object {
+                realm: value::RealmId::PRIMARY,
                 kind: ObjectKind::Ordinary,
                 prototype: None,
                 extensible: true,
@@ -5432,6 +5663,7 @@ fn private_snapshot_links() {
 #[test]
 fn iterator_links() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -5470,6 +5702,7 @@ fn iterator_links() {
 #[test]
 fn iterator_helper_states() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -5619,6 +5852,7 @@ fn iterator_helper_states() {
 #[test]
 fn buffered_iterator_states() {
     let object = |kind| Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind,
         prototype: None,
         extensible: true,
@@ -6053,6 +6287,7 @@ fn atomic_instance_methods() {
 fn restore_property_duplicates() {
     let owner = ObjectId::new(0);
     let mut rows = vec![Record::Object {
+        realm: value::RealmId::PRIMARY,
         kind: ObjectKind::Ordinary,
         prototype: None,
         extensible: true,
@@ -6086,4 +6321,34 @@ fn restore_property_duplicates() {
     };
     *descriptor = None;
     check_image(&rows, &[], true);
+}
+
+/// A snapshot property record accepts only strings and symbols. Even a
+/// well-formed value of another kind must be rejected without coercion.
+#[test]
+fn snapshot_key_types() {
+    let host = Provider::default();
+    let policy = Policy::default();
+    let budget = Budget::new(&policy);
+    for value in [
+        Value::Undefined,
+        Value::Null,
+        Value::Boolean(true),
+        Value::Number(1.0),
+        Value::Object(ObjectId::new(0)),
+        Value::BigInt(BigIntId::new(0)),
+    ] {
+        let mut data = Packet::default();
+        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+        out.u8(5).unwrap();
+        out.u32(0).unwrap();
+        out.value(value).unwrap();
+        out.flag(false).unwrap();
+        let cp = out.finish().unwrap();
+        let (mut input, _) = Decoder::new(&host, &mut data, &cp, &policy, 1).unwrap();
+        assert!(matches!(
+            Record::read(&mut input),
+            Err(SnapshotError::Invalid)
+        ));
+    }
 }

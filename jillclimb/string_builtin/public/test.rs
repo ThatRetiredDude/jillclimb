@@ -55,6 +55,27 @@ fn iteration_and_indexing() {
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
 
+/// Relative indices count code units after one numeric conversion per operand.
+/// Substring and search positions still clamp negative offsets to zero.
+#[test]
+fn signed_string_indices() {
+    check(
+        r#"
+        let s = "A\ud800\udc00B", log = "";
+        let start = {valueOf() {log += "s"; return -2.9}};
+        let end = {valueOf() {log += "e"; return undefined}};
+        s.slice(start, end) === "" && log === "se" &&
+            s.slice(-2, undefined) === "\udc00B" &&
+            s.substr(-2, 1) === "\udc00" &&
+            s.at(start) === Array.prototype.at.call(s, start) &&
+            s.at(-2) === "\udc00" && log === "sess" &&
+            s.at(-Infinity) === undefined && s.at(Infinity) === undefined &&
+            s.slice(-1e100, 1e100) === s &&
+            s.substring(2, -1) === "A\ud800" && s.startsWith("A", -2)
+        "#,
+    );
+}
+
 /// A trusted string workload can exceed the default fuel quota. Restoring
 /// just that quota makes exhaustion terminal even inside a guest catch.
 #[test]
@@ -209,6 +230,62 @@ fn hooks_precede_coercion() {
         catch(e) { caught = e; }
         result === value && caught === result
     "#,
+    );
+}
+
+/// An inherited proxy sees the original pattern. The flags conversion
+/// precedes the hook lookup, and the hook receives the unconverted subject.
+#[test]
+fn intercepted_pattern_hook() {
+    check(
+        r#"
+        const subject = { toString() { throw 1; } }, replacement = {};
+        let log = "", hook;
+        const pattern = Object.create(new Proxy({}, { get(target, key, receiver) {
+            if (receiver !== pattern) throw 2;
+            if (key === Symbol.match) { log += 'M'; return true; }
+            if (key === 'flags') {
+                log += 'F';
+                return { toString() {
+                    log += 'S';
+                    hook = function(s, r) {
+                        if (this !== pattern || s !== subject || r !== replacement) throw 3;
+                        return replacement;
+                    };
+                    return 'g';
+                }};
+            }
+            if (key === Symbol.replace) { log += 'R'; return hook; }
+            throw 4;
+        }}));
+        Reflect.get = function() { throw 5; };
+        String.prototype.replaceAll.call(subject, pattern, replacement) === replacement &&
+            log === 'MFSR'
+        "#,
+    );
+}
+
+/// String predicates convert the subject before testing the pattern.
+/// Hook lookup must enforce proxy invariants and propagate the first throw.
+#[test]
+fn intercepted_pattern_errors() {
+    check(
+        r#"
+        const token = {};
+        let log = "";
+        const subject = { toString() { log += 'S'; return 'a'; } };
+        const needle = new Proxy({}, { get(t, key) {
+            if (key !== Symbol.match) throw 1;
+            log += 'M'; throw token;
+        }});
+        try { String.prototype.includes.call(subject, needle); throw 2; }
+        catch(e) { if (e !== token) throw e; }
+        const target = Object.defineProperty({}, Symbol.search, { value: null });
+        const bad = new Proxy(target, { get() { return function() { throw 3; }; } });
+        try { String.prototype.search.call(subject, bad); throw 4; }
+        catch(e) { if (!(e instanceof TypeError)) throw e; }
+        log === 'SM'
+        "#,
     );
 }
 
@@ -434,6 +511,44 @@ fn raw_wrapper_and_mutable_literals() {
         var spare = {toString: function() { throw 1; }};
         var result = String.raw({raw: 12}, sub, spare);
         checks === 2 && result === "l!after"
+    "#,
+    );
+}
+
+/// Missing literals stringify as undefined. Missing substitutions,
+/// unused arguments and empty raw lists contribute no text.
+#[test]
+fn raw_literals() {
+    check(
+        r#"
+        let errors = 0;
+        try { String.raw(); } catch (e) { if (e instanceof TypeError) errors++; }
+        try { String.raw({}); } catch (e) { if (e instanceof TypeError) errors++; }
+        const raw = Object.create({length: 3.99, 2: null});
+        raw[0] = 7;
+        const template = Object.create({raw});
+        const unused = {toString() { throw 1; }};
+        errors === 2 && String.raw(template) === "7undefinednull" &&
+            String.raw(template, undefined) === "7undefinedundefinednull" &&
+            String.raw({raw: []}, unused) === ""
+    "#,
+    );
+}
+
+/// Nested calls preserve raw UTF-16 units and outer operands. A used
+/// Symbol aborts before the next literal read and permits a fresh call.
+#[test]
+fn raw_nested_calls() {
+    check(
+        r#"
+        const join = String.raw.bind(null), symbol = Symbol();
+        let reads = 0, caught = false;
+        const raw = {length: 2, 0: "[", get 1() { reads++; return "]"; }};
+        try { join({raw}, symbol); } catch (e) { caught = e instanceof TypeError; }
+        const part = {toString() {
+            return Reflect.apply(String.raw, null, [{raw: "\ud800\udc00"}, 0, symbol]);
+        }};
+        caught && join({raw}, part) === "[\ud8000\udc00]" && reads === 1
     "#,
     );
 }

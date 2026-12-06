@@ -22,7 +22,7 @@ pub use dynamic::DynamicHost;
 pub use environment::{EnvironmentHost, EnvironmentSlot};
 pub use extension::{
     BigInt, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, OrdinaryProperty,
-    OwnValue,
+    OwnValue, RealmSetup,
 };
 pub use frames::{Frame, FrameHost};
 pub use heap::{HeapHost, HeapSlot};
@@ -39,7 +39,7 @@ pub use snapshot::{
 };
 pub use suspension::{Slot as SuspensionSlot, SuspensionHost};
 pub use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
-pub use vm::{ExecutionError, Lock, ModuleError, Realm, Runtime};
+pub use vm::{ExecutionError, Lock, ModuleError, Realm, Runtime, Timeout};
 pub use vm_call::Activation;
 
 #[derive(Debug)]

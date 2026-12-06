@@ -5,14 +5,15 @@ use std::cell::Cell;
 use std::collections::{TryReserveError, VecDeque};
 use std::convert::Infallible;
 use std::future::{Future, pending};
+use std::num::NonZeroU32;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bigint_store::{BigIntHost, BigInts};
-use bootstrap::initialize;
+use bootstrap::{additional_capacity, initialize, populate};
 use call::{Call, ErrorKind};
 use extension::{
-    ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, OwnValue, bind,
+    ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, OwnValue, RealmSetup, bind,
     inspect_ordinary, install, invoke,
 };
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
@@ -484,4 +485,282 @@ fn snapshot_omits_authority() {
     );
     assert_eq!(host.calls.get(), 1);
     assert_eq!(old.calls.get(), 0);
+}
+
+fn install_child(
+    host: &Services,
+    budget: &mut Budget,
+    heap: &mut Heap<Services>,
+    setup: &RealmSetup,
+) -> Result<ObjectId, Fault<TryReserveError>> {
+    let previous = heap.realm();
+    let (slots, units) = additional_capacity().unwrap();
+    let (extra_slots, extra_units) = setup.capacity(host, budget)?;
+    ready(heap.reserve(host, budget, slots + extra_slots, units + extra_units))?;
+    let mut batch = heap.batch();
+    populate(host, budget, &mut batch, NonZeroU32::MIN)?;
+    let result = setup.install(host, budget, &mut batch)?;
+    batch.enter_realm(previous)?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(result)
+}
+
+fn grant(
+    host: &Services,
+    budget: &mut Budget,
+    heap: &Heap<Services>,
+    target: ObjectId,
+    name: &str,
+) -> ObjectId {
+    let units: Vec<_> = name.encode_utf16().collect();
+    let Some(Descriptor {
+        enumerable: false,
+        configurable: true,
+        kind:
+            Kind::Data {
+                writable: true,
+                value: Value::Object(value),
+            },
+    }) = heap.own_units(host, budget, target, &units).unwrap()
+    else {
+        panic!("missing binding {name}");
+    };
+    value
+}
+
+/// Child methods and aliases use the new realm's intrinsics. The
+/// parent's grants remain absent and child grants can be revoked by ID.
+#[test]
+fn explicit_child_bindings() {
+    const SERVICE: ExtensionId = ExtensionId::new(1);
+    const BINDINGS: &[(&str, HostBinding)] = &[
+        ("here", HostBinding::Global),
+        (
+            "send",
+            HostBinding::Function {
+                arity: 1,
+                service: SERVICE,
+            },
+        ),
+        ("legacy", HostBinding::HtmlDda { service: SERVICE }),
+        ("\u{1f310}", HostBinding::Object),
+        ("source", HostBinding::AbstractModuleSource),
+    ];
+    for policy in [Policy::default(), Policy::permissive()] {
+        for group in [Some("tools"), None] {
+            let host = Services::default();
+            let mut budget = Budget::new(&policy);
+            let mut heap = ready(initialize(&host, &mut budget)).unwrap();
+            let parent = heap.realm();
+            let global = heap.intrinsic(Intrinsic::Global).unwrap();
+            let source = heap.intrinsic(Intrinsic::AbstractModuleSource).unwrap();
+            ready(install(
+                &host,
+                &mut budget,
+                &mut heap,
+                None,
+                "only",
+                BINDINGS[1].1,
+            ))
+            .unwrap();
+            let setup = RealmSetup::new(group, BINDINGS);
+            let target = install_child(&host, &mut budget, &mut heap, &setup).unwrap();
+            let child = heap.realm_of(target).unwrap();
+            assert_ne!(child, parent);
+            assert_eq!(heap.realm(), parent);
+            assert!(matches!(
+                ready(install(
+                    &host,
+                    &mut budget,
+                    &mut heap,
+                    Some(target),
+                    "denied",
+                    HostBinding::Object
+                )),
+                Err(Fault::InvalidState)
+            ));
+            heap.enter_realm(child).unwrap();
+            let child_global = heap.intrinsic(Intrinsic::Global).unwrap();
+            assert_ne!(child_global, global);
+            if let Some(name) = group {
+                assert_eq!(grant(&host, &mut budget, &heap, child_global, name), target);
+            } else {
+                assert_eq!(target, child_global);
+            }
+            assert!(
+                heap.own_units(&host, &mut budget, child_global, &b"only".map(u16::from))
+                    .unwrap()
+                    .is_none()
+            );
+            for &(name, binding) in BINDINGS {
+                let id = grant(&host, &mut budget, &heap, target, name);
+                assert_eq!(heap.realm_of(id).unwrap(), child);
+                let expected = match binding {
+                    HostBinding::Function { service, .. } => {
+                        ObjectKind::HostFunction(Some(service))
+                    }
+                    HostBinding::HtmlDda { service } => ObjectKind::HtmlDda(Some(service)),
+                    HostBinding::Object => ObjectKind::Ordinary,
+                    HostBinding::Global => {
+                        assert_eq!(id, child_global);
+                        continue;
+                    }
+                    HostBinding::AbstractModuleSource => {
+                        assert_ne!(id, source);
+                        assert_eq!(id, heap.intrinsic(Intrinsic::AbstractModuleSource).unwrap());
+                        continue;
+                    }
+                };
+                let proto = if matches!(binding, HostBinding::Function { .. }) {
+                    Intrinsic::FunctionPrototype
+                } else {
+                    Intrinsic::ObjectPrototype
+                };
+                assert_eq!(heap.kind(id).unwrap(), expected);
+                assert_eq!(
+                    heap.prototype(id).unwrap(),
+                    Some(heap.intrinsic(proto).unwrap())
+                );
+            }
+            let callback = grant(&host, &mut budget, &heap, target, "send");
+            heap.enter_realm(parent).unwrap();
+            bind(&host, &mut budget, &mut heap, callback, None).unwrap();
+            assert_eq!(heap.kind(callback).unwrap(), ObjectKind::HostFunction(None));
+        }
+    }
+}
+
+/// A failed grant drops the entire staged realm and resets the active
+/// intrinsic table. A fresh attempt can reuse the reserved storage.
+#[test]
+fn child_binding_rollback() {
+    let host = Services::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut heap = ready(initialize(&host, &mut budget)).unwrap();
+    let parent = heap.realm();
+    let before = heap.slot_count().unwrap();
+    let duplicate = RealmSetup::new(
+        Some("group"),
+        &[("name", HostBinding::Global), ("name", HostBinding::Object)],
+    );
+    let reserved = RealmSetup::new(
+        None,
+        &[
+            ("first", HostBinding::Object),
+            ("Object", HostBinding::Global),
+        ],
+    );
+    for setup in [
+        duplicate,
+        reserved,
+        RealmSetup::new(Some("group"), &[]).with_globals(&[("group", HostBinding::Object)]),
+        RealmSetup::new(None, &[("key", HostBinding::Object)])
+            .with_globals(&[("key", HostBinding::Global)]),
+        RealmSetup::new(Some("group"), &[("child", HostBinding::Object)])
+            .with_children(&[("child", &[])]),
+        RealmSetup::new(None, &[]).with_children(&[("child", &[]), ("child", &[])]),
+        RealmSetup::new(Some("group"), &[]).with_children(&[(
+            "child",
+            &[("key", HostBinding::Global), ("key", HostBinding::Object)],
+        )]),
+    ] {
+        assert!(matches!(
+            install_child(&host, &mut budget, &mut heap, &setup),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(heap.slot_count().unwrap(), before);
+        assert_eq!(heap.realm(), parent);
+    }
+    let empty = RealmSetup::new(None, &[]);
+    assert_eq!(empty.capacity(&host, &mut budget).unwrap(), (0, 0));
+    let child = install_child(&host, &mut budget, &mut heap, &empty).unwrap();
+    assert_ne!(heap.realm_of(child).unwrap(), parent);
+    assert!(
+        heap.own_units(&host, &mut budget, child, &b"first".map(u16::from))
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The same fuel allowance covers bootstrap and every grant. Exhaustion
+/// on the last charge discards the child. Cancellation still stops planning.
+#[test]
+fn child_grants_are_metered() {
+    let host = Services::default();
+    let setup = RealmSetup::new(Some("group"), &[("home", HostBinding::Global)])
+        .with_globals(&[("alias", HostBinding::Global)])
+        .with_children(&[("child", &[("here", HostBinding::Global)])]);
+    let mut policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = ready(initialize(&host, &mut budget)).unwrap();
+    install_child(&host, &mut budget, &mut heap, &setup).unwrap();
+    let required = budget.used(Resource::Fuel);
+    for limit in [required - 1, required] {
+        policy.set(Resource::Fuel, Limit::Finite(limit));
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(initialize(&host, &mut budget)).unwrap();
+        let before = heap.slot_count().unwrap();
+        let parent = heap.realm();
+        let result = install_child(&host, &mut budget, &mut heap, &setup);
+        if limit == required {
+            assert_ne!(heap.realm_of(result.unwrap()).unwrap(), parent);
+        } else {
+            assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+            assert_eq!(heap.slot_count().unwrap(), before);
+        }
+        assert_eq!(heap.realm(), parent);
+    }
+    host.cancel.set(true);
+    assert!(matches!(
+        setup.capacity(&host, &mut budget),
+        Err(Fault::Cancelled)
+    ));
+}
+
+/// Planning counts every property, including empty objects. Equal method
+/// names on distinct targets produce independently revocable identities.
+#[test]
+fn named_children_and_global_methods() {
+    const SERVICE: ExtensionId = ExtensionId::new(4);
+    const EMIT: HostBinding = HostBinding::Function {
+        arity: 1,
+        service: SERVICE,
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (group, slots, units, fuel) in [(Some("group"), 27, 49, 7), (None, 24, 44, 6)] {
+            let host = Services::default();
+            let setup = RealmSetup::new(group, &[("home", HostBinding::Global)])
+                .with_globals(&[("emit", EMIT)])
+                .with_children(&[
+                    ("sink", &[("emit", EMIT), ("home", HostBinding::Global)]),
+                    ("\u{1f310}", &[]),
+                ]);
+            let mut budget = Budget::new(&policy);
+            assert_eq!(setup.capacity(&host, &mut budget).unwrap(), (slots, units));
+            assert_eq!(budget.used(Resource::Fuel), fuel);
+            let mut heap = ready(initialize(&host, &mut budget)).unwrap();
+            let target = install_child(&host, &mut budget, &mut heap, &setup).unwrap();
+            heap.enter_realm(heap.realm_of(target).unwrap()).unwrap();
+            let global = heap.intrinsic(Intrinsic::Global).unwrap();
+            assert_eq!(grant(&host, &mut budget, &heap, target, "home"), global);
+            let sink = grant(&host, &mut budget, &heap, target, "sink");
+            let empty = grant(&host, &mut budget, &heap, target, "\u{1f310}");
+            assert_ne!(empty, sink);
+            let prototype = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+            for object in [sink, empty] {
+                assert_eq!(heap.prototype(object).unwrap(), Some(prototype));
+            }
+            assert_eq!(grant(&host, &mut budget, &heap, sink, "home"), global);
+            let top = grant(&host, &mut budget, &heap, global, "emit");
+            let nested = grant(&host, &mut budget, &heap, sink, "emit");
+            assert_ne!(top, nested);
+            bind(&host, &mut budget, &mut heap, nested, None).unwrap();
+            assert_eq!(heap.kind(nested).unwrap(), ObjectKind::HostFunction(None));
+            assert_eq!(
+                heap.kind(top).unwrap(),
+                ObjectKind::HostFunction(Some(SERVICE))
+            );
+        }
+    }
 }

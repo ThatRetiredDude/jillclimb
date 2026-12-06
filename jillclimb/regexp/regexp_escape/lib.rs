@@ -6,6 +6,7 @@
 use core::iter;
 
 use character::{is_line_terminator, is_white_space};
+use utf16::Hex;
 
 const BACKSLASH: u16 = 0x5c;
 
@@ -17,20 +18,13 @@ enum Piece {
 }
 
 impl Piece {
-    const fn hexadecimal(unit: u16) -> Self {
-        let third = hex(unit >> 4);
-        let fourth = hex(unit);
-        if unit <= 0xff {
-            Self::Short([BACKSLASH, 0x78, third, fourth])
+    fn hexadecimal(unit: u16) -> Self {
+        if let Ok(byte) = u8::try_from(unit) {
+            let [a, b] = Hex::Lower.byte(byte);
+            Self::Short([BACKSLASH, 0x78, a, b])
         } else {
-            Self::Long([
-                BACKSLASH,
-                0x75,
-                hex(unit >> 12),
-                hex(unit >> 8),
-                third,
-                fourth,
-            ])
+            let [a, b, c, d] = Hex::Lower.unit(unit);
+            Self::Long([BACKSLASH, 0x75, a, b, c, d])
         }
     }
 
@@ -124,10 +118,4 @@ pub fn source(pattern: &[u16]) -> impl Iterator<Item = impl AsRef<[u16]>> + Clon
         }
         Some(Piece::line_terminator(unit).unwrap_or(Piece::Unit([unit])))
     })
-}
-
-const fn hex(unit: u16) -> u16 {
-    let digit = unit & 0xf;
-    let offset = if digit < 10 { 0x30 } else { 0x57 };
-    digit.saturating_add(offset)
 }

@@ -17,7 +17,7 @@ use snapshot_examples::{Encoding, Output};
 fn isolated_comparators() {
     let source = String::from(
         r"
-        const a = Intl.Collator(['fr', 'EN-us-u-kn-kf-upper'], { numeric: true });
+        const a = Intl.Collator(['qfz', 'EN-us-u-kn-kf-upper'], { numeric: true });
         const b = new Intl.Collator('en-u-kn-kf-upper', {
             numeric: false, caseFirst: 'lower', ignorePunctuation: true
         });
@@ -82,14 +82,369 @@ fn supported_collations() {
         const first = Intl.supportedValuesOf(key);
         first[0] = null;
         const orders = Intl.supportedValuesOf('collation');
-        count === 1 && first !== orders && orders.length === 2 &&
-            orders[0] === 'emoji' && orders[1] === 'eor' &&
-            Intl.Collator('en', { collation: orders[0] }).resolvedOptions().collation === orders[0] &&
-            Intl.Collator('en', { collation: orders[1] }).resolvedOptions().collation === orders[1];
+        const locales = ['ar', 'si', 'en', 'en', 'de', 'ln', 'zh-Hant', 'ko', 'zh', 'es', 'ja', 'zh'];
+        count === 1 && first !== orders && orders.length === locales.length &&
+            orders.join() === 'compat,dict,emoji,eor,phonebk,phonetic,pinyin,searchjl,stroke,trad,unihan,zhuyin' &&
+            orders.every((collation, index) =>
+                Intl.Collator(locales[index], {collation}).resolvedOptions().collation === collation);
     ";
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Each recognized language keeps its own default and search order.
+/// The two traditional specializations have different contraction rules.
+#[test]
+fn latin_collators() {
+    let source = r"
+        const tags = ['es-MX','fr','it','sv','tr','ES-mx'];
+        const spanish = Intl.Collator('es-MX-u-co-trad', { collation:'phonebk' });
+        const swedish = Intl.Collator('sv', { collation:'trad', sensitivity:'base' });
+        const turkish = Intl.Collator('tr', { usage:'search', sensitivity:'base' });
+        Intl.Collator.supportedLocalesOf(tags).join() === 'es-MX,fr,it,sv,tr' &&
+            new Intl.Locale('sv').getCollations().join() === 'emoji,eor,trad' &&
+            new Intl.Locale('es').getCollations().join() === 'emoji,eor,trad' &&
+            spanish.resolvedOptions().locale === 'es-u-co-trad' &&
+            spanish.compare('ll','lz') > 0 && 'll'.localeCompare('lz','es') < 0 &&
+            'LL'.localeCompare('LL·','es-u-co-trad',{sensitivity:'base'}) === 0 &&
+            'll'.localeCompare('ll·','es-u-co-trad',{sensitivity:'accent',ignorePunctuation:true}) < 0 &&
+            swedish.resolvedOptions().locale === 'sv' && swedish.compare('v','W') === 0 &&
+            swedish.compare('ä','z') > 0 && 'ä'.localeCompare('z','fr') < 0 &&
+            Intl.Collator(['it','tr']).resolvedOptions().locale === 'it' &&
+            turkish.compare('I','ı') === 0 && turkish.compare('i','İ') === 0 &&
+            turkish.compare('I','i') < 0;
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Contractions, expansions and script ordering follow the selected
+/// specialization. Both languages inherit search without local overrides.
+#[test]
+fn lingala_and_sinhala() {
+    let source = r"
+        const ln = 'ln-u-co-phonetic';
+        const si = 'si-u-co-dict';
+        const phonetic = Intl.Collator(ln, {collation:'dict', sensitivity:'base'});
+        const dict = Intl.Collator('si-LK', {collation:'DICT'});
+        const search = Intl.Collator(si, {usage:'search'});
+        Intl.Collator.supportedLocalesOf(['LN-cd','si-LK',ln,si,'ln-CD']).join() ===
+            'ln-CD,si-LK,ln-u-co-phonetic,si-u-co-dict' &&
+            new Intl.Locale('ln').getCollations().join() === 'emoji,eor,phonetic' &&
+            new Intl.Locale('si').getCollations().join() === 'dict,emoji,eor' &&
+            phonetic.resolvedOptions().locale === ln &&
+            phonetic.compare('ngb','ngz') > 0 && phonetic.compare('NGb','ngz') < 0 &&
+            phonetic.compare('ngb','NgB') === 0 && 'ngb'.localeCompare('ngz','ln') < 0 &&
+            'ngb\u0323'.localeCompare('ngḅ',ln) === 0 &&
+            'ɔ'.localeCompare('o','ln',{sensitivity:'base'}) === 0 &&
+            'ɔ'.localeCompare('o',ln,{usage:'search',sensitivity:'base'}) > 0 &&
+            dict.resolvedOptions().locale === 'si' && dict.resolvedOptions().collation === 'dict' &&
+            dict.compare('ඥ','ඣ') < 0 && 'ඥ'.localeCompare('ඣ','si') > 0 &&
+            dict.compare('ඥ','ජ්ඤ') > 0 && 'ඥ'.localeCompare('ජ්ඤ',si,{sensitivity:'base'}) === 0 &&
+            dict.compare('අ','क') < 0 && dict.compare('क','a') < 0 &&
+            search.resolvedOptions().locale === 'si' && search.compare('क','a') > 0;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Arabic sort reorders the script and tailors letters, marks and
+/// presentation forms. Compatibility and search remain distinct orders.
+#[test]
+fn arabic() {
+    let source = r"
+        const tag = 'ar-u-co-compat';
+        const standard = Intl.Collator('ar-EG');
+        const classic = Intl.Collator(tag);
+        const search = Intl.Collator(tag, {usage:'search'});
+        Intl.Collator.supportedLocalesOf(['ar-EG',tag]).join() === 'ar-EG,ar-u-co-compat' &&
+            new Intl.Locale('ar').getCollations().join() === 'compat,emoji,eor' &&
+            standard.resolvedOptions().locale === 'ar' &&
+            classic.resolvedOptions().locale === tag && search.resolvedOptions().locale === 'ar' &&
+            standard.compare('ة','ت') < 0 && classic.compare('ة','ت') > 0 &&
+            standard.compare('ى','ي') < 0 && classic.compare('ى','ي') > 0 &&
+            'ة'.localeCompare('ت', 'ar', {collation: 'COMPAT'}) > 0 &&
+            standard.compare('أ','ا\u0654') === 0 && standard.compare('ة','ﺔ') === 0 &&
+            'آ'.localeCompare('ءا','ar',{sensitivity:'base'}) === 0 &&
+            standard.compare('آ','ءا') > 0 && standard.compare('ﷲ','الله') > 0 &&
+            standard.compare('َب','بَ') > 0 &&
+            standard.compare('ب','a') < 0 && classic.compare('ب','a') < 0 &&
+            search.compare('ب','a') > 0 && search.compare('ت','ة') < 0;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Korean sort compares Hanja by Hangul reading. Korean search includes
+/// archaic Jamo and retains the root search expansions used in its resets.
+#[test]
+fn korean() {
+    let source = r"
+        const standard = Intl.Collator('ko-KR');
+        const base = Intl.Collator('ko',{sensitivity:'base'});
+        const search = Intl.Collator('ko-u-co-emoji',{usage:'search'});
+        Intl.Collator.supportedLocalesOf(['ko-kr','ko','KO-KR']).join() === 'ko-KR,ko' &&
+            standard.resolvedOptions().locale === 'ko' && search.resolvedOptions().locale === 'ko' &&
+            base.compare('한국','韓國') === 0 && standard.compare('한국','韓國') < 0 &&
+            standard.compare('가','伽') < 0 && standard.compare('伽','佳') < 0 &&
+            standard.compare('각','각') === 0 && '각'.localeCompare('角','ko',{sensitivity:'base'}) === 0 &&
+            standard.compare('힣','𠀀') < 0 && standard.compare('𠀀','a') < 0 &&
+            standard.compare('\u11fa','\u1100\u1102') > 0 &&
+            search.compare('\u11fa','\u1100\u1102') === 0 &&
+            search.compare('\u1197','\u1173\u1175\u116e') === 0 &&
+            search.compare('가','伽') < 0 && search.compare('힣','a') > 0 &&
+            '가'.localeCompare('a','ko-u-co-emoji') > 0;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Korean searchjl remains an explicit collation for sort usage.
+/// Compound consonants and overlapping prefix rules survive locale resolution.
+#[test]
+fn korean_leading_consonants() {
+    let source = r"
+        const jl = Intl.Collator('ko-u-co-searchjl');
+        const base = Intl.Collator('ko', {collation:'searchjl', sensitivity:'base',ignorePunctuation:true});
+        const search = Intl.Collator('ko-u-co-searchjl', {usage:'search', sensitivity:'base'});
+        new Intl.Locale('ko').getCollations().join() === 'emoji,eor,searchjl,unihan' &&
+            jl.resolvedOptions().locale === 'ko-u-co-searchjl' && jl.resolvedOptions().usage === 'sort' &&
+            base.resolvedOptions().collation === 'searchjl' &&
+            search.resolvedOptions().collation === 'default' && search.compare('각','강') !== 0 &&
+            jl.compare('ᄀᄀ','ᄁ') === 0 && jl.compare('ㄲ','ᄁ') > 0 && jl.compare('각','강') < 0 &&
+            base.compare('ᄀᄀᄀ','ᄀ') === 0 && base.compare('ᄀᄀᄀ','ᄁᄀ') < 0 &&
+            base.compare('ᄀ-ᄀ','ᄀ') > 0 && base.compare('깎','가') === 0 &&
+            '박'.localeCompare('봄','ko-u-co-searchjl',{sensitivity:'base'}) === 0;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Chinese default and keyword orders share pinyin tone mappings.
+/// Regional and script prefixes select stroke while search inherits root.
+#[test]
+fn chinese() {
+    let source = r"
+        const pinyin = Intl.Collator('zh');
+        const hant = Intl.Collator('zh-Hant-HK');
+        const tw = Intl.Collator('zh-TW');
+        const zhuyin = Intl.Collator('zh-u-co-zhuyin');
+        const search = Intl.Collator('zh-Hant-u-co-pinyin', {usage:'search'});
+        Intl.Collator.supportedLocalesOf(['zh-Hant','zh-MO','zh','zh-hant']).join() === 'zh-Hant,zh-MO,zh' &&
+            new Intl.Locale('zh-Hant').getCollations().join() === 'emoji,eor,pinyin,stroke,unihan,zhuyin' &&
+            hant.resolvedOptions().locale === 'zh-Hant' && tw.resolvedOptions().locale === 'zh-TW' &&
+            zhuyin.resolvedOptions().collation === 'zhuyin' &&
+            pinyin.compare('吖','一') < 0 && hant.compare('吖','一') > 0 && tw.compare('吖','一') > 0 &&
+            '吖'.localeCompare('一','zh-HK',{collation:'pinyin'}) < 0 &&
+            hant.compare('一','八') < 0 && zhuyin.compare('一','八') > 0 &&
+            pinyin.compare('重','大') > 0 && pinyin.compare('重庆','大') < 0 &&
+            pinyin.compare('ā','á') < 0 && pinyin.compare('ê\u0301','ế') === 0 &&
+            hant.compare('ㄅ','a') < 0 && pinyin.compare('ㄅ','a') > 0 &&
+            pinyin.compare('一','⼀') < 0 && '(一)'.localeCompare('㈠','zh',{sensitivity:'base'}) === 0 &&
+            search.resolvedOptions().locale === 'zh-Hant' && search.compare('中','a') > 0;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// The shared radical order retains local script, kana and tone settings.
+/// Japanese era symbols and Korean Hanja use their own Unihan expansions.
+#[test]
+fn unihan() {
+    let source = r"
+        const japanese = Intl.Collator('ja-u-co-unihan');
+        const korean = Intl.Collator('ko', {collation:'unihan', sensitivity:'base'});
+        const zh = Intl.Collator('zh-Hant-u-co-unihan');
+        new Intl.Locale('ja').getCollations().join() === 'emoji,eor,unihan' &&
+            japanese.resolvedOptions().locale === 'ja-u-co-unihan' &&
+            korean.resolvedOptions().collation === 'unihan' &&
+            zh.resolvedOptions().locale === 'zh-Hant-u-co-unihan' &&
+            japanese.compare('㋿','令和') > 0 && japanese.compare('あ','ア') === 0 &&
+            japanese.compare('い','一') < 0 && japanese.compare('a','一') < 0 &&
+            korean.compare('韓','한') > 0 && korean.compare('a','一') > 0 &&
+            zh.compare('ā','á') < 0 && zh.compare('a','一') > 0 &&
+            '𠀀'.localeCompare('中','zh-TW',{collation:'unihan'}) < 0 &&
+            zh.compare('\uFDD0幺','乡') === 0 && zh.compare('\uFDD0爿','丬') === 0;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Japanese sort observes JIS order and the preceding kana. Search
+/// inherits root rules and must not share the sort customization.
+#[test]
+fn japanese_collators() {
+    let source = r"
+        const c = Intl.Collator(['ja-JP', 'en']);
+        const s = Intl.Collator('ja', {usage:'search'});
+        Intl.Collator.supportedLocalesOf(['ja-JP']).join() === 'ja-JP' &&
+            c.resolvedOptions().locale === 'ja' && !c.resolvedOptions().ignorePunctuation &&
+            s.resolvedOptions().locale === 'ja' && s.resolvedOptions().usage === 'search' &&
+            c.compare('亜','一') < 0 && s.compare('亜','一') > 0 &&
+            c.compare('あ','ア') === 0 && s.compare('あ','ア') < 0 &&
+            c.compare('あゝ','ああ') < 0 && 'あー'.localeCompare('あぁ','ja') < 0 &&
+            c.compare('Ａ','A') === 0 && c.compare('㋿','令和') < 0;
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Static locale lists, specialization inventories and resolved options
+/// agree. Unsupported options cannot replace a supported keyword.
+#[test]
+fn installed_locales() {
+    let source = r"
+        let reads = '';
+        let list = ['qaa', { toString(){ reads += 'D'; return 'deu-u-co-phonebk'; } }, 'th-TH'];
+        const tags = Intl.Collator.supportedLocalesOf(list, {
+            get localeMatcher(){ reads += 'M'; return 'lookup'; }
+        });
+        const book = Intl.Collator(list, {
+            get collation(){ reads += 'C'; list[1] = 'en'; return 'pinyin'; }
+        });
+        const tag = 'de-u-co-phonebk';
+        const same = Intl.Collator(tag, {collation:'PHONEBK'});
+        const other = Intl.Collator(tag, {collation:'eor'});
+        const search = Intl.Collator(tag, {usage:'search', sensitivity:'base'});
+        reads === 'DMDC' && tags.join() === 'de-u-co-phonebk,th-TH' &&
+            new Intl.Locale('de-DE').getCollations().join() === 'emoji,eor,phonebk' &&
+            new Intl.Locale('th').getCollations().join() === 'emoji,eor' &&
+            book.resolvedOptions().collation === 'phonebk' &&
+            book.resolvedOptions().locale === tag && same.resolvedOptions().locale === tag &&
+            other.resolvedOptions().locale === 'de' && other.resolvedOptions().collation === 'eor' &&
+            search.resolvedOptions().locale === 'de' && search.resolvedOptions().collation === 'default' &&
+            book.compare('Ö','OE') > 0 && 'Ö'.localeCompare('OE','de') < 0 &&
+            search.compare('Müller','Mueller') === 0 &&
+            Intl.Collator('en', {collation:'phonebk'}).resolvedOptions().collation === 'default';
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Thai sort uses shifted punctuation by default. Search uses distinct
+/// locale data, and an explicit boolean overrides either default.
+#[test]
+fn punctuation_defaults() {
+    let source = r"
+        const sort = Intl.Collator('th-TH');
+        const search = Intl.Collator('th', {usage:'search'});
+        const unshifted = Intl.Collator('th', {ignorePunctuation:false});
+        const specialized = Intl.Collator('th-u-co-eor');
+        sort.resolvedOptions().locale === 'th' && sort.resolvedOptions().ignorePunctuation &&
+            sort.compare('กฯๆ','ก') === 0 && 'ก'.localeCompare('a','th') < 0 &&
+            !search.resolvedOptions().ignorePunctuation && search.compare('ก','a') > 0 &&
+            !unshifted.resolvedOptions().ignorePunctuation && unshifted.compare('กฯ','ก') > 0 &&
+            specialized.resolvedOptions().ignorePunctuation && specialized.compare('!a','a') === 0;
+    ";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Mixed-script decimal digits form one run. Equal strings must have
+/// the same relative order even when a third shares an initial digit.
+#[test]
+fn numeric_prefix() {
+    let source = r"
+        const compare = Intl.Collator('th', { numeric: true }).compare;
+        compare('2๘', '28') === 0 && compare('28', '2a') > 0 && compare('2๘', '2a') > 0;
+    ";
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(
+        run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
+        Value::Boolean(true)
+    );
 }
 
 /// Convert the two operands before reading locales or options. Each getter
@@ -253,6 +608,26 @@ fn restored_comparator() {
             var cmp = c.compare;
             var aliases = { collator: c, compare: cmp };
             var other = Intl.Collator('en', { collation: 'eor' });
+            var de = Intl.Collator('de-u-co-phonebk-kf-upper-kn-false');
+            var german = de.compare;
+            var th = Intl.Collator('th');
+            var es = Intl.Collator('es-u-co-trad');
+            var sv = Intl.Collator('sv', {collation:'trad', sensitivity:'base'});
+            var ja = Intl.Collator('ja');
+            var japanese = ja.compare;
+            var ln = Intl.Collator('ln-u-co-phonetic-kf-upper-kn-false');
+            var si = Intl.Collator('si', {collation:'dict', sensitivity:'base'});
+            var sinhala = si.compare;
+            var ar = Intl.Collator('ar-u-co-compat');
+            var arabic = ar.compare;
+            var ko = Intl.Collator('ko', {sensitivity:'base'});
+            var korean = ko.compare;
+            var zh = Intl.Collator('zh-Hant-u-co-pinyin-kf-upper-kn-false');
+            var chinese = zh.compare;
+            var tw = Intl.Collator('zh-TW');
+            var uni = Intl.Collator('ja-u-co-unihan');
+            var byRadical = uni.compare;
+            var jl = Intl.Collator('ko-u-co-searchjl', {sensitivity:'base'});
         ",
         CompileOptions::default(),
         &policy,
@@ -264,6 +639,27 @@ fn restored_comparator() {
             c === aliases.collator && cmp === c.compare && cmp === aliases.compare &&
                 c.resolvedOptions().locale === 'en-u-co-emoji-kf-upper-kn' &&
                 other.resolvedOptions().locale === 'en' && other.compare('ʔ', '') === 0 &&
+                de.resolvedOptions().locale === 'de-u-co-phonebk-kf-upper-kn-false' &&
+                german === de.compare && german('Ä','AE') > 0 &&
+                th.resolvedOptions().locale === 'th' && th.compare('ฯ', '') === 0 &&
+                es.resolvedOptions().locale === 'es-u-co-trad' && es.compare('ch','cz') > 0 &&
+                sv.resolvedOptions().collation === 'trad' && sv.compare('w','v') === 0 &&
+                ja.resolvedOptions().locale === 'ja' && japanese === ja.compare &&
+                japanese('がゝ', 'ガヽ') === 0 && japanese('亜','一') < 0 &&
+                ln.resolvedOptions().locale === 'ln-u-co-phonetic-kf-upper-kn-false' &&
+                ln.compare('kp','kz') > 0 && ln.compare('KP','kp') < 0 &&
+                si.resolvedOptions().collation === 'dict' && sinhala === si.compare &&
+                sinhala('ඥ','ජ්ඤ') === 0 && sinhala('ක','a') < 0 &&
+                ar.resolvedOptions().locale === 'ar-u-co-compat' && arabic === ar.compare &&
+                arabic('ة','ت') > 0 && arabic('ب','a') < 0 &&
+                ko.resolvedOptions().locale === 'ko' && korean === ko.compare &&
+                korean('한국','韓國') === 0 && korean('가','a') < 0 &&
+                zh.resolvedOptions().locale === 'zh-Hant-u-co-pinyin-kf-upper-kn-false' &&
+                chinese === zh.compare && chinese('重庆','大') < 0 && chinese('吖','一') < 0 &&
+                tw.resolvedOptions().locale === 'zh-TW' && tw.compare('吖','一') > 0 &&
+                uni.resolvedOptions().locale === 'ja-u-co-unihan' && byRadical === uni.compare &&
+                byRadical('𠀀','中') < 0 && byRadical('㋿','令和') > 0 &&
+                jl.resolvedOptions().locale === 'ko-u-co-searchjl' && jl.compare('ᄀᄀᄀ','깍') === 0 &&
                 cmp('🏳️‍🌈', '🏳‍🌈') === 0 &&
                 cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
         ",

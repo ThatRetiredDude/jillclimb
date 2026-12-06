@@ -4,11 +4,12 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 
 use collation::{capacity, compare};
-use collator_style::{CaseFirst, Collation, Sensitivity, Settings, Usage};
+use collator_style::{CaseFirst, Collation, Locale, Order, Sensitivity, Settings, Usage};
 use policy::Fault;
 use utf16::CodePoint;
 
@@ -28,6 +29,250 @@ fn check(settings: Settings, a: &str, b: &str, expected: Ordering) {
         "{settings:?} {a:?} {b:?}"
     );
     assert_eq!(order(settings, &units(b), &units(a)), expected.reverse());
+}
+
+/// German search imports both root search and phonebook expansions.
+/// Canonical equivalents and skipped lower-class accents survive expansion.
+#[test]
+fn german() {
+    let standard = Order::sort(Locale::German);
+    let search = Order::search(Locale::German);
+    let phonebook = Order::new(Locale::German, Usage::SortBy(Collation::Phonebook)).unwrap();
+    for order in [standard, search, phonebook] {
+        let settings = Settings {
+            order,
+            ..Settings::default()
+        };
+        for (umlaut, expanded) in [("Ä", "AE"), ("ö", "oe"), ("Ü", "UE")] {
+            check(
+                settings,
+                umlaut,
+                expanded,
+                if order == standard {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                },
+            );
+        }
+        check(settings, "ä\u{323}", "a\u{323}\u{308}", Ordering::Equal);
+        let base = Settings {
+            sensitivity: Sensitivity::Base,
+            ..settings
+        };
+        check(
+            base,
+            "Müller",
+            "Mueller",
+            if order == standard {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            },
+        );
+        check(
+            base,
+            "≠",
+            "=",
+            if order == search {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            },
+        );
+    }
+}
+
+/// Thai reordering preserves the digit group and preposed-vowel contractions.
+/// Shifted handling affects both newly variable signs, but retains letters.
+#[test]
+fn thai() {
+    let settings = Settings {
+        order: Order::sort(Locale::Thai),
+        ..Settings::default()
+    };
+    for (a, b) in [
+        ("\u{1d371}", "ก"),
+        ("ก", "a"),
+        ("ฺ", "a"),
+        ("เก", "ข"),
+        ("ฯ", "๚"),
+        ("๛", "ๆ"),
+        ("๎", "์"),
+        ("์", "็"),
+        ("ํ", "ะ"),
+        ("า", "ๅ"),
+        ("าํ", "ํา"),
+        ("ํา", "ำ"),
+        ("ๅํ", "ํๅ"),
+        ("ไ", "ฺ"),
+    ] {
+        check(settings, a, b, Ordering::Less);
+    }
+    let shifted = Settings {
+        ignore_punctuation: true,
+        ..settings
+    };
+    check(shifted, "กฯๆ", "ก", Ordering::Equal);
+    check(shifted, "กฺ", "ก", Ordering::Greater);
+    let base = Settings {
+        sensitivity: Sensitivity::Base,
+        ..settings
+    };
+    check(base, "า", "ๅ", Ordering::Equal);
+    check(base, "ำ", "าํ", Ordering::Equal);
+}
+
+/// Locale rules apply to both default sorting and search. Importing
+/// search preserves disjoint root rules such as Korean Jamo equivalence.
+#[test]
+fn latin_letters() {
+    for (locale, pairs) in [
+        (Locale::Spanish, [("n", "ñ"), ("Ñ", "o"), ("ch", "cz")]),
+        (Locale::Swedish, [("z", "å"), ("å", "ä"), ("ä", "ö")]),
+        (Locale::Turkish, [("ç", "d"), ("ı", "i"), ("ş", "t")]),
+    ] {
+        for order in [Order::sort(locale), Order::search(locale)] {
+            let settings = Settings {
+                order,
+                sensitivity: Sensitivity::Base,
+                ..Settings::default()
+            };
+            for (left, right) in pairs {
+                check(settings, left, right, Ordering::Less);
+            }
+            if order.usage() == Usage::Search {
+                check(settings, "각", "가ᄀ", Ordering::Equal);
+                check(settings, "l", "l·", Ordering::Less);
+            }
+        }
+    }
+    let turkish = Settings {
+        order: Order::sort(Locale::Turkish),
+        sensitivity: Sensitivity::Base,
+        ..Settings::default()
+    };
+    check(turkish, "I", "ı", Ordering::Equal);
+    check(turkish, "İ", "i", Ordering::Equal);
+    check(turkish, "I\u{323}\u{307}", "İ", Ordering::Equal);
+    check(turkish, "I\u{300}\u{307}", "İ", Ordering::Less);
+}
+
+/// Traditional Spanish contracts CH and LL. Swedish extends thorn
+/// with H and gives V and W the same primary only in traditional order.
+#[test]
+fn traditional() {
+    let trad = Usage::Locale(Collation::Traditional);
+    let mut settings = Settings {
+        order: Order::new(Locale::Spanish, trad).unwrap(),
+        sensitivity: Sensitivity::Base,
+        ..Settings::default()
+    };
+    check(settings, "ch", "cz", Ordering::Greater);
+    check(settings, "Ch", "CH", Ordering::Equal);
+    check(settings, "ll", "lz", Ordering::Greater);
+    check(settings, "cH", "cz", Ordering::Less);
+    for end in ["ll", "Ll", "LL", "llll", "llLl"] {
+        for ignore_punctuation in [true, false] {
+            let dotted = format!("{end}·");
+            let base = Settings {
+                ignore_punctuation,
+                ..settings
+            };
+            check(base, end, &dotted, Ordering::Equal);
+            let accent = Settings {
+                sensitivity: Sensitivity::Accent,
+                ..base
+            };
+            check(accent, end, &dotted, Ordering::Less);
+        }
+    }
+    settings.order = Order::new(Locale::Swedish, trad).unwrap();
+    check(settings, "W", "v", Ordering::Equal);
+    check(settings, "þ", "th", Ordering::Equal);
+    check(settings, "Þ", "TH", Ordering::Equal);
+    settings.order = Order::sort(Locale::Swedish);
+    check(settings, "W", "v", Ordering::Greater);
+    assert!(Order::new(Locale::German, trad).is_none());
+}
+
+/// Every adjacent JIS pair respects the order in the pinned tailoring.
+/// Untailored Han follows JIS and moves with it before other scripts.
+#[test]
+fn japanese_primaries() {
+    let settings = Settings {
+        order: Order::sort(Locale::Japanese),
+        ..Settings::default()
+    };
+    let xml = fs::read_to_string(env::var_os("JAPANESE").unwrap()).unwrap();
+    let (_, rows) = xml.split_once("&[last regular]<*").unwrap();
+    let points = units(rows.lines().next().unwrap());
+    assert_eq!(points.len(), 6355);
+    for pair in points.windows(2) {
+        assert_eq!(order(settings, &pair[..1], &pair[1..]), Ordering::Less);
+    }
+    for (a, b) in [
+        ("㍾", "㍽"),
+        ("㍼", "㍻"),
+        ("㍻", "㋿"),
+        ("㋿", "令和"),
+        ("z", "ぁ"),
+        ("ん", "亜"),
+        ("亜", "一"),
+        ("一", "丂"),
+        ("丂", "𠀀"),
+        ("𠀀", "α"),
+        ("⼀", "α"),
+        ("あ", "ㄅ"),
+    ] {
+        check(settings, a, b, Ordering::Less);
+    }
+    let search = Settings {
+        order: Order::search(Locale::Japanese),
+        ..settings
+    };
+    check(search, "亜", "一", Ordering::Greater);
+    check(search, "あ", "α", Ordering::Greater);
+}
+
+/// Kana length and iteration marks depend on the contiguous preceding
+/// letters. An incomplete prefix or intervening mark keeps its own mapping.
+#[test]
+fn japanese_contexts() {
+    let settings = Settings {
+        order: Order::sort(Locale::Japanese),
+        ..Settings::default()
+    };
+    for (a, b) in [
+        ("ＡＢ１２", "AB12"),
+        ("＇＃＼", "'#\\"),
+        ("　￣", "  "),
+        ("あア", "ｱｱ"),
+        ("がゝ", "カ\u{3099}ヽ"),
+        ("ギヾ", "き\u{3099}ゝ\u{3099}"),
+        ("が", "カ\u{3099}"),
+        ("ぱー", "パー"),
+    ] {
+        check(settings, a, b, Ordering::Equal);
+    }
+    for (a, b) in [
+        ("あー", "あぁ"),
+        ("あぁ", "あゝ"),
+        ("あゝ", "ああ"),
+        ("がか", "がゝ"),
+        ("がゝ", "がが"),
+        ("より", "ゟ"),
+        ("コト", "ヿ"),
+    ] {
+        check(settings, a, b, Ordering::Less);
+    }
+    let base = Settings {
+        sensitivity: Sensitivity::Base,
+        ..settings
+    };
+    check(base, "がー", "かあ", Ordering::Equal);
+    check(base, "か\u{334}\u{3099}ー", "がー", Ordering::Less);
+    check(base, "きゝ\u{334}\u{3099}", "きぎ", Ordering::Equal);
 }
 
 /// Every adjacent pair must have the same order, including ties, as the keys in
@@ -134,7 +379,7 @@ fn mappings() {
     check(base, "l·", "l", Ordering::Equal);
     check(
         Settings {
-            usage: Usage::Search,
+            order: Order::search(Locale::English),
             ..base
         },
         "l·",
@@ -160,7 +405,7 @@ fn mappings() {
 #[test]
 fn arabic_and_thai_search() {
     let settings = Settings {
-        usage: Usage::Search,
+        order: Order::search(Locale::English),
         ..Settings::default()
     };
     let base = Settings {
@@ -198,7 +443,7 @@ fn arabic_and_thai_search() {
 #[test]
 fn korean_and_symbol_search() {
     let settings = Settings {
-        usage: Usage::Search,
+        order: Order::search(Locale::English),
         ..Settings::default()
     };
     for (left, right) in [("각", "가ᄀ"), ("깨", "ᄀ가ᅵ"), ("ᆳ", "ᄅᄉ"), ("ᅰ", "ᅮᅥᅵ")]
@@ -218,7 +463,7 @@ fn korean_and_symbol_search() {
     check(base, "=\u{338}", "≠", Ordering::Equal);
     check(
         Settings {
-            usage: Usage::Sort,
+            order: Order::sort(Locale::English),
             ..base
         },
         "=",
@@ -232,7 +477,7 @@ fn korean_and_symbol_search() {
 #[test]
 fn european_order() {
     let settings = Settings {
-        usage: Usage::SortBy(Collation::Eor),
+        order: Order::new(Locale::English, Usage::SortBy(Collation::Eor)).unwrap(),
         ..Settings::default()
     };
     for (a, b) in [
@@ -284,7 +529,7 @@ fn european_order() {
 #[test]
 fn emoji_order() {
     let settings = Settings {
-        usage: Usage::Locale(Collation::Emoji),
+        order: Order::new(Locale::English, Usage::Locale(Collation::Emoji)).unwrap(),
         ..Settings::default()
     };
     for (a, b) in [
@@ -347,17 +592,354 @@ fn numbers() {
     check(Settings::default(), "\u{20c4}", "1", Ordering::Less);
 }
 
+/// Sinhala special groups precede its reordered scripts. Search and the
+/// inherited root sort specializations leave those scripts in root order.
+#[test]
+fn sinhala_scripts() {
+    let si = Locale::Sinhala;
+    for order in [
+        Order::sort(si),
+        Order::new(si, Usage::SortBy(Collation::Dictionary)).unwrap(),
+    ] {
+        let settings = Settings {
+            order,
+            numeric: true,
+            ..Settings::default()
+        };
+        let sequence = [
+            "€", "2", "10", "අ", "ඖ", "ං", "ඃ", "ක", "ॐ", "ক", "ਕ", "ક", "କ", "க", "క", "ಕ", "ക",
+            "a", "ꯀ",
+        ];
+        for (&a, &b) in sequence.iter().zip(&sequence[1..]) {
+            check(settings, a, b, Ordering::Less);
+        }
+        check(settings, "෨", "02", Ordering::Equal);
+        check(settings, "කෝ", "කෝ", Ordering::Equal);
+    }
+    for order in [
+        Order::search(si),
+        Order::new(si, Usage::Locale(Collation::Emoji)).unwrap(),
+        Order::new(si, Usage::Locale(Collation::Eor)).unwrap(),
+    ] {
+        let settings = Settings {
+            order,
+            ..Settings::default()
+        };
+        check(settings, "අ", "a", Ordering::Greater);
+        check(settings, "अ", "අ", Ordering::Less);
+    }
+}
+
+/// Arabic hamza forms differ by secondary weight while diacritics and
+/// ligature forms can differ only at tertiary strength.
+#[test]
+fn arabic_strengths() {
+    let settings = Settings {
+        order: Order::sort(Locale::Arabic),
+        ..Settings::default()
+    };
+    let base = Settings {
+        sensitivity: Sensitivity::Base,
+        ..settings
+    };
+    let accent = Settings {
+        sensitivity: Sensitivity::Accent,
+        ..settings
+    };
+    let chain = ["ء", "أ", "ؤ", "إ", "ئ", "ى\u{655}", "ا"];
+    for (&a, &b) in chain.iter().zip(&chain[1..]) {
+        check(base, a, b, Ordering::Equal);
+        check(accent, a, b, Ordering::Less);
+    }
+    for (a, b) in [("", "َ"), ("َ", "ِ"), ("بسم الله الرحمن الرحيم", "﷽")] {
+        check(accent, a, b, Ordering::Equal);
+        check(settings, a, b, Ordering::Less);
+    }
+    check(settings, "أ", "ا\u{654}", Ordering::Equal);
+    check(settings, "ی", "ى", Ordering::Less);
+    check(settings, "َب", "بَ", Ordering::Greater);
+    let shifted = Settings {
+        ignore_punctuation: true,
+        ..settings
+    };
+    check(shifted, "؟ـَ", "؟ـ", Ordering::Equal);
+    check(shifted, "؟ـَ", "", Ordering::Equal);
+    check(settings, "9", "ء", Ordering::Less);
+    check(settings, "ء", "a", Ordering::Less);
+    check(settings, "a", "ܐ", Ordering::Less);
+    check(settings, "\u{200e}ا", "ا", Ordering::Equal);
+}
+
+/// Each adjacent pair in a Korean reading has the same primary weights
+/// and increasing secondary weights, including two- and three-Jamo resets.
+#[test]
+fn korean_readings() {
+    let secondary = Settings {
+        order: Order::sort(Locale::Korean),
+        sensitivity: Sensitivity::Accent,
+        ..Settings::default()
+    };
+    let primary = Settings {
+        sensitivity: Sensitivity::Base,
+        ..secondary
+    };
+    let xml = fs::read_to_string(env::var_os("KOREAN").unwrap()).unwrap();
+    let section = xml.split_once("[reorder Hang Hani]").unwrap().1;
+    let rules = section.split_once("]]></cr>").unwrap().0;
+    let mut count = 0;
+    for line in rules.lines() {
+        let Some(line) = line.trim().strip_prefix('&') else {
+            continue;
+        };
+        let (reading, list) = line.split_once("<<").unwrap();
+        let mut previous = reading.to_owned();
+        for letter in list.trim_start_matches('*').chars() {
+            let current = letter.to_string();
+            check(primary, reading, &current, Ordering::Equal);
+            check(secondary, &previous, &current, Ordering::Less);
+            previous = current;
+            count += 1;
+        }
+    }
+    assert_eq!(count, 7476);
+}
+
+/// Every adjacent pair in each full CLDR order stays distinct, including
+/// supplementary ideographs and characters with explicit root mappings.
+#[test]
+fn chinese_orders() {
+    let xml = fs::read_to_string(env::var_os("CHINESE").unwrap()).unwrap();
+    for (collation, count) in [
+        (Collation::Pinyin, 44_669),
+        (Collation::Stroke, 102_038),
+        (Collation::Zhuyin, 41_309),
+    ] {
+        let settings = Settings {
+            order: Order::new(Locale::Chinese, Usage::SortBy(collation)).unwrap(),
+            sensitivity: Sensitivity::Base,
+            ..Settings::default()
+        };
+        let header = format!("<collation type='{}'>", collation.name());
+        let section = xml
+            .split_once(&header)
+            .unwrap()
+            .1
+            .split_once("]]></cr>")
+            .unwrap()
+            .0;
+        let mut seen = BTreeSet::new();
+        let mut next = None;
+        // When a rule assigns a character twice, its last position wins.
+        for line in section.lines().rev() {
+            let Some(sequence) = line.trim().strip_prefix("<*") else {
+                continue;
+            };
+            let sequence = sequence.split('#').next().unwrap().trim();
+            for c in sequence.chars().rev() {
+                if !seen.insert(c) {
+                    continue;
+                }
+                if let Some(following) = next {
+                    check(
+                        settings,
+                        c.encode_utf8(&mut [0; 4]),
+                        char::encode_utf8(following, &mut [0; 4]),
+                        Ordering::Less,
+                    );
+                }
+                next = Some(c);
+            }
+        }
+        assert_eq!(seen.len(), count);
+    }
+}
+
+/// Multi-character index markers and exceptional word readings compare
+/// at their prescribed positions without losing truncated prefixes.
+#[test]
+fn chinese_contexts() {
+    let standard = Settings {
+        order: Order::sort(Locale::Chinese),
+        ..Settings::default()
+    };
+    check(standard, "\u{fdd0}A", "吖", Ordering::Less);
+    check(standard, "\u{fdd0}", "吖", Ordering::Greater);
+    check(standard, "𣐯", "重庆", Ordering::Less);
+    check(standard, "弞", "沈阳", Ordering::Less);
+    check(standard, "銺", "藏文", Ordering::Less);
+    check(standard, "重", "大", Ordering::Greater);
+    check(standard, "重庆", "大", Ordering::Less);
+    check(standard, "ê\u{301}", "ế", Ordering::Equal);
+    check(standard, "e\u{302}", "ê", Ordering::Equal);
+    // A lower combining class does not block either part of the
+    // circumflex plus acute contraction (UTS #10 WF5 and S2.1).
+    check(
+        standard,
+        "ế\u{316}",
+        "e\u{316}\u{302}\u{301}",
+        Ordering::Equal,
+    );
+    check(standard, "ế", "ế\u{316}", Ordering::Less);
+    check(standard, "ê\u{304}", "ế\u{316}", Ordering::Less);
+    let stroke = Settings {
+        order: Order::sort(Locale::TraditionalChinese),
+        ..standard
+    };
+    check(stroke, "\u{fdd0}\u{2801}", "一", Ordering::Less);
+    check(stroke, "一", "⼀", Ordering::Less);
+    check(stroke, "ㄅ", "a", Ordering::Less);
+    check(stroke, "a", "ꀀ", Ordering::Less);
+}
+
+/// Unihan follows the full radical-stroke order across block boundaries.
+/// Some radical index markers refer to a different ideograph than their name.
+#[test]
+fn unihan_order() {
+    let data = fs::read_to_string(env::var_os("FRACTIONAL").unwrap()).unwrap();
+    let mut points = Vec::new();
+    for line in data.lines().filter(|line| line.starts_with("[radical ")) {
+        if line == "[radical end]" {
+            break;
+        }
+        let (_, series) = line.split_once(':').unwrap();
+        let mut range = false;
+        for c in series.strip_suffix(']').unwrap().chars() {
+            if c == '-' {
+                range = true;
+            } else if range {
+                let start = points.pop().unwrap();
+                points.extend(start..=c);
+                range = false;
+            } else {
+                points.push(c);
+            }
+        }
+        assert!(!range);
+    }
+    assert_eq!(points.len(), 101_997);
+    let settings = Settings {
+        order: Order::new(Locale::Korean, Usage::SortBy(Collation::Unihan)).unwrap(),
+        sensitivity: Sensitivity::Base,
+        ..Settings::default()
+    };
+    for pair in points.windows(2) {
+        check(
+            settings,
+            pair[0].encode_utf8(&mut [0; 4]),
+            pair[1].encode_utf8(&mut [0; 4]),
+            Ordering::Less,
+        );
+    }
+    for locale in [Locale::Chinese, Locale::Japanese, Locale::Korean] {
+        let settings = Settings {
+            order: Order::new(locale, Usage::Locale(Collation::Unihan)).unwrap(),
+            ..Settings::default()
+        };
+        check(settings, "\u{fdd0}幺", "乡", Ordering::Equal);
+        check(settings, "\u{fdd0}爿", "丬", Ordering::Equal);
+        check(settings, "\u{fdd0}", "一", Ordering::Greater);
+        check(settings, "⼀", "一", Ordering::Greater);
+        check(settings, "㍻", "平成", Ordering::Greater);
+        check(settings, "𠀀", "中", Ordering::Less);
+        check(settings, "豈", "豈", Ordering::Equal);
+    }
+}
+
+/// Korean leading-consonant search distinguishes vowels and codas only
+/// after the primary level. Repeated leading Jamo match overlapping prefixes.
+#[test]
+fn leading_jamo() {
+    let variant = Settings {
+        order: Order::new(Locale::Korean, Usage::Locale(Collation::Jamo)).unwrap(),
+        numeric: true,
+        ignore_punctuation: true,
+        ..Settings::default()
+    };
+    let base = Settings {
+        sensitivity: Sensitivity::Base,
+        ..variant
+    };
+    for syllable in '가'..='힣' {
+        let start = (u32::from(syllable) - 0xac00) / 588;
+        let lead = char::from_u32(0x1100 + start).unwrap();
+        check(
+            base,
+            syllable.encode_utf8(&mut [0; 4]),
+            lead.encode_utf8(&mut [0; 4]),
+            Ordering::Equal,
+        );
+    }
+    for (single, compound, compatibility) in [
+        ("ᄀ", "ᄁ", "ㄲ"),
+        ("ᄃ", "ᄄ", "ㄸ"),
+        ("ᄇ", "ᄈ", "ㅃ"),
+        ("ᄉ", "ᄊ", "ㅆ"),
+        ("ᄌ", "ᄍ", "ㅉ"),
+    ] {
+        check(variant, &single.repeat(2), compound, Ordering::Equal);
+        check(variant, compound, compatibility, Ordering::Less);
+        check(base, single, compatibility, Ordering::Equal);
+        let mut run = single.to_owned();
+        for _ in 1..12 {
+            let longer = format!("{run}{single}");
+            check(base, &longer, single, Ordering::Equal);
+            check(variant, &longer, &run, Ordering::Greater);
+            run = longer;
+        }
+        check(base, &run, &format!("{compound}{single}"), Ordering::Less);
+        for gap in ["-", "ᅡ", "\u{300}", "\u{200d}", "02", "𠀀"] {
+            let left = format!("{single}{gap}{single}");
+            let right = format!("{single}{gap}");
+            check(base, &left, &right, Ordering::Greater);
+        }
+    }
+}
+
 /// Each visit to either input can be interrupted. Insufficient scratch
 /// aborts the comparison before returning any ordering.
 #[test]
 fn cancellation_and_capacity() {
+    interrupted(
+        Order::new(Locale::Korean, Usage::SortBy(Collation::Jamo)).unwrap(),
+        "ᄀᄀᄀᄀ각ㄲ깎",
+    );
+    interrupted(
+        Order::new(Locale::Japanese, Usage::Locale(Collation::Unihan)).unwrap(),
+        "\u{fdd0}幺𠀀㋿あー",
+    );
+    interrupted(Order::sort(Locale::Chinese), "𣐯重庆ế⼀a");
+    interrupted(Order::sort(Locale::TraditionalChinese), "\u{fdd0}⠁一㈠ㄅ");
+    interrupted(
+        Order::new(Locale::Chinese, Usage::Locale(Collation::Zhuyin)).unwrap(),
+        "ㄅ略ˇ",
+    );
+    interrupted(Order::sort(Locale::Korean), "가角伽佳韓國a");
+    interrupted(Order::search(Locale::Korean), "ᆗᅴᅮᇺᄀᄂ");
+    interrupted(Order::sort(Locale::Arabic), "أَ﷽ءَا");
+    interrupted(
+        Order::new(Locale::Lingala, Usage::Locale(Collation::Phonetic)).unwrap(),
+        "ngḅ-NgBɔ",
+    );
+    interrupted(
+        Order::new(Locale::Sinhala, Usage::SortBy(Collation::Dictionary)).unwrap(),
+        "ඥජ්ඤ෨aक",
+    );
+    let emoji = Order::new(Locale::English, Usage::SortBy(Collation::Emoji)).unwrap();
+    interrupted(emoji, "и\u{327}\u{306}0٢𝟛-ß각🏳️‍🌈🏳\u{fe0f}\u{200d}");
+    interrupted(
+        Order::sort(Locale::Japanese),
+        "がゝぱー亜㋿きゝ\u{334}\u{3099}α",
+    );
+}
+
+fn interrupted(order: Order, data: &str) {
     let settings = Settings {
         numeric: true,
         ignore_punctuation: true,
-        usage: Usage::SortBy(Collation::Emoji),
+        order,
         ..Settings::default()
     };
-    let text = units("и\u{327}\u{306}0٢𝟛-ß각🏳️‍🌈🏳\u{fe0f}\u{200d}");
+    let text = units(data);
     let size = capacity::<()>(&text, &text, || Ok(())).unwrap();
     let mut scratch = vec![0; size];
     assert_eq!(

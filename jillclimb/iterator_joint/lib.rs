@@ -11,7 +11,7 @@ use heap::{
 };
 use intrinsic::{IteratorMethod, ReflectMethod, WellKnownSymbol};
 use iterator_record::{Progress, Protocol, Record};
-use key_list::{Array, as_key, as_value};
+use key_list::Array;
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, PropertyKey, Value};
 
@@ -577,7 +577,7 @@ impl Field {
                 return proxy_trap::reflect(
                     heap,
                     ReflectMethod::GetOwnPropertyDescriptor,
-                    Arguments::Two([Value::Object(source), as_value(key)]),
+                    Arguments::Two([Value::Object(source), key.value()]),
                     (),
                 );
             }
@@ -740,7 +740,7 @@ fn stage_keys<E>(
         *row = [
             Value::Undefined,
             Value::Undefined,
-            as_value(key),
+            key.value(),
             Value::Undefined,
         ];
     }
@@ -752,7 +752,7 @@ fn stage_keys<E>(
 
 fn read_key<E>(rows: &Rows, index: u32) -> Result<PropertyKey, Fault<E>> {
     let [_, _, name, _] = rows.get(size(index)?).ok_or(Fault::InvalidState)?;
-    as_key(*name).ok_or(Fault::InvalidState)
+    PropertyKey::from_value(*name).ok_or(Fault::InvalidState)
 }
 
 fn captured<E>(rows: &Rows, index: u32) -> Result<JointItem, Fault<E>> {

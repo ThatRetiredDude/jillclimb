@@ -71,19 +71,16 @@ where
     F: Slot<Task> + Slot<lower_function::Step>,
 {
     if node.kind == Kind::ExportDeclaration {
-        let child = node.first_child.ok_or(Fault::InvalidState)?;
+        let child = pass.definition_head(node)?;
         declare(pass, pass.node(child)?, true)?;
         return pass.push(dst, Task::Node(child));
     }
     if node.kind == Kind::ExportDefault {
-        let child = node.first_child.ok_or(Fault::InvalidState)?;
+        let child = pass.definition_head(node)?;
         let declaration = pass.node(child)?;
         let exported = pass.string("default".encode_utf16())?;
         let named_class = declaration.kind == Kind::ClassDeclaration
-            && pass
-                .node(declaration.first_child.ok_or(Fault::InvalidState)?)?
-                .kind
-                == Kind::BindingIdentifier;
+            && pass.node(pass.definition_head(declaration)?)?.kind == Kind::BindingIdentifier;
         if lower_function::is_declaration(declaration.kind) || named_class {
             let local = hoisted(pass, declaration, Some(exported))?;
             pass.module_entry(ModuleEntry::Export { local, exported })?;
@@ -116,7 +113,7 @@ where
     H: CodeHost,
     F: Slot<Task> + Slot<lower_function::Step>,
 {
-    let first = node.first_child.ok_or(Fault::InvalidState)?;
+    let first = pass.definition_head(node)?;
     let identifier = pass.node(first)?;
     let named = identifier.kind == Kind::BindingIdentifier;
     let name = if named {

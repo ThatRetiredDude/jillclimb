@@ -50,6 +50,7 @@ pub struct Program<B> {
     buffer: B,
     image: Image,
     options: CompileOptions,
+    highest_handler_end: Target,
 }
 
 impl<B: AsRef<[u8]>> Program<B> {
@@ -107,7 +108,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         let mut verification = header.read_payload(host, &mut memory, decoder, buffer.as_mut())?;
         let options = header.options;
         let mut image = header.image;
-        match verify_image(
+        let highest_handler_end = match verify_image(
             host,
             &mut verification,
             &mut image,
@@ -120,7 +121,7 @@ impl<B: AsRef<[u8]>> Program<B> {
                 return Err(SnapshotError::Invalid);
             }
             result => result?,
-        }
+        };
         if image.work != header.work {
             return Err(SnapshotError::Invalid);
         }
@@ -130,6 +131,7 @@ impl<B: AsRef<[u8]>> Program<B> {
                 buffer,
                 image,
                 options,
+                highest_handler_end,
             },
             memory,
         ))
@@ -177,6 +179,7 @@ impl<B: AsRef<[u8]>> Program<B> {
             buffer: self.bytes()?,
             image: self.image,
             options: self.options,
+            highest_handler_end: self.highest_handler_end,
         })
     }
 
@@ -202,6 +205,7 @@ impl<B: AsRef<[u8]>> Program<B> {
             buffer,
             image: self.image,
             options: self.options,
+            highest_handler_end: self.highest_handler_end,
         };
         Ok((program, guard))
     }
@@ -228,6 +232,12 @@ impl<B: AsRef<[u8]>> Program<B> {
 
     pub const fn verify_work(&self) -> usize {
         self.image.work
+    }
+
+    /// No handler covers its own target or a later instruction. A positive
+    /// answer still requires a search within the current function's bounds.
+    pub const fn may_have_handler(&self, at: Target) -> bool {
+        at.0 < self.highest_handler_end.0
     }
 
     fn bytes(&self) -> Option<&[u8]> {
@@ -517,11 +527,13 @@ impl<H: CodeHost> Builder<H> {
             return Err(Fault::InvalidState);
         }
         let mut image = self.image;
-        verify_image(host, budget, &mut image, self.buffer.as_ref(), self.options).await?;
+        let highest_handler_end =
+            verify_image(host, budget, &mut image, self.buffer.as_ref(), self.options).await?;
         Ok(Program {
             image,
             buffer: self.buffer,
             options: self.options,
+            highest_handler_end,
         })
     }
 }
@@ -532,14 +544,14 @@ async fn verify_image<H>(
     image: &mut Image,
     bytes: &[u8],
     options: CompileOptions,
-) -> Result<(), Fault<H::Error>>
+) -> Result<Target, Fault<H::Error>>
 where
     H: CodeHost,
 {
     let before = budget.used(Resource::VerifyWork);
     let bytes = image.view(bytes).ok_or(Fault::Capacity)?;
-    let needs = verify(image, host, budget, bytes, options)?;
-    if needs.depths {
+    let analysis = verify(image, host, budget, bytes, options)?;
+    if analysis.depths {
         let count = usize::try_from(image.layout.instructions).map_err(|_| Fault::Overflow)?;
         budget.charge(host, Resource::VerifyWork, count)?;
         let (mut slots, mut scratch) = budget
@@ -550,7 +562,7 @@ where
         scratch.check(host)?;
         result?;
     }
-    if let Some(maximum) = needs.pattern_units {
+    if let Some(maximum) = analysis.pattern_units {
         pin!(pattern_verify::check(host, budget, image, bytes, maximum)).await?;
     }
     let extra = budget
@@ -558,7 +570,7 @@ where
         .checked_sub(before)
         .ok_or(Fault::InvalidState)?;
     image.work = image.work.checked_add(extra).ok_or(Fault::Overflow)?;
-    Ok(())
+    Ok(Target(analysis.highest_handler_end))
 }
 
 fn admit<H>(

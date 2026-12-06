@@ -5,7 +5,7 @@
 use core::pin::pin;
 
 use buffer_ops::Source;
-use buffers::{BufferHost, BufferId};
+use buffers::{BufferHost, BufferId, Buffers};
 use call::BuiltinStep::{Return, Throw};
 use call::CallStep::Complete;
 use call::{Arguments, Call, CallStep, ErrorKind};
@@ -345,6 +345,11 @@ where
                 return Ok(Complete(Return(Value::Undefined)));
             }
             Action::Create(shape, prototype, source) => {
+                // Block feasibility follows any observable prototype lookup.
+                if !Buffers::<H>::addressable(shape) {
+                    pin!(check_initial_block(state, shape)).await?;
+                    return Ok(Complete(call::BuiltinStep::Error(ErrorKind::Range)));
+                }
                 let object = pin!(state.create(shape, prototype, source)).await?;
                 return Ok(Complete(Return(Value::Object(object))));
             }
@@ -408,6 +413,25 @@ where
             }
         };
     }
+}
+
+/// `AllocateArrayBuffer` creates the initial block before testing a
+/// resizable maximum. Preserve failures of that request without publishing
+/// the block. For shared buffers the allocation length is the maximum.
+async fn check_initial_block<H>(
+    state: &mut State<'_, H>,
+    shape: Buffer,
+) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost + BufferHost,
+{
+    if !shape.is_shared() && !shape.is_fixed_length() && shape.byte_length() != 0 {
+        let initial = Buffer::new(shape.byte_length(), None).map_err(|_| Fault::InvalidState)?;
+        if Buffers::<H>::addressable(initial) {
+            drop(pin!(state.buffers.prepare(state.host, state.budget, initial)).await?);
+        }
+    }
+    state.budget.check(state.host)
 }
 
 const fn prototype(shared: bool) -> Intrinsic {

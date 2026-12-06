@@ -183,7 +183,7 @@ impl State {
         };
         let first = reader.peek()?;
         let rule = match first.raw {
-            "class" => Rule::Class(form),
+            "class" | "@" => Rule::Class(form),
             "function" => Rule::Function(form),
             "async" if async_function(reader)? => Rule::Function(form),
             "var" | "let" | "const" if form == Form::Declaration => Rule::Item,
@@ -317,7 +317,7 @@ impl<H: Host> Names<'_, H> {
                     | Kind::AsyncFunctionDeclaration
                     | Kind::AsyncGeneratorDeclaration
                     | Kind::ClassDeclaration
-            ) && node.first_child == Some(id);
+            ) && node.definition_head(self.nodes) == Some(id);
             if !first
                 && !matches!(
                     node.kind,

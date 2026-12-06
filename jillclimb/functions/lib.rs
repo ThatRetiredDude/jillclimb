@@ -250,6 +250,7 @@ impl Closure {
             callee: Some(call.callee),
             construct,
             generator: None,
+            resumer: None,
             async_body: None,
             destination: call.destination,
         }))

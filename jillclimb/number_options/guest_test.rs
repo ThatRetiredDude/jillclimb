@@ -53,6 +53,78 @@ fn renderer_locales() {
     );
 }
 
+/// Sharing regional pattern data must preserve each resolved locale name
+/// across the four formatters that use number and list patterns.
+#[test]
+fn inherited_patterns() {
+    expect_true(
+        r"
+        function check(tag, parent, amount, pair, days) {
+            const n = new Intl.NumberFormat(tag, {notation:'compact'});
+            const l = new Intl.ListFormat(tag);
+            const t = new Intl.RelativeTimeFormat(tag);
+            const d = new Intl.DurationFormat(tag);
+            const value = {days:3, hours:2};
+            return [n,l,t,d].every(f => f.resolvedOptions().locale === tag) &&
+                n.format(1e12) === amount && l.format(['a','b']) === pair &&
+                t.format(2,'days') === days &&
+                d.format(value) === new Intl.DurationFormat(parent).format(value);
+        }
+        check('en-US', 'en', '1T', 'a and b', 'in 2 days') &&
+            check('zh-TW', 'zh-Hant', '1兆', 'a和b', '2 天後');
+        ",
+    );
+}
+
+/// Compact coefficients, range endpoints and currency names use the
+/// same cardinal forms, including distinct Polish teens and fractions.
+#[test]
+fn polish_forms() {
+    expect_true(
+        r"
+        const N = Intl.NumberFormat;
+        const amount = new N('pl-PL', {notation:'compact',compactDisplay:'long'});
+        const months = new N('pl', {style:'unit',unit:'month',unitDisplay:'long'});
+        const money = new N('pl', {
+            style:'currency',currency:'USD',currencyDisplay:'name',minimumFractionDigits:0
+        });
+        const unit = months.formatRangeToParts(1,22n).find(p => p.type === 'unit');
+        amount.resolvedOptions().locale === 'pl' &&
+            amount.format(2000000n) === '2 miliony' &&
+            amount.format(12000000) === '12 milionów' &&
+            amount.format(22000000) === '22 miliony' &&
+            months.formatRange(1,22n) === '1–22 miesiące' &&
+            unit.source === 'shared' && unit.value === 'miesiące' &&
+            money.format(2n) === '2 dolary amerykańskie' &&
+            money.format(12) === '12 dolarów amerykańskich' &&
+            money.format('2.5') === '2,5 dolara amerykańskiego' &&
+            new Intl.DurationFormat('pl',{style:'long'}).format({months:12}) === '12 miesięcy' &&
+            new Intl.ListFormat('pl').format(['A','B']) === 'A i B';
+        ",
+    );
+}
+
+/// An alias for Latin Serbian must select its own writing system. The
+/// rounded fractional digits can select any of the three month forms.
+#[test]
+fn serbian_scripts() {
+    expect_true(
+        r"
+        const options = {style:'unit',unit:'month',unitDisplay:'long'};
+        const a = new Intl.NumberFormat('sh',options);
+        const b = new Intl.NumberFormat('sr-RS',options);
+        const requests = ['sh','sr-Latn','pl-PL','sr'];
+        Intl.RelativeTimeFormat.supportedLocalesOf(requests).join() === 'sr-Latn,pl-PL,sr' &&
+            a.resolvedOptions().locale === 'sr-Latn' && b.resolvedOptions().locale === 'sr' &&
+            a.format('1.121') === '1,121 mesec' && a.format('1.124') === '1,124 meseca' &&
+            a.format('1.114') === '1,114 meseci' && b.format('1.124') === '1,124 месеца' &&
+            new Intl.DurationFormat('sh',{style:'long'}).format({months:2}) === '2 meseca' &&
+            new Intl.ListFormat('sr').format(['A','B']) === 'A и B' &&
+            new Intl.ListFormat('sh').format(['A','B']) === 'A i B';
+        ",
+    );
+}
+
 /// Deferred precision values retain their original types and binary64
 /// fractions. Inactive bounds cannot trigger conversion or errors.
 #[test]
@@ -498,6 +570,37 @@ fn locale_receiver() {
             Err(ExecutionError::Exception(Value::Boolean(false)))
         ));
     }
+}
+
+/// Range identity depends on the visible precision and sign. Equal
+/// displays share all parts, even across different numeric types.
+#[test]
+fn range_identity() {
+    expect_true(
+        r"
+        var fmt = Intl.NumberFormat('en', {signDisplay:'never', maximumSignificantDigits:21});
+        var a = '12.1234567890123456789', b = '12.1234567890123456788';
+        var zeros = fmt.formatRangeToParts(-0, 0n);
+        zeros.length === 2 && zeros[0].type === 'approximatelySign' &&
+            zeros[0].source === 'shared' && zeros[1].type === 'integer' &&
+            zeros[1].value === '0' && zeros[1].source === 'shared' &&
+            fmt.formatRange(-Infinity, Infinity) === '~∞' &&
+            Number(a) === Number(b) && fmt.formatRange(a, b) === a + '–' + b;
+        ",
+    );
+}
+
+/// Exponents with two supplementary digits retain both UTF-16 pairs.
+#[test]
+fn scientific_supplementary_digits() {
+    expect_true(
+        r"
+        var fmt = Intl.NumberFormat('en-u-nu-mathbold', {notation:'scientific'});
+        var parts = fmt.formatToParts(1e-10);
+        parts[3].type === 'exponentInteger' && parts[3].value === '𝟏𝟎' &&
+            fmt.formatRange(1e-10, '0.0000000001') === '~𝟏E-𝟏𝟎';
+        ",
+    );
 }
 
 /// A coercion result of undefined is a supplied value. Throws survive

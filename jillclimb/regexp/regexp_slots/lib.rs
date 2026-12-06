@@ -35,6 +35,19 @@ impl<'a> PatternSource<'a> {
         })
     }
 
+    /// Both slots belong to a previously initialized matcher. Invalid
+    /// flags or pattern syntax in those slots are terminal state errors.
+    pub fn original<H>(
+        heap: &'a Heap<H>,
+        source: StringId,
+        flags: StringId,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        Self::new(heap.string(source)?, heap.string(flags)?).ok_or(Fault::InvalidState)
+    }
+
     pub async fn reserve<'b, H>(
         &self,
         host: &H,
@@ -46,6 +59,18 @@ impl<'a> PatternSource<'a> {
         let count = regexp::capacity(self.units.len()).ok_or(Fault::Overflow)?;
         budget.charge(host, Resource::Fuel, count)?;
         pin!(budget.storage(host, count, || host.regexp_pattern(count))).await
+    }
+
+    pub fn parse_original<'n, H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        slots: &'n mut [PatternSlot],
+    ) -> Result<Pattern<'n>, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        self.parse(host, budget, slots)?.ok_or(Fault::InvalidState)
     }
 
     /// Only a syntax error returns `None`. All other failures are terminal.

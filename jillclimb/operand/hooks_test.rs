@@ -275,3 +275,34 @@ fn recursive_membership_trap() {
         .join()
         .unwrap();
 }
+
+/// Initializing a realm's heap cannot change branch decisions or the
+/// binary64 results of scalar conversions, including signed zero and NaN.
+#[test]
+fn scalar_conversions_across_realms() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let fresh = Realm::new(&Local, &policy);
+        let initialized = Realm::new(&Local, &policy);
+        // A nonempty string is truthy even when its numeric value is zero.
+        assert_eq!(eval(&initialized, "'0' ? +'0' : false"), Value::Number(0.0));
+        for (source, expected) in [
+            ("null ? false : +null", 0.0),
+            ("true ? +true : false", 1.0),
+            ("!false ? +false : false", 0.0),
+            ("!(void 0) ? +(void 0) : false", f64::NAN),
+            ("-0 ? false : +(-0)", -0.0),
+            ("!(-0) ? 1 / +(-0) : false", f64::NEG_INFINITY),
+            ("(0 / 0) ? false : -(0 / 0)", f64::NAN),
+            ("5e-324 ? +5e-324 : false", f64::from_bits(1)),
+            ("-1 / 0 ? -(-1 / 0) : false", f64::INFINITY),
+        ] {
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            for realm in [&fresh, &initialized] {
+                let Value::Number(actual) = run(realm.execute(&program)).unwrap() else {
+                    panic!("wrong branch for {source}");
+                };
+                assert_eq!(actual.to_bits(), expected.to_bits(), "{source}");
+            }
+        }
+    }
+}

@@ -185,10 +185,9 @@ where
             Value::Number(n) => {
                 // Inactive references can point to a previous loop iteration.
                 // The VM checks ancestry and the binding on every actual use.
-                let id = binary::to_uint32(n);
-                if f64::from(id).to_bits() != n.to_bits() {
+                let Some(id) = reference_slot::scope_index(n) else {
                     return Err(SnapshotError::Invalid);
-                }
+                };
                 scopes.environment(id)?;
                 Slot::Base
             }

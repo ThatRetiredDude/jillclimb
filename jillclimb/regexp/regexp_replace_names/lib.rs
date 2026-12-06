@@ -4,12 +4,12 @@
 
 use core::pin::pin;
 
-use access::Get;
+use call::CallStep;
 use heap::{Heap, HeapHost};
 use policy::{Budget, Fault, Resource};
 use regexp_substitute::Capture;
 use substitution::{Piece, Template};
-use value::{ObjectId, StringId, Value};
+use value::{PropertyKey, StringId, Value};
 
 /// Only a stored template can contain a named reference. The group
 /// value is defined and non-null when the caller creates this scan.
@@ -57,28 +57,53 @@ impl Names {
         if capacity < need {
             return Ok(Next::Prepare(need));
         }
-        self.scan = scan;
-        if let Value::Object(id) = *groups {
-            let key = template.get(name).ok_or(Fault::InvalidState)?;
-            let read = access::named(host, budget, heap, id, key)?;
-            return Ok(Next::read(id, read));
+        let wrap = !matches!(*groups, Value::Object(_));
+        if wrap {
+            pin!(heap.reserve(host, budget, 1, 0)).await?;
         }
-
-        // A fresh wrapper is observable as the receiver of an inherited
-        // getter. Keep its identity for all subsequent reads in this row.
-        // If no getter has seen the wrapper, the temporary slot rolls back.
-        pin!(heap.reserve(host, budget, 1, 0)).await?;
         let mut batch = heap.batch();
-        let id = to_object::to_object_in(host, budget, &mut batch, *groups)?
+        let mut id = to_object::to_object_in(host, budget, &mut batch, *groups)?
             .ok_or(Fault::InvalidState)?;
-        let key = batch.string(source)?.get(name).ok_or(Fault::InvalidState)?;
-        let read = access::named(host, budget, &batch, id, key)?;
+        let key = batch
+            .string(source)?
+            .get(name.clone())
+            .ok_or(Fault::InvalidState)?;
+        let step = if let Some(step) = proxy_trap::try_read_named(host, budget, &batch, id, key)? {
+            step
+        } else {
+            // Only a proxy needs this new spelling. Discard the unobserved
+            // wrapper before growth, then reserve and stage both together.
+            drop(batch);
+            pin!(heap.reserve(host, budget, if wrap { 2 } else { 1 }, name.len())).await?;
+            batch = heap.batch();
+            id = to_object::to_object_in(host, budget, &mut batch, *groups)?
+                .ok_or(Fault::InvalidState)?;
+            let key = batch.create_string(host, budget, name.len(), |strings, dest, budget| {
+                let units = strings
+                    .get(source)
+                    .and_then(|s| s.get(name))
+                    .ok_or(Fault::InvalidState)?;
+                heap::copy(host, budget, units, dest)?;
+                Ok(units.len())
+            })?;
+            proxy_trap::read_key(
+                host,
+                budget,
+                &batch,
+                id,
+                PropertyKey::String(key),
+                Value::Object(id),
+            )?
+        };
         budget.check(host)?;
-        if matches!(read, Get::Getter(_)) {
-            *groups = Value::Object(id);
+        // A getter or trap can observe the receiver. Reuse that exact
+        // wrapper for all later reads in this row.
+        if !matches!(step, CallStep::Complete(_)) {
             batch.commit();
+            *groups = Value::Object(id);
         }
-        Ok(Next::read(id, read))
+        self.scan = scan;
+        Ok(Next::Read(step))
     }
 
     pub fn save<E>(&mut self, registers: &mut [Value], capture: Capture) -> Result<(), Fault<E>> {
@@ -95,18 +120,5 @@ impl Names {
 pub enum Next {
     End(usize),
     Prepare(usize),
-    Value(Value),
-    Getter {
-        callee: ObjectId,
-        receiver: ObjectId,
-    },
-}
-
-impl Next {
-    const fn read(receiver: ObjectId, read: Get) -> Self {
-        match read {
-            Get::Value(value) => Self::Value(value),
-            Get::Getter(callee) => Self::Getter { callee, receiver },
-        }
-    }
+    Read(CallStep<()>),
 }

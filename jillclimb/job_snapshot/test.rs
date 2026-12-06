@@ -6,19 +6,23 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::pending;
 use std::io;
+use std::num::NonZeroU32;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{Builtin, PromiseMethod};
+use intrinsic::{Builtin, Intrinsic, PromiseMethod, WellKnownSymbol};
 use job_snapshot::{read_snapshot, write_snapshot};
-use jobs::{Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
+use jobs::{
+    Callback, Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request,
+    Requests, Resumption, Settlement,
+};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use promise_elements::{Element, Group, Kind, Link};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, Value};
+use value::{ObjectId, RealmId, Value};
 
 const A: ObjectId = ObjectId::new(0);
 const B: ObjectId = ObjectId::new(1);
@@ -209,23 +213,35 @@ impl Instance {
             };
             ready(this.jobs.reserve(host, &mut this.budget)).unwrap();
             this.jobs
-                .then(host, &mut this.budget, source, reactions)
+                .then(host, &mut this.budget, source, reactions, RealmId::PRIMARY)
                 .unwrap();
         }
         assert!(b.claim(second));
-        this.jobs
-            .settle(
-                host,
-                &mut this.budget,
-                &mut b,
+        b = this
+            .jobs
+            .prepare_settlement(
+                b,
                 second,
                 Settlement::Rejected(Value::Object(THENABLE)),
+                |_| Ok(RealmId::PRIMARY),
             )
+            .unwrap()
+            .commit(host, &mut this.budget)
             .unwrap();
         assert!(a.claim(first));
         ready(this.jobs.reserve(host, &mut this.budget)).unwrap();
         this.jobs
-            .adopt(host, &mut this.budget, &mut a, first, THENABLE, REJECT)
+            .adopt(
+                host,
+                &mut this.budget,
+                &mut a,
+                first,
+                THENABLE,
+                Callback {
+                    function: REJECT,
+                    realm: RealmId::PRIMARY,
+                },
+            )
             .unwrap();
         this.heap.set_kind(A, ObjectKind::Promise(a)).unwrap();
         this.heap.set_kind(B, ObjectKind::Promise(b)).unwrap();
@@ -274,6 +290,7 @@ impl Instance {
                 &mut instance.budget,
                 &mut input,
                 &mut instance.heap,
+                0,
                 |_| false,
                 |input, heap, id| {
                     input.work(1)?;
@@ -323,14 +340,16 @@ impl Instance {
                 assert!(a.start_thenable(resolver));
                 assert!(!a.claim(stale));
                 assert!(a.claim(resolver));
-                self.jobs
-                    .settle(
-                        host,
-                        &mut self.budget,
-                        &mut a,
+                a = self
+                    .jobs
+                    .prepare_settlement(
+                        a,
                         resolver,
                         Settlement::Fulfilled(Value::Number(-0.0)),
+                        |_| Ok(RealmId::PRIMARY),
                     )
+                    .unwrap()
+                    .commit(host, &mut self.budget)
                     .unwrap();
                 self.heap.set_kind(A, ObjectKind::Promise(a)).unwrap();
             }
@@ -488,12 +507,12 @@ fn changed_views_preserve_queue_and_charges() {
         for mode in [Mode::ShortRead, Mode::LongWrite] {
             host.mode.set(mode);
             assert_eq!(instance.jobs.capacity(), capacity);
-            let job = if matches!(mode, Mode::ShortRead) {
-                instance.jobs.peek()
+            let error = if matches!(mode, Mode::ShortRead) {
+                instance.jobs.peek().unwrap_err()
             } else {
-                instance.jobs.pop(&host, &mut instance.budget)
+                instance.jobs.pop(&host, &mut instance.budget).unwrap_err()
             };
-            assert!(matches!(job, Err(Fault::Capacity)));
+            assert!(matches!(error, Fault::Capacity));
             assert!(matches!(
                 ready(instance.jobs.reserve(&host, &mut instance.budget)),
                 Err(Fault::Capacity)
@@ -666,6 +685,7 @@ fn check_elements(
         &mut budget,
         &mut input,
         &mut instance.heap,
+        0,
         |_| false,
         |_, _, _| Ok(false),
     ))?;
@@ -800,5 +820,249 @@ fn ordered_result_links() {
                 }
             }
         }
+    }
+}
+
+/// Both preparation and commit must check the entire admitted extent.
+/// Drift after successful selection leaves the queue and charges untouched.
+#[test]
+fn changed_views_during_realm_capture() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let (mut promise, pair) = Promise::new(A);
+        ready(jobs.reserve(&host, &mut budget)).unwrap();
+        jobs.then(
+            &host,
+            &mut budget,
+            &mut promise,
+            Reactions::default(),
+            RealmId::PRIMARY,
+        )
+        .unwrap();
+        assert!(promise.claim(pair));
+        let outcome = Settlement::Fulfilled(Value::Null);
+        host.mode.set(Mode::LongWrite);
+        assert!(matches!(
+            jobs.prepare_settlement(promise, pair, outcome, |_| unreachable!()),
+            Err(Fault::Capacity)
+        ));
+        host.mode.set(Mode::Exact);
+        let plan = jobs
+            .prepare_settlement(promise, pair, outcome, |_| Ok(RealmId::new(2)))
+            .unwrap();
+        host.mode.set(Mode::LongWrite);
+        assert!(matches!(
+            plan.commit(&host, &mut budget),
+            Err(Fault::Capacity)
+        ));
+        assert_eq!(budget.used(Resource::Jobs), 0);
+        assert_eq!(jobs.ready(), 0);
+        host.mode.set(Mode::Exact);
+        let plan = jobs
+            .prepare_settlement(promise, pair, outcome, |_| Ok(RealmId::PRIMARY))
+            .unwrap();
+        promise = plan.commit(&host, &mut budget).unwrap();
+        assert_eq!(promise.result(), Some(outcome));
+        assert_eq!(jobs.peek().unwrap().unwrap().realm, RealmId::PRIMARY);
+        assert_eq!(budget.used(Resource::Jobs), 1);
+    }
+}
+
+/// A ready rejection carries the realm of its rejection handler. The
+/// fulfillment handler can belong to a different global. Reject absent,
+/// unrelated and noncanonical links without leaking the queue reservation.
+#[test]
+fn captured_reaction_realm() {
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        let slots = 2 * Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 5;
+        ready(heap.reserve(&host, &mut budget, slots, 0)).unwrap();
+        heap.initialize_roots(&host, &mut budget).unwrap();
+        let global = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::Global, global).unwrap();
+        let id = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let func = ObjectKind::Builtin(Builtin::Promise(PromiseMethod::Constructor));
+        let local = heap.create_object(&host, &mut budget, func, None).unwrap();
+        let mut batch = heap.batch();
+        let realm = batch
+            .append_roots(&host, &mut budget, NonZeroU32::MIN)
+            .unwrap();
+        let foreign = batch.create_object(&host, &mut budget, func, None).unwrap();
+        batch.commit();
+        let mut promise = Promise::completed(id, Err(Value::Undefined));
+        let reactions = Reactions {
+            fulfilled: Some(local),
+            rejected: Some(foreign),
+            capability: Some(Callbacks {
+                resolve: local,
+                reject: local,
+            }),
+        };
+        let mut jobs = Jobs::new();
+        ready(jobs.reserve(&host, &mut budget)).unwrap();
+        jobs.then(&host, &mut budget, &mut promise, reactions, realm)
+            .unwrap();
+        heap.set_kind(id, ObjectKind::Promise(promise)).unwrap();
+
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+        write_snapshot(&mut out, &heap, &jobs).unwrap();
+        let checkpoint = out.finish().unwrap();
+        assert_eq!(tape.0[3], Atom::U8(255));
+        assert_eq!(tape.0[4], Atom::U32(realm.index()));
+        assert_eq!(tape.0[10], Atom::U32(foreign.index()));
+        let mut restore = |mut tape: Tape| {
+            let (mut input, mut budget) = Decoder::new(&host, &mut tape, &checkpoint, &policy, 1)?;
+            let jobs = ready(read_snapshot(
+                &host,
+                &mut budget,
+                &mut input,
+                &mut heap,
+                0,
+                |_| false,
+                |_, _, _| Ok(false),
+            ));
+            if jobs.is_err() {
+                assert_eq!(budget.used(Resource::Jobs), 0);
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            }
+            let jobs = jobs?;
+            input.finish()?;
+            Ok(jobs)
+        };
+        for (index, value) in [
+            (4, Atom::U32(0)),
+            (4, Atom::U32(local.index())),
+            (4, Atom::U32(u32::MAX)),
+            (5, Atom::U8(255)),
+            (10, Atom::U32(local.index())),
+        ] {
+            let mut broken = tape.clone();
+            broken.0[index] = value;
+            assert!(matches!(restore(broken), Err(SnapshotError::Invalid)));
+        }
+        let mut omitted = tape.clone();
+        omitted.0.drain(3..=4);
+        assert!(matches!(restore(omitted), Err(SnapshotError::Invalid)));
+        assert_eq!(restore(tape).unwrap().peek().unwrap(), jobs.peek().unwrap());
+    }
+}
+
+/// Restore reserves the original total regardless of how many jobs are ready.
+/// Ordered requests rebuild separate queues and reject a changed count or tag.
+#[test]
+fn request_reservations_and_fifo() {
+    let callbacks = Callbacks {
+        resolve: RESOLVE,
+        reject: REJECT,
+    };
+    let records = [
+        Request {
+            completion: Resumption::Next(Value::Undefined),
+            callbacks,
+        },
+        Request {
+            completion: Resumption::Return(Value::Null),
+            callbacks,
+        },
+        Request {
+            completion: Resumption::Throw(Value::Boolean(false)),
+            callbacks,
+        },
+    ];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut live = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let mut queue = Requests::EMPTY;
+        for record in records {
+            ready(jobs.reserve(&host, &mut live)).unwrap();
+            jobs.push_request(&host, &mut live, A, &mut queue, record)
+                .unwrap();
+        }
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &live, 1).unwrap();
+        out.size(jobs.capacity()).unwrap();
+        out.u32(jobs.ready()).unwrap();
+        queue.write_snapshot(&mut out, &jobs, A).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let restore = |mut tape: Tape, policy: &Policy| {
+            let (mut input, mut budget) = Decoder::new(&host, &mut tape, &checkpoint, policy, 1)?;
+            let mut queue = Requests::EMPTY;
+            let result = ready(Jobs::read_snapshot(
+                &host,
+                &mut budget,
+                &mut input,
+                0,
+                |input, ready, staged| {
+                    if ready != 0 {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    let (mut result, original) = Promise::new(B);
+                    assert!(result.reserve_result(original));
+                    assert!(!result.reserve_result(original));
+                    assert!(!result.claim(original));
+                    assert!(staged.open_result(&mut result));
+                    assert!(!staged.open_result(&mut result));
+                    assert!(result.claim(original));
+                    assert!(!result.reserve_result(original));
+                    queue = staged.read_requests(input, A, |_, ids| {
+                        if ids == callbacks {
+                            Ok(())
+                        } else {
+                            Err(Fault::InvalidState)
+                        }
+                    })?;
+                    Ok(())
+                },
+            ));
+            if result.is_err() {
+                assert_eq!(budget.used(Resource::Jobs), 0);
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+            }
+            let mut restored = result?;
+            input.finish()?;
+            assert_eq!(budget.used(Resource::Jobs), 3);
+            for request in records {
+                assert_eq!(
+                    restored
+                        .pop_request(&host, &mut budget, A, &mut queue)
+                        .unwrap(),
+                    request
+                );
+            }
+            assert_eq!(budget.used(Resource::Jobs), 0);
+            Ok::<_, SnapshotError<io::Error, Infallible>>(())
+        };
+        for (index, atom) in [
+            (3, Atom::U32(0)),
+            (3, Atom::U32(2)),
+            (3, Atom::U32(4)),
+            (8, Atom::U8(3)),
+            (15, Atom::U32(99)),
+        ] {
+            let mut bad = tape.clone();
+            bad.0[index] = atom;
+            assert!(matches!(restore(bad, &policy), Err(SnapshotError::Invalid)));
+        }
+        let mut limits = policy;
+        for cap in [0, 2] {
+            limits.set(Resource::Jobs, Limit::Finite(cap));
+            assert!(matches!(
+                restore(tape.clone(), &limits),
+                Err(SnapshotError::Fault(Fault::Exhausted(Resource::Jobs)))
+            ));
+        }
+        limits.set(Resource::Jobs, Limit::Finite(3));
+        restore(tape, &limits).unwrap();
     }
 }

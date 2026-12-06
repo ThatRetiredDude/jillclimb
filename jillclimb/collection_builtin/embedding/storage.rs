@@ -1,4 +1,4 @@
-//! Public collection restore and execution with a single changed host view.
+//! Public collection restore and nested JSON calls with a single changed host view.
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
@@ -8,16 +8,22 @@ use std::rc::Rc;
 
 use host::run;
 use jillclimb::{
-    CollectionSlot, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy, Pristine,
-    Realm, SnapshotError, Value, compile,
+    CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy, Pristine, Realm,
+    SnapshotError, Value, compile,
 };
 use snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
     (CollectionBuffer, $request:ident, $ty:ty) => {
-        type CollectionBuffer = Buffer;
+        storage!(checked CollectionBuffer, $request, $ty);
+    };
+    (JsonBuffer, $request:ident, $ty:ty) => {
+        storage!(checked JsonBuffer, $request, $ty);
+    };
+    (checked $buffer:ident, $request:ident, $ty:ty) => {
+        type $buffer = Buffer<$ty>;
 
-        async fn $request(&self, count: usize) -> Result<Buffer, Self::Error> {
+        async fn $request(&self, count: usize) -> Result<Self::$buffer, Self::Error> {
             let slots = host::storage(count + 1)?;
             self.0.live.set(self.0.live.get() + 1);
             Ok(Buffer {
@@ -78,26 +84,26 @@ impl State {
     }
 }
 
-struct Buffer {
-    slots: Vec<CollectionSlot>,
+struct Buffer<T> {
+    slots: Vec<T>,
     state: Rc<State>,
 }
 
-impl AsRef<[CollectionSlot]> for Buffer {
-    fn as_ref(&self) -> &[CollectionSlot] {
+impl<T> AsRef<[T]> for Buffer<T> {
+    fn as_ref(&self) -> &[T] {
         let n = self.state.length(self.slots.len() - 1);
         &self.slots[..n]
     }
 }
 
-impl AsMut<[CollectionSlot]> for Buffer {
-    fn as_mut(&mut self) -> &mut [CollectionSlot] {
+impl<T> AsMut<[T]> for Buffer<T> {
+    fn as_mut(&mut self) -> &mut [T] {
         let n = self.state.length(self.slots.len() - 1);
         &mut self.slots[..n]
     }
 }
 
-impl Drop for Buffer {
+impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
         self.state.live.set(self.state.live.get() - 1);
     }
@@ -117,12 +123,9 @@ impl ExtensionHost for Checked {}
 
 host::implement_storage!(Checked => storage);
 
-/// No guest catch can intercept a capacity fault, including one during
-/// a later lookup or a copy into a replacement buffer.
-#[test]
-fn execution_views() {
+fn check_execution(body: &str) {
     let host = Checked::default();
-    let source = format!("try {{{SETUP} {CHECK};}} catch(e) {{false;}}");
+    let source = format!("try {{{body}}} catch(e) {{false;}}");
     let policy = Policy::default();
     let program = run(compile(&host, &source, CompileOptions::default(), &policy)).unwrap();
     let template = run(Pristine::new(&host, &policy)).unwrap();
@@ -137,6 +140,28 @@ fn execution_views() {
             .check_views(|| matches!(execute(), Err(ExecutionError::Fault(Fault::Capacity))));
         assert_eq!(execute().unwrap(), Value::Boolean(true));
     }
+}
+
+/// No guest catch can intercept a capacity fault, including one during
+/// a later lookup or a copy into a replacement buffer.
+#[test]
+fn execution_views() {
+    check_execution(&format!("{SETUP} {CHECK};"));
+}
+
+/// A nested serializer grows scratch storage while a reviver still owns
+/// its records. Every JSON and collection view must retain its accepted length.
+#[test]
+fn nested_json_views() {
+    check_execution(
+        "const m = new Map();
+         const result = JSON.parse('[1,2]', (k,v) => {
+             if (k !== '0') return v;
+             m.set(k,v);
+             return JSON.stringify([m.get(k),3,4]);
+         });
+         result[0] === '[1,3,4]' && result[1] === 2 && m.get('0') === 1;",
+    );
 }
 
 /// A single incorrect read or write during restore remains a typed

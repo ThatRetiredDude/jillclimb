@@ -22,6 +22,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":array_like",
+        "//jillclimb/access",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",

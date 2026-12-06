@@ -45,101 +45,23 @@ where
     }
 }
 
-/// ECMA-262 `LengthOfArrayLike`. A length that cannot convert to Number
-/// requires a guest `TypeError`, represented by `None`.
-pub async fn length_of<H>(
+/// `LengthOfArrayLike` for data properties that need no guest calls.
+/// Use the resumable array length operation for observable reads.
+/// `None` denotes a guest `TypeError` during numeric conversion.
+pub fn length_of<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &mut Heap<H>,
+    heap: &Heap<H>,
     object: ObjectId,
 ) -> Result<Option<Length>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let Get::Value(value) = pin!(length_get(host, budget, heap, object)).await? else {
-        // TODO(anp) resume length conversion after running the getter.
+    let name = b"length".map(u16::from);
+    let Get::Value(value) = access::named(host, budget, heap, object, &name)? else {
         return Err(Fault::Unsupported);
     };
     Ok(to_number(host, budget, heap, value)?.map(Length::from_number))
-}
-
-/// None denotes a hole. A present property, including an inherited
-/// property with the value undefined, yields Some.
-pub async fn element<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    object: ObjectId,
-    index: usize,
-) -> Result<Option<Value>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    match element_get(host, budget, heap, object, index).await? {
-        None => Ok(None),
-        Some(Get::Value(value)) => Ok(Some(value)),
-        // TODO(anp) resume indexed reads after running the getter.
-        Some(Get::Getter(_)) => Err(Fault::Unsupported),
-    }
-}
-
-/// Read the length property, deferring any getter to the caller.
-pub async fn length_get<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    object: ObjectId,
-) -> Result<Get, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    Ok(pin!(lookup(
-        host,
-        budget,
-        heap,
-        object,
-        &b"length".map(u16::from)
-    ))
-    .await?
-    .unwrap_or(Get::Value(Value::Undefined)))
-}
-
-/// Read an index, distinguishing absence, a value and a getter.
-pub async fn element_get<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    object: ObjectId,
-    index: usize,
-) -> Result<Option<Get>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let mut digits = [0; 20];
-    let units = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
-    pin!(lookup(host, budget, heap, object, units)).await
-}
-
-async fn lookup<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    object: ObjectId,
-    units: &[u16],
-) -> Result<Option<Get>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    if let Some(id) = heap.find(host, budget, units)? {
-        return access::lookup(host, budget, heap, object, PropertyKey::String(id));
-    }
-    // A virtual length or string index can exist without an interned name.
-    // Its value is a number or a canonical single-unit string. Neither can
-    // refer to the temporary key. Roll that key back even on success.
-    pin!(heap.reserve(host, budget, 1, units.len())).await?;
-    let mut batch = heap.batch();
-    let id = batch.intern(host, budget, units)?;
-    access::lookup(host, budget, &batch, object, PropertyKey::String(id))
 }
 
 pub async fn length_key<H>(

@@ -46,6 +46,30 @@ pub enum PropertyKey {
     Symbol(SymbolId),
 }
 
+impl PropertyKey {
+    /// Recognize an already converted key. The caller still checks the
+    /// handle in its owning heap. This never performs `ToPropertyKey`.
+    pub const fn from_value(value: Value) -> Option<Self> {
+        match value {
+            Value::String(id) => Some(Self::String(id)),
+            Value::Symbol(id) => Some(Self::Symbol(id)),
+            Value::Undefined
+            | Value::Null
+            | Value::Boolean(_)
+            | Value::Number(_)
+            | Value::Object(_)
+            | Value::BigInt(_) => None,
+        }
+    }
+
+    pub const fn value(self) -> Value {
+        match self {
+            Self::String(id) => Value::String(id),
+            Self::Symbol(id) => Value::Symbol(id),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ObjectId(u32);
 

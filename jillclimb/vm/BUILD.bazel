@@ -6,6 +6,8 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/activation_snapshot",
+        "//jillclimb/arguments",
+        "//jillclimb/atomics_wait",
         "//jillclimb/bigint_store",
         "//jillclimb/bootstrap",
         "//jillclimb/buffer_snapshot",
@@ -35,6 +37,7 @@ interpreter_library(
         "//jillclimb/regexp/regexp_snapshot",
         "//jillclimb/snapshot",
         "//jillclimb/suspension",
+        "//jillclimb/tail_call",
         "//jillclimb/template",
         "//jillclimb/value",
         "//jillclimb/vm_async",

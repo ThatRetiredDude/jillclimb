@@ -113,6 +113,73 @@ fn species_selection() {
     );
 }
 
+/// Only a direct foreign intrinsic constructor bypasses its species
+/// getter. An explicitly chosen foreign species still constructs there.
+#[test]
+fn foreign_species() {
+    use core::num::NonZeroU32;
+    use value::RealmId;
+
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let (slots, units) = bootstrap::additional_capacity().unwrap();
+    ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();
+    let mut batch = heap.batch();
+    bootstrap::populate(&Local, &mut budget, &mut batch, NonZeroU32::MIN).unwrap();
+    batch.commit();
+    let array = object(ready(array_create(&Local, &mut budget, &mut heap, 0, None)).unwrap());
+    let foreign = heap.intrinsic(Intrinsic::Array).unwrap();
+    let species = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species).unwrap());
+    let forbidden = Descriptor {
+        kind: Kind::Accessor {
+            get: Some(heap.intrinsic(Intrinsic::ThrowTypeError).unwrap()),
+            set: None,
+        },
+        ..Descriptor::data(Value::Null)
+    };
+    assert!(
+        heap.define(&Local, &mut budget, foreign, species, forbidden.into())
+            .unwrap()
+    );
+    heap.enter_realm(RealmId::PRIMARY).unwrap();
+    let result = object(complete(
+        ready(begin(&Local, &mut budget, &mut heap, array, 4)).unwrap(),
+    ));
+    assert_eq!(
+        heap.prototype(result).unwrap(),
+        Some(heap.intrinsic(Intrinsic::ArrayPrototype).unwrap())
+    );
+    ready(heap.reserve(&Local, &mut budget, 3, 0)).unwrap();
+    let owner = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let key = constructor(&heap, &mut budget);
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            array,
+            key,
+            Descriptor::data(Value::Object(owner)).into()
+        )
+        .unwrap()
+    );
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            owner,
+            species,
+            Descriptor::data(Value::Object(foreign)).into()
+        )
+        .unwrap()
+    );
+    let step = ready(begin(&Local, &mut budget, &mut heap, array, 4)).unwrap();
+    assert!(
+        matches!(step, CallStep::Forward { callee, new_target, .. } if callee == foreign && new_target == Some(foreign))
+    );
+}
+
 /// Constructor and species getters receive their respective owner. Custom
 /// construction receives one full Number length and preserves thrown values.
 #[test]

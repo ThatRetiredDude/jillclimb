@@ -10,7 +10,7 @@ use call::CallStep::Complete;
 use call::{Arguments, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, KeyBuilder, Keys, ProxySlots};
 use intrinsic::ReflectMethod;
-use key_list::{Array, List, as_key, as_value};
+use key_list::{Array, List};
 use key_scope::KeyScope;
 use policy::{Budget, Fault, Resource};
 use proxy_trap::{Method, reflect};
@@ -182,7 +182,7 @@ impl Read {
     {
         if let Some(value) = returned {
             // CreateListFromArrayLike rejects the first non-key immediately.
-            let Some(key) = as_key(value) else {
+            let Some(key) = PropertyKey::from_value(value) else {
                 return Ok(TYPE_ERROR);
             };
             pin!(self.builder.push(host, budget, heap, key)).await?;
@@ -243,7 +243,7 @@ impl Check {
             return reflect(
                 heap,
                 ReflectMethod::GetOwnPropertyDescriptor,
-                Arguments::Two([Value::Object(self.report.target), as_value(key)]),
+                Arguments::Two([Value::Object(self.report.target), key.value()]),
                 Resume(Phase::Descriptor(self, key)),
             );
         }

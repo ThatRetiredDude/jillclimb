@@ -1,4 +1,4 @@
-//! Resume suspended generators through both public snapshot encodings.
+//! Resume suspended functions and generators through both public snapshot encodings.
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
@@ -26,6 +26,26 @@ impl Stream {
             matches!(window, [Atom::U32(id),Atom::U64(_),Atom::U64(_),Atom::U8(0)] if *id==owner.index())
         }).unwrap()
     }
+    fn frames(&self, kind: u8) -> Vec<usize> {
+        self.atoms
+            .windows(10)
+            .enumerate()
+            .filter_map(|(i, window)| {
+                let [
+                    Atom::U32(_),
+                    Atom::U64(_),
+                    Atom::U64(_),
+                    Atom::U8(tag),
+                    fields @ ..,
+                ] = window
+                else {
+                    return None;
+                };
+                (*tag == kind && fields.iter().all(|a| matches!(a, Atom::U32(_)))).then_some(i)
+            })
+            .collect()
+    }
+
     fn slots(&self, at: usize) -> Vec<usize> {
         let (Atom::U64(args), Atom::U64(regs)) = (self.atoms[at + 1], self.atoms[at + 2]) else {
             panic!("expected a parked window")
@@ -60,6 +80,12 @@ impl SnapshotReader for Stream {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Check<'a> {
+    Script(&'a str),
+    Jobs,
+}
+
 fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
     let program = run(compile(
         &Local,
@@ -73,42 +99,69 @@ fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
 }
 
 fn replay(init: &str, checks: &[&str]) {
+    let steps: Vec<_> = checks.iter().map(|s| Check::Script(s)).collect();
+    replay_steps(init, &steps);
+}
+
+fn replay_steps(init: &str, checks: &[Check<'_>]) {
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let live = Realm::new(&Local, &policy);
             assert_eq!(execute(&live, init), Value::Boolean(true));
-            for &source in checks {
-                let mut out = Output::new(encoding);
-                let checkpoint = live.snapshot(&mut out).unwrap();
-                let restored = run(Realm::restore(
-                    &Local,
-                    &policy,
-                    &checkpoint,
-                    &mut out.input(),
-                ))
-                .unwrap();
-                let mut copy = Output::new(encoding);
-                let again = restored.snapshot(&mut copy).unwrap();
-                assert_eq!(out.bytes(), copy.bytes());
-                for &resource in Resource::ALL {
-                    assert_eq!(
-                        checkpoint.budget().used(resource),
-                        again.budget().used(resource)
-                    );
-                }
-                for realm in [&live, &restored] {
-                    assert_eq!(execute(realm, source), Value::Boolean(true), "{source}");
-                }
-                let mut original = Output::new(encoding);
-                let mut actual = Output::new(encoding);
-                let first = live.snapshot(&mut original).unwrap();
-                let second = restored.snapshot(&mut actual).unwrap();
-                assert_eq!(original.bytes(), actual.bytes());
-                for &resource in Resource::ALL {
-                    assert_eq!(
-                        first.budget().used(resource),
-                        second.budget().used(resource)
-                    );
+            for &check in checks {
+                let mut count = 0;
+                loop {
+                    let mut out = Output::new(encoding);
+                    let checkpoint = live.snapshot(&mut out).unwrap();
+                    let restored = run(Realm::restore(
+                        &Local,
+                        &policy,
+                        &checkpoint,
+                        &mut out.input(),
+                    ))
+                    .unwrap();
+                    let mut copy = Output::new(encoding);
+                    let again = restored.snapshot(&mut copy).unwrap();
+                    assert_eq!(out.bytes(), copy.bytes());
+                    for &resource in Resource::ALL {
+                        assert_eq!(
+                            checkpoint.budget().used(resource),
+                            again.budget().used(resource)
+                        );
+                    }
+                    let more = match check {
+                        Check::Script(source) => {
+                            for realm in [&live, &restored] {
+                                assert_eq!(
+                                    execute(realm, source),
+                                    Value::Boolean(true),
+                                    "{source}"
+                                );
+                            }
+                            false
+                        }
+                        Check::Jobs => {
+                            let ready = run(live.run_next_job()).unwrap();
+                            assert_eq!(run(restored.run_next_job()).unwrap(), ready);
+                            ready
+                        }
+                    };
+                    let mut original = Output::new(encoding);
+                    let mut actual = Output::new(encoding);
+                    let first = live.snapshot(&mut original).unwrap();
+                    let second = restored.snapshot(&mut actual).unwrap();
+                    assert_eq!(original.bytes(), actual.bytes());
+                    for &resource in Resource::ALL {
+                        assert_eq!(
+                            first.budget().used(resource),
+                            second.budget().used(resource)
+                        );
+                    }
+                    if !more {
+                        break;
+                    }
+                    count += 1;
+                    assert!(count < 64, "unexpected job loop");
                 }
             }
         }
@@ -494,6 +547,10 @@ fn saved_name_reference() {
         for (at, word) in [
             (name + 1, Atom::U32(y.index())),
             (base + 1, Atom::U64((-0.0_f64).to_bits())),
+            (base + 1, Atom::U64(0.5_f64.to_bits())),
+            (base + 1, Atom::U64(4_294_967_296.0_f64.to_bits())),
+            (base + 1, Atom::U64(f64::NAN.to_bits())),
+            (base + 1, Atom::U64(f64::INFINITY.to_bits())),
             (base + 1, Atom::U64(f64::from(u32::MAX).to_bits())),
         ] {
             let mut bad = stream.clone();
@@ -573,6 +630,41 @@ fn suspended_class_keys() {
              nested.seen === '[]' && nested.toString() === 'class { static seen = this.name }'",
         ],
     );
+}
+
+/// Eval in a class key captures private names before the class binding
+/// initializes. Restore must also preserve the generator's argument aliases.
+#[test]
+fn suspended_private_eval_keys() {
+    let setup = "
+        function* define(n) {
+            return class C {
+                #x = 17;
+                [yield eval('o => #x in o ? o.#x + ++n + arguments[0] : C')]() {}
+            };
+        }
+        const one = define(3), two = define(7);
+        const f = one.next().value, g = two.next().value;
+        function pending(read) {
+            try { read({}); return false }
+            catch (e) { return e instanceof ReferenceError }
+        }
+        pending(f) && pending(g)";
+    for mode in [
+        "const mapped = true;",
+        "'use strict'; const mapped = false;",
+    ] {
+        replay(
+            &[mode, setup].concat(),
+            &[
+                "const A = one.next('key').value, a = new A;
+                 f(a) === (mapped ? 25 : 24) && f({}) === A && pending(g)",
+                "const B = two.next('key').value, b = new B;
+                 g(b) === (mapped ? 33 : 32) && g(a) === B && f(b) === A",
+                "f(a) === (mapped ? 27 : 25) && g(b) === (mapped ? 35 : 33)",
+            ],
+        );
+    }
 }
 
 /// A derived generator method retains its home, private name and receiver
@@ -685,4 +777,269 @@ fn deep_delegation_unwinds_after_restore() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// A suspended compound assignment retains its already converted key.
+/// Proxy traps and a restored class field distinguish same-description symbols.
+#[test]
+fn resolved_symbol_key_survives_restore() {
+    replay(
+        "let a=Symbol('x'), b=Symbol('x'), next=a, log='';
+         let key={ [Symbol.toPrimitive](hint){ log+=hint; return next } };
+         class Pair { [a]=2; [b]=3 }
+         let target=new Pair();
+         let p=new Proxy(target, {
+             get(t,k){ log+=k===a?'g':'?'; return t[k] },
+             set(t,k,v){ log+=k===a?'s':'?'; t[k]=v; return true },
+             ownKeys(){ return [b,a] }
+         });
+         function* edit(){ return p[key] += yield 1 }
+         let it=edit();
+         it.next().value===1 && log==='stringg'",
+        &[
+            "next=b; let keys=Reflect.ownKeys(p);
+             keys[0]===b && keys[1]===a && new Pair()[b]===3",
+            "it.next(7).value===9 && target[a]===9 && target[b]===3 && log==='stringgs'",
+        ],
+    );
+}
+
+/// A saved index belongs to one invocation and its exact formal parameter.
+/// Equal values do not authorize swapping cells or reattaching a deleted index.
+#[test]
+fn malformed_arguments() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        execute(
+            &realm,
+            "
+            function f(x,y){ return {args:arguments, read:()=>x+'|'+y}; }
+            const a=f(17,17), b=f(17,17);
+            delete a.args[0];
+        ",
+        );
+        let mut stream = Stream::default();
+        let checkpoint = realm.snapshot(&mut stream).unwrap();
+        let cells: Vec<_> = stream.atoms.windows(5).enumerate().filter_map(|(at, row)| {
+            matches!(row, [Atom::U8(6 | 11), Atom::U32(_), Atom::U32(_), Atom::U8(4), Atom::U64(bits)] if *bits == 17_f64.to_bits()).then_some(at)
+        }).collect();
+        let &[a, other, b, _] = cells.as_slice() else {
+            panic!("expected four cells")
+        };
+        assert_eq!(stream.atoms[a + 2], stream.atoms[other + 2]);
+        assert_ne!(stream.atoms[a + 2], stream.atoms[b + 2]);
+        let deleted = *cells
+            .iter()
+            .find(|&&at| stream.atoms[at] == Atom::U8(6))
+            .unwrap();
+        let bindings: Vec<_> = stream.atoms.windows(4).enumerate().filter_map(|(at, row)| {
+            matches!(row, [Atom::U8(6), scope, Atom::U32(_), Atom::U32(_)] if *scope == stream.atoms[b+2]).then_some(at + 3)
+        }).collect();
+        let &[x, y] = bindings.as_slice() else {
+            panic!("expected two mappings")
+        };
+
+        let reject = |mut bad: Stream| {
+            assert!(matches!(
+                run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+                Err(SnapshotError::Invalid)
+            ))
+        };
+        for (at, field) in [
+            (deleted, Atom::U8(11)),            // absent descriptor
+            (a + 1, stream.atoms[b + 1]),       // forward link
+            (b + 1, stream.atoms[deleted + 1]), // unrelated owner
+            (a + 2, Atom::U32(0)),              // global scope
+            (b + 2, stream.atoms[a + 2]),       // wrong invocation
+            (b + 4, Atom::U64(0)),              // descriptor/value disagreement
+            (x, stream.atoms[y]),               // duplicate binding
+            (y, stream.atoms[b + 1]),           // property used as a cell
+        ] {
+            let mut bad = stream.clone();
+            bad.atoms[at] = field;
+            reject(bad);
+        }
+        let mut swapped = stream.clone();
+        swapped.atoms.swap(x, y);
+        reject(swapped);
+
+        let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+        assert_eq!(
+            execute(
+                &restored,
+                "a.args[0]=1; a.args[1]=2; b.args[0]=3; a.read()==='17|2' && b.read()==='3|17'"
+            ),
+            Value::Boolean(true)
+        );
+    }
+}
+
+/// Unmapped arguments must retain their own permanent poison accessor.
+/// Two equal callable handles cannot replace the intrinsic thrower.
+#[test]
+fn malformed_unmapped_callee() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let Value::Object(f) = execute(
+        &realm,
+        "function f(){'use strict';return arguments} const args=f(); f",
+    ) else {
+        panic!()
+    };
+    let Value::Object(args) = execute(&realm, "args") else {
+        panic!()
+    };
+    let mut stream = Stream::default();
+    let checkpoint = realm.snapshot(&mut stream).unwrap();
+    let at = stream
+        .atoms
+        .windows(12)
+        .position(|w| {
+            matches!(w, [
+        Atom::U8(5), Atom::U32(id), Atom::U8(5), Atom::U32(_),
+        Atom::U8(1), Atom::U8(0), Atom::U8(0), Atom::U8(1),
+        Atom::U8(1), Atom::U32(get), Atom::U8(1), Atom::U32(set),
+    ] if *id==args.index() && get==set)
+        })
+        .unwrap();
+    for offset in [5, 6, 9] {
+        let mut bad = stream.clone();
+        if offset == 9 {
+            bad.atoms[at + 9] = Atom::U32(f.index());
+            bad.atoms[at + 11] = Atom::U32(f.index());
+        } else {
+            bad.atoms[at + offset] = Atom::U8(1);
+        }
+        assert!(matches!(
+            run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+            Err(SnapshotError::Invalid)
+        ));
+    }
+    let copy = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+    assert_eq!(
+        execute(
+            &copy,
+            "try { args.callee; false } catch(e) {e instanceof TypeError}"
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// An omitted rightmost duplicate never aliases an earlier argument. Deleting or
+/// redefining an index detaches it permanently, even across another restore.
+#[test]
+fn argument_aliases_survive_restore() {
+    replay(
+        "function pair(x,x){
+             const args=arguments;
+             arguments=null;
+             return {args, read:()=>x, set:v=>x=v};
+         }
+         const a=pair(1,2), b=pair(3), c=pair(4,5), d=pair(6,7);
+         const later={a};
+         a.set(later); a.args.callee=0; a.args.length=0;
+         c.args[1]=88888888888888888888n;
+         a.args[1]===later && b.read()===undefined && c.read()===c.args[1]",
+        &[
+            "b.set(42); b.args[1]=21;
+             c.set(d.args);
+             Object.defineProperty(c.args, '1', { writable: false });
+             Object.defineProperty(d.args, '1', {get(){return a.args[1]}});
+             delete a.args[1];
+             b.args[0]===3 && b.read()===42 && c.args[1]===d.args && d.read()===7",
+            "a.args[1]=c.args; c.set(a); d.set(99999999999999999999n);
+             a.args[0]===1 && a.args.callee===0 && a.args.length===0 &&
+             a.read().a===a && c.read()===a && c.args[1]===d.args &&
+             d.args[1]===c.args && d.read()===99999999999999999999n",
+            "Object.defineProperty(c.args,'1',{ writable: true }); c.args[1]=false;
+             a.read()===later && c.read()===a && d.args[1][1]===false",
+        ],
+    );
+}
+
+/// Neither the heap state nor the frame tag can turn an async generator
+/// into a synchronous one. The retained instruction fixes that role.
+#[test]
+fn forged_generator_role() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        execute(&realm, "let a=(async function*(){yield 42})();");
+        let mut stream = Stream::default();
+        let checkpoint = realm.snapshot(&mut stream).unwrap();
+        let frames = stream.frames(1);
+        assert_eq!(frames.len(), 1);
+        let slot = stream
+            .atoms
+            .windows(2)
+            .rposition(|w| w == [Atom::U8(41), Atom::U8(0)])
+            .unwrap();
+        for (brand, state, role) in [(40, 0, 0), (41, 0, 0), (41, 1, 1), (41, 2, 1), (41, 5, 1)] {
+            let mut bad = stream.clone();
+            bad.atoms[slot] = Atom::U8(brand);
+            bad.atoms[slot + 1] = Atom::U8(state);
+            bad.atoms[frames[0] + 3] = Atom::U8(role);
+            assert!(matches!(
+                run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+                Err(SnapshotError::Invalid)
+            ));
+        }
+        let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+        execute(
+            &restored,
+            "let result=0; a.next().then(v=>{result=v.value})",
+        );
+        assert!(run(restored.run_next_job()).unwrap());
+        assert!(run(restored.run_next_job()).unwrap());
+        assert!(!run(restored.run_next_job()).unwrap());
+        assert_eq!(execute(&restored, "result"), Value::Number(42.0));
+    }
+}
+
+/// Dormant async arrows may await their own result. Other operations
+/// sharing the same source must still resume independently, in order.
+#[test]
+fn await_aliases_and_dormant_self_reference() {
+    replay_steps(
+        "
+        let log='', gate=Promise.withResolvers();
+        const self=(async()=>{await 0; await self; log+='x'})();
+        const first=(async n=>{log+='a'; return n+await gate.promise})(3);
+        const second=(async()=>{try{return await gate.promise}finally{log+='b'}})();
+        first.then(n=>log+=n); second.then(n=>log+=n);
+        log==='a'",
+        &[
+            Check::Jobs,
+            Check::Script("gate.resolve(4); log==='a'"),
+            Check::Jobs,
+            Check::Script("log==='ab74'"),
+        ],
+    );
+}
+
+/// Waiting next, return and throw requests preserve order and object
+/// identity across every idle cut, including return after completion.
+#[test]
+fn executing_and_draining_requests() {
+    replay_steps(
+        "
+        let gate=Promise.withResolvers(), item={}, got='', closed=0;
+        async function* make(n=4) {
+            try { n+=await gate.promise; yield n; }
+            finally { closed++; }
+        }
+        let a=make(), alias=a;
+        a.next().then(x=>{if(!x.done && x.value===7) got+='n'});
+        alias.return(item).then(x=>{if(x.done && x.value===item) got+='r'});
+        a.throw(item).catch(x=>{if(x===item) got+='t'});
+        a.next().then(x=>{if(x.done && x.value===undefined) got+='d'});
+        closed===0",
+        &[
+            Check::Script("gate.resolve(3); a===alias && got===''"),
+            Check::Jobs,
+            Check::Script("got==='nrtd' && closed===1"),
+            Check::Script("a.return(42).then(x=>{if(x.done&&x.value===42) got+='z'}); true"),
+            Check::Jobs,
+            Check::Script("got==='nrtdz' && closed===1"),
+        ],
+    );
 }

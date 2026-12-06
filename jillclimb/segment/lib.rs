@@ -1,9 +1,12 @@
-//! Default Unicode 18.0 boundaries, [UAX #29 revision 49](https://www.unicode.org/reports/tr29/tr29-49.html).
+//! [Unicode 18.0 boundaries](https://www.unicode.org/reports/tr29/tr29-49.html)
+//! and CLDR locale tailoring.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 use utf16::CodePoint;
+
+pub use segment_locale::Locale;
 
 static TABLES: Tables = include!("tables.in");
 
@@ -24,10 +27,22 @@ impl Segments {
         Self { position: 0, state }
     }
 
-    /// Reconstruct a cursor from a saved UTF-16 index, rejecting offsets
+    /// Parse both stored slots before starting a localized boundary scan.
+    pub fn from_slots(locale: &[u16], granularity: &[u16]) -> Option<Self> {
+        let locale = Locale::lookup(locale)?;
+        let mut cursor = Self::new(Granularity::parse(granularity)?);
+        match &mut cursor.state {
+            State::Grapheme(_) => {}
+            State::Word(context) => context.japanese = locale == Locale::JAPANESE,
+            State::Sentence(context) => context.greek = locale == Locale::GREEK,
+        }
+        Some(cursor)
+    }
+
+    /// Advance a cursor to a saved UTF-16 index, rejecting offsets
     /// inside a segment. Charge the caller for every replayed boundary scan.
     pub fn at_boundary<E>(
-        granularity: Granularity,
+        mut self,
         input: &[u16],
         index: usize,
         mut tick: impl FnMut() -> Result<(), E>,
@@ -36,13 +51,12 @@ impl Segments {
         if index > input.len() {
             return Ok(None);
         }
-        let mut cursor = Self::new(granularity);
-        while cursor.position < index {
-            if cursor.next_segment(input, &mut tick)?.is_none() {
+        while self.position < index {
+            if self.next_segment(input, &mut tick)?.is_none() {
                 return Ok(None);
             }
         }
-        Ok((cursor.position == index).then_some(cursor))
+        Ok((self.position == index).then_some(self))
     }
 
     /// The UTF-16 code unit index of the next segment, or the length at end of input.
@@ -87,7 +101,8 @@ impl Segments {
                 }
                 State::Word(context) => {
                     let current = property(TABLES.word, point);
-                    if !first && !context.joins(current, point, next, &mut tick)? {
+                    let class = context.class(point, current, first);
+                    if !first && !context.joins(current, class, point, next, &mut tick)? {
                         break;
                     }
                     if current == Wb::Numeric
@@ -95,10 +110,10 @@ impl Segments {
                     {
                         word_like = true;
                     }
-                    context.advance(current);
+                    context.advance(current, class);
                 }
                 State::Sentence(context) => {
-                    let current = property(TABLES.sentence, point);
+                    let current = context.class(point);
                     if !first && !context.joins(current, next, &mut tick)? {
                         break;
                     }
@@ -245,12 +260,34 @@ struct Word {
     previous: Wb,
     before_previous: Wb,
     odd_regional: bool,
+    japanese: bool,
+    previous_class: Option<Japanese>,
 }
 
 impl Word {
+    fn class(self, point: u32, current: Wb, first: bool) -> Option<Japanese> {
+        if !self.japanese {
+            return None;
+        }
+        // WB4 preserves the preceding class through ignored characters.
+        // At text start or after a newline, an Extend such as U+16FE4
+        // can itself start an ideographic run.
+        if !first && current.ignored() {
+            return self.previous_class;
+        }
+        if property(TABLES.hiragana, point) {
+            Some(Japanese::Hiragana)
+        } else if matches!(point, 0x3005 | 0x3007 | 0x303b) || property(TABLES.ideographic, point) {
+            Some(Japanese::Ideographic)
+        } else {
+            None
+        }
+    }
+
     fn joins<E>(
         self,
         current: Wb,
+        class: Option<Japanese>,
         point: u32,
         mut next: Cursor<'_>,
         tick: &mut impl FnMut() -> Result<(), E>,
@@ -276,6 +313,7 @@ impl Word {
             || (previous == Wb::Katakana && current == Wb::Katakana)
             || (previous.extensible() && current == Wb::ExtendNumLet)
             || (previous == Wb::ExtendNumLet && current.extensible())
+            || (class.is_some() && class == self.previous_class)
             || (self.odd_regional && current == Wb::RegionalIndicator)
             || previous.connects(self.before_previous, current)
         {
@@ -296,8 +334,9 @@ impl Word {
         Ok(false)
     }
 
-    fn advance(&mut self, current: Wb) {
+    fn advance(&mut self, current: Wb, class: Option<Japanese>) {
         self.adjacent = current;
+        self.previous_class = class;
         if !current.ignored() {
             self.odd_regional = current == Wb::RegionalIndicator && !self.odd_regional;
             self.before_previous = self.previous;
@@ -306,8 +345,17 @@ impl Word {
     }
 }
 
+// CLDR common/segments/ja.xml WordBreak rules 13.3 and 13.4.
+// Keep these classes alongside Word_Break because U+3005 is also ALetter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Japanese {
+    Hiragana,
+    Ideographic,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Sentence {
+    greek: bool,
     previous: Sb,
     after_letter: bool,
     // Saved while the suffix matches SATerm Close* Sp*.
@@ -315,6 +363,16 @@ struct Sentence {
 }
 
 impl Sentence {
+    // CLDR common/segments/el.xml adds both spellings of the Greek
+    // question mark to STerm. SB8 lookahead uses the same class.
+    fn class(self, point: u32) -> Sb {
+        if self.greek && matches!(point, 0x003b | 0x037e) {
+            Sb::STerm
+        } else {
+            property(TABLES.sentence, point)
+        }
+    }
+
     fn joins<E>(
         self,
         current: Sb,
@@ -352,7 +410,7 @@ impl Sentence {
                 let Some((point, rest)) = next.read(tick)? else {
                     return Ok(false);
                 };
-                following = property(TABLES.sentence, point);
+                following = self.class(point);
                 next = rest;
             }
             return Ok(following == Sb::Lower);
@@ -380,6 +438,8 @@ struct Tables {
     sentence: &'static [(u32, Sb)],
     conjunct: &'static [(u32, Conjunct)],
     alphabetic: &'static [(u32, bool)],
+    hiragana: &'static [(u32, bool)],
+    ideographic: &'static [(u32, bool)],
     pictographic: &'static [(u32, bool)],
 }
 

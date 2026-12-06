@@ -71,21 +71,26 @@ impl<'a> Measures<'a> {
                 };
                 let other = field("unitPattern", Some("other"))
                     .unwrap_or_else(|| panic!("missing {width} {name}"));
-                let one = field("unitPattern", Some("one")).unwrap_or_else(|| other.clone());
                 let per = field("perUnitPattern", None).unwrap_or_else(|| {
+                    let one = field("unitPattern", Some("one")).unwrap_or_else(|| other.clone());
                     let denominator = one.replace("{0}", "");
                     let pattern = self.per.get(width).unwrap_or(&self.per["short"]);
                     pattern.replace("{1}", denominator.trim())
                 });
-                println!("{width}: Patterns {{");
-                for (key, pattern) in [("one", one), ("other", other), ("per", per)] {
-                    let (before, after) = pattern.split_once("{0}").unwrap();
-                    assert!(!before.is_empty() || !after.is_empty());
-                    assert!(!before.contains(['{', '}']) && !after.contains(['{', '}']));
-                    longest = longest.max(before.len() + after.len());
-                    println!("{key}: Label {{ before: {before:?}, after: {after:?} }},");
-                }
-                println!("}},");
+                let mut measure = |text: &str| {
+                    let label = locale_source::label(text);
+                    let length = text.len() - "{0}".len();
+                    assert!(length > 0);
+                    longest = longest.max(length);
+                    label
+                };
+                let per = measure(&per);
+                let forms = locale_source::forms(
+                    &other,
+                    |count| field("unitPattern", Some(count)),
+                    measure,
+                );
+                println!("{width}: Patterns {{ forms: {forms}, per: {per} }},");
             }
             println!("}},");
         }
@@ -100,6 +105,7 @@ fn main() {
     let files = locale_source::load(args);
     println!("Tables {{");
     let digits = currency_data(&files["en"], &supplemental);
+    println!("families: Families {{");
     let mut width = 0;
     for &(parents, plural) in SOURCES {
         let field = parents[0].to_ascii_lowercase();
@@ -121,7 +127,7 @@ fn main() {
         width = width.max(measures.emit());
         println!("}},");
     }
-    println!("width: {width} }}");
+    println!("}}, width: {width} }}");
 }
 
 fn currency_data<'a>(english: &'a str, supplemental: &'a str) -> BTreeMap<&'a str, u8> {
@@ -189,11 +195,10 @@ fn currencies(sources: &[&str], digits: &BTreeMap<&str, u8>) {
         let display = display.as_deref();
         let other = name(Some("other"));
         let other = other.as_deref().or(display).unwrap_or(code);
-        let one = name(Some("one"));
-        let one = one.as_deref().unwrap_or(other);
+        let forms = locale_source::forms(other, |count| name(Some(count)), |v| format!("{v:?}"));
         let count = digits.get(code).copied().unwrap_or(2);
         println!(
-            "Currency {{ code: {code:?}, digits: {count}, symbol: {symbol:?}, narrow: {narrow:?}, one: {one:?}, other: {other:?}, display: {display:?} }},"
+            "Currency {{ code: {code:?}, digits: {count}, symbol: {symbol:?}, narrow: {narrow:?}, forms: {forms}, display: {display:?} }},"
         );
     }
     println!("],");

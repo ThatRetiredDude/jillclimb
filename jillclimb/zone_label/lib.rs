@@ -1,9 +1,9 @@
-//! English time-zone names from the pinned IANA and CLDR data.
+//! Localized time-zone names from the pinned IANA and CLDR data.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-use date_style::{TimeZone, ZoneName};
+use date_style::{Language, TimeZone, ZoneName};
 use time_zone::Zone;
 use zone_rules::Rules;
 
@@ -16,13 +16,31 @@ pub const WIDTH: usize = TABLES.width;
 
 struct Tables {
     width: usize,
-    zones: &'static [Entry],
-    forms: &'static [Forms],
+    zones: &'static [&'static [Period]],
+    en: Translations,
+    de: Translations,
+    fr: Translations,
+    ja: Translations,
+    zh: Translations,
+    ar: Translations,
 }
 
-struct Entry {
-    location: Option<&'static str>,
-    periods: &'static [Period],
+struct Translations {
+    locations: &'static [Option<&'static str>],
+    forms: &'static [Option<Forms>],
+}
+
+impl Translations {
+    const fn get(language: Language) -> &'static Self {
+        match language {
+            Language::English => &TABLES.en,
+            Language::German | Language::AustrianGerman => &TABLES.de,
+            Language::French => &TABLES.fr,
+            Language::Japanese => &TABLES.ja,
+            Language::Chinese => &TABLES.zh,
+            Language::Arabic | Language::EgyptianArabic => &TABLES.ar,
+        }
+    }
 }
 
 struct Period {
@@ -45,7 +63,12 @@ struct Names {
 
 /// Specific and generic names for a geographic zone. The caller supplies
 /// UTC and numeric GMT labels, including when there is no translation.
-pub fn label(zone: TimeZone, millis: i64, width: ZoneName) -> Option<&'static str> {
+pub fn label(
+    language: Language,
+    zone: TimeZone,
+    millis: i64,
+    width: ZoneName,
+) -> Option<&'static str> {
     let TimeZone::Named(id) = zone else {
         return None;
     };
@@ -58,17 +81,24 @@ pub fn label(zone: TimeZone, millis: i64, width: ZoneName) -> Option<&'static st
         ZoneName::ShortGeneric | ZoneName::LongGeneric => true,
         ZoneName::Short | ZoneName::Long => false,
     };
-    let token = primary.token();
-    let names = TABLES.zones.get(usize::from(token))?;
-    let fallback = if generic { names.location } else { None };
-    let Some(period) = names
-        .periods
+    let token = usize::from(primary.token());
+    let names = Translations::get(language);
+    let fallback = if generic {
+        *names.locations.get(token)?
+    } else {
+        None
+    };
+    let Some(period) = TABLES
+        .zones
+        .get(token)?
         .iter()
         .find(|p| (p.start..p.end).contains(&millis))
     else {
         return fallback;
     };
-    let forms = TABLES.forms.get(usize::from(period.form))?;
+    let Some(forms) = names.forms.get(usize::from(period.form))? else {
+        return fallback;
+    };
     let names = if matches!(width, ZoneName::Short | ZoneName::ShortGeneric) {
         let Some(short) = &forms.short else {
             return fallback;

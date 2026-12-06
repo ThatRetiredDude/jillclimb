@@ -62,3 +62,25 @@ fn exact_array_lengths() {
         assert_eq!(array_length(value), None);
     }
 }
+
+/// Private counts and offsets round-trip through a Number exactly.
+/// Coercions such as truncation or canonicalizing negative zero would hide corruption.
+#[test]
+fn saved_lengths() {
+    for n in [0, 1, 4_294_967_297, Length::MAX.get()] {
+        let length = Length::new(n).unwrap();
+        assert_eq!(Length::from_exact(length.number()), Some(length));
+    }
+    for value in [
+        -0.0,
+        -1.0,
+        f64::from_bits(1),
+        0.5,
+        9_007_199_254_740_992.0,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NAN,
+    ] {
+        assert_eq!(Length::from_exact(value), None);
+    }
+}

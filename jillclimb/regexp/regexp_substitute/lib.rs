@@ -57,7 +57,7 @@ impl Subject {
         {
             return Err(Fault::Capacity);
         }
-        let word = Text::new(*matched)?.ok_or(Fault::InvalidState)?;
+        let word = Text::converted(*matched)?;
         let mut slots = usize::from(word.inline().is_some());
         let mut units = word.inline().map_or(0, <[u16]>::len);
         for i in 0..count {
@@ -90,7 +90,10 @@ impl Subject {
         *pos = *position;
         *input = Value::String(self.input);
         if named {
-            *extra.first_mut().ok_or(Fault::Capacity)? = groups;
+            let [arg, ..] = extra else {
+                return Err(Fault::Capacity);
+            };
+            *arg = groups;
         }
         budget.check(host)?;
         batch.commit();
@@ -137,7 +140,9 @@ impl Subject {
     where
         H: Host,
     {
-        let subject = strings.get(self.input).ok_or(Fault::InvalidState)?;
+        let Some(subject) = strings.get(self.input) else {
+            return Err(Fault::InvalidState);
+        };
         let mut written = 0usize;
         let mut append = |text: &[u16], budget: &mut Budget| {
             let end = written.checked_add(text.len()).ok_or(Fault::Overflow)?;
@@ -156,7 +161,7 @@ impl Subject {
                 return Err(Fault::InvalidState);
             };
             records = tail;
-            let word = Text::new(matched)?.ok_or(Fault::InvalidState)?;
+            let word = Text::converted(matched)?;
             let matched = word.units(strings)?;
             let pos = index(position)?;
             let end = pos.checked_add(matched.len()).ok_or(Fault::Overflow)?;
@@ -173,25 +178,18 @@ impl Subject {
             }
             match self.replacement {
                 Replacement::Function(_) => {
-                    let text = Text::new(material)?.ok_or(Fault::InvalidState)?;
+                    let text = Text::converted(material)?;
                     if include {
                         append(text.units(strings)?, budget)?;
                     }
                 }
                 Replacement::Template(template) => {
-                    let text = Text::new(template)?.ok_or(Fault::InvalidState)?;
+                    let text = Text::converted(template)?;
                     let template = text.units(strings)?;
-                    let count = index(material)?;
-                    let (captures, tail) = records
-                        .split_at_checked(Capture::width(count)?)
-                        .ok_or(Fault::InvalidState)?;
-                    let Some((&Value::Boolean(named), tail)) = tail.split_first() else {
-                        return Err(Fault::InvalidState);
-                    };
-                    records = tail;
-                    let mut scanner = Template::new(count, named);
-                    while let Some(piece) =
-                        scanner.next(template, || budget.charge(host, Resource::Fuel, 1))?
+                    let mut saved = TemplateCaptures::new(records, material)?;
+                    while let Some(piece) = saved
+                        .scanner
+                        .next(template, || budget.charge(host, Resource::Fuel, 1))?
                     {
                         let capture;
                         let text = match piece {
@@ -201,14 +199,9 @@ impl Subject {
                             Piece::Suffix => subject.get(end.min(subject.len())..),
                             Piece::Capture(_) | Piece::Named(_) => {
                                 let value = if let Piece::Capture(number) = piece {
-                                    let i = number.checked_sub(1).ok_or(Fault::InvalidState)?;
-                                    Capture::read(captures, i)?
+                                    saved.numbered(number)?
                                 } else {
-                                    let value = Capture::read(records, 0)?;
-                                    records = records
-                                        .get(Capture::width(1)?..)
-                                        .ok_or(Fault::InvalidState)?;
-                                    value
+                                    Capture::take(&mut saved.remaining)?
                                 };
                                 let Some(text) = value.text()? else { continue };
                                 capture = text;
@@ -220,6 +213,7 @@ impl Subject {
                             append(text, budget)?;
                         }
                     }
+                    records = saved.remaining;
                 }
             }
         }
@@ -230,6 +224,36 @@ impl Subject {
             budget,
         )?;
         Ok(written)
+    }
+}
+
+/// Numbered pairs can be read repeatedly. The template determines how
+/// many named pairs follow them before the next result begins.
+struct TemplateCaptures<'a> {
+    scanner: Template,
+    numbered: &'a [Value],
+    remaining: &'a [Value],
+}
+
+impl<'a> TemplateCaptures<'a> {
+    fn new<E>(records: &'a [Value], material: Value) -> Result<Self, Fault<E>> {
+        let count = index(material)?;
+        let (numbered, tail) = records
+            .split_at_checked(Capture::width(count)?)
+            .ok_or(Fault::InvalidState)?;
+        let Some((&Value::Boolean(named), remaining)) = tail.split_first() else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(Self {
+            scanner: Template::new(count, named),
+            numbered,
+            remaining,
+        })
+    }
+
+    fn numbered<E>(&self, number: usize) -> Result<Capture, Fault<E>> {
+        let i = number.checked_sub(1).ok_or(Fault::InvalidState)?;
+        Capture::read(self.numbered, i)
     }
 }
 
@@ -248,16 +272,28 @@ impl Capture {
     }
 
     pub fn read<E>(values: &[Value], index: usize) -> Result<Self, Fault<E>> {
-        let Some(&[Value::Boolean(present), value, ..]) = values.get(Self::width(index)?..) else {
+        let mut tail = values
+            .get(Self::width(index)?..)
+            .ok_or(Fault::InvalidState)?;
+        Self::take(&mut tail)
+    }
+
+    /// Named references consume one saved pair each, including an absent
+    /// capture. Numbered references reuse the same pair on every read.
+    const fn take<E>(values: &mut &[Value]) -> Result<Self, Fault<E>> {
+        let Some((&[Value::Boolean(present), value], tail)) = values.split_first_chunk::<2>()
+        else {
             return Err(Fault::InvalidState);
         };
-        if present {
-            Ok(Self::Present(value))
+        let capture = if present {
+            Self::Present(value)
         } else if matches!(value, Value::Undefined) {
-            Ok(Self::Absent)
+            Self::Absent
         } else {
-            Err(Fault::InvalidState)
-        }
+            return Err(Fault::InvalidState);
+        };
+        *values = tail;
+        Ok(capture)
     }
 
     pub fn write<E>(self, values: &mut [Value], index: usize) -> Result<(), Fault<E>> {
@@ -275,19 +311,17 @@ impl Capture {
     pub fn text<E>(self) -> Result<Option<Text>, Fault<E>> {
         match self {
             Self::Absent => Ok(None),
-            Self::Present(value) => Ok(Some(Text::new(value)?.ok_or(Fault::InvalidState)?)),
+            Self::Present(value) => Ok(Some(Text::converted(value)?)),
         }
     }
 }
 
 /// Frame offsets and capture counts must round-trip exactly.
 fn index<E>(value: Value) -> Result<usize, Fault<E>> {
-    let Value::Number(n) = value else {
-        return Err(Fault::InvalidState);
-    };
-    let length = Length::from_number(n);
-    if length.number().to_bits() != n.to_bits() {
-        return Err(Fault::InvalidState);
+    if let Value::Number(n) = value
+        && let Some(length) = Length::from_exact(n)
+    {
+        return Ok(length.get());
     }
-    Ok(length.get())
+    Err(Fault::InvalidState)
 }

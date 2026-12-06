@@ -6,6 +6,7 @@
 use core::ops::Range;
 
 use character::{is_line_terminator, is_white_space};
+use length::{absolute_index, clamped_index};
 use utf16::CodePoint;
 
 /// A view of a string indexed by UTF-16 code units. Signed arguments have
@@ -20,7 +21,7 @@ impl<'a> Text<'a> {
     }
 
     pub fn at(self, index: i64) -> Option<u16> {
-        self.0.get(self.relative(index)?).copied()
+        self.0.get(absolute_index(index, self.0.len())?).copied()
     }
 
     /// Both `charAt` and `charCodeAt` reject negative indices.
@@ -33,8 +34,8 @@ impl<'a> Text<'a> {
     }
 
     pub fn slice(self, start: i64, end: i64) -> Range<usize> {
-        let start = self.clamped_relative(start);
-        start..self.clamped_relative(end).max(start)
+        let start = clamped_index(start, self.0.len());
+        start..clamped_index(end, self.0.len()).max(start)
     }
 
     pub fn substring(self, start: i64, end: i64) -> Range<usize> {
@@ -45,7 +46,7 @@ impl<'a> Text<'a> {
 
     /// Annex B `substr` takes a length and permits a relative start.
     pub fn substr(self, start: i64, length: i64) -> Range<usize> {
-        let start = self.clamped_relative(start);
+        let start = clamped_index(start, self.0.len());
         start..start.saturating_add(self.clamp(length)).min(self.0.len())
     }
 
@@ -132,24 +133,6 @@ impl<'a> Text<'a> {
             }
         }
         Ok(true)
-    }
-
-    fn relative(self, index: i64) -> Option<usize> {
-        if index < 0 {
-            self.0
-                .len()
-                .checked_sub(usize::try_from(index.unsigned_abs()).ok()?)
-        } else {
-            usize::try_from(index).ok()
-        }
-    }
-
-    fn clamped_relative(self, index: i64) -> usize {
-        if index < 0 {
-            self.relative(index).unwrap_or(0)
-        } else {
-            self.clamp(index)
-        }
     }
 
     fn clamp(self, index: i64) -> usize {

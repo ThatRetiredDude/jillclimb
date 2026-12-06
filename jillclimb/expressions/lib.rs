@@ -165,14 +165,25 @@ where
     let a = Text::new(left)?.ok_or(Fault::InvalidState)?;
     let b = Text::new(right)?.ok_or(Fault::InvalidState)?;
     let strings = heap.strings()?;
-    let len = a
-        .units(strings)?
-        .len()
-        .checked_add(b.units(strings)?.len())
-        .ok_or(Fault::Overflow)?;
+    let first = a.units(strings)?.len();
+    let second = b.units(strings)?.len();
+    if first == 0 && matches!(right, Value::String(_)) {
+        return Ok(BuiltinStep::Return(right));
+    }
+    if second == 0 && matches!(left, Value::String(_)) {
+        return Ok(BuiltinStep::Return(left));
+    }
+    let (prefix, len) = if let Value::String(id) = left
+        && strings.can_extend(id)
+    {
+        (Some(id), second)
+    } else {
+        (None, first.checked_add(second).ok_or(Fault::Overflow)?)
+    };
     pin!(heap.reserve(host, budget, 1, len)).await?;
-    let id = heap.create_string(host, budget, len, |strings, mut tail, budget| {
-        for text in [&a, &b] {
+    let id = heap.write_string(host, budget, prefix, len, |strings, mut tail, budget| {
+        let parts: &[&Text] = if prefix.is_some() { &[&b] } else { &[&a, &b] };
+        for text in parts {
             let source = text.units(strings)?;
             let (dest, rest) = tail
                 .split_at_mut_checked(source.len())

@@ -34,6 +34,10 @@ impl Host for Local {
     fn cancelled(&self) -> bool {
         false
     }
+
+    fn allow_secondary_realms(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
 }
 
 impl bytecode::PatternHost for Local {
@@ -205,6 +209,63 @@ fn global() -> (Heap<Local>, Environments<Local>, Budget) {
         .unwrap();
     heap.install_intrinsic(Intrinsic::Global, global).unwrap();
     (heap, Environments::new(), budget)
+}
+
+/// Each global declaration prologue publishes into its own lexical and
+/// object environments. Nested references cannot escape to another global.
+#[test]
+fn separate_global_roots() {
+    use bytecode::{Declaration as D, Target};
+    use value::RealmId;
+
+    let (mut heap, mut env, mut budget) = global();
+    let x = heap.intern_str(&READY, &mut budget, "x").unwrap();
+    let y = heap.intern_str(&READY, &mut budget, "y").unwrap();
+    run(env.reserve(&READY, &mut budget, 4)).unwrap();
+    run(heap.reserve(&READY, &mut budget, Intrinsic::ALL.len() + 2, 0)).unwrap();
+    let mut batch = heap.batch();
+    let child = batch
+        .append_roots(&READY, &mut budget, env.next_index().unwrap())
+        .unwrap();
+    let object = batch
+        .create_object(&READY, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    batch.install_intrinsic(Intrinsic::Global, object).unwrap();
+    let root = env.create_global(&READY, &mut budget, child).unwrap();
+    batch.commit();
+    let nested = env.nest_checked(&READY, &mut budget, root).unwrap();
+    assert_eq!(env.realm(nested), Ok(child));
+    assert_eq!(env.outer(root), Ok(None));
+
+    let program = prologue(Goal::Script, &[(b'x', D::Var), (b'y', D::Let)]);
+    let mut b = Bindings {
+        host: &READY,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: root,
+    };
+    for (scope, realm, value) in [
+        (root, child, Value::Null),
+        (EnvironmentId::GLOBAL, RealmId::PRIMARY, Value::Number(4.0)),
+    ] {
+        b.scope = scope;
+        b.heap.enter_realm(realm).unwrap();
+        assert_eq!(run(b.instantiate(&program, Target(0))), Ok(Ok(Target(2))));
+        run(b.store(x, value, true)).unwrap();
+        b.initialize(y, value).unwrap();
+        assert_eq!(b.load(y, false), Ok(Access::Value(value)));
+        assert_eq!(b.load(x, false), Ok(Access::Value(value)));
+    }
+    b.scope = nested;
+    b.heap.enter_realm(child).unwrap();
+    assert_eq!(b.load(x, false), Ok(Access::Value(Value::Null)));
+    assert_eq!(b.load(y, false), Ok(Access::Value(Value::Null)));
+    assert!(matches!(b.reference(x, Some(0)), Err(Fault::InvalidState)));
+    assert_eq!(
+        b.env.eval_conflict(b.host, b.budget, nested, root, y),
+        Ok(true)
+    );
 }
 
 /// Missing, initialized and uninitialized names behave differently in
@@ -597,7 +658,9 @@ fn mapped_parameters_and_capture() {
     );
     env.map_arguments(&READY, &mut budget, params, |meter, id| {
         assert_eq!(id, name);
-        batch.map_parameter(&READY, meter, args, index).map(Some)
+        batch
+            .map_parameter(&READY, meter, args, index, params.index())
+            .map(Some)
     })
     .unwrap();
     batch.commit();

@@ -6,9 +6,8 @@ use std::collections::BTreeMap;
 use cldr_xml::{Element, select};
 
 #[derive(Default)]
-struct Scale {
-    one: Option<String>,
-    other: Option<String>,
+struct Scale<'a> {
+    patterns: BTreeMap<&'a str, String>,
 }
 
 /// Emit only the shape and literal text needed during formatting.
@@ -178,7 +177,7 @@ fn currency(field: &str, pattern: &str) {
     );
 }
 
-fn compact(groups: &[Element<'_>], width: &str) -> BTreeMap<usize, Scale> {
+fn compact<'a>(groups: &[Element<'a>], width: &str) -> BTreeMap<usize, Scale<'a>> {
     let mut map = BTreeMap::<_, Scale>::new();
     for group in groups.iter().rev() {
         let Some(data) =
@@ -190,23 +189,22 @@ fn compact(groups: &[Element<'_>], width: &str) -> BTreeMap<usize, Scale> {
             let value = pattern.attr("type").unwrap().strip_prefix('1').unwrap();
             assert!(value.bytes().all(|b| b == b'0'));
             let scale = map.entry(value.len()).or_default();
-            match pattern.attr("count").unwrap() {
-                "one" => scale.one = Some(pattern.text()),
-                "other" => scale.other = Some(pattern.text()),
-                count => panic!("unsupported compact category {count}"),
-            }
+            let count = pattern.attr("count").unwrap();
+            assert!(locale_source::is_category(count));
+            scale.patterns.insert(count, pattern.text());
         }
     }
     map
 }
 
-fn scales(width: &str, entries: &BTreeMap<usize, Scale>) {
+fn scales(width: &str, entries: &BTreeMap<usize, Scale<'_>>) {
     println!("{width}: &[");
     let mut prior = None;
     for (&magnitude, scale) in entries {
-        let pattern = scale.other.as_ref().unwrap();
+        let pattern = &scale.patterns["other"];
         if pattern == "0" {
             assert!(prior.is_none());
+            assert!(scale.patterns.values().all(|row| row == "0"));
             continue;
         }
         let fields = |text: &str| {
@@ -217,13 +215,20 @@ fn scales(width: &str, entries: &BTreeMap<usize, Scale>) {
             (magnitude - extra, label)
         };
         let (power, other) = fields(pattern);
-        let (first, one) = fields(scale.one.as_ref().unwrap_or(pattern));
-        assert_eq!(first, power);
-        let row = (power, one, other);
+        let forms = locale_source::forms(
+            &other,
+            |count| {
+                let (required, text) = fields(scale.patterns.get(count)?);
+                assert_eq!(required, power);
+                Some(text)
+            },
+            |label| format!("{label:?}"),
+        );
+        let row = (power, forms);
         if prior.as_ref() != Some(&row) {
             println!(
-                "Compact {{ first: {magnitude}, power: {power}, one: {:?}, other: {:?} }},",
-                row.1, row.2
+                "Compact {{ first: {magnitude}, power: {power}, forms: {} }},",
+                row.1
             );
             prior = Some(row);
         }

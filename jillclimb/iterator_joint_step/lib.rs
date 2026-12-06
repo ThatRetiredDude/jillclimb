@@ -12,6 +12,7 @@ use heap::{
 };
 use intrinsic::IteratorMethod;
 use iterator_record::{Progress, Record};
+use iterator_result::Resumption;
 use policy::{Budget, Fault, Resource};
 use property::Descriptor;
 use value::{ObjectId, Value};
@@ -38,7 +39,8 @@ impl Resume {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
-        let helper = self.helper;
+        let mut helper = self.helper;
+        helper.realms.activate(heap)?;
         let flow = match self.next {
             Next::Prepared => {
                 let joint = helper.joint(heap)?;
@@ -79,21 +81,24 @@ enum Next {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Helper(ObjectId);
+struct Helper {
+    id: ObjectId,
+    realms: Resumption,
+}
 
 impl Helper {
     fn joint<H>(self, heap: &Heap<H>) -> Result<JointIterator, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let ObjectKind::JointIterator(joint) = heap.kind(self.0)? else {
+        let ObjectKind::JointIterator(joint) = heap.kind(self.id)? else {
             return Err(Fault::InvalidState);
         };
         Ok(joint)
     }
 
     fn enter<H>(
-        self,
+        &mut self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
@@ -107,6 +112,7 @@ impl Helper {
             // Initial return completes the helper before calling any underlying return.
             GeneratorState::SuspendedStart if returning => GeneratorState::Completed,
             GeneratorState::SuspendedStart | GeneratorState::SuspendedYield => {
+                self.realms.enter(heap, self.id)?;
                 GeneratorState::Executing
             }
             GeneratorState::Completed | GeneratorState::Executing => {
@@ -114,7 +120,7 @@ impl Helper {
             }
         };
         heap.batch()
-            .commit_kind(host, budget, self.0, ObjectKind::JointIterator(joint))
+            .commit_kind(host, budget, self.id, ObjectKind::JointIterator(joint))
     }
 
     fn live<H>(self, heap: &Heap<H>, index: u32) -> Result<Option<ObjectId>, Fault<H::Error>>
@@ -124,7 +130,7 @@ impl Helper {
         if let JointKind::Concat(active) = self.joint(heap)?.kind {
             return Ok(active.map(|item| item.iterator));
         }
-        let item = heap.joint_item(self.0, index)?;
+        let item = heap.joint_item(self.id, index)?;
         Ok((!item.done).then_some(item.object))
     }
 
@@ -176,7 +182,7 @@ impl Helper {
                         if index == joint.count {
                             return Ok(Flow::done());
                         }
-                        let item = heap.joint_item(self.0, index)?;
+                        let item = heap.joint_item(self.id, index)?;
                         let method = item.method.ok_or(Fault::InvalidState)?;
                         Record::from_method(
                             host,
@@ -193,7 +199,7 @@ impl Helper {
                         if row.index == joint.count {
                             return Ok(if row.any { Flow::Row } else { Flow::done() });
                         }
-                        let item = heap.joint_item(self.0, row.index)?;
+                        let item = heap.joint_item(self.id, row.index)?;
                         if item.done {
                             if row.mode != ZipMode::Longest {
                                 return Err(Fault::InvalidState);
@@ -213,7 +219,7 @@ impl Helper {
             match progress {
                 Progress::Step(CallStep::Complete(error)) => {
                     if let Phase::Zip(row) = phase {
-                        heap.finish_joint_item(host, budget, self.0, row.index)?;
+                        heap.finish_joint_item(host, budget, self.id, row.index)?;
                         return self.close(host, budget, heap, error);
                     }
                     return Ok(Flow::Step(CallStep::Complete(error)));
@@ -250,7 +256,7 @@ impl Helper {
                         phase = Phase::Open(active.index.checked_add(1).ok_or(Fault::Overflow)?);
                     }
                     Phase::Zip(mut row) => {
-                        heap.finish_joint_item(host, budget, self.0, row.index)?;
+                        heap.finish_joint_item(host, budget, self.id, row.index)?;
                         match row.mode {
                             ZipMode::Shortest => return self.close(host, budget, heap, DONE),
                             ZipMode::Strict if row.any => {
@@ -263,7 +269,7 @@ impl Helper {
                                 phase = row.push(registers, Value::Undefined)?;
                             }
                             ZipMode::Longest => {
-                                let item = heap.joint_item(self.0, row.index)?;
+                                let item = heap.joint_item(self.id, row.index)?;
                                 phase = row.push(registers, item.padding)?;
                             }
                         }
@@ -296,7 +302,7 @@ impl Helper {
                     heap.batch().commit_kind(
                         host,
                         budget,
-                        self.0,
+                        self.id,
                         ObjectKind::JointIterator(joint),
                     )?;
                     return Ok(WorkStep::Run(CallStep::Complete(completion)));
@@ -339,7 +345,7 @@ impl Helper {
                 let object = batch.create_object(host, budget, ObjectKind::Ordinary, None)?;
                 for (index, &value) in (0..joint.count).zip(registers) {
                     let key = batch
-                        .joint_item(self.0, index)?
+                        .joint_item(self.id, index)?
                         .key
                         .ok_or(Fault::InvalidState)?;
                     if !batch.define(host, budget, object, key, Descriptor::data(value).into())? {
@@ -353,8 +359,8 @@ impl Helper {
             value = Value::Object(result);
         }
         let done = joint.state == GeneratorState::Completed;
-        let object = iterator_result::create(host, budget, &mut batch, value, done)?;
-        batch.commit_kind(host, budget, self.0, ObjectKind::JointIterator(joint))?;
+        let object = self.realms.create(host, budget, &mut batch, value, done)?;
+        batch.commit_kind(host, budget, self.id, ObjectKind::JointIterator(joint))?;
         Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Return(
             Value::Object(object),
         ))))
@@ -414,7 +420,10 @@ where
     let Value::Object(id) = call.receiver else {
         return Err(Fault::InvalidState);
     };
-    let helper = Helper(id);
+    let mut helper = Helper {
+        id,
+        realms: Resumption::new(heap.realm()),
+    };
     let joint = helper.joint(heap)?;
     let flow = if joint.state == GeneratorState::Executing {
         return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR)));

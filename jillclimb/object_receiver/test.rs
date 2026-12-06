@@ -3,8 +3,7 @@
 
 use std::cell::Cell;
 
-use access::Get;
-use call::CallStep;
+use call::{BuiltinStep::Return, CallStep, CallStep::Complete};
 use heap::{Heap, HeapHost, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ReflectMethod, StringMethod, WellKnownSymbol};
@@ -79,28 +78,39 @@ fn publish(policy: &Policy, left: usize) -> bool {
     let subject = Value::String(heap.intern_str(&host, &mut budget, "ab").unwrap());
     let mut receiver = Receiver::new(subject).unwrap();
     let slots = heap.slot_count().unwrap();
-    let got = ready(receiver.lookup(&host, &mut budget, &mut heap, &[49])).unwrap();
-    let Some(Get::Value(Value::String(unit))) = got else {
+    let got = ready(receiver.get(&host, &mut budget, &mut heap, &[49])).unwrap();
+    let Complete(Return(Value::String(unit))) = got else {
         panic!()
     };
     assert_eq!(heap.string(unit).unwrap(), &[98]);
-    assert_eq!(
-        ready(receiver.lookup(&host, &mut budget, &mut heap, &[50])).unwrap(),
-        None
-    );
+    assert!(matches!(
+        ready(receiver.has(&host, &mut budget, &mut heap, &[50])).unwrap(),
+        Complete(Return(Value::Boolean(false)))
+    ));
+    assert!(matches!(
+        ready(receiver.get(&host, &mut budget, &mut heap, &[50])).unwrap(),
+        Complete(Return(Value::Undefined))
+    ));
     assert_eq!(receiver.value(), subject);
     assert_eq!(heap.slot_count().unwrap(), slots);
 
     host.0.set(left);
-    let result = ready(receiver.lookup(&host, &mut budget, &mut heap, &[112]));
+    let result = ready(receiver.get(&host, &mut budget, &mut heap, &[112]));
     match result {
         Err(Fault::Cancelled) => {
             assert_eq!(heap.slot_count().unwrap(), slots);
             assert_eq!(receiver.value(), subject);
             return false;
         }
-        Ok(Some(Get::Getter(callee))) => {
+        Ok(CallStep::Call {
+            callee,
+            receiver: this,
+            args,
+            ..
+        }) => {
             assert_eq!(callee, get);
+            assert_eq!(this, receiver.value());
+            assert!(args.as_ref().is_empty());
         }
         other => panic!("{other:?}"),
     }
@@ -119,10 +129,14 @@ fn publish(policy: &Policy, left: usize) -> bool {
         )
         .unwrap()
     );
-    assert_eq!(
-        ready(receiver.lookup(&host, &mut budget, &mut heap, &[112])).unwrap(),
-        Some(Get::Value(Value::Undefined))
-    );
+    assert!(matches!(
+        ready(receiver.has(&host, &mut budget, &mut heap, &[112])).unwrap(),
+        Complete(Return(Value::Boolean(true)))
+    ));
+    assert!(matches!(
+        ready(receiver.get(&host, &mut budget, &mut heap, &[112])).unwrap(),
+        Complete(Return(Value::Undefined))
+    ));
     assert_eq!(receiver.value(), Value::Object(wrapper));
     true
 }
@@ -136,7 +150,7 @@ fn invalid_input() {
     let mut budget = Budget::new(&Policy::default());
     let mut receiver = Receiver::new(Value::String(StringId::new(0))).unwrap();
     assert!(matches!(
-        ready(receiver.lookup(&Local, &mut budget, &mut heap, &[])),
+        ready(receiver.get(&Local, &mut budget, &mut heap, &[])),
         Err(Fault::InvalidState)
     ));
     assert_eq!(heap.slot_count().unwrap(), 0);

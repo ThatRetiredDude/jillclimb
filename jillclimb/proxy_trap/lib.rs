@@ -82,14 +82,31 @@ impl Read {
         match self {
             Self::Ordinary(step) => Ok(step),
             Self::Indexed(operation, index) => operation.indexed(heap, index),
-            Self::Proxy(operation) => {
-                let name = match key {
-                    PropertyKey::String(id) => Value::String(id),
-                    PropertyKey::Symbol(id) => Value::Symbol(id),
-                };
-                operation.request(heap, name)
-            }
+            Self::Proxy(operation) => operation.request(heap, key.value()),
         }
+    }
+
+    fn by_name<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        units: &[u16],
+    ) -> Result<Named, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let step = match self {
+            Self::Ordinary(step) => step,
+            Self::Indexed(operation, index) => operation.indexed(heap, index)?,
+            Self::Proxy(operation) => {
+                let Some(id) = heap.find(host, budget, units)? else {
+                    return Ok(Named::Unstored(operation));
+                };
+                operation.request(heap, Value::String(id))?
+            }
+        };
+        Ok(Named::Ready(step))
     }
 
     async fn named<H>(
@@ -102,14 +119,10 @@ impl Read {
     where
         H: HeapHost,
     {
-        let operation = match self {
-            Self::Ordinary(step) => return Ok(step),
-            Self::Indexed(operation, index) => return operation.indexed(heap, index),
-            Self::Proxy(operation) => operation,
+        let operation = match self.by_name(host, budget, heap, units)? {
+            Named::Ready(step) => return Ok(step),
+            Named::Unstored(operation) => operation,
         };
-        if let Some(id) = heap.find(host, budget, units)? {
-            return operation.request(heap, Value::String(id));
-        }
         pin!(heap.reserve(host, budget, 1, units.len())).await?;
         let mut batch = heap.batch();
         let id = batch.intern(host, budget, units)?;
@@ -118,6 +131,11 @@ impl Read {
         batch.commit();
         Ok(step)
     }
+}
+
+enum Named {
+    Ready(CallStep<()>),
+    Unstored(Operation),
 }
 
 enum Operation {
@@ -195,6 +213,27 @@ where
     heap.check_value(receiver)?;
     let selection = access::select(host, budget, heap, target, key)?;
     Read::selected(selection, receiver).key(heap, key)
+}
+
+/// Read a name borrowed from the heap. Only a proxy requiring a new
+/// key returns `None`. The caller then releases the borrow, stages
+/// the spelling and calls `read_key`. No guest code has run yet.
+pub fn try_read_named<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    units: &[u16],
+) -> Result<Option<CallStep<()>>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let selection = access::select_named(host, budget, heap, target, units)?;
+    let read = Read::selected(selection, Value::Object(target));
+    Ok(match read.by_name(host, budget, heap, units)? {
+        Named::Ready(step) => Some(step),
+        Named::Unstored(_) => None,
+    })
 }
 
 /// Read a named property with its original receiver. Inherited exotic

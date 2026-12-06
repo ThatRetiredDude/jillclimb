@@ -11,8 +11,9 @@ use host::{Local, run};
 use jillclimb::{
     BigIntId, Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
     Fault, Host, HostBinding, HostCall, HostResult, Limit, ObjectId, OwnValue, Policy, Realm,
-    Resource, StringId, Value, compile, export_cache, import_cache,
+    Resource, StringId, SymbolId, Value, compile, export_cache, import_cache,
 };
+use snapshot_examples::{Encoding, Output};
 
 const METHOD: HostBinding = HostBinding::Function {
     arity: 1,
@@ -678,4 +679,53 @@ fn nested_scripts_use_guest_frames() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Invalid handles in any input stop before dispatch. A rejected input
+/// consumes fuel through that position and leaves the realm usable.
+#[test]
+fn call_checks_receiver_then_arguments() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let realm = Realm::new(&host, &policy);
+        let id = run(realm.install(None, "read", METHOD)).unwrap();
+        let fuel = || {
+            realm
+                .snapshot(&mut Output::new(Encoding::Fixed))
+                .unwrap()
+                .budget()
+                .used(Resource::Fuel)
+        };
+        let valid = [
+            Value::BigInt(BigIntId::new(0)),
+            Value::Number(42.0),
+            Value::Object(id),
+        ];
+        let invalid = [
+            Value::Object(ObjectId::new(u32::MAX)),
+            Value::String(StringId::new(id.index())),
+            Value::Symbol(SymbolId::new(id.index())),
+            Value::BigInt(BigIntId::new(1)),
+        ];
+        let mut expected = fuel();
+        for position in 0..valid.len() {
+            for value in invalid {
+                let mut inputs = valid;
+                inputs[position] = value;
+                assert!(matches!(
+                    run(realm.call(id, inputs[0], &inputs[1..])),
+                    Err(ExecutionError::Fault(Fault::InvalidState))
+                ));
+            }
+            expected += invalid.len() * (position + 1);
+            assert_eq!(fuel(), expected);
+        }
+        assert_eq!(host.requests.get(), 0);
+        assert_eq!(
+            run(realm.call(id, valid[0], &valid[1..])).unwrap(),
+            valid[1]
+        );
+        assert_eq!(host.requests.get(), 1);
+        assert_eq!(host.receiver.get(), Some(valid[0]));
+    }
 }

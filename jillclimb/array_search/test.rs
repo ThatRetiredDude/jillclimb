@@ -144,3 +144,92 @@ fn bounded_search() {
         Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
     ));
 }
+
+/// Both directions honor the initial position and read nonenumerable
+/// inherited getters live. A reverse search sees newly created earlier keys.
+#[test]
+fn sparse_array_searches() {
+    use jillclimb::{Limit, Resource};
+
+    let source = r#"
+        const a = new Array(400000), p = Object.create(Array.prototype);
+        let visits = 0;
+        a[200000] = undefined;
+        a[290000] = 7;
+        a[399999] = 7;
+        a['4294967295'] = 8;
+        a['0290000'] = 8;
+        Object.defineProperty(p, '300000', {get() {
+            if (this !== a) throw 1;
+            visits++;
+            delete this[290000];
+            this[280000] = 7;
+            return 4;
+        }});
+        Object.setPrototypeOf(a,p);
+        a.lastIndexOf(7,390000) === 280000 &&
+            visits === 1 && a.indexOf(7,300001) === 399999 &&
+            a.indexOf(undefined) === 200000 &&
+            a.lastIndexOf(undefined,199999) === -1 &&
+            a.lastIndexOf(8) === -1 && visits === 2 &&
+            a.includes(undefined) && a.at(0) === undefined;
+    "#;
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for mut policy in [policy, Policy::permissive()] {
+        policy.set(Resource::Fuel, Limit::Finite(2_000_000));
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// A bulk proof still charges the search for every position. Limit
+/// exhaustion cannot be handled by a getter or the surrounding script.
+#[test]
+fn reverse_search_charges_for_every_hole() {
+    use jillclimb::{ExecutionError, Fault, Limit, Resource};
+
+    let source = r#"
+        const a = new Array(2000000);
+        Object.defineProperty(a, '0', {get() { throw 2; }});
+        try { a.lastIndexOf(7); false } catch(e) { e === 2 }
+    "#;
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for mut policy in [policy, Policy::permissive()] {
+        policy.set(Resource::Fuel, Limit::Finite(2_000_000));
+        assert!(matches!(
+            run(Realm::new(&Local, &policy).execute(&program)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+        ));
+        policy.set(Resource::Fuel, Limit::Finite(3_000_000));
+        assert_eq!(
+            run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
+            Value::Boolean(true)
+        );
+    }
+}
+
+/// Replacing a prototype while scanning in reverse exposes every
+/// subsequent presence test, including a throwing trap.
+#[test]
+fn reverse_interception_after_gap() {
+    check(
+        r#"
+        const a = new Array(1000000), marker = {};
+        let trace = '';
+        const p = new Proxy({}, {has(t,k) {
+            trace += k;
+            if (k === '1') throw marker;
+            return false;
+        }});
+        Object.defineProperty(a,'3',{get() {
+            trace += 'g';
+            Object.setPrototypeOf(a,p);
+            return 0;
+        }});
+        try { a.lastIndexOf(1); false }
+        catch(e) { e === marker && trace === 'g21' }
+        "#,
+    );
+}

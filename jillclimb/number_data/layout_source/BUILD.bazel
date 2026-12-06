@@ -4,5 +4,8 @@ host_library(
     name = "layout_source",
     src = "lib.rs",
     visibility = ["//jillclimb/number_data:__pkg__"],
-    deps = ["//jillclimb/ucd/cldr_xml"],
+    deps = [
+        "//jillclimb/number_data/locale_source",
+        "//jillclimb/ucd/cldr_xml",
+    ],
 )

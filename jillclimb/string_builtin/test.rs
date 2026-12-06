@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::future::pending;
 use std::io;
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Waker};
 
 use call::{BuiltinStep, Call, ErrorKind};
@@ -86,6 +87,17 @@ impl State {
         .await
     }
 
+    async fn join(&mut self, part: Value) -> Result<BuiltinStep, Fault<io::Error>> {
+        string_builtin::join(
+            &self.host,
+            &mut self.budget,
+            &mut self.heap,
+            part,
+            &[part; 2],
+        )
+        .await
+    }
+
     fn units(&mut self, method: StringMethod, receiver: Value, args: &[Value]) -> &[u16] {
         let BuiltinStep::Return(Value::String(id)) = self.call(method, receiver, args) else {
             panic!("expected a string")
@@ -116,40 +128,11 @@ impl State {
         value
     }
 
-    fn object(&mut self, prototype: Option<ObjectId>, properties: &[(&str, Value)]) -> ObjectId {
+    fn object(&mut self) -> ObjectId {
         ready(self.heap.reserve(&self.host, &mut self.budget, 1, 0)).unwrap();
-        let object = self
-            .heap
-            .create_object(
-                &self.host,
-                &mut self.budget,
-                ObjectKind::Ordinary,
-                prototype,
-            )
-            .unwrap();
-        for &(name, value) in properties {
-            ready(
-                self.heap
-                    .reserve(&self.host, &mut self.budget, 2, name.len()),
-            )
-            .unwrap();
-            let key = self
-                .heap
-                .intern_str(&self.host, &mut self.budget, name)
-                .unwrap();
-            assert!(
-                self.heap
-                    .define(
-                        &self.host,
-                        &mut self.budget,
-                        object,
-                        PropertyKey::String(key),
-                        Descriptor::data(value).into()
-                    )
-                    .unwrap()
-            );
-        }
-        object
+        self.heap
+            .create_object(&self.host, &mut self.budget, ObjectKind::Ordinary, None)
+            .unwrap()
     }
 
     fn array(&mut self, values: &[Value]) -> Value {
@@ -197,7 +180,7 @@ impl State {
 #[derive(Default)]
 struct Provider {
     request: Cell<Request>,
-    skip: Cell<usize>,
+    extent: Rc<Cell<(isize, isize)>>,
 }
 
 impl Host for Provider {
@@ -217,13 +200,7 @@ impl HeapHost for Provider {
     }
 
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
-        let request = if let Some(skip) = self.skip.get().checked_sub(1) {
-            self.skip.set(skip);
-            Request::Ready
-        } else {
-            self.request.get()
-        };
-        let count = match request {
+        let count = match self.request.get() {
             Request::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
             Request::Pending => return pending().await,
             Request::Short => count.saturating_sub(1),
@@ -232,48 +209,38 @@ impl HeapHost for Provider {
                 self.request.set(Request::Cancel);
                 return pending().await;
             }
-            Request::Ready | Request::Cancel | Request::Later { .. } => count,
-        };
-        let (read, write) = if let Request::Later { read, write } = request {
-            self.request.set(Request::Ready);
-            (
-                count.checked_add_signed(read).unwrap(),
-                count.checked_add_signed(write).unwrap(),
-            )
-        } else {
-            (count, count)
+            Request::Ready | Request::Cancel => count,
         };
         let data = Local
-            .string_units(count.max(read).max(write))
+            .string_units(count.checked_add(1).unwrap())
             .await
             .map_err(io::Error::other)?;
         Ok(Units {
             data,
-            initial: Some(count),
-            read,
-            write,
+            count,
+            extent: Rc::clone(&self.extent),
         })
     }
 }
 
-/// The first pair of views admits the buffer. Later views can expose
-/// a smaller or larger slice of the same backing storage.
+/// Vary the exposed lengths after admission without changing the backing storage.
 struct Units {
     data: Vec<u16>,
-    initial: Option<usize>,
-    read: usize,
-    write: usize,
+    count: usize,
+    extent: Rc<Cell<(isize, isize)>>,
 }
 
 impl AsRef<[u16]> for Units {
     fn as_ref(&self) -> &[u16] {
-        &self.data[..self.initial.unwrap_or(self.read)]
+        let len = self.count.checked_add_signed(self.extent.get().0).unwrap();
+        &self.data[..len]
     }
 }
 
 impl AsMut<[u16]> for Units {
     fn as_mut(&mut self) -> &mut [u16] {
-        &mut self.data[..self.initial.take().unwrap_or(self.write)]
+        let len = self.count.checked_add_signed(self.extent.get().1).unwrap();
+        &mut self.data[..len]
     }
 }
 
@@ -284,10 +251,6 @@ enum Request {
     Refuse,
     Short,
     Long,
-    Later {
-        read: isize,
-        write: isize,
-    },
     Pending,
     Cancel,
     CancelOnPoll,
@@ -343,7 +306,7 @@ fn constructor_and_brand() {
 #[test]
 fn invalid_wrapper_handles() {
     let mut state = State::new(&Policy::default());
-    state.object(None, &[]);
+    state.object();
     let memory = state.budget.used(Resource::MemoryBytes);
     let invalid = Some(Value::String(StringId::new(1)));
     assert!(matches!(
@@ -378,7 +341,7 @@ fn wrapper_publication() {
         for remaining in 0..128 {
             policy.set(Resource::Fuel, Limit::Finite(1000));
             let mut state = State::new(&policy);
-            let proto = state.object(None, &[]);
+            let proto = state.object();
             let spelling = Wrapper::new(
                 &state.host,
                 &mut state.budget,
@@ -522,151 +485,80 @@ fn static_constructors() {
     );
 }
 
-/// String.raw uses inherited array-like properties and decimal indices.
-/// A missing literal converts to "undefined". A missing substitution does not.
+/// Both raw literals and concat arguments use this join. A failed
+/// heap replacement releases both reservations and preserves the input.
 #[test]
-fn raw_literals() {
-    let mut state = State::new(&Policy::default());
-    let method = StringMethod::Raw;
-    assert_eq!(state.call(method, Value::Undefined, &[]), TYPE);
-    let absent = Value::Object(state.object(None, &[]));
-    assert_eq!(state.call(method, Value::Null, &[absent]), TYPE);
-    let parent = state.object(None, &[("length", Value::Number(3.99)), ("2", Value::Null)]);
-    let raw = Value::Object(state.object(Some(parent), &[("0", Value::Number(7.0))]));
-    let parent = state.object(None, &[("raw", raw)]);
-    let template = Value::Object(state.object(Some(parent), &[]));
-    assert_eq!(
-        state.units(method, Value::Null, &[template]),
-        &b"7undefinednull".map(u16::from)
-    );
-    assert_eq!(
-        state.units(method, Value::Null, &[template, Value::Undefined]),
-        &b"7undefinedundefinednull".map(u16::from)
-    );
-    let empty = state.array(&[]);
-    let template = Value::Object(state.object(None, &[("raw", empty)]));
-    assert!(
-        state
-            .units(method, Value::Null, &[template, absent])
-            .is_empty()
-    );
-}
-
-/// A string used as the raw array exposes individual UTF-16 units.
-/// An extra Symbol must be ignored while a used Symbol throws.
-#[test]
-fn raw_string_wrapper() {
-    let mut state = State::new(&Policy::default());
-    state.install(&[Intrinsic::StringPrototype]);
-    let pair = state.input(&[0xd800, 0xdc00]);
-    let template = Value::Object(state.object(None, &[("raw", pair)]));
-    ready(state.heap.reserve(&state.host, &mut state.budget, 1, 0)).unwrap();
-    let symbol = Value::Symbol(
-        state
-            .heap
-            .create_symbol(&state.host, &mut state.budget, None)
-            .unwrap(),
-    );
-    let method = StringMethod::Raw;
-    assert_eq!(
-        state.units(method, Value::Null, &[template, Value::Number(0.0), symbol]),
-        &[0xd800, 48, 0xdc00]
-    );
-    let memory = state.budget.used(Resource::MemoryBytes);
-    assert_eq!(state.call(method, Value::Null, &[template, symbol]), TYPE);
-    assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
-}
-
-/// Inject failures in the first allocation, both scratch buffer replacements
-/// and the final heap growth. Every path releases scratch and host operations.
-#[test]
-fn raw_storage() {
+fn join_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
-        for phase in 0..4 {
-            for request in [
-                Request::Refuse,
-                Request::Short,
-                Request::Long,
-                Request::Pending,
-                Request::CancelOnPoll,
-            ] {
-                let mut state = State::new(&policy);
-                ready(state.heap.reserve(&state.host, &mut state.budget, 32, 128)).unwrap();
-                let part = state.input(&[120; 80]);
-                let raw = state.array(&[part; 3]);
-                let args = [Value::Object(state.object(None, &[("raw", raw)]))];
-                let memory = state.budget.used(Resource::MemoryBytes);
-                state.host.skip.set(phase);
-                state.host.request.set(request);
-                let method = StringMethod::Raw;
-                let future = state.start(method, Value::Null, &args);
-                match request {
-                    Request::Refuse => assert!(
-                        matches!(ready(future), Err(Fault::Host(error)) if error.kind() == io::ErrorKind::OutOfMemory)
-                    ),
-                    Request::Short | Request::Long | Request::Later { .. } => {
-                        assert!(matches!(ready(future), Err(Fault::Capacity)))
-                    }
-                    Request::Pending => assert!(
-                        pin!(future)
-                            .poll(&mut Context::from_waker(Waker::noop()))
-                            .is_pending()
-                    ),
-                    Request::CancelOnPoll => {
-                        assert!(matches!(ready(future), Err(Fault::Cancelled)))
-                    }
-                    Request::Cancel | Request::Ready => unreachable!(),
+        for request in [
+            Request::Refuse,
+            Request::Short,
+            Request::Long,
+            Request::Pending,
+            Request::CancelOnPoll,
+        ] {
+            let mut state = State::new(&policy);
+            let part = state.input(&[120; 80]);
+            let slots = state.heap.slot_count().unwrap();
+            let memory = state.budget.used(Resource::MemoryBytes);
+            state.host.request.set(request);
+            let future = state.join(part);
+            match request {
+                Request::Refuse => assert!(
+                    matches!(ready(future), Err(Fault::Host(error)) if error.kind() == io::ErrorKind::OutOfMemory)
+                ),
+                Request::Short | Request::Long => {
+                    assert!(matches!(ready(future), Err(Fault::Capacity)))
                 }
-                assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
-                assert_eq!(state.budget.used(Resource::HostOperations), 0);
-                state.host.request.set(Request::Ready);
-                if matches!(request, Request::CancelOnPoll) {
-                    assert!(matches!(
-                        ready(state.start(method, Value::Null, &args)),
-                        Err(Fault::Cancelled)
-                    ));
-                } else {
-                    assert!(
-                        state
-                            .heap
-                            .find(&state.host, &mut state.budget, &[120; 240])
-                            .unwrap()
-                            .is_none()
-                    );
-                    assert_eq!(state.units(method, Value::Null, &args), &[120; 240]);
+                Request::Pending => assert!(
+                    pin!(future)
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                ),
+                Request::CancelOnPoll => {
+                    assert!(matches!(ready(future), Err(Fault::Cancelled)))
                 }
+                Request::Cancel | Request::Ready => unreachable!(),
+            }
+            assert_eq!(state.heap.slot_count().unwrap(), slots);
+            assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
+            assert_eq!(state.budget.used(Resource::HostOperations), 0);
+            state.host.request.set(Request::Ready);
+            let result = ready(state.join(part));
+            if matches!(request, Request::CancelOnPoll) {
+                assert!(matches!(result, Err(Fault::Cancelled)));
+            } else {
+                let BuiltinStep::Return(Value::String(id)) = result.unwrap() else {
+                    panic!()
+                };
+                assert_eq!(state.heap.string(id).unwrap(), &[120; 240]);
             }
         }
     }
 }
 
-/// Scratch reads and writes must retain their admitted extent, even if
-/// the prefix in use would fit. Failed replacements must refund the
-/// original charge and permit a retry.
+/// A changed UTF-16 view must fail even when the prefix and result
+/// would fit. No result may be published before a successful retry.
 #[test]
-fn raw_scratch_extents() {
+fn join_extents() {
     for policy in [Policy::default(), Policy::permissive()] {
-        for phase in 0..3 {
-            for (read, write) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let mut state = State::new(&policy);
-                ready(state.heap.reserve(&state.host, &mut state.budget, 32, 128)).unwrap();
-                let part = state.input(&[120; 8]);
-                let raw = state.array(&[part; 3]);
-                let args = [Value::Object(state.object(None, &[("raw", raw)]))];
-                let slots = state.heap.slot_count().unwrap();
-                let memory = state.budget.used(Resource::MemoryBytes);
-                state.host.skip.set(phase);
-                state.host.request.set(Request::Later { read, write });
-                let method = StringMethod::Raw;
-                assert!(matches!(
-                    ready(state.start(method, Value::Null, &args)),
-                    Err(Fault::Capacity)
-                ));
-                assert_eq!(state.heap.slot_count().unwrap(), slots);
-                assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
-                assert_eq!(state.budget.used(Resource::HostOperations), 0);
-                assert_eq!(state.units(method, Value::Null, &args), &[120; 24]);
-            }
+        for extent in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let mut state = State::new(&policy);
+            ready(state.heap.reserve(&state.host, &mut state.budget, 32, 128)).unwrap();
+            let part = state.input(&[120; 8]);
+            let slots = state.heap.slot_count().unwrap();
+            let memory = state.budget.used(Resource::MemoryBytes);
+            state.host.extent.set(extent);
+            assert!(matches!(ready(state.join(part)), Err(Fault::Capacity)));
+            state.host.extent.set((0, 0));
+            assert_eq!(state.heap.slot_count().unwrap(), slots);
+            assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
+            assert_eq!(state.budget.used(Resource::HostOperations), 0);
+            let result = ready(state.join(part));
+            let BuiltinStep::Return(Value::String(id)) = result.unwrap() else {
+                panic!()
+            };
+            assert_eq!(state.heap.string(id).unwrap(), &[120; 24]);
         }
     }
 }

@@ -11,11 +11,13 @@ use records::{
 use region::Region;
 use sections::{CompileOptions, Goal, Image};
 
-/// Scratch needed after the structural pass. Neither buffer is retained.
+/// Bounds derived by the structural pass, including scratch requirements
+/// for lexical depths and regular expression validation.
 #[derive(Default)]
-pub struct Scratch {
+pub struct Analysis {
     pub depths: bool,
     pub pattern_units: Option<u32>,
+    pub highest_handler_end: u32,
 }
 
 struct Verifier<'a> {
@@ -24,7 +26,7 @@ struct Verifier<'a> {
     constants: &'a [[u8; CONSTANT_BYTES]],
     code: &'a [[u8; INSTRUCTION_BYTES]],
     options: CompileOptions,
-    scratch: Scratch,
+    analysis: Analysis,
     headers: &'a [[u8; FUNCTION_BYTES]],
 }
 
@@ -52,7 +54,7 @@ impl Verifier<'_> {
         for index in region.first()..end {
             budget.check(host)?;
             let instruction = region.instruction(index).ok_or(Fault::InvalidState)?;
-            self.scratch.depths |= flow::needs_depth(instruction);
+            self.analysis.depths |= flow::needs_depth(instruction);
             if let Instruction::Template { first, count, .. } = instruction {
                 self.template(host, budget, first, count)?;
             }
@@ -60,6 +62,9 @@ impl Verifier<'_> {
                 || !self.valid(&mut frame, &mut region, instruction, index)
             {
                 return Err(Fault::InvalidState);
+            }
+            if let Instruction::Handler { target, .. } = instruction {
+                self.analysis.highest_handler_end = self.analysis.highest_handler_end.max(target.0);
             }
         }
         if region.in_generator_prelude() {
@@ -302,7 +307,7 @@ impl Verifier<'_> {
                 let Some(Constant::String(text)) = self.constant(pattern) else {
                     return false;
                 };
-                self.scratch.pattern_units = self.scratch.pattern_units.max(Some(text.len));
+                self.analysis.pattern_units = self.analysis.pattern_units.max(Some(text.len));
                 register(dst) && self.name(flags)
             }
             Instruction::SetPrototype { object, value } => register(object) && register(value),
@@ -462,7 +467,7 @@ pub fn verify<H>(
     budget: &mut Budget,
     bytes: &[u8],
     options: CompileOptions,
-) -> Result<Scratch, Fault<H::Error>>
+) -> Result<Analysis, Fault<H::Error>>
 where
     H: Host,
 {
@@ -503,7 +508,7 @@ where
         constants,
         code,
         options,
-        scratch: Scratch::default(),
+        analysis: Analysis::default(),
         headers: functions,
     };
     let mut preceding = None;
@@ -530,7 +535,7 @@ where
         verify_module(host, budget, image, bytes)?;
     }
     budget.check(host)?;
-    Ok(verifier.scratch)
+    Ok(verifier.analysis)
 }
 
 fn valid_span(function: Function, source: &[u8]) -> bool {

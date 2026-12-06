@@ -173,6 +173,39 @@ where
     suffix(pass, dst, node, Role::Value, None)
 }
 
+/// Capture a callable and its receiver at the point the reference is
+/// evaluated. Class decorators invoke the pair only after element definition.
+pub fn capture<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    id: Id,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step>,
+{
+    let id = pass.ungroup(id)?;
+    let node = pass.node(id)?;
+    let receiver = pass.after(dst)?;
+    if node.kind == Kind::Identifier {
+        return named_reference(pass, dst, receiver, id);
+    }
+    if property(pass, node)? {
+        return pass.push(dst, Step(Operation::Suffix(id, Role::Receiver, None)));
+    }
+    // Value expressions may clobber the entire suffix, including the
+    // receiver register. Clear it after the expression has finished.
+    let constant = pass.constant(Constant::Undefined)?;
+    pass.push(
+        dst,
+        Task::Emit(Instruction::LoadConstant {
+            dst: receiver,
+            constant,
+        }),
+    )?;
+    pass.push(dst, Task::Node(id))
+}
+
 pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
@@ -455,19 +488,32 @@ where
     }
     pass.push(dst, Step(Operation::Arguments(args)))?;
     if named {
-        // Resolve once. A getter or @@unscopables hook can change the
-        // property or its visibility without changing this call's base.
-        pass.take(callee)?;
-        let name = pass.name(reference)?;
-        let reference = pass.resolve(name)?;
-        pass.emit(Instruction::GetResolved { dst, reference })?;
-        pass.emit(Instruction::WithBase {
-            dst: last,
-            reference,
-        })?;
-        return pass.end_reference(reference);
+        return named_reference(pass, dst, last, callee);
     }
     pass.push(dst, Step(Operation::Suffix(callee, role, short)))
+}
+
+/// Resolve once. A getter or @@unscopables hook can change the property
+/// or its visibility without changing this call's base.
+fn named_reference<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    receiver: Register,
+    id: Id,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
+    let node = pass.take(id)?;
+    let name = pass.name(node)?;
+    let reference = pass.resolve(name)?;
+    pass.emit(Instruction::GetResolved { dst, reference })?;
+    pass.emit(Instruction::WithBase {
+        dst: receiver,
+        reference,
+    })?;
+    pass.end_reference(reference)
 }
 
 fn property<H, F>(pass: &Pass<'_, H, F>, mut node: Node) -> Result<bool, Fault<H::Error>>

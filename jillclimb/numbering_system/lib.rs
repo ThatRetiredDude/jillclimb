@@ -127,6 +127,15 @@ impl System {
         SYSTEMS.get(NAMES.binary_search(&name).ok()?).copied()
     }
 
+    /// CLDR's Arabic digit sets override the locale's decimal mark.
+    pub const fn decimal(self, default: &'static str) -> &'static str {
+        if matches!(self, Self::Arab | Self::Arabext) {
+            "٫"
+        } else {
+            default
+        }
+    }
+
     /// The Han decimal mapping is the only non-contiguous digit range.
     pub fn digit(self, value: u8) -> Option<char> {
         if value > 9 {

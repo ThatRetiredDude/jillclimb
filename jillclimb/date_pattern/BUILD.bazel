@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/date",
         "//jillclimb/date_calendar",
+        "//jillclimb/date_layout",
         "//jillclimb/date_style",
         "//jillclimb/utf16",
         "//jillclimb/zone_label",

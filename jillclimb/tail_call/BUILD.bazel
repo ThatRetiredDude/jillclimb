@@ -1,0 +1,34 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "tail_call",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bytecode",
+        "//jillclimb/cursor",
+        "//jillclimb/handler",
+        "//jillclimb/policy",
+    ],
+)
+
+host_test(
+    name = "tail_call_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
+        "//jillclimb",
+    ],
+)
+
+host_test(
+    name = "retained_test",
+    size = "small",
+    src = "retained.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
