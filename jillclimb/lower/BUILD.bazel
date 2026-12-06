@@ -1,0 +1,26 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "lower",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bytecode",
+        "//jillclimb/lower_core",
+        "//jillclimb/number_parse",
+        "//jillclimb/policy",
+        "//jillclimb/syntax",
+    ],
+)
+
+host_test(
+    name = "lower_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":lower",
+        "//jillclimb/bytecode",
+        "//jillclimb/policy",
+        "//jillclimb/syntax",
+    ],
+)
