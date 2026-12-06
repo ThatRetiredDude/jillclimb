@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/constructor_prototype",
         "//jillclimb/format_object",
         "//jillclimb/heap",
+        "//jillclimb/intl_legacy",
         "//jillclimb/intrinsic",
         "//jillclimb/locale_list",
         "//jillclimb/number_format_builtin",
