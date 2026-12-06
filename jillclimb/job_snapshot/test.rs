@@ -16,7 +16,8 @@ use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, PromiseMethod, WellKnownSymbol};
 use job_snapshot::{read_snapshot, write_snapshot};
 use jobs::{
-    Callback, Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement,
+    Callback, Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request,
+    Requests, Resumption, Settlement,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use promise_elements::{Element, Group, Kind, Link};
@@ -949,5 +950,115 @@ fn captured_reaction_realm() {
         omitted.0.drain(3..=4);
         assert!(matches!(restore(omitted), Err(SnapshotError::Invalid)));
         assert_eq!(restore(tape).unwrap().peek().unwrap(), jobs.peek().unwrap());
+    }
+}
+
+/// Restore reserves the original total regardless of how many jobs are ready.
+/// Ordered requests rebuild separate queues and reject a changed count or tag.
+#[test]
+fn request_reservations_and_fifo() {
+    let callbacks = Callbacks {
+        resolve: RESOLVE,
+        reject: REJECT,
+    };
+    let records = [
+        Request {
+            completion: Resumption::Next(Value::Undefined),
+            callbacks,
+        },
+        Request {
+            completion: Resumption::Return(Value::Null),
+            callbacks,
+        },
+        Request {
+            completion: Resumption::Throw(Value::Boolean(false)),
+            callbacks,
+        },
+    ];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut live = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let mut queue = Requests::EMPTY;
+        for record in records {
+            ready(jobs.reserve(&host, &mut live)).unwrap();
+            jobs.push_request(&host, &mut live, A, &mut queue, record)
+                .unwrap();
+        }
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &live, 1).unwrap();
+        out.size(jobs.capacity()).unwrap();
+        out.u32(jobs.ready()).unwrap();
+        queue.write_snapshot(&mut out, &jobs, A).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let restore = |mut tape: Tape, policy: &Policy| {
+            let (mut input, mut budget) = Decoder::new(&host, &mut tape, &checkpoint, policy, 1)?;
+            let mut queue = Requests::EMPTY;
+            let result = ready(Jobs::read_snapshot(
+                &host,
+                &mut budget,
+                &mut input,
+                |input, ready, staged| {
+                    if ready != 0 {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    let (mut result, original) = Promise::new(B);
+                    assert!(result.reserve_result(original));
+                    assert!(!result.reserve_result(original));
+                    assert!(!result.claim(original));
+                    assert!(staged.open_result(&mut result));
+                    assert!(!staged.open_result(&mut result));
+                    assert!(result.claim(original));
+                    assert!(!result.reserve_result(original));
+                    queue = staged.read_requests(input, A, |_, ids| {
+                        if ids == callbacks {
+                            Ok(())
+                        } else {
+                            Err(Fault::InvalidState)
+                        }
+                    })?;
+                    Ok(())
+                },
+            ));
+            if result.is_err() {
+                assert_eq!(budget.used(Resource::Jobs), 0);
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+            }
+            let mut restored = result?;
+            input.finish()?;
+            assert_eq!(budget.used(Resource::Jobs), 3);
+            for request in records {
+                assert_eq!(
+                    restored
+                        .pop_request(&host, &mut budget, A, &mut queue)
+                        .unwrap(),
+                    request
+                );
+            }
+            assert_eq!(budget.used(Resource::Jobs), 0);
+            Ok::<_, SnapshotError<io::Error, Infallible>>(())
+        };
+        for (index, atom) in [
+            (3, Atom::U32(0)),
+            (3, Atom::U32(2)),
+            (3, Atom::U32(4)),
+            (8, Atom::U8(3)),
+            (15, Atom::U32(99)),
+        ] {
+            let mut bad = tape.clone();
+            bad.0[index] = atom;
+            assert!(matches!(restore(bad, &policy), Err(SnapshotError::Invalid)));
+        }
+        let mut limits = policy;
+        for cap in [0, 2] {
+            limits.set(Resource::Jobs, Limit::Finite(cap));
+            assert!(matches!(
+                restore(tape.clone(), &limits),
+                Err(SnapshotError::Fault(Fault::Exhausted(Resource::Jobs)))
+            ));
+        }
+        limits.set(Resource::Jobs, Limit::Finite(3));
+        restore(tape, &limits).unwrap();
     }
 }

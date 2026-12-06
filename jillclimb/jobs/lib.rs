@@ -233,17 +233,9 @@ impl<H: JobHost> Jobs<H> {
     pub fn first_request(
         &self,
         owner: ObjectId,
-        requests: Requests,
+        mut requests: Requests,
     ) -> Result<Option<Request>, Fault<H::Error>> {
-        if requests.0.count == 0 {
-            return Ok(None);
-        }
-        let slot = self.slot(requests.0.first)?;
-        let request = slot
-            .payload
-            .and_then(|v| v.request(owner))
-            .ok_or(Fault::InvalidState)?;
-        Ok(Some(request))
+        requests.0.next(self, |v| v.request(owner))
     }
 
     pub fn pop_request(
@@ -310,11 +302,18 @@ impl<H: JobHost> Jobs<H> {
         let capacity = input.size()?;
         let ready = input.u32()?;
         let count = index(ready)?;
-        if u32::try_from(capacity).is_err() || count > capacity {
+        let total = input.expected(Resource::Jobs);
+        let requests = total.checked_sub(count).ok_or(SnapshotError::Invalid)?;
+        if u32::try_from(capacity).is_err() || total > capacity {
             return Err(SnapshotError::Invalid);
         }
-        // Even the smallest ready record contains a tag, owner and three flags.
-        input.require_remaining(count.checked_mul(8).ok_or(SnapshotError::Invalid)?)?;
+        // Each ready record has a tag, owner and at least three flags.
+        // Each request has a completion tag, value and two callbacks.
+        let minimum = count
+            .checked_mul(8)
+            .and_then(|bytes| bytes.checked_add(requests.checked_mul(10)?))
+            .ok_or(SnapshotError::Invalid)?;
+        input.require_remaining(minimum)?;
         input.require_memory(
             budget,
             capacity
@@ -322,7 +321,7 @@ impl<H: JobHost> Jobs<H> {
                 .ok_or(SnapshotError::Invalid)?,
         )?;
         input.work(capacity)?;
-        let mut quota = budget.reserve(host, Resource::Jobs, count)?;
+        let mut quota = budget.reserve(host, Resource::Jobs, total)?;
         let mut memory = quota.reserve(host, Resource::MemoryBytes, 0)?;
         let mut jobs = Self::new();
         if capacity != 0 {
@@ -331,16 +330,14 @@ impl<H: JobHost> Jobs<H> {
             jobs.slots = Storage::accepted(buffer, capacity);
             jobs.free = initialize_free(host, &mut memory, jobs.slots.write()?, 0)?;
         }
-        decode(
-            input,
-            ready,
-            &mut Restore {
-                host,
-                budget: &mut memory,
-                jobs: &mut jobs,
-            },
-        )?;
-        if jobs.ready() != ready {
+        let mut staged = Restore {
+            host,
+            budget: &mut memory,
+            jobs: &mut jobs,
+            requests,
+        };
+        decode(input, ready, &mut staged)?;
+        if staged.requests != 0 || jobs.ready() != ready {
             return Err(SnapshotError::Invalid);
         }
         memory.check(host)?;
@@ -522,6 +519,20 @@ impl Promise {
         self.handled
     }
 
+    /// Mark an original, unused resolver pair as the exclusive output
+    /// of one suspended operation. Job restore reopens it after all
+    /// possible owners have been checked, before linking dormant jobs.
+    pub fn reserve_result(&mut self, pair: Resolver) -> bool {
+        let State::Pending { phase, reactions } = &mut self.state else {
+            return false;
+        };
+        if *phase != Phase::Open || self.pair != pair || pair.round != 0 || reactions.count != 0 {
+            return false;
+        }
+        *phase = Phase::Reserved;
+        true
+    }
+
     /// The job stream separately encodes the reactions in registration
     /// order. No list indices or spare slot contents enter the snapshot.
     pub fn write_snapshot<H, W>(
@@ -547,7 +558,7 @@ impl Promise {
                 ..
             } => Err(SnapshotError::Busy),
             State::Pending {
-                phase: Phase::Unlinked,
+                phase: Phase::Unlinked | Phase::Reserved,
                 ..
             } => Err(SnapshotError::Invalid),
             State::Settled(Settlement::Fulfilled(value)) => {
@@ -642,6 +653,8 @@ enum Phase {
     Adopting,
     /// Awaiting exactly one thenable job in a provisional snapshot.
     Unlinked,
+    /// An exclusive async result during snapshot validation.
+    Reserved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -911,16 +924,7 @@ impl Records {
     where
         H: JobHost,
     {
-        if self.0.count == 0 {
-            return Ok(None);
-        }
-        let slot = jobs.slot(self.0.first)?;
-        let job = slot
-            .payload
-            .and_then(Payload::job)
-            .ok_or(Fault::InvalidState)?;
-        self.0 = self.0.rest(slot.next).ok_or(Fault::InvalidState)?;
-        Ok(Some(job))
+        self.0.next(jobs, Payload::job)
     }
 }
 
@@ -930,9 +934,75 @@ pub struct Restore<'a, H: JobHost> {
     host: &'a H,
     budget: &'a mut Budget,
     jobs: &'a mut Jobs<H>,
+    requests: usize,
 }
 
 impl<H: JobHost> Restore<'_, H> {
+    /// Called at the result's slot, after all earlier request owners.
+    pub fn open_result(&self, result: &mut Promise) -> bool {
+        if let State::Pending { phase, .. } = &mut result.state
+            && *phase == Phase::Reserved
+        {
+            *phase = Phase::Open;
+            return true;
+        }
+        false
+    }
+
+    /// Reconstruct one nonempty FIFO. Never accept private arena links
+    /// or admit requests beyond the original checkpoint's live charge.
+    pub fn read_requests<R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        owner: ObjectId,
+        mut validate: impl FnMut(Value, Callbacks) -> Result<(), Fault<H::Error>>,
+    ) -> Result<Requests, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let count = index(input.u32()?)?;
+        if count == 0 || count > self.requests {
+            return Err(SnapshotError::Invalid);
+        }
+        input.require_remaining(count.checked_mul(10).ok_or(SnapshotError::Invalid)?)?;
+        let mut queue = Requests::EMPTY;
+        for _ in 0..count {
+            if self.jobs.free.is_none() {
+                return Err(SnapshotError::Invalid);
+            }
+            let tag = input.u8()?;
+            let value = input.value()?;
+            let completion = match tag {
+                0 => Resumption::Next(value),
+                1 => Resumption::Return(value),
+                2 => Resumption::Throw(value),
+                _ => return Err(SnapshotError::Invalid),
+            };
+            let callbacks = Callbacks {
+                resolve: ObjectId::new(input.u32()?),
+                reject: ObjectId::new(input.u32()?),
+            };
+            validate(value, callbacks).map_err(SnapshotError::link)?;
+            self.jobs.link(
+                self.host,
+                self.budget,
+                Payload::Request(
+                    owner,
+                    Request {
+                        completion,
+                        callbacks,
+                    },
+                ),
+                Some(&mut queue.0),
+            )?;
+        }
+        self.requests = self
+            .requests
+            .checked_sub(count)
+            .ok_or(SnapshotError::Invalid)?;
+        Ok(queue)
+    }
+
     pub fn reaction<C>(
         &mut self,
         source: &mut Promise,
@@ -1007,6 +1077,34 @@ impl Requests {
     pub const fn count(self) -> u32 {
         self.0.count
     }
+
+    pub fn write_snapshot<H, W>(
+        mut self,
+        out: &mut Encoder<'_, H, W>,
+        jobs: &Jobs<H>,
+        owner: ObjectId,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: JobHost,
+        W: Writer,
+    {
+        if self.count() == 0 {
+            return Err(SnapshotError::Invalid);
+        }
+        out.u32(self.count())?;
+        while let Some(request) = self.0.next(jobs, |v| v.request(owner))? {
+            let (tag, value) = match request.completion {
+                Resumption::Next(value) => (0, value),
+                Resumption::Return(value) => (1, value),
+                Resumption::Throw(value) => (2, value),
+            };
+            out.u8(tag)?;
+            out.value(value)?;
+            out.u32(request.callbacks.resolve.index())?;
+            out.u32(request.callbacks.reject.index())?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1068,6 +1166,23 @@ impl List {
         last: 0,
         count: 0,
     };
+
+    fn next<H, T>(
+        &mut self,
+        jobs: &Jobs<H>,
+        decode: impl FnOnce(Payload) -> Option<T>,
+    ) -> Result<Option<T>, Fault<H::Error>>
+    where
+        H: JobHost,
+    {
+        if self.count == 0 {
+            return Ok(None);
+        }
+        let slot = jobs.slot(self.first)?;
+        let value = slot.payload.and_then(decode).ok_or(Fault::InvalidState)?;
+        *self = self.rest(slot.next).ok_or(Fault::InvalidState)?;
+        Ok(Some(value))
+    }
 
     fn append<E>(&mut self, slots: &mut [JobSlot], other: Self) -> Result<(), Fault<E>> {
         if self.count == 0 {
