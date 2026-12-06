@@ -201,3 +201,151 @@ fn uniform(seed: &mut u64) -> f64 {
     let fraction = next_float(seed).to_bits() >> 12;
     f64::from_bits(1.0_f64.to_bits() | fraction) - 1.0
 }
+
+/// Trigonometric reduction preserves quadrants for huge inputs and
+/// small remainders around multiples of pi/2.
+#[test]
+fn trigonometry() {
+    for value in [
+        0.0,
+        -0.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MAX,
+        1.0,
+        -1.0,
+        0.25,
+        0.75,
+        1e22,
+        1e300,
+        6.638_352_604_327_647e28,
+    ] {
+        check_trig(value);
+        check_trig(value.next_up());
+        check_trig(value.next_down());
+    }
+    for exponent in 0..2047_u64 {
+        let value = f64::from_bits(exponent << 52) * std::f64::consts::FRAC_PI_2;
+        check_trig(value.next_down());
+        check_trig(-value);
+        check_trig(value.next_up());
+    }
+    let mut seed = 0x43d2_d04c_d91b_2ace;
+    for _ in 0..8192 {
+        let value = next_float(&mut seed);
+        let other = next_float(&mut seed);
+        near(value, math::atan2(value, other), value.atan2(other), 2);
+        check_trig(value);
+        check_trig(uniform(&mut seed) * 2.0 - 1.0);
+    }
+}
+
+/// Axes, poles and non-finite inputs must resolve to the prescribed
+/// angle, preserving the sign of vertical zero.
+#[test]
+fn atan2_special_cases() {
+    let values = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    for vertical in values {
+        for horizontal in values {
+            same(
+                vertical,
+                math::atan2(vertical, horizontal),
+                vertical.atan2(horizontal),
+            );
+        }
+    }
+}
+
+fn check_trig(x: f64) {
+    near(x, math::sin(x), x.sin(), 1);
+    near(x, math::cos(x), x.cos(), 1);
+    near(x, math::tan(x), x.tan(), 2);
+    near(x, math::atan(x), x.atan(), 2);
+    near(x, math::acos(x), x.acos(), 3);
+    near(x, math::asin(x), x.asin(), 3);
+}
+
+/// Hyperbolic functions retain accuracy near zero, their singularities
+/// and the finite values beyond exp's overflow threshold.
+#[test]
+fn hyperbolic() {
+    // Pinned Node, Bun and QuickJS-NG agree at this cancellation boundary.
+    let next = (-1.0_f64).next_up();
+    same(next, math::atanh(next), -18.714_973_875_118_524);
+    for input in [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::MAX,
+        20.0,
+        710.0,
+        710.5,
+        134_217_728.0,
+    ] {
+        check_hyperbolic(input);
+        check_hyperbolic(input.next_down());
+        check_hyperbolic(input.next_up());
+    }
+    let mut seed = 0x498d_0650_a7cf_b4ce;
+    for _ in 0..8192 {
+        check_hyperbolic(next_float(&mut seed));
+        check_hyperbolic(uniform(&mut seed) * 2.0 - 1.0);
+        check_hyperbolic(uniform(&mut seed) * 711.0);
+    }
+}
+
+fn check_hyperbolic(x: f64) {
+    near(x, math::sinh(x), x.sinh(), 3);
+    near(x, math::cosh(x), x.cosh(), 3);
+    near(x, math::tanh(x), x.tanh(), 3);
+    near(x, math::asinh(x), x.asinh(), 3);
+    near(x, math::acosh(x), x.acosh(), 3);
+    // Use odd symmetry to avoid cancellation in std near -1.
+    near(x, math::atanh(x), x.abs().atanh().copysign(x), 3);
+}
+
+/// A streamed norm handles mixed magnitudes, and infinity dominates
+/// NaN independently of encounter order.
+#[test]
+fn hypot() {
+    let cases: &[(&[f64], f64)] = &[
+        (&[], 0.0),
+        (&[-0.0, 0.0], 0.0),
+        (&[3.0, -4.0, 12.0], 13.0),
+        (&[f64::NAN, f64::NEG_INFINITY], f64::INFINITY),
+        (&[f64::INFINITY, f64::NAN], f64::INFINITY),
+        (&[1.0, f64::NAN], f64::NAN),
+        (&[f64::MAX, f64::MAX], f64::INFINITY),
+        (&[f64::from_bits(3), f64::from_bits(4)], f64::from_bits(5)),
+    ];
+    for &(values, expected) in cases {
+        let mut sum = math::Hypot::default();
+        for &value in values {
+            sum.add(value);
+        }
+        same(expected, sum.result(), expected);
+    }
+    let mut seed = 0x10fb_726c_8dea_98ca;
+    for _ in 0..8192 {
+        let left = next_float(&mut seed);
+        let right = next_float(&mut seed);
+        let mut sum = math::Hypot::default();
+        sum.add(left);
+        same(left, sum.result(), left.abs());
+        sum.add(right);
+        near(left, sum.result(), left.hypot(right), 1);
+    }
+}

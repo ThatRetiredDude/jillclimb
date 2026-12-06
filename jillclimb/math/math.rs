@@ -2,22 +2,88 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::f64::consts::{LN_2, LN_10, LOG2_E, SQRT_2};
+use core::f64::consts::{FRAC_PI_4, LN_2, LN_10, LOG2_E, PI, SQRT_2};
 
 const TWO52: f64 = 4_503_599_627_370_496.0;
 const HIDDEN_BIT: u64 = 1 << 52;
 const FRACTION: u64 = HIDDEN_BIT - 1;
 
+// First 1216 fractional bits of 2/pi in descending order. These can
+// be computed from pi = 16 atan(1/5) - 4 atan(1/239).
+const TWO_OVER_PI: [u64; 19] = [
+    0xa2f9_836e_4e44_1529,
+    0xfc27_57d1_f534_ddc0,
+    0xdb62_9599_3c43_9041,
+    0xfe51_63ab_debb_c561,
+    0xb724_6e3a_424d_d2e0,
+    0x0649_2eea_09d1_921c,
+    0xfe1d_eb1c_b129_a73e,
+    0xe882_35f5_2ebb_4484,
+    0xe99c_7026_b45f_7e41,
+    0x3991_d639_8353_39f4,
+    0x9c84_5f8b_bdf9_283b,
+    0x1ff8_97ff_de05_980f,
+    0xef2f_118b_5a0a_6d1f,
+    0x6d36_7ecf_27cb_09b7,
+    0x4f46_3f66_9e5f_ea2d,
+    0x7527_bac7_ebe5_f17b,
+    0x3d07_39f7_8a52_92ea,
+    0x6bfb_5fb1_1f8d_5d08,
+    0x5603_3046_fc7b_6bab,
+];
+
+/// Streaming Math.hypot accumulator. Binary scaling avoids premature
+/// overflow and underflow when squaring large or tiny inputs.
+#[derive(Clone, Copy, Default)]
+pub struct Hypot {
+    scale: f64,
+    sum: Extended,
+}
+
+impl Hypot {
+    /// The caller must still convert every argument after Infinity or NaN.
+    pub fn add(&mut self, x: f64) {
+        if self.scale.is_infinite() || x.is_infinite() {
+            self.scale = f64::INFINITY;
+        } else if self.scale.is_nan() || x.is_nan() {
+            self.scale = f64::NAN;
+        } else if x != 0.0 {
+            let binade = f64::from_bits(x.abs().to_bits() & !FRACTION);
+            let scale = binade.max(f64::MIN_POSITIVE);
+            if scale > self.scale {
+                let factor = self.scale / scale;
+                self.sum.hi *= factor * factor;
+                self.sum.lo *= factor * factor;
+                self.scale = scale;
+            }
+            let value = Extended::new(x / self.scale);
+            self.sum = self.sum.add(value.mul(value));
+        }
+    }
+
+    pub fn result(self) -> f64 {
+        if self.scale.is_finite() {
+            self.scale * sqrt(self.sum.hi)
+        } else {
+            self.scale
+        }
+    }
+}
+
 /// An extra significand keeps powers accurate when the exponent magnifies
 /// a rounding error in log(base). Only intermediate, range-reduced values
 /// use this representation.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Extended {
     hi: f64,
     lo: f64,
 }
 
 impl Extended {
+    const PI: Self = Self {
+        hi: PI,
+        lo: 1.224_646_799_147_353_2e-16,
+    };
     const LN_2: Self = Self {
         hi: LN_2,
         lo: 2.319_046_813_846_299_6e-17,
@@ -53,6 +119,13 @@ impl Extended {
         let error =
             ((left * right - hi) + left_tail * right + left * right_tail) + left_tail * right_tail;
         Self::sum(hi, error + (self.hi * other.lo + self.lo * other.hi))
+    }
+
+    const fn neg(self) -> Self {
+        Self {
+            hi: -self.hi,
+            lo: -self.lo,
+        }
     }
 
     const fn div(self, other: Self) -> Self {
@@ -313,13 +386,7 @@ fn log_positive(mut x: f64) -> Extended {
     // log(m) = 2 * atanh(z). Since |z| < 0.172, the relative
     // remainder after z^35/35 is less than 1e-28.
     let z = Extended::new(mantissa - 1.0).div(Extended::sum(mantissa, 1.0));
-    let square = z.mul(z);
-    let mut term = z;
-    let mut sum = z;
-    for index in 1..=17_u8 {
-        term = term.mul(square);
-        sum = sum.add(term.div(Extended::new(2.0 * f64::from(index) + 1.0)));
-    }
+    let sum = odd_series(z, z.mul(z), 17);
     Extended::LN_2
         .mul(Extended::new(exponent))
         .add(sum.mul(Extended::new(2.0)))
@@ -368,4 +435,234 @@ fn expm1_reduced(x: Extended) -> Extended {
 const fn power_of_two(k: f64) -> f64 {
     let bits = (TWO52 + (1023.0 + k)).to_bits() & FRACTION;
     f64::from_bits(bits << 52)
+}
+
+pub fn sin(x: f64) -> f64 {
+    sin_cos(x).0
+}
+
+pub fn cos(x: f64) -> f64 {
+    sin_cos(x).1
+}
+
+pub fn tan(x: f64) -> f64 {
+    let (sine, cosine) = sin_cos(x);
+    sine / cosine
+}
+
+pub fn asin(x: f64) -> f64 {
+    atan2(x, sqrt((1.0 - x) * (1.0 + x)))
+}
+
+pub fn acos(x: f64) -> f64 {
+    atan2(sqrt((1.0 - x) * (1.0 + x)), x)
+}
+
+pub fn atan(x: f64) -> f64 {
+    atan2(x, 1.0)
+}
+
+pub fn atan2(y: f64, x: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    if y == 0.0 {
+        return if x.is_sign_negative() {
+            PI.copysign(y)
+        } else {
+            y
+        };
+    }
+
+    let reflected = y.abs() > x.abs();
+    let ratio = if reflected {
+        x.abs() / y.abs()
+    } else if y.is_infinite() {
+        1.0 // x and y are both infinite.
+    } else {
+        y.abs() / x.abs()
+    };
+    let mut angle = atan_unit(ratio);
+    if reflected {
+        angle = Extended::PI.mul(Extended::new(0.5)).add(angle.neg());
+    }
+    if x.is_sign_negative() {
+        angle = Extended::PI.add(angle.neg());
+    }
+    angle.hi.copysign(y)
+}
+
+// Reduce atan(x) for 0 <= x <= 1 using atan(x) - pi/4 = atan((x-1)/(x+1)).
+fn atan_unit(x: f64) -> Extended {
+    let (argument, offset) = if x > SQRT_2 - 1.0 {
+        (
+            Extended::sum(x, -1.0).div(Extended::sum(x, 1.0)),
+            Extended::PI.mul(Extended::new(0.25)),
+        )
+    } else {
+        (Extended::new(x), Extended::new(0.0))
+    };
+    // |argument| < 0.415, so the relative remainder is below 1e-26.
+    offset.add(odd_series(argument, argument.mul(argument).neg(), 32))
+}
+
+// atan and atanh have the same odd-power series with opposite ratios.
+fn odd_series(value: Extended, ratio: Extended, terms: u8) -> Extended {
+    let mut term = value;
+    let mut sum = value;
+    for index in 1..=terms {
+        term = term.mul(ratio);
+        sum = sum.add(term.div(Extended::new(2.0 * f64::from(index) + 1.0)));
+    }
+    sum
+}
+
+fn sin_cos(x: f64) -> (f64, f64) {
+    if !x.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    if x == 0.0 {
+        return (x, 1.0);
+    }
+    let (quadrant, reduced) = if x.abs() <= FRAC_PI_4 {
+        (0, Extended::new(x.abs()))
+    } else {
+        reduce_angle(x.abs())
+    };
+
+    // Sine and cosine on [-pi/4, pi/4]. The first omitted term of
+    // either power series is smaller than 5e-30.
+    let step = reduced.mul(reduced).neg();
+    let mut sine = reduced;
+    let mut cosine = Extended::new(1.0);
+    let mut sin_term = sine;
+    let mut cos_term = cosine;
+    for index in 1..=12_u8 {
+        let twice = 2.0 * f64::from(index);
+        sin_term = sin_term.mul(step).div(Extended::new(twice * (twice + 1.0)));
+        cos_term = cos_term.mul(step).div(Extended::new(twice * (twice - 1.0)));
+        sine = sine.add(sin_term);
+        cosine = cosine.add(cos_term);
+    }
+    let (sine, cosine) = match quadrant {
+        0 => (sine.hi, cosine.hi),
+        1 => (cosine.hi, -sine.hi),
+        2 => (-sine.hi, -cosine.hi),
+        _ => (-cosine.hi, sine.hi),
+    };
+    (if x < 0.0 { -sine } else { sine }, cosine)
+}
+
+// Payne-Hanek reduction. Compute x * 2/pi modulo 4 with 126 fractional
+// bits. Keeping only a single floating-point approximation to pi would
+// lose even the quadrant for large arguments.
+fn reduce_angle(x: f64) -> (u128, Extended) {
+    let bits = x.to_bits();
+    let significand = u128::from(HIDDEN_BIT | (bits & FRACTION));
+    let biased = i32::try_from(bits >> 52).unwrap_or_default();
+    // The leading word of 2/pi has weight 2^-64. The significand has
+    // weight 2^(biased - 1023 - 52). Move the point 126 places right.
+    let mut shift = biased.saturating_sub(1013);
+    let mut turns = 0_u128;
+    for &word in &TWO_OVER_PI {
+        let product = significand.saturating_mul(u128::from(word));
+        let part = if shift < 0 {
+            product.checked_shr(shift.unsigned_abs())
+        } else {
+            product.checked_shl(shift.unsigned_abs())
+        };
+        // Shifts outside the 128-bit window contribute zero. Addition
+        // wraps because only the quadrant and fraction are significant.
+        turns = turns.wrapping_add(part.unwrap_or_default());
+        shift = shift.saturating_sub(64);
+    }
+
+    let quadrant = turns.wrapping_add(1 << 125) >> 126;
+    let fraction = turns & ((1 << 126) - 1);
+    let negative = fraction >= 1 << 125;
+    let distance = if negative {
+        (1_u128 << 126).saturating_sub(fraction)
+    } else {
+        fraction
+    };
+    // Reading least significant words first gives distance / 2^128.
+    // Multiplying by 2*pi converts the fractional turns back to radians.
+    let mut reduced = Extended::new(0.0);
+    for &word in distance.to_le_bytes().as_chunks::<4>().0 {
+        reduced = reduced.add(Extended::new(f64::from(u32::from_le_bytes(word))));
+        reduced.hi *= 1.0 / 4_294_967_296.0;
+        reduced.lo *= 1.0 / 4_294_967_296.0;
+    }
+    let angle = reduced.mul(Extended::PI).mul(Extended::new(2.0));
+    (quadrant, if negative { angle.neg() } else { angle })
+}
+
+pub fn sinh(x: f64) -> f64 {
+    let magnitude = x.abs();
+    let result = if magnitude > 20.0 {
+        half_exp(magnitude)
+    } else {
+        let tail = expm1(magnitude);
+        tail.midpoint(tail / (1.0 + tail))
+    };
+    result.copysign(x)
+}
+
+pub fn cosh(x: f64) -> f64 {
+    if x.abs() > 20.0 {
+        half_exp(x.abs())
+    } else {
+        let positive = exp(x.abs());
+        positive.midpoint(positive.recip())
+    }
+}
+
+pub fn tanh(x: f64) -> f64 {
+    let magnitude = x.abs();
+    if magnitude > 20.0 {
+        return 1.0_f64.copysign(x);
+    }
+    let tail = expm1(2.0 * magnitude);
+    (tail / (tail + 2.0)).copysign(x)
+}
+
+// Above 20 the omitted e^-x term changes sinh/cosh by less than
+// 5e-18 in relative terms. Subtract log(2) before exponentiation
+// to retain the finite values for which exp(x) alone overflows.
+fn half_exp(x: f64) -> f64 {
+    if x > 710.5 {
+        f64::INFINITY
+    } else {
+        exponential(Extended::new(x).add(Extended::LN_2.neg()))
+    }
+}
+
+pub fn asinh(x: f64) -> f64 {
+    let magnitude = x.abs();
+    let result = if magnitude > 134_217_728.0 {
+        log(magnitude) + LN_2
+    } else {
+        let square = magnitude * magnitude;
+        log1p(magnitude + square / (1.0 + sqrt(1.0 + square)))
+    };
+    result.copysign(x)
+}
+
+pub fn acosh(x: f64) -> f64 {
+    if x < 1.0 {
+        f64::NAN
+    } else if x > 134_217_728.0 {
+        log(x) + LN_2
+    } else {
+        let delta = x - 1.0;
+        log1p(delta + sqrt(delta * (1.0 + x)))
+    }
+}
+
+pub fn atanh(x: f64) -> f64 {
+    let magnitude = x.abs();
+    if magnitude > 1.0 {
+        return f64::NAN;
+    }
+    (0.5 * log1p((2.0 * magnitude) / (1.0 - magnitude))).copysign(x)
 }
