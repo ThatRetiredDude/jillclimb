@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use access::{Get, Selection};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use heap::{PropertyRead, Heap, HeapHost};
+use heap::{Heap, HeapHost, PropertyRead};
 use policy::{Budget, Fault};
 use value::{ObjectId, Value};
 
@@ -49,8 +49,12 @@ impl Receiver {
             Selection::Namespace(PropertyRead::Uninitialized) => {
                 return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Reference)));
             }
-            Selection::Absent | Selection::Namespace(PropertyRead::Absent) => Get::Value(Value::Undefined),
-            Selection::Own(property) | Selection::Namespace(PropertyRead::Present(property)) => Get::from_descriptor(property),
+            Selection::Absent | Selection::Namespace(PropertyRead::Absent) => {
+                Get::Value(Value::Undefined)
+            }
+            Selection::Own(property) | Selection::Namespace(PropertyRead::Present(property)) => {
+                Get::from_descriptor(property)
+            }
             Selection::Proxy(owner) | Selection::Indexed(owner, _) => {
                 return pin!(self.intercepted(host, budget, heap, owner, name)).await;
             }
@@ -87,7 +91,9 @@ impl Receiver {
                 .ok_or(Fault::InvalidState)?;
             match selection {
                 Selection::Namespace(property) => {
-                    return Ok(CallStep::Complete(BuiltinStep::Return(Value::Boolean(property.is_present()))));
+                    return Ok(CallStep::Complete(BuiltinStep::Return(Value::Boolean(
+                        property.is_present(),
+                    ))));
                 }
                 Selection::Absent | Selection::Own(_) => {
                     let present = matches!(selection, Selection::Own(_));
@@ -114,8 +120,12 @@ impl Receiver {
     {
         match pin!(self.select(host, budget, heap, name)).await? {
             Selection::Absent | Selection::Namespace(PropertyRead::Absent) => Ok(None),
-            Selection::Own(property) | Selection::Namespace(PropertyRead::Present(property)) => Ok(Some(Get::from_descriptor(property))),
-            Selection::Namespace(PropertyRead::Uninitialized) | Selection::Proxy(_) | Selection::Indexed(..) => Err(Fault::Unsupported),
+            Selection::Own(property) | Selection::Namespace(PropertyRead::Present(property)) => {
+                Ok(Some(Get::from_descriptor(property)))
+            }
+            Selection::Namespace(PropertyRead::Uninitialized)
+            | Selection::Proxy(_)
+            | Selection::Indexed(..) => Err(Fault::Unsupported),
         }
     }
 

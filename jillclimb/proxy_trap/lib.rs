@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use access::{Get, Selection};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use heap::{PropertyRead, Heap, HeapHost, ObjectKind, ProxySlots};
+use heap::{Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
 use intrinsic::{Builtin, ReflectMethod};
 use policy::{Budget, Fault};
 use property::{Descriptor, Kind};
@@ -32,13 +32,17 @@ enum Read {
 impl Read {
     const fn selected(selection: Selection, receiver: Value) -> Self {
         let get = match selection {
-            Selection::Absent | Selection::Namespace(PropertyRead::Absent) => Get::Value(Value::Undefined),
+            Selection::Absent | Selection::Namespace(PropertyRead::Absent) => {
+                Get::Value(Value::Undefined)
+            }
             Selection::Namespace(PropertyRead::Uninitialized) => {
                 return Self::Ordinary(CallStep::Complete(BuiltinStep::Error(
                     ErrorKind::Reference,
                 )));
             }
-            Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => Get::from_descriptor(desc),
+            Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => {
+                Get::from_descriptor(desc)
+            }
             Selection::Proxy(owner) | Selection::Indexed(owner, _) => {
                 return Self::Get(owner, receiver);
             }

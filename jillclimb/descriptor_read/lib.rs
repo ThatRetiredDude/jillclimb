@@ -7,7 +7,7 @@ use core::pin::pin;
 use access::{Get, Selection, select_named};
 use call::{Arguments, CallStep};
 use coerce::to_boolean;
-use heap::{PropertyRead, Heap, HeapHost};
+use heap::{Heap, HeapHost, PropertyRead};
 use intrinsic::ReflectMethod;
 use policy::{Budget, Fault};
 use property::{Change, Partial};
@@ -121,16 +121,19 @@ impl Resume {
                             self.phase = Phase::Has;
                             return Ok(Read::Intercept(self));
                         }
-                        Selection::Own(desc) | Selection::Namespace(PropertyRead::Present(desc)) => match Get::from_descriptor(desc) {
-                            Get::Value(value) => Some(value),
-                            Get::Getter(callee) => {
-                                return Ok(Read::Getter {
-                                    callee,
-                                    receiver: self.object,
-                                    resume: self,
-                                });
+                        Selection::Own(desc)
+                        | Selection::Namespace(PropertyRead::Present(desc)) => {
+                            match Get::from_descriptor(desc) {
+                                Get::Value(value) => Some(value),
+                                Get::Getter(callee) => {
+                                    return Ok(Read::Getter {
+                                        callee,
+                                        receiver: self.object,
+                                        resume: self,
+                                    });
+                                }
                             }
-                        },
+                        }
                     }
                 }
             };

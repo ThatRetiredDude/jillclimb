@@ -4611,7 +4611,9 @@ impl Name<'_> {
                 return Ok(Selection::Namespace(property));
             }
             let own = match self {
-                Self::Existing(key) => heap.locate(host, budget, object, key)?.map(|p| p.descriptor),
+                Self::Existing(key) => heap
+                    .locate(host, budget, object, key)?
+                    .map(|p| p.descriptor),
                 Self::Unstored(text) => {
                     budget.charge(host, Resource::Fuel, 1)?;
                     heap.virtual_property(object.kind, text)?

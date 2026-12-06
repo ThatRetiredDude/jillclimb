@@ -871,24 +871,44 @@ fn namespace_set() {
         let mut batch = heap.batch();
         let cell = batch.create_export(&Local, &mut budget, 1, None).unwrap();
         batch.commit();
-        heap.prepend_export(&Local,&mut budget,ns,name,heap::NamespaceTarget::Cell(cell)).unwrap();
-        let derived = heap.create_object(&Local,&mut budget,ObjectKind::Ordinary,Some(ns)).unwrap();
-        for init in [false,true] {
+        heap.prepend_export(
+            &Local,
+            &mut budget,
+            ns,
+            name,
+            heap::NamespaceTarget::Cell(cell),
+        )
+        .unwrap();
+        let derived = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(ns))
+            .unwrap();
+        for init in [false, true] {
             if init {
-                heap.set_export(&Local, &mut budget, cell, Value::Null).unwrap();
+                heap.set_export(&Local, &mut budget, cell, Value::Null)
+                    .unwrap();
             }
-            for receiver in [Value::Object(ns),Value::Object(derived)] {
-                for key in [Value::Number(1.0),Value::String(name),Value::Number(12345.0)] {
+            for receiver in [Value::Object(ns), Value::Object(derived)] {
+                for key in [
+                    Value::Number(1.0),
+                    Value::String(name),
+                    Value::Number(12345.0),
+                ] {
                     let value = Value::Boolean(true);
                     for strict in [false, true] {
-                        let got = direct(&mut budget,&mut heap,receiver,key,Action::Set { value, strict });
+                        let got = direct(
+                            &mut budget,
+                            &mut heap,
+                            receiver,
+                            key,
+                            Action::Set { value, strict },
+                        );
                         if strict {
-                            assert!(matches!(got,BuiltinStep::Error(ErrorKind::Type)));
+                            assert!(matches!(got, BuiltinStep::Error(ErrorKind::Type)));
                         } else {
-                            assert_eq!(result(got),value);
+                            assert_eq!(result(got), value);
                         }
                     }
-                    let got = direct(&mut budget,&mut heap,receiver,key,Action::Get);
+                    let got = direct(&mut budget, &mut heap, receiver, key, Action::Get);
                     if key == Value::Number(12345.0) {
                         assert_eq!(result(got), Value::Undefined);
                     } else if init {
