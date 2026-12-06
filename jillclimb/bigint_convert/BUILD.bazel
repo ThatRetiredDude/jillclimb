@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "bigint_convert",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bigint",
+        "//jillclimb/character",
+    ],
+)
+
+host_test(
+    name = "bigint_convert_test",
+    src = "bigint_convert_test.rs",
+    deps = [
+        ":bigint_convert",
+        "//jillclimb/bigint",
+    ],
+)

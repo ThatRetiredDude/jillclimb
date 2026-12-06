@@ -1,0 +1,383 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cmp::Ordering;
+use std::convert::Infallible;
+
+use bigint::{BigInt, Error};
+use bigint_convert::{
+    compare_number, format, format_capacity, from_number, literal, number_capacity, parse,
+    parse_capacity, to_number,
+};
+
+fn unlimited() -> impl FnMut() -> Result<(), Infallible> {
+    || Ok(())
+}
+
+/// The exact result occupies only the planned prefix, even for -0 or the
+/// largest finite Number. Non-integral and non-finite inputs always fail.
+#[test]
+fn binary64_range() {
+    for exponent in 0..2048_u64 {
+        for fraction in [0, 1, 1 << 51, (1 << 52) - 1] {
+            for sign in [0, 1 << 63] {
+                let number = f64::from_bits(sign | (exponent << 52) | fraction);
+                if !number.is_finite() || number.fract() != 0.0 {
+                    assert_eq!(number_capacity(number), Err(Error::NonIntegral));
+                    assert_eq!(
+                        from_number(number, &mut [], &mut unlimited()).unwrap_err(),
+                        Error::NonIntegral
+                    );
+                    continue;
+                }
+                let len = number_capacity(number).unwrap();
+                assert!(len <= 32);
+                let mut output = [17; 33];
+                if len != 0 {
+                    let short = &mut output[..len - 1];
+                    assert_eq!(
+                        from_number(number, short, &mut unlimited()).unwrap_err(),
+                        Error::Capacity
+                    );
+                }
+                let result = from_number(number, &mut output, &mut unlimited()).unwrap();
+                assert_eq!(result.limbs().len(), len);
+                assert_eq!(result.negative(), number < 0.0);
+                let expected = if number == 0.0 { 0.0 } else { number };
+                assert_eq!(
+                    to_number(result, &mut unlimited()).unwrap().to_bits(),
+                    expected.to_bits()
+                );
+                assert_eq!(
+                    compare_number(result, number, &mut unlimited()),
+                    Ok(Some(Ordering::Equal))
+                );
+                assert_eq!(output[len], 17);
+            }
+        }
+    }
+}
+
+/// Seeded magnitudes agree with host integer rounding, and comparing the
+/// rounded neighbor still distinguishes integers on either side of it.
+#[test]
+fn mathematical_order() {
+    let mut state = 0xaac5_31e7_cabd_3847_u128;
+    for i in 0..4096 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let magnitude = state >> (1 + i % 127);
+        let limbs = [
+            magnitude as u32,
+            (magnitude >> 32) as u32,
+            (magnitude >> 64) as u32,
+            (magnitude >> 96) as u32,
+        ];
+        let value = BigInt::finish(false, &limbs, &mut unlimited()).unwrap();
+        let rounded = magnitude as f64;
+        let order = magnitude.cmp(&(rounded as u128));
+        assert_eq!(to_number(value, &mut unlimited()), Ok(rounded));
+        assert_eq!(
+            compare_number(value, rounded, &mut unlimited()),
+            Ok(Some(order))
+        );
+        assert_eq!(
+            compare_number(value.negated(), -rounded, &mut unlimited()),
+            Ok(Some(order.reverse()))
+        );
+        assert_eq!(
+            compare_number(value, rounded.next_up(), &mut unlimited()),
+            Ok(Some(Ordering::Less))
+        );
+        assert_eq!(
+            compare_number(value, rounded.next_down(), &mut unlimited()),
+            Ok(Some(Ordering::Greater))
+        );
+    }
+    assert_eq!(
+        compare_number(BigInt::ONE, f64::NAN, &mut unlimited()),
+        Ok(None)
+    );
+    assert_eq!(
+        compare_number(BigInt::ZERO, -f64::from_bits(1), &mut unlimited()),
+        Ok(Some(Ordering::Greater))
+    );
+}
+
+/// 2^200 + 2^147 is a tie. A distant low bit must break it.
+#[test]
+fn sticky_limb() {
+    let mut limbs = [0, 0, 0, 0, 1 << 19, 0, 1 << 8];
+    let low = 2_f64.powi(200);
+    assert_eq!(
+        to_number(BigInt::new(false, &limbs).unwrap(), &mut unlimited()),
+        Ok(low)
+    );
+    limbs[0] = 1;
+    let value = BigInt::new(false, &limbs).unwrap();
+    assert_eq!(to_number(value, &mut unlimited()), Ok(low.next_up()));
+    assert_eq!(
+        compare_number(value, low.next_up(), &mut unlimited()),
+        Ok(Some(Ordering::Less))
+    );
+}
+
+/// 2^1024 - 2^970 rounds to infinity but is still strictly finite.
+#[test]
+fn overflow_boundary() {
+    let mut limbs = [0; 32];
+    limbs[31] = u32::MAX;
+    limbs[30] = u32::MAX << 10;
+    for magnitude in [&limbs[..], &[1; 33]] {
+        let value = BigInt::new(false, magnitude).unwrap();
+        assert_eq!(to_number(value, &mut unlimited()), Ok(f64::INFINITY));
+        assert_eq!(
+            compare_number(value, f64::INFINITY, &mut unlimited()),
+            Ok(Some(Ordering::Less))
+        );
+        assert_eq!(
+            to_number(value.negated(), &mut unlimited()),
+            Ok(f64::NEG_INFINITY)
+        );
+        assert_eq!(
+            compare_number(value.negated(), f64::NEG_INFINITY, &mut unlimited()),
+            Ok(Some(Ordering::Greater))
+        );
+    }
+    limbs[30] -= 1;
+    limbs[..30].fill(u32::MAX);
+    let below = BigInt::new(false, &limbs).unwrap();
+    assert_eq!(to_number(below, &mut unlimited()), Ok(f64::MAX));
+    assert_eq!(
+        compare_number(below, f64::MAX, &mut unlimited()),
+        Ok(Some(Ordering::Greater))
+    );
+}
+
+fn stop_after(mut count: usize) -> impl FnMut() -> Result<(), u8> {
+    move || {
+        count = count.checked_sub(1).ok_or(47)?;
+        Ok(())
+    }
+}
+
+/// Interrupting any charged conversion step preserves the original error
+/// and a fresh conversion may safely reuse the unfinished scratch.
+#[test]
+fn number_interruption() {
+    let mut storage = [0; 32];
+    for n in 0..=32 {
+        assert_eq!(
+            from_number(f64::MAX, &mut storage, &mut stop_after(n)).unwrap_err(),
+            Error::Interrupted(47)
+        );
+        let value = from_number(f64::MAX, &mut storage, &mut unlimited()).unwrap();
+        assert_eq!(
+            to_number(value, &mut stop_after(n)),
+            Err(Error::Interrupted(47))
+        );
+        assert_eq!(
+            compare_number(value, 1.0, &mut stop_after(n)),
+            Err(Error::Interrupted(47))
+        );
+    }
+}
+
+fn utf16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn display(value: BigInt<'_>, radix: u8) -> String {
+    let mut out = vec![0xffff; format_capacity(value, radix).unwrap()];
+    let units = format(value, radix, &mut out, &mut unlimited()).unwrap();
+    String::from_utf16(units).unwrap()
+}
+
+/// `StringIntegerLiteral` accepts whitespace and signed decimal, but never
+/// signs on prefixes, Unicode digits, separators or source suffixes.
+#[test]
+fn string_grammar() {
+    for (input, expected) in [
+        ("", "0"),
+        ("\u{feff}\r\n\u{3000}", "0"),
+        (" -0000 ", "0"),
+        ("\u{00a0}+077\u{2028}", "77"),
+        ("\u{b}-021\u{c}", "-21"),
+        ("0B010", "2"),
+        ("0o0010", "8"),
+        (" 0XfFaB ", "65451"),
+        ("0xffffffffffffffff", "18446744073709551615"),
+        (
+            "0x100000000000000000000000000000000",
+            "340282366920938463463374607431768211456",
+        ),
+    ] {
+        let mut work = vec![u32::MAX; parse_capacity(input.len())];
+        let value = parse(&utf16(input), &mut work, &mut unlimited()).unwrap();
+        assert_eq!(display(value, 10), expected);
+    }
+    for input in [
+        "-",
+        "+",
+        "+ 0",
+        "\u{85}1",
+        "\u{180e}1",
+        "1\u{200b}",
+        "11 2",
+        "-0X1",
+        "+0b0",
+        "-0o7",
+        "1e3",
+        "1.0",
+        ".5",
+        "0x",
+        "0b2",
+        "0o8",
+        "0xg",
+        "0n",
+        "1_0",
+        "0xff_ff",
+        "NaN",
+        "Infinity",
+        "９９",
+        "٢",
+        "1\0",
+    ] {
+        assert_eq!(
+            parse(&utf16(input), &mut [0; 4], &mut unlimited()).unwrap_err(),
+            Error::InvalidSyntax,
+            "{input:?}"
+        );
+    }
+    assert_eq!(
+        parse(&[0xd800], &mut [0], &mut unlimited()).unwrap_err(),
+        Error::InvalidSyntax
+    );
+}
+
+/// A source lexeme permits interior separators and a mandatory suffix but
+/// excludes whitespace, signs, and decimal literals with leading zeros.
+#[test]
+fn source_grammar() {
+    for (token, expected) in [
+        ("0n", "0"),
+        ("1_2_3n", "123"),
+        ("0X00_ab_cdn", "43981"),
+        ("0o7_7n", "63"),
+        ("0b0_1n", "1"),
+        ("18_446_744_073_709_551_616n", "18446744073709551616"),
+    ] {
+        let mut work = vec![0; parse_capacity(token.len())];
+        let value = literal(token.as_bytes(), &mut work, &mut unlimited()).unwrap();
+        assert_eq!(display(value, 10), expected);
+        let value = literal(&utf16(token), &mut work, &mut unlimited()).unwrap();
+        assert_eq!(display(value, 10), expected);
+    }
+    for token in [
+        "", "n", "0", " 1n", "1n ", "+1n", "-1n", "1N", "0xn", "1.0n", "1e2n", "01n", "08n",
+        "0_1n", "1__0n", "1_n", "_1n", "0b_1n", "0o8n", "0xfnn",
+    ] {
+        assert_eq!(
+            literal(token.as_bytes(), &mut [0; 4], &mut unlimited()).unwrap_err(),
+            Error::InvalidSyntax,
+            "{token:?}"
+        );
+    }
+}
+
+/// Every supported output base is minimal, lowercase and within its bound.
+/// The invalid bases must fail even on zero, before attempting division.
+#[test]
+fn output_radices() {
+    for radix in 0..=u8::MAX {
+        if !(2..=36).contains(&radix) {
+            assert_eq!(
+                format_capacity(BigInt::ZERO, radix),
+                Err(Error::InvalidRadix)
+            );
+            assert_eq!(
+                format(BigInt::ZERO, radix, &mut [], &mut unlimited()),
+                Err(Error::InvalidRadix)
+            );
+            continue;
+        }
+        for number in [0_i128, 1, -1, 4000, -4_294_967_296, i128::MIN, i128::MAX] {
+            let mut limbs = [0; 4];
+            let value = parse(&utf16(&number.to_string()), &mut limbs, &mut unlimited()).unwrap();
+            let text = display(value, radix);
+            assert_eq!(
+                i128::from_str_radix(&text, u32::from(radix)).unwrap(),
+                number
+            );
+            assert_eq!(text, text.to_ascii_lowercase());
+            assert!(text == "0" || !text.trim_start_matches('-').starts_with('0'));
+        }
+    }
+}
+
+/// Integral Numbers retain every decimal digit, including hundreds of
+/// significant low digits omitted by the Number's shortest representation.
+#[test]
+fn exact_decimal() {
+    let mut words = [0; 32];
+    for number in [f64::MAX, -f64::MAX, 1e100, -1e23, 1e20, 1.0] {
+        let value = from_number(number, &mut words, &mut unlimited()).unwrap();
+        let digits = display(value, 10);
+        assert_eq!(digits, format!("{number:.0}"));
+        let mut copy = [0; 32];
+        let parsed = parse(&utf16(&digits), &mut copy, &mut unlimited()).unwrap();
+        assert_eq!(value.compare(parsed, &mut unlimited()), Ok(Ordering::Equal));
+    }
+}
+
+/// Short output fails without constructing a value. Every
+/// interruption can be retried without assuming zeroed storage.
+#[test]
+fn text_failures() {
+    let input = utf16(" -4294967296 ");
+    let mut words = [1; 2];
+    let mut out = [3; 11];
+    let mut count = 0;
+    assert_eq!(
+        parse(&input, &mut words[..1], &mut unlimited()).unwrap_err(),
+        Error::Capacity
+    );
+    parse(&input, &mut words, &mut || {
+        count += 1;
+        Ok::<(), Infallible>(())
+    })
+    .unwrap();
+    for n in 0..count {
+        assert_eq!(
+            parse(&input, &mut words, &mut stop_after(n)).unwrap_err(),
+            Error::Interrupted(47)
+        );
+    }
+    let value = parse(&input, &mut words, &mut stop_after(count)).unwrap();
+    assert_eq!(
+        format(value, 10, &mut out[..10], &mut unlimited()),
+        Err(Error::Capacity)
+    );
+    assert_eq!(
+        format(BigInt::ZERO, 10, &mut [], &mut unlimited()),
+        Err(Error::Capacity)
+    );
+    count = 0;
+    format(value, 10, &mut out, &mut || {
+        count += 1;
+        Ok::<(), Infallible>(())
+    })
+    .unwrap();
+    for n in 0..count {
+        assert_eq!(
+            format(value, 10, &mut out, &mut stop_after(n)),
+            Err(Error::Interrupted(47))
+        );
+    }
+    assert_eq!(
+        format(value, 10, &mut out, &mut stop_after(count)).unwrap(),
+        utf16("-4294967296")
+    );
+    assert_eq!(parse_capacity(usize::MAX), (usize::MAX >> 3) + 1);
+}

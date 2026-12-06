@@ -1,0 +1,363 @@
+//! ECMAScript `BigInt` conversions. Only the returned prefix of an output buffer
+//! is a result. On failure callers must discard the uncommitted output.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::cmp::Ordering;
+use core::mem;
+
+use bigint::{BigInt, Error};
+use character::{is_line_terminator, is_white_space};
+
+const SIGN: u64 = 1 << 63;
+const HIDDEN_BIT: u64 = 1 << 52;
+const FRACTION: u64 = HIDDEN_BIT - 1;
+const BIAS: u16 = 1023;
+const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// An integral Number uses at most 53 consecutive significant bits. Align
+/// them to the limb boundary below them, leaving whole zero limbs implicit.
+struct Integral {
+    significant: u128,
+    zeros: usize,
+    len: usize,
+}
+
+impl Integral {
+    fn new<E>(number: f64) -> Result<Self, Error<E>> {
+        let bits = number.to_bits() & !SIGN;
+        if bits == 0 {
+            return Ok(Self {
+                significant: 0,
+                zeros: 0,
+                len: 0,
+            });
+        }
+        if !number.is_finite() {
+            return Err(Error::NonIntegral);
+        }
+        let biased = u16::try_from(bits >> 52).map_err(|_| Error::SizeOverflow)?;
+        let exponent = biased.checked_sub(BIAS).ok_or(Error::NonIntegral)?;
+        let significand = HIDDEN_BIT | (bits & FRACTION);
+        let fractional = 52_u16.saturating_sub(exponent);
+        if significand.trailing_zeros() < u32::from(fractional) {
+            return Err(Error::NonIntegral);
+        }
+        let shift = exponent.saturating_sub(52);
+        let integer = significand
+            .checked_shr(u32::from(fractional))
+            .ok_or(Error::SizeOverflow)?;
+        let significant = u128::from(integer) << (shift & 31);
+        let len = usize::from(exponent >> 5)
+            .checked_add(1)
+            .ok_or(Error::SizeOverflow)?;
+        Ok(Self {
+            significant,
+            zeros: usize::from(shift >> 5),
+            len,
+        })
+    }
+}
+
+/// Exact limb count for `NumberToBigInt`. Non-integral Numbers cause a guest
+/// `RangeError` when passed to the `BigInt` function.
+pub fn number_capacity(number: f64) -> Result<usize, Error> {
+    Ok(Integral::new(number)?.len)
+}
+
+/// Convert an integral Number, including either signed zero.
+pub fn from_number<'a, E>(
+    number: f64,
+    output: &'a mut [u32],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<BigInt<'a>, Error<E>> {
+    tick().map_err(Error::Interrupted)?;
+    let mut value = Integral::new(number)?;
+    let words = output.get_mut(..value.len).ok_or(Error::Capacity)?;
+    for (index, word) in words.iter_mut().enumerate() {
+        tick().map_err(Error::Interrupted)?;
+        if index < value.zeros {
+            *word = 0;
+        } else {
+            *word = u32::try_from(value.significant & u128::from(u32::MAX))
+                .map_err(|_| Error::SizeOverflow)?;
+            value.significant >>= 32;
+        }
+    }
+    BigInt::finish(number.is_sign_negative(), words, tick)
+}
+
+/// Explicit conversion by the Number function rounds once, ties to even.
+pub fn to_number<E>(
+    value: BigInt<'_>,
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<f64, Error<E>> {
+    Ok(nearest(value, tick)?.0)
+}
+
+/// Mathematical ordering of a `BigInt` and a Number for relational and loose
+/// equality operators. NaN is unordered. Rounding is monotone, so only a
+/// rounded tie needs the direction of the rounding error to disambiguate it.
+pub fn compare_number<E>(
+    value: BigInt<'_>,
+    number: f64,
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Option<Ordering>, Error<E>> {
+    let (rounded, exact_order) = nearest(value, tick)?;
+    Ok(match rounded.partial_cmp(&number) {
+        Some(Ordering::Equal) => Some(exact_order),
+        order => order,
+    })
+}
+
+/// Return the nearest Number and the order of the exact value relative to it.
+fn nearest<E>(
+    value: BigInt<'_>,
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(f64, Ordering), Error<E>> {
+    tick().map_err(Error::Interrupted)?;
+    let limbs = value.limbs();
+    if limbs.is_empty() {
+        return Ok((0.0, Ordering::Equal));
+    }
+    if limbs.len() > 32 {
+        return Ok(if value.negative() {
+            (f64::NEG_INFINITY, Ordering::Greater)
+        } else {
+            (f64::INFINITY, Ordering::Less)
+        });
+    }
+    // Three high limbs contain at least 65 bits, or the entire magnitude.
+    // Once left-aligned, the top 53 bits form the significand, followed by
+    // the rounding bit. All bits below that contribute to a single sticky bit.
+    let mut words = limbs.iter().rev();
+    let mut head = 0_u128;
+    for word in words.by_ref().take(3) {
+        tick().map_err(Error::Interrupted)?;
+        head = (head << 32) | u128::from(*word);
+    }
+    let head = head
+        .checked_shl(head.leading_zeros())
+        .ok_or(Error::SizeOverflow)?;
+    let significand = u64::try_from(head >> 75).map_err(|_| Error::SizeOverflow)?;
+    let round = head & (1 << 74) != 0;
+    let mut sticky = head & ((1 << 74) - 1) != 0;
+    for word in words {
+        tick().map_err(Error::Interrupted)?;
+        sticky |= *word != 0;
+    }
+    let exponent = u64::try_from(bit_length(value)?)
+        .map_err(|_| Error::SizeOverflow)?
+        .checked_add(u64::from(BIAS - 1))
+        .ok_or(Error::SizeOverflow)?;
+    let mut bits = (exponent << 52) | (significand & FRACTION);
+    let mut order = Ordering::Equal;
+    if round && (sticky || significand & 1 != 0) {
+        // A carry into the exponent also handles rounding to infinity.
+        bits = bits.checked_add(1).ok_or(Error::SizeOverflow)?;
+        order = Ordering::Less;
+    } else if round || sticky {
+        order = Ordering::Greater;
+    }
+    if value.negative() {
+        bits |= SIGN;
+        order = order.reverse();
+    }
+    Ok((f64::from_bits(bits), order))
+}
+
+fn bit_length<E>(value: BigInt<'_>) -> Result<usize, Error<E>> {
+    let Some((high, rest)) = value.limbs().split_last() else {
+        return Ok(0);
+    };
+    let leading = usize::try_from(high.leading_zeros()).map_err(|_| Error::SizeOverflow)?;
+    let low_bits = rest.len().checked_mul(32).ok_or(Error::SizeOverflow)?;
+    low_bits
+        .checked_add(32_usize.saturating_sub(leading))
+        .ok_or(Error::SizeOverflow)
+}
+
+/// Sufficient limb count for a string or literal. A hexadecimal digit
+/// contributes four bits, the maximum of the input radices.
+pub const fn parse_capacity(input_len: usize) -> usize {
+    input_len.div_ceil(8)
+}
+
+/// `StringToBigInt` on UTF-16. `InvalidSyntax` means unordered for
+/// relations, unequal for loose equality, and `SyntaxError` in `ToBigInt`.
+pub fn parse<'a, E>(
+    mut input: &[u16],
+    output: &'a mut [u32],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<BigInt<'a>, Error<E>> {
+    tick().map_err(Error::Interrupted)?;
+    while let Some((&unit, rest)) = input.split_first() {
+        if !space(unit) {
+            break;
+        }
+        tick().map_err(Error::Interrupted)?;
+        input = rest;
+    }
+    while let Some((&unit, rest)) = input.split_last() {
+        if !space(unit) {
+            break;
+        }
+        tick().map_err(Error::Interrupted)?;
+        input = rest;
+    }
+    let Some((&first, rest)) = input.split_first() else {
+        return Ok(BigInt::ZERO);
+    };
+    if first == u16::from(b'+') || first == u16::from(b'-') {
+        // Only decimal digits can follow a sign.
+        return digits(rest, 10, first == u16::from(b'-'), false, output, tick);
+    }
+    let (radix, body) = unprefixed(input);
+    digits(body, radix, false, false, output, tick)
+}
+
+/// Convert a complete numeric token, including its trailing `n`. The sign
+/// in source is a separate unary operator.
+pub fn literal<'a, T, E>(
+    input: &[T],
+    output: &'a mut [u32],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<BigInt<'a>, Error<E>>
+where
+    T: Copy + Into<u16>,
+{
+    tick().map_err(Error::Interrupted)?;
+    let (&suffix, input) = input.split_last().ok_or(Error::InvalidSyntax)?;
+    if suffix.into() != u16::from(b'n') {
+        return Err(Error::InvalidSyntax);
+    }
+    let (radix, body) = unprefixed(input);
+    if radix == 10 && body.len() > 1 && body.first().is_some_and(|&c| c.into() == u16::from(b'0')) {
+        return Err(Error::InvalidSyntax);
+    }
+    digits(body, radix, false, true, output, tick)
+}
+
+fn space(unit: u16) -> bool {
+    char::from_u32(u32::from(unit)).is_some_and(|c| is_white_space(c) || is_line_terminator(c))
+}
+
+fn unprefixed<T>(input: &[T]) -> (u32, &[T])
+where
+    T: Copy + Into<u16>,
+{
+    if let [zero, prefix, rest @ ..] = input
+        && (*zero).into() == u16::from(b'0')
+    {
+        match u8::try_from((*prefix).into()) {
+            Ok(b'b' | b'B') => return (2, rest),
+            Ok(b'o' | b'O') => return (8, rest),
+            Ok(b'x' | b'X') => return (16, rest),
+            _ => {}
+        }
+    }
+    (10, input)
+}
+
+fn digits<'a, T, E>(
+    input: &[T],
+    radix: u32,
+    negative: bool,
+    separators: bool,
+    output: &'a mut [u32],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<BigInt<'a>, Error<E>>
+where
+    T: Copy + Into<u16>,
+{
+    let mut len = 0;
+    let mut needs_digit = true;
+    for &unit in input {
+        tick().map_err(Error::Interrupted)?;
+        let c = char::from_u32(u32::from(unit.into())).ok_or(Error::InvalidSyntax)?;
+        if c == '_' && separators && !needs_digit {
+            needs_digit = true;
+            continue;
+        }
+        needs_digit = false;
+        // Input radix comes only from the prefix or decimal production.
+        let mut carry = c.to_digit(radix).ok_or(Error::InvalidSyntax)?;
+        let (words, spare) = output.split_at_mut_checked(len).ok_or(Error::Capacity)?;
+        for word in words {
+            tick().map_err(Error::Interrupted)?;
+            (*word, carry) = word.carrying_mul(radix, carry);
+        }
+        if carry != 0 {
+            *spare.first_mut().ok_or(Error::Capacity)? = carry;
+            len = len.checked_add(1).ok_or(Error::SizeOverflow)?;
+        }
+    }
+    if needs_digit {
+        return Err(Error::InvalidSyntax);
+    }
+    BigInt::finish(negative, output.get(..len).ok_or(Error::Capacity)?, tick)
+}
+
+/// Sufficient UTF-16 units for `BigInt::toString`, including the sign.
+pub fn format_capacity(value: BigInt<'_>, radix: u8) -> Result<usize, Error> {
+    if !(2..=36).contains(&radix) {
+        return Err(Error::InvalidRadix);
+    }
+    let width = usize::try_from(radix.ilog2()).map_err(|_| Error::SizeOverflow)?;
+    let digits = bit_length(value)?.div_ceil(width).max(1);
+    digits
+        .checked_add(usize::from(value.negative()))
+        .ok_or(Error::SizeOverflow)
+}
+
+/// Write lowercase digits and an optional minus sign. Accumulate the
+/// magnitude directly in the reserved output, least significant digit first.
+pub fn format<'a, E>(
+    value: BigInt<'_>,
+    radix: u8,
+    output: &'a mut [u16],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<&'a [u16], Error<E>> {
+    tick().map_err(Error::Interrupted)?;
+    if !(2..=36).contains(&radix) {
+        return Err(Error::InvalidRadix);
+    }
+    *output.first_mut().ok_or(Error::Capacity)? = 0;
+    let mut len = 1;
+    let radix = u64::from(radix);
+    for &word in value.limbs().iter().rev() {
+        // Multiply the accumulated magnitude by 2^32 and add the limb.
+        // Each digit stays below radix and the carry stays below 2^32.
+        let mut carry = u64::from(word);
+        let mut index = 0_usize;
+        while index < len || carry != 0 {
+            tick().map_err(Error::Interrupted)?;
+            let digit = output.get_mut(index).ok_or(Error::Capacity)?;
+            let high = if index < len { u64::from(*digit) } else { 0 };
+            let n = (high << 32) | carry;
+            carry = n.checked_div(radix).ok_or(Error::InvalidRadix)?;
+            let remainder = n.checked_rem(radix).ok_or(Error::InvalidRadix)?;
+            *digit = u16::try_from(remainder).map_err(|_| Error::SizeOverflow)?;
+            index = index.checked_add(1).ok_or(Error::SizeOverflow)?;
+        }
+        len = index;
+    }
+    for digit in output.get_mut(..len).ok_or(Error::Capacity)? {
+        tick().map_err(Error::Interrupted)?;
+        let code = DIGITS.get(usize::from(*digit)).ok_or(Error::InvalidRadix)?;
+        *digit = u16::from(*code);
+    }
+    if value.negative() {
+        *output.get_mut(len).ok_or(Error::Capacity)? = u16::from(b'-');
+        len = len.checked_add(1).ok_or(Error::SizeOverflow)?;
+    }
+    let result = output.get_mut(..len).ok_or(Error::Capacity)?;
+    let (front, back) = result
+        .split_at_mut_checked(len >> 1)
+        .ok_or(Error::Capacity)?;
+    for (a, b) in front.iter_mut().zip(back.iter_mut().rev()) {
+        tick().map_err(Error::Interrupted)?;
+        mem::swap(a, b);
+    }
+    Ok(result)
+}
