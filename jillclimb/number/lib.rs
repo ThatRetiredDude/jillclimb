@@ -17,6 +17,29 @@ const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// At most a sign, `0.`, five zeros and seventeen significant digits.
 pub type Decimal = decimal::Decimal<25>;
 
+/// Significant digits of an exact, finite binary64 magnitude. A sticky
+/// bit distinguishes a nonzero omitted remainder from an exact tie.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Prefix<'a> {
+    digits: &'a [u8],
+    exponent: i32,
+    sticky: bool,
+}
+
+impl<'a> Prefix<'a> {
+    pub const fn digits(self) -> &'a [u8] {
+        self.digits
+    }
+
+    pub const fn exponent(self) -> i32 {
+        self.exponent
+    }
+
+    pub const fn sticky(self) -> bool {
+        self.sticky
+    }
+}
+
 /// A normalized magnitude and the distance to its upper rounding boundary,
 /// both over the same denominator. The distance to the lower boundary is
 /// halved at normal powers of two above the smallest normal.
@@ -250,26 +273,42 @@ fn format_into(
         .ok_or(FormatError::Representation)
 }
 
-/// Extract the first 122 significant decimal digits of the absolute value,
-/// truncated and zero-padded. Returns the exponent of the leading digit.
-/// For `toFixed` below 1e21 this covers 21 integer digits, 100 fractional
-/// digits and one rounding digit.
-pub fn exact(value: f64, digits: &mut [u8; 122]) -> Result<i32, FormatError> {
+/// Extract at most `N` significant decimal digits. If the expansion
+/// terminates earlier, zero-fill the rest of the caller's buffer.
+pub fn exact<const N: usize>(value: f64, digits: &mut [u8; N]) -> Result<Prefix<'_>, FormatError> {
     if !value.is_finite() {
         return Err(FormatError::NonFinite);
     }
+    if N == 0 {
+        return Err(FormatError::Capacity(Capacity));
+    }
+    digits.fill(b'0');
     if value == 0.0 {
-        digits.fill(b'0');
-        return Ok(0);
+        return Ok(Prefix {
+            digits: b"0",
+            exponent: 0,
+            sticky: false,
+        });
     }
     let mut interval = Interval::new(value, 10)?;
-    for byte in digits {
+    for (index, byte) in digits.iter_mut().enumerate() {
         *byte = b'0'
             .checked_add(interval.digit()?)
             .ok_or(FormatError::Representation)?;
+        if interval.numerator == Wide([0; 17]) {
+            return Ok(Prefix {
+                digits: digits.get(..=index).ok_or(FormatError::Representation)?,
+                exponent: interval.exponent,
+                sticky: false,
+            });
+        }
         interval.numerator.scale(10)?;
     }
-    Ok(interval.exponent)
+    Ok(Prefix {
+        digits,
+        exponent: interval.exponent,
+        sticky: true,
+    })
 }
 
 /// For base 2, 53 significant digits suffice exactly. For larger bases

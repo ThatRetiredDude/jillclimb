@@ -10,12 +10,20 @@ use number::{FormatError, MAX_RADIX_LEN, decimal, exact, exponential, radix};
 fn exact_digits() {
     let mut digits = [0; 122];
     let first = b"1000000000000000055511151231257827021181583404541015625";
-    assert_eq!(exact(-0.1, &mut digits), Ok(-1));
+    let prefix = exact(-0.1, &mut digits).unwrap();
+    assert_eq!(prefix.exponent(), -1);
+    assert_eq!(prefix.digits(), first);
+    assert!(!prefix.sticky());
     assert!(digits.starts_with(first));
     assert!(digits[first.len()..].iter().all(|&digit| digit == b'0'));
-    assert_eq!(exact(-0.0, &mut digits), Ok(0));
+    let prefix = exact(-0.0, &mut digits).unwrap();
+    assert_eq!(prefix.exponent(), 0);
+    assert_eq!(prefix.digits(), b"0");
+    assert!(!prefix.sticky());
     assert_eq!(digits, [b'0'; 122]);
-    assert_eq!(exact(f64::from_bits(1), &mut digits), Ok(-324));
+    let prefix = exact(f64::from_bits(1), &mut digits).unwrap();
+    assert_eq!(prefix.exponent(), -324);
+    assert!(prefix.sticky());
     assert_eq!(
         &digits,
         b"4940656458412465441765687928682213723650598026143247644255856\
@@ -27,6 +35,19 @@ fn exact_digits() {
         Err(FormatError::NonFinite)
     );
     assert_eq!(previous, digits);
+}
+
+/// Prefix length and remainder stay exact even at the buffer boundary.
+#[test]
+fn prefix_boundary() {
+    let mut digits = [b'?'; 3];
+    let prefix = exact(1.25, &mut digits).unwrap();
+    assert_eq!(prefix.digits(), b"125");
+    assert!(!prefix.sticky());
+    let prefix = exact(1.25_f64.next_up(), &mut digits).unwrap();
+    assert_eq!(prefix.digits(), b"125");
+    assert!(prefix.sticky());
+    assert!(matches!(exact(1.0, &mut []), Err(FormatError::Capacity(_))));
 }
 
 /// A shortest candidate on a rounding boundary is valid only for a

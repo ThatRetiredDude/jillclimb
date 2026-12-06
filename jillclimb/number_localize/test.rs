@@ -60,6 +60,35 @@ fn english_default() {
     assert_eq!(render(&localized), "99,999,999,999,999,999,999");
 }
 
+/// APIs operating on the binary mathematical value round near ties
+/// and large integers without a shortest-decimal intermediate.
+#[test]
+fn real_values() {
+    let options = Options::default();
+    let mut digits = [0; WIDTH];
+    for (value, expected) in [
+        (1.0005, "1"),
+        (-1.0005, "-1"),
+        (1.0005_f64.next_up(), "1.001"),
+        (1e24, "999,999,999,999,999,983,222,784"),
+        (-0.0, "0"),
+        (f64::from_bits(1), "0"),
+    ] {
+        let rounded = Localized::real(value, options, &mut digits).unwrap();
+        assert_eq!(render(&rounded), expected);
+    }
+    assert_eq!(format(1.0005, options), "1.001");
+    assert_eq!(format(-0.0, options), "-0");
+    assert!(Localized::real(f64::INFINITY, options, &mut digits).is_err());
+    let precise = Options {
+        grouping: Grouping::Off,
+        digits: DigitOptions::new(1, Precision::Fraction(Range { min: 100, max: 100 }), 1).unwrap(),
+        ..options
+    };
+    let max = Localized::real(f64::MAX, precise, &mut digits).unwrap();
+    assert_eq!(render(&max), format!("{:.100}", f64::MAX));
+}
+
 /// Integer padding precedes grouping. Fraction padding follows rounding.
 #[test]
 fn padded_digits() {

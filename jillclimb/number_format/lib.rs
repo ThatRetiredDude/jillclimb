@@ -27,7 +27,7 @@ impl Mode {
         // At most 121 retained digits plus one deciding digit. There is
         // no need for a sticky bit because a tie increases the magnitude.
         let mut digits = [0; 122];
-        let exponent = number::exact(number, &mut digits)?;
+        let exponent = number::exact(number, &mut digits)?.exponent();
         let exponent = round(&mut digits, exponent, self.width(exponent)?)?;
         // A carry can change the width of a fixed result and the notation
         // of a precision result.

@@ -51,6 +51,19 @@ impl<'a> Localized<'a> {
         Self::decimal(magnitude, negative, options, output)
     }
 
+    /// Partition a finite Number's mathematical value, as required by
+    /// `PartitionRelativeTimePattern`. Both zeros denote the same real.
+    pub fn real(
+        value: f64,
+        options: Options,
+        output: &'a mut [u8; WIDTH],
+    ) -> Result<Self, Invalid> {
+        let mut digits = [0; WIDTH];
+        let prefix = number::exact(value, &mut digits).map_err(|_| Invalid)?;
+        let magnitude = Magnitude::new(prefix.digits(), prefix.exponent(), prefix.sticky())?;
+        Self::decimal(magnitude, value < 0.0, options, output)
+    }
+
     /// Decimal strings keep precision beyond the first 17 digits.
     pub fn decimal(
         value: Magnitude<'_>,
