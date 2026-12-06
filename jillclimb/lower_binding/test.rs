@@ -282,3 +282,23 @@ fn global_eligibility_per_realm() {
     assert_eq!(run(right.execute(&code)).unwrap(), Value::Number(42.0));
     assert_eq!(run(left.execute(&code)).unwrap(), Value::Number(9.0));
 }
+
+/// Optional global vars come first. A name explicitly declared anywhere
+/// in the script keeps its normal position yet still receives a block value.
+#[test]
+fn mixed_global_property_order() {
+    let source = r"
+        var first;
+        function ordinary(){return 0}
+        {function last(){return 1}}
+        if(false) function added(){}
+        {function ordinary(){return 2}}
+        switch(1){case 1: function more(){return 3}}
+        if(false){var \u006cast}
+        let keys=Object.keys(globalThis), n=keys.length;
+        keys[n-5]==='added' && keys[n-4]==='more' &&
+        keys[n-3]==='ordinary' && keys[n-2]==='first' && keys[n-1]==='last' &&
+        last()===1 && ordinary()===2 && more()===3 && added===undefined
+    ";
+    check(&[source]);
+}

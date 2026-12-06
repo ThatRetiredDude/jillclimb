@@ -21,18 +21,21 @@ impl<'a, H: Host> Scopes<'a, H> {
             Id::new(self.nodes.len().checked_sub(1).ok_or_else(invalid)?).ok_or_else(invalid)?;
         let module = self.node(root)?.kind == Kind::Module;
         let mut deferred = false;
+        let mut blocks = false;
         // Var conflicts, Annex B and private references depend on declarations
         // anywhere in the enclosing scope, including those later in the source.
         for i in 0..self.nodes.len() {
             let id = Id::new(i).ok_or_else(invalid)?;
             let kind = self.node(id)?.kind;
-            deferred |= kind == Kind::FunctionDeclaration;
             if !matches!(kind, Kind::BindingIdentifier | Kind::PrivateIdentifier) {
                 continue;
             }
             match self.declaration(id)? {
                 Some((_, Binding::Var)) => deferred = true,
-                Some((scope, binding)) => self.declare(id, scope, binding)?,
+                Some((scope, binding)) => {
+                    blocks |= binding == Binding::LegacyFunction;
+                    self.declare(id, scope, binding)?;
+                }
                 None => deferred |= kind == Kind::PrivateIdentifier,
             }
         }
@@ -43,12 +46,21 @@ impl<'a, H: Host> Scopes<'a, H> {
                 if node.kind == Kind::BindingIdentifier
                     && let Some((scope, Binding::Var)) = self.declaration(id)?
                 {
-                    self.check_var(id, scope)?;
+                    self.check_var(id, scope, blocks)?;
                 } else if node.kind == Kind::PrivateIdentifier
                     && self.private_declaration(id, node)?.is_none()
                 {
                     self.check_private(node)?;
-                } else if node.kind == Kind::FunctionDeclaration {
+                }
+            }
+        }
+        if blocks {
+            // The script's explicit variables are known now, including
+            // declarations nested in later statements.
+            for i in 0..self.nodes.len() {
+                let id = Id::new(i).ok_or_else(invalid)?;
+                let node = self.node(id)?;
+                if node.kind == Kind::FunctionDeclaration {
                     self.block_function(id, node)?;
                 }
             }
@@ -135,10 +147,6 @@ impl<'a, H: Host> Scopes<'a, H> {
                     | Kind::AsyncFunctionDeclaration
                     | Kind::AsyncGeneratorDeclaration
             ) {
-                // Annex B treats a bare if-clause function as a block of its own.
-                if self.node(node.parent.ok_or_else(invalid)?)?.kind == Kind::If {
-                    return Ok(None);
-                }
                 let scope = self.scope(owner)?;
                 let container = self.node(scope)?;
                 let binding = if container.kind == Kind::Script || is_body(container.kind) {
@@ -307,7 +315,12 @@ impl<'a, H: Host> Scopes<'a, H> {
         Ok(true)
     }
 
-    fn check_var(&mut self, id: Id, mut scope: Id) -> Result<(), ParseError<H::Error>> {
+    fn check_var(
+        &mut self,
+        id: Id,
+        mut scope: Id,
+        blocks: bool,
+    ) -> Result<(), ParseError<H::Error>> {
         let node = self.node(id)?;
         let name = self.name(node)?;
         loop {
@@ -328,8 +341,7 @@ impl<'a, H: Host> Scopes<'a, H> {
                 ) => {}
                 Entry::Occupied(_, Binding::Accessor { .. }) => return Err(invalid()),
                 Entry::Vacant(slot) => {
-                    // Only a module's vars need storage, to resolve its exports.
-                    if container == Kind::Module {
+                    if container == Kind::Module || (container == Kind::Script && blocks) {
                         self.store(slot, id)?;
                     }
                 }
@@ -347,10 +359,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         let parent = self.node(node.parent.ok_or_else(invalid)?)?;
         if parent.strict
             || node.legacy == Legacy::RepeatedFunction
-            || !matches!(
-                parent.kind,
-                Kind::Block | Kind::Case | Kind::Default | Kind::If
-            )
+            || !matches!(parent.kind, Kind::Block | Kind::Case | Kind::Default)
         {
             return Ok(());
         }
@@ -362,8 +371,12 @@ impl<'a, H: Host> Scopes<'a, H> {
         let key = self.node(binding)?;
         let name = self.name(key)?;
         loop {
-            if let Entry::Occupied(slot, kind) = self.entry(scope, name, None)?
-                && !matches!(kind, Binding::SimpleCatch | Binding::VarFunction)
+            let entry = self.entry(scope, name, None)?;
+            if let Entry::Occupied(slot, kind) = entry
+                && !matches!(
+                    kind,
+                    Binding::SimpleCatch | Binding::VarFunction | Binding::Var
+                )
                 && self.node(slot)?.scratch != Some(binding)
             {
                 // This also excludes formal parameters (§10.2.11).
@@ -371,6 +384,10 @@ impl<'a, H: Host> Scopes<'a, H> {
             }
             let container = self.node(scope)?.kind;
             if container == Kind::Script {
+                if matches!(entry, Entry::Occupied(..)) {
+                    return self.annotate(id, Legacy::ExistingVar);
+                }
+                self.annotate(scope, Legacy::GlobalVar)?;
                 return self.annotate(id, Legacy::GlobalVar);
             }
             if container.is_function() {
@@ -437,10 +454,10 @@ impl<'a, H: Host> Scopes<'a, H> {
             self.charge(name.len())?;
             if identifier_chars(other).eq(identifier_chars(name)) {
                 let (bound, kind) = self.declaration(id)?.ok_or_else(invalid)?;
-                // A var is stored only at the module root, even if declared
+                // A var is stored only at the program root, even if declared
                 // in a nested statement. Its occurrence is not a block local.
                 let same_scope = if kind == Binding::Var {
-                    self.node(scope)?.kind == Kind::Module
+                    matches!(self.node(scope)?.kind, Kind::Script | Kind::Module)
                 } else {
                     scope == bound
                 };
@@ -551,7 +568,7 @@ where
     .check();
     for node in nodes {
         node.scratch = None;
-        if result.is_err() && node.kind.is_function() {
+        if result.is_err() && (node.kind.is_function() || node.kind == Kind::Script) {
             node.legacy = Legacy::None;
         }
     }

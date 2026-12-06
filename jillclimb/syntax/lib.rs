@@ -30,8 +30,11 @@ pub enum Legacy {
     #[default]
     None,
     StrictError,
-    /// Eligible for an additional binding, subject to runtime environment checks.
+    /// An additional global var, subject to runtime checks. Also marks
+    /// the Script containing it for early global property creation.
     GlobalVar,
+    /// The script already declares this name. Only the later assignment remains.
+    ExistingVar,
     BodyVar,
     /// Use the lexical binding already created for an earlier block function.
     RepeatedFunction,

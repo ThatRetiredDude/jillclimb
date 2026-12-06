@@ -31,6 +31,20 @@ impl Scope {
     {
         let mut resources = None;
         if let Some(first) = node.first_child {
+            if node.legacy == Legacy::GlobalVar {
+                // GlobalDeclarationInstantiation creates the additional
+                // properties before ordinary functions and variables.
+                var_declarations(pass, first, |pass, item| {
+                    if item.legacy == Legacy::GlobalVar {
+                        let name = declared_name(pass, item)?;
+                        pass.emit(Instruction::Declare {
+                            name,
+                            kind: Declaration::LegacyVar,
+                        })?;
+                    }
+                    Ok(())
+                })?;
+            }
             resources = self.instantiate(
                 pass,
                 dst,
@@ -113,7 +127,8 @@ impl Scope {
             }
         }
         if self != Self::Block {
-            hoist(pass, items.item.ok_or(Fault::InvalidState)?, self)?;
+            let first = items.item.ok_or(Fault::InvalidState)?;
+            var_declarations(pass, first, |pass, item| self.variable(pass, item))?;
         }
         if body_lexicals {
             // Sloppy eval must distinguish lexical declarations from vars.
@@ -144,6 +159,32 @@ impl Scope {
                 parameter_expressions: true,
             } => Declaration::BodyVarCopy,
         }
+    }
+
+    fn variable<H, F>(self, pass: &mut Pass<'_, H, F>, item: Node) -> Result<(), Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task> + Slot<lower_function::Step>,
+    {
+        if item.legacy == Legacy::BodyVar {
+            // FunctionDeclarationInstantiation excludes "arguments" from
+            // additional variables, but still performs the eventual store.
+            let id = item.first_child.ok_or(Fault::InvalidState)?;
+            if !lower_pattern::inspect(pass, id)?.binds_arguments {
+                let name = declared_name(pass, item)?;
+                pass.emit(Instruction::Declare {
+                    name,
+                    kind: self.var_kind(),
+                })?;
+            }
+        } else if item.kind == Kind::Var {
+            if self == Self::Module {
+                lower_module::declare(pass, item, false)?;
+            } else {
+                bindings(pass, item, self.var_kind())?;
+            }
+        }
+        Ok(())
     }
 
     fn functions<H, F>(
@@ -255,7 +296,10 @@ where
     H: CodeHost,
     F: Slot<Task>,
 {
-    if matches!(node.legacy, Legacy::GlobalVar | Legacy::BodyVar) {
+    if matches!(
+        node.legacy,
+        Legacy::GlobalVar | Legacy::BodyVar | Legacy::ExistingVar
+    ) {
         let name = declared_name(pass, node)?;
         let src = pass.after(dst)?;
         // Earlier statements may have replaced the closure in its binding.
@@ -390,10 +434,10 @@ where
 
 /// Visit statement containers in source order. Expression subtrees, classes
 /// and function bodies cannot contribute var names to this scope.
-fn hoist<H, F>(
+fn var_declarations<H, F>(
     pass: &mut Pass<'_, H, F>,
     first: Id,
-    scope_kind: Scope,
+    mut visit: impl FnMut(&mut Pass<'_, H, F>, Node) -> Result<(), Fault<H::Error>>,
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
@@ -404,29 +448,8 @@ where
     loop {
         pass.charge(1)?;
         let mut item = pass.node(id)?;
-        if item.legacy == Legacy::GlobalVar {
-            let name = declared_name(pass, item)?;
-            pass.emit(Instruction::Declare {
-                name,
-                kind: Declaration::LegacyVar,
-            })?;
-        } else if item.legacy == Legacy::BodyVar {
-            // FunctionDeclarationInstantiation excludes "arguments" from
-            // additional variables, but still performs the eventual store.
-            let id = item.first_child.ok_or(Fault::InvalidState)?;
-            if !lower_pattern::inspect(pass, id)?.binds_arguments {
-                let name = declared_name(pass, item)?;
-                pass.emit(Instruction::Declare {
-                    name,
-                    kind: scope_kind.var_kind(),
-                })?;
-            }
-        } else if item.kind == Kind::Var {
-            if scope_kind == Scope::Module {
-                lower_module::declare(pass, item, false)?;
-            } else {
-                bindings(pass, item, scope_kind.var_kind())?;
-            }
+        if matches!(item.kind, Kind::Var | Kind::FunctionDeclaration) {
+            visit(pass, item)?;
         } else if matches!(
             item.kind,
             Kind::Block

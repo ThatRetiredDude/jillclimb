@@ -683,13 +683,19 @@ fn script_declarations() {
 /// if a var there would be valid and would not replace a formal parameter.
 #[test]
 fn block_function_bindings() {
-    use parser::Legacy::{BodyVar, GlobalVar, None, RepeatedFunction};
+    use parser::Legacy::{BodyVar, ExistingVar, GlobalVar, None, RepeatedFunction};
 
     let host = Storage::default();
     for (source, expected) in [
         ("function f() {}", &[None][..]),
         ("{function f() {'use strict'}}", &[GlobalVar]),
         ("{function f() {}} let f", &[None]),
+        (r"{function f() {}} if (false) {var \u0066}", &[ExistingVar]),
+        ("var f; if (true) function f() {}", &[ExistingVar]),
+        (
+            "{function f() {}} function g(){ var f }",
+            &[GlobalVar, None],
+        ),
         ("'use strict'; {function f() {}}", &[None]),
         ("{let f; {function f() {}}}", &[None]),
         ("{let f;} {function f() {}}", &[GlobalVar]),
@@ -742,7 +748,7 @@ fn block_function_bindings() {
 /// A formal parameter still suppresses the additional Annex B binding.
 #[test]
 fn hoisted_function_bindings() {
-    use parser::Legacy::{BodyVar, GlobalVar, None, Overridden};
+    use parser::Legacy::{BodyVar, ExistingVar, None, Overridden};
 
     let host = Storage::default();
     for (source, expected) in [
@@ -756,7 +762,7 @@ fn hoisted_function_bindings() {
         ),
         (
             "function f(){} { function f(){} } function f(){}",
-            &[Overridden, GlobalVar, None],
+            &[Overridden, ExistingVar, None],
         ),
         (
             "function f() { function f() {} } var x = function f(){}",
