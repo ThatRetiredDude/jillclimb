@@ -44,6 +44,20 @@ impl Style {
         budget.charge(host, Resource::Fuel, 1)?;
         let capacity = self.capacity(value)?;
         heap.reserve(host, budget, 1, capacity).await?;
+        self.create(host, budget, heap, value, capacity)
+    }
+
+    fn create<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        value: BigInt<'_>,
+        capacity: usize,
+    ) -> Result<StringId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         heap.create_string(host, budget, capacity, |_, output, budget| {
             self.write(host, budget, value, output)
         })
@@ -115,6 +129,28 @@ where
     H: HeapHost,
 {
     Style::Radix(radix).intern(host, budget, heap, value).await
+}
+
+/// UTF-16 capacity needed by `format_in`. The spelling may be shorter.
+pub fn capacity<E>(value: BigInt<'_>, radix: u8) -> Result<usize, Fault<E>> {
+    Style::Radix(radix).capacity(value)
+}
+
+/// Format into a previously reserved slot and UTF-16 buffer. This can
+/// stage a transient property key inside a heap batch without suspending.
+pub fn format_in<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    value: BigInt<'_>,
+    radix: u8,
+) -> Result<StringId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let capacity = capacity(value, radix)?;
+    Style::Radix(radix).create(host, budget, heap, value, capacity)
 }
 
 /// Format an integer with the English default locale and no options.

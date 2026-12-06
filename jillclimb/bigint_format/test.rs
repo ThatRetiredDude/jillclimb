@@ -179,3 +179,34 @@ fn concatenate_once() {
         }
     }
 }
+
+/// A reserved property-key conversion makes no host request. Dropping
+/// the batch removes the transient spelling and leaves capacity for reuse.
+#[test]
+fn transient_key() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let value = BigInt::new(true, &[0, 1]).unwrap();
+        let capacity = bigint_format::capacity::<fmt::Error>(value, 10).unwrap();
+        let digits = b"-4294967296".map(u16::from);
+        assert!(capacity >= digits.len());
+        assert_eq!(
+            bigint_format::format_in(&host, &mut budget, &mut heap, value, 10),
+            Err(Fault::Capacity)
+        );
+        finish(heap.reserve(&host, &mut budget, 1, capacity)).unwrap();
+        host.refuse = true;
+        let memory = budget.used(Resource::MemoryBytes);
+        {
+            let mut batch = heap.batch();
+            let key = bigint_format::format_in(&host, &mut budget, &mut batch, value, 10).unwrap();
+            assert_eq!(batch.string(key).unwrap(), digits);
+        }
+        assert!(heap.find(&host, &mut budget, &digits).unwrap().is_none());
+        let key = bigint_format::format_in(&host, &mut budget, &mut heap, value, 10).unwrap();
+        assert_eq!(heap.string(key).unwrap(), digits);
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
+    }
+}
