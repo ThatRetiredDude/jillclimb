@@ -212,6 +212,62 @@ fn hooks_precede_coercion() {
     );
 }
 
+/// An inherited proxy sees the original pattern. The flags conversion
+/// precedes the hook lookup, and the hook receives the unconverted subject.
+#[test]
+fn intercepted_pattern_hook() {
+    check(
+        r#"
+        const subject = { toString() { throw 1; } }, replacement = {};
+        let log = "", hook;
+        const pattern = Object.create(new Proxy({}, { get(target, key, receiver) {
+            if (receiver !== pattern) throw 2;
+            if (key === Symbol.match) { log += 'M'; return true; }
+            if (key === 'flags') {
+                log += 'F';
+                return { toString() {
+                    log += 'S';
+                    hook = function(s, r) {
+                        if (this !== pattern || s !== subject || r !== replacement) throw 3;
+                        return replacement;
+                    };
+                    return 'g';
+                }};
+            }
+            if (key === Symbol.replace) { log += 'R'; return hook; }
+            throw 4;
+        }}));
+        Reflect.get = function() { throw 5; };
+        String.prototype.replaceAll.call(subject, pattern, replacement) === replacement &&
+            log === 'MFSR'
+        "#,
+    );
+}
+
+/// String predicates convert the subject before testing the pattern.
+/// Hook lookup must enforce proxy invariants and propagate the first throw.
+#[test]
+fn intercepted_pattern_errors() {
+    check(
+        r#"
+        const token = {};
+        let log = "";
+        const subject = { toString() { log += 'S'; return 'a'; } };
+        const needle = new Proxy({}, { get(t, key) {
+            if (key !== Symbol.match) throw 1;
+            log += 'M'; throw token;
+        }});
+        try { String.prototype.includes.call(subject, needle); throw 2; }
+        catch(e) { if (e !== token) throw e; }
+        const target = Object.defineProperty({}, Symbol.search, { value: null });
+        const bad = new Proxy(target, { get() { return function() { throw 3; }; } });
+        try { String.prototype.search.call(subject, bad); throw 4; }
+        catch(e) { if (!(e instanceof TypeError)) throw e; }
+        log === 'SM'
+        "#,
+    );
+}
+
 /// Search and match fall back to `RegExpCreate`. Creating the pattern
 /// converts it to text without reading its source or testing `IsRegExp`.
 #[test]

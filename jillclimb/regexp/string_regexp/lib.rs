@@ -54,34 +54,50 @@ enum Property {
 }
 
 impl Property {
-    fn get<H>(
+    async fn get<H>(
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         method: StringMethod,
+        call: Call<'_>,
         object: ObjectId,
-    ) -> Result<access::Get, Fault<H::Error>>
+    ) -> Result<Action, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let key = match self {
-            Self::IsRegExp => PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Match)?),
+        let step = match self {
             Self::Flags => {
-                let Some(key) = heap.find(host, budget, &b"flags".map(u16::from))? else {
-                    return Ok(access::Get::Value(Value::Undefined));
-                };
-                PropertyKey::String(key)
+                pin!(proxy_trap::read_named(
+                    host,
+                    budget,
+                    heap,
+                    object,
+                    &b"flags".map(u16::from)
+                ))
+                .await?
             }
-            Self::Hook(_) => {
-                let (_, symbol) = HOOKS
-                    .into_iter()
-                    .find(|&(candidate, _)| method == candidate)
-                    .ok_or(Fault::InvalidState)?;
-                PropertyKey::Symbol(heap.well_known(symbol)?)
+            Self::IsRegExp | Self::Hook(_) => {
+                let symbol = if matches!(self, Self::IsRegExp) {
+                    WellKnownSymbol::Match
+                } else {
+                    let (_, symbol) = HOOKS
+                        .into_iter()
+                        .find(|&(candidate, _)| method == candidate)
+                        .ok_or(Fault::InvalidState)?;
+                    symbol
+                };
+                let key = PropertyKey::Symbol(heap.well_known(symbol)?);
+                proxy_trap::read_key(host, budget, heap, object, key, Value::Object(object))?
             }
         };
-        access::get(host, budget, heap, object, key)
+        if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+            return self.received(heap, method, call, object, value);
+        }
+        Ok(Action::Done(step.map_resume(|()| Resume {
+            method,
+            after: After::Get(object, self),
+        })))
     }
 
     fn received<H>(
@@ -296,20 +312,7 @@ where
         budget.charge(host, Resource::Fuel, 1)?;
         action = match action {
             Action::Get(object, property) => {
-                match property.get(host, budget, heap, method, object)? {
-                    access::Get::Value(value) => {
-                        property.received(heap, method, call, object, value)?
-                    }
-                    access::Get::Getter(callee) => Action::Done(CallStep::Call {
-                        callee,
-                        receiver: Value::Object(object),
-                        args: Arguments::None,
-                        resume: Resume {
-                            method,
-                            after: After::Get(object, property),
-                        },
-                    }),
-                }
+                pin!(property.get(host, budget, heap, method, call, object)).await?
             }
             Action::Convert(input, value) => {
                 let step = pin!(text_primitive::begin(host, budget, heap, value)).await?;
