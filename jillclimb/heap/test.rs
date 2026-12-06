@@ -1573,6 +1573,54 @@ fn number_formatter_links() {
     image("en", System::Latn, bound, 2, false);
 }
 
+/// List options carry no guest links. Every defined token pair round-trips,
+/// and unknown tokens release all staged state under either policy.
+#[test]
+fn restored_list_options() {
+    use list_style::{Format, Style, Type};
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        for kind in [Type::Conjunction, Type::Disjunction, Type::Unit] {
+            for style in [Style::Long, Style::Short, Style::Narrow] {
+                let mut budget = Budget::new(&policy);
+                let mut heap = Heap::new();
+                finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+                let kind = ObjectKind::ListFormat(Format::new(kind, style));
+                let object = heap.create_object(&host, &mut budget, kind, None).unwrap();
+                let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
+                drop(heap);
+                let mut data = saved.clone();
+                let (mut input, mut resumed) =
+                    Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+                let heap = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+                input.finish().unwrap();
+                assert_eq!(heap.kind(object).unwrap(), kind);
+                assert_eq!(Packet::capture(&host, &resumed, &heap).0.0, saved.0);
+                drop(heap);
+                let start = saved.0.iter().position(|a| *a == Atom::U8(78)).unwrap();
+                for i in [start + 1, start + 2] {
+                    for value in [Atom::U8(3), Atom::U8(255), Atom::U16(0)] {
+                        let mut invalid = saved.clone();
+                        invalid.0[i] = value;
+                        let expected = if i + 1 == saved.0.len() && matches!(value, Atom::U16(_)) {
+                            SnapshotError::Incomplete
+                        } else {
+                            SnapshotError::Invalid
+                        };
+                        let (mut input, mut staging) =
+                            Decoder::new(&host, &mut invalid, &checkpoint, &policy, 1).unwrap();
+                        let result = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
+                        assert_eq!(result.err(), Some(expected));
+                        assert_eq!(staging.used(Resource::MemoryBytes), 0);
+                        assert_eq!(host.live.get(), 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Each option variant round-trips through stable fields. Reject malformed
 /// payloads even when no quotas are active and release all staged storage.
 #[test]

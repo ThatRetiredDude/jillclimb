@@ -3468,6 +3468,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::DurationFormat(_)
             | ObjectKind::Date(_)
             | ObjectKind::DisplayNames(_)
+            | ObjectKind::ListFormat(_)
             | ObjectKind::DisposableStack(_)
             | ObjectKind::ArrayIterator { array: None, .. } => {}
             ObjectKind::ArrayIterator {

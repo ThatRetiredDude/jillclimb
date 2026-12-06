@@ -125,6 +125,7 @@ pub enum ObjectKind {
     },
     PluralRules(number_style::PluralOptions),
     FormatFunction(ObjectId),
+    ListFormat(list_style::Format),
     Segmenter {
         granularity: StringId,
         locale: StringId,

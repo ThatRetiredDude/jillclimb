@@ -53,6 +53,24 @@ pub enum Type {
 }
 
 impl Type {
+    /// Stable token used by the snapshot codec.
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Conjunction => 0,
+            Self::Disjunction => 1,
+            Self::Unit => 2,
+        }
+    }
+
+    pub const fn from_tag(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Conjunction),
+            1 => Some(Self::Disjunction),
+            2 => Some(Self::Unit),
+            _ => None,
+        }
+    }
+
     pub fn parse(units: &[u16]) -> Option<Self> {
         [Self::Conjunction, Self::Disjunction, Self::Unit]
             .into_iter()
@@ -77,6 +95,24 @@ pub enum Style {
 }
 
 impl Style {
+    /// Stable token used by the snapshot codec.
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Long => 0,
+            Self::Short => 1,
+            Self::Narrow => 2,
+        }
+    }
+
+    pub const fn from_tag(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Long),
+            1 => Some(Self::Short),
+            2 => Some(Self::Narrow),
+            _ => None,
+        }
+    }
+
     pub fn parse(units: &[u16]) -> Option<Self> {
         [Self::Long, Self::Short, Self::Narrow]
             .into_iter()

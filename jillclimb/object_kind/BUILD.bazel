@@ -15,6 +15,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/iterator_state",
         "//jillclimb/jobs",
+        "//jillclimb/list_style",
         "//jillclimb/number_style",
         "//jillclimb/temporal",
         "//jillclimb/typed_array",

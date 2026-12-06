@@ -47,6 +47,7 @@ host_test(
         "//jillclimb/heap_record",
         "//jillclimb/intrinsic",
         "//jillclimb/iterator_state",
+        "//jillclimb/list_style",
         "//jillclimb/number_style",
         "//jillclimb/number_unit",
         "//jillclimb/numbering_system",

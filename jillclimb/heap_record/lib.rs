@@ -513,6 +513,11 @@ where
             out.flag(options.retain_case_first)?;
             out.flag(options.retain_numeric)
         }
+        ObjectKind::ListFormat(format) => {
+            out.u8(78)?;
+            out.u8(format.kind().tag())?;
+            out.u8(format.style().tag())
+        }
         ObjectKind::FormatFunction(formatter) => {
             out.u8(25)?;
             out.u32(formatter.index())
@@ -758,6 +763,10 @@ where
                 retain_numeric: input.flag()?,
             },
         },
+        78 => ObjectKind::ListFormat(list_style::Format::new(
+            list_style::Type::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
+            list_style::Style::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?,
+        )),
         25 => ObjectKind::FormatFunction(ObjectId::new(input.u32()?)),
         26 => ObjectKind::NumberFormat {
             locale: StringId::new(input.u32()?),
