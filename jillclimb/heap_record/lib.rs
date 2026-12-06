@@ -26,6 +26,8 @@ use value::{BigIntId, ObjectId, PrivateId, PropertyKey, RealmId, StringId, Symbo
 pub use for_in::KeyRole;
 pub use private_element::Member as PrivateMember;
 
+const STRING: u8 = 1;
+const STRING_APPEND: u8 = 106;
 const COLLATOR_LOCALE: u8 = 0x80;
 
 // English retains the original kind and style tokens. Only other locales
@@ -180,12 +182,9 @@ impl Record {
                 }
                 out.value(item.padding)
             }
-            Self::String { end } => {
-                out.u8(1)?;
-                out.u32(end)
-            }
-            Self::StringAppend { end } => {
-                out.u8(106)?;
+            Self::String { end } | Self::StringAppend { end } => {
+                let append = matches!(self, Self::StringAppend { .. });
+                out.u8(if append { STRING_APPEND } else { STRING })?;
                 out.u32(end)
             }
             Self::Symbol(description) => {
@@ -308,8 +307,14 @@ impl Record {
                 },
                 padding: input.value()?,
             })),
-            1 => Ok(Self::String { end: input.u32()? }),
-            106 => Ok(Self::StringAppend { end: input.u32()? }),
+            tag @ (STRING | STRING_APPEND) => {
+                let end = input.u32()?;
+                if tag == STRING_APPEND {
+                    Ok(Self::StringAppend { end })
+                } else {
+                    Ok(Self::String { end })
+                }
+            }
             2 => Ok(Self::Symbol(read_index(input)?.map(StringId::new))),
             3 => Ok(Self::RegisteredSymbol(StringId::new(input.u32()?))),
             18 => Ok(Self::Resource {

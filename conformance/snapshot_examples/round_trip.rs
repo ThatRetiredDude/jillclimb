@@ -110,9 +110,12 @@ fn shared_strings() {
             for target in [&realm, &restored] {
                 assert_eq!(run(target.execute(&finish)).unwrap(), Value::Boolean(true));
             }
-            let a = realm.snapshot(&mut Output::new(encoding)).unwrap();
-            let b = restored.snapshot(&mut Output::new(encoding)).unwrap();
-            for resource in [Resource::Fuel, Resource::MemoryBytes] {
+            let mut original = Output::new(encoding);
+            let mut resumed = Output::new(encoding);
+            let a = realm.snapshot(&mut original).unwrap();
+            let b = restored.snapshot(&mut resumed).unwrap();
+            assert!(original.bytes() == resumed.bytes(), "string image changed");
+            for &resource in Resource::ALL {
                 assert_eq!(a.budget().used(resource), b.budget().used(resource));
             }
         }
