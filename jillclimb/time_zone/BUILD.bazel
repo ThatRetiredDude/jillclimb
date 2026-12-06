@@ -1,0 +1,53 @@
+load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
+
+exports_files(["LICENSE"])
+
+filegroup(
+    name = "zones",
+    srcs = [
+        "@iana_africa//file",
+        "@iana_antarctica//file",
+        "@iana_asia//file",
+        "@iana_australasia//file",
+        "@iana_backward//file",
+        "@iana_etcetera//file",
+        "@iana_europe//file",
+        "@iana_factory//file",
+        "@iana_northamerica//file",
+        "@iana_southamerica//file",
+    ],
+    visibility = ["//jillclimb:__subpackages__"],
+)
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+    deps = ["//jillclimb/ucd/cldr_xml"],
+)
+
+genrule(
+    name = "tables",
+    srcs = [
+        ":zones",
+        "@cldr//:common/bcp47/timezone.xml",
+        "@iana_backzone//file",
+        "@iana_zone_tab//file",
+    ],
+    outs = ["tables.in"],
+    cmd = "$(location :generate) $(location @cldr//:common/bcp47/timezone.xml) " +
+          "$(location @iana_zone_tab//file) $(location @iana_backzone//file) $(locations :zones) > $@",
+    tools = [":generate"],
+)
+
+interpreter_library(
+    name = "time_zone",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = ["//jillclimb:__subpackages__"],
+)
+
+host_test(
+    name = "time_zone_test",
+    src = "test.rs",
+    deps = [":time_zone"],
+)
