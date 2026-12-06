@@ -195,11 +195,28 @@ where
         }
         Operation::Property(id, role, guard) => {
             branch(pass, dst, guard)?;
-            let mut key = pass.after(dst)?;
+            let mut last = dst;
             if role == Role::Receiver {
-                pass.emit(Instruction::Move { dst: key, src: dst })?;
-                key = pass.after(key)?;
+                last = pass.after(dst)?;
+                pass.emit(Instruction::Move {
+                    dst: last,
+                    src: dst,
+                })?;
             }
+            if pass.node(id)?.kind == Kind::PrivateIdentifier {
+                if matches!(role, Role::Delete { .. }) {
+                    return Err(Fault::InvalidState);
+                }
+                let node = pass.take(id)?;
+                let name = pass.name(node)?;
+                pass.emit(Instruction::GetPrivate {
+                    dst,
+                    object: dst,
+                    name,
+                })?;
+                return Ok(());
+            }
+            let key = pass.after(last)?;
             let instruction = if let Role::Delete { strict } = role {
                 Instruction::DeleteProperty {
                     dst,

@@ -144,7 +144,7 @@ where
             Step::Function(step) => lower_function::resume(&mut pass, dst, step)?,
             Step::Literal(step) => lower_literal::resume(&mut pass, dst, step)?,
             Step::Pattern(step) => lower_pattern::resume(&mut pass, dst, step)?,
-            Step::Reference(step) => lower_ref::resume(&mut pass, dst, step)?,
+            Step::Reference(step) => step.resume(&mut pass, dst)?,
             Step::Core(task) => match task {
                 Task::Finish => {
                     if root.kind == Kind::Module {

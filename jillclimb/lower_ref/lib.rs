@@ -15,23 +15,21 @@ use syntax::{Id, Kind, Node};
 pub struct Step {
     action: Action,
     strict: bool,
+    reference: Reference,
 }
 
 impl Step {
-    fn apply<H, F>(
+    pub fn resume<H, F>(
         self,
         pass: &mut Pass<'_, H, F>,
         dst: Register,
-        reference: Reference,
     ) -> Result<(), Fault<H::Error>>
     where
         H: CodeHost,
         F: Slot<Task>,
     {
-        let value = match reference {
-            Reference::Name { .. } => dst,
-            Reference::Property { key, .. } => pass.after(key)?,
-        };
+        let reference = self.reference;
+        let value = reference.value(pass, dst)?;
         if value != dst {
             pass.push(dst, Task::Emit(Instruction::Move { dst, src: value }))?;
         }
@@ -62,14 +60,14 @@ impl Step {
                     pass.push(dst, Task::Patch(branch))?;
                 }
                 pass.push(dst, Task::Emit(reference.put(value, self.strict)))?;
-                let evaluate = match reference {
-                    Reference::Name {
-                        inferred: Some(name),
-                        ..
-                    } => Task::Named(rhs, name),
-                    Reference::Property { .. } | Reference::Name { inferred: None, .. } => {
-                        Task::Node(rhs)
-                    }
+                let evaluate = if let Reference::Name {
+                    inferred: Some(name),
+                    ..
+                } = reference
+                {
+                    Task::Named(rhs, name)
+                } else {
+                    Task::Node(rhs)
                 };
                 pass.push(value, evaluate)
             }
@@ -116,13 +114,35 @@ pub enum Reference {
         object: Register,
         key: Register,
     },
+    Private {
+        object: Register,
+        name: ConstantId,
+    },
 }
 
 impl Reference {
+    /// Leave the receiver and any evaluated key live across the store.
+    pub fn value<H, F>(
+        self,
+        pass: &mut Pass<'_, H, F>,
+        dst: Register,
+    ) -> Result<Register, Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task>,
+    {
+        match self {
+            Self::Name { .. } => Ok(dst),
+            Self::Property { key, .. } => pass.after(key),
+            Self::Private { object, .. } => pass.after(object),
+        }
+    }
+
     const fn get(self, dst: Register) -> Instruction {
         match self {
             Self::Name { reference, .. } => Instruction::GetResolved { dst, reference },
             Self::Property { object, key } => Instruction::GetProperty { dst, object, key },
+            Self::Private { object, name } => Instruction::GetPrivate { dst, object, name },
         }
     }
 
@@ -138,6 +158,11 @@ impl Reference {
                 key,
                 value,
                 strict,
+            },
+            Self::Private { object, name } => Instruction::SetPrivate {
+                object,
+                name,
+                value,
             },
         }
     }
@@ -190,9 +215,10 @@ where
             postfix: node.kind == Kind::PostfixUpdate,
         }
     };
-    let step = Step {
+    let step = |reference| Step {
         action,
         strict: node.strict,
+        reference,
     };
     let id = pass.ungroup(lhs)?;
     let target = pass.take(id)?;
@@ -201,50 +227,40 @@ where
         let reference = pass.resolve(name)?;
         // IsIdentifierRef excludes a parenthesized left-hand side (§8.4.4).
         let inferred = (id == lhs).then_some(name);
-        return step.apply(
-            pass,
-            dst,
-            Reference::Name {
-                reference,
-                inferred,
-            },
-        );
+        return step(Reference::Name {
+            reference,
+            inferred,
+        })
+        .resume(pass, dst);
     }
     if target.kind == Kind::Member {
-        pass.push(dst, step)?;
-        return member(pass, dst, target);
+        return member(pass, dst, target, step);
     }
-    // TODO(anp) support private references.
     Err(Fault::Unsupported)
 }
 
-/// Prepare a property reference in two adjacent registers. The eventual
-/// read or write performs the nullish check and property key conversion.
-pub fn member<H, F>(
+/// Evaluate the receiver and any public key before resuming a write or
+/// pattern transfer. A private spelling always stays in the constant pool.
+pub fn member<H, F, T>(
     pass: &mut Pass<'_, H, F>,
     object: Register,
     node: Node,
+    then: impl FnOnce(Reference) -> T,
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task>,
+    F: Slot<Task> + Slot<T>,
 {
     let base = node.first_child.ok_or(Fault::InvalidState)?;
     let property = pass.node(base)?.next.ok_or(Fault::InvalidState)?;
-    let key = pass.after(object)?;
-    pass.push(key, Task::Node(property))?;
+    if pass.node(property)?.kind == Kind::PrivateIdentifier {
+        let id = pass.take(property)?;
+        let name = pass.name(id)?;
+        pass.push(object, then(Reference::Private { object, name }))?;
+    } else {
+        let key = pass.after(object)?;
+        pass.push(object, then(Reference::Property { object, key }))?;
+        pass.push(key, Task::Node(property))?;
+    }
     pass.push(object, Task::Node(base))
-}
-
-pub fn resume<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    step: Step,
-) -> Result<(), Fault<H::Error>>
-where
-    H: CodeHost,
-    F: Slot<Task>,
-{
-    let key = pass.after(dst)?;
-    step.apply(pass, dst, Reference::Property { object: dst, key })
 }

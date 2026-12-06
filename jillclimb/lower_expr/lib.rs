@@ -141,6 +141,19 @@ where
     if node.kind == Kind::Binary {
         let left = first()?;
         let id = pass.node(left)?.next.ok_or(Fault::InvalidState)?;
+        if token == "in" && pass.node(left)?.kind == Kind::PrivateIdentifier {
+            let node = pass.take(left)?;
+            let name = pass.name(node)?;
+            pass.push(
+                dst,
+                Task::Emit(Instruction::HasPrivate {
+                    dst,
+                    object: dst,
+                    name,
+                }),
+            )?;
+            return pass.push(dst, Task::Node(id));
+        }
         if let Some(when) = skip_condition(token) {
             pass.push(dst, Step::ShortCircuit(when, id))?;
         } else {

@@ -53,6 +53,7 @@ enum Stage {
         computed: bool,
     },
     Member {
+        reference: Reference,
         source: Source,
         initializer: Option<Id>,
         strict: bool,
@@ -345,13 +346,13 @@ where
             )
         }
         Stage::Member {
+            reference,
             source,
             initializer,
             strict,
         } => {
-            let key = pass.after(dst)?;
-            let value = pass.after(key)?;
-            let store = Reference::Property { object: dst, key }.put(value, strict);
+            let value = reference.value(pass, dst)?;
+            let store = reference.put(value, strict);
             transfer(
                 pass,
                 value,
@@ -389,15 +390,14 @@ where
     let kind = pass.node(bare)?.kind;
     if mode == PatternMode::Assign && kind == Kind::Member {
         let node = pass.take(bare)?;
-        pass.push(
-            dst,
+        return lower_ref::member(pass, dst, node, |reference| {
             Step(Stage::Member {
+                reference,
                 source,
                 initializer,
                 strict: node.strict,
-            }),
-        )?;
-        return lower_ref::member(pass, dst, node);
+            })
+        });
     }
     let mut init = initializer.map(Task::Node);
     let store = if matches!(kind, Kind::Identifier | Kind::BindingIdentifier) {
