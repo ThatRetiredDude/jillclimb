@@ -495,7 +495,17 @@ impl<H: HeapHost> Heap<H> {
         E: From<Fault<H::Error>>,
     {
         self.string(key)?;
-        for (index, slot) in self.slots()?.iter().enumerate() {
+        // A registration can only name an already interned string. Restore
+        // validates in that same order and rollback discards a whole suffix.
+        // Implicit single-unit strings have no heap slot to start from.
+        let start = if key.index() < string_unit::BASE {
+            offset::<H::Error>(key.index())?
+        } else {
+            0
+        };
+        let slots = self.slots()?;
+        let candidates = slots.get(start..).ok_or(Fault::<H::Error>::InvalidState)?;
+        for (index, slot) in (start..slots.len()).zip(candidates) {
             work()?;
             if matches!(slot.0, Entry::RegisteredSymbol(name) if name == key) {
                 return Ok(Some(SymbolId::new(encode::<H::Error>(index)?)));

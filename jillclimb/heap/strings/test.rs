@@ -191,3 +191,48 @@ fn staged_root() {
     assert_eq!(frame.next(&host, &mut budget, &heap).unwrap(), Some(key));
     frame.release(&mut budget, &mut heap).unwrap();
 }
+
+/// Rollback permits reuse of a key slot. Registry searches meter each
+/// candidate from the physical key, or from zero for implicit units.
+#[test]
+fn registered_key_order() {
+    let host = Local;
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut budget, 6, 4)).unwrap();
+        let old = heap.intern(&host, &mut budget, &[30, 31]).unwrap();
+        let first = heap.registered_symbol(&host, &mut budget, old).unwrap();
+        let unit = heap.intern(&host, &mut budget, &[0xd800]).unwrap();
+        let second = heap.registered_symbol(&host, &mut budget, unit).unwrap();
+        let discarded = {
+            let mut batch = heap.batch();
+            let key = batch.intern(&host, &mut budget, &[30, 32]).unwrap();
+            batch.registered_symbol(&host, &mut budget, key).unwrap();
+            key
+        };
+        let new = heap.intern(&host, &mut budget, &[30, 33]).unwrap();
+        assert_eq!(new, discarded);
+        assert_eq!(
+            heap.find_registered_symbol(&host, &mut budget, new),
+            Ok(None)
+        );
+        heap.create_symbol(&host, &mut budget, Some(new)).unwrap();
+        let third = heap.registered_symbol(&host, &mut budget, new).unwrap();
+        // One admission charge plus each visited slot through the match.
+        for (key, id, fuel) in [(old, first, 3), (unit, second, 4), (new, third, 4)] {
+            policy.set(Resource::Fuel, Limit::Finite(fuel - 1));
+            assert!(matches!(
+                heap.find_registered_symbol(&host, &mut Budget::new(&policy), key),
+                Err(Fault::Exhausted(Resource::Fuel))
+            ));
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut exact = Budget::new(&policy);
+            assert_eq!(
+                heap.find_registered_symbol(&host, &mut exact, key),
+                Ok(Some(id))
+            );
+            assert_eq!(exact.used(Resource::Fuel), fuel);
+        }
+    }
+}

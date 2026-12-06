@@ -3074,6 +3074,7 @@ fn hostile_heap_records() {
         vec![Record::Root(None)],
         vec![Record::String { end: 1 }],
         vec![string(), string()],
+        vec![Record::RegisteredSymbol(StringId::new(1)), string()],
         vec![
             string(),
             Record::RegisteredSymbol(name),
