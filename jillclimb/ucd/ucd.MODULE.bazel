@@ -112,7 +112,7 @@ http_file(
     url = UCD + "auxiliary/WordBreakProperty.txt",
 )
 
-# Locale identifier aliases from the official CLDR data release. See CLDR_LICENSE.
+# Locale data from the official CLDR release. See CLDR_LICENSE.
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
 http_archive(
@@ -120,7 +120,10 @@ http_archive(
     build_file_content = """
 exports_files([
     "LICENSE",
+    "common/main/en.xml",
+    "common/main/root.xml",
     "common/supplemental/likelySubtags.xml",
+    "common/supplemental/supplementalData.xml",
     "common/supplemental/supplementalMetadata.xml",
 ])
 filegroup(
