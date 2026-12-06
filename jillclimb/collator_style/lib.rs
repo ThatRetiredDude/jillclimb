@@ -75,7 +75,13 @@ const CHINESE: &[&str] = &[
     Collation::Eor.name(),
     Collation::Pinyin.name(),
     Collation::Stroke.name(),
+    Collation::Unihan.name(),
     Collation::Zhuyin.name(),
+];
+const UNIHAN: &[&str] = &[
+    Collation::Emoji.name(),
+    Collation::Eor.name(),
+    Collation::Unihan.name(),
 ];
 const COMPAT: &[&str] = &[
     Collation::Compat.name(),
@@ -210,6 +216,7 @@ impl Order {
                 Collation::Compat => Tailoring::COMPAT,
                 Collation::Pinyin => Tailoring::PINYIN,
                 Collation::Stroke => Tailoring::STROKE,
+                Collation::Unihan => Tailoring::UNIHAN,
                 Collation::Zhuyin => Tailoring::ZHUYIN,
                 Collation::Phonebook => Tailoring::PHONEBOOK,
                 Collation::Traditional if self.locale == Locale::Spanish => {
@@ -255,13 +262,10 @@ pub enum Locale {
 impl Locale {
     pub const fn collations(self) -> &'static [&'static str] {
         match self {
-            Self::English
-            | Self::Thai
-            | Self::French
-            | Self::Italian
-            | Self::Turkish
-            | Self::Japanese
-            | Self::Korean => ROOT_COLLATIONS,
+            Self::English | Self::Thai | Self::French | Self::Italian | Self::Turkish => {
+                ROOT_COLLATIONS
+            }
+            Self::Japanese | Self::Korean => UNIHAN,
             Self::German => PHONEBOOK,
             Self::Lingala => PHONETIC,
             Self::Sinhala => DICTIONARY,
@@ -336,6 +340,7 @@ pub enum Collation {
     Pinyin,
     Stroke,
     Zhuyin,
+    Unihan,
 }
 
 collations! {
@@ -348,6 +353,7 @@ collations! {
     16 17 Pinyin "pinyin";
     18 19 Stroke "stroke";
     8 9 Traditional "trad";
+    22 23 Unihan "unihan";
     20 21 Zhuyin "zhuyin";
 }
 
@@ -400,6 +406,7 @@ impl Tailoring {
     pub const PINYIN: Self = Self(u16::MAX - 21);
     pub const STROKE: Self = Self(u16::MAX - 22);
     pub const ZHUYIN: Self = Self(u16::MAX - 23);
+    pub const UNIHAN: Self = Self(u16::MAX - 24);
 
     pub const fn root(self) -> u16 {
         self.0

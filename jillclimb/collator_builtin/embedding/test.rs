@@ -82,9 +82,9 @@ fn supported_collations() {
         const first = Intl.supportedValuesOf(key);
         first[0] = null;
         const orders = Intl.supportedValuesOf('collation');
-        const locales = ['ar', 'si', 'en', 'en', 'de', 'ln', 'zh-Hant', 'zh', 'es', 'zh'];
+        const locales = ['ar', 'si', 'en', 'en', 'de', 'ln', 'zh-Hant', 'zh', 'es', 'ja', 'zh'];
         count === 1 && first !== orders && orders.length === locales.length &&
-            orders.join() === 'compat,dict,emoji,eor,phonebk,phonetic,pinyin,stroke,trad,zhuyin' &&
+            orders.join() === 'compat,dict,emoji,eor,phonebk,phonetic,pinyin,stroke,trad,unihan,zhuyin' &&
             orders.every((collation, index) =>
                 Intl.Collator(locales[index], {collation}).resolvedOptions().collation === collation);
     ";
@@ -247,7 +247,7 @@ fn chinese() {
         const zhuyin = Intl.Collator('zh-u-co-zhuyin');
         const search = Intl.Collator('zh-Hant-u-co-pinyin', {usage:'search'});
         Intl.Collator.supportedLocalesOf(['zh-Hant','zh-MO','zh','zh-hant']).join() === 'zh-Hant,zh-MO,zh' &&
-            new Intl.Locale('zh-Hant').getCollations().join() === 'emoji,eor,pinyin,stroke,zhuyin' &&
+            new Intl.Locale('zh-Hant').getCollations().join() === 'emoji,eor,pinyin,stroke,unihan,zhuyin' &&
             hant.resolvedOptions().locale === 'zh-Hant' && tw.resolvedOptions().locale === 'zh-TW' &&
             zhuyin.resolvedOptions().collation === 'zhuyin' &&
             pinyin.compare('吖','一') < 0 && hant.compare('吖','一') > 0 && tw.compare('吖','一') > 0 &&
@@ -258,6 +258,38 @@ fn chinese() {
             hant.compare('ㄅ','a') < 0 && pinyin.compare('ㄅ','a') > 0 &&
             pinyin.compare('一','⼀') < 0 && '(一)'.localeCompare('㈠','zh',{sensitivity:'base'}) === 0 &&
             search.resolvedOptions().locale === 'zh-Hant' && search.compare('中','a') > 0;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// The shared radical order retains local script, kana and tone settings.
+/// Japanese era symbols and Korean Hanja use their own Unihan expansions.
+#[test]
+fn unihan() {
+    let source = r"
+        const japanese = Intl.Collator('ja-u-co-unihan');
+        const korean = Intl.Collator('ko', {collation:'unihan', sensitivity:'base'});
+        const zh = Intl.Collator('zh-Hant-u-co-unihan');
+        new Intl.Locale('ja').getCollations().join() === 'emoji,eor,unihan' &&
+            japanese.resolvedOptions().locale === 'ja-u-co-unihan' &&
+            korean.resolvedOptions().collation === 'unihan' &&
+            zh.resolvedOptions().locale === 'zh-Hant-u-co-unihan' &&
+            japanese.compare('㋿','令和') > 0 && japanese.compare('あ','ア') === 0 &&
+            japanese.compare('い','一') < 0 && japanese.compare('a','一') < 0 &&
+            korean.compare('韓','한') > 0 && korean.compare('a','一') > 0 &&
+            zh.compare('ā','á') < 0 && zh.compare('a','一') > 0 &&
+            '𠀀'.localeCompare('中','zh-TW',{collation:'unihan'}) < 0 &&
+            zh.compare('\uFDD0幺','乡') === 0 && zh.compare('\uFDD0爿','丬') === 0;
     ";
     let program = run(compile(
         &Local,
@@ -563,6 +595,8 @@ fn restored_comparator() {
             var zh = Intl.Collator('zh-Hant-u-co-pinyin-kf-upper-kn-false');
             var chinese = zh.compare;
             var tw = Intl.Collator('zh-TW');
+            var uni = Intl.Collator('ja-u-co-unihan');
+            var byRadical = uni.compare;
         ",
         CompileOptions::default(),
         &policy,
@@ -592,6 +626,8 @@ fn restored_comparator() {
                 zh.resolvedOptions().locale === 'zh-Hant-u-co-pinyin-kf-upper-kn-false' &&
                 chinese === zh.compare && chinese('重庆','大') < 0 && chinese('吖','一') < 0 &&
                 tw.resolvedOptions().locale === 'zh-TW' && tw.compare('吖','一') > 0 &&
+                uni.resolvedOptions().locale === 'ja-u-co-unihan' && byRadical === uni.compare &&
+                byRadical('𠀀','中') < 0 && byRadical('㋿','令和') > 0 &&
                 cmp('🏳️‍🌈', '🏳‍🌈') === 0 &&
                 cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
         ",

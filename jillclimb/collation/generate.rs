@@ -10,9 +10,9 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use collator_style::Tailoring;
-use ldml::{Chinese, hex, operand, pattern_space, rules};
+use ldml::{Ideographs, hex, operand, pattern_space, rules};
 use normalize::{Form, combining_class};
-use wide_primary::{CHINESE_LEAD, JIS_LEAD, Wide};
+use wide_primary::{HAN, JIS_LEAD, Wide};
 
 const COMMON_SECONDARY: Rank = Rank(0x20, 0);
 const COMMON_TERTIARY: Rank = Rank(2, 0);
@@ -336,21 +336,66 @@ impl Table {
         bytes
     }
 
-    /// Keep the long ideograph list out of the trie. Only explicit root
-    /// overrides, contractions, and secondary/tertiary adjustments need edges.
-    fn chinese(&self, data: &Chinese, tones: &Self) -> (Self, Vec<u8>) {
+    fn chinese(&self, data: &Ideographs) -> Self {
         let mut basis = Self {
             entries: self.entries.clone(),
         };
         for (&point, &index) in data.points() {
-            let weight = Element::wide(Wide::chinese(index).unwrap());
-            basis.entries.insert(vec![point], vec![weight]);
+            basis
+                .entries
+                .insert(vec![point], vec![Element::ordinal(index)]);
         }
-        let mut local = basis.tailor(data.adjustments());
+        basis.tailor(data.adjustments())
+    }
+
+    /// Unihan changes the root Han order, including the ideographs inside
+    /// existing expansions. Preserve their other weights and case flags.
+    fn unihan(&self, data: &Ideographs) -> Self {
+        let mut replacement = BTreeMap::new();
+        for (&point, &index) in data.points() {
+            let old = Wide::implicit(point).unwrap().split();
+            assert!(HAN.contains(&old.0));
+            let new = Wide::ideograph(index).unwrap().split();
+            assert!(replacement.insert(old, new).is_none());
+        }
+        let mut local = Self::default();
+        let han = |e: &Element| HAN.contains(&e.primary.0) && e.tertiary.0 != 0;
+        for (key, weights) in &self.entries {
+            if !weights.iter().any(han) || data.points().contains_key(&key[0]) {
+                continue;
+            }
+            assert_eq!(key.len(), 1);
+            // Only NFD input reaches the trie. Decomposable compatibility
+            // ideographs get the new primary via their canonical mapping.
+            let c = char::from_u32(key[0]).unwrap();
+            if nfd(c.encode_utf8(&mut [0; 4])) != *key {
+                continue;
+            }
+            let mut mapped = weights.clone();
+            let mut elements = mapped.iter_mut();
+            while let Some(lead) = elements.next() {
+                if han(lead) {
+                    let trail = elements.next().unwrap();
+                    assert_eq!((trail.secondary.0, trail.tertiary.0), (0, 0));
+                    let old = (lead.primary.0, trail.primary.0);
+                    (lead.primary.0, trail.primary.0) = replacement[&old];
+                }
+            }
+            local.entries.insert(key.clone(), mapped);
+        }
+        for key in self.entries.keys().filter(|key| key.len() > 1) {
+            assert!(!local.entries.contains_key(&key[..1]));
+        }
+        local
+    }
+
+    /// Keep long ideograph lists out of the trie. Only explicit root
+    /// overrides, contractions, and secondary/tertiary adjustments need edges.
+    fn ideographs(&self, data: &Ideographs, mut local: Self, tones: &Self) -> (Self, Vec<u8>) {
         let mut bytes = Vec::new();
         for (&point, &index) in data.points() {
             if self.entries.contains_key(&[point][..]) {
-                let weight = basis.entries[&[point][..]].clone();
+                let weight = vec![Element::ordinal(index)];
                 assert!(local.entries.insert(vec![point], weight).is_none());
             } else {
                 // Three bytes each for a Unicode scalar and its ordinal.
@@ -364,16 +409,13 @@ impl Table {
         for (key, indices) in data.contexts() {
             let prefix = key[0];
             local.entries.entry(vec![prefix]).or_insert_with(|| {
-                if let Some(weights) = basis.entries.get(&[prefix][..]) {
-                    return weights.clone();
+                if let Some(&index) = data.points().get(&prefix) {
+                    return vec![Element::ordinal(index)];
                 }
                 assert_eq!(prefix, 0xfdd0);
                 vec![Element::wide(Wide::implicit(prefix).unwrap())]
             });
-            let values = indices
-                .iter()
-                .map(|&index| Element::wide(Wide::chinese(index).unwrap()))
-                .collect();
+            let values = indices.iter().copied().map(Element::ordinal).collect();
             assert!(local.entries.insert(key.clone(), values).is_none());
         }
         for (key, weights) in &mut local.entries {
@@ -382,7 +424,7 @@ impl Table {
             // Split it only after modifiers have been applied to that element.
             for mut element in std::mem::take(weights) {
                 let Rank(lead, trail) = element.primary;
-                if lead >= CHINESE_LEAD && trail != 0 {
+                if lead >= HAN.start && trail != 0 {
                     assert!(trail >= 0x8000);
                     element.primary = Rank(lead, 0);
                     weights.push(element);
@@ -609,6 +651,10 @@ struct Element {
 }
 
 impl Element {
+    fn ordinal(index: u32) -> Self {
+        Self::wide(Wide::ideograph(index).unwrap())
+    }
+
     fn wide(weight: Wide) -> Self {
         let (lead, trail) = weight.split();
         Self {
@@ -675,6 +721,7 @@ struct Node {
 fn main() {
     let mut args = env::args_os().skip(1);
     let allkeys = fs::read_to_string(args.next().unwrap()).unwrap();
+    let fractional = fs::read_to_string(args.next().unwrap()).unwrap();
     let unicode = fs::read_to_string(args.next().unwrap()).unwrap();
     let directory = PathBuf::from(args.next().unwrap());
     let mut xml = BTreeMap::new();
@@ -794,22 +841,50 @@ fn main() {
     for key in korean_search.entries.keys() {
         assert!(!search.entries.contains_key(&key[..1]));
     }
-    // Chinese and Japanese wide leads are reserved for tailored Han.
+    // These wide leads are reserved for tailored Han.
     for e in table.entries.values().flatten() {
-        assert!(!(CHINESE_LEAD..=JIS_LEAD).contains(&e.primary.0) || e.tertiary.0 == 0);
+        assert!(!(HAN.start..=JIS_LEAD).contains(&e.primary.0) || e.tertiary.0 == 0);
     }
     assert!(xml["zh"].contains("<defaultCollation>pinyin</defaultCollation>"));
     assert!(xml["zh_Hant"].contains("<defaultCollation>stroke</defaultCollation>"));
     let tones = table.tailor(rules(&xml["zh"], "'private-pinyin'"));
-    let chinese = |kind| {
-        let data = Chinese::read(&xml["zh"], kind);
-        let (local, ordinals) = table.chinese(&data, &tones);
+    for (language, kind, imports) in [
+        ("ja", "\"unihan\"", "[import ja-u-co-private-kana]"),
+        ("ko", "'unihan'", "[reorder Hang Hani]"),
+        (
+            "zh",
+            "'unihan'",
+            "[import zh-u-co-private-pinyin]\n[reorder Hani Bopo]",
+        ),
+    ] {
+        let local = rules(&xml[language], kind)
+            .trim()
+            .strip_prefix("[import und-u-co-private-unihan]")
+            .unwrap();
+        assert!(local.trim().lines().map(str::trim).eq(imports.lines()));
+    }
+    let write_order = |kind, data: &Ideographs, local| {
+        let (local, ordinals) = table.ideographs(data, local, &tones);
         fs::write(directory.join(format!("{kind}.bin")), ordinals).unwrap();
         local
+    };
+    let chinese = |kind| {
+        let data = Ideographs::chinese(&xml["zh"], kind);
+        write_order(kind, &data, table.chinese(&data))
     };
     let pinyin = chinese("pinyin");
     let stroke = chinese("stroke");
     let zhuyin = chinese("zhuyin");
+    let data = Ideographs::unihan(&fractional, &xml["root"]);
+    let unihan = write_order("unihan", &data, table.unihan(&data));
+    // Japanese Unihan imports the kana rules but omits the era-symbol
+    // reorder. Its root expansions must take precedence over all five.
+    for key in japanese.entries.keys() {
+        assert_eq!(
+            unihan.entries.contains_key(&key[..1]),
+            matches!(key[0], 0x32ff | 0x337b..=0x337e)
+        );
+    }
     let tables = [
         (Tailoring::ROOT, table),
         (Tailoring::SEARCH, search),
@@ -834,6 +909,7 @@ fn main() {
         (Tailoring::PINYIN, pinyin),
         (Tailoring::STROKE, stroke),
         (Tailoring::ZHUYIN, zhuyin),
+        (Tailoring::UNIHAN, unihan),
     ];
     let mut roots = BTreeSet::new();
     for (root, table) in tables {

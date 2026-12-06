@@ -1,20 +1,20 @@
-//! Read relation operands and long Chinese ideograph lists from pinned CLDR.
+//! Read relation operands and ideograph lists from pinned CLDR.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-pub struct Chinese {
+pub struct Ideographs {
     points: BTreeMap<u32, u32>,
     contexts: BTreeMap<Vec<u32>, Vec<u32>>,
     adjustments: String,
 }
 
-impl Chinese {
+impl Ideographs {
     /// # Panics
     /// Fails the build if the selected pinned CLDR order has changed
     /// structure or contains an unrecognized directive.
-    pub fn read(xml: &str, kind: &str) -> Self {
+    pub fn chinese(xml: &str, kind: &str) -> Self {
         // The first matching type is the complete order, never alt='short'.
         let local = rules(xml, &format!("'{kind}'"))
             .trim_start()
@@ -93,6 +93,57 @@ impl Chinese {
             points,
             contexts,
             adjustments,
+        }
+    }
+
+    /// Lines and ranges in the UTS #35 fractional data give the radical-stroke
+    /// order. Index contractions come from the corresponding root rules.
+    ///
+    /// # Panics
+    /// Fails the build if the pinned inventory, ordering syntax or
+    /// consistency between index markers and radical endpoints changes.
+    pub fn unihan(fractional: &str, root: &str) -> Self {
+        let mut points = BTreeMap::new();
+        let mut contexts = BTreeMap::new();
+        let mut resets = rules(root, "\"private-unihan\"")
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+        let (data, _) = fractional.split_once("[radical end]").unwrap();
+        for row in data.lines().filter_map(|s| s.strip_prefix("[radical ")) {
+            let (label, list) = row.strip_suffix(']').unwrap().split_once(':').unwrap();
+            let number = label.split_once('=').unwrap().0.parse::<usize>().unwrap();
+            assert_eq!(number, contexts.len() + 1);
+            let reset = resets.next().unwrap().strip_prefix('&').unwrap();
+            let (anchor, suffix) = reset.split_once('=').unwrap();
+            let (marker, rest) = operand(suffix);
+            assert!(rest.starts_with('#'));
+            let key: Vec<_> = marker.chars().map(u32::from).collect();
+            assert_eq!(key.len(), 2);
+            assert_eq!(key[0], 0xfdd0);
+            let index = u32::try_from(points.len()).unwrap();
+            assert!(contexts.insert(key, vec![index]).is_none());
+            let mut chars = list.chars().peekable();
+            assert_eq!(single(anchor), u32::from(*chars.peek().unwrap()));
+            while let Some(start) = chars.next() {
+                let end = if chars.next_if_eq(&'-').is_some() {
+                    chars.next().unwrap()
+                } else {
+                    start
+                };
+                assert!(start <= end);
+                for point in u32::from(start)..=u32::from(end) {
+                    let index = u32::try_from(points.len()).unwrap();
+                    assert!(points.insert(point, index).is_none());
+                }
+            }
+        }
+        assert!(resets.next().is_none());
+        assert_eq!((points.len(), contexts.len()), (101_997, 214));
+        Self {
+            points,
+            contexts,
+            adjustments: String::new(),
         }
     }
 

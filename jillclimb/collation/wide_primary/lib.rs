@@ -2,17 +2,19 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-pub const CHINESE_LEAD: u16 = 0xfb38;
+use core::ops::Range;
+
+pub const HAN: Range<u16> = 0xfb38..0xfbc0;
 pub const JIS_LEAD: u16 = 0xfb3f;
 
 #[derive(Clone, Copy)]
 pub struct Wide(u16, u16);
 
 impl Wide {
-    /// Chinese language orders precede implicit Han and start after
+    /// Ordered ideograph lists precede implicit Han and start after
     /// assigned siniform scripts. Their final lead is below the JIS prefix.
-    pub fn chinese(ordinal: u32) -> Option<Self> {
-        let primary = Self::offset(CHINESE_LEAD, ordinal)?;
+    pub fn ideograph(ordinal: u32) -> Option<Self> {
+        let primary = Self::offset(HAN.start, ordinal)?;
         (primary.0 < JIS_LEAD).then_some(primary)
     }
 
@@ -30,7 +32,14 @@ impl Wide {
             0x18b00..=0x18cda | 0x18cff => (0xfb03, 0x18b00),
             0x18e00..=0x19191 | 0x191a0..=0x191d2 => (0xfb04, 0x18e00),
             0x3d000..=0x3fc3f => (0xfb05, 0x3d000),
-            0x4e00..=0x9fff => (0xfb40, 0),
+            0x4e00..=0x9fff
+            | 0xfa0e..=0xfa0f
+            | 0xfa11
+            | 0xfa13..=0xfa14
+            | 0xfa1f
+            | 0xfa21
+            | 0xfa23..=0xfa24
+            | 0xfa27..=0xfa29 => (0xfb40, 0),
             0x3400..=0x4dbf
             | 0x20000..=0x2a6df
             | 0x2a700..=0x2b81e

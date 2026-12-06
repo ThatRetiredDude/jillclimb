@@ -791,10 +791,68 @@ fn chinese_contexts() {
     check(stroke, "a", "ꀀ", Ordering::Less);
 }
 
+/// Unihan follows the full radical-stroke order across block boundaries.
+/// Some radical index markers refer to a different ideograph than their name.
+#[test]
+fn unihan_order() {
+    let data = fs::read_to_string(env::var_os("FRACTIONAL").unwrap()).unwrap();
+    let mut points = Vec::new();
+    for line in data.lines().filter(|line| line.starts_with("[radical ")) {
+        if line == "[radical end]" {
+            break;
+        }
+        let (_, series) = line.split_once(':').unwrap();
+        let mut range = false;
+        for c in series.strip_suffix(']').unwrap().chars() {
+            if c == '-' {
+                range = true;
+            } else if range {
+                let start = points.pop().unwrap();
+                points.extend(start..=c);
+                range = false;
+            } else {
+                points.push(c);
+            }
+        }
+        assert!(!range);
+    }
+    assert_eq!(points.len(), 101_997);
+    let settings = Settings {
+        order: Order::new(Locale::Korean, Usage::SortBy(Collation::Unihan)).unwrap(),
+        sensitivity: Sensitivity::Base,
+        ..Settings::default()
+    };
+    for pair in points.windows(2) {
+        check(
+            settings,
+            pair[0].encode_utf8(&mut [0; 4]),
+            pair[1].encode_utf8(&mut [0; 4]),
+            Ordering::Less,
+        );
+    }
+    for locale in [Locale::Chinese, Locale::Japanese, Locale::Korean] {
+        let settings = Settings {
+            order: Order::new(locale, Usage::Locale(Collation::Unihan)).unwrap(),
+            ..Settings::default()
+        };
+        check(settings, "\u{fdd0}幺", "乡", Ordering::Equal);
+        check(settings, "\u{fdd0}爿", "丬", Ordering::Equal);
+        check(settings, "\u{fdd0}", "一", Ordering::Greater);
+        check(settings, "⼀", "一", Ordering::Greater);
+        check(settings, "㍻", "平成", Ordering::Greater);
+        check(settings, "𠀀", "中", Ordering::Less);
+        check(settings, "豈", "豈", Ordering::Equal);
+    }
+}
+
 /// Each visit to either input can be interrupted. Insufficient scratch
 /// aborts the comparison before returning any ordering.
 #[test]
 fn cancellation_and_capacity() {
+    interrupted(
+        Order::new(Locale::Japanese, Usage::Locale(Collation::Unihan)).unwrap(),
+        "\u{fdd0}幺𠀀㋿あー",
+    );
     interrupted(Order::sort(Locale::Chinese), "𣐯重庆ế⼀a");
     interrupted(Order::sort(Locale::TraditionalChinese), "\u{fdd0}⠁一㈠ㄅ");
     interrupted(

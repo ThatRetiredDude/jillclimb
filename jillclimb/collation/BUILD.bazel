@@ -36,6 +36,7 @@ genrule(
     name = "tables",
     srcs = [
         ":rules",
+        "@cldr//:common/uca/FractionalUCA.txt",
         "@cldr//:common/uca/allkeys_CLDR.txt",
         "@ucd_unicode_data//file",
     ],
@@ -47,9 +48,11 @@ genrule(
         "nodes.bin",
         "pinyin.bin",
         "stroke.bin",
+        "unihan.bin",
         "zhuyin.bin",
     ],
     cmd = "$(location :generate) $(location @cldr//:common/uca/allkeys_CLDR.txt) " +
+          "$(location @cldr//:common/uca/FractionalUCA.txt) " +
           "$(location @ucd_unicode_data//file) $(@D) $(locations :rules)",
     tools = [":generate"],
 )
@@ -77,11 +80,13 @@ host_test(
         "@cldr//:common/collation/zh.xml",
         "@cldr//:common/uca/CollationTest_CLDR_NON_IGNORABLE.txt",
         "@cldr//:common/uca/CollationTest_CLDR_SHIFTED.txt",
+        "@cldr//:common/uca/FractionalUCA.txt",
     ],
     env = {
         "JAPANESE": "$(rootpath @cldr//:common/collation/ja.xml)",
         "KOREAN": "$(rootpath @cldr//:common/collation/ko.xml)",
         "CHINESE": "$(rootpath @cldr//:common/collation/zh.xml)",
+        "FRACTIONAL": "$(rootpath @cldr//:common/uca/FractionalUCA.txt)",
         "NON_IGNORABLE": "$(rootpath @cldr//:common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)",
         "SHIFTED": "$(rootpath @cldr//:common/uca/CollationTest_CLDR_SHIFTED.txt)",
     },

@@ -9,7 +9,7 @@ use collator_style::{CaseFirst, Order, Sensitivity, Settings, Tailoring, Usage};
 use normalize::{Form, combining_class};
 use policy::Fault;
 use utf16::CodePoint;
-use wide_primary::{CHINESE_LEAD, JIS_LEAD, Wide};
+use wide_primary::{HAN, Wide};
 
 const NODES: &[[u8; 12]] = include_bytes!("nodes.bin").as_chunks::<12>().0;
 const ELEMENTS: &[[u8; 6]] = include_bytes!("elements.bin").as_chunks::<6>().0;
@@ -18,6 +18,7 @@ const HANJA: &[[u8; 6]] = include_bytes!("hanja.bin").as_chunks::<6>().0;
 const PINYIN: &[[u8; 6]] = include_bytes!("pinyin.bin").as_chunks::<6>().0;
 const STROKE: &[[u8; 6]] = include_bytes!("stroke.bin").as_chunks::<6>().0;
 const ZHUYIN: &[[u8; 6]] = include_bytes!("zhuyin.bin").as_chunks::<6>().0;
+const UNIHAN: &[[u8; 6]] = include_bytes!("unihan.bin").as_chunks::<6>().0;
 const ANCHORS: Anchors = include!("anchors.in");
 
 struct Anchors {
@@ -35,6 +36,54 @@ struct Anchors {
     syriac: u16,
     secondary: u16,
     tertiary: u8,
+}
+
+/// Local mappings take precedence over an import and the root. Several
+/// locales share Unihan primaries while retaining different script orders.
+#[derive(Clone, Copy)]
+struct Tables {
+    local: Option<Tailoring>,
+    imported: Option<Tailoring>,
+    scripts: Option<Tailoring>,
+}
+
+impl Tables {
+    fn new(order: Order) -> Self {
+        let local = order.tailoring();
+        let (imported, scripts) = match local {
+            Some(Tailoring::UNIHAN) => {
+                let standard = Order::sort(order.locale()).tailoring();
+                match standard {
+                    Some(Tailoring::PINYIN | Tailoring::STROKE) => {
+                        (Some(Tailoring::CHINESE_TONES), Some(Tailoring::STROKE))
+                    }
+                    Some(Tailoring::JAPANESE) => (standard, standard),
+                    _ => (None, standard),
+                }
+            }
+            Some(Tailoring::PINYIN | Tailoring::STROKE | Tailoring::ZHUYIN) => {
+                (Some(Tailoring::CHINESE_TONES), local)
+            }
+            _ => (
+                (order.usage() == Usage::Search).then_some(Tailoring::SEARCH),
+                local,
+            ),
+        };
+        Self {
+            local,
+            imported,
+            scripts,
+        }
+    }
+
+    fn first(self, point: CodePoint) -> Option<Node> {
+        for table in [self.local, self.imported].into_iter().flatten() {
+            if let Some(node) = Node::get(table.root(), point) {
+                return Some(node);
+            }
+        }
+        Node::get(Tailoring::ROOT.root(), point)
+    }
 }
 
 struct Weights<'a> {
@@ -55,11 +104,12 @@ impl<'a> Weights<'a> {
     fn next<E>(
         &mut self,
         settings: Settings,
+        tables: Tables,
         level: Level,
         step: &mut impl FnMut() -> Result<(), Fault<E>>,
     ) -> Result<Option<Weight>, Fault<E>> {
         let reorder = if level == Level::Primary {
-            settings.order.tailoring()
+            tables.scripts
         } else {
             None
         };
@@ -107,20 +157,25 @@ impl<'a> Weights<'a> {
             let Some(point) = CodePoint::at(self.units, 0) else {
                 return Ok(None);
             };
-            let node = Node::first(point, settings.order);
+            let node = tables.first(point);
             if settings.numeric && node.is_some_and(|node| node.digit < 10) {
                 self.shifted = false;
                 return self.number(settings.case_first, level, step).map(Some);
             }
             self.units = self.units.get(point.width()..).ok_or(Fault::InvalidState)?;
             let Some(mut node) = node else {
-                if settings.order.tailoring() == Some(Tailoring::KOREAN)
+                if tables.local == Some(Tailoring::KOREAN)
                     && let Some(expansion) = Pending::hanja(point)
                 {
                     self.pending = expansion;
                     continue;
                 }
-                let (primary, trail) = ideograph(reorder, point)
+                let tailored = if level == Level::Primary {
+                    ideograph(tables.local, point)
+                } else {
+                    None
+                };
+                let (primary, trail) = tailored
                     .or_else(|| Wide::implicit(point.value()))
                     .ok_or(Fault::Overflow)?
                     .split();
@@ -197,11 +252,7 @@ impl Weight {
         // Only complete primary weights change script group. Preserve the
         // special groups and the relative order inside each selected range.
         let (before, first, second) = match reorder {
-            Some(Tailoring::JAPANESE) => (
-                ANCHORS.greek,
-                ANCHORS.kana..ANCHORS.bopomofo,
-                JIS_LEAD..0xfbc0,
-            ),
+            Some(Tailoring::JAPANESE) => (ANCHORS.greek, ANCHORS.kana..ANCHORS.bopomofo, HAN),
             Some(Tailoring::SINHALA | Tailoring::DICTIONARY) => (
                 ANCHORS.latin,
                 ANCHORS.sinhala..ANCHORS.meetei,
@@ -210,15 +261,11 @@ impl Weight {
             Some(Tailoring::ARABIC | Tailoring::COMPAT) => {
                 (ANCHORS.latin, ANCHORS.arabic..ANCHORS.syriac, 0..0)
             }
-            Some(Tailoring::KOREAN) => {
-                (ANCHORS.latin, ANCHORS.hangul..ANCHORS.kana, 0xfb40..0xfbc0)
+            Some(Tailoring::KOREAN) => (ANCHORS.latin, ANCHORS.hangul..ANCHORS.kana, HAN),
+            Some(Tailoring::PINYIN) => (ANCHORS.latin, HAN, 0..0),
+            Some(Tailoring::STROKE | Tailoring::ZHUYIN) => {
+                (ANCHORS.latin, HAN, ANCHORS.bopomofo..ANCHORS.yi)
             }
-            Some(Tailoring::PINYIN) => (ANCHORS.latin, CHINESE_LEAD..0xfbc0, 0..0),
-            Some(Tailoring::STROKE | Tailoring::ZHUYIN) => (
-                ANCHORS.latin,
-                CHINESE_LEAD..0xfbc0,
-                ANCHORS.bopomofo..ANCHORS.yi,
-            ),
             _ => return Self(0, value, None),
         };
         let group = if value < before {
@@ -301,26 +348,6 @@ struct Node {
 }
 
 impl Node {
-    fn first(point: CodePoint, order: Order) -> Option<Self> {
-        let search = order.usage() == Usage::Search;
-        if let Some(table) = order.tailoring() {
-            if let Some(node) = Self::get(table.root(), point) {
-                return Some(node);
-            }
-            if matches!(
-                table,
-                Tailoring::PINYIN | Tailoring::STROKE | Tailoring::ZHUYIN
-            ) && let Some(node) = Self::get(Tailoring::CHINESE_TONES.root(), point)
-            {
-                return Some(node);
-            }
-        }
-        if search && let Some(node) = Self::get(Tailoring::SEARCH.root(), point) {
-            return Some(node);
-        }
-        Self::get(Tailoring::ROOT.root(), point)
-    }
-
     /// An incomplete prefix consumes nothing until a mapped descendant
     /// matches. This keeps the last complete match on a truncated sequence.
     fn extend<E>(
@@ -391,8 +418,9 @@ pub fn compare<E>(
     let (a, b) = scratch.split_at_mut_checked(used).ok_or(Fault::Capacity)?;
     let used = Form::Nfd.write(right, b, &mut step).map_err(fault)?;
     let b = b.get_mut(..used).ok_or(Fault::Capacity)?;
-    contract(a, settings.order, &mut step)?;
-    contract(b, settings.order, &mut step)?;
+    let tables = Tables::new(settings.order);
+    contract(a, tables, &mut step)?;
+    contract(b, tables, &mut step)?;
     let levels: &[Level] = match settings.sensitivity {
         Sensitivity::Base => &[Level::Primary],
         Sensitivity::Accent => &[Level::Primary, Level::Secondary],
@@ -403,8 +431,8 @@ pub fn compare<E>(
         let mut a = Weights::new(a);
         let mut b = Weights::new(b);
         loop {
-            let x = a.next(settings, level, &mut step)?;
-            let y = b.next(settings, level, &mut step)?;
+            let x = a.next(settings, tables, level, &mut step)?;
+            let y = b.next(settings, tables, level, &mut step)?;
             match x.cmp(&y) {
                 Ordering::Equal if x.is_none() => break,
                 Ordering::Equal => {}
@@ -420,7 +448,7 @@ pub fn compare<E>(
 /// only need to look for contiguous matches.
 fn contract<E>(
     mut units: &mut [u16],
-    order: Order,
+    tables: Tables,
     step: &mut impl FnMut() -> Result<(), Fault<E>>,
 ) -> Result<(), Fault<E>> {
     while let Some(first) = CodePoint::at(units, 0) {
@@ -428,7 +456,7 @@ fn contract<E>(
         let mut end = first.width();
         let mut cursor = end;
         let mut blocked = 0;
-        let mut node = Node::first(first, order);
+        let mut node = tables.first(first);
         while let Some(parent) = node.filter(|node| node.extends) {
             let Some(point) = CodePoint::at(units, cursor) else {
                 break;
@@ -468,6 +496,7 @@ fn ideograph(order: Option<Tailoring>, point: CodePoint) -> Option<Wide> {
         Tailoring::PINYIN => PINYIN,
         Tailoring::STROKE => STROKE,
         Tailoring::ZHUYIN => ZHUYIN,
+        Tailoring::UNIHAN => UNIHAN,
         _ => return None,
     };
     let index = entries
@@ -476,7 +505,7 @@ fn ideograph(order: Option<Tailoring>, point: CodePoint) -> Option<Wide> {
         })
         .ok()?;
     let &[.., a, b, c] = entries.get(index)?;
-    Wide::chinese(u32::from_le_bytes([a, b, c, 0]))
+    Wide::ideograph(u32::from_le_bytes([a, b, c, 0]))
 }
 
 /// Japanese standard inserts the JIS X 0208 list before untailored Han.
