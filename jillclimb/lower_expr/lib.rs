@@ -41,10 +41,19 @@ where
         };
         return pass.load(dst, Constant::Number(value));
     }
-    if matches!(node.kind, Kind::String | Kind::TemplatePart) {
-        let scanned = literal::scan(token).map_err(|_| Fault::InvalidState)?;
-        let constant = pass.string(scanned.cooked().ok_or(Fault::InvalidState)?)?;
-        pass.emit(Instruction::LoadConstant { dst, constant })?;
+    if node.kind == Kind::RegExp {
+        let (pattern, flags) = token
+            .strip_prefix('/')
+            .ok_or(Fault::InvalidState)?
+            .rsplit_once('/')
+            .ok_or(Fault::InvalidState)?;
+        let pattern = pass.string(pattern.encode_utf16())?;
+        let flags = pass.string(flags.encode_utf16())?;
+        pass.emit(Instruction::RegExp {
+            dst,
+            pattern,
+            flags,
+        })?;
         return Ok(());
     }
     if node.kind == Kind::Identifier {
@@ -52,7 +61,10 @@ where
         pass.emit(Instruction::LoadName { dst, name })?;
         return Ok(());
     }
-    if node.kind == Kind::PropertyName {
+    if matches!(
+        node.kind,
+        Kind::String | Kind::TemplatePart | Kind::PropertyName
+    ) {
         let constant = pass.name(node)?;
         pass.emit(Instruction::LoadConstant { dst, constant })?;
         return Ok(());
@@ -163,7 +175,7 @@ where
     }
 }
 
-fn skip_condition(token: &str) -> Option<Condition> {
+pub fn skip_condition(token: &str) -> Option<Condition> {
     match token {
         "&&" => Some(Condition::Falsy),
         "||" => Some(Condition::Truthy),
@@ -172,7 +184,7 @@ fn skip_condition(token: &str) -> Option<Condition> {
     }
 }
 
-fn binary(token: &str) -> Option<BinaryOp> {
+pub fn binary(token: &str) -> Option<BinaryOp> {
     Some(match token {
         "+" => BinaryOp::Add,
         "-" => BinaryOp::Subtract,

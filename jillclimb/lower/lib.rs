@@ -4,6 +4,7 @@
 
 use bytecode::{
     Builder, CodeHost, CompileOptions, Constant, Goal, Instruction, Layout, Program, Register,
+    Sections,
 };
 use lower_core::{Pass, Slot, Task};
 use policy::{Budget, Fault};
@@ -62,6 +63,7 @@ impl Default for LowerFrame {
 steps! {
     Core(Task),
     Expression(lower_expr::Step),
+    Reference(lower_ref::Step),
     Statement(lower_stmt::Step),
     Try(lower_try::Step),
 }
@@ -90,12 +92,12 @@ where
         .storage(host, slots, || host.lower_frames(slots))
         .await?;
 
-    let (layout, units) = run(
+    let (layout, sections) = run(
         Pass::new(host, &mut memory, source, children, frames.as_mut(), None),
         root,
     )?;
     let (mut builder, mut code) =
-        Builder::with_text(host, &mut memory, source, options, layout, units).await?;
+        Builder::with_sections(host, &mut memory, source, options, layout, sections).await?;
     run(
         Pass::new(
             host,
@@ -112,7 +114,10 @@ where
     Ok(program)
 }
 
-fn run<H>(mut pass: Pass<'_, H, LowerFrame>, root: &Node) -> Result<(Layout, u32), Fault<H::Error>>
+fn run<H>(
+    mut pass: Pass<'_, H, LowerFrame>,
+    root: &Node,
+) -> Result<(Layout, Sections), Fault<H::Error>>
 where
     H: LowerHost,
 {
@@ -123,6 +128,7 @@ where
             Step::Statement(step) => lower_stmt::resume(&mut pass, dst, step)?,
             Step::Try(step) => lower_try::resume(&mut pass, dst, step)?,
             Step::Expression(step) => lower_expr::resume(&mut pass, dst, step)?,
+            Step::Reference(step) => lower_ref::resume(&mut pass, dst, step)?,
             Step::Core(task) => match task {
                 Task::Finish => {
                     if root.kind == Kind::Module {
@@ -135,6 +141,10 @@ where
                         pass.push(dst, Task::Statements(next))?;
                     }
                     pass.push(dst, Task::Node(id))?;
+                }
+                Task::FunctionBody(id) => {
+                    let body = pass.take(id)?;
+                    lower_binding::scope(&mut pass, dst, body)?;
                 }
                 Task::Node(id) | Task::Named(id, _) => {
                     let node = pass.take(id)?;
@@ -196,6 +206,12 @@ where
             | Kind::Switch
     ) {
         return lower_stmt::start(pass, dst, node);
+    }
+    if matches!(
+        node.kind,
+        Kind::Assignment | Kind::PrefixUpdate | Kind::PostfixUpdate
+    ) {
+        return lower_ref::start(pass, dst, node);
     }
     lower_expr::start(pass, dst, node)
 }

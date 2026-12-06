@@ -3,7 +3,8 @@
 #![no_std]
 
 use bytecode::{
-    Builder, CodeHost, Constant, ConstantId, Instruction, Layout, Register, Target, Text,
+    Builder, CodeHost, Constant, ConstantId, Function, FunctionId, Instruction, Layout, Register,
+    Sections, Target, Text,
 };
 use policy::{Budget, Fault, Resource};
 use syntax::{Id, Kind, Node};
@@ -24,7 +25,9 @@ pub struct Pass<'a, H: CodeHost, F: Slot<Task>> {
     frames: &'a mut [F],
     depth: usize,
     layout: Layout,
-    units: u32,
+    sections: Sections,
+    completed: u32,
+    function_registers: Option<u32>,
     builder: Option<&'a mut Builder<H::BytecodeBuffer>>,
 }
 
@@ -45,7 +48,9 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             remaining: nodes.len(),
             frames,
             depth: 0,
-            units: 0,
+            sections: Sections::default(),
+            completed: 0,
+            function_registers: None,
             layout: Layout {
                 registers: 1,
                 ..Layout::default()
@@ -54,11 +59,11 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         }
     }
 
-    pub const fn finish(self) -> Result<(Layout, u32), Fault<H::Error>> {
-        if self.remaining != 0 || self.depth != 0 {
+    pub const fn finish(self) -> Result<(Layout, Sections), Fault<H::Error>> {
+        if self.remaining != 0 || self.depth != 0 || self.completed != self.sections.functions {
             return Err(Fault::InvalidState);
         }
-        Ok((self.layout, self.units))
+        Ok((self.layout, self.sections))
     }
 
     pub const fn sizing(&self) -> bool {
@@ -121,6 +126,10 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     where
         F: Slot<T>,
     {
+        let queue = usize::try_from(self.sections.functions).map_err(|_| Fault::Overflow)?;
+        if self.depth.checked_add(queue).ok_or(Fault::Overflow)? >= self.frames.len() {
+            return Err(Fault::InvalidState);
+        }
         let slot = self.frames.get_mut(self.depth).ok_or(Fault::InvalidState)?;
         *slot = F::make(dst, step);
         self.depth = self.depth.checked_add(1).ok_or(Fault::Overflow)?;
@@ -128,12 +137,60 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     }
 
     pub fn pop(&mut self) -> Result<Option<F>, Fault<H::Error>> {
-        let Some(top) = self.depth.checked_sub(1) else {
-            return Ok(None);
+        let index = if let Some(top) = self.depth.checked_sub(1) {
+            self.depth = top;
+            top
+        } else {
+            if self.function_registers.is_some() {
+                return Err(Fault::InvalidState);
+            }
+            if self.completed == self.sections.functions {
+                return Ok(None);
+            }
+            self.function_registers = Some(1);
+            self.deferred_index(self.completed)?
         };
         self.charge(1)?;
-        self.depth = top;
-        Ok(Some(*self.frames.get(top).ok_or(Fault::InvalidState)?))
+        Ok(Some(*self.frames.get(index).ok_or(Fault::InvalidState)?))
+    }
+
+    /// Enqueue function bodies from the opposite end of the stack. Draining
+    /// them in ID order after the current region keeps instruction ranges
+    /// disjoint even for nested functions. Each entry owns a distinct node.
+    pub fn defer<T>(&mut self, dst: Register, step: T) -> Result<FunctionId, Fault<H::Error>>
+    where
+        F: Slot<T>,
+    {
+        let id = self.sections.functions;
+        let index = self.deferred_index(id)?;
+        if index < self.depth {
+            return Err(Fault::InvalidState);
+        }
+        let slot = self.frames.get_mut(index).ok_or(Fault::InvalidState)?;
+        *slot = F::make(dst, step);
+        self.sections.functions = id.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(FunctionId(id))
+    }
+
+    pub fn end_function(&mut self, mut function: Function) -> Result<(), Fault<H::Error>> {
+        if self.depth != 0 {
+            return Err(Fault::InvalidState);
+        }
+        function.registers = self.function_registers.take().ok_or(Fault::InvalidState)?;
+        if let Some(builder) = &mut self.builder {
+            builder.function(function).ok_or(Fault::InvalidState)?;
+        }
+        self.completed = self.completed.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(())
+    }
+
+    fn deferred_index(&self, index: u32) -> Result<usize, Fault<H::Error>> {
+        let id = usize::try_from(index).map_err(|_| Fault::Overflow)?;
+        self.frames
+            .len()
+            .checked_sub(id)
+            .and_then(|n| n.checked_sub(1))
+            .ok_or(Fault::InvalidState)
     }
 
     pub const fn depth(&self) -> usize {
@@ -172,10 +229,11 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     /// An expression may clobber its destination and any higher register.
     pub fn after(&mut self, dst: Register) -> Result<Register, Fault<H::Error>> {
         let reg = dst.0.checked_add(1).ok_or(Fault::Overflow)?;
-        self.layout.registers = self
-            .layout
-            .registers
-            .max(reg.checked_add(1).ok_or(Fault::Overflow)?);
+        let registers = self
+            .function_registers
+            .as_mut()
+            .unwrap_or(&mut self.layout.registers);
+        *registers = (*registers).max(reg.checked_add(1).ok_or(Fault::Overflow)?);
         Ok(Register(reg))
     }
 
@@ -217,10 +275,14 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(constant)
     }
 
-    /// Decode identifier escapes once during compilation.
+    /// Decode identifier or string escapes during compilation.
     pub fn name(&mut self, node: Node) -> Result<ConstantId, Fault<H::Error>> {
         let raw = self.token(node)?;
         self.charge(raw.len())?;
+        if matches!(node.kind, Kind::String | Kind::TemplatePart) {
+            let scanned = literal::scan(raw).map_err(|_| Fault::InvalidState)?;
+            return self.string(scanned.cooked().ok_or(Fault::InvalidState)?);
+        }
         let units = lexer::identifier_chars(raw).flat_map(|ch| {
             let mut pair = [0; 2];
             let len = ch.encode_utf16(&mut pair).len();
@@ -233,15 +295,23 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         &mut self,
         units: impl Iterator<Item = u16>,
     ) -> Result<ConstantId, Fault<H::Error>> {
-        let start = self.units;
+        let start = self.sections.text_units;
         for unit in units {
             self.charge(1)?;
-            self.units = self.units.checked_add(1).ok_or(Fault::Overflow)?;
+            self.sections.text_units = self
+                .sections
+                .text_units
+                .checked_add(1)
+                .ok_or(Fault::Overflow)?;
             if let Some(builder) = &mut self.builder {
                 builder.unit(unit).ok_or(Fault::InvalidState)?;
             }
         }
-        let len = self.units.checked_sub(start).ok_or(Fault::InvalidState)?;
+        let len = self
+            .sections
+            .text_units
+            .checked_sub(start)
+            .ok_or(Fault::InvalidState)?;
         self.constant(Constant::String(Text { start, len }))
     }
 
@@ -256,6 +326,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 pub enum Task {
     Finish,
     Node(Id),
+    FunctionBody(Id),
     Named(Id, ConstantId),
     Abrupt(Exit),
     Statements(Id),

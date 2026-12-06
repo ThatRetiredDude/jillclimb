@@ -619,3 +619,82 @@ fn try_with_two_exits() {
     assert_eq!(program.instruction(*inner), Some(Instruction::EnterScope));
     assert_eq!(finalizers, [Register(2)]);
 }
+
+/// A logical property assignment must retain the converted key and skip
+/// both the right-hand side and store when short-circuiting.
+#[test]
+fn reference_assignment() {
+    let source = "o[k] ??= n++";
+    let mut nodes = Vec::new();
+    let mut add =
+        |kind, token: &str, children: &[usize]| append(&mut nodes, source, kind, token, children);
+    let object = add(Kind::Identifier, "o", &[]);
+    let key = add(Kind::Identifier, "k", &[]);
+    let lhs = add(Kind::Member, "[", &[object, key]);
+    let x = add(Kind::Identifier, "n", &[]);
+    let rhs = add(Kind::PostfixUpdate, "++", &[x]);
+    let assignment = add(Kind::Assignment, "??=", &[lhs, rhs]);
+    let expr = add(Kind::ExpressionStatement, "", &[assignment]);
+    add(Kind::Script, "", &[expr]);
+    let Poll::Ready(Ok(program)) = poll(lower(
+        &Storage::default(),
+        &mut Budget::new(&Policy::default()),
+        source,
+        CompileOptions::default(),
+        &nodes,
+    )) else {
+        panic!("lowering failed")
+    };
+    let code = |at| program.instruction(Target(at)).unwrap();
+    let object = Register(0);
+    let key = Register(1);
+    let value = Register(2);
+    assert_eq!(
+        code(2),
+        Instruction::Branch {
+            when: Condition::Nullish,
+            test: object,
+            target: Target(4)
+        }
+    );
+    assert_eq!(code(3), Instruction::ToPropertyKey { dst: key, src: key });
+    assert_eq!(
+        code(4),
+        Instruction::GetProperty {
+            dst: value,
+            object,
+            key
+        }
+    );
+    assert_eq!(
+        code(5),
+        Instruction::Branch {
+            when: Condition::NotNullish,
+            test: value,
+            target: Target(11)
+        }
+    );
+    assert!(matches!(
+        code(9),
+        Instruction::StoreName {
+            src: Register(3),
+            ..
+        }
+    ));
+    assert_eq!(
+        code(10),
+        Instruction::SetProperty {
+            object,
+            key,
+            value,
+            strict: false
+        }
+    );
+    assert_eq!(
+        code(11),
+        Instruction::Move {
+            dst: object,
+            src: value
+        }
+    );
+}
