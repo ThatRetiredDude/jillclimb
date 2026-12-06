@@ -1,0 +1,514 @@
+//! ECMA-402 `CanonicalizeUnicodeLocaleId` and LDML Annex C.
+
+#![forbid(unsafe_code)]
+#![no_std]
+
+use core::cmp::Ordering;
+use core::fmt;
+
+use language_tag::LanguageTag;
+
+const EMPTY: Subtag = [0; 8];
+const UND: Subtag = *b"und\0\0\0\0\0";
+const HYPHEN: u16 = 0x2d;
+
+// Every alias maps one (language, script, region, variant set) to another.
+// Separate the three classes of single-field lookup from compound matches.
+// Unbounded guest variants are borrowed. Only the finite set mentioned in
+// CLDR rules needs a mutable representation during substitution.
+const SINGLE: &[Rule] = include_bytes!("single.bin")
+    .as_chunks::<8>()
+    .0
+    .as_chunks::<8>()
+    .0;
+const COMPOUND: &[Rule] = include_bytes!("compound.bin")
+    .as_chunks::<8>()
+    .0
+    .as_chunks::<8>()
+    .0;
+const VARIANTS: &[Subtag] = include_bytes!("variants.bin").as_chunks::<8>().0;
+const CHOICES: &[[Subtag; 2]] = include_bytes!("choices.bin")
+    .as_chunks::<8>()
+    .0
+    .as_chunks::<2>()
+    .0;
+const LIKELY: &[[Subtag; 3]] = include_bytes!("likely.bin")
+    .as_chunks::<8>()
+    .0
+    .as_chunks::<3>()
+    .0;
+const VALUES: &[[[u8; 24]; 3]] = include_bytes!("values.bin")
+    .as_chunks::<24>()
+    .0
+    .as_chunks::<3>()
+    .0;
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Error<E> {
+    Overflow,
+    Capacity,
+    Step(E),
+}
+
+impl<E: fmt::Display> fmt::Display for Error<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Overflow => f.write_str("locale identifier representation overflow"),
+            Self::Capacity => f.write_str("locale identifier buffer is too small"),
+            Self::Step(error) => write!(f, "locale processing interrupted: {error}"),
+        }
+    }
+}
+
+impl<E: core::error::Error + 'static> core::error::Error for Error<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Step(error) => Some(error),
+            Self::Capacity | Self::Overflow => None,
+        }
+    }
+}
+
+type Subtag = [u8; 8];
+type Rule = [Subtag; 8];
+
+struct Output<'a, F> {
+    buffer: Option<&'a mut [u16]>,
+    len: usize,
+    step: F,
+}
+
+impl<E, F> Output<'_, F>
+where
+    F: FnMut() -> Result<(), E>,
+{
+    fn tick(&mut self) -> Result<(), Error<E>> {
+        (self.step)().map_err(Error::Step)
+    }
+
+    fn byte(&mut self, byte: u8) -> Result<(), Error<E>> {
+        if let Some(storage) = &mut self.buffer {
+            *storage.get_mut(self.len).ok_or(Error::Capacity)? = u16::from(byte);
+        }
+        self.len = self.len.checked_add(1).ok_or(Error::Overflow)?;
+        Ok(())
+    }
+
+    /// Append a short, zero-padded CLDR value or validated ASCII subtag.
+    fn append(&mut self, bytes: &[u8]) -> Result<(), Error<E>> {
+        self.tick()?;
+        if self.len != 0 {
+            self.byte(b'-')?;
+        }
+        for &byte in bytes {
+            if byte == 0 {
+                break;
+            }
+            self.byte(byte)?;
+        }
+        Ok(())
+    }
+
+    fn plain(&mut self, text: &[u16]) -> Result<(), Error<E>> {
+        for subtag in subtags(text) {
+            self.append(&part(subtag)?)?;
+        }
+        Ok(())
+    }
+
+    fn language(&mut self, tag: LanguageTag<'_>, transformed: bool) -> Result<(), Error<E>> {
+        let language = part(tag.language())?;
+        let mut id = Id {
+            base: [
+                if language == UND { EMPTY } else { language },
+                part(tag.script().unwrap_or_default())?,
+                part(tag.region().unwrap_or_default())?,
+            ],
+            variants: 0,
+        };
+        for raw in subtags(tag.variants()) {
+            self.tick()?;
+            id.variants |= variant_mask(part(raw)?);
+        }
+        self.tick()?;
+        while let Some(rule) = id.matching() {
+            self.tick()?;
+            id.replace(rule);
+        }
+        let [language, mut script, mut region] = id.base;
+        self.append(if language == EMPTY { &UND } else { &language })?;
+        if script != EMPTY {
+            if !transformed {
+                let [first, ..] = &mut script;
+                first.make_ascii_uppercase();
+            }
+            self.append(&script)?;
+        }
+        if region != EMPTY {
+            if !transformed {
+                region.make_ascii_uppercase();
+            }
+            self.append(&region)?;
+        }
+        self.sorted_parts(tag.variants(), Some(id.variants))
+    }
+
+    /// Repeated minimum selection preserves a sorted set of arbitrarily
+    /// many variants or attributes without a guest-sized temporary buffer.
+    fn sorted_parts(&mut self, text: &[u16], variants: Option<u64>) -> Result<(), Error<E>> {
+        let mut previous = EMPTY;
+        loop {
+            let mut next = None;
+            let mut consider = |candidate: Subtag| {
+                if candidate > previous && next.is_none_or(|min| candidate < min) {
+                    next = Some(candidate);
+                }
+            };
+            for raw in subtags(text) {
+                self.tick()?;
+                let candidate = part(raw)?;
+                if variants.is_none() || variant_mask(candidate) == 0 {
+                    consider(candidate);
+                }
+            }
+            if let Some(mut mask) = variants {
+                while mask != 0 {
+                    self.tick()?;
+                    let index =
+                        usize::try_from(mask.trailing_zeros()).map_err(|_| Error::Overflow)?;
+                    consider(*VARIANTS.get(index).ok_or(Error::Overflow)?);
+                    mask &= mask.checked_sub(1).ok_or(Error::Overflow)?;
+                }
+            }
+            let Some(word) = next else {
+                return Ok(());
+            };
+            self.append(&word)?;
+            previous = word;
+        }
+    }
+
+    /// Split before the next key or singleton. All subtags were already
+    /// validated and are at most eight units long.
+    fn prefix<'a>(
+        &mut self,
+        text: &'a [u16],
+        boundary: impl Fn(&[u16]) -> bool,
+    ) -> Result<(&'a [u16], &'a [u16]), Error<E>> {
+        let mut rest = text;
+        while let Some((word, tail)) = split(rest) {
+            self.tick()?;
+            if boundary(word) {
+                break;
+            }
+            rest = tail;
+        }
+        let end = text.len().checked_sub(rest.len()).ok_or(Error::Overflow)?;
+        let prefix = text.get(..end).ok_or(Error::Overflow)?;
+        Ok((prefix.strip_suffix(&[HYPHEN]).unwrap_or(prefix), rest))
+    }
+
+    fn next<'a>(
+        &mut self,
+        text: &'a [u16],
+        list: List,
+        previous: Option<Group<'a>>,
+    ) -> Result<Option<Group<'a>>, Error<E>> {
+        let mut result: Option<Group<'_>> = None;
+        let mut rest = text;
+        while let Some((raw, tail)) = split(rest) {
+            self.tick()?;
+            let key = part(raw)?;
+            let private = list == List::Extensions && matches!(key, [b'x', ..]);
+            let (body, next) = if private {
+                // Private-use subtags may themselves look like extension keys.
+                (tail, &[][..])
+            } else {
+                self.prefix(tail, |s| s.len() == raw.len())?
+            };
+            let group = Group {
+                key,
+                body,
+                private,
+                position: text.len().saturating_sub(rest.len()),
+            };
+            if self.before(list, previous, Some(group))?
+                && self.before(list, Some(group), result)?
+            {
+                result = Some(group);
+            }
+            rest = next;
+        }
+        Ok(result)
+    }
+
+    fn before(
+        &mut self,
+        list: List,
+        left: Option<Group<'_>>,
+        right: Option<Group<'_>>,
+    ) -> Result<bool, Error<E>> {
+        let (Some(left), Some(right)) = (left, right) else {
+            return Ok(true);
+        };
+        let order = (left.private, left.key).cmp(&(right.private, right.key));
+        if list != List::Transformed || order != Ordering::Equal {
+            return Ok(order == Ordering::Less);
+        }
+        // Equal tkeys retain all their values in canonical order. Including
+        // position preserves even identical copies; ukeys retain only the first.
+        let mut a = left.canonical_units();
+        let mut b = right.canonical_units();
+        loop {
+            self.tick()?;
+            let first = a.next();
+            let second = b.next();
+            if first != second {
+                return Ok(first < second);
+            }
+            if first.is_none() {
+                return Ok(left.position < right.position);
+            }
+        }
+    }
+
+    fn extensions(&mut self, text: &[u16]) -> Result<(), Error<E>> {
+        let mut previous = None;
+        while let Some(group) = self.next(text, List::Extensions, previous)? {
+            previous = Some(group);
+            let key = group.key;
+            self.append(&key)?;
+            match key {
+                [b'u', ..] => {
+                    let (attributes, fields) = self.prefix(group.body, |s| s.len() == 2)?;
+                    self.sorted_parts(attributes, None)?;
+                    self.fields(fields, List::Unicode)?;
+                }
+                [b't', ..] => {
+                    let (language, fields) =
+                        self.prefix(group.body, |s| matches!(s, [_, 0x30..=0x39]))?;
+                    if !language.is_empty() {
+                        let tag = LanguageTag::parse(language, &mut self.step)
+                            .map_err(Error::Step)?
+                            .ok_or(Error::Overflow)?;
+                        self.language(tag, true)?;
+                    }
+                    self.fields(fields, List::Transformed)?;
+                }
+                _ => self.plain(group.body)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn fields(&mut self, text: &[u16], list: List) -> Result<(), Error<E>> {
+        // For duplicate ukeys, retain the first field. Duplicate tkeys
+        // remain separate fields; tvalues cannot be empty.
+        let mut previous = None;
+        while let Some(group) = self.next(text, list, previous)? {
+            previous = Some(group);
+            let key = group.key;
+            self.append(&key)?;
+            if let Some(alias) = value_alias(key, group.body) {
+                if list != List::Unicode || alias != b"true" {
+                    self.append(alias)?;
+                }
+            } else if list != List::Unicode || !is_true(group.body) {
+                self.plain(group.body)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum List {
+    Extensions,
+    Unicode,
+    Transformed,
+}
+
+#[derive(Clone, Copy)]
+struct Group<'a> {
+    key: Subtag,
+    private: bool,
+    position: usize,
+    body: &'a [u16],
+}
+
+impl Group<'_> {
+    fn canonical_units(&self) -> impl Iterator<Item = u16> {
+        let alias = value_alias(self.key, self.body);
+        let original = if alias.is_some() { &[] } else { self.body };
+        // Validated input contains only letters, digits and hyphens.
+        original
+            .iter()
+            .map(|&unit| unit | 0x20)
+            .chain(alias.unwrap_or_default().iter().copied().map(u16::from))
+    }
+}
+
+struct Id {
+    base: [Subtag; 3],
+    variants: u64,
+}
+
+impl Id {
+    fn matching(&self) -> Option<&'static Rule> {
+        let mut fallback = None;
+        for rule in COMPOUND {
+            let &[lang, script, region, variants, ..] = rule;
+            let base = [lang, script, region];
+            let mask = u64::from_le_bytes(variants);
+            if self.variants & mask != mask
+                || base
+                    .into_iter()
+                    .zip(self.base)
+                    .any(|(old, current)| old != EMPTY && old != current)
+            {
+                continue;
+            }
+            if base == [EMPTY; 3] && mask.is_power_of_two() {
+                // A lone variant sorts after every other single-field rule.
+                fallback = Some(rule);
+                break;
+            }
+            return Some(rule);
+        }
+        let [lang, script, region] = self.base;
+        for key in [
+            [lang, EMPTY, EMPTY],
+            [EMPTY, script, EMPTY],
+            [EMPTY, EMPTY, region],
+        ] {
+            if key == [EMPTY; 3] {
+                continue;
+            }
+            if let Ok(index) = SINGLE
+                .binary_search_by_key(&key, |&[language, script, region, ..]| {
+                    [language, script, region]
+                })
+            {
+                return SINGLE.get(index);
+            }
+        }
+        fallback
+    }
+
+    fn replace(&mut self, rule: &Rule) {
+        let &[
+            lang,
+            script,
+            region,
+            variants,
+            new_lang,
+            new_script,
+            mut new_region,
+            new_variants,
+        ] = rule;
+        if region != EMPTY
+            && new_region != EMPTY
+            && let Some(likely) = self.likely_region()
+            && CHOICES.binary_search(&[region, likely]).is_ok()
+        {
+            new_region = likely;
+        }
+        for ((current, old), new) in self
+            .base
+            .iter_mut()
+            .zip([lang, script, region])
+            .zip([new_lang, new_script, new_region])
+        {
+            if old != EMPTY || *current == EMPTY {
+                *current = new;
+            }
+        }
+        self.variants &= !u64::from_le_bytes(variants);
+        self.variants |= u64::from_le_bytes(new_variants);
+    }
+
+    fn likely_region(&self) -> Option<Subtag> {
+        let [language, script, _] = self.base;
+        for key in [[language, script], [language, EMPTY]] {
+            if let Ok(index) =
+                LIKELY.binary_search_by_key(&key, |&[lang, script, _]| [lang, script])
+            {
+                let &[_, _, region] = LIKELY.get(index)?;
+                return Some(region);
+            }
+        }
+        None
+    }
+}
+
+/// Canonicalize a validated tag. Without an output buffer, return the exact
+/// UTF-16 length. Discard the unpublished buffer on error. All input scans
+/// and repeated ordering passes debit work and check cancellation via `step`.
+pub fn canonicalize<E>(
+    tag: LanguageTag<'_>,
+    output: Option<&mut [u16]>,
+    step: impl FnMut() -> Result<(), E>,
+) -> Result<usize, Error<E>> {
+    let mut writer = Output {
+        buffer: output,
+        len: 0,
+        step,
+    };
+    writer.tick()?;
+    writer.language(tag, false)?;
+    writer.extensions(tag.extensions())?;
+    Ok(writer.len)
+}
+
+fn subtags(text: &[u16]) -> impl Iterator<Item = &[u16]> {
+    text.split(|&unit| unit == HYPHEN)
+        .filter(|word| !word.is_empty())
+}
+
+fn split(text: &[u16]) -> Option<(&[u16], &[u16])> {
+    let first = subtags(text).next()?;
+    let rest = text.get(first.len()..)?;
+    Some((first, rest.strip_prefix(&[HYPHEN]).unwrap_or(rest)))
+}
+
+fn part<E>(text: &[u16]) -> Result<Subtag, Error<E>> {
+    let mut part = EMPTY;
+    let prefix = part.get_mut(..text.len()).ok_or(Error::Overflow)?;
+    for (dst, &unit) in prefix.iter_mut().zip(text) {
+        *dst = u8::try_from(unit)
+            .map_err(|_| Error::Overflow)?
+            .to_ascii_lowercase();
+    }
+    Ok(part)
+}
+
+fn variant_mask(part: Subtag) -> u64 {
+    let Ok(index) = VARIANTS.binary_search(&part) else {
+        return 0;
+    };
+    // The generator checks that every listed variant fits in the mask.
+    1_u64.unbounded_shl(u32::try_from(index).unwrap_or(u32::MAX))
+}
+
+fn value_alias(key: Subtag, body: &[u16]) -> Option<&'static [u8]> {
+    let mut lookup = [0; 24];
+    let prefix = lookup.get_mut(..body.len())?;
+    for (byte, &unit) in prefix.iter_mut().zip(body) {
+        *byte = u8::try_from(unit).ok()?.to_ascii_lowercase();
+    }
+    let mut field = [0; 24];
+    field.get_mut(..key.len())?.copy_from_slice(&key);
+    let index = VALUES
+        .binary_search_by_key(&[field, lookup], |&[name, old, _]| [name, old])
+        .ok()?;
+    let [_, _, alias] = VALUES.get(index)?;
+    alias.split(|&byte| byte == 0).next()
+}
+
+fn is_true(text: &[u16]) -> bool {
+    text.len() == 4
+        && text
+            .iter()
+            .zip(b"true")
+            .all(|(&unit, &expected)| unit | 0x20 == u16::from(expected))
+}
