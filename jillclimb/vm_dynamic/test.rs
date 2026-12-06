@@ -9,6 +9,7 @@ use jillclimb::{
     Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, Fault, Host, Limit,
     Policy, Program, Realm, Resource, Value, compile,
 };
+use snapshot_examples::{Encoding, Output};
 
 struct Denied;
 
@@ -489,5 +490,60 @@ fn dynamic_async_jobs() {
         assert!(run(realm.run_next_job()).unwrap());
         assert_eq!(eval(&realm, "result"), Value::Number(42.0));
         assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
+
+/// An eval-created closure keeps its private brand across restore. New
+/// eval calls must obey the receiving host's capability and remaining budget.
+#[test]
+fn restored_eval_closure() {
+    let setup = code(
+        "let make = () => class {
+             #n = 1;
+             static read = eval('o => #n in o && ++o.#n');
+             capture() { return eval('o => #n in o && ++o.#n') }
+         };
+         let C=make(), D=make(), a=new C, b=new D, read=C.read, alias=read;",
+    );
+    let invoke = code("read===alias && !read(b) && alias(a)===2");
+    let fresh = code("try { a.capture()(a) } catch(e) { -1 }");
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        for mut policy in [Policy::default(), Policy::permissive()] {
+            let original = Realm::new(&Local, &policy);
+            run(original.execute(&setup)).unwrap();
+            let mut out = Output::new(encoding);
+            let checkpoint = original.snapshot(&mut out).unwrap();
+            let denied = run(Realm::restore(
+                &Denied,
+                &policy,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            let work = checkpoint.budget().used(Resource::ParseWork);
+            policy.set(Resource::ParseWork, Limit::Finite(work));
+            let restricted = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            for realm in [&original, &restricted] {
+                assert_eq!(run(realm.execute(&invoke)).unwrap(), Value::Boolean(true));
+            }
+            assert_eq!(run(denied.execute(&invoke)).unwrap(), Value::Boolean(true));
+            assert_eq!(run(original.execute(&fresh)).unwrap(), Value::Number(3.0));
+            assert!(matches!(
+                run(denied.execute(&fresh)),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::StringCompilation
+                )))
+            ));
+            assert!(matches!(
+                run(restricted.execute(&fresh)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::ParseWork)))
+            ));
+        }
     }
 }
