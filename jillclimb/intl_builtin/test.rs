@@ -61,6 +61,7 @@ impl Fixture {
         let roots = [
             Intrinsic::ObjectPrototype,
             Intrinsic::ArrayPrototype,
+            Intrinsic::BooleanPrototype,
             Intrinsic::Segmenter,
             Intrinsic::SegmenterPrototype,
             Intrinsic::SegmentsPrototype,
@@ -438,6 +439,8 @@ fn bounded_stack() {
             let mut js = Fixture::new(&Policy::permissive());
             let en = js.text("en");
             let locales = js.object(&[("length", Value::Number(8.0)), ("7", en)]);
+            let matched = js.invoke(IntlMethod::SupportedLocalesOf, Value::Undefined, &[locales]);
+            assert_eq!(js.get(matched, "0"), en);
             let word = js.text("word");
             let opts = js.object(&[("granularity", word)]);
             let instance = result(js.construct(&[locales, opts]));
@@ -486,4 +489,191 @@ fn inherited_options_without_allocation() {
         locale_list::matcher(&js.host, &mut js.budget, &js.heap, id(options)),
         Err(Fault::Cancelled)
     ));
+}
+
+/// CLDR alias expansion and extension ordering precede duplicate removal.
+/// Filtering preserves full canonical requests and inherited indices.
+#[test]
+fn locale_lists() {
+    let mut js = Fixture::new(&Policy::default());
+    let old = js.text("iW");
+    let hebrew = js.text("he");
+    let legacy = js.text("ENG-LATN-us-U-NU-LATN-ca-gregory");
+    let first = js.text("en-Latn-US-u-ca-gregory-nu-latn");
+    let other = js.text("enoch");
+    let en = js.text("en");
+    let list = js.object(&[
+        ("length", Value::Number(8.0)),
+        ("1", old),
+        ("2", hebrew),
+        ("4", first),
+        ("5", other),
+        ("7", en),
+    ]);
+    let proto = js.object(&[("3", legacy)]);
+    assert!(
+        js.heap
+            .set_prototype(&js.host, &mut js.budget, id(list), Some(id(proto)))
+            .unwrap()
+    );
+    let canonical = js.invoke(
+        IntlMethod::GetCanonicalLocales,
+        Value::Null,
+        &[list, Value::Null],
+    );
+    assert_eq!(js.get(canonical, "length"), Value::Number(4.0));
+    assert_eq!(js.get(canonical, "0"), hebrew);
+    assert_eq!(js.get(canonical, "1"), first);
+    assert_eq!(js.get(canonical, "2"), other);
+    assert_eq!(js.get(canonical, "3"), en);
+    assert_eq!(
+        js.heap.prototype(id(canonical)).unwrap(),
+        Some(js.heap.intrinsic(Intrinsic::ArrayPrototype).unwrap())
+    );
+    let key = js
+        .heap
+        .find_index(&js.host, &mut js.budget, 1)
+        .unwrap()
+        .unwrap();
+    let descriptor = js
+        .heap
+        .own(
+            &js.host,
+            &mut js.budget,
+            id(canonical),
+            PropertyKey::String(key),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(descriptor.configurable && descriptor.enumerable);
+    assert!(
+        matches!(descriptor.kind, property::Kind::Data { value, writable: true } if value == first)
+    );
+    for matcher in ["lookup", "best fit"] {
+        let matcher = js.text(matcher);
+        let options = js.object(&[("localeMatcher", matcher)]);
+        let supported = js.invoke(
+            IntlMethod::SupportedLocalesOf,
+            Value::Null,
+            &[list, options],
+        );
+        assert_eq!(js.get(supported, "length"), Value::Number(2.0));
+        assert_eq!(js.get(supported, "0"), first);
+        assert_eq!(js.get(supported, "1"), en);
+    }
+    let original = ready(locale_list::first(
+        &js.host,
+        &mut js.budget,
+        &mut js.heap,
+        list,
+    ))
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let matched = ready(locale_list::first_english(
+        &js.host,
+        &mut js.budget,
+        &mut js.heap,
+        list,
+    ))
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(Value::String(original), hebrew);
+    assert_eq!(Value::String(matched), first);
+}
+
+/// Locale errors win over invalid matcher options. An absent request
+/// still requires option validation, and primitive options are boxed.
+#[test]
+fn locale_filter_order() {
+    let mut js = Fixture::new(&Policy::default());
+    let method = IntlMethod::SupportedLocalesOf;
+    let bad = js.text("x-a");
+    let en = js.text("en");
+    let invalid = js.object(&[("length", Value::Number(2.0)), ("0", en), ("1", bad)]);
+    assert_eq!(
+        js.method(method, Value::Null, &[invalid, Value::Null])
+            .unwrap(),
+        RANGE_ERROR
+    );
+    assert_eq!(
+        ready(locale_list::first_english(
+            &js.host,
+            &mut js.budget,
+            &mut js.heap,
+            invalid
+        ))
+        .unwrap(),
+        Err(ErrorKind::Range)
+    );
+    assert_eq!(
+        js.method(method, Value::Null, &[Value::Undefined, Value::Null])
+            .unwrap(),
+        TYPE_ERROR
+    );
+    let options = js.object(&[("localeMatcher", Value::Null)]);
+    assert_eq!(
+        js.method(method, Value::Null, &[Value::Undefined, options])
+            .unwrap(),
+        RANGE_ERROR
+    );
+    let first = js.invoke(
+        method,
+        Value::Null,
+        &[Value::Undefined, Value::Boolean(true)],
+    );
+    let second = js.invoke(method, Value::Null, &[]);
+    assert_ne!(first, second);
+    assert_eq!(js.get(first, "length"), Value::Number(0.0));
+    let unsupported = js.text("SH");
+    let empty = js.invoke(method, Value::Null, &[unsupported]);
+    assert_eq!(js.get(empty, "length"), Value::Number(0.0));
+    assert!(
+        js.heap
+            .find(&js.host, &mut js.budget, &b"sr-Latn".map(u16::from))
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Refusal unwinds reservations before publishing any locale result.
+/// Terminal exhaustion during publication discards the array and its tags.
+#[test]
+fn failed_locale_publication() {
+    let method = IntlMethod::GetCanonicalLocales;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut js = Fixture::new(&policy);
+        let input = js.text("SH-X-abcdef01-abcdef02-abcdef03-abcdef04");
+        let memory = js.budget.used(Resource::MemoryBytes);
+        js.host.refuse.set(true);
+        assert!(matches!(
+            js.method(method, Value::Null, &[input]),
+            Err(Fault::Host(_))
+        ));
+        assert_eq!(memory, js.budget.used(Resource::MemoryBytes));
+        js.host.refuse.set(false);
+        let array = js.invoke(method, Value::Null, &[input]);
+        assert_eq!(
+            js.get(array, "0"),
+            js.text("sr-Latn-x-abcdef01-abcdef02-abcdef03-abcdef04")
+        );
+    }
+    let mut policy = Policy::permissive();
+    let mut js = Fixture::new(&policy);
+    let original = js.text("sh");
+    let object = js.invoke(method, Value::Null, &[original]);
+    let boundary = js.budget.used(Resource::Fuel);
+    let Value::String(tag) = js.get(object, "0") else {
+        panic!("tag")
+    };
+    policy.set(Resource::Fuel, policy::Limit::Finite(boundary - 1));
+    let mut js = Fixture::new(&policy);
+    let original = js.text("sh");
+    assert!(matches!(
+        js.method(method, Value::Null, &[original]),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+    assert!(matches!(js.heap.kind(id(object)), Err(Fault::InvalidState)));
+    assert!(matches!(js.heap.string(tag), Err(Fault::InvalidState)));
 }

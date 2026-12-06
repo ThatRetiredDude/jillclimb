@@ -8,6 +8,7 @@ use coerce::{Text, to_number};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{IntlMethod, Intrinsic};
 use length::Length;
+use locale_list::Locales;
 use normalize::{Error, Form};
 use policy::{Budget, Fault, Resource};
 use property::Descriptor;
@@ -47,7 +48,7 @@ where
         // One available locale and no relevant extension keys. Validate
         // every requested tag even though resolution always selects en.
         if let Err(error) =
-            locale_list::first(self.host, self.budget, self.heap, call.arg(0)).await?
+            locale_list::validate(self.host, self.budget, self.heap, call.arg(0)).await?
         {
             return Ok(Action::Complete(BuiltinStep::Error(error)));
         }
@@ -164,7 +165,9 @@ where
                     }
                 }
             }
-            IntlMethod::Segmenter | IntlMethod::SupportedLocalesOf => {
+            IntlMethod::Segmenter
+            | IntlMethod::SupportedLocalesOf
+            | IntlMethod::GetCanonicalLocales => {
                 return Err(Fault::InvalidState);
             }
         };
@@ -501,11 +504,18 @@ where
     H: HeapHost,
 {
     budget.check(host)?;
-    let mut context = Context { host, budget, heap };
-    // TODO(anp) filter and return canonical locales once alias resolution lands.
-    if method == IntlMethod::SupportedLocalesOf {
-        return Err(Fault::Unsupported);
+    if matches!(
+        method,
+        IntlMethod::SupportedLocalesOf | IntlMethod::GetCanonicalLocales
+    ) {
+        let kind = if method == IntlMethod::SupportedLocalesOf {
+            Locales::Supported(call.arg(1))
+        } else {
+            Locales::Canonical
+        };
+        return locale_list::array(host, budget, heap, call.arg(0), kind).await;
     }
+    let mut context = Context { host, budget, heap };
     let action = if method == IntlMethod::Segmenter {
         context.construct(call).await?
     } else {
