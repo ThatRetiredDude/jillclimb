@@ -6,6 +6,7 @@ use std::error::Error;
 use std::fmt;
 use std::future::{Future, ready};
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{Budget, Capability, CompileError, Fault, Host, Limit, Policy, Resource};
@@ -151,5 +152,43 @@ fn embedding_error_sources() {
         let cause = wrapped.source().unwrap();
         assert!(cause.is::<Fault<fmt::Error>>());
         assert!(cause.source().is_none());
+    }
+}
+
+/// A host that replaces a borrowed meter can make a new allocation fit the
+/// meter but overflow the old reservation. Reject the transfer, drop the
+/// buffer and preserve the first failure through both guards' cleanup.
+#[test]
+fn failed_transfer_drops_temporary_storage() {
+    let bytes = Resource::MemoryBytes;
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(bytes, Limit::Unlimited);
+        let mut meter = Budget::new(&policy);
+        // This creates only a logical reservation. The host allocates one slot.
+        let mut guard = meter.reserve(&Services, bytes, usize::MAX).unwrap();
+        *guard = Budget::new(&policy);
+        let slot = Arc::new(42_u8);
+        let request = || ready(Ok([Arc::clone(&slot)]));
+        assert_eq!(
+            finish(guard.extend_storage(&Services, 1, request)),
+            Err(Fault::Overflow)
+        );
+        assert_eq!(Arc::strong_count(&slot), 1);
+        assert_eq!(guard.used(bytes), 0);
+        assert_eq!(guard.used(Resource::HostOperations), 0);
+        drop(guard);
+        assert_eq!(meter.check(&Services), Err(Fault::Overflow));
+
+        policy.set(bytes, Limit::Finite(size_of_val(&slot)));
+        let mut fresh = Budget::new(&policy);
+        let mut guard = fresh.reserve(&Services, bytes, 0).unwrap();
+        let buffer = finish(guard.extend_storage(&Services, 1, request)).unwrap();
+        assert!(Arc::ptr_eq(&buffer[0], &slot));
+        assert_eq!(guard.used(bytes), size_of_val(&slot));
+        drop(buffer);
+        drop(guard);
+        assert_eq!(Arc::strong_count(&slot), 1);
+        assert_eq!(fresh.used(bytes), 0);
+        fresh.check(&Services).unwrap();
     }
 }
