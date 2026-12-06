@@ -7,8 +7,9 @@ use core::ops::Range;
 use module_rows::verify as verify_module;
 use policy::{Budget, Fault, Host, Resource};
 use records::{
-    CONSTANT_BYTES, Constant, ConstantId, Cursor, Declaration, Encoding, FUNCTION_BYTES, Function,
-    FunctionId, FunctionKind, INSTRUCTION_BYTES, Instruction, MethodKind, Register, Target,
+    CONSTANT_BYTES, CallKind, Constant, ConstantId, Cursor, Declaration, Encoding, FUNCTION_BYTES,
+    Function, FunctionId, FunctionKind, INSTRUCTION_BYTES, Instruction, MethodKind, Register,
+    Target,
 };
 use sections::{CompileOptions, Goal, Image, Layout};
 
@@ -212,15 +213,38 @@ impl Verifier<'_> {
             Instruction::LoadConstant { dst, constant } => {
                 register(dst) && constant.0 < self.layout.constants
             }
+            Instruction::StartList { list } => frame.cursor(list),
+            Instruction::AppendList { list, value } => register(value) && frame.cursor(list),
+            Instruction::CallList {
+                dst,
+                callee,
+                list,
+                kind,
+            } => {
+                let last = match kind {
+                    CallKind::Construct => Some(callee.0),
+                    CallKind::Eval if self.strict => None,
+                    CallKind::Call | CallKind::Eval | CallKind::StrictEval => {
+                        callee.0.checked_add(1)
+                    }
+                    _ => return false,
+                };
+                register(dst)
+                    && last.is_some_and(|end| register(Register(end)))
+                    && frame.cursor(list)
+            }
             Instruction::ForInStart { dst, object } => register(object) && frame.cursor(dst),
             Instruction::ForInNext { dst, enumerator } => register(dst) && frame.cursor(enumerator),
-            Instruction::ResolveName { dst, name } => self.name(name) && frame.cursor(dst),
-            Instruction::GetResolved { dst, reference } => register(dst) && frame.cursor(reference),
+            Instruction::ResolveName { dst, name } => self.name(name) && frame.reference(dst),
+            Instruction::WithBase { dst, reference }
+            | Instruction::GetResolved { dst, reference } => {
+                register(dst) && frame.reference(reference)
+            }
             Instruction::PutResolved {
                 reference,
                 value,
                 strict,
-            } => (!self.strict || strict) && register(value) && frame.cursor(reference),
+            } => (!self.strict || strict) && register(value) && frame.reference(reference),
             Instruction::EnterWith { object } => !self.strict && register(object),
             Instruction::AddField {
                 class,
@@ -296,7 +320,9 @@ impl Verifier<'_> {
             Instruction::DisposeKey { dst, asynchronous } => {
                 register(dst) && (!asynchronous || self.asynchronous())
             }
-            Instruction::AsyncIteratorKey { dst } => register(dst) && self.asynchronous(),
+            Instruction::DisposeResult { dst, .. } | Instruction::AsyncIteratorKey { dst } => {
+                register(dst) && self.asynchronous()
+            }
             Instruction::AsyncFromSync {
                 dst,
                 iterator,
@@ -462,6 +488,17 @@ impl RegisterUse {
         let Some(slot) = id.register(self.count) else {
             return false;
         };
+        self.private(slot)
+    }
+
+    fn reference(&mut self, id: Cursor) -> bool {
+        let Some([_, base]) = id.pair(self.count) else {
+            return false;
+        };
+        self.private(base)
+    }
+
+    fn private(&mut self, slot: Register) -> bool {
         self.private_start = self.private_start.min(slot.0);
         self.ordinary_end <= self.private_start
     }

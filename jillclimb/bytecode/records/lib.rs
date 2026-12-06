@@ -230,6 +230,12 @@ records! {
     59 => AddField { class: Register, key: Register, function: FunctionId },
     60 => RunField { index: u32 },
     61 => EnterWith { object: Register },
+    62 => WithBase { dst: Register, reference: Cursor },
+    // Stored privately while argument expressions run, including spread.
+    63 => StartList { list: Cursor },
+    64 => AppendList { list: Cursor, value: Register },
+    65 => CallList { dst: Register, callee: Register, list: Cursor; kind: CallKind },
+    66 => DisposeResult { dst: Register; rejected: bool },
 }
 
 trait Selector: Sized {
@@ -266,13 +272,14 @@ operators!(BinaryOp {
     BitAnd = 13, BitOr = 14, BitXor = 15, LeftShift = 16, RightShift = 17,
     UnsignedRightShift = 18, Exponentiate = 19, In = 20, InstanceOf = 21,
 });
+operators!(CallKind { Call = 0, Eval = 1, StrictEval = 2, Construct = 3 });
 operators!(Condition { Truthy = 0, Falsy = 1, Nullish = 2, NotNullish = 3 });
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Register(pub u32);
 
 /// Private state, numbered backwards from the end of this frame. The VM
-/// checks the handle kind when consuming an enumerator or binding reference.
+/// checks the kind of an enumerator, argument list or binding reference.
 /// No ordinary register operand or argument window can address its slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Cursor(pub u32);
@@ -287,6 +294,17 @@ impl Cursor {
             Some(slot) => Some(Register(slot)),
             None => None,
         }
+    }
+    /// The name and original base of a resolved reference occupy adjacent
+    /// private slots, in descending order. Neither can hold a public value.
+    pub const fn pair(self, registers: u32) -> Option<[Register; 2]> {
+        let Some(name) = self.register(registers) else {
+            return None;
+        };
+        let Some(base) = name.0.checked_sub(1) else {
+            return None;
+        };
+        Some([name, Register(base)])
     }
 }
 

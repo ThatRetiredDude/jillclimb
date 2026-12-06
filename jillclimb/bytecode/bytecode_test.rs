@@ -1447,7 +1447,11 @@ fn saved_names() {
         strict: true,
         ..CompileOptions::default()
     };
-    let code = [resolve(ConstantId(0)), get, put(true), ret];
+    let base = Instruction::WithBase { dst, reference };
+    let code = [resolve(ConstantId(0)), get, base, put(true), ret];
+    assert_eq!(Cursor(1).pair(4), Some([Register(2), Register(1)]));
+    assert_eq!(Cursor(0).pair(1), None);
+    assert_eq!(Cursor(u32::MAX).pair(u32::MAX), None);
     let program = verify_regions(strict, &code, &[]).unwrap();
     for (index, op) in (0..).zip(code) {
         assert_eq!(program.instruction(Target(index)), Some(op));
@@ -1455,6 +1459,20 @@ fn saved_names() {
     for invalid in [
         resolve(ConstantId(1)),
         put(false),
+        Instruction::WithBase {
+            dst: Register(2),
+            reference,
+        },
+        Instruction::GetResolved {
+            dst: Register(2),
+            reference,
+        },
+        Instruction::PutResolved {
+            reference,
+            value: Register(2),
+            strict: true,
+        },
+        Instruction::Return { src: Register(2) },
         Instruction::GetResolved {
             dst: Register(3),
             reference,
@@ -1613,4 +1631,65 @@ fn with_environments() {
         assert!(verify_regions(options, &code, &[]).is_err());
         assert!(verify_regions(options, &[ret], &code).is_err());
     }
+}
+
+/// A private argument list cannot overlap a callee, receiver, result
+/// or appended value. Strict eval requires a strict call-site selector.
+#[test]
+fn argument_lists() {
+    use bytecode::CallKind;
+    let src = Register(0);
+    let ret = Instruction::Return { src };
+    let list = Cursor(0);
+    let start = Instruction::StartList { list };
+    let append = Instruction::AppendList { list, value: src };
+    let call = |kind, callee| Instruction::CallList {
+        dst: src,
+        callee: Register(callee),
+        list,
+        kind,
+    };
+    let strict = CompileOptions {
+        strict: true,
+        ..CompileOptions::default()
+    };
+    for (kind, callee, valid) in [
+        (CallKind::Construct, 2, true),
+        (CallKind::Call, 1, true),
+        (CallKind::Call, 2, false),
+        (CallKind::Call, u32::MAX, false),
+        (CallKind::Construct, 3, false),
+        (CallKind::StrictEval, 1, true),
+        (CallKind::Eval, 1, false),
+    ] {
+        let ops = [start, append, call(kind, callee), ret];
+        let program = verify_regions(strict, &ops, &[]);
+        assert_eq!(program.is_ok(), valid);
+        if let Ok(program) = program {
+            for (pc, op) in (0..).zip(ops) {
+                assert_eq!(program.instruction(Target(pc)), Some(op));
+            }
+        }
+    }
+    verify_regions(
+        CompileOptions::default(),
+        &[start, call(CallKind::Eval, 0), ret],
+        &[],
+    )
+    .unwrap();
+    let bad = Instruction::AppendList {
+        list,
+        value: Register(3),
+    };
+    assert!(verify_regions(strict, &[start, bad, ret], &[]).is_err());
+    let result = Instruction::DisposeResult {
+        dst: src,
+        rejected: true,
+    };
+    assert!(verify_regions(strict, &[result, ret], &[]).is_err());
+    let module = CompileOptions {
+        goal: Goal::Module,
+        ..strict
+    };
+    verify_regions(module, &[result, ret], &[]).unwrap();
 }
