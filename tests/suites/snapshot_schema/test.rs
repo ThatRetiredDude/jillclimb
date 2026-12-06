@@ -35,7 +35,9 @@ fn writer_history() {
         let mut version = origin.version();
         for &(_, number) in &first[start..] {
             assert_eq!(version.number(), number);
-            version = version.next().unwrap();
+            let next = version.next().unwrap();
+            assert!(next > version);
+            version = next;
         }
         assert_eq!(version, SnapshotOrigin::CURRENT.version());
         assert_eq!(version.number(), 12);

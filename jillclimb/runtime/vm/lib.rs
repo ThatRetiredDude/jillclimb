@@ -30,7 +30,8 @@ use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
 use jillclimb_realm_lease::{Changes, ReadLease, WriteLease};
 use jillclimb_regexp_host::PatternHost;
 use jillclimb_snapshot::{
-    Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
+    Checkpoint, Decoder, Encoder, MigrationError, Reader, Section, SnapshotError, SnapshotOrigin,
+    SnapshotRecordError, SnapshotVersion, Writer,
 };
 use jillclimb_suspension::{SuspensionHost, Suspensions};
 use jillclimb_value::{BigIntId, ObjectId, RealmId, StringId, Value};
@@ -41,7 +42,7 @@ use jillclimb_vm_step::Action;
 
 pub use jillclimb_realm_lease::Lock;
 
-const SNAPSHOT_VERSION: u32 = 12;
+const SNAPSHOT_VERSION: u32 = SnapshotOrigin::CURRENT.version().number();
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
@@ -917,11 +918,26 @@ impl<H: Runtime> State<H> {
         H: PatternHost,
         R: Reader,
     {
-        let (mut input, budget) = Decoder::new(host, reader, checkpoint, policy, SNAPSHOT_VERSION)?;
+        let (mut input, budget) = Decoder::realm(host, reader, checkpoint, policy)?;
         self.budget = budget;
-        // This flag requests host permission before the first allocation.
-        // Reconcile it with the decoded tables before publishing anything.
-        let secondary = input.flag()?;
+        let from = input.origin().version();
+        if from < SnapshotVersion::V2 && input.expected(Resource::Modules) != 0 {
+            return Err(MigrationError::Incompatible {
+                section: Section::Programs,
+                from,
+            }
+            .into());
+        }
+        if from < SnapshotVersion::V9 && input.expected(Resource::Frames) != 0 {
+            return Err(MigrationError::Incompatible {
+                section: Section::Suspensions,
+                from,
+            }
+            .into());
+        }
+        // Older writers had only the primary realm. Reconcile even an
+        // absent grant request with the tables before publishing.
+        let secondary = from >= SnapshotVersion::V12 && input.flag()?;
         if secondary {
             Environments::authorize_secondary(host, &mut self.budget)?;
         }
@@ -948,14 +964,25 @@ impl<H: Runtime> State<H> {
     where
         R: Reader,
     {
-        self.programs = pin!(Programs::read_snapshot(host, &mut self.budget, input)).await?;
+        // Each new store starts empty on its introduction edge. Existing
+        // records are upgraded by their owners, then linked as usual.
+        let from = input.origin().version();
+        if from >= SnapshotVersion::V2 {
+            self.programs = pin!(Programs::read_snapshot(host, &mut self.budget, input)).await?;
+        }
         let programs = &self.programs;
-        self.integers = pin!(BigInts::read_snapshot(host, &mut self.budget, input)).await?;
-        self.buffers = pin!(Buffers::read_snapshot(host, &mut self.budget, input)).await?;
+        if from >= SnapshotVersion::V3 {
+            self.integers = pin!(BigInts::read_snapshot(host, &mut self.budget, input)).await?;
+        }
+        if from >= SnapshotVersion::V4 {
+            self.buffers = pin!(Buffers::read_snapshot(host, &mut self.budget, input)).await?;
+        }
         let valid_bigint = |id| self.integers.contains(id);
         if input.flag()? {
-            self.collections =
-                pin!(Collections::read_snapshot(host, &mut self.budget, input)).await?;
+            if from >= SnapshotVersion::V5 {
+                self.collections =
+                    pin!(Collections::read_snapshot(host, &mut self.budget, input)).await?;
+            }
             let mut heap = pin!(Heap::stage_snapshot(
                 host,
                 &mut self.budget,

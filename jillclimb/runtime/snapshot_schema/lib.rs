@@ -68,9 +68,9 @@ impl SnapshotOrigin {
     }
 }
 
-/// Only schemas with a realm writer have an edge. A section may impose
-/// additional conditions and must validate the resulting current records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Ordered by the first realm writer. A section may impose additional
+/// conditions and must validate the resulting current records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SnapshotVersion {
     V1,
     V2,
