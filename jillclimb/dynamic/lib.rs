@@ -309,7 +309,8 @@ impl Writer<'_> {
     }
 }
 
-fn check<H>(host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>>
+/// Recheck both cancellation and the executing host's grant after suspension.
+pub fn check<H>(host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>>
 where
     H: DynamicHost,
 {

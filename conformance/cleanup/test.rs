@@ -65,6 +65,10 @@ impl LowerHost for Trigger {
     storage!(LowerFrames, LowerFrame, lower_frames);
 }
 
+impl jillclimb::DynamicHost for Trigger {
+    storage!(SourceBuffer, u8, source_buffer);
+}
+
 impl CodeHost for Trigger {
     storage!(BytecodeBuffer, u8, bytecode_buffer);
     storage!(

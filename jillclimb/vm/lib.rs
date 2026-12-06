@@ -32,6 +32,7 @@ use snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use suspension::{SuspensionHost, Suspensions};
 use value::{BigIntId, ObjectId, StringId, Value};
 use vm_call::{Activation, CallArgs, Calls, Flow, Generator};
+use vm_dynamic::DynamicHost;
 use vm_flow::{Step, write};
 use vm_step::Action;
 
@@ -47,6 +48,7 @@ pub trait Runtime:
     + JobHost
     + BigIntHost
     + BufferHost
+    + DynamicHost
 {
     type Lock<T>: Lock<T>;
 }
@@ -519,6 +521,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     };
                     pin!(generators.run(&mut stack, action)).await?
                 }
+                Flow::Dynamic(call) => {
+                    let heap = stores.heap.as_mut().ok_or(Fault::InvalidState)?;
+                    *dirty = true;
+                    pin!(call.run(host, &mut stack, heap, stores.environments, stores.programs))
+                        .await?
+                }
                 Flow::Error(kind) => {
                     let budget = stack.budget();
                     let heap = pin!(self.heap(budget, stores.heap)).await?;
@@ -663,7 +671,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     stack.pop()?;
                     result
                 }
-                Step::Call(target, args) => Flow::Invoke(target, args),
+                Step::Call(target, args) => {
+                    Flow::call(instruction, target, args, context, slots, heap.as_ref())?
+                }
                 Step::Suspend(dst, step) => pin!(vm_call::suspend(host, stack, dst, step)).await?,
             });
         }

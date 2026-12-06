@@ -67,7 +67,6 @@ impl<'a> Action<'a> {
             | Instruction::StartList { .. }
             | Instruction::AppendList { .. }
             | Instruction::CallList { .. }
-            | Instruction::CallEval { .. }
             | Instruction::Await { .. }
             | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
@@ -188,6 +187,9 @@ impl<'a> Action<'a> {
                 Expression::String(read(slots, src)?),
             )),
             Instruction::Call { dst, callee, count }
+            | Instruction::CallEval {
+                dst, callee, count, ..
+            }
             | Instruction::Construct { dst, callee, count } => {
                 let construct = matches!(instruction, Instruction::Construct { .. });
                 Self::Direct(invoke(slots, dst, callee, count, construct)?)

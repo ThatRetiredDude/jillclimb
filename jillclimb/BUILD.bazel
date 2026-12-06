@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/cache",
         "//jillclimb/call",
         "//jillclimb/cursor",
+        "//jillclimb/dynamic",
         "//jillclimb/environment",
         "//jillclimb/extension",
         "//jillclimb/frames",

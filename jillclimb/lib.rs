@@ -17,6 +17,7 @@ pub use bytecode::{CodeHost, CompileOptions, Goal, Program, VerificationSlot};
 pub use cache::{CacheError, CacheHeader, CacheReader, CacheRecord, export_cache, import_cache};
 pub use call::ErrorKind;
 pub use cursor::Cursor;
+pub use dynamic::DynamicHost;
 pub use environment::{EnvironmentHost, EnvironmentSlot};
 pub use extension::{ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult};
 pub use frames::{Frame, FrameHost};

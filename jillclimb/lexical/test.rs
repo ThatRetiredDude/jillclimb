@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    Builder, CodeHost, CompileOptions, Constant, ConstantId, Instruction, Layout, Program,
+    Builder, CodeHost, CompileOptions, Constant, ConstantId, Goal, Instruction, Layout, Program,
     Register, Text,
 };
 use call::ErrorKind;
@@ -92,6 +92,7 @@ fn run<T>(future: impl Future<Output = T>) -> T {
 }
 
 fn program(
+    goal: Goal,
     units: &[u16],
     constants: &[Constant],
     instructions: &[Instruction],
@@ -106,7 +107,10 @@ fn program(
         &READY,
         &mut budget,
         "",
-        CompileOptions::default(),
+        CompileOptions {
+            goal,
+            strict: false,
+        },
         layout,
         units.len().try_into().unwrap(),
     ))
@@ -131,6 +135,7 @@ fn decoded_names_and_literals() {
     let a = Text { start: 0, len: 2 };
     let b = Text { start: 2, len: 2 };
     let code = program(
+        Goal::Script,
         &[0xd800, 0, 0xd800, 0],
         &[Constant::String(a), Constant::String(b), Constant::Null],
         &[],
@@ -313,7 +318,7 @@ fn script_prologues() {
         Constant::String(Text { start: 0, len: 1 }),
         Constant::String(Text { start: 1, len: 1 }),
     ];
-    let make = |decls: &[Instruction]| program(&[120, 121], &names, decls);
+    let make = |decls: &[Instruction]| program(Goal::Script, &[120, 121], &names, decls);
     let pc = bytecode::Target(0);
     let code = make(&[vars, vars]);
     assert_eq!(
@@ -358,7 +363,7 @@ fn failed_instantiation_releases_all_replacements() {
             kind: Declaration::Let,
         });
     }
-    let code = program(&units, &constants, &declarations);
+    let code = program(Goal::Script, &units, &constants, &declarations);
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
@@ -504,7 +509,7 @@ fn mapped_parameters_and_capture() {
     assert!(b.heap.own(b.host, b.budget, args, key).unwrap().is_none());
 }
 
-fn prologue(names: &[(u8, bytecode::Declaration)]) -> Program<Vec<u8>> {
+fn prologue(goal: Goal, names: &[(u8, bytecode::Declaration)]) -> Program<Vec<u8>> {
     let mut units = Vec::new();
     let mut constants = Vec::new();
     let mut instructions = Vec::new();
@@ -517,7 +522,7 @@ fn prologue(names: &[(u8, bytecode::Declaration)]) -> Program<Vec<u8>> {
             kind,
         });
     }
-    program(&units, &constants, &instructions)
+    program(goal, &units, &constants, &instructions)
 }
 
 /// Sloppy eval may extend its caller's variable environment. An
@@ -550,23 +555,29 @@ fn direct_eval_in_a_function() {
         env: &mut env,
         scope: block,
     };
-    run(b.instantiate(&prologue(&[(b'x', D::Let)]), Target(0)))
+    run(b.instantiate(&prologue(Goal::Script, &[(b'x', D::Let)]), Target(0)))
         .unwrap()
         .unwrap();
     b.initialize(x, Value::Number(4.0)).unwrap();
     b.scope = base;
     assert_eq!(
-        run(b.instantiate_eval(&prologue(&[]), caller)),
+        run(b.instantiate_eval(&prologue(Goal::Eval, &[]), caller)),
         Ok(Ok(Target(0)))
     );
-    let invalid = prologue(&[(b'y', D::Var), (b'z', D::Let), (b'x', D::Var)]);
+    let invalid = prologue(
+        Goal::Eval,
+        &[(b'y', D::Var), (b'z', D::Let), (b'x', D::Var)],
+    );
     assert_eq!(
         run(b.instantiate_eval(&invalid, caller)),
         Ok(Err(ErrorKind::Syntax))
     );
     assert_eq!(b.env.own(b.host, b.budget, caller, y), Ok(None));
     assert_eq!(b.env.own(b.host, b.budget, base, z), Ok(None));
-    let valid = prologue(&[(b'y', D::Var), (b'z', D::Const), (b'x', D::LegacyVar)]);
+    let valid = prologue(
+        Goal::Eval,
+        &[(b'y', D::Var), (b'z', D::Const), (b'x', D::LegacyVar)],
+    );
     assert_eq!(run(b.instantiate_eval(&valid, caller)), Ok(Ok(Target(3))));
     b.initialize(z, Value::Boolean(true)).unwrap();
     run(b.store(y, Value::Null, false)).unwrap();
@@ -607,21 +618,26 @@ fn global_and_strict_eval() {
         env: &mut env,
         scope: global,
     };
-    let var_x = prologue(&[(b'x', D::Var)]);
+    let var_x = prologue(Goal::Script, &[(b'x', D::Var)]);
     run(b.instantiate(&var_x, Target(0))).unwrap().unwrap();
     run(b.store(x, Value::Number(9.0), true)).unwrap();
     b.scope = b.env.nest_checked(b.host, b.budget, global).unwrap();
+    assert!(matches!(
+        run(b.instantiate_eval(&var_x, b.scope)),
+        Err(Fault::InvalidState)
+    ));
+    let var_x = prologue(Goal::Eval, &[(b'x', D::Var)]);
     run(b.instantiate_eval(&var_x, b.scope)).unwrap().unwrap();
     assert_eq!(b.load(x, false).unwrap(), Access::Value(Value::Undefined));
     b.scope = b.env.nest_checked(b.host, b.budget, global).unwrap();
-    let var_y = prologue(&[(b'y', D::Var), (b'x', D::Var)]);
+    let var_y = prologue(Goal::Eval, &[(b'y', D::Var), (b'x', D::Var)]);
     run(b.instantiate_eval(&var_y, global)).unwrap().unwrap();
     assert_eq!(b.load(x, false).unwrap(), Access::Value(Value::Number(9.0)));
     assert!(!b.delete(x).unwrap());
     assert!(b.delete(y).unwrap());
     b.scope = b.env.nest_checked(b.host, b.budget, global).unwrap();
     run(b.instantiate_eval(
-        &prologue(&[(b'x', D::Let), (b'y', D::GlobalFunction)]),
+        &prologue(Goal::Eval, &[(b'x', D::Let), (b'y', D::GlobalFunction)]),
         global,
     ))
     .unwrap()
@@ -654,16 +670,16 @@ fn restricted_global_functions() {
         env: &mut env,
         scope: global,
     };
-    let ordinary = prologue(&[(b'y', D::Let), (b'x', D::GlobalFunction)]);
+    let ordinary = prologue(Goal::Script, &[(b'y', D::Let), (b'x', D::GlobalFunction)]);
     assert_eq!(
         run(b.instantiate(&ordinary, Target(0))),
         Ok(Err(ErrorKind::Type))
     );
     assert_eq!(b.env.own(b.host, b.budget, global, y), Ok(None));
-    let legacy = prologue(&[(b'y', D::Let), (b'x', D::LegacyVar)]);
+    let legacy = prologue(Goal::Script, &[(b'y', D::Let), (b'x', D::LegacyVar)]);
     assert_eq!(run(b.instantiate(&legacy, Target(0))), Ok(Ok(Target(2))));
     b.initialize(y, Value::Boolean(false)).unwrap();
-    let blocked = prologue(&[(b'y', D::LegacyVar)]);
+    let blocked = prologue(Goal::Script, &[(b'y', D::LegacyVar)]);
     run(b.instantiate(&blocked, Target(0))).unwrap().unwrap();
     for name in [x, y] {
         run(b.store_block_function(global, name, Value::Null)).unwrap();
@@ -718,7 +734,8 @@ fn replace_existing_global_after_all_checks() {
         };
         let names = [(b'x', D::GlobalFunction), (b'y', D::Var)];
         for n in [2, 1] {
-            let script = prologue(&names[..n]);
+            let goal = if eval { Goal::Eval } else { Goal::Script };
+            let script = prologue(goal, &names[..n]);
             let result = if eval {
                 run(b.instantiate_eval(&script, parent))
             } else {

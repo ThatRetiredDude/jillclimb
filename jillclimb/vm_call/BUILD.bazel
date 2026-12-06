@@ -30,6 +30,7 @@ interpreter_library(
         "//jillclimb/promise_builtin",
         "//jillclimb/value",
         "//jillclimb/view_builtin",
+        "//jillclimb/vm_dynamic",
         "//jillclimb/vm_forward",
     ],
 )

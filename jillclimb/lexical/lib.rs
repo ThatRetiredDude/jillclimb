@@ -65,7 +65,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         let global = destination == EnvironmentId::GLOBAL;
         if eval.is_some()
             && (self.scope == EnvironmentId::GLOBAL
-                || program.options().goal != Goal::Script
+                || program.options().goal != Goal::Eval
                 || program.options().strict && destination != self.scope)
         {
             return Err(Fault::InvalidState);

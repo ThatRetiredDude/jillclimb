@@ -1,0 +1,315 @@
+//! Guest-initiated compilation through the public embedding API.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::collections::TryReserveError;
+
+use host::{Local, run};
+use jillclimb::{
+    Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, Fault, Host, Limit,
+    Policy, Program, Realm, Resource, Value, compile,
+};
+
+struct Denied;
+
+impl Host for Denied {
+    type Error = TryReserveError;
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+impl ExtensionHost for Denied {}
+host::implement_storage!(Denied);
+
+fn code(source: &str) -> Program<Vec<u8>> {
+    run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
+    run(realm.execute(&code(source))).unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+/// Direct eval requires both an identifier reference and intrinsic identity.
+/// Parentheses and escapes preserve it. Optional calls and aliases do not.
+#[test]
+fn eval_identity() {
+    for (expression, expected) in [
+        ("eval('x')", 7.0),
+        ("(eval)('x')", 7.0),
+        (r"ev\u0061l('x')", 7.0),
+        ("eval?.('x')", 3.0),
+        ("(0,eval)('x')", 3.0),
+        ("alias('x')", 3.0),
+        ("globalThis.eval('x')", 3.0),
+    ] {
+        let realm = Realm::new(&Local, &Policy::default());
+        let source =
+            format!("let x=3; function f(){{let x=7; let alias=eval; return {expression}}} f()");
+        assert_eq!(
+            eval(&realm, &source),
+            Value::Number(expected),
+            "{expression}"
+        );
+    }
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(
+        eval(&realm, "function f(eval){return eval(5)} f(x=>x+1)"),
+        Value::Number(6.0)
+    );
+}
+
+/// Sloppy eval may create deletable caller variables. Strict eval and all
+/// lexical declarations stay local. A closure can retain the resulting scope.
+#[test]
+fn eval_bindings() {
+    for source in [
+        "eval('var x=3'); x === 3 && delete x",
+        "eval('let x=3'); typeof x === 'undefined'",
+        "function f(){eval('var x=7'); return x === 7 && delete x} f()",
+        "function f(){'use strict'; eval('var x=4'); return typeof x==='undefined'} f()",
+        r#"function f(){eval("'use strict';var x=4");return typeof x==='undefined'} f()"#,
+        r#"function f(){eval("eval('var x=1')");return x===1} f()"#,
+        "function F(){const arrow=()=>eval('new.target'); return arrow()} new F()===F",
+    ] {
+        let realm = Realm::new(&Local, &Policy::default());
+        assert_eq!(eval(&realm, source), Value::Boolean(true), "{source}");
+    }
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(
+        eval(
+            &realm,
+            "let add = eval('let count=3; () => ++count'); add()"
+        ),
+        Value::Number(4.0)
+    );
+    assert_eq!(eval(&realm, "add()"), Value::Number(5.0));
+}
+
+/// Sloppy eval creates variables in the active variable environment.
+/// Default parameter captures survive same-named body declarations.
+#[test]
+fn eval_parameter_environments() {
+    for source in [
+        "function f(x=1,get=()=>x){eval('var x=7');return x+get()} f()===8",
+        "function f(x=eval('var q=3;q'),get=()=>q){var q=5;return x+get()+q} f()===11",
+        "function f(x){eval('var x=3');return arguments[0]} f(1)===3",
+        "function f(x=1){eval('var x=3');return arguments[0]} f(2)===2",
+        "function C(){return eval('()=>new.target')} let f=new C(); f()===C",
+    ] {
+        let realm = Realm::new(&Local, &Policy::default());
+        assert_eq!(eval(&realm, source), Value::Boolean(true), "{source}");
+    }
+}
+
+/// Guest syntax errors and throws reach the caller's handler. A declaration
+/// conflict leaves earlier names in the same eval prologue unpublished.
+#[test]
+fn eval_errors() {
+    for source in [
+        "eval('return 1')",
+        "let x=1;eval('var y;var x')",
+        "function f(){ let x=1; eval('var y;var x') } f()",
+        "function f(x=eval('var y'), y=1){} f()",
+        "eval('new.target')",
+        "Function('/*','*/ ) {')",
+        "Function('p){};function other(', 'return p')",
+    ] {
+        let realm = Realm::new(&Local, &Policy::default());
+        let result = run(realm.execute(&code(source)));
+        let Err(ExecutionError::Exception(error)) = result else {
+            panic!("{source}: {result:?}")
+        };
+        assert_eq!(
+            realm.error_kind(error).unwrap(),
+            Some(ErrorKind::Syntax),
+            "{source}"
+        );
+        assert_eq!(
+            eval(&realm, "'y' in globalThis"),
+            Value::Boolean(false),
+            "{source}"
+        );
+    }
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(
+        eval(
+            &realm,
+            "function f(){try{eval('throw 21')}catch(e){return e*2}} f()"
+        ),
+        Value::Number(42.0)
+    );
+}
+
+/// Dynamic functions capture only the global environment. They retain their
+/// specified source spelling without creating a binding named anonymous.
+#[test]
+fn function_constructor() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let source = "let x=7; function make(){let x=11; return new Function('y','return x+y')} let f=make(); f(5)";
+    assert_eq!(eval(&realm, source), Value::Number(12.0));
+    for source in [
+        "f.name==='anonymous' && f.length===1",
+        r"f.toString()==='function anonymous(y\n) {\nreturn x+y\n}'",
+        "Function('return typeof anonymous')()==='undefined'",
+        "Function()()===undefined",
+        "Function(3)()===undefined",
+        "Function('x //param','return x //body')(6)===6",
+        "Function('x /*','*/','return x')(6)===6",
+        "globalThis.anonymous=3; Function('return anonymous')()===3",
+        "let C=Function('return new.target'); new C()===C",
+    ] {
+        assert_eq!(eval(&realm, source), Value::Boolean(true), "{source}");
+    }
+}
+
+/// Conversion observes the string hint and reads the body only after
+/// every parameter has completed. A nested constructor shares the stack.
+#[test]
+fn ordered_constructor_conversions() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let source = r"
+        let phase = 0;
+        let first = {
+            get toString() {
+                phase = 1;
+                return function() { phase = 2; return this };
+            },
+            valueOf() {
+                if (phase !== 2) throw 1;
+                phase = 3;
+                return 'x';
+            }
+        };
+        let second = {
+            [Symbol.toPrimitive](hint) {
+                if (phase !== 3 || hint !== 'string') throw 2;
+                phase = 4;
+                return 'y';
+            }
+        };
+        let body = {
+            toString() {
+                if (phase !== 4) throw 3;
+                phase = 5;
+                return Function('return 1')() === 1 ? 'return x+y' : '';
+            }
+        };
+        Function(first,second,body)(7,2) === 9 && phase === 5
+    ";
+    assert_eq!(eval(&realm, source), Value::Boolean(true));
+}
+
+/// An abrupt or unstringifiable argument stops later effects, even on
+/// hosts that deny compilation. No code has been compiled at that point.
+#[test]
+fn constructor_conversion_failures() {
+    let source = r"
+        let called = 0;
+        let body = { toString() { called++; return '0' } };
+        let first = { toString() { throw 42 } };
+        let caught = false;
+        try { Function(first,body) } catch(e) { caught = e === 42 }
+        try { Function(Symbol(),body) } catch(e) { called += 20 }
+        caught && called === 20
+    ";
+    let realm = Realm::new(&Denied, &Policy::default());
+    assert_eq!(
+        run(realm.execute(&code(source))).unwrap(),
+        Value::Boolean(true)
+    );
+}
+
+/// `BigInt` primitives use the original decimal formatter even after guest
+/// mutation of the public method, including when produced by a callback.
+#[test]
+fn constructor_integer_spelling() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let source = r"
+        BigInt.prototype.toString = () => 'wrong';
+        let body = { toString() { return 9876543210123456789n } };
+        Function(body).toString() === 'function anonymous(\n) {\n9876543210123456789\n}'
+    ";
+    assert_eq!(eval(&realm, source), Value::Boolean(true));
+}
+
+/// Only an executing host can grant string compilation. Non-string eval
+/// arguments are returned unchanged even with the capability disabled.
+#[test]
+fn isolated_capabilities() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for source in [
+            "try {eval('42')} catch(e){-1}",
+            "(0,eval)('42')",
+            "Function('return 42')()",
+            "new Function('return 42')()",
+        ] {
+            let compiled = code(source);
+            let denied = Realm::new(&Denied, &policy);
+            let enabled = Realm::new(&Local, &policy);
+            assert!(
+                matches!(
+                    run(denied.execute(&compiled)),
+                    Err(ExecutionError::Fault(Fault::MissingCapability(
+                        Capability::StringCompilation
+                    )))
+                ),
+                "{source}"
+            );
+            assert_eq!(
+                run(enabled.execute(&compiled)).unwrap(),
+                Value::Number(42.0),
+                "{source}"
+            );
+        }
+        let realm = Realm::new(&Denied, &policy);
+        assert_eq!(
+            run(realm.execute(&code("eval(73)"))).unwrap(),
+            Value::Number(73.0)
+        );
+        assert_eq!(
+            run(realm.execute(&code("(0,eval)()"))).unwrap(),
+            Value::Undefined
+        );
+    }
+}
+
+/// Evaluation cannot catch a depleted compilation allowance or replenish
+/// the depth limit by starting a nested script.
+#[test]
+fn uncatchable_eval_quotas() {
+    let program = code("try {eval('42')} catch(e){1}");
+    for (resource, limit) in [
+        (Resource::ParseWork, 0),
+        (Resource::CompileWork, 0),
+        (Resource::Frames, 1),
+    ] {
+        let mut policy = Policy::permissive();
+        policy.set(resource, Limit::Finite(limit));
+        let realm = Realm::new(&Local, &policy);
+        assert!(
+            matches!(run(realm.execute(&program)),Err(ExecutionError::Fault(Fault::Exhausted(r))) if r==resource)
+        );
+    }
+}
+
+/// Nested eval and guest calls share a bounded native stack regardless
+/// of guest depth, including when voluntary quotas are disabled.
+#[test]
+fn nested_evaluation() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let realm = Realm::new(&Local, &Policy::permissive());
+            let source = "function f(n){if(n===0)return 0;return eval('f(n-1)')+1} f(600)";
+            assert_eq!(eval(&realm, source), Value::Number(600.0));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

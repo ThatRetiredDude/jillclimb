@@ -8,19 +8,20 @@ use core::pin::pin;
 use bigint_store::{BigIntHost, BigInts};
 use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
-use bytecode::{FunctionId, Register, UnaryOp};
+use bytecode::{FunctionId, Instruction, Register, UnaryOp};
 use call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
 use extension::ExtensionHost;
 use frames::{Arguments, FrameHost, Stack};
 use functions::{Closure, Invocation};
-use heap::{Heap, ObjectKind};
-use intrinsic::{Builtin, FunctionMethod, GeneratorMethod};
+use heap::{Heap, HeapHost, ObjectKind};
+use intrinsic::{Builtin, FunctionMethod, GeneratorMethod, Intrinsic};
 use jobs::{JobHost, Jobs};
 use policy::{Budget, Fault, Resource};
 use programs::{CodeId, ProgramHost, Programs};
 use value::{ObjectId, Value};
+use vm_dynamic::{Constructor, DynamicHost, Eval, FunctionCall, Outcome};
 
 // Each handler writes to the same slot. Returning unit from its poll
 // avoids a separate CallStep temporary per arm in unoptimized builds.
@@ -70,6 +71,7 @@ pub enum Resume {
     Name {
         typeof_name: bool,
     },
+    Dynamic(vm_dynamic::Conversion),
 }
 
 /// A checked register window or inputs owned by a native continuation.
@@ -89,10 +91,118 @@ pub enum Flow {
     Generator(Generator),
     Run,
     Invoke(Invocation, Input),
+    Dynamic(Dynamic),
     /// Deliver a guest completion to the current caller. Terminal faults
     /// never enter this path.
     Complete(Option<Register>, Result<Value, Value>),
     Error(ErrorKind),
+}
+
+impl Flow {
+    /// An identifier named eval is direct only when the resolved callee
+    /// is the original intrinsic. Shadowed calls keep their normal receiver.
+    pub fn call<H>(
+        instruction: Instruction,
+        target: Invocation,
+        args: Input,
+        caller: &Cursor,
+        slots: &[Value],
+        heap: Option<&Heap<H>>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Instruction::CallEval { strict, .. } = instruction else {
+            return Ok(Self::Invoke(target, args));
+        };
+        let heap = heap.ok_or(Fault::InvalidState)?;
+        if target.callee != heap.intrinsic(Intrinsic::Eval)? {
+            return Ok(Self::Invoke(target, args));
+        }
+        let Input::Registers { first, count } = args else {
+            return Err(Fault::InvalidState);
+        };
+        let source = if count == 0 {
+            Value::Undefined
+        } else {
+            *slots.get(first).ok_or(Fault::InvalidState)?
+        };
+        let request = Eval::direct(source, target.destination, caller, strict);
+        Ok(Self::Dynamic(Dynamic::Eval(request)))
+    }
+}
+
+pub enum Dynamic {
+    Eval(Eval),
+    Function(FunctionCall),
+}
+
+impl Dynamic {
+    fn builtin(builtin: Builtin, target: Invocation, argument: Value) -> Option<Self> {
+        if builtin == Builtin::Function(FunctionMethod::Eval) {
+            return Some(Self::Eval(Eval::indirect(argument, target.destination)));
+        }
+        let kind = if builtin == Builtin::Function(FunctionMethod::Constructor) {
+            Constructor::Normal
+        } else if builtin == Builtin::Generator(GeneratorMethod::Constructor) {
+            Constructor::Generator
+        } else {
+            return None;
+        };
+        let target = target.new_target.unwrap_or(target.callee);
+        Some(Self::Function(FunctionCall::Start(kind, target)))
+    }
+
+    pub async fn run<H>(
+        self,
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        heap: &mut Heap<H>,
+        environments: &mut Environments<H>,
+        programs: &mut Programs<H>,
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: FrameHost<Activation> + DynamicHost + HeapHost + ProgramHost + EnvironmentHost,
+    {
+        Ok(match self {
+            Self::Eval(request) => {
+                let outcome =
+                    pin!(request.begin(host, stack.budget(), heap, environments, programs)).await?;
+                match outcome {
+                    Outcome::Error(error) => Flow::Error(error),
+                    Outcome::Value(dst, value) => Flow::Complete(dst, Ok(value)),
+                    Outcome::Enter(cursor, registers) => {
+                        pin!(stack.push(
+                            host,
+                            Activation::Guest(cursor),
+                            registers,
+                            Arguments::Values(&[])
+                        ))
+                        .await?;
+                        vm_dynamic::check(host, stack.budget())?;
+                        Flow::Run
+                    }
+                }
+            }
+            Self::Function(function) => {
+                if matches!(function, FunctionCall::Start(..)) {
+                    let count = stack.top()?.arguments.len();
+                    pin!(stack.prepare(host, count)).await?;
+                }
+                let view = stack.top()?;
+                let step = pin!(function.advance(
+                    host,
+                    view.budget,
+                    heap,
+                    programs,
+                    view.arguments,
+                    view.registers
+                ))
+                .await?;
+                advance(host, stack, step.map_resume(Resume::Dynamic))?
+            }
+        })
+    }
 }
 
 pub struct Calls<'a, H>
@@ -239,11 +349,9 @@ where
             return pin!(self.work(stack, Work::Begin(method), false)).await;
         }
         let view = stack.top()?;
-        if let ObjectKind::Builtin(Builtin::Generator(method)) = kind {
-            if method == GeneratorMethod::Constructor {
-                // TODO(anp) Share the dynamic function constructor once supported.
-                return Err(Fault::Unsupported);
-            }
+        if let ObjectKind::Builtin(Builtin::Generator(method)) = kind
+            && method != GeneratorMethod::Constructor
+        {
             let sent = view.arguments.first().copied().unwrap_or(Value::Undefined);
             stack.pop()?;
             return Ok(Flow::Generator(Generator::Resume(method, target, sent)));
@@ -253,6 +361,14 @@ where
             new_target: target.new_target,
             args: view.arguments,
         };
+        if let ObjectKind::Builtin(builtin) = kind
+            && let Some(dynamic) = Dynamic::builtin(builtin, target, call.arg(0))
+        {
+            if matches!(dynamic, Dynamic::Eval(_)) {
+                stack.pop()?;
+            }
+            return Ok(Flow::Dynamic(dynamic));
+        }
         let mut output = Err(Fault::InvalidState);
         if let ObjectKind::Builtin(Builtin::Promise(method)) = kind {
             invoke!(
@@ -365,6 +481,10 @@ where
         match native.resume.take().ok_or(Fault::InvalidState)? {
             Resume::Work { next, prepared } => {
                 return pin!(self.work(stack, Work::Resume(next, result), prepared)).await;
+            }
+            Resume::Dynamic(next) => {
+                let function = FunctionCall::Resume(next, result);
+                return Ok(Flow::Dynamic(Dynamic::Function(function)));
             }
             Resume::Builtin(next) => {
                 let target = native.target.ok_or(Fault::InvalidState)?;

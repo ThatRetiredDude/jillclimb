@@ -1,0 +1,32 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "vm_dynamic",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bytecode",
+        "//jillclimb/call",
+        "//jillclimb/cursor",
+        "//jillclimb/dynamic",
+        "//jillclimb/environment",
+        "//jillclimb/functions",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/lexical",
+        "//jillclimb/policy",
+        "//jillclimb/programs",
+        "//jillclimb/text_primitive",
+        "//jillclimb/to_object",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "vm_dynamic_test",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

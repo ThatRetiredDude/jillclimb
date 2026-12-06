@@ -30,6 +30,10 @@ macro_rules! implement_storage {
             $crate::implement_storage!(LowerFrames, lower_frames, jillclimb::LowerFrame);
         }
 
+        impl jillclimb::DynamicHost for $host {
+            $crate::implement_storage!(SourceBuffer, source_buffer, u8);
+        }
+
         impl jillclimb::CodeHost for $host {
             $crate::implement_storage!(BytecodeBuffer, bytecode_buffer, u8);
             $crate::implement_storage!(
@@ -117,6 +121,10 @@ pub struct Local;
 
 impl Host for Local {
     type Error = TryReserveError;
+
+    fn allow_string_compilation(&self) -> bool {
+        true
+    }
 
     fn cancelled(&self) -> bool {
         false
