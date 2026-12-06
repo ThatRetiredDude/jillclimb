@@ -206,3 +206,57 @@ fn last_array_index() {
             .is_none()
     );
 }
+
+/// The target chain can be deep. An ancestor's revocation changes
+/// the outer result, without consulting any properties of the handler.
+#[test]
+fn nested_array_proxies() {
+    use heap::{ProxyKind, ProxySlots};
+    use policy::{Limit, Resource};
+    let (mut budget, mut heap, handler) = realm();
+    ready(heap.reserve(&Local, &mut budget, 2052, 0)).unwrap();
+    let mut target = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Array {
+                length: 0,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+    let mut first = None;
+    for _ in 0..2048 {
+        let kind = ObjectKind::Proxy {
+            kind: ProxyKind::Object,
+            slots: Some(ProxySlots { target, handler }),
+        };
+        target = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+        if first.is_none() {
+            let kind = ObjectKind::ProxyRevoker(Some(target));
+            first = Some(heap.create_object(&Local, &mut budget, kind, None).unwrap());
+        }
+    }
+    let value = Value::Object(target);
+    let test = |fuel| {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        array_like::is_array(&Local, &mut Budget::new(&policy), &heap, value)
+    };
+    assert!(matches!(test(0), Err(Fault::Exhausted(Resource::Fuel))));
+    assert!(matches!(test(2048), Err(Fault::Exhausted(Resource::Fuel))));
+    assert_eq!(test(2049).unwrap(), Some(true));
+    let revoker = first.unwrap();
+    heap.revoke_proxy(&Local, &mut budget, revoker).unwrap();
+    assert_eq!(
+        array_like::is_array(&Local, &mut budget, &heap, value).unwrap(),
+        None
+    );
+    for other in [Value::Object(handler), Value::Object(revoker), Value::Null] {
+        assert_eq!(
+            array_like::is_array(&Local, &mut budget, &heap, other).unwrap(),
+            Some(false)
+        );
+    }
+}

@@ -134,7 +134,10 @@ where
 {
     budget.charge(host, Resource::Fuel, 1)?;
     let length = Length::new(length).ok_or(Fault::Overflow)?;
-    if !matches!(heap.kind(original)?, ObjectKind::Array { .. }) {
+    let Some(is_array) = array_like::is_array(host, budget, heap, Value::Object(original))? else {
+        return Ok(TYPE_ERROR);
+    };
+    if !is_array {
         return Ok(CallStep::Complete(
             pin!(array_create(host, budget, heap, length.get(), None)).await?,
         ));

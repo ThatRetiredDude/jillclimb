@@ -237,10 +237,8 @@ where
             return pin!(construct(host, budget, heap, call, prototype)).await;
         }
         ArrayMethod::IsArray => {
-            let array = if let Value::Object(id) = call.arg(0) {
-                matches!(heap.kind(id)?, ObjectKind::Array { .. })
-            } else {
-                false
+            let Some(array) = array_like::is_array(host, budget, heap, call.arg(0))? else {
+                return Ok(TYPE_ERROR);
             };
             return Ok(returned(Value::Boolean(array)));
         }

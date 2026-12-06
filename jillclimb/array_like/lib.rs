@@ -8,9 +8,40 @@ use coerce::to_number;
 use heap::{Heap, HeapHost, ObjectKind, index_units};
 use intrinsic::Intrinsic;
 use length::Length;
-use policy::{Budget, Fault};
+use policy::{Budget, Fault, Resource};
 use property::Descriptor;
 use value::{ObjectId, PropertyKey, StringId, Value};
+
+/// ECMA-262 `IsArray`. A revoked proxy requires a guest `TypeError`,
+/// represented by `None`. This operation never consults a trap.
+pub fn is_array<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    value: Value,
+) -> Result<Option<bool>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let Value::Object(mut id) = value else {
+        return Ok(Some(false));
+    };
+    loop {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let kind = heap.kind(id)?;
+        let ObjectKind::Proxy { slots, .. } = kind else {
+            return Ok(Some(matches!(kind, ObjectKind::Array { .. })));
+        };
+        let Some(slots) = slots else { return Ok(None) };
+        // A proxy can refer only to a preexisting target. The decreasing
+        // slot also bounds traversal when optional quotas are unlimited.
+        if slots.target.index() >= id.index() {
+            return Err(Fault::InvalidState);
+        }
+        id = slots.target;
+    }
+}
 
 /// ECMA-262 `LengthOfArrayLike`. A length that cannot convert to Number
 /// requires a guest `TypeError`, represented by `None`.
