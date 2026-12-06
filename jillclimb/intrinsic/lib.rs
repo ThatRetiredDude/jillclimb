@@ -57,6 +57,10 @@ macro_rules! symbols {
             const fn getter_name(self) -> &'static str {
                 match self { $(Self::$name => concat!("get [Symbol.", $key, "]"),)+ }
             }
+
+            const fn setter_name(self) -> &'static str {
+                match self { $(Self::$name => concat!("set [Symbol.", $key, "]"),)+ }
+            }
         }
     };
 }
@@ -120,6 +124,9 @@ macro_rules! builtins {
     };
     (@member get [$symbol:ident]) => {
         (Role::Getter, Key::Symbol(WellKnownSymbol::$symbol), WellKnownSymbol::$symbol.getter_name())
+    };
+    (@member set [$symbol:ident]) => {
+        (Role::Setter, Key::Symbol(WellKnownSymbol::$symbol), WellKnownSymbol::$symbol.setter_name())
     };
     (@member $name:literal, $constructor:ident, $prototype:ident) => {
         (Role::Constructor { function: Intrinsic::$constructor, prototype: Intrinsic::$prototype },
@@ -328,6 +335,10 @@ builtins! {
         }
         IteratorPrototype {
             201 Iterator(0, [Iterator]);
+            202 GetConstructor(0, get "constructor");
+            203 SetConstructor(1, set "constructor");
+            204 GetToStringTag(0, get [ToStringTag]);
+            205 SetToStringTag(1, set [ToStringTag]);
         }
     }
     Array(ArrayMethod) {

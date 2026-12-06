@@ -1,0 +1,208 @@
+//! Observable properties of fresh realms and exception creation.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use bootstrap::{guest_error, initialize};
+use call::ErrorKind;
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{ArrayMethod, Builtin, FunctionMethod, Intrinsic, Key, WellKnownSymbol};
+use policy::{Budget, Fault, Limit, Policy, Resource};
+use property::{Descriptor, Kind};
+use value::{ObjectId, PropertyKey, Value};
+
+fn key(heap: &Heap<Local>, budget: &mut Budget, key: Key) -> PropertyKey {
+    match key {
+        Key::String(text) => PropertyKey::String(
+            heap.find(&Local, budget, &text.encode_utf16().collect::<Vec<_>>())
+                .unwrap()
+                .unwrap(),
+        ),
+        Key::Symbol(symbol) => PropertyKey::Symbol(heap.well_known(symbol).unwrap()),
+    }
+}
+
+fn own(heap: &Heap<Local>, budget: &mut Budget, root: Intrinsic, prop: Key) -> Descriptor {
+    let p = key(heap, budget, prop);
+    heap.own(&Local, budget, heap.intrinsic(root).unwrap(), p)
+        .unwrap()
+        .unwrap()
+}
+
+fn object(descriptor: Descriptor) -> ObjectId {
+    let Kind::Data {
+        value: Value::Object(object),
+        ..
+    } = descriptor.kind
+    else {
+        panic!("expected an own object property")
+    };
+    assert!(!descriptor.enumerable);
+    object
+}
+
+/// Built-in aliases preserve identity. Constructors and accessors keep their required attributes.
+#[test]
+fn original_functions() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let mut lookup = |root, key| own(&heap, &mut budget, root, key);
+    let values = object(lookup(Intrinsic::ArrayPrototype, Key::String("values")));
+    assert_eq!(
+        heap.kind(values).unwrap(),
+        ObjectKind::Builtin(Builtin::Array(ArrayMethod::Values))
+    );
+    assert_eq!(
+        values,
+        object(lookup(
+            Intrinsic::ArrayPrototype,
+            Key::Symbol(WellKnownSymbol::Iterator)
+        ))
+    );
+    assert_eq!(
+        object(lookup(Intrinsic::Number, Key::String("parseInt"))),
+        object(lookup(Intrinsic::Global, Key::String("parseInt")))
+    );
+    let proto = lookup(Intrinsic::Function, Key::String("prototype"));
+    assert!(!proto.configurable);
+    assert!(matches!(
+        proto.kind,
+        Kind::Data {
+            writable: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        heap.kind(object(proto)).unwrap(),
+        ObjectKind::Builtin(Builtin::Function(FunctionMethod::Prototype))
+    );
+    let accessors = lookup(Intrinsic::ObjectPrototype, Key::String("__proto__"));
+    assert!(accessors.configurable && !accessors.enumerable);
+    assert!(matches!(
+        accessors.kind,
+        Kind::Accessor {
+            get: Some(_),
+            set: Some(_)
+        }
+    ));
+    let tag = lookup(
+        Intrinsic::IteratorPrototype,
+        Key::Symbol(WellKnownSymbol::ToStringTag),
+    );
+    assert!(matches!(
+        tag.kind,
+        Kind::Accessor {
+            get: Some(_),
+            set: Some(_)
+        }
+    ));
+    let constant = lookup(Intrinsic::Symbol, Key::String("iterator"));
+    assert!(!constant.configurable && !constant.enumerable);
+    let Kind::Data {
+        value,
+        writable: false,
+    } = constant.kind
+    else {
+        panic!("expected constant")
+    };
+    assert_eq!(
+        value,
+        Value::Symbol(heap.well_known(WellKnownSymbol::Iterator).unwrap())
+    );
+}
+
+/// The abstract typed array constructor is reachable only through the prototype chain.
+#[test]
+fn typed_arrays() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let abstract_constructor = heap.intrinsic(Intrinsic::TypedArray).unwrap();
+    let global = heap.intrinsic(Intrinsic::Global).unwrap();
+    let key = key(&heap, &mut budget, Key::String("TypedArray"));
+    assert!(
+        heap.own(&Local, &mut budget, global, key)
+            .unwrap()
+            .is_none()
+    );
+    let ctor = heap.intrinsic(Intrinsic::Uint8ClampedArray).unwrap();
+    assert_eq!(heap.prototype(ctor).unwrap(), Some(abstract_constructor));
+    for root in [
+        Intrinsic::Uint8ClampedArray,
+        Intrinsic::Uint8ClampedArrayPrototype,
+    ] {
+        let size = own(&heap, &mut budget, root, Key::String("BYTES_PER_ELEMENT"));
+        assert!(!size.enumerable && !size.configurable);
+        assert!(matches!(
+            size.kind,
+            Kind::Data {
+                value: Value::Number(1.0),
+                writable: false
+            }
+        ));
+    }
+    let shared = object(own(
+        &heap,
+        &mut budget,
+        Intrinsic::ArrayPrototype,
+        Key::String("toString"),
+    ));
+    assert_eq!(
+        object(own(
+            &heap,
+            &mut budget,
+            Intrinsic::TypedArrayPrototype,
+            Key::String("toString")
+        )),
+        shared
+    );
+}
+
+/// Deleting the global constructor cannot redirect errors or affect a separate realm.
+#[test]
+fn independent_realms() {
+    let policy = Policy::default();
+    let mut a = Budget::new(&policy);
+    let mut b = Budget::new(&policy);
+    let mut one = ready(initialize(&Local, &mut a)).unwrap();
+    let two = ready(initialize(&Local, &mut b)).unwrap();
+    let key = key(&one, &mut a, Key::String("TypeError"));
+    let global = one.intrinsic(Intrinsic::Global).unwrap();
+    assert!(one.delete(&Local, &mut a, global, key).unwrap());
+    assert!(one.own(&Local, &mut a, global, key).unwrap().is_none());
+    let first = ready(guest_error(&Local, &mut a, &mut one, ErrorKind::Type)).unwrap();
+    let second = ready(guest_error(&Local, &mut a, &mut one, ErrorKind::Type)).unwrap();
+    assert_ne!(first, second);
+    let Value::Object(id) = first else {
+        panic!("expected an exception object")
+    };
+    assert_eq!(one.kind(id).unwrap(), ObjectKind::Error);
+    assert_eq!(
+        one.prototype(id).unwrap(),
+        Some(one.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
+    );
+    assert_eq!(
+        object(own(
+            &two,
+            &mut b,
+            Intrinsic::Global,
+            Key::String("TypeError")
+        )),
+        two.intrinsic(Intrinsic::TypeError).unwrap()
+    );
+}
+
+/// Exhaustion releases newly allocated storage without releasing earlier charges or spent work.
+#[test]
+fn failed_initialization() {
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(200));
+    let mut budget = Budget::new(&policy);
+    budget.charge(&Local, Resource::MemoryBytes, 7).unwrap();
+    assert!(matches!(
+        ready(initialize(&Local, &mut budget)),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+    assert_eq!(budget.used(Resource::MemoryBytes), 7);
+    assert!(budget.used(Resource::Fuel) > 0);
+    assert_eq!(budget.used(Resource::HostOperations), 0);
+}
