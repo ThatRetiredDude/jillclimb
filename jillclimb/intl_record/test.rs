@@ -111,3 +111,42 @@ fn failed_record() {
             .is_none()
     );
 }
+
+/// String inventories preserve order, duplicates and UTF-16 spelling.
+/// Each call creates a separate mutable array, including empty lists.
+#[test]
+fn string_lists() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let mut previous = None;
+    for values in [&["latn", "🦆", "latn"][..], &[], &["latn", "🦆", "latn"]] {
+        let size = Size::strings(&Local, &mut budget, values.iter().copied()).unwrap();
+        ready(heap.reserve(&Local, &mut budget, size.slots, size.units)).unwrap();
+        let mut batch = heap.batch();
+        let Value::Object(id) =
+            intl_record::strings(&Local, &mut budget, &mut batch, values.iter().copied()).unwrap()
+        else {
+            panic!("missing array")
+        };
+        budget.check(&Local).unwrap();
+        batch.commit();
+        assert_ne!(Some(id), previous);
+        previous = Some(id);
+        assert_eq!(
+            heap.kind(id).unwrap(),
+            ObjectKind::Array {
+                length: u32::try_from(values.len()).unwrap(),
+                writable: true
+            }
+        );
+        for (i, expected) in values.iter().enumerate() {
+            let value = get(&heap, &mut budget, id, &i.to_string()).unwrap();
+            assert!(
+                units(&heap, value)
+                    .iter()
+                    .copied()
+                    .eq(expected.encode_utf16())
+            );
+        }
+    }
+}

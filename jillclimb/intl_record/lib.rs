@@ -7,7 +7,7 @@
 use array_like::{array_from_list, create_index, list_capacity};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
-use policy::{Budget, Fault};
+use policy::{Budget, Fault, Host, Resource};
 use property::Descriptor;
 use value::{ObjectId, PropertyKey, Value};
 
@@ -36,6 +36,25 @@ pub struct Size {
 impl Size {
     pub const fn array() -> Self {
         Self { slots: 1, units: 0 }
+    }
+
+    /// Bound a fresh array of strings, including its indexed data properties.
+    pub fn strings<'a, H>(
+        host: &H,
+        budget: &mut Budget,
+        names: impl ExactSizeIterator<Item = &'a str>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        budget.check(host)?;
+        let (slots, units) = list_capacity(names.len()).ok_or(Fault::Overflow)?;
+        let mut size = Self { slots, units };
+        for name in names {
+            budget.charge(host, Resource::Fuel, 1)?;
+            size = size.add(1, name.len())?;
+        }
+        Ok(size)
     }
 
     pub fn record<'a, E, D>(
@@ -180,4 +199,25 @@ fn part_fields<'a>(
     fields
         .into_iter()
         .chain(source.map(|source| ("source", Data::String(source.name()))))
+}
+
+/// Build a fresh array after reserving `Size::strings`. The caller
+/// supplies its unpublished heap batch and commits after its final check.
+pub fn strings<'a, H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    names: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<Value, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let list = array_from_list(host, budget, heap, &[])?;
+    for (i, name) in names.enumerate() {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let index = u32::try_from(i).map_err(|_| Fault::Overflow)?;
+        let item = heap.intern_str(host, budget, name)?;
+        create_index(host, budget, heap, list, index, Value::String(item))?;
+    }
+    Ok(Value::Object(list))
 }
