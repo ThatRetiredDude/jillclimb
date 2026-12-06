@@ -14,7 +14,7 @@ use disposal::{Action, List, Mode, Stack};
 use duration::Duration;
 use heap::{
     ActiveIterator, GeneratorState, Heap, HeapHost, HeapSlot, Integrity, JointItem, JointIterator,
-    JointKind, ObjectKind, ProxyKind, ProxySlots, ZipMode,
+    JointKind, ObjectKind, PrivateBinding, PrivateElement, PrivateSet, ProxyKind, ProxySlots, ZipMode,
 };
 use heap_record::{KeyRole, Record};
 use intrinsic::{Builtin, FunctionMethod, Intrinsic, IteratorField, WellKnownSymbol};
@@ -4770,7 +4770,7 @@ fn private_snapshot_links() {
             Record::Private {
                 owner,
                 name: name(1),
-                element: heap::PrivateElement::Field(Value::Null),
+                member: heap_record::PrivateMember::Own(heap::PrivateElement::Field(Value::Null)),
             },
         ],
         &[],
@@ -4780,23 +4780,32 @@ fn private_snapshot_links() {
         let host = Provider::default();
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
-        finish(heap.reserve(&host, &mut budget, 8, 0)).unwrap();
-        assert_eq!(
-            heap.create_object(&host, &mut budget, ObjectKind::Ordinary, None),
-            Ok(owner)
-        );
-        let kind = ObjectKind::Function {
+        finish(heap.reserve(&host, &mut budget, 10, 0)).unwrap();
+        let prototype = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let kind = |function, home| ObjectKind::Function {
             program: 0,
-            function: 0,
+            function,
             environment: 0,
-            home: None,
+            home: Some(home),
         };
-        let get = heap.create_object(&host, &mut budget, kind, None).unwrap();
-        let set = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let owner = heap
+            .create_object(&host, &mut budget, kind(0, prototype), None)
+            .unwrap();
+        let method = heap
+            .create_object(&host, &mut budget, kind(1, owner), None)
+            .unwrap();
+        let get = heap
+            .create_object(&host, &mut budget, kind(2, owner), None)
+            .unwrap();
+        let set = heap
+            .create_object(&host, &mut budget, kind(3, owner), None)
+            .unwrap();
         let integer = BigIntId::new(77);
         let elements = [
             heap::PrivateElement::Field(Value::Null),
-            heap::PrivateElement::Method(get),
+            heap::PrivateElement::Method(method),
             heap::PrivateElement::Accessor {
                 get: Some(get),
                 set: Some(set),
@@ -4809,7 +4818,9 @@ fn private_snapshot_links() {
                     .unwrap()
             );
         }
-        let later = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let later = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
         assert_eq!(
             heap.set_private(&host, &mut budget, owner, name(1), Value::Object(later)),
             Ok(heap::PrivateSet::Written)
@@ -4828,8 +4839,8 @@ fn private_snapshot_links() {
             None,
             Some((field + 1, Atom::U32(7))),
             Some((field + 2, Atom::U32(0))),
-            Some((field + 3, Atom::U8(3))),
-            Some((field + 5, Atom::U32(3))),
+            Some((field + 3, Atom::U8(255))),
+            Some((field + 5, Atom::U32(5))),
             Some((method + 2, Atom::U32(1))),
             Some((method + 4, Atom::U32(7))),
             Some((accessor + 5, Atom::U32(0))),
@@ -4845,7 +4856,15 @@ fn private_snapshot_links() {
                 &host,
                 &mut restored,
                 &mut input,
-                |external| external == kind || external == ObjectKind::BigInt(integer),
+                |external| {
+                    matches!(
+                        external,
+                        ObjectKind::Function {
+                            function: 0..=3,
+                            ..
+                        }
+                    ) || external == ObjectKind::BigInt(integer)
+                },
             ));
             if mutation.is_some() {
                 assert!(matches!(staged, Err(SnapshotError::Invalid)));
@@ -4854,13 +4873,14 @@ fn private_snapshot_links() {
                 let target = staged.unwrap();
                 input.finish().unwrap();
                 assert_eq!(
-                    target.private_at(3),
-                    Ok(Some((
-                        name(1),
-                        heap::PrivateElement::Field(Value::Object(later))
-                    )))
+                    target.private_at(5),
+                    Ok(Some(heap::PrivateBinding::Field(name(1))))
                 );
-                assert_eq!(target.private_at(7), Ok(None));
+                assert_eq!(
+                    target.private(&host, &mut restored, owner, name(1)),
+                    Ok(Some(heap::PrivateElement::Field(Value::Object(later))))
+                );
+                assert_eq!(target.private_at(later.index()), Ok(None));
                 assert_eq!(Packet::capture(&host, &restored, &target).0.0, data.0);
             }
             assert_eq!(host.live.get(), 1);
@@ -5115,6 +5135,190 @@ fn restored_display_names() {
             assert_eq!(host.live.get(), 0);
         }
         assert_eq!(accepted, 42);
+    }
+}
+
+/// A private method group refers to shared class definitions even if
+/// its receiver is the class. Restore rejects partial or redirected groups.
+#[test]
+fn private_method_snapshots() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 16, 0)).unwrap();
+        let guest = |function, home| ObjectKind::Function {
+            program: 0,
+            environment: 1,
+            function,
+            home: Some(home),
+        };
+        let prototype = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let class = heap
+            .create_object(&host, &mut budget, guest(0, prototype), None)
+            .unwrap();
+        let receiver = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let name = |n| value::PrivateId::new(n).unwrap();
+        let mut captures = Vec::new();
+        for (function, key, is_static) in [
+            (1, 1, false),
+            (2, 2, true),
+            (3, 3, false),
+            (4, 1, false),
+            (5, 2, true),
+        ] {
+            let mut batch = heap.batch();
+            let home = if is_static { class } else { prototype };
+            let id = batch
+                .create_object(&host, &mut budget, guest(function, home), None)
+                .unwrap();
+            captures.push(id);
+            let element = match function {
+                1 | 5 => PrivateElement::Accessor {
+                    get: Some(id),
+                    set: None,
+                },
+                3 => PrivateElement::Method(id),
+                _ => PrivateElement::Accessor {
+                    get: None,
+                    set: Some(id),
+                },
+            };
+            assert!(
+                batch
+                    .define_private_method(&host, &mut budget, class, name(key), element, is_static)
+                    .unwrap()
+            );
+        }
+        let start = heap.slot_count().unwrap();
+        for owner in [class, receiver] {
+            assert!(finish(heap.add_instance_methods(&host, &mut budget, class, owner)).unwrap());
+        }
+        let later = heap
+            .create_object(&host, &mut budget, guest(6, prototype), None)
+            .unwrap();
+        let (data, checkpoint) = Packet::capture(&host, &budget, &heap);
+        let positions: Vec<_> = data
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(index, atom)| (*atom == Atom::U8(15)).then_some(index))
+            .collect();
+        let [accessor, own, method, _, _, first, second] = positions[..] else {
+            panic!("unexpected private records");
+        };
+        let pair = PrivateElement::Accessor {
+            get: Some(captures[0]),
+            set: Some(captures[3]),
+        };
+        let allowed = |kind| {
+            matches!(
+                kind,
+                ObjectKind::Function {
+                    program: 0,
+                    environment: 1,
+                    function: 0..=6,
+                    ..
+                }
+            )
+        };
+        let mut packet = data.clone();
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
+        let mut target = finish(Heap::stage_snapshot(
+            &host,
+            &mut resumed,
+            &mut input,
+            allowed,
+        ))
+        .unwrap();
+        input.finish().unwrap();
+        assert_eq!(Packet::capture(&host, &resumed, &target).0.0, data.0);
+        assert_eq!(
+            target.private_at(captures[0].index() + 1),
+            Ok(Some(PrivateBinding::Method {
+                name: name(1),
+                class,
+                element: pair,
+                is_static: false,
+            }))
+        );
+        assert_eq!(
+            target.private_at(start),
+            Ok(Some(PrivateBinding::Instance(name(3))))
+        );
+        for owner in [receiver, class] {
+            assert_eq!(
+                target.private(&host, &mut resumed, owner, name(1)),
+                Ok(Some(pair))
+            );
+            assert_eq!(
+                target.private(&host, &mut resumed, owner, name(3)),
+                Ok(Some(PrivateElement::Method(captures[2])))
+            );
+            assert_eq!(
+                target.set_private(&host, &mut resumed, owner, name(1), Value::Null),
+                Ok(PrivateSet::Setter(captures[3]))
+            );
+            assert!(
+                !finish(target.add_instance_methods(&host, &mut resumed, class, owner)).unwrap()
+            );
+        }
+        assert_eq!(
+            target.private(&host, &mut resumed, receiver, name(2)),
+            Ok(None)
+        );
+        assert_eq!(
+            target.private(&host, &mut resumed, class, name(2)),
+            Ok(Some(PrivateElement::Accessor {
+                get: Some(captures[4]),
+                set: Some(captures[1]),
+            }))
+        );
+        drop(target);
+        let reject = |mut packet: Packet| {
+            let (mut input, mut resumed) =
+                Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
+            assert!(matches!(
+                finish(Heap::stage_snapshot(
+                    &host,
+                    &mut resumed,
+                    &mut input,
+                    allowed
+                )),
+                Err(SnapshotError::Invalid)
+            ));
+            assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 1);
+        };
+        for (pos, replacement) in [
+            (accessor + 3, Atom::U8(2)),
+            (accessor + 5, Atom::U32(captures[3].index())),
+            (accessor + 7, Atom::U32(later.index())),
+            (own + 3, Atom::U8(4)),
+            (own + 5, Atom::U32(captures[0].index())),
+            (method + 1, Atom::U32(receiver.index())),
+            (method + 4, Atom::U32(later.index())),
+            (first + 2, Atom::U32(2)),
+            (first + 4, Atom::U32(0)),
+            (first + 4, Atom::U32(captures[1].index() + 1)),
+            (first + 4, Atom::U32(start)),
+            (first + 4, Atom::U32(later.index())),
+            (second + 1, Atom::U32(prototype.index())),
+        ] {
+            let mut packet = data.clone();
+            packet.0[pos] = replacement;
+            reject(packet);
+        }
+        let mut swapped = data.clone();
+        for i in 0..5 {
+            swapped.0.swap(first + i, second + i);
+        }
+        reject(swapped);
     }
 }
 

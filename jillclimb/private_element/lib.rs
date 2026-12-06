@@ -99,19 +99,43 @@ pub enum PrivateSet {
     Setter(ObjectId),
 }
 
-/// Definitions retained on a class become brands only on its instances.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum Role {
-    Installed,
-    InstanceDefinition,
+/// Lexical and code references to check against the other restored stores.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PrivateBinding {
+    Field(PrivateId),
+    Method {
+        name: PrivateId,
+        class: ObjectId,
+        element: PrivateElement,
+        is_static: bool,
+    },
+    Instance(PrivateId),
+}
+
+/// An instance refers to its class's shared method or accessor pair.
+/// A retained definition alone does not brand the constructor.
+#[derive(Clone, Copy)]
+pub enum Member {
+    Own(PrivateElement),
+    Definition(PrivateElement),
+    Instance(NonZeroU32),
+}
+
+impl Member {
+    pub fn pair(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Own(a), Self::Own(b)) => Some(Self::Own(a.pair(b)?)),
+            (Self::Definition(a), Self::Definition(b)) => Some(Self::Definition(a.pair(b)?)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub struct Link {
     pub owner: ObjectId,
-    pub role: Role,
     pub name: PrivateId,
-    pub element: PrivateElement,
+    pub member: Member,
     pub previous: Option<NonZeroU32>,
 }
 
@@ -120,10 +144,51 @@ impl Link {
         if self.owner != owner
             || index.get() <= owner.index()
             || self.previous.is_some_and(|p| p >= index)
+            || matches!(self.member, Member::Instance(origin) if origin >= index)
         {
             return Err(Fault::InvalidState);
         }
         Ok(())
+    }
+
+    pub const fn binding(self) -> PrivateBinding {
+        match self.member {
+            Member::Own(PrivateElement::Field(_)) => PrivateBinding::Field(self.name),
+            Member::Own(element) | Member::Definition(element) => PrivateBinding::Method {
+                name: self.name,
+                class: self.owner,
+                element,
+                is_static: matches!(self.member, Member::Own(_)),
+            },
+            Member::Instance(_) => PrivateBinding::Instance(self.name),
+        }
+    }
+
+    /// Only a constructor definition for the same name can supply the
+    /// captured functions. Each function must precede the installed brand.
+    pub fn capture<E>(
+        self,
+        origin: NonZeroU32,
+        name: PrivateId,
+        installed: u32,
+    ) -> Result<PrivateElement, Fault<E>> {
+        self.check(self.owner, origin)?;
+        let Member::Definition(element) = self.member else {
+            return Err(Fault::InvalidState);
+        };
+        if origin.get() >= installed
+            || name != self.name
+            || matches!(element, PrivateElement::Field(_))
+        {
+            return Err(Fault::InvalidState);
+        }
+        element.check_functions(|id| {
+            if id.index() >= installed {
+                return Err(Fault::InvalidState);
+            }
+            Ok(())
+        })?;
+        Ok(element)
     }
 
     /// Every link follows its owner and points strictly backwards. The
@@ -140,8 +205,15 @@ impl Link {
         while let Some(index) = next {
             let link = read(index.get())?;
             link.check(owner, index)?;
-            if link.role == Role::Installed && link.name == name {
-                return Ok(Some((index.get(), link.element)));
+            if link.name == name {
+                match link.member {
+                    Member::Own(element) => return Ok(Some((index.get(), element))),
+                    Member::Instance(origin) => {
+                        let element = read(origin.get())?.capture(origin, name, index.get())?;
+                        return Ok(Some((index.get(), element)));
+                    }
+                    Member::Definition(_) => {}
+                }
             }
             next = link.previous;
         }

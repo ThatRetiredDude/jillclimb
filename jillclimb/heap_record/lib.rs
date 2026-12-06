@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroU32;
+
 use buffers::BufferId;
 use collator_style::{CaseFirst, Sensitivity, Usage};
 use collection::{CollectionId, CollectionIterator};
@@ -19,6 +21,8 @@ use property::{Descriptor, Kind};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use typed_array::{DataView, TypedArray};
 use value::{BigIntId, ObjectId, PrivateId, PropertyKey, StringId, SymbolId, Value};
+
+pub use private_element::Member as PrivateMember;
 
 /// Indices in a record remain untrusted until the heap checks all references.
 pub enum Record {
@@ -39,7 +43,7 @@ pub enum Record {
     Private {
         owner: ObjectId,
         name: PrivateId,
-        element: PrivateElement,
+        member: PrivateMember,
     },
     Template {
         program: u32,
@@ -157,24 +161,34 @@ impl Record {
             Self::Private {
                 owner,
                 name,
-                element,
+                member,
             } => {
                 out.u8(15)?;
                 out.u32(owner.index())?;
                 out.u32(name.index())?;
-                match element {
-                    PrivateElement::Field(value) => {
+                let definition = matches!(member, PrivateMember::Definition(_));
+                match member {
+                    PrivateMember::Own(PrivateElement::Field(value)) => {
                         out.u8(0)?;
                         out.value(value)
                     }
-                    PrivateElement::Method(function) => {
-                        out.u8(1)?;
+                    PrivateMember::Own(PrivateElement::Method(function))
+                    | PrivateMember::Definition(PrivateElement::Method(function)) => {
+                        out.u8(if definition { 3 } else { 1 })?;
                         out.u32(function.index())
                     }
-                    PrivateElement::Accessor { get, set } => {
-                        out.u8(2)?;
+                    PrivateMember::Own(PrivateElement::Accessor { get, set })
+                    | PrivateMember::Definition(PrivateElement::Accessor { get, set }) => {
+                        out.u8(if definition { 4 } else { 2 })?;
                         write_index(out, get.map(ObjectId::index))?;
                         write_index(out, set.map(ObjectId::index))
+                    }
+                    PrivateMember::Instance(origin) => {
+                        out.u8(5)?;
+                        out.u32(origin.get())
+                    }
+                    PrivateMember::Definition(PrivateElement::Field(_)) => {
+                        Err(SnapshotError::Invalid)
                     }
                 }
             }
@@ -288,13 +302,26 @@ impl Record {
             15 => Ok(Self::Private {
                 owner: ObjectId::new(input.u32()?),
                 name: PrivateId::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
-                element: match input.u8()? {
-                    0 => PrivateElement::Field(input.value()?),
-                    1 => PrivateElement::Method(ObjectId::new(input.u32()?)),
-                    2 => PrivateElement::Accessor {
-                        get: read_index(input)?.map(ObjectId::new),
-                        set: read_index(input)?.map(ObjectId::new),
-                    },
+                member: match input.u8()? {
+                    0 => PrivateMember::Own(PrivateElement::Field(input.value()?)),
+                    tag @ 1..=4 => {
+                        let element = if matches!(tag, 1 | 3) {
+                            PrivateElement::Method(ObjectId::new(input.u32()?))
+                        } else {
+                            PrivateElement::Accessor {
+                                get: read_index(input)?.map(ObjectId::new),
+                                set: read_index(input)?.map(ObjectId::new),
+                            }
+                        };
+                        if matches!(tag, 3 | 4) {
+                            PrivateMember::Definition(element)
+                        } else {
+                            PrivateMember::Own(element)
+                        }
+                    }
+                    5 => PrivateMember::Instance(
+                        NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
+                    ),
                     _ => return Err(SnapshotError::Invalid),
                 },
             }),

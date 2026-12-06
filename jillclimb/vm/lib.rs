@@ -20,7 +20,7 @@ use extension::{ExtensionHost, ExtensionId, HostBinding};
 use frames::{Arguments, Stack, View};
 use functions::Invocation;
 use handler::Handler;
-use heap::{Heap, ObjectKind, PrivateElement, ProxyKind};
+use heap::{Heap, ObjectKind, PrivateBinding, ProxyKind};
 use intrinsic::{Builtin, JsonMethod};
 use jobs::{JobHost, Jobs};
 use lexical::Bindings;
@@ -985,12 +985,12 @@ impl<H: Runtime> State<H> {
             let mut unclaimed = input.expected(Resource::Frames);
             for index in 0..heap.slot_count()? {
                 input.work(1)?;
-                if let Some((name, element)) = heap.private_at(index)? {
+                if let Some(binding) = heap.private_at(index)? {
                     // TODO(anp) Validate method and accessor roles together
                     // with the corresponding class definitions.
-                    if !matches!(element, PrivateElement::Field(_)) {
+                    let PrivateBinding::Field(name) = binding else {
                         return Err(SnapshotError::Invalid);
-                    }
+                    };
                     self.environments
                         .check_private(name)
                         .map_err(|_| SnapshotError::Invalid)?;

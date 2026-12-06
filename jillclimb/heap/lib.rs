@@ -13,7 +13,7 @@ use heap_record::{KeyRole, Record};
 use heap_storage::Storage;
 use intrinsic::{Builtin, Intrinsic, IteratorField, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
-use private_element::{Link, Role};
+use private_element::{Link, Member};
 use property::{Change, Descriptor, Kind, Partial, array_index};
 use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -28,7 +28,7 @@ pub use object_kind::{
     ActiveIterator, ArrayIteration, AsyncGenerator, GeneratorState, JointIterator, JointKind,
     ObjectKind, ProxyKind, ProxySlots, ZipMode,
 };
-pub use private_element::{PrivateElement, PrivateSet};
+pub use private_element::{PrivateBinding, PrivateElement, PrivateSet};
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 
@@ -62,13 +62,10 @@ impl<H: HeapHost> Heap<H> {
         encode(self.cursor.slots)
     }
 
-    /// External lexical identity to check after restoring environments.
-    pub fn private_at(
-        &self,
-        index: u32,
-    ) -> Result<Option<(PrivateId, PrivateElement)>, Fault<H::Error>> {
+    /// External class and code references to check after restoring environments.
+    pub fn private_at(&self, index: u32) -> Result<Option<PrivateBinding>, Fault<H::Error>> {
         if let Entry::Private(link) = self.slot(index)? {
-            Ok(Some((link.name, link.element)))
+            Ok(Some(link.binding()))
         } else {
             Ok(None)
         }
@@ -1315,11 +1312,15 @@ impl<H: HeapHost> Heap<H> {
         charge()?;
         Link::find(object, name, self.object(object)?.private, |index| {
             charge()?;
-            let Entry::Private(link) = self.slot(index)? else {
-                return Err(Fault::InvalidState.into());
-            };
-            Ok(link)
+            Ok(self.private_entry(index)?)
         })
+    }
+
+    fn private_entry(&self, index: u32) -> Result<Link, Fault<H::Error>> {
+        let Entry::Private(link) = self.slot(index)? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(link)
     }
 
     fn check_private_functions(&self, element: PrivateElement) -> Result<(), Fault<H::Error>> {
@@ -1349,7 +1350,7 @@ impl<H: HeapHost> Heap<H> {
         if let PrivateElement::Field(value) = element {
             self.check_value(value)?;
         }
-        self.link_private(host, budget, owner, name, element, Role::Installed)?;
+        self.link_private(host, budget, owner, name, Member::Own(element))?;
         Ok(true)
     }
 
@@ -1359,8 +1360,7 @@ impl<H: HeapHost> Heap<H> {
         budget: &mut Budget,
         owner: ObjectId,
         name: PrivateId,
-        element: PrivateElement,
-        role: Role,
+        member: Member,
     ) -> Result<(), Fault<H::Error>> {
         self.writable(offset(owner.index())?)?;
         let mut object = self.object(owner)?;
@@ -1369,8 +1369,7 @@ impl<H: HeapHost> Heap<H> {
         let link = Link {
             owner,
             name,
-            element,
-            role,
+            member,
             previous,
         };
         self.link_entry(host, budget, owner, object, Entry::Private(link))
@@ -1397,7 +1396,7 @@ impl<H: HeapHost> Heap<H> {
         while let Some(index) = next {
             let link = self.class_member(host, budget, class, index)?;
             next = link.previous;
-            if link.role == Role::InstanceDefinition {
+            if matches!(link.member, Member::Definition(_)) {
                 if old.is_some() && self.private(host, budget, receiver, link.name)?.is_some() {
                     return Ok(false);
                 }
@@ -1416,10 +1415,10 @@ impl<H: HeapHost> Heap<H> {
         while let Some(index) = next {
             let link = batch.class_member(host, budget, class, index)?;
             next = link.previous;
-            if link.role == Role::InstanceDefinition {
+            if matches!(link.member, Member::Definition(_)) {
                 let installed = Link {
                     owner: receiver,
-                    role: Role::Installed,
+                    member: Member::Instance(index),
                     previous,
                     ..link
                 };
@@ -1443,9 +1442,7 @@ impl<H: HeapHost> Heap<H> {
         index: NonZeroU32,
     ) -> Result<Link, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
-        let Entry::Private(link) = self.slot(index.get())? else {
-            return Err(Fault::InvalidState);
-        };
+        let link = self.private_entry(index.get())?;
         link.check(class, index)?;
         Ok(link)
     }
@@ -1474,7 +1471,7 @@ impl<H: HeapHost> Heap<H> {
                     return Err(Fault::InvalidState);
                 };
                 budget.check(host)?;
-                link.element = PrivateElement::Field(value);
+                link.member = Member::Own(PrivateElement::Field(value));
                 Ok(PrivateSet::Written)
             }
         }
@@ -2738,17 +2735,11 @@ impl<H: HeapHost> Heap<H> {
                         role,
                     }
                 }
-                Entry::Private(link) => {
-                    // TODO(anp) Preserve method definitions after validating their code roles.
-                    if link.role == Role::InstanceDefinition {
-                        return Err(Fault::Unsupported.into());
-                    }
-                    Record::Private {
-                        owner: link.owner,
-                        name: link.name,
-                        element: link.element,
-                    }
-                }
+                Entry::Private(link) => Record::Private {
+                    owner: link.owner,
+                    name: link.name,
+                    member: link.member,
+                },
                 // TODO(anp) Encode live bindings once restore can verify environment owners.
                 Entry::Export { .. }
                 | Entry::Namespace(_)
@@ -2994,21 +2985,12 @@ impl<H: HeapHost> Heap<H> {
                 Record::Private {
                     owner,
                     name,
-                    element,
+                    member,
                 } => {
-                    if !linked || self.private_link(owner, name, || input.work(1))?.is_some() {
+                    if !linked {
                         return Err(SnapshotError::Invalid);
                     }
-                    self.check_private_functions(element)?;
-                    let current = NonZeroU32::new(encode(index)?).ok_or(SnapshotError::Invalid)?;
-                    let previous = self.object_mut(owner)?.private.replace(current);
-                    Entry::Private(Link {
-                        owner,
-                        role: Role::Installed,
-                        name,
-                        element,
-                        previous,
-                    })
+                    self.read_private(input, owner, name, member)?
                 }
                 Record::ForIn(object) => Entry::ForIn(ForIn {
                     object,
@@ -3152,6 +3134,7 @@ impl<H: HeapHost> Heap<H> {
     where
         R: Reader,
     {
+        let mut installed_end = 0;
         for (index, slot) in self.slots()?.iter().enumerate() {
             input.work(1)?;
             match slot.0 {
@@ -3189,8 +3172,8 @@ impl<H: HeapHost> Heap<H> {
                         return Err(SnapshotError::Invalid);
                     }
                 }
-                Entry::Private(link) => {
-                    if let PrivateElement::Field(value) = link.element {
+                Entry::Private(link) => match link.member {
+                    Member::Own(PrivateElement::Field(value)) => {
                         if let Value::BigInt(id) = value
                             && !external(ObjectKind::BigInt(id))
                         {
@@ -3198,7 +3181,21 @@ impl<H: HeapHost> Heap<H> {
                         }
                         self.check_value(value)?;
                     }
-                }
+                    Member::Own(element) | Member::Definition(element) => {
+                        let purpose = if matches!(link.member, Member::Own(_)) {
+                            ClassMember::StaticMethod
+                        } else {
+                            ClassMember::InstanceMethod
+                        };
+                        self.check_method(encode(index)?, link.owner, element, purpose)?;
+                    }
+                    Member::Instance(origin) => {
+                        if index >= installed_end {
+                            installed_end =
+                                self.check_brand_group(input, index, link.owner, origin)?;
+                        }
+                    }
+                },
                 Entry::Empty
                 | Entry::Pending(..)
                 | Entry::Parameter(_)
@@ -3255,6 +3252,104 @@ impl<H: HeapHost> Heap<H> {
             previous: last.replace(index),
             cell,
         })
+    }
+
+    fn read_private<R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        owner: ObjectId,
+        name: PrivateId,
+        member: Member,
+    ) -> Result<Entry, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let index = NonZeroU32::new(encode(self.cursor.slots)?).ok_or(SnapshotError::Invalid)?;
+        let previous = self.object(owner)?.private;
+        let link = Link {
+            owner,
+            name,
+            member,
+            previous,
+        };
+        link.check(owner, index)?;
+        let mut next = previous;
+        while let Some(id) = next {
+            input.work(1)?;
+            let prior = self.private_entry(id.get())?;
+            prior.check(owner, id)?;
+            next = prior.previous;
+            // A derived constructor may stamp its own class object.
+            if prior.name == name
+                && !matches!((member, prior.member),
+                    (Member::Instance(origin), Member::Definition(_)) if origin == id)
+            {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        self.object_mut(owner)?.private = Some(index);
+        Ok(Entry::Private(link))
+    }
+
+    /// The first closure precedes its definition. A complementary
+    /// accessor can be attached later, but must be a distinct closure.
+    fn check_method(
+        &self,
+        index: u32,
+        class: ObjectId,
+        element: PrivateElement,
+        purpose: ClassMember,
+    ) -> Result<(), Fault<H::Error>> {
+        if matches!(element, PrivateElement::Accessor { get, set } if get == set) {
+            return Err(Fault::InvalidState);
+        }
+        let mut earlier = false;
+        element.check_functions(|id| {
+            self.member_functions(class, id, purpose)?;
+            earlier |= id.index() < index;
+            Ok(())
+        })?;
+        if !earlier {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
+    /// Installation appends the class's entire instance method list
+    /// in one batch. Verify the same order, receiver and captures once.
+    fn check_brand_group<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        start: usize,
+        owner: ObjectId,
+        origin: NonZeroU32,
+    ) -> Result<usize, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let class = self.private_entry(origin.get())?.owner;
+        let mut next = self.object(class)?.private;
+        let mut end = start;
+        while let Some(index) = next {
+            input.work(1)?;
+            let source = self.private_entry(index.get())?;
+            source.check(class, index)?;
+            next = source.previous;
+            if matches!(source.member, Member::Definition(_)) {
+                let brand = self.private_entry(encode(end)?)?;
+                if brand.owner != owner
+                    || !matches!(brand.member, Member::Instance(id) if id == index)
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+                source.capture(index, brand.name, encode(start)?)?;
+                end = end.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+        }
+        if end == start {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(end)
     }
 
     /// Reconstruct a forward queue and a reverse visit history in slot
@@ -4933,10 +5028,10 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         self.heap.member_functions(class, method, purpose)?;
         self.heap
             .writable_from(offset(class.index())?, self.floor)?;
-        let role = if is_static {
-            Role::Installed
+        let member = if is_static {
+            Member::Own(element)
         } else {
-            Role::InstanceDefinition
+            Member::Definition(element)
         };
         let mut next = self.heap.object(class)?.private;
         while let Some(index) = next {
@@ -4946,10 +5041,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
                 continue;
             }
             budget.check(host)?;
-            if link.role != role {
-                return Ok(false);
-            }
-            let Some(pair) = link.element.pair(element) else {
+            let Some(pair) = link.member.pair(member) else {
                 return Ok(false);
             };
             self.heap.floor = self.floor;
@@ -4957,13 +5049,12 @@ impl<'a, H: HeapHost> Batch<'a, H> {
                 return Err(Fault::InvalidState);
             };
             budget.check(host)?;
-            link.element = pair;
+            link.member = pair;
             self.commit();
             return Ok(true);
         }
         self.heap.floor = self.floor;
-        self.heap
-            .link_private(host, budget, class, name, element, role)?;
+        self.heap.link_private(host, budget, class, name, member)?;
         self.commit();
         Ok(true)
     }
