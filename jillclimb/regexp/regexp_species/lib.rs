@@ -17,6 +17,7 @@ use regexp_steps::Op;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+const CONSTRUCTOR: &[u8; 11] = b"constructor";
 
 #[derive(Debug)]
 pub enum Constructed {
@@ -72,30 +73,6 @@ enum After {
     Flags(ObjectId, regexp_steps::Resume),
 }
 
-fn selection<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    receiver: ObjectId,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    budget.charge(host, Resource::Fuel, 1)?;
-    match access::named(host, budget, heap, receiver, &b"constructor".map(u16::from))? {
-        Get::Getter(callee) => Ok(CallStep::Call {
-            callee,
-            receiver: Value::Object(receiver),
-            args: Arguments::None,
-            resume: Resume {
-                receiver,
-                after: After::Constructor,
-            },
-        }),
-        Get::Value(value) => from_constructor(host, budget, heap, receiver, value),
-    }
-}
-
 fn from_constructor<H>(
     host: &H,
     budget: &mut Budget,
@@ -113,30 +90,21 @@ where
         return Ok(CallStep::Complete(TYPE_ERROR));
     };
     let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species)?);
-    match access::get(host, budget, heap, ctor, key)? {
-        Get::Value(value) => Ok(CallStep::Complete(BuiltinStep::Return(value))),
-        Get::Getter(callee) => {
-            if matches!(
-                heap.kind(callee)?,
-                ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Species))
-            ) {
-                return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(ctor))));
-            }
-            Ok(CallStep::Call {
-                callee,
-                receiver: Value::Object(ctor),
-                args: Arguments::None,
-                resume: Resume {
-                    receiver,
-                    after: After::Species,
-                },
-            })
-        }
+    let step = proxy_trap::read_key(host, budget, heap, ctor, key, value)?;
+    if let CallStep::Call { callee, .. } = step
+        && heap.kind(callee)? == ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Species))
+    {
+        return Ok(CallStep::Complete(BuiltinStep::Return(value)));
     }
+    Ok(step.map_resume(|()| Resume {
+        receiver,
+        after: After::Species,
+    }))
 }
 
 /// Without program metadata a direct caller cannot classify a guest
-/// function or walk a bound target. Defer both to the VM before reading flags.
+/// function or walk a bound target. Defer them and proxies to the VM
+/// before reading flags.
 pub fn check_inert<H>(
     _budget: &mut Budget,
     heap: &Heap<H>,
@@ -148,7 +116,7 @@ where
     let kind = heap.kind(id)?;
     if matches!(
         kind,
-        ObjectKind::Function { .. } | ObjectKind::BoundFunction { .. }
+        ObjectKind::Function { .. } | ObjectKind::BoundFunction { .. } | ObjectKind::Proxy { .. }
     ) {
         return Err(Fault::Unsupported);
     }
@@ -185,7 +153,13 @@ pub fn species<H>(
 where
     H: HeapHost,
 {
-    let step = selection(host, budget, heap, receiver)?;
+    budget.charge(host, Resource::Fuel, 1)?;
+    let Get::Value(value) =
+        access::named(host, budget, heap, receiver, &CONSTRUCTOR.map(u16::from))?
+    else {
+        return Err(Fault::Unsupported);
+    };
+    let step = from_constructor(host, budget, heap, receiver, value)?;
     budget.check(host)?;
     match regexp_get::immediate(step)? {
         BuiltinStep::Return(value) => selected(budget, heap, value, check_inert),
@@ -216,7 +190,16 @@ pub async fn begin_with<H>(
 where
     H: HeapHost,
 {
-    let step = selection(host, budget, heap, receiver)?;
+    budget.charge(host, Resource::Fuel, 1)?;
+    let key = CONSTRUCTOR.map(u16::from);
+    let read = pin!(proxy_trap::read_named(host, budget, heap, receiver, &key)).await?;
+    let CallStep::Complete(BuiltinStep::Return(value)) = read else {
+        return Ok(Step::Other(read.map_resume(|()| Resume {
+            receiver,
+            after: After::Constructor,
+        })));
+    };
+    let step = from_constructor(host, budget, heap, receiver, value)?;
     pin!(prepare(host, budget, heap, receiver, step, check)).await
 }
 

@@ -6,9 +6,10 @@
 
 use core::pin::pin;
 
-use access::{Get, Set};
+use access::{Selection, Set};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, index_units};
+use intrinsic::ReflectMethod;
 use length::Length;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
@@ -57,6 +58,7 @@ enum After {
     Number(Conversion, primitive::Resume),
     Text(Conversion, text_primitive::Resume),
     Set,
+    Reflected,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -185,15 +187,11 @@ where
             Conversion::Raw,
         ),
     };
-    match access::named(host, budget, heap, id, name)? {
-        Get::Value(value) => pin!(how.begin(host, budget, heap, value)).await,
-        Get::Getter(callee) => Ok(CallStep::Call {
-            callee,
-            receiver: Value::Object(id),
-            args: Arguments::None,
-            resume: Resume(After::Get(how)),
-        }),
-    }
+    let step = pin!(proxy_trap::read_named(host, budget, heap, id, name)).await?;
+    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+        return Ok(step.map_resume(|()| Resume(After::Get(how))));
+    };
+    pin!(how.begin(host, budget, heap, value)).await
 }
 
 pub async fn resume<H>(
@@ -231,6 +229,16 @@ where
             pin!(how.finish(host, budget, heap, step)).await
         }
         After::Set => Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined))),
+        After::Reflected => {
+            let Value::Boolean(written) = value else {
+                return Err(Fault::InvalidState);
+            };
+            Ok(CallStep::Complete(if written {
+                BuiltinStep::Return(Value::Undefined)
+            } else {
+                TYPE_ERROR
+            }))
+        }
     }
 }
 
@@ -279,8 +287,8 @@ where
 }
 
 /// Publish a staged result atomically with an ordinary lastIndex write.
-/// A setter suspends before staging. After it returns, the caller must
-/// publish the result separately, without repeating the assignment.
+/// A setter or intercepted write suspends before staging. After success,
+/// the caller publishes the result without repeating the assignment.
 pub async fn assign_with<H>(
     host: &H,
     budget: &mut Budget,
@@ -296,12 +304,25 @@ where
     let name = LAST_INDEX.map(u16::from);
     let key = heap.find(host, budget, &name)?;
     let receiver = Value::Object(id);
+    let selection = if let Some(key) = key {
+        access::select(host, budget, heap, id, PropertyKey::String(key))?
+    } else {
+        access::select_named(host, budget, heap, id, &name)?
+    };
+    let descriptor = match selection {
+        Selection::Own(own) => Some(own),
+        Selection::Absent => None,
+        Selection::Namespace(_) => return Ok(CallStep::Complete(TYPE_ERROR)),
+        Selection::Proxy(owner) | Selection::Indexed(owner, _) => {
+            return pin!(intercepted(host, budget, heap, owner, key, value, receiver)).await;
+        }
+    };
     let action = if let Some(key) = key {
-        access::prepare_set(
+        access::prepare_descriptor(
             host,
             budget,
             heap,
-            id,
+            descriptor,
             PropertyKey::String(key),
             value,
             receiver,
@@ -357,4 +378,38 @@ where
             }))
         }
     }
+}
+
+/// Invoke the protected setter on the intercepting object. An inherited
+/// trap observes the same receiver as an ordinary inherited accessor.
+async fn intercepted<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    owner: ObjectId,
+    key: Option<StringId>,
+    value: Value,
+    receiver: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if key.is_none() {
+        pin!(heap.reserve(host, budget, 1, LAST_INDEX.len())).await?;
+    }
+    let mut batch = heap.batch();
+    let key = if let Some(key) = key {
+        key
+    } else {
+        batch.intern(host, budget, &LAST_INDEX.map(u16::from))?
+    };
+    let step = proxy_trap::reflect(
+        &batch,
+        ReflectMethod::Set,
+        Arguments::Four([Value::Object(owner), Value::String(key), value, receiver]),
+        Resume(After::Reflected),
+    )?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(step)
 }

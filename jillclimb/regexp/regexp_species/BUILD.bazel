@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
+        "//jillclimb/proxy_trap",
         "//jillclimb/regexp/regexp_get",
         "//jillclimb/regexp/regexp_host",
         "//jillclimb/regexp/regexp_index",

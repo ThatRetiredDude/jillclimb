@@ -215,3 +215,128 @@ fn non_global_result() {
     "#,
     );
 }
+
+/// Inherited traps see the original receiver. Search restores the
+/// position before reading a proxied result even if Reflect is shadowed.
+#[test]
+fn intercepted_search() {
+    check(
+        r#"
+        const token = {};
+        let log = "", index = -0, reject = false;
+        const parent = new Proxy({}, {
+            get(t, key, receiver) {
+                if (key !== "lastIndex" || receiver !== rx) throw 1;
+                log += "R";
+                return index;
+            },
+            set(t, key, value, receiver) {
+                if (key !== "lastIndex" || receiver !== rx) throw 2;
+                log += 1 / value < 0 ? "-" : "+";
+                if (reject) return false;
+                index = value;
+                return true;
+            }
+        });
+        const hit = new Proxy({}, { get(t, key, receiver) {
+            if (receiver !== hit || key !== "index") throw 3;
+            log += "I";
+            return token;
+        }});
+        const rx = { __proto__: parent, exec(s) {
+            log += "E";
+            index = 1;
+            return hit;
+        }};
+        Reflect.get = Reflect.set = function () { throw 4; };
+        const search = RegExp.prototype[Symbol.search];
+        const first = search.call(rx,"ab");
+        reject = true;
+        let caught = false;
+        try { search.call(rx,"ab"); } catch(e) { caught = e instanceof TypeError; }
+        first === token && 1/index < 0 && caught && log === "R+ER-IR+"
+    "#,
+    );
+}
+
+/// Proxied species selection precedes flags. Iterator publication waits
+/// for a successful lastIndex assignment and never repeats the write.
+#[test]
+fn intercepted_iteration() {
+    check(
+        r#"
+        let log = "", index = 99, reject = false;
+        const hit = new Proxy({}, { get(t, k) {
+            if (k !== "0") throw 1;
+            log += "W"; return "";
+        }});
+        const matcher = {
+            __proto__: new Proxy({}, {
+                get(t, k, r) {
+                    if (r !== matcher || k !== "lastIndex") throw 2;
+                    log += "L"; return index;
+                },
+                set(t, k, v, r) {
+                    if (r !== matcher || k !== "lastIndex") throw 3;
+                    log += "S" + v;
+                    if (reject) return false;
+                    index = v;
+                    return true;
+                }
+            }),
+            exec(s) { log += "E"; return hit; }
+        };
+        function make(obj, flags) {
+            if (obj !== rx || flags !== "vg") throw 4;
+            log += "M";
+            return matcher;
+        }
+        const ctor = new Proxy({}, { get(t, key, r) {
+            if (key !== Symbol.species || r !== ctor) throw 5;
+            log += "P"; return make;
+        }});
+        const rx = {
+            __proto__: new Proxy({}, { get(t, key, r) {
+                if (key !== "constructor" || r !== rx) throw 6;
+                log += "C"; return ctor;
+            }}),
+            lastIndex: 0,
+            get flags() { log += "F"; return "vg"; }
+        };
+        Reflect.get = Reflect.set = function () { throw 7; };
+        const all = RegExp.prototype[Symbol.matchAll];
+        const iter = all.call(rx, "🐛");
+        const result = iter.next();
+        reject = true;
+        let caught = false;
+        try { all.call(rx, "🐛"); } catch(e) { caught = e instanceof TypeError; }
+        !result.done && result.value === hit && caught && index === 2 &&
+            log === "CPFMS0EWLS2CPFMS0"
+    "#,
+    );
+}
+
+/// A branded matcher must classify a proxied constructor before reading
+/// flags, including after revocation.
+#[test]
+fn proxy_constructor_selection() {
+    check(
+        r#"
+        const rx = /a/;
+        let log = "";
+        const candidate = Proxy.revocable(function () {}, {
+            construct() { log += "M"; return { exec() { return null; } }; }
+        });
+        rx.constructor = { [Symbol.species]: candidate.proxy };
+        Object.defineProperty(rx, "flags", { get() { log += "F"; return ""; } });
+        const all = RegExp.prototype[Symbol.matchAll];
+        const ended = all.call(rx,"a").next().done;
+        candidate.revoke();
+        let first = false, second = false;
+        try { all.call(rx,"a"); } catch(e) { first = e instanceof TypeError; }
+        rx.constructor[Symbol.species] = new Proxy(() => {}, {});
+        try { all.call(rx,"a"); } catch(e) { second = e instanceof TypeError; }
+        ended && first && second && log === "FMF"
+    "#,
+    );
+}
