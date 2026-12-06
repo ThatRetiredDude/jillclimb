@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "region",
+    src = "lib.rs",
+    visibility = ["//jillclimb/bytecode/validation:__pkg__"],
+    deps = [
+        "//jillclimb/bytecode/records",
+        "//jillclimb/bytecode/sections",
+    ],
+)

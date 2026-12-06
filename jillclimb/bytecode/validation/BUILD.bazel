@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/bytecode/flow",
         "//jillclimb/bytecode/module_rows",
         "//jillclimb/bytecode/records",
+        "//jillclimb/bytecode/region",
         "//jillclimb/bytecode/sections",
         "//jillclimb/policy",
     ],

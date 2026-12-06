@@ -2,39 +2,22 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use core::ops::Range;
-
 use module_rows::verify as verify_module;
 use policy::{Budget, Fault, Host, Resource};
 use records::{
     CONSTANT_BYTES, CallKind, Constant, ConstantId, Cursor, Declaration, Encoding, FUNCTION_BYTES,
     Function, FunctionId, FunctionKind, INSTRUCTION_BYTES, Instruction, MethodKind, Register,
-    Target,
 };
+use region::Region;
 use sections::{CompileOptions, Goal, Image};
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Prologue {
-    Entry,
-    Scope,
-    Body,
-    Done,
-}
 
 struct Verifier<'a> {
     image: &'a Image,
     bytes: &'a [u8],
     constants: &'a [[u8; CONSTANT_BYTES]],
     code: &'a [[u8; INSTRUCTION_BYTES]],
-    region: Range<u32>,
-    strict: bool,
-    kind: Option<FunctionKind>,
-    goal: Goal,
-    phases: Phases,
+    options: CompileOptions,
     depths: bool,
-    prologue: Prologue,
-    arguments: Option<u32>,
-    var_prefix: u32,
     headers: &'a [[u8; FUNCTION_BYTES]],
 }
 
@@ -46,78 +29,40 @@ impl Verifier<'_> {
         host: &H,
         budget: &mut Budget,
         end: u32,
-        registers: u32,
+        body: Option<Function>,
     ) -> Result<(), Fault<H::Error>>
     where
         H: Host,
     {
-        let start = self.region.end;
-        if start >= end || end > self.image.layout.instructions {
-            return Err(Fault::InvalidState);
-        }
-        self.region = start..end;
+        let mut region =
+            Region::new(self.code, self.options, body, end).ok_or(Fault::InvalidState)?;
+        let registers = body.map_or(self.image.layout.registers, |f| f.registers);
         let mut frame = RegisterUse {
             count: registers,
             private_start: registers,
             ordinary_end: 0,
         };
-        self.var_prefix = 0;
-        self.prologue = Prologue::Entry;
-        self.phases = Phases::default();
-        for index in start..end {
+        for index in region.first()..end {
             budget.check(host)?;
-            let instruction = self.instruction(index).ok_or(Fault::InvalidState)?;
+            let instruction = region.instruction(index).ok_or(Fault::InvalidState)?;
             self.depths |= flow::needs_depth(instruction);
             if let Instruction::Template { first, count, .. } = instruction {
                 self.template(host, budget, first, count)?;
             }
-            if !self.valid(
-                &mut frame,
-                instruction,
-                index,
-                index.checked_add(1) == Some(end),
-            ) {
+            if !region.advance(instruction, index, index.checked_add(1) == Some(end))
+                || !self.valid(&mut frame, &mut region, instruction, index)
+            {
                 return Err(Fault::InvalidState);
             }
         }
-        if self.in_generator_prelude() {
+        if region.in_generator_prelude() {
             return Err(Fault::InvalidState);
         }
         Ok(())
     }
 
-    fn instruction(&self, index: u32) -> Option<Instruction> {
-        Instruction::decode(self.code.get(usize::try_from(index).ok()?)?)
-    }
-
     fn function(&self, id: FunctionId) -> Option<Function> {
         Function::decode(self.headers.get(usize::try_from(id.0).ok()?)?)
-    }
-
-    fn in_generator_prelude(&self) -> bool {
-        self.kind.is_some_and(FunctionKind::is_generator) && !self.phases.resumable
-    }
-
-    fn asynchronous(&self) -> bool {
-        self.kind
-            .map_or(self.goal == Goal::Module, FunctionKind::is_async)
-            && !self.in_generator_prelude()
-    }
-
-    /// Arrows and direct eval can inherit a home object. Its actual
-    /// presence must be checked against the executing environment.
-    fn super_property(&self) -> bool {
-        let Some(kind) = self.kind else {
-            return self.goal == Goal::Eval;
-        };
-        kind.is_method() || kind.is_arrow() || kind.is_class() || kind == FunctionKind::Initializer
-    }
-
-    fn super_constructor(&self) -> bool {
-        let Some(kind) = self.kind else {
-            return self.goal == Goal::Eval;
-        };
-        kind.is_arrow() || kind == FunctionKind::DerivedClass
     }
 
     fn template<H>(
@@ -154,90 +99,13 @@ impl Verifier<'_> {
         Ok(())
     }
 
-    fn advance_prologue(&mut self, instruction: Instruction, index: u32) -> bool {
-        if index == self.region.start && self.kind == Some(FunctionKind::DerivedClass) {
-            return matches!(instruction, Instruction::DerivedStart { fields }
-                if fields <= self.image.layout.instructions);
-        }
-        if matches!(instruction, Instruction::DerivedStart { .. }) {
-            return false;
-        }
-        // A base constructor initializes its fields before its parameters.
-        // Keep the declaration prologue open only across this ordered prefix.
-        if let Instruction::RunField { index: field } = instruction {
-            return self.kind == Some(FunctionKind::Class)
-                && index.checked_sub(self.region.start) == Some(field)
-                && (field == 0
-                    || index.checked_sub(1).is_some_and(|previous| {
-                        matches!(
-                            self.instruction(previous),
-                            Some(Instruction::RunField { .. })
-                        )
-                    }));
-        }
-        if let Instruction::Declare { kind, .. } = instruction {
-            if self.goal == Goal::Module
-                && self.kind.is_none()
-                && (self.prologue == Prologue::Entry || kind == Declaration::Var)
-            {
-                return false;
-            }
-            if matches!(kind, Declaration::LegacyVar | Declaration::GlobalFunction)
-                && (self.kind.is_some() || self.prologue != Prologue::Entry)
-            {
-                return false;
-            }
-            // Mapped arguments address a prefix of Var declarations in reverse
-            // formal order. Check the prefix once, independent of claimed arity.
-            if kind == Declaration::Var
-                && index.checked_sub(self.region.start) == Some(self.var_prefix)
-            {
-                let Some(next) = self.var_prefix.checked_add(1) else {
-                    return false;
-                };
-                self.var_prefix = next;
-            }
-            if self.prologue == Prologue::Done
-                || (kind == Declaration::PrivateName && self.prologue != Prologue::Scope)
-                || (matches!(kind, Declaration::BodyVarCopy | Declaration::BodyVarShared)
-                    && (self.region.start == 0 || self.prologue == Prologue::Entry))
-            {
-                return false;
-            }
-        } else if matches!(instruction, Instruction::EnterScope) {
-            self.prologue = Prologue::Scope;
-        } else if matches!(instruction, Instruction::EnterBody { .. }) {
-            self.prologue = Prologue::Body;
-        } else {
-            self.prologue = Prologue::Done;
-        }
-        true
-    }
-
     fn valid(
-        &mut self,
+        &self,
         frame: &mut RegisterUse,
+        region: &mut Region<'_>,
         instruction: Instruction,
         index: u32,
-        last: bool,
     ) -> bool {
-        if last
-            && !matches!(
-                instruction,
-                Instruction::Return { .. }
-                    | Instruction::Throw { .. }
-                    | Instruction::DeleteSuper
-                    | Instruction::Jump { .. }
-            )
-        {
-            return false;
-        }
-        if (self.strict && sloppy_only(instruction))
-            || !self.advance_prologue(instruction, index)
-            || !self.phases.bind(instruction)
-        {
-            return false;
-        }
         let mut register = |id: Register| frame.register(id);
         match instruction {
             Instruction::LoadConstant { dst, constant } => {
@@ -251,7 +119,7 @@ impl Verifier<'_> {
                 list,
                 kind,
             } => {
-                if kind == CallKind::Super && !self.super_constructor() {
+                if kind == CallKind::Super && !region.super_constructor() {
                     return false;
                 }
                 let receiver = match kind {
@@ -287,7 +155,7 @@ impl Verifier<'_> {
                 value,
             } => {
                 (!matches!(instruction, Instruction::AddPrivate { .. })
-                    || self.kind == Some(FunctionKind::Initializer))
+                    || region.kind() == Some(FunctionKind::Initializer))
                     && register(object)
                     && register(value)
                     && self.private_name(name)
@@ -345,7 +213,7 @@ impl Verifier<'_> {
             | Instruction::BindThis { src }
             | Instruction::RequireObject { src }
             | Instruction::Throw { src } => register(src),
-            Instruction::Return { src } => register(src) && !self.in_generator_prelude(),
+            Instruction::Return { src } => register(src) && !region.in_generator_prelude(),
             Instruction::NewObject { dst }
             | Instruction::Template { dst, .. }
             | Instruction::NewArray { dst }
@@ -394,78 +262,57 @@ impl Verifier<'_> {
                             )
                     })
             }
-            Instruction::EnterBody { .. } => {
-                self.kind.is_some() && self.phases.marker.is_none() && self.phases.enter(index)
-            }
-            Instruction::GeneratorStart => {
-                if !self.in_generator_prelude() || !self.phases.enter(index) {
-                    return false;
-                }
-                self.phases.resumable = true;
-                true
-            }
+            Instruction::EnterBody { .. } => region.enter_body(index),
+            Instruction::GeneratorStart => region.start_generator(index),
             Instruction::Yield { dst, src, returned }
             | Instruction::YieldResult { dst, src, returned } => {
-                register(dst) && register(src) && self.phases.resumable && self.branch(returned)
+                register(dst) && register(src) && region.resume_at(returned)
             }
             Instruction::Await { dst, src } => {
-                register(dst) && register(src) && self.asynchronous()
+                register(dst) && register(src) && region.asynchronous()
             }
             Instruction::DisposeKey { dst, asynchronous } => {
-                register(dst) && (!asynchronous || self.asynchronous())
+                register(dst) && (!asynchronous || region.asynchronous())
             }
             Instruction::DisposeResult { dst, .. } | Instruction::AsyncIteratorKey { dst } => {
-                register(dst) && self.asynchronous()
+                register(dst) && region.asynchronous()
             }
             Instruction::AsyncFromSync {
                 dst,
                 iterator,
                 next,
-            } => register(dst) && register(iterator) && register(next) && self.asynchronous(),
+            } => register(dst) && register(iterator) && register(next) && region.asynchronous(),
             Instruction::RegExp {
                 dst,
                 pattern,
                 flags,
             } => register(dst) && self.name(pattern) && self.name(flags),
             Instruction::SetPrototype { object, value } => register(object) && register(value),
-            Instruction::Arguments { dst, mapped } => {
-                let Some(length) = self.arguments.take() else {
-                    return false;
-                };
-                register(dst)
-                    && self.phases.marker.is_none()
-                    && (!mapped || self.var_prefix >= length)
-            }
+            Instruction::Arguments { dst, mapped } => register(dst) && region.arguments(mapped),
             Instruction::CopyDataProperties { dst, src, count } => {
                 register(dst) && frame.window(src, count)
             }
             Instruction::Argument { dst, .. } | Instruction::Rest { dst, .. } => {
-                self.kind.is_some() && register(dst)
+                region.kind().is_some() && register(dst)
             }
             Instruction::NewTarget { dst } => {
-                (self.kind.is_some() || self.goal == Goal::Eval) && register(dst)
+                (region.kind().is_some() || self.options.goal == Goal::Eval) && register(dst)
             }
-            Instruction::ImportMeta { dst } => self.goal == Goal::Module && register(dst),
-            Instruction::SuperBase { dst } => self.super_property() && register(dst),
+            Instruction::ImportMeta { dst } => self.options.goal == Goal::Module && register(dst),
+            Instruction::SuperBase { dst } => region.super_property() && register(dst),
             Instruction::GetSuper { dst, reference }
             | Instruction::SetSuper {
                 value: dst,
                 reference,
                 ..
-            } => self.super_property() && register(dst) && frame.window(reference, 2),
-            Instruction::DeleteSuper => self.super_property(),
-            Instruction::SuperConstructor { dst } => self.super_constructor() && register(dst),
+            } => region.super_property() && register(dst) && frame.window(reference, 2),
+            Instruction::DeleteSuper => region.super_property(),
+            Instruction::SuperConstructor { dst } => region.super_constructor() && register(dst),
             Instruction::ConstructSuper { dst, callee, count } => {
-                self.super_constructor() && register(dst) && frame.window(callee, count)
+                region.super_constructor() && register(dst) && frame.window(callee, count)
             }
             Instruction::ForwardSuper { dst, callee } => {
-                self.kind == Some(FunctionKind::DerivedClass)
-                    && index.checked_sub(self.region.start) == Some(2)
-                    && index.checked_sub(1).and_then(|i| self.instruction(i))
-                        == Some(Instruction::SuperConstructor { dst: callee })
-                    && register(dst)
-                    && register(callee)
-                    && self.phases.enter(index)
+                register(dst) && register(callee) && region.forward_super(index, callee)
             }
             Instruction::GetProperty { dst, object, key }
             | Instruction::DeleteProperty {
@@ -494,14 +341,14 @@ impl Verifier<'_> {
                 scopes,
             } => {
                 register(dst)
-                    && self.branch(target)
+                    && region.branch(target)
                     && index < target.0
                     && index
-                        .checked_sub(self.region.start)
+                        .checked_sub(region.first())
                         .is_some_and(|depth| scopes <= depth)
             }
-            Instruction::Jump { target } => self.branch(target),
-            Instruction::Branch { test, target, .. } => register(test) && self.branch(target),
+            Instruction::Jump { target } => region.branch(target),
+            Instruction::Branch { test, target, .. } => register(test) && region.branch(target),
             Instruction::Declare {
                 name,
                 kind: Declaration::PrivateName,
@@ -541,74 +388,6 @@ impl Verifier<'_> {
                 .text(text)
                 .and_then(|range| self.bytes.get(range))
                 .is_some_and(|units| units.starts_with(&[b'#', 0]))
-    }
-
-    fn branch(&mut self, target: Target) -> bool {
-        if !self.region.contains(&target.0) {
-            return false;
-        }
-        if !self.phases.branch(target) {
-            return false;
-        }
-        // Prologues and a super call's binding step cannot be entered independently.
-        !matches!(
-            self.instruction(target.0),
-            None | Some(
-                Instruction::Declare { .. }
-                    | Instruction::RunField { .. }
-                    | Instruction::DerivedStart { .. }
-                    | Instruction::BindThis { .. }
-                    | Instruction::ForwardSuper { .. }
-            )
-        )
-    }
-}
-
-/// A forward edge may reach a phase marker but cannot skip it. After the
-/// marker, no edge may replay it or any earlier instruction. This protects
-/// parameter setup, generator entry and implicit argument forwarding.
-#[derive(Default)]
-struct Phases {
-    marker: Option<u32>,
-    binding: Option<Register>,
-    furthest: u32,
-    resumable: bool,
-}
-
-impl Phases {
-    /// Only a successful super call can produce the object being bound.
-    /// Its successor must bind that exact register, with no alternate entry.
-    fn bind(&mut self, instruction: Instruction) -> bool {
-        if let Instruction::BindThis { src } = instruction {
-            return self.binding.take() == Some(src);
-        }
-        if self.binding.is_some() {
-            return false;
-        }
-        if let Instruction::ConstructSuper { dst, .. }
-        | Instruction::ForwardSuper { dst, .. }
-        | Instruction::CallList {
-            dst,
-            kind: CallKind::Super,
-            ..
-        } = instruction
-        {
-            self.binding = Some(dst);
-        }
-        true
-    }
-
-    const fn enter(&mut self, index: u32) -> bool {
-        if self.furthest > index {
-            return false;
-        }
-        self.marker = Some(index);
-        true
-    }
-
-    fn branch(&mut self, target: Target) -> bool {
-        self.furthest = self.furthest.max(target.0);
-        self.marker.is_none_or(|marker| target.0 > marker)
     }
 }
 
@@ -704,18 +483,11 @@ where
         bytes,
         constants,
         code,
-        region: 0..0,
-        strict: options.strict || options.goal == Goal::Module,
-        kind: None,
-        phases: Phases::default(),
+        options,
         depths: false,
-        goal: options.goal,
-        prologue: Prologue::Entry,
-        arguments: None,
-        var_prefix: 0,
         headers: functions,
     };
-    let mut registers = image.layout.registers;
+    let mut preceding = None;
     for slot in functions {
         budget.check(host)?;
         let function = Function::decode(slot).ok_or(Fault::InvalidState)?;
@@ -731,46 +503,15 @@ where
         }
         let work = usize::try_from(function.registers).map_err(|_| Fault::Overflow)?;
         budget.charge(host, Resource::VerifyWork, work)?;
-        verifier.region(host, budget, function.entry.0, registers)?;
-        verifier.arguments = (!function.kind.is_arrow()
-            && function.kind != FunctionKind::Initializer)
-            .then_some(function.length);
-        verifier.kind = Some(function.kind);
-        verifier.strict = function.strict;
-        registers = function.registers;
+        verifier.region(host, budget, function.entry.0, preceding)?;
+        preceding = Some(function);
     }
-    verifier.region(host, budget, image.layout.instructions, registers)?;
+    verifier.region(host, budget, image.layout.instructions, preceding)?;
     if image.sections.module_entries != 0 {
         verify_module(host, budget, image, bytes)?;
     }
     budget.check(host)?;
     Ok(verifier.depths)
-}
-
-/// A strict region cannot opt out of strict behavior at a single site.
-/// Sloppy regions can still contain strict operations such as class bodies.
-const fn sloppy_only(instruction: Instruction) -> bool {
-    matches!(
-        instruction,
-        Instruction::StoreName { strict: false, .. }
-            | Instruction::SetProperty { strict: false, .. }
-            | Instruction::SetSuper { strict: false, .. }
-            | Instruction::DeleteProperty { strict: false, .. }
-            | Instruction::PutResolved { strict: false, .. }
-            | Instruction::CallEval { strict: false, .. }
-            | Instruction::CallList {
-                kind: CallKind::Eval,
-                ..
-            }
-            | Instruction::Arguments { mapped: true, .. }
-            | Instruction::Declare {
-                kind: Declaration::LegacyVar,
-                ..
-            }
-            | Instruction::StoreBlockFunction { .. }
-            | Instruction::DeleteName { .. }
-            | Instruction::EnterWith { .. }
-    )
 }
 
 fn valid_span(function: Function, source: &[u8]) -> bool {
