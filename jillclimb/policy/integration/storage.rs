@@ -13,7 +13,7 @@ use std::task::{Context, Poll, Waker};
 use host::{Local, run};
 use jillclimb::{
     CacheError, CompileError, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy,
-    Pristine, Program, Realm, SnapshotError, Value, compile, export_cache, import_cache,
+    Pristine, Program, Realm, Resource, SnapshotError, Value, compile, export_cache, import_cache,
 };
 use snapshot_examples::{Encoding, Output};
 
@@ -536,12 +536,16 @@ fn restored_job_links() {
 }
 
 /// Restore privately stages every decoded store before publication.
-/// A failed or abandoned restore leaves the original checkpoint reusable.
+/// A failed or abandoned second generator window also releases the first
+/// and leaves the original checkpoint reusable.
 #[test]
 fn restore_storage() {
     let source = "
         let m=new Map(); let buf=new ArrayBuffer(16);
         let a={t:/a+/, n:9999999999n}; m.set(a,buf);
+        function* g(x) { yield x; return x; }
+        let first=g(a), second=g(buf);
+        first.next(); second.next();
         Promise.resolve(a).then(function(x){ x.n += 1n; });";
     for (preset, policy) in presets() {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
@@ -551,6 +555,7 @@ fn restore_storage() {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut out = Output::new(encoding);
             let cp = realm.snapshot(&mut out).unwrap();
+            assert_eq!(cp.budget().used(Resource::Frames), 2);
             exercise(
                 preset,
                 match encoding {
@@ -566,6 +571,9 @@ fn restore_storage() {
                     "heap_slots",
                     "environment_buffer",
                     "job_buffer",
+                    "suspensions",
+                    "verification_slots",
+                    "registers",
                 ],
                 |host| {
                     let mut input = out.input();
@@ -573,7 +581,8 @@ fn restore_storage() {
                     result.map(|r| match r {
                         Ok(restored) => {
                             let mut replay = Output::new(encoding);
-                            restored.snapshot(&mut replay).unwrap();
+                            let after = restored.snapshot(&mut replay).unwrap();
+                            assert_eq!(after.budget().used(Resource::Frames), 2);
                             assert_eq!(out.bytes(), replay.bytes());
                             Ok(())
                         }

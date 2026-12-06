@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/programs:__pkg__",
         "//jillclimb/regexp/regexp_exec:__pkg__",
         "//jillclimb/string_raw:__pkg__",
+        "//jillclimb/suspension:__pkg__",
     ],
     deps = ["//jillclimb/policy"],
 )
