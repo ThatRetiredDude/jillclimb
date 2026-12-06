@@ -879,7 +879,7 @@ impl<H: Runtime> State<H> {
             return Err(SnapshotError::Invalid);
         }
         let heap = self.heap.as_ref();
-        modules::check_meta(&mut input, programs, heap)?;
+        modules::check_meta(input, programs, heap)?;
         let valid_value = |value| match value {
             Value::Undefined | Value::Null | Value::Boolean(_) | Value::Number(_) => true,
             Value::Object(_) | Value::String(_) | Value::Symbol(_) => {
