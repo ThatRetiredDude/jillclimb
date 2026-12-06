@@ -44,6 +44,37 @@ impl<H> BuiltinHost for H where H: JsonHost + MatchHost {}
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Next);
 
+impl Resume {
+    /// Release a pending property list when its caller cannot run a guest step.
+    pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: BuiltinHost,
+    {
+        if let Next::Object(next) = self.0 {
+            next.abandon(budget, heap)?;
+        } else if let Next::Reflect(next) = self.0 {
+            next.abandon(budget, heap)?;
+        }
+        Ok(())
+    }
+}
+
+/// Own the continuation until validation transfers it to the native handler.
+struct Pending<'a, H: BuiltinHost> {
+    realm: Option<(&'a mut Budget, &'a mut Heap<H>)>,
+    resume: Resume,
+}
+
+impl<H: BuiltinHost> Drop for Pending<'_, H> {
+    fn drop(&mut self) {
+        if let Some((budget, heap)) = self.realm.take()
+            && self.resume.abandon(budget, heap).is_err()
+        {
+            budget.invalidate();
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Forward,
@@ -145,9 +176,13 @@ pub async fn dispatch<H>(
 where
     H: BuiltinHost,
 {
-    match pin!(begin(host, budget, heap, builtin, call)).await? {
+    let step = pin!(begin(host, budget, heap, builtin, call)).await?;
+    match step {
         CallStep::Complete(outcome) => Ok(outcome),
-        CallStep::Call { .. } | CallStep::Forward { .. } => Err(Fault::Unsupported),
+        CallStep::Call { resume, .. } | CallStep::Forward { resume, .. } => {
+            resume.abandon(budget, heap)?;
+            Err(Fault::Unsupported)
+        }
     }
 }
 
@@ -284,22 +319,41 @@ where
 
 /// Pass only guest returns and throws here. A terminal fault unwinds the VM
 /// without resuming any native frame. `call` belongs to the original frame.
-pub async fn resume<H>(
+pub fn resume<'a, H>(
     host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
+    budget: &'a mut Budget,
+    heap: &'a mut Heap<H>,
     resume: Resume,
+    call: Call<'_>,
+    result: Result<Value, Value>,
+) -> impl Future<Output = Result<CallStep<Resume>, Fault<H::Error>>>
+where
+    H: BuiltinHost,
+{
+    // Even an unpolled future must own the scratch retained by its guest call.
+    let pending = Pending {
+        realm: Some((budget, heap)),
+        resume,
+    };
+    resume_pending(host, pending, call, result)
+}
+
+async fn resume_pending<H>(
+    host: &H,
+    mut pending: Pending<'_, H>,
     call: Call<'_>,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: BuiltinHost,
 {
+    let (budget, heap) = pending.realm.as_mut().ok_or(Fault::InvalidState)?;
     check_call(host, budget, heap, call)?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     let mut output = Err(Fault::InvalidState);
-    match resume.0 {
+    let (budget, heap) = pending.realm.take().ok_or(Fault::InvalidState)?;
+    match pending.resume.0 {
         Next::Forward => {
             return Ok(CallStep::Complete(match result {
                 Ok(value) => BuiltinStep::Return(value),

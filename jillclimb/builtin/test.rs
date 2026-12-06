@@ -16,6 +16,16 @@ use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Kind, Partial};
 use value::{ObjectId, PropertyKey, Value};
 
+struct Cancelled;
+
+impl policy::Host for Cancelled {
+    type Error = core::convert::Infallible;
+
+    fn cancelled(&self) -> bool {
+        true
+    }
+}
+
 /// Replacing the property and renaming a function cannot change its internal operation.
 #[test]
 fn captured_json_function() {
@@ -542,4 +552,135 @@ fn converted_error() {
         panic!("conversion still suspended")
     };
     assert_eq!(result, BuiltinStep::Return(text));
+}
+
+/// The outer dispatcher owns scratch even before its first poll and
+/// throughout validation. Nested Object and Reflect lists unwind in order.
+#[test]
+fn abandoned_property_lists() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for cancel in [false, true] {
+            let budget = &mut Budget::new(&policy);
+            let heap = &mut ready(initialize(&Local, budget)).unwrap();
+            ready(heap.reserve(&Local, budget, 32, 32)).unwrap();
+            let target = heap
+                .create_object(&Local, budget, ObjectKind::Ordinary, None)
+                .unwrap();
+            let handler = heap
+                .create_object(&Local, budget, ObjectKind::Ordinary, None)
+                .unwrap();
+            let proxy = heap
+                .create_object(
+                    &Local,
+                    budget,
+                    ObjectKind::Proxy {
+                        kind: heap::ProxyKind::Object,
+                        slots: Some(heap::ProxySlots { target, handler }),
+                    },
+                    None,
+                )
+                .unwrap();
+            let trap = heap.intrinsic(Intrinsic::Object).unwrap();
+            let key = PropertyKey::String(heap.intern_str(&Local, budget, "ownKeys").unwrap());
+            let data = property::Descriptor::data(Value::Object(trap));
+            assert!(
+                heap.define(&Local, budget, handler, key, data.into())
+                    .unwrap()
+            );
+            let getter = property::Descriptor {
+                kind: Kind::Accessor {
+                    get: Some(trap),
+                    set: None,
+                },
+                ..data
+            };
+            assert!(
+                heap.define(&Local, budget, target, key, getter.into())
+                    .unwrap()
+            );
+            let ordinary = Call {
+                receiver: Value::Undefined,
+                new_target: None,
+                args: &[Value::Object(target)],
+            };
+            let reflected = Call {
+                args: &[Value::Object(proxy)],
+                ..ordinary
+            };
+            let values = Builtin::Object(ObjectMethod::Values);
+            let keys = Builtin::Reflect(ReflectMethod::OwnKeys);
+            assert!(matches!(
+                ready(dispatch(&Local, budget, heap, values, ordinary)),
+                Err(Fault::Unsupported)
+            ));
+            assert!(!heap.has_work());
+
+            let waiting = |step| {
+                let CallStep::Call { resume, .. } = step else {
+                    panic!("expected a pending call");
+                };
+                resume
+            };
+            let before = budget.used(Resource::MemoryBytes);
+            let ok = Ok(Value::Null);
+            let bad = Value::Object(ObjectId::new(u32::MAX));
+            for unpolled in [true, false] {
+                let outer = waiting(ready(begin(&Local, budget, heap, values, ordinary)).unwrap());
+                assert!(heap.has_work());
+                let outer_only = budget.used(Resource::MemoryBytes);
+                let mut inner =
+                    waiting(ready(begin(&Local, budget, heap, keys, reflected)).unwrap());
+                // Trap result and its length. The first index is suspended.
+                for result in [Value::Object(target), Value::Number(2.0)] {
+                    inner = waiting(
+                        ready(resume(&Local, budget, heap, inner, reflected, Ok(result))).unwrap(),
+                    );
+                }
+                if unpolled {
+                    drop(resume(&Local, budget, heap, inner, reflected, ok));
+                } else {
+                    assert!(matches!(
+                        ready(resume(&Local, budget, heap, inner, reflected, Err(bad))),
+                        Err(Fault::InvalidState)
+                    ));
+                }
+                assert_eq!(budget.used(Resource::MemoryBytes), outer_only);
+                assert!(heap.has_work());
+                if unpolled {
+                    drop(resume(&Local, budget, heap, outer, ordinary, ok));
+                } else {
+                    let invalid = Call {
+                        receiver: bad,
+                        ..ordinary
+                    };
+                    assert!(matches!(
+                        ready(resume(&Local, budget, heap, outer, invalid, ok)),
+                        Err(Fault::InvalidState)
+                    ));
+                }
+                assert_eq!(budget.used(Resource::MemoryBytes), before);
+                assert!(!heap.has_work());
+            }
+            let next = waiting(ready(begin(&Local, budget, heap, values, ordinary)).unwrap());
+            if cancel {
+                assert!(matches!(budget.check(&Cancelled), Err(Fault::Cancelled)));
+                assert!(matches!(
+                    ready(resume(&Local, budget, heap, next, ordinary, ok)),
+                    Err(Fault::Cancelled)
+                ));
+            } else if let Limit::Finite(limit) = policy.limit(Resource::Fuel) {
+                budget
+                    .charge(&Local, Resource::Fuel, limit - budget.used(Resource::Fuel))
+                    .unwrap();
+                assert!(matches!(
+                    ready(resume(&Local, budget, heap, next, ordinary, ok)),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                ));
+            } else {
+                next.abandon(budget, heap).unwrap();
+            }
+            assert!(!heap.has_work());
+            assert_eq!(budget.used(Resource::MemoryBytes), before);
+        }
+    }
 }
