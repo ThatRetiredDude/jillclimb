@@ -22,6 +22,7 @@ def suite(name, src, count, digest, paths = {}, data = [], compile_data = [], kn
     files = dict(paths, EMBEDDER = "//conformance/embedder", BASELINE = ":" + baseline)
     env = {key: "$(rootpath %s)" % label for key, label in files.items()}
     env.update(SUITE = name, CASE_COUNT = str(count), CASE_DIGEST = digest)
+    shards = {"normalization": 4, "promises": 4, "test262": 16}.get(name)
     host_test(
         name = name,
         src = src,
@@ -32,7 +33,7 @@ def suite(name, src, count, digest, paths = {}, data = [], compile_data = [], kn
         env = env,
         size = "large" if count > 100000 else "medium",
         # Each ordered test action runs four interpreter processes.
-        tags = ["cpu:4"] if name in ("promises", "test262") else None,
+        tags = ["cpu:4"] if shards else None,
         # Ordered::sharded verifies this count and audits every ID on each shard.
-        shard_count = {"test262": 16, "promises": 4}.get(name),
+        shard_count = shards,
     )

@@ -8,7 +8,7 @@ use std::env;
 use std::fmt::Write;
 use std::fs;
 
-use harness::{Result, Suite};
+use harness::{Ordered, Result, Suite};
 
 fn probe(suite: &mut Suite, id: &str, script: &str) -> Result<()> {
     let result = suite.request("script", &[script.as_bytes()])?;
@@ -28,7 +28,7 @@ fn code_point(hex: &str) -> Result<u32> {
     Ok(value)
 }
 
-fn normalization(suite: &mut Suite) -> Result<()> {
+fn normalization(suite: &mut Ordered) -> Result<()> {
     let mut listed = BTreeSet::new();
     let mut part_one = false;
     let input = fs::read_to_string(env::var("NORMALIZATION")?)?;
@@ -68,12 +68,13 @@ fn normalization(suite: &mut Suite) -> Result<()> {
                     s.normalize('NFKD') !== c[5]) throw new Error();
             }",
         );
-        probe(suite, &format!("row/{}", index + 1), &script)?;
+        let id = format!("row/{}", index + 1);
+        suite.submit("script", &[script.as_bytes()], id, "ok")?;
     }
     identities(suite, &listed)
 }
 
-fn identities(suite: &mut Suite, listed: &BTreeSet<u32>) -> Result<()> {
+fn identities(suite: &mut Ordered, listed: &BTreeSet<u32>) -> Result<()> {
     // UnicodeData encodes large ranges with a consecutive First/Last pair.
     // Include private-use code points and lone surrogates via JS escapes.
     let input = fs::read_to_string(env::var("UNICODE_DATA")?)?;
@@ -101,7 +102,8 @@ fn identities(suite: &mut Suite, listed: &BTreeSet<u32>) -> Result<()> {
                 if (s.normalize('NFC') !== s || s.normalize('NFD') !== s ||
                     s.normalize('NFKC') !== s || s.normalize('NFKD') !== s) throw new Error();"
             );
-            probe(suite, &format!("identity/U+{point:04X}"), &script)?;
+            let id = format!("identity/U+{point:04X}");
+            suite.submit("script", &[script.as_bytes()], id, "ok")?;
         }
     }
     Ok(())
@@ -156,15 +158,19 @@ fn segmentation(suite: &mut Suite, kind: &str) -> Result<()> {
 /// diverge from UAX #29, even for the undetermined language tag.
 #[test]
 fn run() -> Result<()> {
-    let mut suite = Suite::start()?;
     match env::var("SUITE")?.as_str() {
-        "normalization" => normalization(&mut suite)?,
+        "normalization" => {
+            let mut suite = Ordered::sharded(4)?;
+            normalization(&mut suite)?;
+            suite.finish()
+        }
         "segmentation" => {
+            let mut suite = Suite::start()?;
             for kind in ["grapheme", "word", "sentence"] {
                 segmentation(&mut suite, kind)?;
             }
+            suite.finish()
         }
-        _ => return Err("unknown Unicode suite".into()),
+        _ => Err("unknown Unicode suite".into()),
     }
-    suite.finish()
 }
