@@ -2,7 +2,9 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use number::{FormatError, MAX_RADIX_LEN, decimal, exact, exponential, radix};
+use core::error::Error;
+
+use number::{FormatError, MAX_RADIX_LEN, decimal, exact, exponential, radix, significand};
 
 /// Exact decimal prefixes include zeros and the guard digit for rounding
 /// to 100 fractional places, even at the subnormal limit.
@@ -48,6 +50,30 @@ fn prefix_boundary() {
     assert_eq!(prefix.digits(), b"125");
     assert!(prefix.sticky());
     assert!(matches!(exact(1.0, &mut []), Err(FormatError::Capacity(_))));
+}
+
+/// A failed significand extraction preserves every scratch byte for retry.
+/// Its diagnostic reveals neither the sign nor the payload of the input.
+#[test]
+fn nonfinite_significand() {
+    let mut digits = [b'?'; 17];
+    for value in [
+        f64::from_bits(0xfff8_0000_0000_0042),
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let error = significand(value, &mut digits).unwrap_err();
+        assert_eq!(error, FormatError::NonFinite);
+        assert!(error.source().is_none());
+        assert_eq!(
+            error.to_string(),
+            "finite Number required for digit extraction"
+        );
+        assert_eq!(digits, [b'?'; 17]);
+    }
+    let (coefficient, exponent) = significand(-0.0625, &mut digits).unwrap();
+    assert_eq!(coefficient, b"625");
+    assert_eq!(exponent, -2);
 }
 
 /// A shortest candidate on a rounding boundary is valid only for a
@@ -181,6 +207,43 @@ fn positional_output() {
         radix(f64::NEG_INFINITY, 16, &mut buffer).unwrap(),
         b"-Infinity"
     );
+}
+
+/// Invalid radices take precedence over insufficient capacity. Every short
+/// prefix preserves both the full destination and the original typed cause.
+#[test]
+fn formatting_errors_preserve_the_destination() {
+    let untouched = *b"sentinel.....";
+    let mut buffer = untouched;
+    let invalid = radix(-12.75, 37, &mut buffer[..5]).unwrap_err();
+    assert_eq!(invalid, FormatError::InvalidRadix);
+    assert!(invalid.source().is_none());
+    assert_eq!(invalid.to_string(), "radix outside 2..=36");
+    assert_eq!(buffer, untouched);
+
+    for (value, base, spelling) in [
+        (-12.75, 10, "-12.75"),
+        (-1e-7, 10, "-1e-7"),
+        (0.0625, 2, "0.0001"),
+        (f64::NEG_INFINITY, 16, "-Infinity"),
+    ] {
+        let mut buffer = untouched;
+        let width = spelling.len();
+        for size in 0..width {
+            let short = radix(value, base, &mut buffer[..size]).unwrap_err();
+            let FormatError::Capacity(cause) = short else {
+                panic!("missing capacity error");
+            };
+            assert_eq!(short.source().unwrap().downcast_ref(), Some(&cause));
+            assert_eq!(short.to_string(), "Number output buffer too small");
+            assert_eq!(buffer, untouched);
+        }
+        assert_eq!(
+            radix(value, base, &mut buffer[..width]).unwrap(),
+            spelling.as_bytes()
+        );
+        assert_eq!(buffer[width..], untouched[width..]);
+    }
 }
 
 /// The rounding interval for 2^67 extends 8192 below and 16384 above.

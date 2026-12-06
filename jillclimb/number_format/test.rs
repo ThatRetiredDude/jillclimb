@@ -2,6 +2,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use core::error::Error;
+
 use number_format::{Decimal, FormatError, exponential, fixed, precision};
 
 fn check(result: Result<Decimal, FormatError>, expected: &str) {
@@ -110,4 +112,35 @@ fn ranges() {
             check(exponential(number, count), spelling);
         }
     }
+}
+
+/// Guest digit-count errors carry no storage cause. Converting a real
+/// output refusal preserves both library errors without printing the digits.
+#[test]
+fn range_and_output_errors_are_distinct() {
+    let range = fixed(-1e20, Some(101.0)).unwrap_err();
+    assert!(matches!(range, FormatError::Range));
+    assert!(range.source().is_none());
+    assert_eq!(range.to_string(), "digit count outside the allowed range");
+
+    let maximum = fixed(-1e20, Some(100.0)).unwrap();
+    let bytes = maximum.as_bytes();
+    assert_eq!(bytes.len(), 123);
+    let mut extended = bytes.to_vec();
+    extended.push(b'0');
+    let capacity = Decimal::new(&extended).unwrap_err();
+    let error = FormatError::from(capacity);
+    let FormatError::Number(number) = error else {
+        panic!("expected a terminal output error");
+    };
+    for forwarded in [error, FormatError::from(number)] {
+        assert_eq!(forwarded.to_string(), "Number output buffer too small");
+        let source = forwarded.source().unwrap();
+        assert_eq!(source.downcast_ref(), Some(&number));
+        let leaf = source.source().unwrap();
+        assert_eq!(leaf.downcast_ref(), Some(&capacity));
+        assert_eq!(leaf.to_string(), "invalid number output length");
+        assert!(leaf.source().is_none());
+    }
+    assert_eq!(Decimal::new(bytes).unwrap(), maximum);
 }
