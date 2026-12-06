@@ -3,7 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "locale_options",
     src = "lib.rs",
-    visibility = ["//jillclimb/locale_builtin:__pkg__"],
+    visibility = [
+        "//jillclimb/locale_builtin:__pkg__",
+        "//jillclimb/locale_info:__pkg__",
+    ],
     deps = [
         "//jillclimb/binary",
         "//jillclimb/call",

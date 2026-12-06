@@ -576,3 +576,49 @@ fn integer_options() {
     let id = object(done(f.resume(resume, Ok(decimal))));
     f.assert_text(id, LocaleMethod::ToString, "en-u-fw-fri-kn");
 }
+
+/// Result properties, indexed strings and the nested weekend array
+/// publish together or roll back on a terminal fuel fault.
+#[test]
+fn information_rollback() {
+    let setup = |policy: &Policy| {
+        let mut f = Fixture::new(policy);
+        let tag = f.text("ar-EG-u-ca-islamic-civil");
+        let id = object(done(f.make(tag, Value::Undefined)));
+        (f, id)
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        for method in [
+            LocaleMethod::GetCalendars,
+            LocaleMethod::GetHourCycles,
+            LocaleMethod::GetWeekInfo,
+            LocaleMethod::GetTextInfo,
+            LocaleMethod::GetTimeZones,
+        ] {
+            let (mut f, id) = setup(&policy);
+            object(f.method(id, method));
+            let exact = f.budget.used(Resource::Fuel);
+            for limit in [exact - 1, exact] {
+                let mut limited = policy.clone();
+                limited.set(Resource::Fuel, Limit::Finite(limit));
+                let (mut f, id) = setup(&limited);
+                let before = f.heap.slot_count().unwrap();
+                let call = Call {
+                    new_target: None,
+                    receiver: Value::Object(id),
+                    args: &[],
+                };
+                let result = ready(begin(&Local, &mut f.budget, &mut f.heap, method, call));
+                if limit == exact {
+                    object(done(result.unwrap()));
+                } else {
+                    assert!(
+                        matches!(result, Err(Fault::Exhausted(Resource::Fuel))),
+                        "{method:?}"
+                    );
+                    assert_eq!(f.heap.slot_count().unwrap(), before);
+                }
+            }
+        }
+    }
+}

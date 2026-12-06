@@ -10,7 +10,7 @@ use canonical_tag::Likely;
 use coerce::to_boolean;
 use heap::{Heap, HeapHost, ObjectKind, Strings};
 use intrinsic::{Intrinsic, LocaleMethod};
-use language_tag::{Keyword, LanguageTag};
+use language_tag::LanguageTag;
 use locale_options::Settings;
 use policy::{Budget, Fault, Host, Resource};
 use value::{ObjectId, StringId, Value};
@@ -252,65 +252,27 @@ where
         method: LocaleMethod,
         tag: StringId,
     ) -> Result<BuiltinStep, Fault<H::Error>> {
-        let field = match method {
-            LocaleMethod::Constructor => return Err(Fault::InvalidState),
-            LocaleMethod::ToString => return Ok(BuiltinStep::Return(Value::String(tag))),
-            LocaleMethod::Maximize | LocaleMethod::Minimize => {
-                let form = if method == LocaleMethod::Maximize {
-                    Likely::Maximize
-                } else {
-                    Likely::Minimize
-                };
-                let prototype = self.heap.intrinsic(Intrinsic::LocalePrototype)?;
-                return pin!(self.create(prototype, Source::Likely(tag, form))).await;
-            }
-            LocaleMethod::BaseName => Field::BaseName,
-            LocaleMethod::Language => Field::Language,
-            LocaleMethod::Region => Field::Region,
-            LocaleMethod::Script => Field::Script,
-            LocaleMethod::Variants => Field::Variants,
-            LocaleMethod::Calendar => Field::Key(Keyword::Calendar),
-            LocaleMethod::CaseFirst => Field::Key(Keyword::CaseFirst),
-            LocaleMethod::Collation => Field::Key(Keyword::Collation),
-            LocaleMethod::FirstDayOfWeek => Field::Key(Keyword::FirstDayOfWeek),
-            LocaleMethod::HourCycle => Field::Key(Keyword::HourCycle),
-            LocaleMethod::NumberingSystem => Field::Key(Keyword::NumberingSystem),
-            LocaleMethod::Numeric => Field::Key(Keyword::Numeric),
-            // TODO(anp) Use region data when Locale information is available.
-            LocaleMethod::GetCalendars
-            | LocaleMethod::GetCollations
-            | LocaleMethod::GetHourCycles
-            | LocaleMethod::GetNumberingSystems
-            | LocaleMethod::GetTimeZones
-            | LocaleMethod::GetTextInfo
-            | LocaleMethod::GetWeekInfo => return Err(Fault::Unsupported),
-        };
-        let units = field.get(self.host, self.budget, self.heap.string(tag)?)?;
-        if method == LocaleMethod::Numeric {
-            return Ok(BuiltinStep::Return(Value::Boolean(matches!(
-                units,
-                Some([])
-            ))));
+        if method == LocaleMethod::ToString {
+            return Ok(BuiltinStep::Return(Value::String(tag)));
         }
-        let Some(units) = units else {
-            return Ok(BuiltinStep::Return(Value::Undefined));
-        };
-        if let Some(id) = self.heap.find(self.host, self.budget, units)? {
-            return Ok(BuiltinStep::Return(Value::String(id)));
+        if matches!(method, LocaleMethod::Maximize | LocaleMethod::Minimize) {
+            let form = if method == LocaleMethod::Maximize {
+                Likely::Maximize
+            } else {
+                Likely::Minimize
+            };
+            let prototype = self.heap.intrinsic(Intrinsic::LocalePrototype)?;
+            return pin!(self.create(prototype, Source::Likely(tag, form))).await;
         }
-        let n = units.len();
-        let host = self.host;
-        pin!(self.heap.reserve(host, self.budget, 1, n)).await?;
-        let mut batch = self.heap.batch();
-        let id = batch.create_string(host, self.budget, n, |strings, dest, budget| {
-            let raw = strings.get(tag).ok_or(Fault::InvalidState)?;
-            let text = field.get(host, budget, raw)?.ok_or(Fault::InvalidState)?;
-            heap::copy(host, budget, text, dest)?;
-            Ok(text.len())
-        })?;
-        self.budget.check(host)?;
-        batch.commit();
-        Ok(BuiltinStep::Return(Value::String(id)))
+        let value = pin!(locale_info::read(
+            self.host,
+            self.budget,
+            self.heap,
+            tag,
+            method
+        ))
+        .await?;
+        Ok(BuiltinStep::Return(value))
     }
 }
 
@@ -339,46 +301,6 @@ impl Source<'_> {
                 form.apply(tag, output, step).map_err(locale_options::fault)
             }
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Field {
-    BaseName,
-    Language,
-    Script,
-    Region,
-    Variants,
-    Key(Keyword),
-}
-
-impl Field {
-    fn get<'a, H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        text: &'a [u16],
-    ) -> Result<Option<&'a [u16]>, Fault<H::Error>>
-    where
-        H: Host,
-    {
-        let mut step = || budget.charge(host, Resource::Fuel, 1);
-        let tag = LanguageTag::parse(text, &mut step)?.ok_or(Fault::InvalidState)?;
-        Ok(match self {
-            Self::BaseName => {
-                let end = text
-                    .len()
-                    .checked_sub(tag.extensions().len())
-                    .ok_or(Fault::InvalidState)?;
-                let prefix = text.get(..end).ok_or(Fault::InvalidState)?;
-                Some(prefix.strip_suffix(&[0x2d]).unwrap_or(prefix))
-            }
-            Self::Language => Some(tag.language()),
-            Self::Script => tag.script(),
-            Self::Region => tag.region(),
-            Self::Variants => (!tag.variants().is_empty()).then_some(tag.variants()),
-            Self::Key(key) => tag.keyword(key, step)?,
-        })
     }
 }
 
