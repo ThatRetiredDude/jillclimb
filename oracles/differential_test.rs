@@ -13,7 +13,7 @@ use jillclimb::{CompileError, CompileOptions, ExecutionError, Policy, Realm, Val
 
 const ENGINES: [&str; 3] = ["NODE", "BUN", "QJS"];
 
-const DRIVER: &str = r"
+const DRIVER: &str = r#"
 function value(v) {
     if (v === undefined) return 'undefined';
     if (v === null) return 'null';
@@ -36,7 +36,8 @@ function value(v) {
 }
 
 // Select the eval context independently of each CLI's own strictness.
-const evaluate = Function('source', 'probe', (strict ? '\'use strict\';' : '') + 'return eval(source)');
+const directive = strict ? "'use strict';" : '';
+const evaluate = Function('source', 'probe', directive + 'return eval(source)');
 function run(index, source) {
     let calls = 0;
     function probe(arg) {
@@ -47,12 +48,22 @@ function run(index, source) {
     try {
         result = evaluate(source, probe);
     } catch (e) {
-        if (e instanceof Error) return 'error:' + e.name;
+        if (e instanceof SyntaxError) {
+            // These templates have the same early errors as function bodies.
+            // A runtime SyntaxError, such as invalid JSON, is a guest throw.
+            try {
+                Function(directive + source);
+            } catch (early) {
+                if (early instanceof SyntaxError) return 'error:SyntaxError';
+                throw early;
+            }
+        }
+        if (e instanceof Error) return 'throw:' + e.name;
         return 'throw:' + value(e);
     }
     return 'normal:' + value(result);
 }
-";
+"#;
 
 struct Sequence(u32);
 
@@ -168,6 +179,24 @@ fn programs(seed: u32) -> Vec<String> {
             format!("out: {{ try {{ {a}; break out; }} finally {{ if ({c}) throw {b}; }} }}"),
         ]);
     }
+    // Each decimal digit of t records one observable effect in evaluation order.
+    for _ in 0..8 {
+        let a = seq.number();
+        let b = seq.number();
+        let stop = seq.draw() % 4;
+        inputs.extend([
+            format!("let t=0; {a} && (t=1); {b} || (t=t*10+2); (t=t*10+3)+(t=t*10+4); t"),
+            format!("let t=0; try {{ t=1; throw {b}; }} catch(e) {{ t=t*10+(e?2:3); }} finally {{ t=t*10+4; }} t"),
+            format!("let t=1; for(let i=0;i<3;i++) {{ try {{ if(i=={stop}) continue; t=t*10+i; }} finally {{ t=t*10+4; }} }} t"),
+            format!("let t=1; switch({stop}) {{ case (t=t*10+2,0): t=t*10+3; default: t=t*10+4; case (t=t*10+5,1): t=t*10+6; }} t"),
+            format!("let x={a}; {{ let x={b}; x++; }} x"),
+            format!("const x={a}; x={b};"),
+            format!("let x={a}?x:{b}; x"),
+            format!("let x={stop}; x += x++ + ++x; x"),
+            format!("let x={stop}?null:false; let y={a}; x ??= y++; x ||= (y+=2); x &&= y; y"),
+            format!("typeof missing{a}"),
+        ]);
+    }
     inputs
 }
 
@@ -185,7 +214,12 @@ fn observe(source: &str, strict: bool) -> String {
     let realm = Realm::new(&Local, &policy);
     let (completion, value) = match run(realm.execute(&program)) {
         Ok(value) => ("normal", value),
-        Err(ExecutionError::Exception(value)) => ("throw", value),
+        Err(ExecutionError::Exception(value)) => {
+            if let Some(kind) = realm.error_kind(value).unwrap() {
+                return format!("throw:{kind}");
+            }
+            ("throw", value)
+        }
         Err(error) => return format!("execute:{error:?}"),
     };
     let result = match value {
@@ -253,6 +287,7 @@ fn oracle_controls() {
         "'\\uD800'",
         "throw 0",
         "1 * ;",
+        "JSON.parse('[')",
         "probe(null); throw probe(false)",
         "Promise.resolve().then(() => probe(true)).then(() => probe(false)); \
          Promise.resolve().then(() => probe(null)); probe(undefined)",
@@ -267,6 +302,7 @@ fn oracle_controls() {
                 "normal:utf16:d800",
                 "throw:f64:0000000000000000",
                 "error:SyntaxError",
+                "throw:SyntaxError",
                 "call:null call:false throw:f64:4000000000000000",
                 "call:undefined normal:f64:3ff0000000000000 call:true call:null call:false",
             ],
