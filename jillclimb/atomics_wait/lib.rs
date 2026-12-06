@@ -209,6 +209,7 @@ where
         }
     }
     let Some((at, slot)) = next else {
+        budget.check(host)?;
         return Ok(NextTimeout::Idle);
     };
     let now = pin!(date_builtin::now(host, budget)).await?;

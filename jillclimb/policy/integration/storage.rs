@@ -64,7 +64,7 @@ struct Probe {
     target: usize,
     mode: Mode,
     short_job_link: usize,
-    heap_read: Rc<Cell<usize>>,
+    heap_read: Rc<HeapRead>,
 }
 
 impl Probe {
@@ -104,7 +104,7 @@ impl Probe {
         };
         self.live.set(self.live.get() + 1);
         if name == "job_buffer" {
-            self.heap_read.set(self.short_job_link);
+            self.heap_read.remaining.set(self.short_job_link);
         }
         let buffer = Buffer {
             live: Rc::clone(&self.live),
@@ -189,10 +189,16 @@ impl Probe {
     }
 }
 
+#[derive(Default)]
+struct HeapRead {
+    remaining: Cell<usize>,
+    cancel: Cell<bool>,
+}
+
 struct Buffer<T> {
     live: Rc<Cell<usize>>,
     cancelled: Rc<Cell<bool>>,
-    heap_read: Option<Rc<Cell<usize>>>,
+    heap_read: Option<Rc<HeapRead>>,
     data: Vec<T>,
     other: Vec<T>,
     mode: Mode,
@@ -210,10 +216,14 @@ impl<T> AsRef<[T]> for Buffer<T> {
             self.cancelled.set(true);
         }
         if let Some(read) = &self.heap_read
-            && let Some(left) = read.get().checked_sub(1)
+            && let Some(left) = read.remaining.get().checked_sub(1)
         {
-            read.set(left);
+            read.remaining.set(left);
             if left == 0 {
+                if read.cancel.get() {
+                    self.cancelled.set(true);
+                    return &self.data;
+                }
                 return &self.data[..self.data.len() - 1];
             }
         }
@@ -597,6 +607,40 @@ fn restore_storage() {
                 },
             );
         }
+    }
+}
+
+/// Even an idle timer poll must latch cancellation during its final heap
+/// read and leave pending promise jobs unable to run.
+#[test]
+fn cancelled_timer_scan() {
+    for (_, policy) in presets() {
+        let host = Probe::default();
+        let realm = Realm::new(&host, &policy);
+        let code = run(compile(
+            &Local,
+            "Promise.resolve().then(() => 1)",
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        run(realm.execute(&code)).unwrap();
+        let remaining = &host.heap_read.remaining;
+        remaining.set(usize::MAX);
+        assert_eq!(run(realm.poll_timeout()).unwrap(), jillclimb::Timeout::Idle);
+        let reads = usize::MAX - remaining.get();
+        assert_ne!(reads, 0);
+        host.heap_read.cancel.set(true);
+        remaining.set(reads);
+        assert!(matches!(
+            run(realm.poll_timeout()),
+            Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
+        host.cancelled.set(false);
+        assert!(matches!(
+            run(realm.run_next_job()),
+            Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
     }
 }
 
