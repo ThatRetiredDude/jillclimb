@@ -118,3 +118,30 @@ fn inferred_names_and_inner_bindings() {
     } inspect()";
     assert_eq!(value(source), Value::Boolean(true));
 }
+
+/// A computed property uses one converted key for both naming and storage.
+/// Static fields can observe the inferred name and then replace it.
+#[test]
+fn computed_class_name() {
+    let source = "const symbol = Symbol('tag');
+        let calls = 0;
+        const key = { [Symbol.toPrimitive]() { return ++calls === 1 ? symbol : 'other' } };
+        const object = { [key]: class { static seen = this.name; static name = 'changed' } };
+        calls === 1 && object[symbol].seen === '[tag]' &&
+            object[symbol].name === 'changed' && !('other' in object)";
+    assert_eq!(value(source), Value::Boolean(true));
+}
+
+/// Grouping an assignment target prevents name inference. Looking up the
+/// descriptor cannot supply a name to a function nested in a compound RHS.
+#[test]
+fn anonymous_assignment_values() {
+    let source = "let x, y;
+        [(x) = () => 1, y = (() => 2)] = [];
+        const a = (0, () => 3);
+        const b = true ? (() => 4) : null;
+        x.name === '' && y.name === 'y' &&
+            Object.getOwnPropertyDescriptor(a, 'name').value === '' &&
+            Object.getOwnPropertyDescriptor(b, 'name').value === ''";
+    assert_eq!(value(source), Value::Boolean(true));
+}
