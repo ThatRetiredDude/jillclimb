@@ -83,6 +83,9 @@ impl<B: AsRef<[u8]>> Program<B> {
         let header = image_snapshot::Header::read(decoder, BYTECODE_VERSION)?;
         admit(host, budget, &header.image, header.work)?;
         let bytes = header.image.bytes;
+        if Limit::Finite(bytes) > budget.policy().limit(Resource::ImportBytes) {
+            return Err(Fault::Exhausted(Resource::ImportBytes).into());
+        }
         decoder.require_memory(budget, bytes)?;
         decoder.work(header.work)?;
         decoder.work(header.image.source)?;

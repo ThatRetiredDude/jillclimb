@@ -527,6 +527,7 @@ fn snapshot_limits() {
     for (resource, limit) in [
         (Resource::VerifyWork, code.verify_work()),
         (Resource::BytecodeBytes, code.byte_len()),
+        (Resource::ImportBytes, code.byte_len()),
         (Resource::SourceBytes, code.source_len()),
         (Resource::MemoryBytes, budget.used(Resource::MemoryBytes)),
         (Resource::Fuel, budget.used(Resource::Fuel)),

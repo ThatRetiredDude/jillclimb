@@ -115,7 +115,7 @@ resources! {
     CompileWork, compile_work, 8_388_608;
     /// Program storage bytes per compilation or cache import.
     BytecodeBytes, bytecode_bytes, 16_777_216;
-    /// Input bytes per cache import.
+    /// Input bytes per cache import or packed bytes per snapshot code image.
     ImportBytes, import_bytes, 16_777_216;
     /// Structural verification work units per compilation or import.
     VerifyWork, verify_work, 16_777_216;
