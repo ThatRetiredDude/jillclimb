@@ -2,6 +2,7 @@
 #![cfg(test)]
 
 use std::cell::Cell;
+use std::fmt::Write;
 use std::future::{Future, pending};
 use std::io;
 use std::pin::pin;
@@ -1117,6 +1118,7 @@ fn class_private_names() {
     for source in [
         "(class { get #x() {} static set #x(v) {} })",
         "(class { get #x() {} set #x(v) {} get #x() {} })",
+        "(class { get #x() {} set #x(v) {} set #x(v) {} })",
         "(class { #x; set #x(v) {} })",
         "(class extends obj.#x { #x })",
         "(class { C = class { #x }; f(o) { #x in o } })",
@@ -1132,6 +1134,77 @@ fn class_private_names() {
         );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
+}
+
+/// Anonymous declarations require a default export. Class syntax is strict
+/// even in a sloppy script, and escaped reserved private names are rejected.
+#[test]
+fn class_declaration_forms() {
+    let host = Storage::default();
+    for (source, module, kind) in [
+        ("class C {;static #x\n #y}", false, Kind::ClassDeclaration),
+        ("export default class {}", true, Kind::ClassDeclaration),
+        ("(class {})", false, Kind::ClassExpression),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let tree = run(parse(&host, &mut budget, source, module, false)).unwrap();
+        let nodes = tree.nodes().unwrap();
+        let class = nodes.iter().position(|node| node.kind == kind).unwrap();
+        assert!(nodes[..=class].iter().all(|node| node.strict));
+    }
+    for (source, offset) in [("class {}", 6), (r"class C {#\u0063onstructor}", 9)] {
+        let mut budget = Budget::new(&Policy::default());
+        assert!(matches!(
+            run(parse(&host, &mut budget, source, false, false)),
+            Err(ParseError::Syntax(at)) if at == offset
+        ));
+    }
+}
+
+/// A class with thousands of distinct private declarations fits the default
+/// work budget. A final escaped duplicate is still rejected.
+#[test]
+fn many_private_names() {
+    let host = Storage::default();
+    let mut source = String::from("class C { m(x) { return #φ8191 in x; }");
+    for index in 0..8192 {
+        write!(source, "#φ{index};").unwrap();
+    }
+    source.push('}');
+    let mut budget = Budget::new(&Policy::default());
+    let tree = run(parse(&host, &mut budget, &source, false, false)).unwrap();
+    assert!(
+        tree.nodes()
+            .unwrap()
+            .iter()
+            .all(|node| node.scratch.is_none())
+    );
+    let work = budget.used(Resource::ParseWork);
+    let mut policy = Policy::permissive();
+    policy.set(Resource::ParseWork, Limit::Finite(work));
+    run(parse(
+        &host,
+        &mut Budget::new(&policy),
+        &source,
+        false,
+        false,
+    ))
+    .unwrap();
+    policy.set(Resource::ParseWork, Limit::Finite(work - 1));
+    let mut limited = Budget::new(&policy);
+    assert!(matches!(
+        run(parse(&host, &mut limited, &source, false, false)),
+        Err(ParseError::Fault(Fault::Exhausted(Resource::ParseWork)))
+    ));
+    assert_eq!(limited.used(Resource::MemoryBytes), 0);
+    source.pop();
+    source.push_str(r"static #\u03c68191; }");
+    let mut budget = Budget::new(&Policy::default());
+    assert!(matches!(
+        run(parse(&host, &mut budget, &source, false, false)),
+        Err(ParseError::Syntax(_))
+    ));
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
 }
 
 /// Fields use automatic semicolon insertion. Only non-computed names
