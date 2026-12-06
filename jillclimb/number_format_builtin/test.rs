@@ -7,6 +7,7 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, NumberFormatMethod as Method, WellKnownSymbol};
+use number_style::{PluralKind, PluralOptions};
 use policy::{Budget, Policy};
 use property::{Change, Descriptor, Partial};
 use value::{ObjectId, PropertyKey, Value};
@@ -451,4 +452,52 @@ fn small_native_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Plural reflection omits inactive options and returns an independent
+/// category array with each ordered property table.
+#[test]
+fn plural_reflection() {
+    let mut js = Realm::new();
+    let rules = PluralOptions {
+        kind: PluralKind::Ordinal,
+        ..PluralOptions::default()
+    };
+    let a = ready(number_resolved::plural(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        rules,
+    ))
+    .unwrap();
+    let b = ready(number_resolved::plural(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        rules,
+    ))
+    .unwrap();
+    assert_ne!(a, b);
+    assert_eq!(
+        js.fields(a),
+        [
+            "locale",
+            "type",
+            "notation",
+            "minimumIntegerDigits",
+            "minimumFractionDigits",
+            "maximumFractionDigits",
+            "pluralCategories",
+            "roundingIncrement",
+            "roundingMode",
+            "roundingPriority",
+            "trailingZeroDisplay",
+        ]
+    );
+    let categories = js.get(a, "pluralCategories");
+    assert_ne!(categories, js.get(b, "pluralCategories"));
+    assert_eq!(js.get(categories, "length"), Value::Number(4.0));
+    for (i, category) in ["one", "two", "few", "other"].into_iter().enumerate() {
+        assert_eq!(js.get(categories, &i.to_string()), js.text(category));
+    }
 }

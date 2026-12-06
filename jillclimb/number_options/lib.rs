@@ -1,4 +1,4 @@
-//! Resolve English Intl.NumberFormat options in ECMA-402 observable order.
+//! Resolve number and plural options in ECMA-402 observable order.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -9,10 +9,10 @@ use coerce::{Text, to_boolean, to_number};
 use heap::{Heap, HeapHost};
 use intl_option::Kind;
 use language_tag::{Keyword, LanguageTag, is_well_formed_type};
-use locale_request::Goal;
 use number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, OptionError,
-    Options, Precision, Range, RoundingMode, Sign, Style, TrailingZero, UnitDisplay,
+    Options, PluralKind, PluralOptions, Precision, Range, RoundingMode, Sign, Style, TrailingZero,
+    UnitDisplay,
 };
 use number_unit::{Currency, Unit};
 use numbering_system::System;
@@ -61,11 +61,18 @@ pub struct Resolved {
     pub options: Options,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Service {
+    NumberFormat,
+    PluralRules,
+}
+
 /// Resolution returns immutable options, requests guest code, or completes
 /// abruptly. Only property receivers and pending values survive guest entry.
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
     Ready(Resolved),
+    Plural(PluralOptions),
     Invoke(CallStep<Resume>),
 }
 
@@ -80,7 +87,7 @@ pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    List(locale_request::Resume, Value),
+    List(locale_request::Resume, Value, Service),
     Option(Builder, Field, intl_option::Resume),
 }
 
@@ -90,20 +97,30 @@ struct Builder {
     extension: Option<System>,
     options: Options,
     style: StyleName,
+    plural: Option<PluralKind>,
     digits: Digits,
 }
 
 impl Builder {
-    fn resolved(self) -> Resolved {
+    fn resolved(self) -> Step {
+        if let Some(kind) = self.plural {
+            return Step::Plural(PluralOptions {
+                kind,
+                notation: self.options.notation,
+                mode: self.options.mode,
+                trailing: self.options.trailing,
+                digits: self.options.digits,
+            });
+        }
         let locale = if Some(self.options.system) == self.extension {
             self.options.system.locale()
         } else {
             "en"
         };
-        Resolved {
+        Step::Ready(Resolved {
             locale,
             options: self.options,
-        }
+        })
     }
 
     async fn advance<H>(
@@ -137,11 +154,9 @@ impl Builder {
                 Err(Error::Guest(error)) => return Ok(Step::error(error)),
                 Err(Error::Terminal(fault)) => return Err(fault),
             };
-            match request {
-                Request::Get(key) => {
-                    field = Field::Property(key);
-                    step = pin!(key.read(host, budget, heap, &mut self.input)).await?;
-                }
+            let next = match request {
+                Request::Get(key) => key,
+                Request::DigitsDone if self.plural.is_none() => Key::CompactDisplay,
                 Request::Bound(bound, value) => {
                     field = Field::Number(bound);
                     step = if matches!(value, Value::Undefined) {
@@ -156,6 +171,7 @@ impl Builder {
                         ))
                         .await?
                     };
+                    continue;
                 }
                 Request::Group(value) => {
                     field = Field::Group;
@@ -167,12 +183,15 @@ impl Builder {
                         Kind::String
                     ))
                     .await?;
+                    continue;
                 }
-                Request::Done => {
+                Request::Done | Request::DigitsDone => {
                     budget.check(host)?;
-                    return Ok(Step::Ready(self.resolved()));
+                    return Ok(self.resolved());
                 }
-            }
+            };
+            field = Field::Property(next);
+            step = pin!(next.read(host, budget, heap, &mut self.input)).await?;
         }
     }
 
@@ -191,7 +210,15 @@ impl Builder {
         let next = match key {
             Key::LocaleMatcher => {
                 locale_list::parse_matcher(r.host, r.budget, r.heap, r.value)??;
-                Key::NumberingSystem
+                if self.plural.is_some() {
+                    Key::PluralType
+                } else {
+                    Key::NumberingSystem
+                }
+            }
+            Key::PluralType => {
+                self.plural = Some(r.choice()?);
+                Key::Notation
             }
             Key::NumberingSystem => {
                 if let Some(text) = r.text()? {
@@ -266,7 +293,13 @@ impl Builder {
             }
             Key::Notation => {
                 self.options.notation = r.choice()?;
-                Key::MinimumInteger
+                // PluralRules reads compactDisplay before digit options.
+                // NumberFormat reads it after all active digit conversions.
+                if self.plural.is_some() {
+                    Key::CompactDisplay
+                } else {
+                    Key::MinimumInteger
+                }
             }
             Key::MinimumInteger => {
                 self.digits.integer = r.digit(1, 21)?.unwrap_or(1);
@@ -318,7 +351,11 @@ impl Builder {
                     self.options.notation = Notation::Compact(value);
                     self.options.grouping = Grouping::Min2;
                 }
-                Key::Grouping
+                if self.plural.is_some() {
+                    Key::MinimumInteger
+                } else {
+                    Key::Grouping
+                }
             }
             Key::Grouping => {
                 if let Some(value) = r.value {
@@ -352,11 +389,13 @@ enum Request {
     Get(Key),
     Bound(Bound, Value),
     Group(Value),
+    DigitsDone,
     Done,
 }
 
 keys!(
     LocaleMatcher: String = "localeMatcher",
+    PluralType: String = "type",
     NumberingSystem: String = "numberingSystem",
     Style: String = "style",
     Currency: String = "currency",
@@ -506,7 +545,7 @@ impl Digits {
 
     fn finish<E>(&self, options: &mut Options, precision: Precision) -> Result<Request, Error<E>> {
         options.digits = DigitOptions::new(self.integer, precision, self.increment)?;
-        Ok(Request::Get(Key::CompactDisplay))
+        Ok(Request::DigitsDone)
     }
 }
 
@@ -670,6 +709,7 @@ choices!(
     StripIfInteger = "stripIfInteger"
 );
 choices!(CompactDisplay, Short = "short", Long = "long");
+choices!(PluralKind, Cardinal = "cardinal", Ordinal = "ordinal");
 choices!(
     CurrencyDisplay,
     Symbol = "symbol",
@@ -726,8 +766,18 @@ pub async fn resolve<H>(
 where
     H: HeapHost,
 {
-    match pin!(begin(host, budget, heap, locales, options)).await? {
+    match pin!(begin(
+        host,
+        budget,
+        heap,
+        locales,
+        options,
+        Service::NumberFormat
+    ))
+    .await?
+    {
         Step::Ready(resolved) => Ok(Ok(resolved)),
+        Step::Plural(_) => Err(Fault::InvalidState),
         Step::Invoke(CallStep::Complete(BuiltinStep::Error(error))) => Ok(Err(error)),
         Step::Invoke(_) => Err(Fault::Unsupported),
     }
@@ -740,19 +790,19 @@ pub async fn begin<H>(
     heap: &mut Heap<H>,
     locales: Value,
     options: Value,
+    service: Service,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let selection = pin!(locale_request::begin(
-        host,
-        budget,
-        heap,
-        locales,
-        Goal::English
-    ))
-    .await?;
-    pin!(selected(host, budget, heap, selection, options)).await
+    // English is the only available locale. PluralRules has no
+    // relevant extension keys but must still validate every request.
+    let goal = match service {
+        Service::NumberFormat => locale_request::Goal::English,
+        Service::PluralRules => locale_request::Goal::Validate,
+    };
+    let selection = pin!(locale_request::begin(host, budget, heap, locales, goal)).await?;
+    pin!(selected(host, budget, heap, selection, options, service)).await
 }
 
 pub async fn resume<H>(
@@ -766,9 +816,9 @@ where
     H: HeapHost,
 {
     match resume.0 {
-        Next::List(next, options) => {
+        Next::List(next, options, service) => {
             let selection = pin!(locale_request::resume(host, budget, heap, next, result)).await?;
-            pin!(selected(host, budget, heap, selection, options)).await
+            pin!(selected(host, budget, heap, selection, options, service)).await
         }
         Next::Option(builder, field, next) => {
             let step = pin!(intl_option::resume(host, budget, heap, next, result)).await?;
@@ -783,6 +833,7 @@ async fn selected<H>(
     heap: &mut Heap<H>,
     selection: locale_request::Step,
     options: Value,
+    service: Service,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
@@ -802,7 +853,7 @@ where
         }
         locale_request::Step::Invoke(call) => {
             return Ok(Step::Invoke(
-                call.map_resume(|next| Resume(Next::List(next, options))),
+                call.map_resume(|next| Resume(Next::List(next, options, service))),
             ));
         }
     };
@@ -818,10 +869,14 @@ where
         },
         digits: Digits::new(),
         style: StyleName::Decimal,
+        plural: match service {
+            Service::NumberFormat => None,
+            Service::PluralRules => Some(PluralKind::Cardinal),
+        },
     };
     if matches!(options, Value::Undefined) {
         budget.check(host)?;
-        return Ok(Step::Ready(builder.resolved()));
+        return Ok(builder.resolved());
     }
     let first = Key::LocaleMatcher;
     let step = pin!(first.read(host, budget, heap, &mut builder.input)).await?;

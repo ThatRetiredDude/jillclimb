@@ -183,11 +183,8 @@ where
     };
     let (endpoint, output) = match method {
         NumberFormatMethod::ResolvedOptions => {
-            let outcome = pin!(number_format_builtin::resolved(
-                host, budget, heap, locale, options
-            ))
-            .await?;
-            return Ok(CallStep::Complete(outcome));
+            let value = pin!(number_resolved::number(host, budget, heap, locale, options)).await?;
+            return Ok(CallStep::Complete(BuiltinStep::Return(value)));
         }
         NumberFormatMethod::Format => {
             let function = pin!(format_object::bound(host, budget, heap, id)).await?;
@@ -323,7 +320,8 @@ where
         budget,
         heap,
         call.arg(0),
-        call.arg(1)
+        call.arg(1),
+        number_options::Service::NumberFormat,
     ))
     .await?;
     pin!(configured(host, budget, heap, integers, purpose, step)).await
@@ -342,6 +340,7 @@ where
 {
     let resolved = match step {
         number_options::Step::Ready(resolved) => resolved,
+        number_options::Step::Plural(_) => return Err(Fault::InvalidState),
         number_options::Step::Invoke(call) => {
             return Ok(call.map_resume(|next| Resume(Next::Options(purpose, next))));
         }

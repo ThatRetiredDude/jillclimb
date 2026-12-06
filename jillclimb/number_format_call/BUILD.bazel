@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/locale_list",
         "//jillclimb/number_format_builtin",
         "//jillclimb/number_options",
+        "//jillclimb/number_resolved",
         "//jillclimb/number_style",
         "//jillclimb/policy",
         "//jillclimb/primitive",

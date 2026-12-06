@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "number_resolved",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/heap",
+        "//jillclimb/intl_record",
+        "//jillclimb/number_localize",
+        "//jillclimb/number_options",
+        "//jillclimb/number_style",
+        "//jillclimb/number_unit",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)

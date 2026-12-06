@@ -10,13 +10,12 @@ use call::{BuiltinStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_record::{Data, Parts, Size, Source};
 use number_localize::{Localized, Part};
-use number_options::{Name, Resolved};
+use number_options::Resolved;
 use number_parse::Intl;
 use number_round::{Magnitude, WIDTH};
-use number_style::{Grouping, Notation, Options, PluralKind, Precision, Style};
-use number_unit::UNIT_WIDTH;
+use number_style::{Options, PluralKind};
 use policy::{Budget, Fault, Resource};
-use value::{BigIntId, ObjectId, StringId, Value};
+use value::{BigIntId, ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -453,103 +452,4 @@ where
         Ok(size.units)
     })?;
     Ok(Value::String(id))
-}
-
-/// Build a fresh reflection of the formatter's resolved internal slots.
-pub async fn resolved<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    locale: StringId,
-    options: Options,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let mut unit_name = [0; UNIT_WIDTH];
-    let fields = fields(locale, &options, &mut unit_name).ok_or(Fault::InvalidState)?;
-    let iter = || fields.iter().copied().flatten();
-    let mut size = Size::default();
-    size.record(iter())?;
-    heap.reserve(host, budget, size.slots, size.units).await?;
-    let mut batch = heap.batch();
-    let value = intl_record::record(host, budget, &mut batch, iter())?;
-    budget.check(host)?;
-    batch.commit();
-    Ok(BuiltinStep::Return(value))
-}
-
-/// Build ECMA-402 Table 28 in property creation order. Inactive fields
-/// are omitted, including both fraction bounds for significant precision.
-fn fields<'a>(
-    locale: StringId,
-    options: &'a Options,
-    unit_name: &'a mut [u8; UNIT_WIDTH],
-) -> Option<[Option<(&'static str, Data<'a>)>; 21]> {
-    let (currency, currency_display, currency_sign) = if let Style::Currency {
-        code,
-        display,
-        sign,
-    } = &options.style
-    {
-        (Some(code.code()?), Some(display.name()), Some(sign.name()))
-    } else {
-        (None, None, None)
-    };
-    let (unit, unit_display) = if let Style::Unit { unit, display } = options.style {
-        (Some(unit.identifier(unit_name)?), Some(display.name()))
-    } else {
-        (None, None)
-    };
-    let precision = options.digits.precision();
-    let (fraction, significant) = match precision {
-        Precision::Fraction(range) => (Some(range), None),
-        Precision::Significant(range) => (None, Some(range)),
-        Precision::More {
-            fraction,
-            significant,
-        }
-        | Precision::Less {
-            fraction,
-            significant,
-        } => (Some(fraction), Some(significant)),
-    };
-    let grouping = match options.grouping {
-        Grouping::Auto => Data::String("auto"),
-        Grouping::Always => Data::String("always"),
-        Grouping::Min2 => Data::String("min2"),
-        Grouping::Off => Data::Value(Value::Boolean(false)),
-    };
-    let compact = if let Notation::Compact(display) = options.notation {
-        Some(display.name())
-    } else {
-        None
-    };
-    let number = |n: u8| Data::Value(Value::Number(f64::from(n)));
-    Some([
-        Some(("locale", Data::Value(Value::String(locale)))),
-        Some(("numberingSystem", Data::String(options.system.name()))),
-        Some(("style", Data::String(options.style.name()))),
-        currency.map(|s| ("currency", Data::String(s))),
-        currency_display.map(|s| ("currencyDisplay", Data::String(s))),
-        currency_sign.map(|s| ("currencySign", Data::String(s))),
-        unit.map(|s| ("unit", Data::String(s))),
-        unit_display.map(|s| ("unitDisplay", Data::String(s))),
-        Some(("minimumIntegerDigits", number(options.digits.integer()))),
-        fraction.map(|r| ("minimumFractionDigits", number(r.min))),
-        fraction.map(|r| ("maximumFractionDigits", number(r.max))),
-        significant.map(|r| ("minimumSignificantDigits", number(r.min))),
-        significant.map(|r| ("maximumSignificantDigits", number(r.max))),
-        Some(("useGrouping", grouping)),
-        Some(("notation", Data::String(options.notation.name()))),
-        compact.map(|s| ("compactDisplay", Data::String(s))),
-        Some(("signDisplay", Data::String(options.sign.name()))),
-        Some((
-            "roundingIncrement",
-            Data::Value(Value::Number(f64::from(options.digits.increment()))),
-        )),
-        Some(("roundingMode", Data::String(options.mode.name()))),
-        Some(("roundingPriority", Data::String(precision.name()))),
-        Some(("trailingZeroDisplay", Data::String(options.trailing.name()))),
-    ])
 }

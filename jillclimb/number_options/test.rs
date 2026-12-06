@@ -354,3 +354,40 @@ fn scratch_is_released() {
         assert_eq!(realm.heap.slot_count().unwrap(), used);
     }
 }
+
+/// Plural rules skip currency and digit-system fields. The same compact
+/// defaults and active bounds apply to both services.
+#[test]
+fn plural_precision() {
+    let mut realm = Realm::new();
+    let fields = [
+        ("type", "ordinal"),
+        ("notation", "compact"),
+        ("compactDisplay", "long"),
+        ("roundingMode", "floor"),
+        ("trailingZeroDisplay", "stripIfInteger"),
+    ];
+    let format = realm.options(&fields).unwrap();
+    let id = realm.object(&fields);
+    let invalid = realm.text("bad_value");
+    for key in ["numberingSystem", "style", "useGrouping", "signDisplay"] {
+        realm.set(id, key, invalid);
+    }
+    let step = ready(number_options::begin(
+        &Local,
+        &mut realm.budget,
+        &mut realm.heap,
+        Value::Undefined,
+        Value::Object(id),
+        number_options::Service::PluralRules,
+    ))
+    .unwrap();
+    let number_options::Step::Plural(rules) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(rules.kind, number_style::PluralKind::Ordinal);
+    assert_eq!(rules.digits, format.digits);
+    assert_eq!(rules.mode, format.mode);
+    assert_eq!(rules.notation, format.notation);
+    assert_eq!(rules.trailing, format.trailing);
+}
