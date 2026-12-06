@@ -37,7 +37,7 @@ use vm_dynamic::DynamicHost;
 use vm_flow::{Step, write};
 use vm_step::Action;
 
-const SNAPSHOT_VERSION: u32 = 9;
+const SNAPSHOT_VERSION: u32 = 11;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
