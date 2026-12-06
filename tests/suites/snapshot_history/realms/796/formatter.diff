@@ -1,0 +1,20 @@
+diff --git a/jillclimb/heap/lib.rs b/jillclimb/heap/lib.rs
+index bedd33dbe65498427f33e35ad92b69b03bb958b4..691f944b23ed9deb0359f9626d53ea56743c19ad 100644
+--- a/jillclimb/heap/lib.rs
++++ b/jillclimb/heap/lib.rs
+@@ -2947,4 +2947,3 @@ impl<H: HeapHost> Heap<H> {
+             | ObjectKind::Generator(_)
+-            | ObjectKind::Arguments { .. }
+- => {
++            | ObjectKind::Arguments { .. } => {
+                 return Err(SnapshotError::Invalid);
+diff --git a/jillclimb/heap_record/lib.rs b/jillclimb/heap_record/lib.rs
+index dd6259f5d81668f64d53f43dbea004d2dc524a1c..6da7622ee614771c081d1bb5b85fcdd44a1f9c2d 100644
+--- a/jillclimb/heap_record/lib.rs
++++ b/jillclimb/heap_record/lib.rs
+@@ -529,4 +529,3 @@ where
+         | ObjectKind::Await { .. }
+-        | ObjectKind::Generator(_)
+- => Err(Fault::Unsupported.into()),
++        | ObjectKind::Generator(_) => Err(Fault::Unsupported.into()),
+     }

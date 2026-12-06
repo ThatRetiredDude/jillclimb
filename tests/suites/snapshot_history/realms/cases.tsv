@@ -1,0 +1,4 @@
+266,315,454,595,796,808,1101,1306	spent	0	1 + 2 * 3;	1 + 2 * 3 === 7;
+266,315,454	cycle	0	let a = {}; let b = a; a.self = b; b.z = -0; a.n = 0/0; b.s = '\uD800'; a.count = 41;	b.self.count += 1; a.count === 42 && a === b && b.self === a && 1/a.z === -1/0 && b.n !== b.n && a.s === '\uD800';
+315,454	closure	2	let x=40; const c={}; c.add=n=>x+=n; const step=c.add; let trace=0; Promise.resolve(1).then(step).then(n=>{trace=n;});	step===c.add && trace===41 && c.add(1)===42 && step(1)===43;
+454	bigint	0	let n=BigInt('-18446744073709551617'); let box={n: n}; let alias=box;	alias===box && alias.n===n && n===BigInt('-18446744073709551617');
