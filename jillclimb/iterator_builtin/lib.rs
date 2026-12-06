@@ -4,11 +4,11 @@
 
 use core::pin::pin;
 
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use constructor_prototype::Step as Prototype;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, Intrinsic, IteratorMethod};
 use policy::{Budget, Fault, Resource};
-use to_object::Prototype;
 use value::{ObjectId, Value};
 
 const TYPE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -19,7 +19,7 @@ pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Prototype,
+    Prototype(ObjectId),
     Write(prototype_setter::Resume),
     Wrap(iterator_wrap::Resume),
     Visit(iterator_visit::Resume),
@@ -44,15 +44,17 @@ where
         if target == heap.intrinsic(Intrinsic::Iterator)? {
             return Ok(TYPE_ERROR);
         }
-        return match to_object::prototype(host, budget, heap, target, Intrinsic::IteratorPrototype)?
-        {
+        let step = pin!(constructor_prototype::begin(
+            host,
+            budget,
+            heap,
+            target,
+            Intrinsic::IteratorPrototype
+        ))
+        .await?;
+        return match step {
             Prototype::Ready(prototype) => pin!(construct(host, budget, heap, prototype)).await,
-            Prototype::Getter(callee) => Ok(Step::Call {
-                callee,
-                receiver: Value::Object(target),
-                args: Arguments::None,
-                resume: Resume(Next::Prototype),
-            }),
+            Prototype::Invoke(step) => Ok(step.map_resume(|()| Resume(Next::Prototype(target)))),
         };
     }
     if call.new_target.is_some() {
@@ -146,10 +148,19 @@ where
             let step = pin!(next.resume(host, budget, heap, result)).await?;
             Ok(step.map_resume(|r| Resume(Next::Wrap(r))))
         }
-        Next::Prototype => match result {
+        Next::Prototype(target) => match result {
             Ok(value) => {
-                let prototype =
-                    to_object::prototype_value(heap, value, Intrinsic::IteratorPrototype)?;
+                let Some(prototype) = constructor_prototype::finish(
+                    host,
+                    budget,
+                    heap,
+                    target,
+                    value,
+                    Intrinsic::IteratorPrototype,
+                )?
+                else {
+                    return Ok(TYPE_ERROR);
+                };
                 pin!(construct(host, budget, heap, prototype)).await
             }
             Err(reason) => Ok(Step::Complete(BuiltinStep::Throw(reason))),

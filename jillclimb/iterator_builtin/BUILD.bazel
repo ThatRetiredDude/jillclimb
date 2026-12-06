@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/call",
         "//jillclimb/coerce",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/iterator_lazy",
@@ -14,7 +15,6 @@ interpreter_library(
         "//jillclimb/iterator_wrap",
         "//jillclimb/policy",
         "//jillclimb/prototype_setter",
-        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )
