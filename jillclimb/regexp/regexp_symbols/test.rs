@@ -499,3 +499,35 @@ fn iterator_creation_rollback() {
     let step = object(f.call(iter, RegExpMethod::Next, input).unwrap());
     assert_eq!(f.get(step, "done"), Value::Boolean(false));
 }
+
+/// Search, a global miss and a rejected iterator must keep the primitive
+/// subject and the reordered flags out of the heap. Retry stores one input.
+#[test]
+fn primitive_subject_lifetime() {
+    let mut f = Fixture::new();
+    let id = f.pattern("n", "ymsidgv");
+    let count = f.heap.slot_count().unwrap();
+    let subject = Value::Number(373_787.0);
+    assert_eq!(
+        f.call(id, RegExpMethod::Search, subject).unwrap(),
+        BuiltinStep::Return(Value::Number(-1.0))
+    );
+    assert_eq!(
+        f.call(id, RegExpMethod::Match, subject).unwrap(),
+        BuiltinStep::Return(Value::Null)
+    );
+    assert_eq!(count, f.heap.slot_count().unwrap());
+    let bad = Value::Symbol(f.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+    f.last(id, bad, true);
+    assert_eq!(
+        f.call(id, RegExpMethod::MatchAll, subject).unwrap(),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    assert_eq!(count, f.heap.slot_count().unwrap());
+    f.last(id, Value::Number(0.0), true);
+    let iter = object(f.call(id, RegExpMethod::MatchAll, subject).unwrap());
+    let ObjectKind::RegExpStringIterator { input, .. } = f.heap.kind(iter).unwrap() else {
+        panic!()
+    };
+    assert_eq!(f.heap.string(input).unwrap(), b"373787".map(u16::from));
+}

@@ -16,7 +16,7 @@ use regexp_index::advance;
 use regexp_instance::{LastIndex, PatternSource, read};
 use regexp_result::Captures;
 use regexp_species::{Constructed, construct};
-use value::{ObjectId, StringId, Value};
+use value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -27,11 +27,14 @@ pub async fn create<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     receiver: ObjectId,
-    input: StringId,
+    input: Value,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
     H: HeapHost + MatchHost,
 {
+    let Some(subject) = Text::new(input)? else {
+        return Ok(TYPE_ERROR);
+    };
     // The native construction path never calls the guest. Reserve for the
     // matcher, lastIndex key and property, iterator, and any newly spelled
     // primitive flags or source. Stored strings are shared. Roll back even
@@ -41,11 +44,17 @@ where
     } else {
         2
     };
-    let slots = 4usize.checked_add(spellings).ok_or(Fault::Overflow)?;
-    let units = Text::INLINE_UNITS
+    let mut slots = 4usize.checked_add(spellings).ok_or(Fault::Overflow)?;
+    let mut units = Text::INLINE_UNITS
         .checked_mul(spellings)
         .and_then(|units| units.checked_add("lastIndex".len()))
         .ok_or(Fault::Overflow)?;
+    if !matches!(input, Value::String(_)) {
+        slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+        units = units
+            .checked_add(subject.units(heap.strings()?)?.len())
+            .ok_or(Fault::Overflow)?;
+    }
     pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
     let (regexp, modes) = match pin!(construct(host, budget, &mut batch, receiver, false)).await? {
@@ -61,6 +70,7 @@ where
     if !last.writable {
         return Ok(TYPE_ERROR);
     }
+    let input = subject.intern(host, budget, &mut batch)?;
     let kind = ObjectKind::RegExpStringIterator {
         regexp,
         input,

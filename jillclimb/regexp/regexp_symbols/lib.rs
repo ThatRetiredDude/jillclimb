@@ -13,9 +13,9 @@ use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
 use regexp_exec::{MatchHost, exec, native_exec, run};
 use regexp_index::{Modes, advance};
-use regexp_instance::{LastIndex, PatternSource, get_flags, read, reset};
+use regexp_instance::{LastIndex, PatternSource, read, reset};
 use regexp_result::List;
-use value::{ObjectId, StringId, Value};
+use value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const ZERO: Value = Value::Number(0.0);
@@ -35,7 +35,7 @@ impl Operation {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         receiver: ObjectId,
-        input: StringId,
+        mut size: List,
     ) -> Result<BuiltinStep, Fault<H::Error>>
     where
         H: HeapHost + MatchHost,
@@ -70,7 +70,7 @@ impl Operation {
                 host,
                 &mut guard,
                 &mut stack,
-                heap.string(input)?,
+                size.subject(heap)?,
                 pattern,
                 0,
             ))
@@ -90,12 +90,7 @@ impl Operation {
             }
             return Ok(BuiltinStep::Return(Value::Number(position)));
         };
-        let scan = Collection {
-            unicode,
-            input,
-            pattern,
-        };
-        let mut size = List::measure(input);
+        let scan = Collection { unicode, pattern };
         pin!(scan.run(host, &mut guard, heap, &mut stack, &mut size)).await?;
         if size.length() == 0 {
             drop((stack, slots, guard));
@@ -120,7 +115,6 @@ impl Operation {
 
 struct Collection<'a> {
     unicode: bool,
-    input: StringId,
     pattern: Pattern<'a>,
 }
 
@@ -144,7 +138,7 @@ impl Collection<'_> {
                 host,
                 guard,
                 stack,
-                heap.string(self.input)?,
+                list.subject(heap)?,
                 self.pattern,
                 index,
             ))
@@ -157,8 +151,7 @@ impl Collection<'_> {
                 index = whole.end;
             }
             if whole.is_empty() {
-                index = advance(heap.string(self.input)?, index, self.unicode)
-                    .ok_or(Fault::Overflow)?;
+                index = advance(list.subject(heap)?, index, self.unicode).ok_or(Fault::Overflow)?;
             }
             list.push(host, guard, heap, Some(whole))?;
         }
@@ -182,22 +175,22 @@ where
     if method == RegExpMethod::Next {
         return pin!(regexp_iterator::next(host, budget, heap, id)).await;
     }
-    let Some(input) = pin!(to_string(host, budget, heap, call.arg(0))).await? else {
-        return Ok(TYPE_ERROR);
-    };
+    let input = call.arg(0);
     if method == RegExpMethod::MatchAll {
         return pin!(regexp_iterator::create(host, budget, heap, id, input)).await;
     }
+    let Some(subject) = List::primitive(input)? else {
+        return Ok(TYPE_ERROR);
+    };
     let operation = if method == RegExpMethod::Match {
-        let result = pin!(get_flags(host, budget, heap, id)).await?;
-        let BuiltinStep::Return(raw) = result else {
-            return Ok(result);
-        };
-        let Some(flags) = pin!(to_string(host, budget, heap, raw)).await? else {
+        let Some(flags) = regexp_get::native_flags(host, budget, heap, id)? else {
             return Ok(TYPE_ERROR);
         };
-        let modes = Modes::scan(host, budget, heap.string(flags)?)?;
+        let modes = Modes::scan(host, budget, flags.units(heap)?)?;
         if !modes.global {
+            let Some(input) = pin!(to_string(host, budget, heap, input)).await? else {
+                return Ok(TYPE_ERROR);
+            };
             return pin!(exec(host, budget, heap, id, input)).await;
         }
         Operation::Collect {
@@ -208,5 +201,5 @@ where
     } else {
         return Err(Fault::InvalidState);
     };
-    pin!(operation.run(host, budget, heap, id, input)).await
+    pin!(operation.run(host, budget, heap, id, subject)).await
 }
