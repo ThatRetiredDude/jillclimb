@@ -474,6 +474,15 @@ fn inherited_options_without_allocation() {
     let memory = js.budget.used(Resource::MemoryBytes);
     let matcher = locale_list::matcher(&js.host, &mut js.budget, &js.heap, id(options));
     assert_eq!(matcher.unwrap().unwrap(), locale_list::Matcher::Lookup);
+    assert_eq!(
+        locale_list::parse_matcher(&js.host, &mut js.budget, &js.heap, None).unwrap(),
+        Ok(locale_list::Matcher::BestFit)
+    );
+    assert_eq!(
+        locale_list::parse_matcher(&js.host, &mut js.budget, &js.heap, Some(Value::Undefined))
+            .unwrap(),
+        Err(ErrorKind::Range)
+    );
     let name = b"minimumSignificantDigits".map(u16::from);
     let missing = locale_list::get_option(&js.host, &mut js.budget, &js.heap, id(options), &name);
     assert_eq!(missing.unwrap(), Value::Undefined);

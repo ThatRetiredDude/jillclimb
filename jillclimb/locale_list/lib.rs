@@ -432,7 +432,9 @@ where
         else {
             return Ok(BuiltinStep::Error(ErrorKind::Type));
         };
-        if let Err(error) = parse_matcher(host, budget, heap, data(entry)?)? {
+        let value = data(entry)?;
+        let supplied = (!matches!(value, Value::Undefined)).then_some(value);
+        if let Err(error) = parse_matcher(host, budget, heap, supplied)? {
             return Ok(BuiltinStep::Error(error));
         }
     }
@@ -458,21 +460,26 @@ where
         options,
         &b"localeMatcher".map(u16::from),
     )?;
-    parse_matcher(host, budget, heap, value)
+    let supplied = (!matches!(value, Value::Undefined)).then_some(value);
+    parse_matcher(host, budget, heap, supplied)
 }
 
-fn parse_matcher<H>(
+/// Validate a primitive after any observable conversion. Only a missing
+/// option uses the default. Even a conversion returning undefined must
+/// convert to text and match one of the allowed spellings.
+pub fn parse_matcher<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
-    value: Value,
+    value: Option<Value>,
 ) -> Result<Result<Matcher, ErrorKind>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    if matches!(value, Value::Undefined) {
+    budget.check(host)?;
+    let Some(value) = value else {
         return Ok(Ok(Matcher::BestFit));
-    }
+    };
     budget.charge(host, Resource::Fuel, 1)?;
     let Some(text) = Text::new(value)? else {
         return Ok(Err(ErrorKind::Type));
