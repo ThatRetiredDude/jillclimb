@@ -77,6 +77,24 @@ impl ParameterId {
     }
 }
 
+/// One lexical class private name in a realm. Its slot belongs to the
+/// declaring scope. It cannot be used as a guest value or property key.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PrivateId(NonZeroU32);
+
+impl PrivateId {
+    pub const fn new(index: u32) -> Option<Self> {
+        match NonZeroU32::new(index) {
+            Some(index) => Some(Self(index)),
+            None => None,
+        }
+    }
+
+    pub const fn index(self) -> u32 {
+        self.0.get()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct StringId(u32);
 

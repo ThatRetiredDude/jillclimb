@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use value::{ObjectId, Value};
+use value::{ObjectId, PrivateId, Value};
 
 /// Register values stay small and require no traversal to destroy, even
 /// when the underlying objects reference one another.
@@ -38,4 +38,13 @@ fn equality_relations() {
     assert!(!zero.same_value(negative));
     assert!(zero.same_value_zero(negative));
     assert!(!Value::Null.same_value_zero(Value::Undefined));
+}
+
+/// Zero cannot name a class private declaration. Optional handles stay
+/// one word wide without sacrificing the highest valid record index.
+#[test]
+fn private_handle_bounds() {
+    assert_eq!(size_of::<Option<PrivateId>>(), 4);
+    assert_eq!(PrivateId::new(0), None);
+    assert_eq!(PrivateId::new(u32::MAX).unwrap().index(), u32::MAX);
 }
