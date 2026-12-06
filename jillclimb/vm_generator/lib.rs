@@ -4,7 +4,7 @@
 
 use core::pin::pin;
 
-use bytecode::{FunctionKind, Instruction, Register, Target};
+use activation_site::{Site, YieldSource, site};
 use call::ErrorKind;
 use cursor::Cursor;
 use frames::Stack;
@@ -71,9 +71,11 @@ where
         let Activation::Guest(mut cursor) = *view.context else {
             return Err(Fault::InvalidState);
         };
-        let instruction = self.site(cursor, view.registers.len())?;
+        let instruction = site(self.heap, self.programs, cursor, view.registers.len())?;
         let (owner, result) = match instruction {
-            Site::Start => {
+            Site::Start {
+                asynchronous: false,
+            } => {
                 if cursor.generator.is_some() {
                     return Err(Fault::InvalidState);
                 }
@@ -95,7 +97,11 @@ where
                 cursor.generator = Some(owner);
                 (owner, Value::Object(owner))
             }
-            Site::Yield { src, .. } => {
+            Site::Yield {
+                asynchronous: false,
+                src,
+                ..
+            } => {
                 let owner = self.executing(cursor)?;
                 let result = match src {
                     YieldSource::Value(src) => {
@@ -117,6 +123,11 @@ where
                     })?;
                 (owner, result)
             }
+            Site::Start { asynchronous: true }
+            | Site::Yield {
+                asynchronous: true, ..
+            }
+            | Site::Await { .. } => return Err(Fault::InvalidState),
         };
         // Keep the PC at the suspension instruction. A later throw must
         // find its handler there. The old caller's register has no meaning
@@ -169,8 +180,8 @@ where
         if cursor.generator != Some(owner) || cursor.destination.is_some() {
             return Err(Fault::InvalidState);
         }
-        let instruction = self.site(*cursor, view.registers.len())?;
-        if instruction.state() != state {
+        let instruction = site(self.heap, self.programs, *cursor, view.registers.len())?;
+        if instruction.sync_state() != Some(state) {
             return Err(Fault::InvalidState);
         }
         cursor.destination = target.destination;
@@ -178,7 +189,7 @@ where
             Ok(ObjectKind::Generator(GeneratorState::Executing))
         })?;
         match instruction {
-            Site::Start => {
+            Site::Start { .. } => {
                 cursor.advance()?;
             }
             Site::Yield { dst, returned, .. } => {
@@ -192,6 +203,7 @@ where
                     cursor.advance()?;
                 }
             }
+            Site::Await { .. } => return Err(Fault::InvalidState),
         }
         Ok(Flow::Run)
     }
@@ -202,52 +214,6 @@ where
             return Err(Fault::InvalidState);
         }
         Ok(owner)
-    }
-
-    fn site(&self, cursor: Cursor, registers: usize) -> Result<Site, Fault<H::Error>> {
-        let callee = cursor.callee.ok_or(Fault::InvalidState)?;
-        let ObjectKind::Function {
-            program, function, ..
-        } = self.heap.kind(callee)?
-        else {
-            return Err(Fault::InvalidState);
-        };
-        let code = cursor.code.ok_or(Fault::InvalidState)?;
-        let id = cursor.function.ok_or(Fault::InvalidState)?;
-        let table = self.programs.get(code).ok_or(Fault::InvalidState)?;
-        let meta = table.function(id).ok_or(Fault::InvalidState)?;
-        let bounds = table.bounds(Some(id)).ok_or(Fault::InvalidState)?;
-        if cursor.construct.is_some()
-            || code.0 != program
-            || id.0 != function
-            || !matches!(
-                meta.kind,
-                FunctionKind::Generator | FunctionKind::GeneratorMethod
-            )
-            || usize::try_from(meta.registers).ok() != Some(registers)
-            || cursor.pc.0 < bounds.start.0
-            || cursor.pc.0 >= bounds.end.0
-        {
-            return Err(Fault::InvalidState);
-        }
-        let instruction = table.instruction(cursor.pc).ok_or(Fault::InvalidState)?;
-        if matches!(instruction, Instruction::GeneratorStart) {
-            Ok(Site::Start)
-        } else if let Instruction::Yield { dst, src, returned } = instruction {
-            Ok(Site::Yield {
-                dst,
-                src: YieldSource::Value(src),
-                returned,
-            })
-        } else if let Instruction::YieldResult { dst, src, returned } = instruction {
-            Ok(Site::Yield {
-                dst,
-                src: YieldSource::IteratorResult(src),
-                returned,
-            })
-        } else {
-            Err(Fault::InvalidState)
-        }
     }
 
     async fn result(
@@ -265,28 +231,5 @@ where
         .await?;
         let result = iterator_result::create(self.host, budget, self.heap, value, done)?;
         Ok(Value::Object(result))
-    }
-}
-
-enum Site {
-    Start,
-    Yield {
-        dst: Register,
-        src: YieldSource,
-        returned: Target,
-    },
-}
-
-enum YieldSource {
-    Value(Register),
-    IteratorResult(Register),
-}
-
-impl Site {
-    const fn state(&self) -> GeneratorState {
-        match self {
-            Self::Start => GeneratorState::SuspendedStart,
-            Self::Yield { .. } => GeneratorState::SuspendedYield,
-        }
     }
 }

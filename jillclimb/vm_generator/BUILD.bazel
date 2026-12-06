@@ -5,7 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
-        "//jillclimb/bytecode",
+        "//jillclimb/activation_site",
         "//jillclimb/call",
         "//jillclimb/cursor",
         "//jillclimb/frames",
