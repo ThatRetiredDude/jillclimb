@@ -709,3 +709,113 @@ fn primitive_then_keeps_its_receiver() {
     assert_eq!(seen, Value::Boolean(true));
     assert!(!run(realm.run_next_job()).unwrap());
 }
+
+/// The prototype getter can revoke the new target. Only a non-object
+/// result requires `GetFunctionRealm`, and an invalid executor reads nothing.
+#[test]
+fn derived_constructor_checks_realm_only_for_fallback() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let seen = eval(
+        &realm,
+        r#"
+        let reads=0, calls=0;
+        function target(value){
+            const pair=Proxy.revocable(function(){}, {
+                get(t,k,r){
+                    if(r!==pair.proxy || k!=="prototype") throw 9;
+                    reads++;
+                    pair.revoke();
+                    return value;
+                }
+            });
+            return pair.proxy;
+        }
+        const exec=()=>{calls++};
+        const primitive=target(0);
+        let failures=0;
+        try { Reflect.construct(Promise,[123],primitive) }
+        catch(e){ if(e instanceof TypeError && reads===0) failures++; }
+        try { Reflect.construct(Promise,[exec],primitive) }
+        catch(e){ if(e instanceof TypeError && reads===1 && calls===0) failures++; }
+        const proto={};
+        const p=Reflect.construct(Promise,[exec],target(proto));
+        failures===2 && reads===2 && calls===1 && Object.getPrototypeOf(p)===proto;
+    "#,
+    );
+    assert_eq!(seen, Value::Boolean(true));
+}
+
+/// An inherited then trap cannot re-settle the claimed resolver. The
+/// reactions it attaches join the original FIFO even on abrupt completion.
+#[test]
+fn inherited_proxy_getter_can_attach_but_cannot_resettle() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let seen = eval(
+        &realm,
+        r#"
+        const d=Promise.withResolvers(), reason={};
+        let trace=0;
+        function watch(n){d.promise.catch(x=>{if(x===reason) trace=trace*10+n})}
+        watch(1);
+        const proxy=new Proxy({}, {get(t,k,r){
+            if(k!=="then" || r!==receiver) throw 8;
+            d.resolve(77); d.reject(88); watch(2);
+            throw reason;
+        }});
+        const receiver=Object.create(proxy);
+        Reflect.get=null;
+        d.resolve(receiver);
+        watch(3);
+        trace;
+    "#,
+    );
+    assert_eq!(seen, Value::Number(0.0));
+    for expected in [1.0, 12.0, 123.0] {
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(&realm, "trace"), Value::Number(expected));
+    }
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// Species selection, custom capability construction and `GetPromiseResolve`
+/// visit the constructor proxy in the specified order with its own receiver.
+#[test]
+fn proxy_species_and_aggregate_constructor() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let seen = eval(
+        &realm,
+        r#"
+        let trace=0, values;
+        const token={};
+        const ctor=new Proxy(function(){}, {
+            get(t,k,r){
+                if(r!==ctor) throw 1;
+                if(k===Symbol.species){trace=trace*10+1;return ctor}
+                if(k==="resolve"){
+                    trace=trace*10+3;
+                    return function(n){
+                        if(this!==ctor) throw 2;
+                        return {then(ok){ok(n)}};
+                    };
+                }
+                throw 3;
+            },
+            construct(t,args,c){
+                if(c!==ctor) throw 4;
+                trace=trace*10+2;
+                args[0](v=>{values=v},e=>{throw e});
+                return token;
+            }
+        });
+        const p=Promise.resolve(5);
+        p.constructor=ctor;
+        const a=p.then(n=>n+1);
+        const b=Promise.all.call(ctor,[8,9]);
+        a===token && b===token && trace===1223 && values[0]===8 && values[1]===9;
+    "#,
+    );
+    assert_eq!(seen, Value::Boolean(true));
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(eval(&realm, "values"), Value::Number(6.0));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
