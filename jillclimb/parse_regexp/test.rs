@@ -32,7 +32,7 @@ impl PatternHost for Storage {
     async fn regexp_pattern(&self, slots: usize) -> Result<Self::PatternBuffer, Self::Error> {
         self.requests.set(self.requests.get() + 1);
         let (size, cancel) = match self.mode.get() {
-            Mode::Allow => (slots, None),
+            Mode::Allow | Mode::Resize(_) => (slots, None),
             Mode::CancelOnDrop => (slots, Some(Rc::clone(&self.cancelled))),
             Mode::Refuse => return Err(fmt::Error),
             Mode::Invalid => (0, None),
@@ -41,6 +41,8 @@ impl PatternHost for Storage {
         Ok(Buffer {
             cells: vec![PatternSlot::default(); size],
             cancel,
+            mode: self.mode.get(),
+            validated: false,
         })
     }
 }
@@ -48,6 +50,8 @@ impl PatternHost for Storage {
 struct Buffer {
     cells: Vec<PatternSlot>,
     cancel: Option<Rc<Cell<bool>>>,
+    mode: Mode,
+    validated: bool,
 }
 
 impl AsRef<[PatternSlot]> for Buffer {
@@ -58,6 +62,13 @@ impl AsRef<[PatternSlot]> for Buffer {
 
 impl AsMut<[PatternSlot]> for Buffer {
     fn as_mut(&mut self) -> &mut [PatternSlot] {
+        if self.validated
+            && let Mode::Resize(change) = self.mode
+        {
+            let count = self.cells.len().checked_add_signed(change).unwrap();
+            self.cells.resize(count, PatternSlot::default());
+        }
+        self.validated = true;
         &mut self.cells
     }
 }
@@ -77,6 +88,7 @@ enum Mode {
     CancelOnDrop,
     Refuse,
     Invalid,
+    Resize(isize),
     Suspend,
 }
 
@@ -129,8 +141,8 @@ fn check_all_literals() {
     released(&budget);
 }
 
-/// Storage refusal and invalid capacity preserve the typed error,
-/// refund live quotas and allow retry in both policies.
+/// Refusal and invalid capacities at allocation or later use preserve
+/// the typed error, refund live quotas and allow retry in both policies.
 #[test]
 fn refusal_and_retry() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -142,6 +154,8 @@ fn refusal_and_retry() {
                 Err(ParseError::Fault(Fault::Host(fmt::Error))),
             ),
             (Mode::Invalid, Err(ParseError::Fault(Fault::Capacity))),
+            (Mode::Resize(-1), Err(ParseError::Fault(Fault::Capacity))),
+            (Mode::Resize(1), Err(ParseError::Fault(Fault::Capacity))),
             (Mode::Allow, Ok(())),
         ] {
             host.mode.set(mode);

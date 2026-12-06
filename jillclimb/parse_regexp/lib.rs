@@ -39,6 +39,10 @@ where
         .storage(host, count, || host.regexp_pattern(count))
         .await?;
     let slots = storage.as_mut();
+    reservation.check(host)?;
+    if slots.len() != count {
+        return Err(Fault::Capacity.into());
+    }
     let mut syntax = None;
     for node in nodes {
         reservation.charge(host, Resource::ParseWork, 1)?;
