@@ -200,9 +200,8 @@ where
                 }
                 if let Some(Settlement::Fulfilled(value) | Settlement::Rejected(value)) =
                     promise.result()
-                    && !valid_value(heap, value, &valid_bigint)
                 {
-                    return Err(SnapshotError::Invalid);
+                    check_value(heap, value, &valid_bigint)?;
                 }
             } else if let Some(ObjectKind::PromiseFunction(function)) = kind {
                 let valid = match function {
@@ -211,13 +210,10 @@ where
                     }
                     Function::Element(e) => {
                         chains.visit(input, heap, e)?;
+                        if let Some(Ok(value) | Err(value)) = e.result {
+                            check_value(heap, value, &valid_bigint)?;
+                        }
                         e.id == id
-                            && match e.result {
-                                Some(Ok(value) | Err(value)) => {
-                                    valid_value(heap, value, &valid_bigint)
-                                }
-                                None => true,
-                            }
                     }
                     Function::RejectElement(primary) => {
                         chains.pair(heap, id, primary)?;
@@ -229,7 +225,8 @@ where
                             && heap.kind(callback).is_ok_and(ObjectKind::is_callable)
                     }
                     Function::Thunk(Settlement::Fulfilled(value) | Settlement::Rejected(value)) => {
-                        valid_value(heap, value, &valid_bigint)
+                        check_value(heap, value, &valid_bigint)?;
+                        true
                     }
                     Function::Executor { id: owner, capture } => {
                         id == owner
@@ -293,9 +290,8 @@ where
         0 => jobs.reaction(&mut promise, read_reactions(input, heap)?, true),
         1 => {
             let thenable = ObjectId::new(input.u32()?);
-            if heap.kind(thenable).is_err() {
-                return Err(SnapshotError::Invalid);
-            }
+            heap.check_value(Value::Object(thenable))
+                .map_err(SnapshotError::link)?;
             let then = read_callable(input, heap)?;
             jobs.thenable(&mut promise, thenable, then)?;
             heap.set_kind(id, ObjectKind::Promise(promise))?;
@@ -362,7 +358,7 @@ fn source<H, C>(heap: &Heap<H>, id: ObjectId) -> Result<Promise, SnapshotError<H
 where
     H: HeapHost,
 {
-    let Ok(ObjectKind::Promise(promise)) = heap.kind(id) else {
+    let ObjectKind::Promise(promise) = heap.kind(id).map_err(SnapshotError::link)? else {
         return Err(SnapshotError::Invalid);
     };
     Ok(promise)
@@ -380,9 +376,19 @@ where
     Err(SnapshotError::Invalid)
 }
 
-fn valid_value<H>(heap: &Heap<H>, value: Value, valid_bigint: &impl Fn(BigIntId) -> bool) -> bool
+fn check_value<H, C>(
+    heap: &Heap<H>,
+    value: Value,
+    valid_bigint: &impl Fn(BigIntId) -> bool,
+) -> Result<(), SnapshotError<H::Error, C>>
 where
     H: HeapHost,
 {
-    heap.check_value(value).is_ok() && !matches!(value,Value::BigInt(id) if !valid_bigint(id))
+    heap.check_value(value).map_err(SnapshotError::link)?;
+    if let Value::BigInt(id) = value
+        && !valid_bigint(id)
+    {
+        return Err(SnapshotError::Invalid);
+    }
+    Ok(())
 }
