@@ -270,6 +270,7 @@ impl<H: Host> Resolver<'_, H> {
                         return Err(invalid(key).into());
                     }
                     proto = true;
+                    self.classify(id, Kind::PrototypeSetter)?;
                 }
             } else if property.kind == Kind::Shorthand
                 && self.node(first(property)?)?.kind == Kind::DefaultValue

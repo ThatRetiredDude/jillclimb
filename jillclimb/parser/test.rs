@@ -807,6 +807,25 @@ fn member_grammar() {
     }
 }
 
+/// Only a non-computed colon property of a literal can set the prototype.
+#[test]
+fn prototype_setter() {
+    let source = r"({'\x5f_proto__': x, ['__proto__']: y, __proto__}); ({__proto__: x} = o)";
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
+    let mut setters = tree
+        .nodes()
+        .unwrap()
+        .iter()
+        .filter(|node| node.kind == Kind::PrototypeSetter);
+    assert_eq!(
+        setters.next().unwrap().span.text(source),
+        Some(r"'\x5f_proto__': x")
+    );
+    assert!(setters.next().is_none());
+}
+
 /// Only the targets of a binding or assignment are reclassified. Computed
 /// keys and default expressions keep their ordinary expression semantics.
 #[test]

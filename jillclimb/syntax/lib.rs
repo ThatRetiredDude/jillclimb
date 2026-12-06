@@ -143,6 +143,8 @@ pub enum Kind {
     Rest,
     DefaultValue,
     Property,
+    /// A literal, non-computed `__proto__: value` property.
+    PrototypeSetter,
     Shorthand,
     PropertyName,
     ComputedName,
