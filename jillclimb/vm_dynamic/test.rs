@@ -238,6 +238,21 @@ fn constructor_integer_spelling() {
     assert_eq!(eval(&realm, source), Value::Boolean(true));
 }
 
+/// A dynamic generator uses its own intrinsic and can suspend and
+/// resume across top-level evaluations without recompiling its body.
+#[test]
+fn generator_constructor() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let source = r#"
+        let G = (function*(){}).constructor;
+        let f = G('x', 'return x + (yield eval("x"))');
+        let iter = f(5);
+        f.name === 'anonymous' && f.length === 1 && iter.next().value === 5
+    "#;
+    assert_eq!(eval(&realm, source), Value::Boolean(true));
+    assert_eq!(eval(&realm, "iter.next(17).value"), Value::Number(22.0));
+}
+
 /// Only an executing host can grant string compilation. Non-string eval
 /// arguments are returned unchanged even with the capability disabled.
 #[test]
