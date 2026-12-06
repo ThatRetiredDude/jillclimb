@@ -298,6 +298,24 @@ intrinsics! {
     106 SuppressedError => Error;
     107 SuppressedErrorPrototype => ErrorPrototype;
     108 BigIntToString => FunctionPrototype;
+    109 Temporal => ObjectPrototype;
+    110 TemporalNow => ObjectPrototype;
+    111 Instant => FunctionPrototype;
+    112 InstantPrototype => ObjectPrototype;
+    113 PlainDate => FunctionPrototype;
+    114 PlainDatePrototype => ObjectPrototype;
+    115 PlainTime => FunctionPrototype;
+    116 PlainTimePrototype => ObjectPrototype;
+    117 PlainDateTime => FunctionPrototype;
+    118 PlainDateTimePrototype => ObjectPrototype;
+    119 ZonedDateTime => FunctionPrototype;
+    120 ZonedDateTimePrototype => ObjectPrototype;
+    121 Duration => FunctionPrototype;
+    122 DurationPrototype => ObjectPrototype;
+    123 PlainYearMonth => FunctionPrototype;
+    124 PlainYearMonthPrototype => ObjectPrototype;
+    125 PlainMonthDay => FunctionPrototype;
+    126 PlainMonthDayPrototype => ObjectPrototype;
 }
 
 symbols! {
@@ -1067,6 +1085,309 @@ builtins! {
             2620 GetTextInfo(0, "getTextInfo");
             2621 GetWeekInfo(0, "getWeekInfo");
             2622 Variants(0, get "variants");
+        }
+    }
+    TemporalNow(TemporalNowMethod) {
+        TemporalNow {
+            2700 TimeZoneId(0, "timeZoneId");
+            2701 Instant(0, "instant");
+            2702 PlainDateTimeIso(0, "plainDateTimeISO");
+            2703 ZonedDateTimeIso(0, "zonedDateTimeISO");
+            2704 PlainDateIso(0, "plainDateISO");
+            2705 PlainTimeIso(0, "plainTimeISO");
+        }
+    }
+    Instant(InstantMethod) {
+        Temporal {
+            2800 Constructor(1, "Instant", Instant, InstantPrototype);
+        }
+        Instant {
+            2801 From(1, "from");
+            2802 FromEpochMilliseconds(1, "fromEpochMilliseconds");
+            2803 FromEpochNanoseconds(1, "fromEpochNanoseconds");
+            2804 Compare(2, "compare");
+        }
+        InstantPrototype {
+            2805 EpochMilliseconds(0, get "epochMilliseconds");
+            2806 EpochNanoseconds(0, get "epochNanoseconds");
+            2807 Add(1, "add");
+            2808 Subtract(1, "subtract");
+            2809 Until(1, "until");
+            2810 Since(1, "since");
+            2811 Round(1, "round");
+            2812 Equals(1, "equals");
+            2813 ToString(0, "toString");
+            2814 ToLocaleString(0, "toLocaleString");
+            2815 ToJson(0, "toJSON");
+            2816 ValueOf(0, "valueOf");
+            2817 ToZonedDateTimeIso(1, "toZonedDateTimeISO");
+        }
+        DatePrototype {
+            2899 ToTemporalInstant(0, "toTemporalInstant");
+        }
+    }
+    PlainDate(PlainDateMethod) {
+        Temporal {
+            2900 Constructor(3, "PlainDate", PlainDate, PlainDatePrototype);
+        }
+        PlainDate {
+            2901 From(1, "from");
+            2902 Compare(2, "compare");
+        }
+        PlainDatePrototype {
+            2903 CalendarId(0, get "calendarId");
+            2904 Era(0, get "era");
+            2905 EraYear(0, get "eraYear");
+            2906 Year(0, get "year");
+            2907 Month(0, get "month");
+            2908 MonthCode(0, get "monthCode");
+            2909 Day(0, get "day");
+            2910 DayOfWeek(0, get "dayOfWeek");
+            2911 DayOfYear(0, get "dayOfYear");
+            2912 WeekOfYear(0, get "weekOfYear");
+            2913 YearOfWeek(0, get "yearOfWeek");
+            2914 DaysInWeek(0, get "daysInWeek");
+            2915 DaysInMonth(0, get "daysInMonth");
+            2916 DaysInYear(0, get "daysInYear");
+            2917 MonthsInYear(0, get "monthsInYear");
+            2918 InLeapYear(0, get "inLeapYear");
+            2919 ToPlainYearMonth(0, "toPlainYearMonth");
+            2920 ToPlainMonthDay(0, "toPlainMonthDay");
+            2921 Add(1, "add");
+            2922 Subtract(1, "subtract");
+            2923 With(1, "with");
+            2924 WithCalendar(1, "withCalendar");
+            2925 Until(1, "until");
+            2926 Since(1, "since");
+            2927 Equals(1, "equals");
+            2928 ToPlainDateTime(0, "toPlainDateTime");
+            2929 ToZonedDateTime(1, "toZonedDateTime");
+            2930 ToString(0, "toString");
+            2931 ToLocaleString(0, "toLocaleString");
+            2932 ToJson(0, "toJSON");
+            2933 ValueOf(0, "valueOf");
+        }
+    }
+    PlainTime(PlainTimeMethod) {
+        Temporal {
+            3000 Constructor(0, "PlainTime", PlainTime, PlainTimePrototype);
+        }
+        PlainTime {
+            3001 From(1, "from");
+            3002 Compare(2, "compare");
+        }
+        PlainTimePrototype {
+            3003 Hour(0, get "hour");
+            3004 Minute(0, get "minute");
+            3005 Second(0, get "second");
+            3006 Millisecond(0, get "millisecond");
+            3007 Microsecond(0, get "microsecond");
+            3008 Nanosecond(0, get "nanosecond");
+            3009 Add(1, "add");
+            3010 Subtract(1, "subtract");
+            3011 With(1, "with");
+            3012 Until(1, "until");
+            3013 Since(1, "since");
+            3014 Round(1, "round");
+            3015 Equals(1, "equals");
+            3016 ToString(0, "toString");
+            3017 ToLocaleString(0, "toLocaleString");
+            3018 ToJson(0, "toJSON");
+            3019 ValueOf(0, "valueOf");
+        }
+    }
+    PlainDateTime(PlainDateTimeMethod) {
+        Temporal {
+            3100 Constructor(3, "PlainDateTime", PlainDateTime, PlainDateTimePrototype);
+        }
+        PlainDateTime {
+            3101 From(1, "from");
+            3102 Compare(2, "compare");
+        }
+        PlainDateTimePrototype {
+            3103 CalendarId(0, get "calendarId");
+            3104 Era(0, get "era");
+            3105 EraYear(0, get "eraYear");
+            3106 Year(0, get "year");
+            3107 Month(0, get "month");
+            3108 MonthCode(0, get "monthCode");
+            3109 Day(0, get "day");
+            3110 Hour(0, get "hour");
+            3111 Minute(0, get "minute");
+            3112 Second(0, get "second");
+            3113 Millisecond(0, get "millisecond");
+            3114 Microsecond(0, get "microsecond");
+            3115 Nanosecond(0, get "nanosecond");
+            3116 DayOfWeek(0, get "dayOfWeek");
+            3117 DayOfYear(0, get "dayOfYear");
+            3118 WeekOfYear(0, get "weekOfYear");
+            3119 YearOfWeek(0, get "yearOfWeek");
+            3120 DaysInWeek(0, get "daysInWeek");
+            3121 DaysInMonth(0, get "daysInMonth");
+            3122 DaysInYear(0, get "daysInYear");
+            3123 MonthsInYear(0, get "monthsInYear");
+            3124 InLeapYear(0, get "inLeapYear");
+            3125 With(1, "with");
+            3126 WithPlainTime(0, "withPlainTime");
+            3127 WithCalendar(1, "withCalendar");
+            3128 Add(1, "add");
+            3129 Subtract(1, "subtract");
+            3130 Until(1, "until");
+            3131 Since(1, "since");
+            3132 Round(1, "round");
+            3133 Equals(1, "equals");
+            3134 ToString(0, "toString");
+            3135 ToLocaleString(0, "toLocaleString");
+            3136 ToJson(0, "toJSON");
+            3137 ValueOf(0, "valueOf");
+            3138 ToZonedDateTime(1, "toZonedDateTime");
+            3139 ToPlainDate(0, "toPlainDate");
+            3140 ToPlainTime(0, "toPlainTime");
+        }
+    }
+    ZonedDateTime(ZonedDateTimeMethod) {
+        Temporal {
+            3200 Constructor(2, "ZonedDateTime", ZonedDateTime, ZonedDateTimePrototype);
+        }
+        ZonedDateTime {
+            3201 From(1, "from");
+            3202 Compare(2, "compare");
+        }
+        ZonedDateTimePrototype {
+            3203 CalendarId(0, get "calendarId");
+            3204 TimeZoneId(0, get "timeZoneId");
+            3205 Era(0, get "era");
+            3206 EraYear(0, get "eraYear");
+            3207 Year(0, get "year");
+            3208 Month(0, get "month");
+            3209 MonthCode(0, get "monthCode");
+            3210 Day(0, get "day");
+            3211 Hour(0, get "hour");
+            3212 Minute(0, get "minute");
+            3213 Second(0, get "second");
+            3214 Millisecond(0, get "millisecond");
+            3215 Microsecond(0, get "microsecond");
+            3216 Nanosecond(0, get "nanosecond");
+            3217 EpochMilliseconds(0, get "epochMilliseconds");
+            3218 EpochNanoseconds(0, get "epochNanoseconds");
+            3219 DayOfWeek(0, get "dayOfWeek");
+            3220 DayOfYear(0, get "dayOfYear");
+            3221 WeekOfYear(0, get "weekOfYear");
+            3222 YearOfWeek(0, get "yearOfWeek");
+            3223 HoursInDay(0, get "hoursInDay");
+            3224 DaysInWeek(0, get "daysInWeek");
+            3225 DaysInMonth(0, get "daysInMonth");
+            3226 DaysInYear(0, get "daysInYear");
+            3227 MonthsInYear(0, get "monthsInYear");
+            3228 InLeapYear(0, get "inLeapYear");
+            3229 OffsetNanoseconds(0, get "offsetNanoseconds");
+            3230 Offset(0, get "offset");
+            3231 With(1, "with");
+            3232 WithPlainTime(0, "withPlainTime");
+            3233 WithTimeZone(1, "withTimeZone");
+            3234 WithCalendar(1, "withCalendar");
+            3235 Add(1, "add");
+            3236 Subtract(1, "subtract");
+            3237 Until(1, "until");
+            3238 Since(1, "since");
+            3239 Round(1, "round");
+            3240 Equals(1, "equals");
+            3241 ToString(0, "toString");
+            3242 ToLocaleString(0, "toLocaleString");
+            3243 ToJson(0, "toJSON");
+            3244 ValueOf(0, "valueOf");
+            3245 StartOfDay(0, "startOfDay");
+            3246 GetTimeZoneTransition(1, "getTimeZoneTransition");
+            3247 ToInstant(0, "toInstant");
+            3248 ToPlainDate(0, "toPlainDate");
+            3249 ToPlainTime(0, "toPlainTime");
+            3250 ToPlainDateTime(0, "toPlainDateTime");
+        }
+    }
+    Duration(DurationMethod) {
+        Temporal {
+            3300 Constructor(0, "Duration", Duration, DurationPrototype);
+        }
+        Duration {
+            3301 From(1, "from");
+            3302 Compare(2, "compare");
+        }
+        DurationPrototype {
+            3303 Years(0, get "years");
+            3304 Months(0, get "months");
+            3305 Weeks(0, get "weeks");
+            3306 Days(0, get "days");
+            3307 Hours(0, get "hours");
+            3308 Minutes(0, get "minutes");
+            3309 Seconds(0, get "seconds");
+            3310 Milliseconds(0, get "milliseconds");
+            3311 Microseconds(0, get "microseconds");
+            3312 Nanoseconds(0, get "nanoseconds");
+            3313 Sign(0, get "sign");
+            3314 Blank(0, get "blank");
+            3315 With(1, "with");
+            3316 Negated(0, "negated");
+            3317 Abs(0, "abs");
+            3318 Add(1, "add");
+            3319 Subtract(1, "subtract");
+            3320 Round(1, "round");
+            3321 Total(1, "total");
+            3322 ToString(0, "toString");
+            3323 ToJson(0, "toJSON");
+            3324 ToLocaleString(0, "toLocaleString");
+            3325 ValueOf(0, "valueOf");
+        }
+    }
+    PlainYearMonth(PlainYearMonthMethod) {
+        Temporal {
+            3400 Constructor(2, "PlainYearMonth", PlainYearMonth, PlainYearMonthPrototype);
+        }
+        PlainYearMonth {
+            3401 From(1, "from");
+            3402 Compare(2, "compare");
+        }
+        PlainYearMonthPrototype {
+            3403 CalendarId(0, get "calendarId");
+            3404 Era(0, get "era");
+            3405 EraYear(0, get "eraYear");
+            3406 Year(0, get "year");
+            3407 Month(0, get "month");
+            3408 MonthCode(0, get "monthCode");
+            3409 DaysInYear(0, get "daysInYear");
+            3410 DaysInMonth(0, get "daysInMonth");
+            3411 MonthsInYear(0, get "monthsInYear");
+            3412 InLeapYear(0, get "inLeapYear");
+            3413 With(1, "with");
+            3414 Add(1, "add");
+            3415 Subtract(1, "subtract");
+            3416 Until(1, "until");
+            3417 Since(1, "since");
+            3418 Equals(1, "equals");
+            3419 ToString(0, "toString");
+            3420 ToLocaleString(0, "toLocaleString");
+            3421 ToJson(0, "toJSON");
+            3422 ValueOf(0, "valueOf");
+            3423 ToPlainDate(1, "toPlainDate");
+        }
+    }
+    PlainMonthDay(PlainMonthDayMethod) {
+        Temporal {
+            3500 Constructor(2, "PlainMonthDay", PlainMonthDay, PlainMonthDayPrototype);
+        }
+        PlainMonthDay {
+            3501 From(1, "from");
+        }
+        PlainMonthDayPrototype {
+            3502 CalendarId(0, get "calendarId");
+            3503 MonthCode(0, get "monthCode");
+            3504 Day(0, get "day");
+            3505 With(1, "with");
+            3506 Equals(1, "equals");
+            3507 ToString(0, "toString");
+            3508 ToLocaleString(0, "toLocaleString");
+            3509 ToJson(0, "toJSON");
+            3510 ValueOf(0, "valueOf");
+            3511 ToPlainDate(1, "toPlainDate");
         }
     }
 }

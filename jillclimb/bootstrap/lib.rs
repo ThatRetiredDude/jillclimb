@@ -17,6 +17,7 @@ use value::{ObjectId, PropertyKey, StringId, Value};
 const GLOBALS: &[(Intrinsic, &str)] = &[
     (Intrinsic::Global, "globalThis"),
     (Intrinsic::Intl, "Intl"),
+    (Intrinsic::Temporal, "Temporal"),
     (Intrinsic::Json, "JSON"),
     (Intrinsic::Math, "Math"),
     (Intrinsic::Reflect, "Reflect"),
@@ -24,6 +25,7 @@ const GLOBALS: &[(Intrinsic, &str)] = &[
 
 const TAGS: &[(Intrinsic, &str)] = &[
     (Intrinsic::Intl, "Intl"),
+    (Intrinsic::Temporal, "Temporal"),
     (Intrinsic::Json, "JSON"),
     (Intrinsic::Math, "Math"),
     (Intrinsic::Reflect, "Reflect"),
@@ -39,6 +41,18 @@ const TAGS: &[(Intrinsic, &str)] = &[
     (Intrinsic::SetIteratorPrototype, "Set Iterator"),
     (Intrinsic::SymbolPrototype, "Symbol"),
     (Intrinsic::PromisePrototype, "Promise"),
+    (Intrinsic::TemporalNow, "Temporal.Now"),
+    (Intrinsic::InstantPrototype, "Temporal.Instant"),
+    (Intrinsic::PlainDatePrototype, "Temporal.PlainDate"),
+    (Intrinsic::PlainTimePrototype, "Temporal.PlainTime"),
+    (Intrinsic::PlainDateTimePrototype, "Temporal.PlainDateTime"),
+    (Intrinsic::ZonedDateTimePrototype, "Temporal.ZonedDateTime"),
+    (Intrinsic::DurationPrototype, "Temporal.Duration"),
+    (
+        Intrinsic::PlainYearMonthPrototype,
+        "Temporal.PlainYearMonth",
+    ),
+    (Intrinsic::PlainMonthDayPrototype, "Temporal.PlainMonthDay"),
     (Intrinsic::SegmenterPrototype, "Intl.Segmenter"),
     (Intrinsic::NumberFormatPrototype, "Intl.NumberFormat"),
     (Intrinsic::DateTimeFormatPrototype, "Intl.DateTimeFormat"),
@@ -318,6 +332,12 @@ impl<'a, H: HeapHost> Installer<'a, H> {
                 method(Value::Object(object)),
             )?;
         }
+        let now = self.heap.intrinsic(Intrinsic::TemporalNow)?;
+        self.data(
+            Intrinsic::Temporal,
+            Key::String("Now"),
+            method(Value::Object(now)),
+        )?;
         for &(root, tag) in TAGS {
             let id = self.heap.intern_str(self.host, self.budget, tag)?;
             self.data(
@@ -568,6 +588,7 @@ impl Capacity {
                 }
             }
         }
+        c.add(2, "Now".len())?;
         for &(_, key) in GLOBALS.iter().chain(TAGS) {
             c.add(2, key.len())?;
         }

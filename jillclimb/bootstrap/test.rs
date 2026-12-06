@@ -432,3 +432,80 @@ fn original_integer_formatter() {
         ObjectKind::Builtin(Builtin::BigInt(intrinsic::BigIntMethod::ToString))
     );
 }
+
+/// Temporal constructors live only on their namespace. Their ordinary
+/// prototypes inherit Object.prototype and have no instance internal slots.
+#[test]
+fn temporal_namespace() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let global = heap.intrinsic(Intrinsic::Global).unwrap();
+    let ns = own(
+        &heap,
+        &mut budget,
+        Intrinsic::Global,
+        Key::String("Temporal"),
+    );
+    let now = own(&heap, &mut budget, Intrinsic::Temporal, Key::String("Now"));
+    for (descriptor, original) in [(ns, Intrinsic::Temporal), (now, Intrinsic::TemporalNow)] {
+        assert!(descriptor.configurable && !descriptor.enumerable);
+        assert!(matches!(descriptor.kind, Kind::Data { writable: true, .. }));
+        assert_eq!(object(descriptor), heap.intrinsic(original).unwrap());
+    }
+    for (name, constructor, length) in [
+        ("Instant", Intrinsic::Instant, 1),
+        ("PlainDate", Intrinsic::PlainDate, 3),
+        ("PlainTime", Intrinsic::PlainTime, 0),
+        ("PlainDateTime", Intrinsic::PlainDateTime, 3),
+        ("ZonedDateTime", Intrinsic::ZonedDateTime, 2),
+        ("Duration", Intrinsic::Duration, 0),
+        ("PlainYearMonth", Intrinsic::PlainYearMonth, 2),
+        ("PlainMonthDay", Intrinsic::PlainMonthDay, 2),
+    ] {
+        let global_key = key(&heap, &mut budget, Key::String(name));
+        assert!(
+            heap.own(&Local, &mut budget, global, global_key)
+                .unwrap()
+                .is_none()
+        );
+        let function = object(own(
+            &heap,
+            &mut budget,
+            Intrinsic::Temporal,
+            Key::String(name),
+        ));
+        assert_eq!(function, heap.intrinsic(constructor).unwrap());
+        let ObjectKind::Builtin(builtin) = heap.kind(function).unwrap() else {
+            panic!("missing Temporal constructor");
+        };
+        assert_eq!(builtin.definition().length, length);
+        let proto = object(own(
+            &heap,
+            &mut budget,
+            constructor,
+            Key::String("prototype"),
+        ));
+        assert_eq!(heap.kind(proto).unwrap(), ObjectKind::Ordinary);
+        assert_eq!(
+            heap.prototype(proto).unwrap(),
+            Some(heap.intrinsic(Intrinsic::ObjectPrototype).unwrap())
+        );
+        let tag = key(
+            &heap,
+            &mut budget,
+            Key::Symbol(WellKnownSymbol::ToStringTag),
+        );
+        let descriptor = heap.own(&Local, &mut budget, proto, tag).unwrap().unwrap();
+        let Kind::Data {
+            value: Value::String(id),
+            writable: false,
+        } = descriptor.kind
+        else {
+            panic!("invalid Temporal tag");
+        };
+        assert_eq!(
+            String::from_utf16(heap.string(id).unwrap()).unwrap(),
+            format!("Temporal.{name}")
+        );
+    }
+}
