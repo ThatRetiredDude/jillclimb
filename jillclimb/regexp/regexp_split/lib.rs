@@ -13,7 +13,7 @@ use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
 use regexp_exec::{MatchHost, native_exec, run};
 use regexp_index::advance;
-use regexp_instance::{PatternSource, clone_arguments, get_flags};
+use regexp_instance::{PatternSource, clone_arguments};
 use regexp_result::List;
 use regexp_species::species;
 use value::{ObjectId, Value};
@@ -135,22 +135,11 @@ where
     let Some(target) = species(host, budget, heap, receiver)? else {
         return Ok(TYPE_ERROR);
     };
-    // The native flags getter can produce up to eight code units. Its
-    // private spelling must not survive a failed or cancelled split.
-    pin!(heap.reserve(host, budget, 1, FLAGS)).await?;
-    let mut flags = [0; FLAGS];
-    let sticky = {
-        let mut batch = heap.batch();
-        let result = pin!(get_flags(host, budget, &mut batch, receiver)).await?;
-        let BuiltinStep::Return(raw) = result else {
-            return Ok(result);
-        };
-        let Some(text) = Text::new(raw)? else {
-            return Ok(TYPE_ERROR);
-        };
-        let units = text.units(batch.strings()?)?;
-        sticky_flags(units, &mut flags)
+    let Some(observed) = regexp_get::native_flags(host, budget, heap, receiver)? else {
+        return Ok(TYPE_ERROR);
     };
+    let mut flags = [0; FLAGS];
+    let sticky = sticky_flags(observed.units(heap)?, &mut flags);
     // TODO(anp) Forward custom species and exec to the resumable guest path.
     if !matches!(
         heap.kind(target)?,
