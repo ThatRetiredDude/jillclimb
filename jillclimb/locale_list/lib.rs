@@ -10,12 +10,21 @@ use canonical_tag::{Error, canonicalize};
 use coerce::Text;
 use heap::{Heap, HeapHost, ObjectKind, index_units};
 use language_tag::{Keyword, LanguageTag};
+use number_locale::Locale;
 use numbering_system::System;
 use policy::{Budget, Fault, Host, Resource};
 use to_object::to_object_in;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 pub use intl_available::Available;
+
+/// Resolved data locale and any supported numbering system requested
+/// through a Unicode extension. A caller may still override the digits.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Number {
+    pub locale: Locale,
+    pub extension: Option<System>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Matcher {
@@ -379,6 +388,24 @@ where
     let result = inspect(budget, scratch.string(tag)?)?;
     budget.check(host)?;
     Ok(Some(result))
+}
+
+/// Resolve a request selected with `Available::Number`. No temporary
+/// heap reference to the canonical spelling escapes the inspection.
+pub fn number<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    selected: Option<StringId>,
+) -> impl Future<Output = Result<Option<Number>, Fault<H::Error>>>
+where
+    H: HeapHost,
+{
+    with_selected(host, budget, heap, selected, move |budget, tag| {
+        let locale = intl_available::lookup(tag, Locale::lookup).ok_or(Fault::InvalidState)?;
+        let extension = system_keyword(host, budget, tag)?;
+        Ok(Number { locale, extension })
+    })
 }
 
 /// Extract a supported Unicode numbering system from the original spelling

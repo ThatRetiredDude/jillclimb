@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/intl_available",
         "//jillclimb/language_tag",
+        "//jillclimb/number_locale",
         "//jillclimb/numbering_system",
         "//jillclimb/policy",
         "//jillclimb/to_object",

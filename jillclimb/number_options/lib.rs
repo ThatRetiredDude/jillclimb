@@ -902,21 +902,10 @@ where
     };
     let (locale, extension, plural) = match service {
         Service::NumberFormat => {
-            let (locale, extension) = pin!(locale_list::with_selected(
-                host,
-                budget,
-                heap,
-                selected,
-                |budget, tag| {
-                    let locale =
-                        intl_available::lookup(tag, Locale::lookup).ok_or(Fault::InvalidState)?;
-                    let system = locale_list::system_keyword(host, budget, tag)?;
-                    Ok((locale, system))
-                }
-            ))
-            .await?
-            .unwrap_or_default();
-            (locale, extension, None)
+            let name = pin!(locale_list::number(host, budget, heap, selected))
+                .await?
+                .unwrap_or_default();
+            (name.locale, name.extension, None)
         }
         Service::PluralRules => {
             let locale = pin!(locale_list::with_selected(
