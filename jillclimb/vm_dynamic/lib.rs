@@ -110,6 +110,9 @@ impl Eval {
         let pc = match instantiated {
             Ok(pc) => pc,
             Err(error) => {
+                // Instantiation rolled back its declarations. No guest
+                // instruction ran and no closure could capture this scope.
+                env.discard_empty_lexical(host, &mut memory, base)?;
                 drop(code);
                 check(host, &mut memory)?;
                 return Ok(Outcome::Error(error));

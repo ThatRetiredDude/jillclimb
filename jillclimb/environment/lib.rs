@@ -110,6 +110,31 @@ impl<H: EnvironmentHost> Environments<H> {
         self.push_scope(host, budget, outer, ScopeKind::Lexical)
     }
 
+    /// Roll back an unexposed scope after failed declaration instantiation.
+    /// Only its creator can know that no guest closure captures it.
+    pub fn discard_empty_lexical(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        scope: EnvironmentId,
+    ) -> Result<(), Fault<H::Error>> {
+        let last = self.len.checked_sub(1).ok_or(Fault::InvalidState)?;
+        if usize::try_from(scope.index()).ok() != Some(self.len) {
+            return Err(Fault::InvalidState);
+        }
+        let Scope {
+            kind: ScopeKind::Lexical,
+            outer: Some(_),
+            head: None,
+        } = self.scope(scope)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        budget.check(host)?;
+        self.len = last;
+        Ok(())
+    }
+
     pub fn nest_callee(
         &mut self,
         host: &H,

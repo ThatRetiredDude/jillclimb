@@ -1192,3 +1192,66 @@ fn reject_impossible_module_scope() {
         }
     }
 }
+
+/// Only a fresh, unexposed lexical scope can be rolled back. Retry
+/// reuses its slot while retaining the capacity and its live charge.
+#[test]
+fn discard_empty_lexical() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 5)).unwrap();
+        let capacity = budget.used(Resource::MemoryBytes);
+        let base = env.nest_module(&host, &mut budget).unwrap();
+        assert!(
+            env.discard_empty_lexical(&host, &mut budget, GLOBAL)
+                .is_err()
+        );
+        assert!(env.discard_empty_lexical(&host, &mut budget, base).is_err());
+        let scope = env.nest_checked(&host, &mut budget, base).unwrap();
+        for _ in 0..16 {
+            let child = env.nest_checked(&host, &mut budget, scope).unwrap();
+            assert!(
+                env.discard_empty_lexical(&host, &mut budget, scope)
+                    .is_err()
+            );
+            {
+                let mut attempt = env
+                    .eval_declarations(&host, &mut budget, child, scope)
+                    .unwrap();
+                attempt
+                    .create(
+                        &host,
+                        &mut budget,
+                        X,
+                        BindingKind::EvalVar,
+                        Some(Value::Undefined),
+                    )
+                    .unwrap();
+            }
+            env.discard_empty_lexical(&host, &mut budget, child)
+                .unwrap();
+            assert!(matches!(
+                env.environment(child.index()),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(budget.used(Resource::MemoryBytes), capacity);
+        }
+        let key = env
+            .create(&host, &mut budget, scope, Y, BindingKind::Mutable)
+            .unwrap();
+        assert!(
+            env.discard_empty_lexical(&host, &mut budget, scope)
+                .is_err()
+        );
+        assert_eq!(env.own(&host, &mut budget, scope, Y).unwrap(), Some(key));
+        let chain = env
+            .nest_with(&host, &mut budget, scope, ObjectId::new(0))
+            .unwrap();
+        assert!(
+            env.discard_empty_lexical(&host, &mut budget, chain)
+                .is_err()
+        );
+    }
+}
