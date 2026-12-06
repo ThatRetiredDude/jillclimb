@@ -29,6 +29,74 @@ pub struct Subject {
 }
 
 impl Subject {
+    /// Convert the current row to callable arguments in place. Its first
+    /// two registers survive for the eventual substitution. Each pair
+    /// narrows to a single argument without overwriting unread captures.
+    pub async fn arguments<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        row: &mut [Value],
+        groups: Value,
+    ) -> Result<usize, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.check(host)?;
+        let Some(([matched, position, output], pairs)) = row.split_first_chunk_mut::<3>() else {
+            return Err(Fault::Capacity);
+        };
+        let count = index(*output)?;
+        let named = !matches!(groups, Value::Undefined);
+        let length = count
+            .checked_add(if named { 4 } else { 3 })
+            .ok_or(Fault::Overflow)?;
+        if pairs.len() < length.checked_sub(1).ok_or(Fault::Overflow)?
+            || pairs.len() < Capture::width(count)?
+        {
+            return Err(Fault::Capacity);
+        }
+        let word = Text::new(*matched)?.ok_or(Fault::InvalidState)?;
+        let mut slots = usize::from(word.inline().is_some());
+        let mut units = word.inline().map_or(0, <[u16]>::len);
+        for i in 0..count {
+            budget.charge(host, Resource::Fuel, 1)?;
+            if let Some(text) = Capture::read(pairs, i)?.text()?
+                && let Some(inline) = text.inline()
+            {
+                slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+                units = units.checked_add(inline.len()).ok_or(Fault::Overflow)?;
+            }
+        }
+        if slots != 0 {
+            pin!(heap.reserve(host, budget, slots, units)).await?;
+        }
+        let mut batch = heap.batch();
+        *matched = Value::String(word.intern(host, budget, &mut batch)?);
+        *output = *matched;
+        for i in 0..count {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let arg = if let Some(text) = Capture::read(pairs, i)?.text()? {
+                Value::String(text.intern(host, budget, &mut batch)?)
+            } else {
+                Value::Undefined
+            };
+            *pairs.get_mut(i).ok_or(Fault::Capacity)? = arg;
+        }
+        let Some([pos, input, extra @ ..]) = pairs.get_mut(count..) else {
+            return Err(Fault::Capacity);
+        };
+        *pos = *position;
+        *input = Value::String(self.input);
+        if named {
+            *extra.first_mut().ok_or(Fault::Capacity)? = groups;
+        }
+        budget.check(host)?;
+        batch.commit();
+        Ok(length)
+    }
+
     pub async fn finish<H>(
         self,
         host: &H,

@@ -110,3 +110,71 @@ fn inline_numbered_values() {
     assert_eq!(heap.string(id).unwrap(), b"undefined-".map(u16::from));
     assert_eq!(heap.slot_count().unwrap(), slots + 1);
 }
+/// Reusing a capture row preserves missing arguments, position and
+/// arbitrary groups. An invalid capacity cannot publish spellings.
+#[test]
+fn argument_window() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    ready(heap.reserve(&Local, &mut budget, 4, 32)).unwrap();
+    let input = heap.intern_str(&Local, &mut budget, "abcdef").unwrap();
+    let subject = Subject {
+        input,
+        replacement: Replacement::Function(ObjectId::new(0)),
+    };
+    let mut row = [
+        Value::Boolean(true),
+        Value::Number(1.0),
+        Value::Number(3.0),
+        Value::Undefined,
+        Value::Undefined,
+        Value::Undefined,
+        Value::Undefined,
+        Value::Undefined,
+        Value::Undefined,
+    ];
+    for (i, value) in [
+        Capture::Present(Value::Undefined),
+        Capture::Absent,
+        Capture::Present(Value::Number(-0.0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        value.write::<()>(&mut row[3..], i).unwrap();
+    }
+    let slots = heap.slot_count().unwrap();
+    assert!(matches!(
+        ready(subject.arguments(&Local, &mut budget, &mut heap, &mut row[..8], Value::Null)),
+        Err(Fault::Capacity)
+    ));
+    assert_eq!(heap.slot_count().unwrap(), slots);
+    assert_eq!(
+        ready(subject.arguments(&Local, &mut budget, &mut heap, &mut row, Value::Null)).unwrap(),
+        7
+    );
+    let [
+        matched,
+        offset,
+        word,
+        missing_text,
+        Value::Undefined,
+        zero,
+        pos,
+        original,
+        Value::Null,
+    ] = row
+    else {
+        panic!()
+    };
+    assert_eq!(matched, word);
+    assert_eq!(pos, offset);
+    assert_eq!(original, Value::String(input));
+    for (arg, expected) in [(word, "true"), (missing_text, "undefined"), (zero, "0")] {
+        let Value::String(id) = arg else { panic!() };
+        assert_eq!(
+            heap.string(id).unwrap(),
+            expected.encode_utf16().collect::<Vec<_>>()
+        );
+    }
+}
