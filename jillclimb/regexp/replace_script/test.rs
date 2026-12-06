@@ -156,3 +156,46 @@ fn unicode_sets_advance() {
     "#,
     );
 }
+
+/// Aliasing the intrinsic source getter as flags must preserve the raw
+/// string. `BigInt` conversions bypass overrides, and groups can be a string.
+#[test]
+fn aliased_flags() {
+    check(
+        r#"
+        const rx = new RegExp("g");
+        const get = Object.getOwnPropertyDescriptor(RegExp.prototype, "source").get;
+        Object.defineProperty(rx, "flags", { get: get });
+        BigInt.prototype.toString = function() { throw 200; };
+        let count = 0;
+        rx.exec = function() {
+            if (++count % 2 === 0) return null;
+            return {0: 2n, 1: 22n, 2: -1n, length: 3, index: 0, groups: "\uD800X"};
+        };
+        const a = rx[Symbol.replace](21n, "$1:$2:$<0>:$<1>:$<length>");
+        const b = rx[Symbol.replace](21n, (w,c,d,i,s,g) => {
+            if (w === "2" && c === "22" && d === "-1" && i === 0 &&
+                s === "21" && g === "\uD800X") return 123n;
+            return "wrong";
+        });
+        a === "22:-1:\uD800:X:21" && b === "1231" && count === 4
+    "#,
+    );
+}
+
+/// A slash outside a character class is a valid pattern character under v.
+/// Its escaped source also protects both Unicode line separators.
+#[test]
+fn source_escapes() {
+    check(
+        r#"
+        const text = "/\u2028\u2029";
+        const original = new RegExp(text, "v");
+        const source = original.source;
+        const restored = new RegExp(source, "v");
+        source === "\\/\\u2028\\u2029" &&
+            original.toString() === "/" + source + "/v" &&
+            text.replace(restored, "ok") === "ok"
+    "#,
+    );
+}
