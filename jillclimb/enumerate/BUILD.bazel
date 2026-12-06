@@ -24,6 +24,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":enumerate",
+        "//conformance/snapshot_examples",
         "//jillclimb/array_like",
         "//jillclimb/call",
         "//jillclimb/descriptor_value",
@@ -32,6 +33,7 @@ host_test(
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/snapshot",
         "//jillclimb/value",
     ],
 )

@@ -10,6 +10,8 @@ use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ReflectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Descriptor;
+use snapshot::{Decoder, Encoder};
+use snapshot_examples::{Encoding, Output};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 struct Realm {
@@ -83,8 +85,9 @@ impl Intercept {
         r.heap
             .install_intrinsic(Intrinsic::ObjectPrototype, proto)
             .unwrap();
+        let array_proto = r.object(Some(proto));
         r.heap
-            .install_intrinsic(Intrinsic::ArrayPrototype, proto)
+            .install_intrinsic(Intrinsic::ArrayPrototype, array_proto)
             .unwrap();
         for method in [
             ReflectMethod::OwnKeys,
@@ -398,6 +401,70 @@ fn dropped_shadows() {
         assert!(
             matches!(p.step().unwrap(), CallStep::Complete(BuiltinStep::Return(v)) if v == p.second)
         );
+    }
+}
+
+/// A shadow, a yielded key and the remaining fresh queue must all
+/// survive a snapshot. The next step uses the saved queue directly.
+#[test]
+fn pending_proxy_keys() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut p = Intercept::new(&policy);
+            assert!(
+                matches!(p.step().unwrap(), CallStep::Complete(BuiltinStep::Return(v)) if v == p.second)
+            );
+            let state = p.r.heap.for_in(p.iterator).unwrap();
+            let mut data = Output::new(encoding);
+            let mut writer = Encoder::new(&Local, &mut data, &p.r.budget, 1).unwrap();
+            p.r.heap.write_snapshot(&mut writer).unwrap();
+            let checkpoint = writer.finish().unwrap();
+            let mut reader = data.input();
+            let (mut input, mut resumed) =
+                Decoder::new(&Local, &mut reader, &checkpoint, &policy, 1).unwrap();
+            let copy = ready(Heap::stage_snapshot(
+                &Local,
+                &mut resumed,
+                &mut input,
+                |kind| {
+                    matches!(
+                        kind,
+                        ObjectKind::Proxy {
+                            kind: ProxyKind::Object,
+                            ..
+                        }
+                    )
+                },
+            ))
+            .unwrap();
+            input.finish().unwrap();
+            p.r = Realm {
+                heap: copy,
+                budget: resumed,
+            };
+            assert_eq!(p.r.heap.for_in(p.iterator).unwrap(), state);
+            let last = Value::String(
+                p.r.heap
+                    .find(&Local, &mut p.r.budget, &b"last".map(u16::from))
+                    .unwrap()
+                    .unwrap(),
+            );
+            let step = ready(enumerate::begin(
+                &Local,
+                &mut p.r.budget,
+                &mut p.r.heap,
+                Value::Object(ObjectId::new(p.iterator.0)),
+            ))
+            .unwrap();
+            let request = p.request(
+                step,
+                ReflectMethod::GetOwnPropertyDescriptor,
+                &[p.proxy, last],
+            );
+            assert!(
+                matches!(p.read(request, p.visible).unwrap(), CallStep::Complete(BuiltinStep::Return(v)) if v == last)
+            );
+        }
     }
 }
 
