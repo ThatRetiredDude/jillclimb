@@ -8,7 +8,6 @@ use access::{Get, Set};
 use bigint_store::{BigIntHost, BigInts};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use coerce::Text;
-use descriptor_value::normalize_length;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
@@ -41,6 +40,11 @@ enum Phase {
     Key(Reference, primitive::Resume),
     Getter,
     Setter(Value),
+    Define {
+        value: Value,
+        strict: bool,
+        next: property_definition::Resume,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -278,13 +282,13 @@ where
         let step = pin!(primitive::resume(host, budget, heap, state, result)).await?;
         return pin!(reference.converted(host, budget, heap, integers, step)).await;
     }
-    resume_resolved(host, budget, heap, resume, result)
+    pin!(resume_resolved(host, budget, heap, resume, result)).await
 }
 
-pub fn resume_resolved<H>(
+pub async fn resume_resolved<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     resume: Resume,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -303,6 +307,21 @@ where
     let value = match resume.0 {
         Phase::Getter => value,
         Phase::Setter(assigned) => assigned,
+        Phase::Define {
+            value: assigned,
+            strict,
+            next,
+        } => {
+            let step = pin!(property_definition::resume(
+                host,
+                budget,
+                heap,
+                next,
+                Ok(value)
+            ))
+            .await?;
+            return definition(step, assigned, strict);
+        }
         Phase::Key(..) => return Err(Fault::InvalidState),
     };
     Ok(CallStep::Complete(BuiltinStep::Return(value)))
@@ -347,7 +366,7 @@ where
     if (Reference { receiver, action }).invalid() {
         return Ok(CallStep::Complete(TYPE_ERROR));
     }
-    let (value, strict, decision) = match action {
+    let (object, update, value, strict) = match action {
         Action::ResolveKey => {
             let value = match key {
                 PropertyKey::String(id) => Value::String(id),
@@ -366,39 +385,46 @@ where
             ))
             .await?
             .ok_or(Fault::InvalidState)?;
-            (value, strict, decision)
+            match decision {
+                Set::Reject => return Ok(assigned(false, value, strict)),
+                Set::Setter(callee) => return Ok(setter(callee, receiver, value)),
+                Set::Define {
+                    object, descriptor, ..
+                } => (object, descriptor, value, strict),
+            }
         }
         Action::Define(value) => {
             let Value::Object(object) = receiver else {
                 return Err(Fault::InvalidState);
             };
-            let decision = Set::Define {
-                object,
-                descriptor: Descriptor::data(value).into(),
-                create: heap.own(host, budget, object, key)?.is_none(),
-            };
-            (value, true, decision)
+            (object, Descriptor::data(value).into(), value, true)
         }
     };
-    let written = match decision {
-        Set::Reject => false,
-        Set::Setter(callee) => return Ok(setter(callee, receiver, value)),
-        Set::Define {
-            object,
-            mut descriptor,
-            create,
-        } => {
-            if let Some(error) = normalize_length(host, budget, heap, object, key, &mut descriptor)?
-            {
-                return Ok(CallStep::Complete(BuiltinStep::Error(error)));
-            }
-            if create {
-                pin!(heap.reserve(host, budget, 1, 0)).await?;
-            }
-            heap.define(host, budget, object, key, descriptor)?
-        }
-    };
-    Ok(assigned(written, value, strict))
+    let step = pin!(property_definition::partial(
+        host, budget, heap, object, key, update
+    ))
+    .await?;
+    definition(step, value, strict)
+}
+
+fn definition<E>(
+    step: CallStep<property_definition::Resume>,
+    value: Value,
+    strict: bool,
+) -> Result<CallStep<Resume>, Fault<E>> {
+    if let CallStep::Complete(BuiltinStep::Return(result)) = step {
+        let Value::Boolean(written) = result else {
+            return Err(Fault::InvalidState);
+        };
+        return Ok(assigned(written, value, strict));
+    }
+    Ok(step.map_resume(|next| {
+        Resume(Phase::Define {
+            value,
+            strict,
+            next,
+        })
+    }))
 }
 
 const fn assigned(written: bool, value: Value, strict: bool) -> CallStep<Resume> {

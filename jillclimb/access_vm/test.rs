@@ -543,3 +543,116 @@ fn interrupted_inline_key() {
         "published keys on interruption at {dirty:?}"
     );
 }
+
+/// Assigning an object to Array length performs both numeric conversions.
+/// Failed conversion preserves length. A successful write yields the
+/// original object, and a pre-existing read-only length prevents both calls.
+#[test]
+fn observable_length_assignment() {
+    use access_vm::{Action, resolved, resume_resolved};
+    use call::CallStep;
+    use property::{Change, Partial};
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 8, 0)).unwrap();
+    let source = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let array = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Array {
+                length: 0,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+    let primitive = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let length = PropertyKey::String(
+        heap.find(&Local, &mut budget, &b"length".map(u16::from))
+            .unwrap()
+            .unwrap(),
+    );
+    let hook = heap.intrinsic(Intrinsic::Object).unwrap();
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            source,
+            primitive,
+            Descriptor::data(Value::Object(hook)).into()
+        )
+        .unwrap()
+    );
+    let value = Value::Object(source);
+    let action = Action::Set {
+        value,
+        strict: true,
+    };
+    for (second, expected, final_length) in [
+        (1.0, BuiltinStep::Error(ErrorKind::Range), 0),
+        (2.0, BuiltinStep::Return(value), 2),
+    ] {
+        let mut step = ready(resolved(
+            &Local,
+            &mut budget,
+            &mut heap,
+            Value::Object(array),
+            length,
+            action,
+        ))
+        .unwrap();
+        for returned in [4_294_967_298.0, second] {
+            let CallStep::Call {
+                callee,
+                receiver,
+                resume,
+                ..
+            } = step
+            else {
+                panic!("expected number conversion, got {step:?}")
+            };
+            assert_eq!(callee, hook);
+            assert_eq!(receiver, value);
+            step = ready(resume_resolved(
+                &Local,
+                &mut budget,
+                &mut heap,
+                resume,
+                Ok(Value::Number(returned)),
+            ))
+            .unwrap();
+        }
+        assert_eq!(complete(step), expected);
+        assert_eq!(
+            heap.kind(array).unwrap(),
+            ObjectKind::Array {
+                length: final_length,
+                writable: true
+            }
+        );
+    }
+    let lock = Partial {
+        change: Change::Data {
+            value: None,
+            writable: Some(false),
+        },
+        ..Partial::default()
+    };
+    assert!(
+        heap.define(&Local, &mut budget, array, length, lock)
+            .unwrap()
+    );
+    let step = ready(resolved(
+        &Local,
+        &mut budget,
+        &mut heap,
+        Value::Object(array),
+        length,
+        action,
+    ))
+    .unwrap();
+    assert_eq!(complete(step), BuiltinStep::Error(ErrorKind::Type));
+}
