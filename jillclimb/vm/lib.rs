@@ -23,6 +23,7 @@ use heap::{Heap, ObjectKind};
 use intrinsic::{Builtin, JsonMethod};
 use jobs::{JobHost, Jobs};
 use lexical::Bindings;
+use module_graph::{Evaluation, LinkError, ModuleKey, ModuleLoader, Plan};
 use modules::Instance;
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use programs::{CodeId, ProgramHost, Programs};
@@ -357,6 +358,77 @@ impl<'h, H: Runtime> Realm<'h, H> {
         } else {
             value
         })
+    }
+
+    /// Link a fresh, explicitly authorized graph of source-text modules.
+    /// Identities are local to this call. A later call creates new bindings
+    /// and cannot replace modules captured by earlier evaluations.
+    pub async fn execute_module<B, L>(
+        &self,
+        root: ModuleKey,
+        programs: &[Program<B>],
+        loader: &L,
+    ) -> Result<Value, ModuleError<H::Error>>
+    where
+        B: AsRef<[u8]>,
+        L: ModuleLoader<Error = H::Error>,
+    {
+        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let host = self.host;
+        let linked = pin!(self.link_modules(state, root, programs, loader, &mut lease.dirty)).await;
+        let mut modules = match linked {
+            Ok(modules) => modules,
+            Err(LinkError::Guest(kind)) => {
+                state.budget.check(host)?;
+                return Err(ModuleError::Link(kind));
+            }
+            Err(LinkError::Fault(error)) => return Err(error.into()),
+        };
+        let mut result = Ok(Value::Undefined);
+        while let Some(instance) = modules.next_module(host, &mut state.budget)? {
+            if let Err(error) =
+                pin!(self.drive(state, Entry::Module(instance), &mut lease.dirty)).await
+            {
+                result = Err(error);
+                break;
+            }
+        }
+        modules.finish(&mut state.budget)?;
+        Ok(state.finish(host, &mut lease.dirty, result)?)
+    }
+
+    async fn link_modules<B, L>(
+        &self,
+        state: &mut State<H>,
+        root: ModuleKey,
+        programs: &[Program<B>],
+        loader: &L,
+        dirty: &mut bool,
+    ) -> Result<Evaluation<L::ModuleBuffer>, LinkError<H::Error>>
+    where
+        B: AsRef<[u8]>,
+        L: ModuleLoader<Error = H::Error>,
+    {
+        let host = self.host;
+        let (plan, mut memory) = pin!(Plan::prepare(
+            host,
+            &mut state.budget,
+            root,
+            programs,
+            loader
+        ))
+        .await?;
+        *dirty = true;
+        let heap = pin!(self.heap(&mut memory, &mut state.heap)).await?;
+        Ok(pin!(plan.instantiate(
+            host,
+            memory,
+            heap,
+            &mut state.environments,
+            &mut state.programs
+        ))
+        .await?)
     }
 
     /// Invoke a function in this realm. All supplied handles must belong to
@@ -916,6 +988,43 @@ impl<T, L: Lock<Option<T>>> Drop for Lease<'_, T, L> {
             self.owned = None;
         }
         self.lock.release(self.owned.take());
+    }
+}
+
+/// Linking failures are separate from exceptions thrown during evaluation.
+#[derive(Debug)]
+pub enum ModuleError<E> {
+    Link(ErrorKind),
+    Execution(ExecutionError<E>),
+}
+
+impl<E> From<ExecutionError<E>> for ModuleError<E> {
+    fn from(value: ExecutionError<E>) -> Self {
+        Self::Execution(value)
+    }
+}
+
+impl<E> From<Fault<E>> for ModuleError<E> {
+    fn from(value: Fault<E>) -> Self {
+        Self::Execution(ExecutionError::Fault(value))
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for ModuleError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Link(kind) => write!(f, "module linking failed with {kind}"),
+            Self::Execution(error) => error.fmt(f),
+        }
+    }
+}
+
+impl<E: Error + 'static> Error for ModuleError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Link(_) => None,
+            Self::Execution(error) => Some(error),
+        }
     }
 }
 

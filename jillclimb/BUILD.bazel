@@ -19,6 +19,7 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/jobs",
         "//jillclimb/lower",
+        "//jillclimb/module_graph",
         "//jillclimb/parser",
         "//jillclimb/policy",
         "//jillclimb/programs",

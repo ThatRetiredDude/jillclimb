@@ -100,6 +100,10 @@ impl Instance {
         Ok(Self { code, scope })
     }
 
+    pub const fn scope(self) -> EnvironmentId {
+        self.scope
+    }
+
     pub const fn cursor(self) -> Cursor {
         Cursor {
             code: Some(self.code),

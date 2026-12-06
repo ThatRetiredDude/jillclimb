@@ -23,6 +23,9 @@ pub use frames::{Frame, FrameHost};
 pub use heap::{HeapHost, HeapSlot};
 pub use jobs::{JobHost, JobSlot};
 pub use lower::{LowerFrame, LowerHost};
+pub use module_graph::{
+    ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, module_specifier,
+};
 pub use parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Tree};
 pub use policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
 pub use programs::{ProgramHost, ProgramSlot};
@@ -31,7 +34,7 @@ pub use snapshot::{
 };
 pub use suspension::{Slot as SuspensionSlot, SuspensionHost};
 pub use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
-pub use vm::{ExecutionError, Lock, Realm, Runtime};
+pub use vm::{ExecutionError, Lock, ModuleError, Realm, Runtime};
 pub use vm_call::Activation;
 
 #[derive(Debug)]

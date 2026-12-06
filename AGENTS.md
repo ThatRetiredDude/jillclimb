@@ -69,6 +69,15 @@
   default. All I/O, clocks, entropy, module access, scheduling and other
   external or nondeterministic effects require explicit capabilities from
   the embedder. Prevent recursive host re-entry.
+- `Realm::execute` denies module requests without a loader. Each
+  `Realm::execute_module` call links a fresh graph. Module keys index an
+  explicit registry of immutable programs and have meaning only within
+  that call. Repeated keys in the graph share evaluation and bindings.
+  Check authorities and link errors before executing any body. Keep the
+  loader out of retained code and snapshots. Charge one live module per
+  retained module program and verify this count against the checkpoint.
+  Link scratch covers the supplied registry. Only reachable programs are
+  admitted, instantiated and executed.
 - A realm's lock transfers exclusive ownership for one top-level operation.
   Re-entry while occupied by an evaluation returns Busy. Release temporary
   storage and check cancellation before exposing any guest return or throw.
