@@ -2394,6 +2394,94 @@ fn template_publication() {
     }
 }
 
+/// A batch may bind a new function once. Rolling back its home leaves
+/// published functions unchanged even when the same slot is reused.
+#[test]
+fn home_publication() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 3, 0)).unwrap();
+        let kind = ObjectKind::Function {
+            program: 0,
+            function: 0,
+            environment: 0,
+            home: None,
+        };
+        let home = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let first = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let mut batch = heap.batch();
+        assert_eq!(batch.set_home(first, home), Err(Fault::InvalidState));
+        let second = batch.create_object(&host, &mut budget, kind, None).unwrap();
+        assert_eq!(batch.set_home(second, second), Err(Fault::InvalidState));
+        batch.set_home(second, home).unwrap();
+        assert_eq!(batch.set_home(second, first), Err(Fault::InvalidState));
+        assert_eq!(batch.home(second), Ok(Some(home)));
+        drop(batch);
+        assert_eq!(heap.home(first), Ok(None));
+        assert_eq!(heap.home(second), Err(Fault::InvalidState));
+        let mut batch = heap.batch();
+        let reused = batch.create_object(&host, &mut budget, kind, None).unwrap();
+        assert_eq!(reused, second);
+        batch.set_home(reused, first).unwrap();
+        batch.commit();
+        assert_eq!(heap.home(reused), Ok(Some(first)));
+    }
+}
+
+/// A snapshot can preserve a method home. Self links, missing objects,
+/// exotic objects and forward links without a fixed prototype are invalid.
+#[test]
+fn restored_home() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 4, 0)).unwrap();
+        let home = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let other = heap
+            .create_object(&host, &mut budget, ObjectKind::Date(0.), None)
+            .unwrap();
+        let function = |home| ObjectKind::Function {
+            program: 0,
+            function: 0,
+            environment: 0,
+            home: Some(home),
+        };
+        let method = heap
+            .create_object(&host, &mut budget, function(home), None)
+            .unwrap();
+        let later = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        for id in [home, other, method, later, ObjectId::new(u32::MAX)] {
+            heap.set_kind(method, function(id)).unwrap();
+            let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+            let (mut input, mut restored) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            let result = finish(Heap::stage_snapshot(
+                &host,
+                &mut restored,
+                &mut input,
+                |kind| matches!(kind, ObjectKind::Function { .. }),
+            ));
+            if id == home {
+                let heap = result.unwrap();
+                input.finish().unwrap();
+                assert_eq!(heap.home(method), Ok(Some(home)));
+            } else {
+                assert!(result.is_err());
+                assert_eq!(restored.used(Resource::MemoryBytes), 0);
+            }
+        }
+    }
+}
+
 /// Field links preserve each class's source order and stay out of own keys.
 /// An unauthorized ordinal or mismatched capture discards the initializer.
 #[test]
@@ -2407,6 +2495,7 @@ fn instance_fields() {
             program: 0,
             function,
             environment,
+            home: None,
         };
         let a = heap
             .create_object(&host, &mut budget, closure(0, 1), None)
@@ -4065,6 +4154,7 @@ fn private_snapshot_links() {
             program: 0,
             function: 0,
             environment: 0,
+            home: None,
         };
         let get = heap.create_object(&host, &mut budget, kind, None).unwrap();
         let set = heap.create_object(&host, &mut budget, kind, None).unwrap();

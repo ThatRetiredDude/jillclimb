@@ -27,7 +27,7 @@ use vm_flow::{Input, Resume, Step, read};
 use vm_function::FunctionAction;
 use vm_iteration::Operation;
 use vm_private::Private;
-use vm_reference::{Binding, Name, Property, Resolved};
+use vm_reference::{Binding, Name, Property, Resolved, Super};
 
 pub enum Action<'a> {
     Direct(Step<Infallible>),
@@ -226,6 +226,21 @@ impl<'a> Action<'a> {
             Instruction::CloneScope => Self::Enter(Scope::Iteration),
             Instruction::ImportMeta { dst } => Self::ImportMeta(dst),
             Instruction::This { dst } => Self::Heap(HeapAction::This(dst)),
+            Instruction::SuperBase { dst } => {
+                Self::Heap(HeapAction::Super(Super::Base(dst), slots))
+            }
+            Instruction::GetSuper { dst, reference } => {
+                Self::Heap(HeapAction::Super(Super::Read(reference, dst), slots))
+            }
+            Instruction::SetSuper {
+                reference,
+                value,
+                strict,
+            } => Self::Heap(HeapAction::Super(
+                Super::Store(reference, value, strict),
+                slots,
+            )),
+            Instruction::DeleteSuper => Self::Direct(Step::Error(ErrorKind::Reference)),
             Instruction::NewTarget { dst } => Self::Heap(HeapAction::NewTarget(dst)),
             Instruction::IteratorKey { .. }
             | Instruction::AsyncIteratorKey { .. }
@@ -532,6 +547,7 @@ pub enum HeapAction<'a> {
     Expression(Register, Expression),
     Literal(Register, Literal),
     This(Register),
+    Super(Super, &'a [Value]),
     NewTarget(Register),
     Function(FunctionAction),
     Copy(Value, Value, &'a [Value]),
@@ -563,6 +579,9 @@ impl HeapAction<'_> {
                 Ok(next) => Step::Jump(next),
                 Err(kind) => Step::Error(kind),
             },
+            Self::Super(op, slots) => {
+                return pin!(op.run(&mut bindings, slots, integers, buffers)).await;
+            }
             Self::Binding(op) => return pin!(op.run(bindings, program, context)).await,
             Self::Property(op) => return pin!(op.run(host, budget, heap, integers, buffers)).await,
             Self::Expression(dst, op) => {

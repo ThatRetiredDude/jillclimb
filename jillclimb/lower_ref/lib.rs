@@ -36,7 +36,11 @@ impl Step {
         // Only a read-modify-write performs GetValue before the RHS. It also
         // fixes the property key for the ensuing PutValue (ECMA-262 §6.2.5).
         if !matches!(self.action, Action::Set(_)) {
-            if let Reference::Property { object, key } = reference {
+            if let Reference::Property { object, key }
+            | Reference::Super {
+                base: object, key, ..
+            } = reference
+            {
                 // GetValue throws on a nullish base before ToPropertyKey.
                 // Convert once into a stable key reused by the later store.
                 let skip = pass.emit(Instruction::Branch {
@@ -118,6 +122,11 @@ pub enum Reference {
         object: Register,
         name: ConstantId,
     },
+    Super {
+        receiver: Register,
+        key: Register,
+        base: Register,
+    },
 }
 
 impl Reference {
@@ -135,14 +144,19 @@ impl Reference {
             Self::Name { .. } => Ok(dst),
             Self::Property { key, .. } => pass.after(key),
             Self::Private { object, .. } => pass.after(object),
+            Self::Super { base, .. } => pass.after(base),
         }
     }
 
-    const fn get(self, dst: Register) -> Instruction {
+    pub const fn get(self, dst: Register) -> Instruction {
         match self {
             Self::Name { reference, .. } => Instruction::GetResolved { dst, reference },
             Self::Property { object, key } => Instruction::GetProperty { dst, object, key },
             Self::Private { object, name } => Instruction::GetPrivate { dst, object, name },
+            Self::Super { receiver, .. } => Instruction::GetSuper {
+                dst,
+                reference: receiver,
+            },
         }
     }
 
@@ -156,6 +170,11 @@ impl Reference {
             Self::Property { object, key } => Instruction::SetProperty {
                 object,
                 key,
+                value,
+                strict,
+            },
+            Self::Super { receiver, .. } => Instruction::SetSuper {
+                reference: receiver,
                 value,
                 strict,
             },
@@ -252,7 +271,26 @@ where
     F: Slot<Task> + Slot<T>,
 {
     let base = node.first_child.ok_or(Fault::InvalidState)?;
-    let property = pass.node(base)?.next.ok_or(Fault::InvalidState)?;
+    let first = pass.node(base)?;
+    let property = first.next.ok_or(Fault::InvalidState)?;
+    if first.kind == Kind::Super {
+        // Read this before evaluating the key. Capture the home's prototype
+        // after the expression, but before key coercion or RHS evaluation.
+        pass.take(base)?;
+        let key = pass.after(object)?;
+        let base = pass.after(key)?;
+        pass.emit(Instruction::This { dst: object })?;
+        pass.push(
+            object,
+            then(Reference::Super {
+                receiver: object,
+                key,
+                base,
+            }),
+        )?;
+        pass.push(object, Task::Emit(Instruction::SuperBase { dst: base }))?;
+        return pass.push(key, Task::Node(property));
+    }
     if pass.node(property)?.kind == Kind::PrivateIdentifier {
         let id = pass.take(property)?;
         let name = pass.name(id)?;

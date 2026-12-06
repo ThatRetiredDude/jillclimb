@@ -153,6 +153,9 @@ fn descriptors() {
             panic!()
         };
         assert_eq!(s.name(method), &[u16::from(b'f')]);
+        for original in [get, set, next, method] {
+            assert_eq!(s.heap.home(original), Ok(Some(s.target)));
+        }
     }
 }
 
@@ -244,6 +247,10 @@ fn rejected_definition() {
             panic!()
         };
         assert_eq!(value, prototype);
+        assert_eq!(
+            s.heap.home(class).unwrap().map(Value::Object),
+            Some(prototype)
+        );
         s.install(key, MethodKind::ObjectGetter);
     }
 }

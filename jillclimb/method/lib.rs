@@ -48,8 +48,8 @@ impl Definition {
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
         let name = name.intern(host, budget, &mut batch)?;
-        // TODO(anp) retain the home object when super property access lands.
         let method = closure.create_reserved(host, budget, &mut batch, meta, Some(name))?;
+        batch.set_home(method, self.object)?;
         let change = match form {
             Form::Method => Change::Data {
                 value: Some(Value::Object(method)),

@@ -1,0 +1,226 @@
+//! Retained super references through the public compilation and execution APIs.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use host::{Local, run};
+use jillclimb::{
+    CompileOptions, Policy, Program, Realm, Value, compile, export_cache, import_cache,
+};
+use snapshot_examples::{Encoding, Output};
+
+fn program(source: &str) -> Program<Vec<u8>> {
+    run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap_or_else(|error| panic!("{source}: {error}"))
+}
+
+fn expect(source: &str) {
+    let code = program(source);
+    let cached = run(import_cache(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+        &mut export_cache(&code),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for code in [&code, &cached] {
+            let realm = Realm::new(&Local, &policy);
+            let value =
+                run(realm.execute(code)).unwrap_or_else(|error| panic!("{source}: {error}"));
+            assert_eq!(value, Value::Boolean(true), "{source}");
+        }
+    }
+}
+
+/// A copied method reads its home's current prototype. Calls, optional
+/// calls and accessors all see the actual receiver.
+#[test]
+fn original_home() {
+    expect(
+        "
+        let base = { get x() { return this.n }, f(d) { return this.n + d } };
+        let home = { __proto__: base, n: 1,
+            f() { return super.x + (super.f)(2) + super['f']?.(3) } };
+        let copy = { __proto__: null, n: 7, f: home.f };
+        let result = copy.f();
+        Object.setPrototypeOf(home, {x:1, f() { return 2 }});
+        result === 26 && copy.f() === 5
+    ",
+    );
+    expect(
+        "
+        'use strict';
+        let o = { __proto__: { get x() { return this } }, f() { return super.x } };
+        let f = o.f;
+        f() === undefined && f.call(null) === null && f.call(3) === 3
+    ",
+    );
+}
+
+/// Computed keys evaluate before capturing the base, but conversion can
+/// run guest code after capture. A compound write reuses the original key.
+#[test]
+fn computed_order() {
+    expect(
+        "
+        let events = 0, old = {};
+        let next = {
+            get x() { events = events*10+3; return this.y },
+            set x(v) { events = events*10+5; this.y = v }
+        };
+        let key = {toString(){
+            events = events*10+2;
+            Object.setPrototypeOf(o, old);
+            return 'x';
+        }};
+        let o = { __proto__: old, y: 4, f() {
+            return super[(events = 1, Object.setPrototypeOf(o,next), key)]
+                += (events = events*10+4, 5)
+        }};
+        o.f() === 9 && o.y === 9 && events === 12345
+    ",
+    );
+    expect(
+        "
+        let log = 0;
+        let old = { set x(v) { log = log*10 + v } };
+        let key = { toString() { log = log*10 + 3; return 'x' } };
+        let o = { __proto__: old, f() {
+            return super[(log=1,key)] = (log=12, Object.setPrototypeOf(o, null), 4)
+        }};
+        o.f() === 4 && log === 1234
+    ",
+    );
+}
+
+/// Both encodings retain the callee of an escaped arrow and its original
+/// home. Only the restored realm observes a subsequent prototype change.
+#[test]
+fn retained_methods() {
+    let setup = program(
+        "
+        let base = { x: 3 };
+        let home = {__proto__:base, f() { return () => super.x + this.y }};
+        let receiver = {y:4, f:home.f};
+        let next = receiver.f();
+        delete home.f;
+        next()
+    ",
+    );
+    let read = program("next()");
+    let modify = program("Object.setPrototypeOf(home,{ x: 20 }); next()");
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let policy = Policy::default();
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Number(7.0));
+        let mut output = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut output).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        assert_eq!(run(restored.execute(&read)).unwrap(), Value::Number(7.0));
+        assert_eq!(run(restored.execute(&modify)).unwrap(), Value::Number(24.0));
+        assert_eq!(run(realm.execute(&read)).unwrap(), Value::Number(7.0));
+    }
+}
+
+/// A null base throws before key conversion. A simple assignment still
+/// evaluates its RHS, and deleting a super reference throws without a read.
+#[test]
+fn null_base() {
+    expect(
+        "
+        let n = 0, done = 0, key = {toString(){throw 1}};
+        let o = { __proto__: null, f() {
+            try { super[(n++, key)] } catch(e) { if(e.name === 'TypeError') done++ }
+            try { super[(n++, key)] = n++ } catch(e) { if(e.name === 'TypeError') done++ }
+            try { super[(n++, key)] += n++ } catch(e) { if(e.name === 'TypeError') done++ }
+            try { delete (super[(n++, key)]) } catch(e) { if(e.name === 'ReferenceError') done++ }
+        }};
+        o.f(); done === 4 && n === 5
+    ",
+    );
+    expect(
+        "
+        let n=0, key={toString(){n++; return 'x'}};
+        let o={ __proto__: {x: 1}, f(){
+            try { delete super[key] } catch(e){ return e.name==='ReferenceError' }
+        }};
+        o.f() && n === 0 && o.x === 1
+    ",
+    );
+}
+
+/// A data write changes the receiver. A rejected write throws only for
+/// strict references, and a setter on the receiver does not intercept it.
+#[test]
+fn own_writes() {
+    expect(
+        "
+        let parent = {x: 2};
+        let o = { __proto__: parent, x: 9,
+            write(n) { return super.x=n },
+            checked(n) { 'use strict'; return super.x=n }
+        };
+        let other = {set x(n) {throw 1}};
+        let failed = false;
+        try { o.checked.call(other, 7) }
+        catch(e) { failed = e.name==='TypeError' }
+        failed && o.write.call(other, 8)===8 && o.write(4)===4 && o.x===4 && parent.x===2
+    ",
+    );
+}
+
+/// Symbol keys, updates, short-circuiting and destructuring keep the
+/// captured receiver intact through nested continuations.
+#[test]
+fn assignments() {
+    expect(
+        "
+        let k = Symbol(), n = 0;
+        let parent = { get [k]() { return this.v }, set [k](x) { this.v = x } };
+        let o = { __proto__:parent, v: 7n, f() {
+            let a = super[k]++, b = ++super[k];
+            super[k] ||= ++n;
+            super[k] ??= ++n;
+            super[k] &&= 12;
+            let c = this.v;
+            ({x:super[k] = 30} = {});
+            let d = this.v;
+            [super[k]] = [40];
+            return a===7n && b===9n && c===12 && d===30 && this.v===40
+        }};
+        o.f() && n===0
+    ",
+    );
+}
+
+/// A constructor, instance field and method use the instance prototype
+/// as home. Static methods instead use the constructor object.
+#[test]
+fn class_homes() {
+    expect(
+        "
+        class C {
+            x = super.v;
+            constructor() { this.y = super.v + 1 }
+            f() { return super.v + this.y }
+            static f() { return super.v }
+        }
+        Object.setPrototypeOf(C.prototype, { v: 3 });
+        Object.setPrototypeOf(C, { v: 9 });
+        let c = new C();
+        c.x===3 && c.f()===7 && C.f()===9
+    ",
+    );
+}

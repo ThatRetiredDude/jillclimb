@@ -107,6 +107,7 @@ fn methods_and_accessors() {
         program: 1,
         function: 2,
         environment: 3,
+        home: None,
     };
     let get = heap.create_object(&host, &mut budget, kind, None).unwrap();
     let set = heap.create_object(&host, &mut budget, kind, None).unwrap();

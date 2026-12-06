@@ -132,6 +132,7 @@ impl Field {
             program: code,
             environment,
             function,
+            home: Some(home),
         } = heap.kind(self.class)?
         else {
             return Err(Fault::InvalidState);
@@ -146,6 +147,7 @@ impl Field {
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
         let initializer = closure.create_reserved(host, budget, &mut batch, meta, None)?;
+        batch.set_home(initializer, home)?;
         let field = ClassField {
             class: self.class,
             key: self.key,

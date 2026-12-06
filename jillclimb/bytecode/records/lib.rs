@@ -257,6 +257,12 @@ records! {
     69 => HasPrivate { dst: Register, object: Register, name: ConstantId },
     70 => AddPrivate { object: Register, name: ConstantId, value: Register },
     71 => ImportMeta { dst: Register },
+    // The reference window holds the receiver, the key and then the base.
+    // Capturing the base is distinct from converting a computed key.
+    72 => SuperBase { dst: Register },
+    73 => GetSuper { dst: Register, reference: Register },
+    74 => SetSuper { reference: Register, value: Register; strict: bool },
+    75 => DeleteSuper,
 }
 
 trait Selector: Sized {

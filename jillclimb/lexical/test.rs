@@ -176,6 +176,7 @@ fn callee(heap: &mut Heap<Local>, budget: &mut Budget) -> value::ObjectId {
             program: 0,
             function: 0,
             environment: 0,
+            home: None,
         },
         None,
     )

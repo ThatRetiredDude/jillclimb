@@ -74,6 +74,7 @@ fn staged_root() {
         program: 0,
         function,
         environment: 0,
+        home: None,
     };
     let class = heap
         .create_object(&host, &mut budget, closure(0), None)

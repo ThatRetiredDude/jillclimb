@@ -46,6 +46,8 @@ pub enum ObjectKind {
         program: u32,
         function: u32,
         environment: u32,
+        /// Original home of a method or class, independent of its receiver.
+        home: Option<ObjectId>,
     },
     BoundFunction {
         target: ObjectId,

@@ -114,6 +114,7 @@ fn type_names() {
                 program: 0,
                 function: 0,
                 environment: 0,
+                home: None,
             },
             None,
         )

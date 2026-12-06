@@ -1155,6 +1155,15 @@ fn verify_regions(
     script: &[Instruction],
     function: &[Instruction],
 ) -> Result<Program<Vec<u8>>, Fault<TryReserveError>> {
+    verify_kind(options, script, FunctionKind::Normal, function)
+}
+
+fn verify_kind(
+    options: CompileOptions,
+    script: &[Instruction],
+    kind: FunctionKind,
+    function: &[Instruction],
+) -> Result<Program<Vec<u8>>, Fault<TryReserveError>> {
     let layout = Layout {
         registers: 4,
         constants: 1,
@@ -1177,8 +1186,10 @@ fn verify_regions(
         .unwrap();
     if !function.is_empty() {
         code.function(Function {
-            kind: FunctionKind::Normal,
-            strict: options.strict || options.goal == Goal::Module,
+            kind,
+            strict: options.strict
+                || options.goal == Goal::Module
+                || matches!(kind, FunctionKind::Class | FunctionKind::Initializer),
             entry: Target(u32::try_from(script.len()).unwrap()),
             registers: 4,
             length: 0,
@@ -1787,4 +1798,133 @@ fn strict_selectors() {
             }
         }
     }
+}
+
+/// Only method-like environments, arrows and direct eval can use a
+/// super property. A normal function creates its own this environment.
+#[test]
+fn super_regions() {
+    let reference = Register(0);
+    let dst = Register(3);
+    let ret = Instruction::Return { src: reference };
+    let code = [
+        Instruction::GeneratorStart,
+        Instruction::SuperBase { dst: Register(2) },
+        Instruction::GetSuper { dst, reference },
+        Instruction::SetSuper {
+            reference,
+            value: dst,
+            strict: true,
+        },
+        Instruction::DeleteSuper,
+    ];
+    for goal in [Goal::Script, Goal::Module, Goal::Eval] {
+        let options = CompileOptions {
+            goal,
+            strict: false,
+        };
+        assert_eq!(
+            verify_regions(options, &code[1..], &[]).is_ok(),
+            goal == Goal::Eval
+        );
+        for kind in [
+            FunctionKind::Class,
+            FunctionKind::Initializer,
+            FunctionKind::Arrow,
+            FunctionKind::AsyncArrow,
+            FunctionKind::Method,
+            FunctionKind::AsyncMethod,
+            FunctionKind::GeneratorMethod,
+            FunctionKind::AsyncGeneratorMethod,
+        ] {
+            let body = if kind.is_generator() {
+                &code[..]
+            } else {
+                &code[1..]
+            };
+            let program = verify_kind(options, &[ret], kind, body).unwrap();
+            for (pc, op) in (1..).zip(body) {
+                assert_eq!(program.instruction(Target(pc)), Some(*op));
+            }
+        }
+        for op in &code[1..] {
+            assert!(verify_regions(options, &[ret], &[ret, *op, ret]).is_err());
+        }
+    }
+}
+
+/// Super references occupy a checked three-register window. Even a
+/// later private cursor cannot overlap that window or the value.
+#[test]
+fn super_windows() {
+    let dst = Register(0);
+    let ret = Instruction::Return { src: dst };
+    let private = Instruction::StartList { list: Cursor(0) };
+    let options = CompileOptions {
+        goal: Goal::Eval,
+        strict: false,
+    };
+    for first in [0, 1, 2, u32::MAX] {
+        let reference = Register(first);
+        for op in [
+            Instruction::GetSuper { dst, reference },
+            Instruction::SetSuper {
+                reference,
+                value: dst,
+                strict: false,
+            },
+        ] {
+            assert_eq!(verify_regions(options, &[op, ret], &[]).is_ok(), first < 2);
+            assert_eq!(
+                verify_regions(options, &[op, private, ret], &[]).is_ok(),
+                first == 0
+            );
+        }
+    }
+    for op in [
+        Instruction::SuperBase { dst: Register(3) },
+        Instruction::GetSuper {
+            dst: Register(3),
+            reference: dst,
+        },
+        Instruction::SetSuper {
+            value: Register(3),
+            reference: dst,
+            strict: true,
+        },
+    ] {
+        assert!(verify_regions(options, &[private, op, ret], &[]).is_err());
+    }
+    let set = Instruction::SetSuper {
+        reference: dst,
+        value: dst,
+        strict: false,
+    };
+    assert!(verify_kind(options, &[ret], FunctionKind::Class, &[set, ret]).is_err());
+}
+
+/// Deleting a super reference always throws. Its handler is reachable
+/// at the saved depth and there is no normal fallthrough edge.
+#[test]
+fn super_deletion_unwinds() {
+    let dst = Register(0);
+    let options = CompileOptions {
+        goal: Goal::Eval,
+        strict: true,
+    };
+    let mut code = [
+        Instruction::EnterScope,
+        Instruction::Handler {
+            target: Target(4),
+            dst,
+            scopes: 0,
+        },
+        Instruction::DeleteSuper,
+        Instruction::EnterScope,
+        Instruction::Move { dst, src: dst },
+        Instruction::Return { src: dst },
+    ];
+    verify_regions(options, &code, &[]).unwrap();
+    code[4] = Instruction::LeaveScope;
+    assert!(verify_regions(options, &code, &[]).is_err());
 }

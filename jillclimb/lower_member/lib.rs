@@ -374,6 +374,20 @@ where
     };
     let next = pass.node(first)?.next;
     if matches!(node.kind, Kind::Member | Kind::OptionalMember) {
+        if pass.node(first)?.kind == Kind::Super {
+            let receiver = if role == Role::Receiver {
+                pass.after(dst)?
+            } else {
+                dst
+            };
+            return lower_ref::member(pass, receiver, node, |reference| {
+                Task::Emit(if matches!(role, Role::Delete { .. }) {
+                    Instruction::DeleteSuper
+                } else {
+                    reference.get(dst)
+                })
+            });
+        }
         let key = next.ok_or(Fault::InvalidState)?;
         pass.push(dst, Step(Operation::Property(key, role, guard)))?;
         return pass.push(dst, Step(Operation::Suffix(first, Role::Value, short)));

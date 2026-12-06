@@ -912,6 +912,7 @@ impl<H: Runtime> State<H> {
                     program,
                     function,
                     environment,
+                    ..
                 }) = heap.and_then(|h| h.kind(id).ok())
                 else {
                     return false;
@@ -980,7 +981,27 @@ impl<H: Runtime> State<H> {
                 {
                     return Err(SnapshotError::Invalid);
                 }
-                if let Some(ObjectKind::Function { environment, .. }) = kind {
+                if let Some(ObjectKind::Function {
+                    program,
+                    function,
+                    environment,
+                    home,
+                }) = kind
+                {
+                    let meta = programs
+                        .get(CodeId(program))
+                        .and_then(|code| code.function(FunctionId(function)))
+                        .ok_or(SnapshotError::Invalid)?;
+                    if meta.kind == FunctionKind::Class {
+                        if home.is_none_or(|id| id.index() <= index) {
+                            return Err(SnapshotError::Invalid);
+                        }
+                    } else if let Some(id) = home
+                        && (id.index() >= index
+                            || !(meta.kind.is_method() || meta.kind == FunctionKind::Initializer))
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
                     self.environments
                         .environment(environment)
                         .map_err(|_| SnapshotError::Invalid)?;

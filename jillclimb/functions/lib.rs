@@ -32,11 +32,12 @@ pub struct Closure {
 }
 
 impl Closure {
-    const fn kind(self) -> ObjectKind {
+    const fn kind(self, home: Option<ObjectId>) -> ObjectKind {
         ObjectKind::Function {
             program: self.code.0,
             function: self.function.0,
             environment: self.environment.index(),
+            home,
         }
     }
 
@@ -95,7 +96,7 @@ impl Closure {
             Prototypes::Generator(parent, root) => (parent, Some(root)),
         };
         let parent = batch.intrinsic(parent)?;
-        let object = batch.create_object(host, budget, self.kind(), Some(parent))?;
+        let object = batch.create_object(host, budget, self.kind(None), Some(parent))?;
         let name = if let Some(id) = name {
             id
         } else {
@@ -134,6 +135,9 @@ impl Closure {
                 },
             };
             define(host, budget, batch, object, "prototype", descriptor)?;
+            if meta.kind == FunctionKind::Class {
+                batch.set_home(object, prototype)?;
+            }
         }
         Ok(object)
     }
@@ -153,7 +157,11 @@ impl Closure {
         H: HeapHost + EnvironmentHost,
     {
         budget.check(host)?;
-        if heap.kind(call.callee)? != self.kind() {
+        let kind = heap.kind(call.callee)?;
+        let ObjectKind::Function { home, .. } = kind else {
+            return Err(Fault::InvalidState);
+        };
+        if kind != self.kind(home) {
             return Err(Fault::InvalidState);
         }
         let constructor = Prototypes::for_kind(meta.kind)? == Prototypes::Constructor;

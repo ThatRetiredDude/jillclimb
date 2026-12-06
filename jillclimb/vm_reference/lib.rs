@@ -8,7 +8,7 @@ use access_vm::Action;
 use bigint_store::{BigIntHost, BigInts};
 use buffers::{BufferHost, Buffers};
 use bytecode::{ConstantId, Cursor, FunctionId, Goal, Program, Register, UnaryOp};
-use call::{Arguments, CallStep};
+use call::{Arguments, CallStep, ErrorKind};
 use environment::{EnvironmentHost, EnvironmentId};
 use heap::{Heap, HeapHost};
 use lexical::{Access, Bindings, Candidate};
@@ -226,6 +226,78 @@ impl Completion {
                 }
             }
         })
+    }
+}
+
+/// Arrows and direct eval can inherit a method's this binding. Recheck
+/// the actual home on each operation even for imported bytecode.
+pub enum Super {
+    Base(Register),
+    Read(Register, Register),
+    Store(Register, Register, bool),
+}
+
+impl Super {
+    pub async fn run<H>(
+        self,
+        bindings: &mut Bindings<'_, H>,
+        slots: &[Value],
+        integers: &mut BigInts<H>,
+        buffers: &mut Buffers<H>,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentHost + BigIntHost + BufferHost,
+    {
+        let host = bindings.host;
+        let budget = &mut *bindings.budget;
+        let heap = &mut *bindings.heap;
+        let callee = bindings
+            .env
+            .this(host, budget, bindings.scope)?
+            .and_then(|binding| binding.callee)
+            .ok_or(Fault::InvalidState)?;
+        let home = heap.home(callee)?.ok_or(Fault::InvalidState)?;
+        let reference = match self {
+            Self::Base(dst) => {
+                let base = heap.prototype(home)?.map_or(Value::Null, Value::Object);
+                return Ok(Step::Write(dst, base));
+            }
+            Self::Read(reference, _) | Self::Store(reference, _, _) => reference,
+        };
+        // Use the captured base even when a key conversion, accessor or RHS
+        // changed the prototype. A null base fails before any key coercion.
+        let first = usize::try_from(reference.0).map_err(|_| Fault::Overflow)?;
+        let &[receiver, key, base] = slots
+            .get(first..)
+            .and_then(<[Value]>::first_chunk::<3>)
+            .ok_or(Fault::InvalidState)?;
+        if matches!(base, Value::Null) {
+            return Ok(Step::Error(ErrorKind::Type));
+        }
+        let Value::Object(base) = base else {
+            return Err(Fault::InvalidState);
+        };
+        let (dst, action) = match self {
+            Self::Read(_, dst) => (Some(dst), Action::GetFrom(base)),
+            Self::Store(_, value, strict) => (
+                None,
+                Action::SetFrom {
+                    base,
+                    value: read(slots, value)?,
+                    strict,
+                },
+            ),
+            Self::Base(_) => return Err(Fault::InvalidState),
+        };
+        let mut views = view_access::Views {
+            host,
+            budget,
+            heap,
+            integers,
+            buffers,
+        };
+        let step = pin!(view_reference::begin(&mut views, receiver, key, action)).await?;
+        Ok(Step::operation(dst, step.map_resume(Resume::Property)))
     }
 }
 

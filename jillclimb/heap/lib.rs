@@ -760,6 +760,7 @@ impl<H: HeapHost> Heap<H> {
             program,
             environment,
             function,
+            home,
         } = self.kind(field.class)?
         else {
             return Err(Fault::InvalidState);
@@ -768,11 +769,12 @@ impl<H: HeapHost> Heap<H> {
             program: other,
             environment: scope,
             function: initializer,
+            home: owner,
         } = self.kind(field.initializer)?
         else {
             return Err(Fault::InvalidState);
         };
-        if program != other || environment != scope || function == initializer {
+        if program != other || environment != scope || function == initializer || home != owner {
             return Err(Fault::InvalidState);
         }
         Ok(FieldFunctions {
@@ -1359,6 +1361,14 @@ impl<H: HeapHost> Heap<H> {
         *slots = None;
         revoker.kind = ObjectKind::ProxyRevoker(None);
         Ok(())
+    }
+
+    /// Only ECMAScript functions can carry a home object.
+    pub fn home(&self, id: ObjectId) -> Result<Option<ObjectId>, Fault<H::Error>> {
+        let ObjectKind::Function { home, .. } = self.kind(id)? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(home)
     }
 
     /// Initialize unpublished internal slots. The enclosing transaction
@@ -3098,8 +3108,16 @@ impl<H: HeapHost> Heap<H> {
                 Segments::at_boundary(kind, self.string(text)?, index, || input.work(1))?
                     .ok_or(SnapshotError::Invalid)?;
             }
+            ObjectKind::Function {
+                home: Some(home), ..
+            } => {
+                if !external(object.kind) {
+                    return Err(SnapshotError::Invalid);
+                }
+                self.check_home(input, index, object, home)?;
+            }
             ObjectKind::BigInt(_)
-            | ObjectKind::Function { .. }
+            | ObjectKind::Function { home: None, .. }
             | ObjectKind::Promise(_)
             | ObjectKind::Collection(_)
             | ObjectKind::CollectionIterator(_)
@@ -3147,6 +3165,54 @@ impl<H: HeapHost> Heap<H> {
             }
         }
         Ok(())
+    }
+
+    /// Methods always refer back to an existing object. A class constructor
+    /// refers forward to its immutable own prototype. The realm separately
+    /// checks the direction against the retained function's kind.
+    fn check_home<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        index: u32,
+        object: Object,
+        home: ObjectId,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let kind = self.kind(home)?;
+        if home.index() < index
+            && matches!(kind, ObjectKind::Ordinary | ObjectKind::Function { .. })
+        {
+            return Ok(());
+        }
+        if home.index() <= index || !matches!(kind, ObjectKind::Ordinary) {
+            return Err(SnapshotError::Invalid);
+        }
+        let mut next = object.last;
+        while let Some(slot) = next {
+            input.work(1)?;
+            let Entry::Property(property) = self.slot(slot)? else {
+                return Err(SnapshotError::Invalid);
+            };
+            next = property.previous_for(ObjectId::new(index), slot)?;
+            if let PropertyKey::String(key) = property.key
+                && self.string(key)? == b"prototype".map(u16::from)
+                && let Some(Descriptor {
+                    configurable: false,
+                    enumerable: false,
+                    kind:
+                        Kind::Data {
+                            value: Value::Object(prototype),
+                            writable: false,
+                        },
+                }) = property.descriptor
+                && home == prototype
+            {
+                return Ok(());
+            }
+        }
+        Err(SnapshotError::Invalid)
     }
 
     // RegExp instances have an own lastIndex data property. Its value is
@@ -3782,6 +3848,30 @@ pub struct Batch<'a, H: HeapHost> {
 }
 
 impl<'a, H: HeapHost> Batch<'a, H> {
+    /// Initialize `[[HomeObject]]` once, before publishing the function.
+    pub fn set_home(
+        &mut self,
+        function: ObjectId,
+        object: ObjectId,
+    ) -> Result<(), Fault<H::Error>> {
+        if function == object
+            || !matches!(
+                self.kind(object)?,
+                ObjectKind::Ordinary | ObjectKind::Function { .. }
+            )
+        {
+            return Err(Fault::InvalidState);
+        }
+        let ObjectKind::Function { home, .. } = &mut self.object_mut(function)?.kind else {
+            return Err(Fault::InvalidState);
+        };
+        if home.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        *home = Some(object);
+        Ok(())
+    }
+
     /// Publish only after the owner has accepted this link. Dropping the
     /// batch before commit leaves the previous binding and heap intact.
     pub fn create_export(

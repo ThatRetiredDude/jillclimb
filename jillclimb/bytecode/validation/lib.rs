@@ -104,6 +104,17 @@ impl Verifier<'_> {
             && !self.in_generator_prelude()
     }
 
+    /// Arrows and direct eval can inherit a home object. Its actual
+    /// presence must be checked against the executing environment.
+    fn super_property(&self) -> bool {
+        let Some(kind) = self.kind else {
+            return self.goal == Goal::Eval;
+        };
+        kind.is_method()
+            || kind.is_arrow()
+            || matches!(kind, FunctionKind::Class | FunctionKind::Initializer)
+    }
+
     fn template<H>(
         &self,
         host: &H,
@@ -201,7 +212,10 @@ impl Verifier<'_> {
         if last
             && !matches!(
                 instruction,
-                Instruction::Return { .. } | Instruction::Throw { .. } | Instruction::Jump { .. }
+                Instruction::Return { .. }
+                    | Instruction::Throw { .. }
+                    | Instruction::DeleteSuper
+                    | Instruction::Jump { .. }
             )
         {
             return false;
@@ -222,16 +236,12 @@ impl Verifier<'_> {
                 list,
                 kind,
             } => {
-                let last = match kind {
-                    CallKind::Construct => Some(callee.0),
-                    CallKind::Call | CallKind::Eval | CallKind::StrictEval => {
-                        callee.0.checked_add(1)
-                    }
+                let receiver = match kind {
+                    CallKind::Construct => 0,
+                    CallKind::Call | CallKind::Eval | CallKind::StrictEval => 1,
                     _ => return false,
                 };
-                register(dst)
-                    && last.is_some_and(|end| register(Register(end)))
-                    && frame.cursor(list)
+                register(dst) && frame.window(callee, receiver) && frame.cursor(list)
             }
             Instruction::ForInStart { dst, object } => register(object) && frame.cursor(dst),
             Instruction::ForInNext { dst, enumerator } => register(dst) && frame.cursor(enumerator),
@@ -363,11 +373,7 @@ impl Verifier<'_> {
                     && (!mapped || self.var_prefix >= length)
             }
             Instruction::CopyDataProperties { dst, src, count } => {
-                register(dst)
-                    && src
-                        .0
-                        .checked_add(count)
-                        .is_some_and(|last| register(Register(last)))
+                register(dst) && frame.window(src, count)
             }
             Instruction::Argument { dst, .. } | Instruction::Rest { dst, .. } => {
                 self.kind.is_some() && register(dst)
@@ -376,6 +382,14 @@ impl Verifier<'_> {
                 (self.kind.is_some() || self.goal == Goal::Eval) && register(dst)
             }
             Instruction::ImportMeta { dst } => self.goal == Goal::Module && register(dst),
+            Instruction::SuperBase { dst } => self.super_property() && register(dst),
+            Instruction::GetSuper { dst, reference }
+            | Instruction::SetSuper {
+                value: dst,
+                reference,
+                ..
+            } => self.super_property() && register(dst) && frame.window(reference, 2),
+            Instruction::DeleteSuper => self.super_property(),
             Instruction::GetProperty { dst, object, key }
             | Instruction::DeleteProperty {
                 dst, object, key, ..
@@ -392,11 +406,10 @@ impl Verifier<'_> {
             }
             | Instruction::Construct { dst, callee, count } => {
                 let receiver = u32::from(!matches!(instruction, Instruction::Construct { .. }));
-                let last = callee
-                    .0
-                    .checked_add(receiver)
-                    .and_then(|offset| offset.checked_add(count));
-                register(dst) && last.is_some_and(|offset| register(Register(offset)))
+                register(dst)
+                    && count
+                        .checked_add(receiver)
+                        .is_some_and(|extra| frame.window(callee, extra))
             }
             Instruction::Handler {
                 target,
@@ -507,6 +520,13 @@ impl RegisterUse {
         };
         self.ordinary_end = self.ordinary_end.max(end);
         self.ordinary_end <= self.private_start
+    }
+
+    fn window(&mut self, start: Register, extra: u32) -> bool {
+        start
+            .0
+            .checked_add(extra)
+            .is_some_and(|last| self.register(Register(last)))
     }
 
     fn cursor(&mut self, id: Cursor) -> bool {
@@ -627,6 +647,7 @@ const fn sloppy_only(instruction: Instruction) -> bool {
         instruction,
         Instruction::StoreName { strict: false, .. }
             | Instruction::SetProperty { strict: false, .. }
+            | Instruction::SetSuper { strict: false, .. }
             | Instruction::DeleteProperty { strict: false, .. }
             | Instruction::PutResolved { strict: false, .. }
             | Instruction::CallEval { strict: false, .. }

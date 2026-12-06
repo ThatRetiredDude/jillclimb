@@ -434,6 +434,7 @@ where
             program,
             function,
             environment,
+            ..
         } = self.heap.kind(target.callee)?
         else {
             return Err(Fault::InvalidState);

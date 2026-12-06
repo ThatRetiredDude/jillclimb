@@ -467,11 +467,16 @@ where
             program,
             function,
             environment,
+            home,
         } => {
-            out.u8(12)?;
+            out.u8(if home.is_some() { 45 } else { 12 })?;
             out.u32(program)?;
             out.u32(function)?;
-            out.u32(environment)
+            out.u32(environment)?;
+            if let Some(home) = home {
+                out.u32(home.index())?;
+            }
+            Ok(())
         }
         ObjectKind::Promise(promise) => {
             out.u8(14)?;
@@ -636,10 +641,15 @@ where
             };
             ObjectKind::ArrayIterator { array, index, kind }
         }
-        12 => ObjectKind::Function {
+        tag @ (12 | 45) => ObjectKind::Function {
             program: input.u32()?,
             function: input.u32()?,
             environment: input.u32()?,
+            home: if tag == 45 {
+                Some(ObjectId::new(input.u32()?))
+            } else {
+                None
+            },
         },
         14 => ObjectKind::Promise(jobs::Promise::read_snapshot(input)?),
         15 => ObjectKind::PromiseFunction(jobs::Function::read_snapshot(input)?),
