@@ -5,10 +5,12 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/heap_record",
         "//jillclimb/intrinsic",
         "//jillclimb/object_kind",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/snapshot",
         "//jillclimb/string_unit",
         "//jillclimb/value",
     ],
@@ -19,9 +21,11 @@ host_test(
     src = "test.rs",
     deps = [
         ":heap",
+        "//jillclimb/heap_record",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/snapshot",
         "//jillclimb/value",
     ],
 )

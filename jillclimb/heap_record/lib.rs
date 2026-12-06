@@ -1,0 +1,311 @@
+//! Logical heap records. Restore derives all internal list links. Only
+//! guest object references and slot identities cross the codec boundary.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use date::Time;
+use intrinsic::Builtin;
+use object_kind::{ArrayIteration, ObjectKind};
+use policy::{Fault, Host};
+use property::{Descriptor, Kind};
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use value::{ObjectId, PropertyKey, StringId, SymbolId, Value};
+
+/// Indices in a record remain untrusted until the heap checks all references.
+pub enum Record {
+    Root(Option<u32>),
+    String {
+        end: u32,
+    },
+    Symbol(Option<StringId>),
+    RegisteredSymbol(StringId),
+    Object {
+        kind: ObjectKind,
+        prototype: Option<ObjectId>,
+        extensible: bool,
+    },
+    Property {
+        owner: ObjectId,
+        key: PropertyKey,
+        descriptor: Option<Descriptor>,
+    },
+}
+
+impl Record {
+    pub fn write<H, W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        match *self {
+            Self::Root(id) => {
+                out.u8(0)?;
+                write_index(out, id)
+            }
+            Self::String { end } => {
+                out.u8(1)?;
+                out.u32(end)
+            }
+            Self::Symbol(description) => {
+                out.u8(2)?;
+                write_index(out, description.map(StringId::index))
+            }
+            Self::RegisteredSymbol(name) => {
+                out.u8(3)?;
+                out.u32(name.index())
+            }
+            Self::Object {
+                kind,
+                prototype,
+                extensible,
+            } => {
+                out.u8(4)?;
+                out.flag(extensible)?;
+                write_index(out, prototype.map(ObjectId::index))?;
+                write_kind(out, kind)
+            }
+            Self::Property {
+                owner,
+                key,
+                descriptor,
+            } => {
+                out.u8(5)?;
+                out.u32(owner.index())?;
+                match key {
+                    PropertyKey::String(id) => out.value(Value::String(id))?,
+                    PropertyKey::Symbol(id) => out.value(Value::Symbol(id))?,
+                }
+                out.flag(descriptor.is_some())?;
+                if let Some(d) = descriptor {
+                    out.flag(d.configurable)?;
+                    out.flag(d.enumerable)?;
+                    match d.kind {
+                        Kind::Data { value, writable } => {
+                            out.u8(0)?;
+                            out.flag(writable)?;
+                            out.value(value)?;
+                        }
+                        Kind::Accessor { get, set } => {
+                            out.u8(1)?;
+                            write_index(out, get.map(ObjectId::index))?;
+                            write_index(out, set.map(ObjectId::index))?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn read<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        match input.u8()? {
+            0 => Ok(Self::Root(read_index(input)?)),
+            1 => Ok(Self::String { end: input.u32()? }),
+            2 => Ok(Self::Symbol(read_index(input)?.map(StringId::new))),
+            3 => Ok(Self::RegisteredSymbol(StringId::new(input.u32()?))),
+            4 => Ok(Self::Object {
+                extensible: input.flag()?,
+                prototype: read_index(input)?.map(ObjectId::new),
+                kind: read_kind(input)?,
+            }),
+            5 => {
+                let owner = ObjectId::new(input.u32()?);
+                let key = match input.value()? {
+                    Value::String(id) => PropertyKey::String(id),
+                    Value::Symbol(id) => PropertyKey::Symbol(id),
+                    Value::Undefined
+                    | Value::Null
+                    | Value::Boolean(_)
+                    | Value::Number(_)
+                    | Value::Object(_)
+                    | Value::BigInt(_) => return Err(SnapshotError::Invalid),
+                };
+                let descriptor = if input.flag()? {
+                    let configurable = input.flag()?;
+                    let enumerable = input.flag()?;
+                    let kind = match input.u8()? {
+                        0 => Kind::Data {
+                            writable: input.flag()?,
+                            value: input.value()?,
+                        },
+                        1 => Kind::Accessor {
+                            get: read_index(input)?.map(ObjectId::new),
+                            set: read_index(input)?.map(ObjectId::new),
+                        },
+                        _ => return Err(SnapshotError::Invalid),
+                    };
+                    Some(Descriptor {
+                        configurable,
+                        enumerable,
+                        kind,
+                    })
+                } else {
+                    None
+                };
+                Ok(Self::Property {
+                    owner,
+                    key,
+                    descriptor,
+                })
+            }
+            _ => Err(SnapshotError::Invalid),
+        }
+    }
+}
+
+fn write_index<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    index: Option<u32>,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    out.flag(index.is_some())?;
+    if let Some(index) = index {
+        out.u32(index)?;
+    }
+    Ok(())
+}
+
+fn read_index<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<Option<u32>, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    if input.flag()? {
+        Ok(Some(input.u32()?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_kind<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    kind: ObjectKind,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    match kind {
+        ObjectKind::Ordinary => out.u8(0),
+        ObjectKind::Error => out.u8(1),
+        ObjectKind::Builtin(builtin) => {
+            out.u8(2)?;
+            out.u32(builtin.id())
+        }
+        ObjectKind::Array { length, writable } => {
+            out.u8(3)?;
+            out.u32(length)?;
+            out.flag(writable)
+        }
+        ObjectKind::Boolean(b) => {
+            out.u8(4)?;
+            out.flag(b)
+        }
+        ObjectKind::Number(n) => {
+            out.u8(5)?;
+            out.u64(n.to_bits())
+        }
+        ObjectKind::Date(n) => {
+            out.u8(6)?;
+            out.u64(n.to_bits())
+        }
+        ObjectKind::String(id) => {
+            out.u8(7)?;
+            out.u32(id.index())
+        }
+        ObjectKind::Symbol(id) => {
+            out.u8(8)?;
+            out.u32(id.index())
+        }
+        ObjectKind::StringIterator { string, index } => {
+            out.u8(9)?;
+            out.u32(string.index())?;
+            out.size(index)
+        }
+        ObjectKind::ArrayIterator { array, index, kind } => {
+            out.u8(10)?;
+            write_index(out, array.map(ObjectId::index))?;
+            out.size(index)?;
+            out.u8(match kind {
+                ArrayIteration::Key => 0,
+                ArrayIteration::Value => 1,
+                ArrayIteration::Entry => 2,
+            })
+        }
+        // TODO(anp) Add these brands when the corresponding store or
+        // internal-slot validator is available.
+        ObjectKind::Function { .. }
+        | ObjectKind::BigInt(_)
+        | ObjectKind::RegExp { .. }
+        | ObjectKind::Segmenter { .. }
+        | ObjectKind::Segments { .. }
+        | ObjectKind::SegmentIterator { .. }
+        | ObjectKind::RawJson
+        | ObjectKind::Promise(_)
+        | ObjectKind::PromiseFunction(_) => Err(Fault::Unsupported.into()),
+    }
+}
+
+fn read_kind<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let kind = match input.u8()? {
+        0 => ObjectKind::Ordinary,
+        1 => ObjectKind::Error,
+        2 => ObjectKind::Builtin(Builtin::from_id(input.u32()?).ok_or(SnapshotError::Invalid)?),
+        3 => ObjectKind::Array {
+            length: input.u32()?,
+            writable: input.flag()?,
+        },
+        4 => ObjectKind::Boolean(input.flag()?),
+        5 => ObjectKind::Number(f64::from_bits(input.u64()?)),
+        6 => {
+            let bits = input.u64()?;
+            let n = f64::from_bits(bits);
+            if !n.is_nan() && Time::clip(n).is_none_or(|t| t.number().to_bits() != bits) {
+                return Err(SnapshotError::Invalid);
+            }
+            ObjectKind::Date(n)
+        }
+        7 => ObjectKind::String(StringId::new(input.u32()?)),
+        8 => ObjectKind::Symbol(SymbolId::new(input.u32()?)),
+        9 => ObjectKind::StringIterator {
+            string: StringId::new(input.u32()?),
+            index: input.size()?,
+        },
+        10 => {
+            let array = read_index(input)?.map(ObjectId::new);
+            let index = input.size()?;
+            if index > 9_007_199_254_740_991 {
+                return Err(SnapshotError::Invalid);
+            }
+            let kind = match input.u8()? {
+                0 => ArrayIteration::Key,
+                1 => ArrayIteration::Value,
+                2 => ArrayIteration::Entry,
+                _ => return Err(SnapshotError::Invalid),
+            };
+            ObjectKind::ArrayIterator { array, index, kind }
+        }
+        _ => return Err(SnapshotError::Invalid),
+    };
+    Ok(kind)
+}

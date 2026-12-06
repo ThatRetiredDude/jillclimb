@@ -5,9 +5,11 @@
 
 use core::ops::{Deref, DerefMut};
 
-use intrinsic::{Intrinsic, WellKnownSymbol};
+use heap_record::Record;
+use intrinsic::{Builtin, Intrinsic, Role, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use property::{Descriptor, Kind, Partial, array_index};
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, PropertyKey, StringId, SymbolId, Value};
 
 pub use object_kind::{ArrayIteration, ObjectKind};
@@ -802,6 +804,443 @@ impl<H: HeapHost> Heap<H> {
     }
 }
 
+impl<H: HeapHost> Heap<H> {
+    /// Retain allocation sizes for identical future growth and metering, but
+    /// never export unpublished slots, units, or internal chain links.
+    pub fn write_snapshot<W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        W: Writer,
+    {
+        if self.floor.is_some() {
+            return Err(SnapshotError::Busy);
+        }
+        out.u32(encode(self.slots.as_ref().map_or(0, |s| s.as_ref().len()))?)?;
+        out.u32(encode(self.units.as_ref().map_or(0, |s| s.as_ref().len()))?)?;
+        out.u32(encode(self.cursor.slots)?)?;
+        out.u32(encode(self.cursor.units)?)?;
+        for &unit in self.units()? {
+            out.u16(unit)?;
+        }
+        for slot in self.slots()? {
+            let record = match slot.0 {
+                Entry::Empty => return Err(Fault::InvalidState.into()),
+                Entry::Root(root) => Record::Root(root),
+                Entry::String { end, .. } => Record::String { end },
+                Entry::Symbol(id) => Record::Symbol(id),
+                Entry::RegisteredSymbol(name) => Record::RegisteredSymbol(name),
+                Entry::Object(obj) => Record::Object {
+                    kind: obj.kind,
+                    prototype: obj.prototype,
+                    extensible: obj.extensible,
+                },
+                Entry::Property(p) => Record::Property {
+                    owner: p.owner,
+                    key: p.key,
+                    descriptor: p.descriptor,
+                },
+            };
+            record.write(out)?;
+        }
+        Ok(())
+    }
+
+    /// Stage both allocations until the final heap reference check succeeds.
+    pub async fn read_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let slots = offset(input.u32()?)?;
+        let units = offset(input.u32()?)?;
+        let slot_count = offset(input.u32()?)?;
+        let unit_count = offset(input.u32()?)?;
+        if slots > offset(string_unit::BASE)? || slot_count > slots || unit_count > units {
+            return Err(SnapshotError::Invalid);
+        }
+        let minimum = unit_count
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(slot_count))
+            .ok_or(SnapshotError::Invalid)?;
+        input.require_remaining(minimum)?;
+        input.require_memory(budget, byte_size(slots, units)?)?;
+        let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
+        let mut heap = Self::new();
+        if slots != 0 {
+            heap.slots = Some(
+                memory
+                    .extend_storage(host, slots, || host.heap_slots(slots))
+                    .await?,
+            );
+        }
+        if units != 0 {
+            let mut storage = memory
+                .extend_storage(host, units, || host.string_units(units))
+                .await?;
+            for unit in storage
+                .as_mut()
+                .get_mut(..unit_count)
+                .ok_or(Fault::Capacity)?
+            {
+                *unit = input.u16()?;
+            }
+            heap.units = Some(storage);
+        }
+        if let Err(error) = heap.read_slots(input, slot_count, unit_count) {
+            return Err(
+                if matches!(error, SnapshotError::Fault(Fault::InvalidState)) {
+                    SnapshotError::Invalid
+                } else {
+                    error
+                },
+            );
+        }
+        memory.check(host)?;
+        memory.keep();
+        Ok(heap)
+    }
+
+    fn read_slots<R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        slot_count: usize,
+        unit_count: usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let roots = Intrinsic::ALL
+            .len()
+            .checked_add(WellKnownSymbol::ALL.len())
+            .ok_or(Fault::Overflow)?;
+        let mut rooted = false;
+        for index in 0..slot_count {
+            let record = Record::read(input)?;
+            if index == 0 && matches!(record, Record::Root(_)) {
+                if slot_count < roots {
+                    return Err(SnapshotError::Invalid);
+                }
+                rooted = true;
+            }
+            if matches!(record, Record::Root(_)) != (rooted && index < roots) {
+                return Err(SnapshotError::Invalid);
+            }
+            let entry = match record {
+                Record::Root(id) => Entry::Root(id),
+                Record::String { end } => {
+                    let start = self.cursor.units;
+                    let limit = offset(end)?;
+                    if limit > unit_count {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    let storage: &[u16] = self.units.as_ref().map_or(&[], AsRef::as_ref);
+                    let text = storage.get(start..limit).ok_or(SnapshotError::Invalid)?;
+                    if self
+                        .strings()?
+                        .find_by::<H::Error, _>(text, |n| input.work(n))?
+                        .is_some()
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    let previous = self
+                        .cursor
+                        .last_string
+                        .replace(StringId::new(encode(index)?));
+                    self.cursor.units = limit;
+                    Entry::String {
+                        start: encode(start)?,
+                        end,
+                        previous,
+                    }
+                }
+                Record::Symbol(id) => {
+                    if let Some(id) = id {
+                        self.string(id)?;
+                    }
+                    Entry::Symbol(id)
+                }
+                Record::RegisteredSymbol(id) => {
+                    self.string(id)?;
+                    for slot in self.slots()? {
+                        input.work(1)?;
+                        if matches!(slot.0,Entry::RegisteredSymbol(key) if key==id) {
+                            return Err(SnapshotError::Invalid);
+                        }
+                    }
+                    Entry::RegisteredSymbol(id)
+                }
+                Record::Object {
+                    kind,
+                    prototype,
+                    extensible,
+                } => Entry::Object(Object {
+                    kind,
+                    prototype,
+                    extensible,
+                    last: None,
+                }),
+                Record::Property {
+                    owner,
+                    key,
+                    descriptor,
+                } => {
+                    let object = self.object(owner)?;
+                    self.check_property(input, object, key, descriptor.is_some())?;
+                    let previous = self.object_mut(owner)?.last.replace(encode(index)?);
+                    Entry::Property(Property {
+                        owner,
+                        key,
+                        descriptor,
+                        previous,
+                    })
+                }
+            };
+            self.push(entry)?;
+        }
+        if self.cursor.units != unit_count {
+            return Err(SnapshotError::Invalid);
+        }
+        // Values and mutable prototypes can point forward. Resolve them only
+        // after constructing the complete table of stable, typed identities.
+        for (index, slot) in self.slots()?.iter().enumerate() {
+            input.work(1)?;
+            match slot.0 {
+                Entry::Root(Some(id)) => self.check_root(input, index, id)?,
+                Entry::Object(object) => self.check_object(input, encode(index)?, object)?,
+                Entry::Property(Property {
+                    descriptor: Some(d),
+                    ..
+                }) => {
+                    // TODO(anp) Check external integer-store handles when the store is retained.
+                    if matches!(
+                        d.kind,
+                        Kind::Data {
+                            value: Value::BigInt(_),
+                            ..
+                        }
+                    ) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    self.check_descriptor(d)?;
+                }
+                Entry::Empty => return Err(SnapshotError::Invalid),
+                Entry::Root(None)
+                | Entry::String { .. }
+                | Entry::Symbol(_)
+                | Entry::RegisteredSymbol(_)
+                | Entry::Property(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A realm with an initialized heap must have every bootstrap root
+    /// and its immutable internal brand, even when guest code has changed
+    /// the root object's ordinary properties or prototype.
+    pub fn check_realm<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        for &symbol in WellKnownSymbol::ALL {
+            input.work(1)?;
+            self.well_known(symbol)
+                .map_err(|_| SnapshotError::Invalid)?;
+        }
+        for &name in Intrinsic::ALL {
+            input.work(1)?;
+            let id = self.intrinsic(name).map_err(|_| SnapshotError::Invalid)?;
+            let kind = self.kind(id)?;
+            let valid = if name == Intrinsic::ArrayPrototype {
+                matches!(kind, ObjectKind::Array { .. })
+            } else if name == Intrinsic::StringPrototype {
+                matches!(kind,ObjectKind::String(s) if self.string(s)?.is_empty())
+            } else if name == Intrinsic::BooleanPrototype {
+                matches!(kind, ObjectKind::Boolean(false))
+            } else if name == Intrinsic::NumberPrototype {
+                matches!(kind,ObjectKind::Number(n) if n.to_bits()==0)
+            } else if let ObjectKind::Builtin(b) = kind {
+                match b.definition().role {
+                    Role::Constructor { function, .. } => function == name,
+                    Role::FunctionPrototype => name == Intrinsic::FunctionPrototype,
+                    Role::Method | Role::Getter | Role::Setter => false,
+                }
+            } else {
+                matches!(kind, ObjectKind::Ordinary)
+            };
+            if !valid {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        for &builtin in Builtin::ALL {
+            input.work(1)?;
+            let name = match builtin.definition().role {
+                Role::Constructor { function, .. } => function,
+                Role::FunctionPrototype => Intrinsic::FunctionPrototype,
+                Role::Method | Role::Getter | Role::Setter => continue,
+            };
+            if self.kind(self.intrinsic(name)?)? != ObjectKind::Builtin(builtin) {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_root<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        index: usize,
+        id: u32,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        for slot in self.slots()?.get(..index).ok_or(SnapshotError::Invalid)? {
+            input.work(1)?;
+            if matches!(slot.0,Entry::Root(Some(prior)) if prior==id) {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        if let Some(name) = Intrinsic::ALL.get(index) {
+            let object = self.object(ObjectId::new(id))?;
+            if *name == Intrinsic::ObjectPrototype && object.prototype.is_some() {
+                return Err(SnapshotError::Invalid);
+            }
+        } else {
+            let i = index
+                .checked_sub(Intrinsic::ALL.len())
+                .ok_or(SnapshotError::Invalid)?;
+            let symbol = WellKnownSymbol::ALL.get(i).ok_or(SnapshotError::Invalid)?;
+            let Entry::Symbol(Some(description)) = self.slot(id)? else {
+                return Err(SnapshotError::Invalid);
+            };
+            let desc = self.string(description)?;
+            if !desc.iter().copied().eq(symbol.description().encode_utf16()) {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_object<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        index: u32,
+        object: Object,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        // Earlier objects have already passed this check. Every cycle has a
+        // lowest index, whose forward walk would return to it. The additional
+        // bound catches walks entering a separate cycle under unlimited quotas.
+        let mut remaining = self.cursor.slots;
+        let mut next = object.prototype;
+        while let Some(parent) = next {
+            input.work(1)?;
+            remaining = remaining.checked_sub(1).ok_or(SnapshotError::Invalid)?;
+            next = self.prototype(parent)?;
+            if parent.index() < index {
+                break;
+            }
+            if parent.index() == index {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        match object.kind {
+            ObjectKind::Ordinary
+            | ObjectKind::Array { .. }
+            | ObjectKind::Error
+            | ObjectKind::Builtin(_)
+            | ObjectKind::Number(_)
+            | ObjectKind::Boolean(_)
+            | ObjectKind::Date(_)
+            | ObjectKind::ArrayIterator { array: None, .. } => {}
+            ObjectKind::ArrayIterator {
+                array: Some(id), ..
+            } => {
+                self.object(id)?;
+            }
+            ObjectKind::String(id) => {
+                self.string(id)?;
+            }
+            ObjectKind::Symbol(id) => {
+                self.symbol(id)?;
+            }
+            ObjectKind::StringIterator { string, index } => {
+                let text = self.string(string)?;
+                let (left, right) = text.split_at_checked(index).ok_or(SnapshotError::Invalid)?;
+                if matches!(
+                    (left.last(), right.first()),
+                    (Some(0xd800..=0xdbff), Some(0xdc00..=0xdfff))
+                ) {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
+            ObjectKind::Function { .. }
+            | ObjectKind::BigInt(_)
+            | ObjectKind::RegExp { .. }
+            | ObjectKind::Segmenter { .. }
+            | ObjectKind::Segments { .. }
+            | ObjectKind::SegmentIterator { .. }
+            | ObjectKind::RawJson
+            | ObjectKind::Promise(_)
+            | ObjectKind::PromiseFunction(_) => return Err(SnapshotError::Invalid),
+        }
+        Ok(())
+    }
+
+    fn check_property<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        object: Object,
+        key: PropertyKey,
+        live: bool,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        match key {
+            PropertyKey::String(id) => {
+                let units = self.string(id)?;
+                if let ObjectKind::Array { length, .. } = object.kind
+                    && (units == LENGTH || live && array_index(units).is_some_and(|i| i >= length))
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+                if let ObjectKind::String(text) = object.kind {
+                    let length = encode(self.string(text)?.len())?;
+                    if units == LENGTH || array_index(units).is_some_and(|i| i < length) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
+            }
+            PropertyKey::Symbol(id) => {
+                self.symbol(id)?;
+            }
+        }
+        let mut next = object.last;
+        while let Some(index) = next {
+            input.work(1)?;
+            let Entry::Property(previous) = self.slot(index)? else {
+                return Err(SnapshotError::Invalid);
+            };
+            if previous.key == key && previous.descriptor.is_some() {
+                return Err(SnapshotError::Invalid);
+            }
+            next = previous.previous;
+        }
+        Ok(())
+    }
+}
+
 impl<H: HeapHost> Default for Heap<H> {
     fn default() -> Self {
         Self::new()
@@ -843,18 +1282,29 @@ impl<'a> Strings<'a> {
         H: Host,
     {
         budget.check(host)?;
+        self.find_by::<H::Error, _>(units, |n| budget.charge(host, Resource::Fuel, n))
+    }
+
+    fn find_by<E, F>(
+        self,
+        units: &[u16],
+        mut work: impl FnMut(usize) -> Result<(), F>,
+    ) -> Result<Option<StringId>, F>
+    where
+        F: From<Fault<E>>,
+    {
         if let [unit] = units {
             return Ok(Some(string_unit::id(*unit)));
         }
         let mut next = self.last;
         while let Some(id) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
+            work(1)?;
             let slot = self
                 .slots
                 .get(offset(id.index())?)
                 .ok_or(Fault::InvalidState)?;
             let Entry::String { previous, .. } = slot.0 else {
-                return Err(Fault::InvalidState);
+                return Err(Fault::InvalidState.into());
             };
             let current = self.get(id).ok_or(Fault::InvalidState)?;
             next = previous;
@@ -863,7 +1313,7 @@ impl<'a> Strings<'a> {
             }
             let mut equal = true;
             for (a, b) in current.chunks(256).zip(units.chunks(256)) {
-                budget.charge(host, Resource::Fuel, a.len())?;
+                work(a.len())?;
                 if a != b {
                     equal = false;
                     break;

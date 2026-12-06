@@ -2,6 +2,8 @@
 #![cfg(test)]
 
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::future::pending;
 use std::pin::pin;
 use std::rc::Rc;
@@ -9,9 +11,11 @@ use std::str::ParseBoolError;
 use std::task::{Context, Poll, Waker};
 
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use heap_record::Record;
 use intrinsic::{Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::{Descriptor, Kind, Partial};
+use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 #[derive(Default)]
@@ -99,6 +103,278 @@ impl<T> AsMut<[T]> for Buffer<T> {
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
         self.live.set(self.live.get() - 1);
+    }
+}
+
+#[derive(Clone, Default)]
+struct Packet(VecDeque<Atom>);
+
+impl Packet {
+    fn capture(host: &Provider, budget: &Budget, heap: &Heap<Provider>) -> (Self, Checkpoint) {
+        let mut data = Self::default();
+        let mut out = Encoder::new(host, &mut data, budget, 1).unwrap();
+        heap.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        (data, checkpoint)
+    }
+}
+
+impl Writer for Packet {
+    type Error = Infallible;
+    fn write(&mut self, atom: Atom) -> Result<(), Infallible> {
+        self.0.push_back(atom);
+        Ok(())
+    }
+}
+
+impl Reader for Packet {
+    type Error = Infallible;
+    fn read(&mut self) -> Result<Option<Atom>, Infallible> {
+        Ok(self.0.pop_front())
+    }
+}
+
+/// Object identities, deleted properties, registry symbols and future
+/// growth costs survive restore. Spare host capacity is never disclosed.
+#[test]
+fn restored_links_and_growth() {
+    let host = Provider::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut source = Heap::new();
+    finish(source.reserve(&host, &mut budget, 20, 32)).unwrap();
+    let name = source.intern(&host, &mut budget, &[0xd800, 23]).unwrap();
+    let symbol = source.registered_symbol(&host, &mut budget, name).unwrap();
+    let first = source
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let second = source
+        .create_object(
+            &host,
+            &mut budget,
+            ObjectKind::Array {
+                length: 3,
+                writable: false,
+            },
+            None,
+        )
+        .unwrap();
+    let key = PropertyKey::String(name);
+    let alias = PropertyKey::Symbol(symbol);
+    assert!(
+        source
+            .set_prototype(&host, &mut budget, first, Some(second))
+            .unwrap()
+    );
+    for (object, prop, target) in [
+        (first, key, second),
+        (first, alias, second),
+        (second, key, first),
+    ] {
+        assert!(
+            source
+                .define(
+                    &host,
+                    &mut budget,
+                    object,
+                    prop,
+                    Descriptor::data(Value::Object(target)).into()
+                )
+                .unwrap()
+        );
+    }
+    source.delete(&host, &mut budget, first, key).unwrap();
+    source
+        .define(
+            &host,
+            &mut budget,
+            first,
+            key,
+            Descriptor::data(Value::Object(second)).into(),
+        )
+        .unwrap();
+    source
+        .prevent_extensions(&host, &mut budget, first)
+        .unwrap();
+
+    let (packet, checkpoint) = Packet::capture(&host, &budget, &source);
+    assert!(!packet.0.contains(&Atom::U16(0xffff)));
+    let mut data = packet.clone();
+    let (mut input, mut resumed) = Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+    let mut restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    input.finish().unwrap();
+    assert_eq!(Packet::capture(&host, &resumed, &restored).0.0, packet.0);
+    for (heap, meter) in [(&mut source, &mut budget), (&mut restored, &mut resumed)] {
+        assert!(!heap.extensible(first).unwrap());
+        assert_eq!(heap.prototype(first).unwrap(), Some(second));
+        assert_eq!(heap.symbol_key(symbol).unwrap(), Some(name));
+        for (object, prop, target) in [
+            (first, key, second),
+            (first, alias, second),
+            (second, key, first),
+        ] {
+            let kind = heap.own(&host, meter, object, prop).unwrap().unwrap().kind;
+            assert!(matches!(kind,Kind::Data{value:Value::Object(id),..} if id==target));
+        }
+        finish(heap.reserve(&host, meter, 12, 5)).unwrap();
+        finish(heap.reserve(&host, meter, 30, 40)).unwrap();
+    }
+    for &resource in Resource::ALL {
+        assert_eq!(budget.used(resource), resumed.used(resource));
+    }
+}
+
+/// Reject malformed ownership, ranges, registry collisions, aliases to the
+/// wrong kind and cycles even under a fully permissive policy.
+#[test]
+fn hostile_heap_records() {
+    let host = Provider::default();
+    let policy = Policy::permissive();
+    let object = |prototype: Option<u32>| Record::Object {
+        kind: ObjectKind::Ordinary,
+        prototype: prototype.map(ObjectId::new),
+        extensible: true,
+    };
+    let string = || Record::String { end: 0 };
+    let name = StringId::new(0);
+    let property = |owner, value| Record::Property {
+        owner: ObjectId::new(owner),
+        key: PropertyKey::String(name),
+        descriptor: Some(Descriptor::data(value)),
+    };
+    for records in [
+        vec![object(Some(1)), object(Some(0))],
+        vec![object(Some(1)), object(Some(2)), object(Some(1))],
+        vec![object(Some(3))],
+        vec![Record::Root(None)],
+        vec![Record::String { end: 1 }],
+        vec![string(), string()],
+        vec![
+            string(),
+            Record::RegisteredSymbol(name),
+            Record::RegisteredSymbol(name),
+        ],
+        vec![string(), object(None), property(0, Value::Null)],
+        vec![
+            string(),
+            object(None),
+            property(1, Value::Null),
+            property(1, Value::Null),
+        ],
+        vec![
+            string(),
+            object(None),
+            property(1, Value::Object(ObjectId::new(0))),
+        ],
+        vec![Record::Object {
+            kind: ObjectKind::Date(1.5),
+            prototype: None,
+            extensible: true,
+        }],
+    ] {
+        let mut original = Budget::new(&policy);
+        original
+            .charge(
+                &host,
+                Resource::MemoryBytes,
+                records.len() * size_of::<HeapSlot>(),
+            )
+            .unwrap();
+        let mut data = Packet::default();
+        let mut out = Encoder::new(&host, &mut data, &original, 1).unwrap();
+        for n in [records.len(), 0, records.len(), 0] {
+            out.u32(n.try_into().unwrap()).unwrap();
+        }
+        for row in records {
+            row.write(&mut out).unwrap();
+        }
+        let checkpoint = out.finish().unwrap();
+        let (mut input, mut budget) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        assert!(matches!(
+            finish(Heap::read_snapshot(&host, &mut budget, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(host.live.get(), 0);
+    }
+}
+
+/// Every restore allocation can fail, supply invalid capacity, suspend or
+/// be dropped. Nothing escapes on error, and the same snapshot is retryable.
+#[test]
+fn restore_storage_boundaries() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 2, 4)).unwrap();
+        let name = heap.intern(&host, &mut budget, &[1, 2]).unwrap();
+        let (packet, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+        let mut bad = packet.clone();
+        bad.0[1] = Atom::U32(u32::MAX);
+        host.slots.set(Request::Refuse);
+        let (mut input, mut staging) =
+            Decoder::new(&host, &mut bad, &checkpoint, &policy, 1).unwrap();
+        assert!(matches!(
+            finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        host.slots.set(Request::Ready);
+        for target in [&host.slots, &host.units] {
+            for request in [
+                Request::Refuse,
+                Request::Short,
+                Request::Long,
+                Request::Delay,
+            ] {
+                for cancel in [false, true] {
+                    let mut data = packet.clone();
+                    let (mut input, mut staging) =
+                        Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+                    target.set(request);
+                    {
+                        let mut restore =
+                            pin!(Heap::read_snapshot(&host, &mut staging, &mut input));
+                        let mut cx = Context::from_waker(Waker::noop());
+                        let poll = restore.as_mut().poll(&mut cx);
+                        match request {
+                            Request::Refuse => assert!(matches!(
+                                poll,
+                                Poll::Ready(Err(SnapshotError::Fault(Fault::Host(_))))
+                            )),
+                            Request::Short | Request::Long => assert!(matches!(
+                                poll,
+                                Poll::Ready(Err(SnapshotError::Fault(Fault::Capacity)))
+                            )),
+                            Request::Delay => {
+                                assert!(poll.is_pending());
+                                if cancel {
+                                    host.cancelled.set(true);
+                                    assert!(matches!(
+                                        restore.poll(&mut cx),
+                                        Poll::Ready(Err(SnapshotError::Fault(Fault::Cancelled)))
+                                    ));
+                                    host.cancelled.set(false);
+                                }
+                            }
+                            Request::Ready => unreachable!(),
+                        }
+                    }
+                    target.set(Request::Ready);
+                    assert_eq!(host.live.get(), 0);
+                    assert_eq!(staging.used(Resource::MemoryBytes), 0);
+                    assert_eq!(staging.used(Resource::HostOperations), 0);
+                }
+            }
+        }
+        let mut data = packet;
+        let (mut input, mut staging) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let restored = finish(Heap::read_snapshot(&host, &mut staging, &mut input)).unwrap();
+        input.finish().unwrap();
+        assert_eq!(restored.string(name).unwrap(), [1, 2]);
     }
 }
 
