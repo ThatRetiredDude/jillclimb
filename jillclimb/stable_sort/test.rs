@@ -116,3 +116,53 @@ fn stop_on_resume() {
         Err(Fault::Cancelled)
     ));
 }
+
+/// Inconsistent guest comparison can scramble order, but cannot lose values
+/// or read stale scratch data. Fuel bounds replay even a hostile comparator.
+#[test]
+fn inconsistent_comparison() {
+    for len in 0..128u32 {
+        let count = len as usize;
+        let capacity = slots(count).unwrap();
+        let host = Local::default();
+        let mut values: Vec<_> = (0..len).map(|i| Value::Object(ObjectId::new(i))).collect();
+        values.resize(capacity + 1, Value::Null);
+        let mut budget = Budget::new(&Policy::permissive());
+        let mut state = start(&host, &mut budget, &mut values, count).unwrap();
+        let mut random = 0xc932_17afu32;
+        loop {
+            match state {
+                Step::Compare {
+                    left,
+                    right,
+                    resume,
+                } => {
+                    assert!(object(left) < count && object(right) < count);
+                    random ^= random << 13;
+                    random ^= random >> 17;
+                    random ^= random << 5;
+                    let order = (random % 3).cmp(&1);
+                    state = resume
+                        .accept(&host, &mut budget, &mut values, order)
+                        .unwrap();
+                }
+                Step::Done {
+                    first,
+                    count: found,
+                } => {
+                    assert_eq!(found, count);
+                    let mut order: Vec<_> = values[first..first + count]
+                        .iter()
+                        .copied()
+                        .map(object)
+                        .collect();
+                    order.sort();
+                    assert_eq!(order, (0..count).collect::<Vec<_>>());
+                    break;
+                }
+            }
+        }
+        assert_eq!(values[capacity], Value::Null);
+        assert!(budget.used(Resource::Fuel) <= 3 * 7 * count);
+    }
+}
