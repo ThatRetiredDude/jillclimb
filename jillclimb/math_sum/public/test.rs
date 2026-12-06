@@ -150,3 +150,37 @@ fn negative_rounding_boundary() {
          Math.sumPrecise([x, -1, -Number.MIN_VALUE]) === -9007199254740994",
     );
 }
+
+/// Literals, strings, `BigInt` values and exact sums round the same halfway
+/// integer. A distant unit breaks the tie in either direction.
+#[test]
+fn integer_rounding_agrees_across_representations() {
+    check(
+        "const low = 2 ** 160, half = 2 ** 107, high = low + 2 * half;
+         const tie = BigInt(low) + BigInt(half);
+         const n = tie + 1n, hex = '0x' + n.toString(16);
+         0x10000000000000800000000000000000000000001 === high &&
+         Number(hex) === high && parseInt(hex, 16) === high &&
+         Number(tie) === low && Number(n) === high &&
+         tie > low && -tie < -low && n < high && -n > -high &&
+         Math.sumPrecise([low, half]) === low &&
+         Math.sumPrecise([low, half, 1]) === high &&
+         Math.sumPrecise([high, half, -1]) === high",
+    );
+}
+
+/// The last finite binade rounds to infinity at the midpoint.
+/// A unit below the midpoint must survive accumulation and conversion.
+#[test]
+fn integer_rounding_at_overflow() {
+    check(
+        "const max = Number.MAX_VALUE, half = 2 ** 970;
+         const tie = BigInt(max) + BigInt(half), below = tie - 1n;
+         const hex = '0x' + below.toString(16);
+         Number(hex) === max && parseInt(hex, 16) === max &&
+         Number(below) === max && below > max && -below < -max &&
+         Number(tie) === Infinity && tie < Infinity &&
+         Math.sumPrecise([max, half, -1]) === max &&
+         Math.sumPrecise([max, half]) === Infinity",
+    );
+}

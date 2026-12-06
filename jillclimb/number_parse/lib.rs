@@ -5,6 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use binary_round::Magnitude;
 use character::{is_line_terminator, is_white_space};
 
 // Every positive binary64 rounding boundary has the form m * 2^e with
@@ -218,7 +219,7 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
         Ok(Some(if overflow {
             f64::INFINITY
         } else {
-            rounded(words)
+            Magnitude::from_words(words).integer().0
         }))
     }
 }
@@ -462,30 +463,4 @@ fn integer_digits<'a>(words: &mut [u64; 16], scratch: &'a mut [u8]) -> Option<&'
         *scratch.get_mut(start)? = b'0'.checked_add(u8::try_from(remainder).ok()?)?;
     }
     scratch.get(start..)
-}
-
-/// Round a 1024-bit integer once, preserving the low bits for halfway cases.
-fn rounded(words: &[u64; 16]) -> f64 {
-    let mut words = words.iter().rev().copied();
-    // Start at the largest binade, minus one because the significand
-    // includes the implicit leading bit. A carry may round to infinity.
-    let mut exponent = 2045_u64;
-    while let Some(high) = words.next() {
-        let shift = high.leading_zeros();
-        exponent = exponent.saturating_sub(u64::from(shift));
-        if high == 0 {
-            continue;
-        }
-        let low = words.next().unwrap_or_default();
-        let head = high.unbounded_shl(shift) | low.unbounded_shr(64_u32.saturating_sub(shift));
-        let sticky = low.unbounded_shl(shift) != 0 || words.any(|word| word != 0);
-        let significand = head >> 11;
-        let tail = head & 0x7ff;
-        let round_up = tail > 0x400 || tail == 0x400 && (sticky || significand & 1 != 0);
-        let bits = (exponent << 52)
-            .saturating_add(significand)
-            .saturating_add(u64::from(round_up));
-        return f64::from_bits(bits);
-    }
-    0.0
 }

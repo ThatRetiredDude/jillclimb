@@ -4,6 +4,7 @@
 
 use core::pin::pin;
 
+use binary_round::Magnitude;
 use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use heap::{Heap, HeapHost};
 use iterator_record::{Progress, Record};
@@ -62,7 +63,7 @@ impl Sum {
                 (*word, carry) = (!*word).overflowing_add(u64::from(carry));
             }
         }
-        let magnitude = self.rounded();
+        let magnitude = Magnitude::from_words(&self.words).subnormal_units();
         if negative { -magnitude } else { magnitude }
     }
 
@@ -86,43 +87,6 @@ impl Sum {
             let delta = if negative { !low } else { low };
             (*word, carry) = word.carrying_add(delta, carry);
         }
-    }
-
-    // Read the leading 53 bits, a round bit and all remaining sticky
-    // bits. A carry out of the significand advances the encoded exponent,
-    // including the final transition from the greatest finite value to infinity.
-    fn rounded(&self) -> f64 {
-        let mut words = self.words.iter().rev().copied();
-        let mut length = 2176_u32;
-        while let Some(high) = words.next() {
-            if high == 0 {
-                length = length.saturating_sub(64);
-                continue;
-            }
-            let leading = high.leading_zeros();
-            length = length.saturating_sub(leading);
-            if length < 53 {
-                return f64::from_bits(high);
-            }
-            if length > 2098 {
-                return f64::INFINITY;
-            }
-
-            let low = words.next().unwrap_or_default();
-            let window = ((u128::from(high) << 64) | u128::from(low)).wrapping_shl(leading);
-            let significand = u64::try_from(window >> 75).unwrap_or_default();
-            let remainder = window & ((1 << 75) - 1);
-            let halfway = 1 << 74;
-            let round_up = remainder > halfway
-                || (remainder == halfway && (significand & 1 != 0 || words.any(|word| word != 0)));
-            let exponent = u64::from(length.saturating_sub(53)) << 52;
-            return f64::from_bits(
-                exponent
-                    .saturating_add(significand)
-                    .saturating_add(u64::from(round_up)),
-            );
-        }
-        0.0
     }
 }
 
