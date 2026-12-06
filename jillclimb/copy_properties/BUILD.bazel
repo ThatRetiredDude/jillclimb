@@ -30,3 +30,13 @@ host_test(
         "//jillclimb/value",
     ],
 )
+
+host_test(
+    name = "copy_execution_test",
+    size = "small",
+    src = "execute_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

@@ -48,6 +48,7 @@ impl Native {
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
     Promise(promise_builtin::Resume),
+    Copy(copy_properties::Resume),
     Builtin(builtin::Resume),
     Forward(vm_forward::Resume),
     BigInt(bigint_builtin::Resume),
@@ -303,6 +304,15 @@ where
                 .await?
                 .map_resume(Resume::Forward)
             }
+            Resume::Copy(next) => pin!(copy_properties::resume(
+                self.host,
+                view.budget,
+                self.heap,
+                next,
+                result,
+            ))
+            .await?
+            .map_resume(Resume::Copy),
             Resume::Promise(next) => pin!(promise_builtin::resume(
                 self.host,
                 view.budget,

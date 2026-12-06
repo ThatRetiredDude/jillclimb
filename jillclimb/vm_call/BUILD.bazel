@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/builtin",
         "//jillclimb/bytecode",
         "//jillclimb/call",
+        "//jillclimb/copy_properties",
         "//jillclimb/cursor",
         "//jillclimb/environment",
         "//jillclimb/extension",

@@ -484,7 +484,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             let instruction = program.instruction(context.pc).ok_or(Fault::InvalidState)?;
             let action = Action::select(instruction, slots, arguments, &program, heap.as_ref())?;
             let step = match action {
-                Action::Direct(step) => step,
+                Action::Direct(step) => step.into(),
                 Action::Enter => {
                     pin!(context.enter(host, budget, environments)).await?;
                     *dirty = true;

@@ -2,6 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::convert::Infallible;
 use core::pin::pin;
 
 use bigint_store::{BigIntHost, BigInts};
@@ -24,19 +25,19 @@ use value::{PropertyKey, Value};
 use vm_flow::{Input, Resume, Step, read};
 use vm_reference::{Name, Property};
 
-pub enum Action {
-    Direct(Step),
+pub enum Action<'a> {
+    Direct(Step<Infallible>),
     Enter,
     EnterBody(bool),
     Leave,
     Clone,
-    Heap(HeapAction),
+    Heap(HeapAction<'a>),
 }
 
-impl Action {
+impl<'a> Action<'a> {
     pub fn select<H, B>(
         instruction: Instruction,
-        slots: &[Value],
+        slots: &'a [Value],
         args: &[Value],
         program: &Program<B>,
         heap: Option<&Heap<H>>,
@@ -72,7 +73,6 @@ impl Action {
             | Instruction::GeneratorStart
             | Instruction::Yield { .. }
             | Instruction::Await { .. }
-            | Instruction::CopyDataProperties { .. }
             | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
                 Self::Heap(HeapAction::Closure(dst, function))
@@ -93,6 +93,9 @@ impl Action {
                     dst,
                     args.get(index).copied().unwrap_or(Value::Undefined),
                 ))
+            }
+            Instruction::CopyDataProperties { dst, src, count } => {
+                return Self::copy(slots, dst, src, count);
             }
             Instruction::NewObject { dst } => {
                 Self::Heap(HeapAction::Property(Property::Object(dst)))
@@ -217,6 +220,7 @@ impl Action {
         };
         Ok(action)
     }
+
     fn method<E>(
         slots: &[Value],
         object: Register,
@@ -230,6 +234,24 @@ impl Action {
         let key = property_key(read(slots, key)?)?;
         let definition = Definition { object, key, kind };
         Ok(Self::Heap(HeapAction::Method(function, definition)))
+    }
+
+    fn copy<E>(
+        slots: &'a [Value],
+        dst: Register,
+        src: Register,
+        count: u32,
+    ) -> Result<Self, Fault<E>> {
+        let first = usize::try_from(src.0).map_err(|_| Fault::Overflow)?;
+        let count = usize::try_from(count).map_err(|_| Fault::Overflow)?;
+        let tail = slots.get(first..).ok_or(Fault::InvalidState)?;
+        let (&source, rest) = tail.split_first().ok_or(Fault::InvalidState)?;
+        let excluded = rest.get(..count).ok_or(Fault::InvalidState)?;
+        Ok(Self::Heap(HeapAction::Copy(
+            read(slots, dst)?,
+            source,
+            excluded,
+        )))
     }
 
     const fn constant<E>(dst: Register, constant: Constant) -> Result<Self, Fault<E>> {
@@ -246,7 +268,7 @@ impl Action {
     }
 }
 
-pub enum HeapAction {
+pub enum HeapAction<'a> {
     Declare,
     Name(ConstantId, Name),
     StoreBlockFunction(ConstantId, Value),
@@ -259,6 +281,7 @@ pub enum HeapAction {
     Closure(Register, FunctionId),
     Method(FunctionId, Definition),
     Rest(Register, u32),
+    Copy(Value, Value, &'a [Value]),
     Arguments(Register, bool),
     ForInStart(Register, Value),
     ForInNext(Register, Value),
@@ -267,7 +290,7 @@ pub enum HeapAction {
     PropertyKey(Register, Value),
 }
 
-impl HeapAction {
+impl HeapAction<'_> {
     pub async fn run<H, B>(
         self,
         mut bindings: Bindings<'_, H>,
@@ -352,6 +375,9 @@ impl HeapAction {
                 } else {
                     Step::Error(ErrorKind::Type)
                 }
+            }
+            Self::Copy(target, source, excluded) => {
+                return pin!(copy(host, budget, heap, target, source, excluded)).await;
             }
             Self::Rest(dst, start) => {
                 let id = pin!(functions::rest(host, budget, heap, args, start)).await?;
@@ -512,7 +538,7 @@ fn enumeration<E>(
     cursor: bytecode::Cursor,
     value: Register,
     start: bool,
-) -> Result<Action, Fault<E>> {
+) -> Result<Action<'_>, Fault<E>> {
     let width = u32::try_from(slots.len()).map_err(|_| Fault::Overflow)?;
     let cursor = cursor.register(width).ok_or(Fault::InvalidState)?;
     let operation = if start {
@@ -523,13 +549,31 @@ fn enumeration<E>(
     Ok(Action::Heap(operation))
 }
 
+async fn copy<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    target: Value,
+    source: Value,
+    excluded: &[Value],
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let step = pin!(copy_properties::begin(
+        host, budget, heap, target, source, excluded
+    ))
+    .await?;
+    Ok(Step::operation(None, step.map_resume(Resume::Copy)))
+}
+
 fn invoke<E>(
     slots: &[Value],
     dst: Register,
     callee: Register,
     count: u32,
     construct: bool,
-) -> Result<Step, Fault<E>> {
+) -> Result<Step<Infallible>, Fault<E>> {
     let Value::Object(id) = read(slots, callee)? else {
         return Ok(Step::Error(ErrorKind::Type));
     };

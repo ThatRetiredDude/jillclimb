@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::convert::Infallible;
+
 use bytecode::{Register, Target};
 use call::{BuiltinStep, CallStep, ErrorKind};
 use functions::Invocation;
@@ -10,12 +12,15 @@ use value::Value;
 
 pub use vm_call::{Input, Resume};
 
-pub enum Step {
+/// Immediate instruction selection cannot suspend. It uses `Infallible`
+/// for the suspension payload to bound the native stack independently of
+/// the size of guest callback continuations.
+pub enum Step<S = CallStep<Resume>> {
     Next,
     Write(Register, Value),
     Jump(Target),
     Call(Invocation, Input),
-    Suspend(Option<Register>, CallStep<Resume>),
+    Suspend(Option<Register>, S),
     Throw(Value),
     Error(ErrorKind),
     Return(Value),
@@ -39,6 +44,21 @@ impl Step {
             },
             BuiltinStep::Throw(value) => Self::Throw(value),
             BuiltinStep::Error(kind) => Self::Error(kind),
+        }
+    }
+}
+
+impl From<Step<Infallible>> for Step {
+    fn from(step: Step<Infallible>) -> Self {
+        match step {
+            Step::Next => Self::Next,
+            Step::Write(dst, value) => Self::Write(dst, value),
+            Step::Jump(target) => Self::Jump(target),
+            Step::Call(target, args) => Self::Call(target, args),
+            Step::Suspend(_, never) => match never {},
+            Step::Throw(reason) => Self::Throw(reason),
+            Step::Error(kind) => Self::Error(kind),
+            Step::Return(value) => Self::Return(value),
         }
     }
 }
