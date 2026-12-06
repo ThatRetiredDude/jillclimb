@@ -222,6 +222,27 @@ fn host_bindings() {
     );
 }
 
+/// Direct eval can observe the caller. A constructor uses the global
+/// environment. Syntax errors in guest-generated code occur at runtime.
+#[test]
+fn generated_source() {
+    let raw = |source| request_parts("script", &[source, "a.js", "default"]);
+    assert_eq!(
+        raw(
+            "var x = 7; function f(x) { return eval('x') + Function('return x')(); }
+             if (f(5) !== 12) throw 1;"
+        ),
+        "ok\n"
+    );
+    assert_eq!(raw("eval('/*')"), "throw SyntaxError\n");
+    assert_eq!(raw("Function('/*')"), "throw SyntaxError\n");
+    assert_eq!(raw("eval('1';"), "parse SyntaxError\n");
+    assert_eq!(
+        raw("try { eval('$262.agent.start(1)') } catch(e) {}"),
+        "unsupported\n"
+    );
+}
+
 /// Completion must be observed once, during the current subject or a
 /// drained reaction. Neither another realm nor a prelude may supply it.
 #[test]

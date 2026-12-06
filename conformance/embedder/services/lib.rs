@@ -101,6 +101,12 @@ impl Host for Services {
         false
     }
 
+    /// Tests may invoke eval or a function constructor. Their source uses
+    /// the executing realm's cumulative budgets and grants no new services.
+    fn allow_string_compilation(&self) -> bool {
+        true
+    }
+
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
         Ok(Some(0))
     }
