@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use subject::{Error, Observed};
+use subject::{Error, Fault, Observed};
 
 pub use sha256::Sha256;
 
@@ -89,6 +89,9 @@ impl From<Error> for Outcome {
                 Self::Mismatch(detail)
             }
             Error::Unsupported | Error::Denied(_) => Self::Unsupported(detail),
+            Error::Fault(Fault::Overflow) => {
+                Self::Unsupported(format!("{detail}: representation bound exceeded"))
+            }
             Error::Quota(_) | Error::OutputLimit => Self::Quota(detail),
             Error::Timeout => Self::Timeout(detail),
             Error::Fault(_) | Error::Setup(_) => Self::Infrastructure(detail),
