@@ -1,0 +1,381 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::fmt;
+use std::future::pending;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use bigint_builtin::call;
+use bigint_store::{BigIntHost, BigInts};
+use call::{BuiltinStep, Call, ErrorKind};
+use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use intrinsic::BigIntMethod;
+use policy::{Budget, Fault, Host, Policy, Resource};
+use value::{BigIntId, ObjectId, Value};
+
+struct Realm {
+    host: Provider,
+    budget: Budget,
+    heap: Heap<Provider>,
+    integers: BigInts<Provider>,
+}
+
+impl Realm {
+    fn new() -> Self {
+        Self {
+            host: Provider::default(),
+            budget: Budget::new(&Policy::permissive()),
+            heap: Heap::new(),
+            integers: BigInts::new(),
+        }
+    }
+
+    fn call(&mut self, method: BigIntMethod, receiver: Value, args: &[Value]) -> BuiltinStep {
+        let frame = Call {
+            receiver,
+            new_target: None,
+            args,
+        };
+        self.invoke(method, frame).unwrap()
+    }
+
+    fn invoke(
+        &mut self,
+        method: BigIntMethod,
+        frame: Call<'_>,
+    ) -> Result<BuiltinStep, Fault<fmt::Error>> {
+        finish(call(
+            &self.host,
+            &mut self.budget,
+            &mut self.heap,
+            &mut self.integers,
+            method,
+            frame,
+        ))
+    }
+
+    fn text(&mut self, s: &str) -> Value {
+        finish(self.heap.reserve(&self.host, &mut self.budget, 1, s.len())).unwrap();
+        Value::String(
+            self.heap
+                .intern_str(&self.host, &mut self.budget, s)
+                .unwrap(),
+        )
+    }
+
+    fn integer(&mut self, argument: Value) -> Value {
+        let BuiltinStep::Return(value @ Value::BigInt(_)) =
+            self.call(BigIntMethod::Constructor, Value::Undefined, &[argument])
+        else {
+            panic!("expected integer")
+        };
+        value
+    }
+}
+
+#[derive(Default)]
+struct Provider {
+    delay: Cell<usize>,
+    cancelled: Cell<bool>,
+}
+
+impl Host for Provider {
+    type Error = fmt::Error;
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+impl HeapHost for Provider {
+    type HeapSlots = Vec<HeapSlot>;
+    type StringUnits = Vec<u16>;
+
+    async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+        Ok(vec![HeapSlot::default(); count])
+    }
+    async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
+        Ok(vec![0; count])
+    }
+}
+
+impl BigIntHost for Provider {
+    type BigIntBuffer = Vec<u32>;
+    async fn bigint_buffer(&self, words: usize) -> Result<Self::BigIntBuffer, Self::Error> {
+        if words > 128 {
+            return Err(fmt::Error);
+        }
+        let delay = self.delay.get();
+        if delay != 0 {
+            self.delay.set(delay - 1);
+            if delay == 1 {
+                pending::<()>().await;
+            }
+        }
+        Ok(vec![0; words])
+    }
+}
+
+fn finish<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    let Poll::Ready(value) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("test provider is synchronous")
+    };
+    value
+}
+
+/// The `BigInt` function accepts integral Numbers and primitive integers,
+/// rejects construction, and distinguishes conversion error kinds.
+#[test]
+fn constructor() {
+    let mut r = Realm::new();
+    let one = r.integer(Value::Boolean(true));
+    let hex = r.text("0x01");
+    assert_eq!(r.integer(hex), one);
+    assert_eq!(r.integer(Value::Number(1.0)), one);
+    assert_eq!(r.integer(one), one);
+    assert_eq!(
+        r.integer(Value::Boolean(false)),
+        r.integer(Value::Number(-0.0))
+    );
+    let invalid = r.text("+0x1");
+    for (value, kind) in [
+        (Value::Undefined, ErrorKind::Type),
+        (Value::Null, ErrorKind::Type),
+        (Value::Number(f64::NAN), ErrorKind::Range),
+        (Value::Number(0.5), ErrorKind::Range),
+        (invalid, ErrorKind::Syntax),
+    ] {
+        assert_eq!(
+            r.call(BigIntMethod::Constructor, Value::Undefined, &[value]),
+            BuiltinStep::Error(kind)
+        );
+    }
+    let frame = Call {
+        receiver: Value::Undefined,
+        new_target: Some(ObjectId::new(0)),
+        args: &[invalid],
+    };
+    assert_eq!(
+        r.invoke(BigIntMethod::Constructor, frame),
+        Ok(BuiltinStep::Error(ErrorKind::Type))
+    );
+}
+
+/// Width conversion precedes integer conversion, including for zero bits.
+/// Signed and unsigned truncation share the same low-order bits.
+#[test]
+fn truncate() {
+    let mut r = Realm::new();
+    let eleven = r.text("11");
+    let invalid = r.text("11n");
+    let positive = r.integer(Value::Number(11.0));
+    let negative = r.integer(Value::Number(-5.0));
+    let wide = Value::Number(9_007_199_254_740_991.0);
+    for (method, argument, expected) in [
+        (BigIntMethod::AsIntN, eleven, negative),
+        (BigIntMethod::AsUintN, negative, positive),
+    ] {
+        assert_eq!(
+            r.call(method, Value::Undefined, &[Value::Number(4.9), argument]),
+            BuiltinStep::Return(expected)
+        );
+        for (width, value, kind) in [
+            (Value::Number(-1.0), invalid, ErrorKind::Range),
+            (Value::Number(f64::INFINITY), positive, ErrorKind::Range),
+            (
+                Value::Number(9_007_199_254_740_992.0),
+                positive,
+                ErrorKind::Range,
+            ),
+            (positive, invalid, ErrorKind::Type),
+            (Value::Number(0.0), invalid, ErrorKind::Syntax),
+            (Value::Undefined, Value::Number(3.0), ErrorKind::Type),
+        ] {
+            assert_eq!(
+                r.call(method, Value::Undefined, &[width, value]),
+                BuiltinStep::Error(kind)
+            );
+        }
+        assert_eq!(
+            r.call(method, Value::Undefined, &[Value::Number(-0.5), eleven]),
+            BuiltinStep::Return(Value::BigInt(BigIntId::new(0)))
+        );
+        assert_eq!(
+            r.call(method, Value::Undefined, &[wide, expected]),
+            BuiltinStep::Return(expected)
+        );
+    }
+    // Unsigned extension of a negative value at this width cannot fit
+    // even the representation. Reject before the host receives a request.
+    let frame = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[wide, negative],
+    };
+    assert_eq!(r.invoke(BigIntMethod::AsUintN, frame), Err(Fault::Overflow));
+}
+
+/// Validate the receiver before converting the radix. A boxed integer's
+/// internal slot is usable directly, but is never inherited by its children.
+#[test]
+fn receiver_and_radix() {
+    let mut r = Realm::new();
+    let arg = r.text("18446744073709551615");
+    let value = r.integer(arg);
+    let Value::BigInt(id) = value else {
+        panic!("expected integer")
+    };
+    finish(r.heap.reserve(&r.host, &mut r.budget, 2, 0)).unwrap();
+    let boxed = r
+        .heap
+        .create_object(&r.host, &mut r.budget, ObjectKind::BigInt(id), None)
+        .unwrap();
+    let child = r
+        .heap
+        .create_object(&r.host, &mut r.budget, ObjectKind::Ordinary, Some(boxed))
+        .unwrap();
+    let radix = r.text("16.9");
+    let hex = r.text("ffffffffffffffff");
+    let grouped = r.text("18,446,744,073,709,551,615");
+    for receiver in [value, Value::Object(boxed)] {
+        assert_eq!(
+            r.call(BigIntMethod::ValueOf, receiver, &[radix]),
+            BuiltinStep::Return(value)
+        );
+        assert_eq!(
+            r.call(BigIntMethod::ToString, receiver, &[]),
+            BuiltinStep::Return(arg)
+        );
+        assert_eq!(
+            r.call(BigIntMethod::ToString, receiver, &[radix]),
+            BuiltinStep::Return(hex)
+        );
+        assert_eq!(
+            r.call(BigIntMethod::ToLocaleString, receiver, &[]),
+            BuiltinStep::Return(grouped)
+        );
+        for invalid in [1.99, 37.0, f64::NAN, f64::INFINITY, 258.0] {
+            assert_eq!(
+                r.call(BigIntMethod::ToString, receiver, &[Value::Number(invalid)]),
+                BuiltinStep::Error(ErrorKind::Range)
+            );
+        }
+        assert_eq!(
+            r.call(BigIntMethod::ToString, receiver, &[value]),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+    }
+    for method in [
+        BigIntMethod::ToString,
+        BigIntMethod::ToLocaleString,
+        BigIntMethod::ValueOf,
+    ] {
+        assert_eq!(
+            r.call(method, Value::Object(child), &[Value::Number(1.0)]),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+    }
+}
+
+/// Refusal by the integer host must bypass guest `TypeError` and `SyntaxError`
+/// handling. Existing integer identities remain valid for a retry.
+#[test]
+fn refusal() {
+    let mut r = Realm::new();
+    let original = r.integer(Value::Boolean(true));
+    let text = r.text(&"7".repeat(2048));
+    let frame = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[text],
+    };
+    assert_eq!(
+        r.invoke(BigIntMethod::Constructor, frame),
+        Err(Fault::Host(fmt::Error))
+    );
+    assert_eq!(r.integer(original), original);
+}
+
+/// Refusing the sign-extension buffer after parsing a negative string
+/// must not publish a private intermediate integer or retain its storage.
+#[test]
+fn refusal_after_conversion() {
+    let mut realm = Realm::new();
+    let value = realm.text("-1");
+    let before = realm.budget.used(Resource::MemoryBytes);
+    let frame = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[Value::Number(8192.0), value],
+    };
+    assert_eq!(
+        realm.invoke(BigIntMethod::AsUintN, frame),
+        Err(Fault::Host(fmt::Error))
+    );
+    assert_eq!(realm.budget.used(Resource::MemoryBytes), before);
+    assert!(!realm.integers.contains(BigIntId::new(1)));
+}
+
+/// Dropping or cancelling a width conversion releases all provisional
+/// storage at every boundary. A retry publishes only the wrapped result.
+#[test]
+fn staged_width() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for string in [false, true] {
+            for at in 1..=if string { 3 } else { 2 } {
+                for cancel in [false, true] {
+                    let mut realm = Realm::new();
+                    realm.budget = Budget::new(&policy);
+                    let value = if string {
+                        realm.text("-3")
+                    } else {
+                        Value::Boolean(true)
+                    };
+                    let before = realm.budget.used(Resource::MemoryBytes);
+                    realm.host.delay.set(at);
+                    let frame = Call {
+                        receiver: Value::Undefined,
+                        new_target: None,
+                        args: &[Value::Number(1.0), value],
+                    };
+                    {
+                        let mut future = pin!(call(
+                            &realm.host,
+                            &mut realm.budget,
+                            &mut realm.heap,
+                            &mut realm.integers,
+                            BigIntMethod::AsIntN,
+                            frame
+                        ));
+                        let mut cx = Context::from_waker(Waker::noop());
+                        assert_eq!(future.as_mut().poll(&mut cx), Poll::Pending);
+                        if cancel {
+                            realm.host.cancelled.set(true);
+                            assert_eq!(
+                                future.as_mut().poll(&mut cx),
+                                Poll::Ready(Err(Fault::Cancelled))
+                            );
+                        }
+                    }
+                    assert_eq!(realm.budget.used(Resource::MemoryBytes), before);
+                    assert!(!realm.integers.contains(BigIntId::new(1)));
+                    if !cancel {
+                        let id = BigIntId::new(1);
+                        assert_eq!(
+                            realm.invoke(BigIntMethod::AsIntN, frame),
+                            Ok(BuiltinStep::Return(Value::BigInt(id)))
+                        );
+                        let result = realm.integers.get(id).unwrap();
+                        assert!(result.negative());
+                        assert_eq!(result.limbs(), &[1]);
+                        assert!(!realm.integers.contains(BigIntId::new(2)));
+                    }
+                }
+            }
+        }
+    }
+}
