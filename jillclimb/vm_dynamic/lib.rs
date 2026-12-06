@@ -303,8 +303,8 @@ where
             let default = match kind {
                 Constructor::Normal => Intrinsic::FunctionPrototype,
                 Constructor::Generator => Intrinsic::GeneratorFunctionPrototype,
-                // TODO(anp) Install AsyncFunction and AsyncGeneratorFunction intrinsic roots.
-                Constructor::Async | Constructor::AsyncGenerator => return Err(Fault::Unsupported),
+                Constructor::Async => Intrinsic::AsyncFunctionPrototype,
+                Constructor::AsyncGenerator => Intrinsic::AsyncGeneratorFunctionPrototype,
             };
             let source = Source::Function {
                 kind,

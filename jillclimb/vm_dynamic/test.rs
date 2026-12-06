@@ -279,6 +279,61 @@ fn generator_constructor() {
     assert_eq!(eval(&realm, "iter.next(17).value"), Value::Number(22.0));
 }
 
+/// The async constructors parse their respective grammars, preserve the
+/// generated source and produce non-constructible function objects.
+#[test]
+fn async_constructors() {
+    let source = r"
+        let A = (async () => {}).constructor;
+        let G = (async function*(){}).constructor;
+        let f = new A('x', 'return await x');
+        let g = G('x', 'yield await x');
+        let errors = 0;
+        try { new f() } catch(e) { if (e instanceof TypeError) ++errors }
+        try { new g() } catch(e) { if (e instanceof TypeError) ++errors }
+        try { A('await', '') } catch(e) { if (e instanceof SyntaxError) ++errors }
+        try { G('yield', '') } catch(e) { if (e instanceof SyntaxError) ++errors }
+        errors === 4 && f.name === 'anonymous' && g.name === 'anonymous' &&
+            f.length === 1 && g.length === 1 &&
+            !('prototype' in f) && g.prototype !== G().prototype &&
+            Object.getPrototypeOf(f) === A.prototype &&
+            Object.getPrototypeOf(g) === G.prototype &&
+            Object.getPrototypeOf(g.prototype) === G.prototype.prototype &&
+            f.toString() === 'async function anonymous(x\n) {\nreturn await x\n}' &&
+            g.toString() === 'async function* anonymous(x\n) {\nyield await x\n}'
+    ";
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(eval(&realm, source), Value::Boolean(true));
+    }
+}
+
+/// A primitive from a newTarget getter selects the corresponding hidden
+/// intrinsic after syntax checking, even across a nested constructor call.
+#[test]
+fn async_constructor_prototypes() {
+    let source = r"
+        let A = (async () => {}).constructor;
+        let G = (async function*(){}).constructor;
+        let t = Function.bind(null);
+        let calls = 0;
+        Object.defineProperty(t, 'prototype', {get() {
+            if (this !== t) throw 1;
+            calls++;
+            return G().length;
+        }});
+        let rejected = false;
+        try { Reflect.construct(A, ['await', ''], t) }
+        catch(e) { rejected = e instanceof SyntaxError && calls === 0 }
+        let a = Reflect.construct(A, [], t);
+        let g = Reflect.construct(G, [], t);
+        rejected && calls === 2 && Object.getPrototypeOf(a) === A.prototype &&
+            Object.getPrototypeOf(g) === G.prototype
+    ";
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(eval(&realm, source), Value::Boolean(true));
+}
+
 /// The target's getter runs after conversion and syntax checking. A
 /// thrown value aborts creation and a primitive selects the intrinsic.
 #[test]
@@ -344,6 +399,8 @@ fn isolated_capabilities() {
             "(0,eval)('42')",
             "Function('return 42')()",
             "new Function('return 42')()",
+            "(async () => {}).constructor('return 1'); 42",
+            "(async function*(){}).constructor('yield 1'); 42",
         ] {
             let compiled = code(source);
             let denied = Realm::new(&Denied, &policy);

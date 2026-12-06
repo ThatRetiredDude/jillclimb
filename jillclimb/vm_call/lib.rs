@@ -17,7 +17,7 @@ use extension::{ExtensionHost, HostResult};
 use frames::{Arguments, FrameHost, Stack};
 use functions::{Closure, Construction, Invocation};
 use heap::{ArgumentList, Heap, HeapHost, ObjectKind};
-use intrinsic::{Builtin, FunctionMethod, GeneratorMethod, Intrinsic};
+use intrinsic::{AsyncFunctionMethod, Builtin, FunctionMethod, GeneratorMethod, Intrinsic};
 use jobs::{JobHost, Jobs};
 use policy::{Budget, Fault, Resource};
 use programs::{CodeId, Pending, ProgramHost, Programs};
@@ -229,6 +229,10 @@ impl Dynamic {
             Constructor::Normal
         } else if builtin == Builtin::Generator(GeneratorMethod::Constructor) {
             Constructor::Generator
+        } else if builtin == Builtin::AsyncFunction(AsyncFunctionMethod::Constructor) {
+            Constructor::Async
+        } else if builtin == Builtin::AsyncFunction(AsyncFunctionMethod::GeneratorConstructor) {
+            Constructor::AsyncGenerator
         } else {
             return None;
         };
