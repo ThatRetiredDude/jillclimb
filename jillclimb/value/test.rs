@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use value::{ObjectId, PrivateId, Value};
+use value::{ExportId, ObjectId, PrivateId, Value};
 
 /// Register values stay small and require no traversal to destroy, even
 /// when the underlying objects reference one another.
@@ -47,4 +47,12 @@ fn private_handle_bounds() {
     assert_eq!(size_of::<Option<PrivateId>>(), 4);
     assert_eq!(PrivateId::new(0), None);
     assert_eq!(PrivateId::new(u32::MAX).unwrap().index(), u32::MAX);
+}
+
+/// Live export links are optional without increasing the index width.
+#[test]
+fn export_handle_bounds() {
+    assert_eq!(size_of::<Option<ExportId>>(), 4);
+    assert_eq!(ExportId::new(0), None);
+    assert_eq!(ExportId::new(u32::MAX).unwrap().index(), u32::MAX);
 }
