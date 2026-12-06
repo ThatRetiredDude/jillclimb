@@ -82,6 +82,9 @@ pub enum HostResult {
     Throw(Value),
     /// Throw a new intrinsic error in the running realm.
     Error(ErrorKind),
+    /// Evaluate a script in the existing global environment. Requires the
+    /// host's string-compilation grant and uses the active realm budget.
+    EvaluateScript(StringId),
     /// Detach an ordinary `ArrayBuffer` after the host call finishes.
     /// An absent key is distinct from a present `undefined`.
     DetachArrayBuffer {
@@ -240,6 +243,7 @@ where
     match result {
         HostResult::Return(value) | HostResult::Throw(value) => check_value(value)?,
         HostResult::Error(_) => {}
+        HostResult::EvaluateScript(source) => check_value(Value::String(source))?,
         HostResult::DetachArrayBuffer { buffer, key } => {
             check_value(buffer)?;
             if let Some(key) = key {

@@ -328,6 +328,14 @@ where
             HostResult::Return(value) => BuiltinStep::Return(value),
             HostResult::Throw(value) => BuiltinStep::Throw(value),
             HostResult::Error(kind) => BuiltinStep::Error(kind),
+            HostResult::EvaluateScript(source) => {
+                let Activation::Native(native) = stack.pop()? else {
+                    return Err(Fault::InvalidState);
+                };
+                let target = native.target.ok_or(Fault::InvalidState)?;
+                let script = Eval::script(source, target.destination);
+                return Ok(Flow::Dynamic(Dynamic::Eval(script)));
+            }
             HostResult::DetachArrayBuffer { buffer, key } => {
                 match self.views(stack.budget()).inputs().buffer(buffer) {
                     // Ordinary buffers have an empty [[ArrayBufferDetachKey]].

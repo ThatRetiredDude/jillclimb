@@ -108,6 +108,9 @@
   entire restored realm may use it. Check callback inputs and outputs in
   the originating heap and integer store. A handle's numeric index alone
   cannot prove its provenance. Keep host failures outside guest handlers.
+  Apply explicit host requests after the host operation finishes. A requested
+  global script also needs the running host's string-compilation grant.
+  Dispatch it on the existing guest stack under the same realm budget.
 - Make every resource quota configurable. Use finite defaults and offer a
   permissive preset that disables all optional quotas. Each limit has explicit
   units and scope. Zero is a real limit and unlimited is a separate choice.

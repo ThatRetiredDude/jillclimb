@@ -9,14 +9,19 @@ use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
 use jillclimb::{
-    BigIntId, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostResult, Limit, Policy, Realm, Resource, Value, compile,
-    export_cache, import_cache,
+    BigIntId, Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
+    Fault, Host, HostBinding, HostCall, HostResult, Limit, Policy, Realm, Resource, StringId,
+    Value, compile, export_cache, import_cache,
 };
 
 const METHOD: HostBinding = HostBinding::Function {
     arity: 1,
     service: ExtensionId::new(1),
+};
+
+const SCRIPT: HostBinding = HostBinding::Function {
+    arity: 1,
+    service: ExtensionId::new(7),
 };
 
 #[derive(Default)]
@@ -25,6 +30,7 @@ struct Services {
     receiver: Cell<Option<Value>>,
     requests: Cell<usize>,
     waiting: Cell<bool>,
+    allow_scripts: Cell<bool>,
     cancelled: Cell<bool>,
 }
 
@@ -33,6 +39,10 @@ impl Host for Services {
 
     fn cancelled(&self) -> bool {
         self.cancelled.get()
+    }
+
+    fn allow_string_compilation(&self) -> bool {
+        self.allow_scripts.get()
     }
 }
 
@@ -82,6 +92,9 @@ impl ExtensionHost for Services {
                 buffer,
                 key: Some(Value::BigInt(BigIntId::new(u32::MAX))),
             }),
+            (7, Value::String(id)) => Some(HostResult::EvaluateScript(id)),
+            (7, _) => Some(HostResult::Error(ErrorKind::Type)),
+            (8, _) => Some(HostResult::EvaluateScript(StringId::new(1_000_000))),
             _ => None,
         })
     }
@@ -409,4 +422,158 @@ fn web_consumers() {
         run(realm.run_next_job()).unwrap();
         assert_eq!(host.requests.get(), 3);
     }
+}
+
+/// An explicit host script runs in global scope. Its completion can
+/// flow to a guest caller, the embedder, or a queued job.
+#[test]
+fn script_from_callback() {
+    let code = |text| {
+        run(compile(
+            &Local,
+            text,
+            CompileOptions::default(),
+            &Policy::default(),
+        ))
+        .unwrap()
+    };
+    let setup = code(
+        r#"
+        function caller() {
+            "use strict"; let local=99;
+            return script("var v=12; let lex=30; typeof local==='undefined' && this===globalThis ? v+lex : 0");
+        }
+        caller();
+    "#,
+    );
+    let check = code(
+        r#"
+        let failures=0;
+        try { script("new.target") } catch(e) { if (e instanceof SyntaxError) failures++ }
+        try { script("var leak; let lex=2;") } catch(e) { if (e instanceof SyntaxError) failures++ }
+        try { script("throw globalThis") } catch(e) { if (e===globalThis) failures++ }
+        try { script(0) } catch(e) { if (e instanceof TypeError) failures++ }
+        failures === 4 && !('leak' in globalThis) && !delete v &&
+            !Object.getOwnPropertyDescriptor(globalThis, "v").configurable && v+lex === 42;
+    "#,
+    );
+    let pending =
+        code(r#"let result; Promise.resolve("lex + v + 1").then(script).then(n=>{result=n});"#);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::HostOperations, Limit::Finite(1));
+        let host = Services::default();
+        host.allow_scripts.set(true);
+        let realm = Realm::new(&host, &policy);
+        let id = run(realm.install(None, "script", SCRIPT)).unwrap();
+        assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Number(42.0));
+        assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+        let value = run(realm.execute(&code("'lex + v - 1'"))).unwrap();
+        assert_eq!(
+            run(realm.call(id, Value::Undefined, &[value])).unwrap(),
+            Value::Number(41.0)
+        );
+        run(realm.execute(&pending)).unwrap();
+        assert!(run(realm.run_next_job()).unwrap());
+        assert!(run(realm.run_next_job()).unwrap());
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(
+            run(realm.execute(&code("result"))).unwrap(),
+            Value::Number(43.0)
+        );
+    }
+}
+
+/// Callback installation grants no compilation authority. A suspended
+/// response cannot restore a revoked grant or replenish an exhausted quota.
+#[test]
+fn requested_script_requires_current_authority() {
+    let code = run(compile(
+        &Local,
+        "try { script('42') } catch(e) { 1 }",
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let denied = Realm::new(&host, &policy);
+        run(denied.install(None, "script", SCRIPT)).unwrap();
+        assert!(matches!(
+            run(denied.execute(&code)),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::StringCompilation
+            )))
+        ));
+
+        host.allow_scripts.set(true);
+        let realm = Realm::new(&host, &policy);
+        run(realm.install(None, "script", SCRIPT)).unwrap();
+        host.waiting.set(true);
+        {
+            let mut future = pin!(realm.execute(&code));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                run(realm.execute(&code)),
+                Err(ExecutionError::Busy)
+            ));
+            host.allow_scripts.set(false);
+            host.waiting.set(false);
+            assert!(matches!(
+                future.as_mut().poll(&mut cx),
+                Poll::Ready(Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::StringCompilation
+                ))))
+            ));
+        }
+
+        host.allow_scripts.set(true);
+        let invalid = Realm::new(&host, &policy);
+        let id = run(invalid.install(None, "script", SCRIPT)).unwrap();
+        invalid
+            .bind_function(id, Some(ExtensionId::new(8)))
+            .unwrap();
+        assert!(matches!(
+            run(invalid.execute(&code)),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+
+        policy.set(Resource::ParseWork, Limit::Finite(0));
+        let bounded = Realm::new(&host, &policy);
+        run(bounded.install(None, "script", SCRIPT)).unwrap();
+        assert!(matches!(
+            run(bounded.execute(&code)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::ParseWork)))
+        ));
+    }
+}
+
+/// Nested host-requested scripts use a single dispatch loop, release
+/// each host permit and consume the running guest's frame allowance.
+#[test]
+fn nested_scripts_use_guest_frames() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = "let n=128; let body='n===0 ? 42 : (--n, script(body))'; script(body)";
+            let mut policy = Policy::permissive();
+            policy.set(Resource::HostOperations, Limit::Finite(1));
+            let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            let host = Services::default();
+            host.allow_scripts.set(true);
+            let realm = Realm::new(&host, &policy);
+            run(realm.install(None, "script", SCRIPT)).unwrap();
+            assert_eq!(run(realm.execute(&code)).unwrap(), Value::Number(42.0));
+            assert_eq!(host.requests.get(), 129);
+            policy.set(Resource::Frames, Limit::Finite(128));
+            let bounded = Realm::new(&host, &policy);
+            run(bounded.install(None, "script", SCRIPT)).unwrap();
+            assert!(matches!(
+                run(bounded.execute(&code)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
