@@ -620,6 +620,109 @@ fn try_with_two_exits() {
     assert_eq!(finalizers, [Register(2)]);
 }
 
+/// Key coercion precedes the value, and a final elision extends the
+/// length of the array without defining a property for the absent index.
+#[test]
+fn literal_property_order() {
+    let source = "[,{[x]: y, __proto__: null, ...z},,]";
+    let mut nodes = Vec::new();
+    let mut add =
+        |kind, token: &str, children: &[usize]| append(&mut nodes, source, kind, token, children);
+    let before = add(Kind::Hole, "", &[]);
+    let x = add(Kind::Identifier, "x", &[]);
+    let key = add(Kind::ComputedName, "", &[x]);
+    let y = add(Kind::Identifier, "y", &[]);
+    let data = add(Kind::Property, "", &[key, y]);
+    let key = add(Kind::PropertyName, "__proto__", &[]);
+    let null = add(Kind::Null, "null", &[]);
+    let proto = add(Kind::PrototypeSetter, "", &[key, null]);
+    let z = add(Kind::Identifier, "z", &[]);
+    let spread = add(Kind::Spread, "", &[z]);
+    let object = add(Kind::Object, "", &[data, proto, spread]);
+    let after = add(Kind::Hole, "", &[]);
+    let array = add(Kind::Array, "", &[before, object, after]);
+    let stmt = add(Kind::ExpressionStatement, "", &[array]);
+    add(Kind::Script, "", &[stmt]);
+    let Poll::Ready(Ok(program)) = poll(lower(
+        &Storage::default(),
+        &mut Budget::new(&Policy::default()),
+        source,
+        CompileOptions::default(),
+        &nodes,
+    )) else {
+        panic!("lowering failed")
+    };
+    let code = |at| program.instruction(Target(at)).unwrap();
+    let loaded = |at| {
+        let Instruction::LoadConstant { constant, .. } = code(at) else {
+            panic!("expected constant")
+        };
+        program.constant(constant).unwrap()
+    };
+    assert_eq!(loaded(1), Constant::Number(1.0));
+    assert!(matches!(
+        code(3),
+        Instruction::LoadName {
+            dst: Register(3),
+            ..
+        }
+    ));
+    assert!(matches!(
+        code(4),
+        Instruction::ToPropertyKey {
+            dst: Register(3),
+            src: Register(3)
+        }
+    ));
+    assert!(matches!(
+        code(5),
+        Instruction::LoadName {
+            dst: Register(4),
+            ..
+        }
+    ));
+    assert!(matches!(
+        code(6),
+        Instruction::DefineProperty {
+            object: Register(2),
+            key: Register(3),
+            value: Register(4)
+        }
+    ));
+    assert!(matches!(
+        code(8),
+        Instruction::SetPrototype {
+            object: Register(2),
+            ..
+        }
+    ));
+    assert!(matches!(
+        code(10),
+        Instruction::CopyDataProperties {
+            dst: Register(2),
+            count: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        code(11),
+        Instruction::DefineProperty {
+            object: Register(0),
+            key: Register(1),
+            value: Register(2)
+        }
+    ));
+    let Constant::String(text) = loaded(12) else {
+        panic!("expected key")
+    };
+    assert!(program.text(text).unwrap().eq("length".encode_utf16()));
+    assert_eq!(loaded(13), Constant::Number(3.0));
+    assert!(matches!(
+        code(14),
+        Instruction::SetProperty { strict: true, .. }
+    ));
+}
+
 /// A logical property assignment must retain the converted key and skip
 /// both the right-hand side and store when short-circuiting.
 #[test]

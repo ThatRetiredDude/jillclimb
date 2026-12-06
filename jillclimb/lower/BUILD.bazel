@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/lower_core",
         "//jillclimb/lower_expr",
         "//jillclimb/lower_function",
+        "//jillclimb/lower_literal",
         "//jillclimb/lower_member",
         "//jillclimb/lower_ref",
         "//jillclimb/lower_stmt",

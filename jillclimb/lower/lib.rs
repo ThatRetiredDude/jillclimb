@@ -65,6 +65,7 @@ steps! {
     Core(Task),
     Expression(lower_expr::Step),
     Function(lower_function::Step),
+    Literal(lower_literal::Step),
     Reference(lower_ref::Step),
     Statement(lower_stmt::Step),
     Try(lower_try::Step),
@@ -138,6 +139,7 @@ where
             Step::Try(step) => lower_try::resume(&mut pass, dst, step)?,
             Step::Expression(step) => lower_expr::resume(&mut pass, dst, step)?,
             Step::Function(step) => lower_function::resume(&mut pass, dst, step)?,
+            Step::Literal(step) => lower_literal::resume(&mut pass, dst, step)?,
             Step::Reference(step) => lower_ref::resume(&mut pass, dst, step)?,
             Step::Core(task) => match task {
                 Task::Finish => {
@@ -228,6 +230,9 @@ where
     }
     if node.kind == Kind::Binding {
         return lower_binding::initialize(pass, dst, node);
+    }
+    if matches!(node.kind, Kind::Array | Kind::Object) {
+        return lower_literal::start(pass, dst, node);
     }
     if matches!(node.kind, Kind::Empty | Kind::Debugger) {
         return Ok(());
