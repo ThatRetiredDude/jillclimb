@@ -1,4 +1,4 @@
-//! Resumable ECMA-262 `GetPrototypeFromConstructor` in an isolated realm.
+//! Resumable ECMA-262 `GetPrototypeFromConstructor`.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -8,7 +8,7 @@ use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind, ProxyKind};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
-use value::{ObjectId, Value};
+use value::{ObjectId, RealmId, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
@@ -67,23 +67,22 @@ where
     if let Value::Object(id) = value {
         return Ok(Some(id));
     }
-    if valid_realm(host, budget, heap, target, RealmCheck::Always)? {
-        Ok(Some(heap.intrinsic(default)?))
-    } else {
-        Ok(None)
-    }
+    let Some(realm) = function_realm(host, budget, heap, target, RealmCheck::Always)? else {
+        return Ok(None);
+    };
+    Ok(Some(heap.intrinsic_in(realm, default)?))
 }
 
-/// In an isolated heap only a revoked proxy can make `GetFunctionRealm`
-/// fail. A bound function inherits constructability from its target, and
-/// a proxy retains this distinction even after revocation.
-pub fn valid_realm<H>(
+/// Walk bound and proxy targets without recursion. `None` signals a
+/// revoked proxy. Array species selection can skip non-constructible
+/// proxies, which can never be a foreign intrinsic Array constructor.
+pub fn function_realm<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
     mut target: ObjectId,
     mut check: RealmCheck,
-) -> Result<bool, Fault<H::Error>>
+) -> Result<Option<RealmId>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -94,15 +93,15 @@ where
             target
         } else if let ObjectKind::Proxy { kind, slots } = kind {
             if check == RealmCheck::IfConstructor && kind != ProxyKind::Constructor {
-                return Ok(true);
+                return Ok(Some(heap.realm()));
             }
             check = RealmCheck::Always;
             let Some(slots) = slots else {
-                return Ok(false);
+                return Ok(None);
             };
             slots.target
         } else {
-            return Ok(true);
+            return Ok(Some(heap.realm_of(target)?));
         };
         // Neither binding nor proxy creation can refer to a later object.
         if next.index() >= target.index() {

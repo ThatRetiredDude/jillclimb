@@ -208,11 +208,21 @@ where
     H: HeapHost,
 {
     let species = if let Value::Object(id) = constructor {
-        if !constructor_prototype::valid_realm(host, budget, heap, id, RealmCheck::IfConstructor)? {
+        let Some(realm) = constructor_prototype::function_realm(
+            host,
+            budget,
+            heap,
+            id,
+            RealmCheck::IfConstructor,
+        )?
+        else {
             return Ok(TYPE_ERROR);
+        };
+        if realm != heap.realm() && id == heap.intrinsic_in(realm, Intrinsic::Array)? {
+            return Ok(CallStep::Complete(
+                pin!(array_create(host, budget, heap, length.get(), None)).await?,
+            ));
         }
-        // TODO(anp) add the foreign intrinsic Array check when objects
-        // can be shared between realms.
         let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species)?);
         let step = proxy_trap::read_key(host, budget, heap, id, key, constructor)?;
         if let CallStep::Complete(BuiltinStep::Return(value)) = step {
@@ -251,10 +261,7 @@ where
         if !kind.is_callable() || matches!(kind, ObjectKind::Builtin(f) if !f.is_constructor()) {
             return Ok(TYPE_ERROR);
         }
-        if !matches!(
-            kind,
-            ObjectKind::Builtin(Builtin::Array(ArrayMethod::Constructor))
-        ) {
+        if callee != heap.intrinsic(Intrinsic::Array)? {
             // The VM checks [[Construct]] on guest functions and supplies the
             // final object, including for constructors that return a primitive.
             return Ok(CallStep::Forward {
