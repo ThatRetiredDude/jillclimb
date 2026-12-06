@@ -11,6 +11,7 @@ use policy::{Budget, Fault, Resource};
 use value::Value;
 
 pub use json_builtin::{JsonHost, JsonRecord};
+pub use regexp_builtin::{MatchFrame, MatchHost};
 
 // Mutually exclusive operations use the storage of the active future.
 // A nested poll returns only unit, avoiding a separate CallStep temporary
@@ -29,9 +30,9 @@ macro_rules! invoke {
 }
 
 /// Storage services used by built-ins, always supplied by the executing realm.
-pub trait BuiltinHost: JsonHost {}
+pub trait BuiltinHost: JsonHost + MatchHost {}
 
-impl<H> BuiltinHost for H where H: JsonHost {}
+impl<H> BuiltinHost for H where H: JsonHost + MatchHost {}
 
 /// An instruction for the VM to retain in the initiating native frame.
 #[derive(Clone, Copy, Debug)]
@@ -259,7 +260,7 @@ where
         return pin!(intl_builtin::call(host, budget, heap, method, call)).await;
     }
     if let Builtin::RegExp(method) = builtin {
-        return pin!(regexp_builtin::call(host, budget, heap, method, call)).await;
+        return pin!(regexp_builtin::dispatch(host, budget, heap, method, call)).await;
     }
     if let Builtin::Json(method) = builtin {
         return pin!(json_builtin::call(host, budget, heap, method, call)).await;

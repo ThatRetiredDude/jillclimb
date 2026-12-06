@@ -57,6 +57,10 @@ impl PatternHost for Trigger {
     storage!(PatternBuffer, PatternSlot, regexp_pattern);
 }
 
+impl jillclimb::MatchHost for Trigger {
+    storage!(MatchBuffer, jillclimb::MatchFrame, regexp_match);
+}
+
 impl LowerHost for Trigger {
     storage!(LowerFrames, LowerFrame, lower_frames);
 }

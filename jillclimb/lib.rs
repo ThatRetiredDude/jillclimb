@@ -10,7 +10,7 @@ use parser::ParseError;
 
 pub use bigint_store::BigIntHost;
 pub use bootstrap::Pristine;
-pub use builtin::{JsonHost, JsonRecord};
+pub use builtin::{JsonHost, JsonRecord, MatchFrame, MatchHost};
 pub use bytecode;
 pub use bytecode::{CodeHost, CompileOptions, Goal, Program, VerificationSlot};
 pub use cache::{CacheError, CacheHeader, CacheReader, CacheRecord, export_cache, import_cache};

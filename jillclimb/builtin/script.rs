@@ -51,3 +51,20 @@ fn nested_throw() {
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
+
+/// Fresh regular expression instances preserve captures, update the
+/// global match position and reset it after an unsuccessful match.
+#[test]
+fn regexp_state() {
+    let policy = Policy::default();
+    let source = r#"
+        const re = new RegExp("(ab)", "g");
+        const hit = re.exec("xabab");
+        hit[0] === "ab" && hit[1] === "ab" && hit.index === 1 &&
+          re.lastIndex === 3 && re.test("xabab") && re.lastIndex === 5 &&
+          !re.test("xabab") && re.lastIndex === 0
+    "#;
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}

@@ -17,6 +17,10 @@ macro_rules! implement_storage {
             $crate::implement_storage!(PatternBuffer, regexp_pattern, jillclimb::PatternSlot);
         }
 
+        impl jillclimb::MatchHost for $host {
+            $crate::implement_storage!(MatchBuffer, regexp_match, jillclimb::MatchFrame);
+        }
+
         impl jillclimb::ParseHost for $host {
             $crate::implement_storage!(ParseNodes, parse_nodes, jillclimb::Node);
             $crate::implement_storage!(ParseFrames, parse_frames, jillclimb::ParseFrame);
