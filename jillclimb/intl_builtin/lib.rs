@@ -54,18 +54,10 @@ where
         let mut granularity = None;
         let options = call.arg(1);
         if let Value::Object(options) = options {
-            let matcher =
-                locale_list::get(self.host, self.budget, self.heap, options, "localeMatcher")
-                    .await?;
-            if !matches!(matcher, Value::Undefined) {
-                let Some(name) = to_string(self.host, self.budget, self.heap, matcher).await?
-                else {
-                    return Ok(TYPE_ERROR);
-                };
-                let units = self.heap.string(name)?;
-                if !is_name(units, "lookup") && !is_name(units, "best fit") {
-                    return Ok(RANGE_ERROR);
-                }
+            if let Err(error) =
+                locale_list::matcher(self.host, self.budget, self.heap, options).await?
+            {
+                return Ok(BuiltinStep::Error(error));
             }
             let option =
                 locale_list::get(self.host, self.budget, self.heap, options, "granularity").await?;

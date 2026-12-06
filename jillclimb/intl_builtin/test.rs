@@ -403,3 +403,27 @@ fn limited_result() {
         }
     }
 }
+
+/// Thousands of absent locale indices reuse the same temporary slot.
+#[test]
+fn sparse_locales() {
+    let mut js = Fixture::new(&Policy::default());
+    let en = js.text("en");
+    let list = js.object(&[("length", Value::Number(4096.0)), ("4000", en)]);
+    let first = ready(locale_list::first(
+        &js.host,
+        &mut js.budget,
+        &mut js.heap,
+        list,
+    ))
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(Value::String(first), en);
+    assert!(
+        js.heap
+            .find(&js.host, &mut js.budget, &b"3999".map(u16::from))
+            .unwrap()
+            .is_none()
+    );
+}
