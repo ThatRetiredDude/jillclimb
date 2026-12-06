@@ -338,6 +338,9 @@ instructions! {
     37 => ForInStart { dst: Register, object: Register },
     38 => ForInNext { dst: Register, enumerator: Register },
     39 => DefineMethod { object: Register, key: Register, function: FunctionId; kind: MethodKind },
+    40 => Arguments { dst: Register; mapped: bool },
+    // Source followed by count excluded property keys. The result is a preallocated object.
+    41 => CopyDataProperties { dst: Register, src: Register, count: u32 },
 }
 
 trait Selector: Sized {
@@ -865,6 +868,8 @@ impl Image {
             region: 0..0,
             strict: options.strict || options.goal == Goal::Module,
             prologue: Prologue::Entry,
+            arguments: None,
+            var_prefix: 0,
             headers: functions,
         };
         let mut registers = self.layout.registers;
@@ -883,6 +888,14 @@ impl Image {
             budget.charge(host, Resource::VerifyWork, work)?;
             self.work = self.work.checked_add(work).ok_or(Fault::Overflow)?;
             verifier.region(host, budget, function.entry.0, registers)?;
+            verifier.arguments = if matches!(
+                function.kind,
+                FunctionKind::Arrow | FunctionKind::AsyncArrow
+            ) {
+                None
+            } else {
+                Some(function.length)
+            };
             verifier.strict = function.strict;
             registers = function.registers;
         }
@@ -954,6 +967,8 @@ struct Verifier<'a> {
     region: Range<u32>,
     strict: bool,
     prologue: Prologue,
+    arguments: Option<u32>,
+    var_prefix: u32,
     headers: &'a [[u8; FUNCTION_BYTES]],
 }
 
@@ -976,6 +991,7 @@ impl Verifier<'_> {
         }
         self.region = start..end;
         self.layout.registers = registers;
+        self.var_prefix = 0;
         self.prologue = Prologue::Entry;
         for index in start..end {
             budget.check(host)?;
@@ -1001,6 +1017,16 @@ impl Verifier<'_> {
             return false;
         }
         if let Instruction::Declare { kind, .. } = instruction {
+            // Mapped arguments address a prefix of Var declarations in reverse
+            // formal order. Check the prefix once, independent of claimed arity.
+            if kind == Declaration::Var
+                && index.checked_sub(self.region.start) == Some(self.var_prefix)
+            {
+                let Some(next) = self.var_prefix.checked_add(1) else {
+                    return false;
+                };
+                self.var_prefix = next;
+            }
             if self.prologue == Prologue::Done
                 || (matches!(kind, Declaration::BodyVarCopy | Declaration::BodyVarShared)
                     && (self.region.start == 0 || self.prologue != Prologue::Scope))
@@ -1060,6 +1086,19 @@ impl Verifier<'_> {
                 flags,
             } => register(dst) && self.name(pattern) && self.name(flags),
             Instruction::SetPrototype { object, value } => register(object) && register(value),
+            Instruction::Arguments { dst, mapped } => {
+                let Some(length) = self.arguments.take() else {
+                    return false;
+                };
+                register(dst) && (!mapped || (!self.strict && self.var_prefix >= length))
+            }
+            Instruction::CopyDataProperties { dst, src, count } => {
+                register(dst)
+                    && src
+                        .0
+                        .checked_add(count)
+                        .is_some_and(|last| register(Register(last)))
+            }
             Instruction::Argument { dst, .. }
             | Instruction::Rest { dst, .. }
             | Instruction::NewTarget { dst } => self.region.start != 0 && register(dst),

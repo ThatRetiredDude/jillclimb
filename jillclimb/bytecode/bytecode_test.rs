@@ -639,3 +639,71 @@ fn method_kinds() {
         }
     }
 }
+
+/// Mapped arguments use only a checked prefix of formal declarations in
+/// a non-strict ordinary function. Claimed arity never drives verification.
+#[test]
+fn arguments_prologue() {
+    let dst = Register(0);
+    let ret = Instruction::Return { src: dst };
+    let normal = FunctionKind::Normal;
+    let options = CompileOptions::default();
+    let layout = Layout {
+        registers: 1,
+        constants: 1,
+        instructions: 4,
+    };
+    let sections = Sections {
+        functions: 1,
+        text_units: 1,
+        ..Sections::default()
+    };
+    for (kind, strict, mapped, length, valid) in [
+        (normal, false, true, 1, true),
+        (normal, true, true, 1, false),
+        (normal, true, false, 1, true),
+        (normal, false, true, u32::MAX, false),
+        (FunctionKind::Arrow, false, false, 0, false),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let (mut code, mut guard) = ready(Builder::with_sections(
+            &Storage,
+            &mut budget,
+            "",
+            options,
+            layout,
+            sections,
+        ))
+        .unwrap();
+        code.unit(97).unwrap();
+        let name = code
+            .constant(Constant::String(Text { start: 0, len: 1 }))
+            .unwrap();
+        code.function(Function {
+            entry: Target(1),
+            registers: 1,
+            kind,
+            strict,
+            length,
+            name: None,
+            source_start: 0,
+            source_end: 0,
+        })
+        .unwrap();
+        code.emit(ret).unwrap();
+        code.emit(Instruction::Declare {
+            name,
+            kind: Declaration::Var,
+        })
+        .unwrap();
+        let arguments = Instruction::Arguments { dst, mapped };
+        code.emit(arguments).unwrap();
+        code.emit(ret).unwrap();
+        let result = code.finish(&Storage, &mut guard);
+        if valid {
+            assert_eq!(result.unwrap().instruction(Target(2)), Some(arguments));
+        } else {
+            assert!(matches!(result, Err(Fault::InvalidState)));
+        }
+    }
+}
