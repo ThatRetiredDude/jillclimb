@@ -22,3 +22,13 @@ host_test(
         "//jillclimb",
     ],
 )
+
+host_test(
+    name = "retained_test",
+    size = "small",
+    src = "retained.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
