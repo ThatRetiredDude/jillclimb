@@ -174,3 +174,70 @@ fn rebind_web_callable() {
         assert_eq!(host.digits.get(), 44.0);
     }
 }
+
+/// Weak identities, a live iterator and registry cleanup retain the same
+/// guest callable across restore. None can carry the service grant.
+#[test]
+fn collection_capabilities() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let script =
+            |text: &str| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+        let setup = script(
+            "
+            let ref = new WeakRef(record), bucket = new WeakMap();
+            let registry = new FinalizationRegistry(record), weak = new WeakSet();
+            let m = new Map(), set = new Set();
+            let key = Symbol('key');
+            bucket.set(record, record); weak.add(key); weak.add(record);
+            registry.register(key, record, key);
+            registry.register(record, 5, key);
+            registry.register(record, 7, key);
+            m.set(record, 1); set.add(record); let it = m.keys();
+            it.next(); m.clear(); m.set(record, 2);
+            Promise.resolve(4).then(n=>bucket.get(ref.deref())(n));",
+        );
+        let check = script(
+            "
+            ref.deref() === record && it.next().value === record
+            && typeof ref.deref() === 'undefined' && set.has(record)
+            && weak.has(record) && weak.has(key) && m.get(record) === 2
+            && registry.unregister(key) && !registry.unregister(key)",
+        );
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let host = Recorder {
+                service: ExtensionId::new(76),
+                digits: Cell::new(0.0),
+            };
+            let realm = Realm::new(&host, &policy);
+            let id = run(realm.install(
+                None,
+                "record",
+                HostBinding::HtmlDda {
+                    service: host.service,
+                },
+            ))
+            .unwrap();
+            run(realm.execute(&setup)).unwrap();
+            let mut saved = Output::new(encoding);
+            let cp = realm.snapshot(&mut saved).unwrap();
+            let restore = || run(Realm::restore(&host, &policy, &cp, &mut saved.input())).unwrap();
+            let unbound = restore();
+            assert_eq!(run(unbound.execute(&check)).unwrap(), Value::Boolean(true));
+            assert!(matches!(
+                run(unbound.run_next_job()),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::Extension
+                )))
+            ));
+            assert_eq!(host.digits.get(), 0.0);
+            let resumed = restore();
+            resumed.bind_function(id, Some(host.service)).unwrap();
+            for inst in [&realm, &resumed] {
+                assert_eq!(run(inst.execute(&check)).unwrap(), Value::Boolean(true));
+                assert!(run(inst.run_next_job()).unwrap());
+                assert!(!run(inst.run_next_job()).unwrap());
+            }
+            assert_eq!(host.digits.get(), 44.0);
+        }
+    }
+}
