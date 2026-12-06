@@ -228,9 +228,14 @@ where
     let mut digits = [0; 20];
     let units = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
     let stored = heap.find(host, budget, units)?;
+    let mut slots = descriptor_value::SLOTS;
+    let mut capacity = descriptor_value::UNITS;
     if stored.is_none() {
-        pin!(heap.reserve(host, budget, 1, units.len())).await?;
+        slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+        capacity = capacity.checked_add(units.len()).ok_or(Fault::Overflow)?;
     }
+    // The descriptor request inside the batch cannot grow either buffer.
+    pin!(heap.reserve(host, budget, slots, capacity)).await?;
     let mut batch = heap.batch();
     let name = if let Some(id) = stored {
         id

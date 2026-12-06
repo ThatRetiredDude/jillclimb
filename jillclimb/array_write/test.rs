@@ -590,3 +590,55 @@ fn inherited_namespace_set() {
         );
     }
 }
+
+/// A descriptor request can grow both host buffers from exact extents.
+/// Neither an existing name nor a newly staged name blocks that growth.
+#[test]
+fn definition_grows_before_staging() {
+    use array_write::{Action, begin};
+    use call::CallStep;
+    use heap::{ProxyKind, ProxySlots};
+    use intrinsic::{Intrinsic, ReflectMethod, WellKnownSymbol};
+
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for stored in [false, true] {
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            ready(heap.reserve(&Local, &mut budget, roots + 4, 6)).unwrap();
+            heap.initialize_roots(&Local, &mut budget).unwrap();
+            let kind = ObjectKind::Builtin(Builtin::Reflect(ReflectMethod::DefineProperty));
+            let method = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+            heap.install_intrinsic(Intrinsic::ReflectDefineProperty, method)
+                .unwrap();
+            let target = heap
+                .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+                .unwrap();
+            let kind = ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: Some(ProxySlots {
+                    target,
+                    handler: target,
+                }),
+            };
+            let object = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+            if stored {
+                heap.intern_str(&Local, &mut budget, "999999").unwrap();
+            }
+            let memory = budget.used(Resource::MemoryBytes);
+            let result = ready(begin(
+                &Local,
+                &mut budget,
+                &mut heap,
+                object,
+                999_999,
+                Action::Define(Value::Null),
+            ));
+            assert!(
+                matches!(result,Ok(Some(CallStep::Call{callee,..})) if callee==method),
+                "{result:?}"
+            );
+            assert!(budget.used(Resource::MemoryBytes) > memory);
+        }
+    }
+}
