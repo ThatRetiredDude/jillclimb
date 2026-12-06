@@ -65,6 +65,8 @@ fn option_errors() {
     let realm = Realm::new(&Local, &policy);
     for (source, kind) in [
         ("'text'.normalize('nfc')", ErrorKind::Range),
+        ("Intl.supportedValuesOf('Unit')", ErrorKind::Range),
+        ("Intl.supportedValuesOf(Symbol.iterator)", ErrorKind::Type),
         ("Intl.Segmenter('en')", ErrorKind::Type),
         (
             "new Intl.Segmenter(['en','bad_tag'], null)",
@@ -81,4 +83,21 @@ fn option_errors() {
         };
         assert_eq!(realm.error_kind(exception).unwrap(), Some(kind));
     }
+}
+
+/// Each inventory call returns a fresh ordinary array in code unit
+/// order, independent of guest mutations to earlier results.
+#[test]
+fn supported_units() {
+    let source = r"
+        const units = Intl.supportedValuesOf('unit');
+        const other = Intl.supportedValuesOf('unit');
+        units[1] = 'replaced';
+        units !== other && units.length === 45 &&
+            units[0] === 'acre' && units[44] === 'year' && other[1] === 'bit';
+    ";
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }

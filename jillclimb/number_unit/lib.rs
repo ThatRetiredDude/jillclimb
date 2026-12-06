@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::iter::Copied;
+use core::slice::Iter;
 use core::str;
 
 /// Capacity for the longest compound unit identifier in ECMA-402 Table 2.
@@ -130,7 +132,7 @@ impl Currency {
     }
 }
 
-pub fn available_units() -> impl ExactSizeIterator<Item = &'static str> + Clone {
+pub fn available_units() -> Copied<Iter<'static, &'static str>> {
     UNITS.iter().copied()
 }
 

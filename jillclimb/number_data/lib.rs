@@ -2,6 +2,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::iter::Copied;
+use core::slice::Iter;
+
 const TABLES: Tables = include!("tables.in");
 
 /// Upper bound in UTF-8 bytes for two unit labels joined by " per ".
@@ -58,6 +61,6 @@ struct Tables {
 
 /// Currencies with an open-ended tender record in the pinned data.
 /// This list is independent of the wall clock.
-pub fn available_currencies() -> impl ExactSizeIterator<Item = &'static str> + Clone {
+pub fn available_currencies() -> Copied<Iter<'static, &'static str>> {
     TABLES.active.iter().copied()
 }

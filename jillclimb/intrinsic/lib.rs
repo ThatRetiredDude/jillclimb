@@ -756,6 +756,7 @@ builtins! {
         Intl {
             1500 Segmenter(0, "Segmenter", Segmenter, SegmenterPrototype);
             1507 GetCanonicalLocales(1, "getCanonicalLocales");
+            1508 SupportedValuesOf(1, "supportedValuesOf");
         }
         Segmenter {
             1501 SupportedLocalesOf(1, "supportedLocalesOf");

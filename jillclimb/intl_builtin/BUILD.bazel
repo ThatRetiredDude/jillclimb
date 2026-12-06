@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/array_like",
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/heap",
@@ -14,6 +15,8 @@ interpreter_library(
         "//jillclimb/length",
         "//jillclimb/locale_list",
         "//jillclimb/normalize",
+        "//jillclimb/number_data",
+        "//jillclimb/number_unit",
         "//jillclimb/policy",
         "//jillclimb/segment",
         "//jillclimb/to_object",

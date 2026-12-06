@@ -677,3 +677,31 @@ fn failed_locale_publication() {
     assert!(matches!(js.heap.kind(id(object)), Err(Fault::InvalidState)));
     assert!(matches!(js.heap.string(tag), Err(Fault::InvalidState)));
 }
+
+/// The currency list follows the pinned tender inventory. Refused
+/// backing storage must roll back before the same request can succeed.
+#[test]
+fn supported_values() {
+    let method = IntlMethod::SupportedValuesOf;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut js = Fixture::new(&policy);
+        let currency = js.text("currency");
+        let memory = js.budget.used(Resource::MemoryBytes);
+        js.host.refuse.set(true);
+        assert!(matches!(
+            js.method(method, Value::Null, &[currency]),
+            Err(Fault::Host(_))
+        ));
+        assert_eq!(js.budget.used(Resource::MemoryBytes), memory);
+        js.host.refuse.set(false);
+        let codes = js.invoke(method, Value::Null, &[currency]);
+        assert_eq!(js.get(codes, "length"), Value::Number(153.0));
+        assert_eq!(js.get(codes, "0"), js.text("AED"));
+        assert_eq!(js.get(codes, "152"), js.text("ZWG"));
+        let key = js.text("calendar");
+        let calendars = js.invoke(method, Value::Null, &[key]);
+        assert_eq!(js.get(calendars, "0"), js.text("gregory"));
+        assert_eq!(js.get(calendars, "1"), js.text("iso8601"));
+        assert_eq!(js.method(method, Value::Null, &[]).unwrap(), RANGE_ERROR);
+    }
+}

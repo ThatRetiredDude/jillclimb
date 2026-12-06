@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use array_like::{array_from_list, create_index, list_capacity};
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::{Text, to_number};
 use heap::{Heap, HeapHost, ObjectKind};
@@ -85,6 +86,9 @@ where
     }
 
     fn prepare(&mut self, method: IntlMethod, call: Call<'_>) -> Result<Action, Fault<H::Error>> {
+        if method == IntlMethod::SupportedValuesOf {
+            return self.values(call.arg(0));
+        }
         let Value::Object(id) = call.receiver else {
             return Ok(Action::Complete(TYPE_ERROR));
         };
@@ -167,11 +171,49 @@ where
             }
             IntlMethod::Segmenter
             | IntlMethod::SupportedLocalesOf
+            | IntlMethod::SupportedValuesOf
             | IntlMethod::GetCanonicalLocales => {
                 return Err(Fault::InvalidState);
             }
         };
         Ok(Action::Allocate(result))
+    }
+
+    fn values(&mut self, key: Value) -> Result<Action, Fault<H::Error>> {
+        self.budget.charge(self.host, Resource::Fuel, 1)?;
+        let Some(text) = Text::new(key)? else {
+            return Ok(Action::Complete(TYPE_ERROR));
+        };
+        let name = text.units(self.heap.strings()?)?;
+        let values = if name == b"unit".map(u16::from) {
+            Inventory::Unit
+        } else if name == b"currency".map(u16::from) {
+            Inventory::Currency
+        } else if name == b"calendar".map(u16::from) {
+            Inventory::Fixed(&["gregory", "iso8601"])
+        } else if name == b"numberingSystem".map(u16::from) {
+            // TODO(anp) advertise additional systems as the formatters support them.
+            Inventory::Fixed(&["latn"])
+        } else if name == b"timeZone".map(u16::from) {
+            // TODO(anp) integrate the primary identifiers from pinned IANA data.
+            Inventory::Fixed(&["UTC"])
+        } else if name == b"collation".map(u16::from) {
+            // TODO(anp) use the available collations from Intl.Collator.
+            return Err(Fault::Unsupported);
+        } else {
+            return Ok(Action::Complete(RANGE_ERROR));
+        };
+        let names = values.names();
+        let (slots, units) = list_capacity(names.len()).ok_or(Fault::Overflow)?;
+        let mut size = Size {
+            slots: slots.checked_add(names.len()).ok_or(Fault::Overflow)?,
+            units,
+        };
+        for text in names {
+            self.budget.charge(self.host, Resource::Fuel, 1)?;
+            size.units = size.units.checked_add(text.len()).ok_or(Fault::Overflow)?;
+        }
+        Ok(Action::Allocate(ResultObject::Values { values, size }))
     }
 
     fn find(
@@ -213,6 +255,10 @@ enum Action {
 }
 
 enum ResultObject {
+    Values {
+        values: Inventory,
+        size: Size,
+    },
     Segmenter {
         prototype: ObjectId,
         granularity: Option<Text>,
@@ -237,6 +283,7 @@ impl ResultObject {
     fn size<E>(&self) -> Result<Size, Fault<E>> {
         let mut size = Size::default();
         match self {
+            Self::Values { size, .. } => return Ok(*size),
             Self::Segmenter { granularity, .. } => {
                 size.slots = 2;
                 size.units = LOCALE.len();
@@ -285,6 +332,15 @@ impl ResultObject {
     {
         let mut batch = heap.batch();
         let value = match self {
+            Self::Values { values, .. } => {
+                let array = array_from_list(host, budget, &mut batch, &[])?;
+                for (index, name) in values.names().enumerate() {
+                    let index = u32::try_from(index).map_err(|_| Fault::Overflow)?;
+                    let text = batch.intern_str(host, budget, name)?;
+                    create_index(host, budget, &mut batch, array, index, Value::String(text))?;
+                }
+                Value::Object(array)
+            }
             Self::Segmenter {
                 prototype,
                 granularity,
@@ -357,9 +413,28 @@ impl ResultObject {
                 },
             )?;
         } else {
+            budget.check(host)?;
             batch.commit();
         }
         Ok(BuiltinStep::Return(value))
+    }
+}
+
+/// Lexicographic, duplicate-free values from the same data as the formatters.
+#[derive(Clone, Copy)]
+enum Inventory {
+    Unit,
+    Currency,
+    Fixed(&'static [&'static str]),
+}
+
+impl Inventory {
+    fn names(self) -> impl ExactSizeIterator<Item = &'static str> {
+        match self {
+            Self::Unit => number_unit::available_units(),
+            Self::Currency => number_data::available_currencies(),
+            Self::Fixed(names) => names.iter().copied(),
+        }
     }
 }
 
