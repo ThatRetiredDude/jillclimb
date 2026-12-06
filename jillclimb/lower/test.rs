@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::cell::Cell;
 use std::collections::TryReserveError;
 use std::future::pending;
 use std::pin::pin;
@@ -15,14 +16,15 @@ use syntax::{Id, Kind, Node, Span};
 
 #[derive(Default)]
 struct Storage {
-    pause_code: bool,
+    pause: Option<Request>,
+    cancelled: Cell<bool>,
 }
 
 impl Host for Storage {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        false
+        self.cancelled.get()
     }
 }
 
@@ -30,7 +32,7 @@ impl CodeHost for Storage {
     type BytecodeBuffer = Vec<u8>;
 
     async fn bytecode_buffer(&self, bytes: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
-        if self.pause_code {
+        if self.pause == Some(Request::Code) {
             pending::<()>().await;
         }
         let mut code = Vec::new();
@@ -44,11 +46,20 @@ impl LowerHost for Storage {
     type LowerFrames = Vec<LowerFrame>;
 
     async fn lower_frames(&self, slots: usize) -> Result<Self::LowerFrames, Self::Error> {
+        if self.pause == Some(Request::Frames) {
+            pending::<()>().await;
+        }
         let mut frames = Vec::new();
         frames.try_reserve_exact(slots)?;
         frames.resize(slots, LowerFrame::default());
         Ok(frames)
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Request {
+    Frames,
+    Code,
 }
 
 fn poll<F>(future: F) -> Poll<F::Output>
@@ -109,27 +120,40 @@ fn deep_unary() {
     assert_eq!(budget.used(Resource::MemoryBytes), program.byte_len());
 }
 
-/// Dropping the future at the second storage request frees both reservations.
+/// Both storage requests observe cancellation while the host is still pending.
+/// Dropping a pending future also releases every outstanding reservation.
 #[test]
-fn drop_during_code_allocation() {
-    let host = Storage { pause_code: true };
-    let root = Node {
+fn pending_allocations() {
+    let options = CompileOptions::default();
+    let nodes = [Node {
         kind: Kind::Script,
         ..Node::default()
-    };
-    let mut budget = Budget::new(&Policy::permissive());
-    assert!(
-        poll(lower(
-            &host,
-            &mut budget,
-            "",
-            CompileOptions::default(),
-            &[root]
-        ))
-        .is_pending()
-    );
-    assert_eq!(budget.used(Resource::MemoryBytes), 0);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
+    }];
+    for policy in [Policy::default(), Policy::permissive()] {
+        for request in [Request::Frames, Request::Code] {
+            for cancel in [false, true] {
+                let host = Storage {
+                    pause: Some(request),
+                    ..Storage::default()
+                };
+                let mut budget = Budget::new(&policy);
+                {
+                    let mut future = pin!(lower(&host, &mut budget, "", options, &nodes));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    assert!(future.as_mut().poll(&mut cx).is_pending());
+                    if cancel {
+                        host.cancelled.set(true);
+                        assert!(matches!(
+                            future.as_mut().poll(&mut cx),
+                            Poll::Ready(Err(Fault::Cancelled))
+                        ));
+                    }
+                }
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+            }
+        }
+    }
 }
 
 /// A failed emission releases both allocations and keeps completed work charged.
