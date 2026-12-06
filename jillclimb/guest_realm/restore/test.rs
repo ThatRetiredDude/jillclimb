@@ -378,3 +378,48 @@ fn malformed_realm_links() {
         Value::Boolean(true)
     );
 }
+
+/// Direct eval uses its caller's private brand even after restore.
+/// Indirect eval in either realm has no access to those private names.
+#[test]
+fn private_names_follow_the_eval_caller() {
+    let setup = r#"
+        let g = child();
+        let source = '(class { #n=7; read(x) { return eval("x.#n") } indirect(x) { return (0,eval)("x.#n") } })';
+        let C = eval(source), D = g.eval(source);
+        let p = new C(), q = new D();
+        function throwsAs(f, proto) {
+            try { f() } catch (e) { return Object.getPrototypeOf(e) === proto }
+            return false
+        }
+    "#;
+    let check = |realm: &Realm<'_, Services>| {
+        for probe in [
+            "p.read(p) === 7 && q.read(q) === 7",
+            "throwsAs(() => p.read(q), TypeError.prototype)",
+            "throwsAs(() => q.read(p), g.TypeError.prototype)",
+            "throwsAs(() => p.indirect(p), SyntaxError.prototype)",
+            "throwsAs(() => q.indirect(q), g.SyntaxError.prototype)",
+        ] {
+            assert_eq!(eval(realm, probe).unwrap(), Value::Boolean(true), "{probe}");
+        }
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let live = host.start(&policy);
+        eval(&live, setup).unwrap();
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut out = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut out).unwrap();
+            let restored = run(Realm::restore(
+                &host,
+                &policy,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            check(&restored);
+        }
+        check(&live);
+    }
+}
