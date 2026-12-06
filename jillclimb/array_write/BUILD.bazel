@@ -7,10 +7,13 @@ interpreter_library(
     deps = [
         "//jillclimb/access",
         "//jillclimb/call",
+        "//jillclimb/descriptor_value",
         "//jillclimb/heap",
+        "//jillclimb/intrinsic",
         "//jillclimb/length",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/proxy_trap",
         "//jillclimb/value",
     ],
 )
@@ -21,6 +24,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":array_write",
+        "//jillclimb/bootstrap",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",

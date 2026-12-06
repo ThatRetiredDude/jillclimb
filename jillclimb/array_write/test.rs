@@ -366,3 +366,190 @@ fn atomic_extension() {
         assert!(success);
     }
 }
+
+fn proxy(heap: &mut Heap<Local>, budget: &mut Budget) -> ObjectId {
+    use heap::{ProxyKind, ProxySlots};
+    let target = heap
+        .intrinsic(intrinsic::Intrinsic::ObjectPrototype)
+        .unwrap();
+    ready(heap.reserve(&Local, budget, 3, 0)).unwrap();
+    let kind = ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(ProxySlots {
+            target,
+            handler: target,
+        }),
+    };
+    heap.create_object(&Local, budget, kind, None).unwrap()
+}
+
+/// Only sets through an inherited proxy pass a separate receiver.
+/// Delete and define consult own properties. Trap rejection is abrupt.
+#[test]
+fn inherited_proxy() {
+    use array_write::{Action, begin, length};
+    use call::CallStep;
+    use intrinsic::Intrinsic;
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let parent = proxy(&mut heap, &mut budget);
+    let child = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(parent))
+        .unwrap();
+    let index = 123_456;
+    let value = Value::Number(8.0);
+    let length_name = heap
+        .find(&Local, &mut budget, &b"length".map(u16::from))
+        .unwrap()
+        .unwrap();
+    let index_step = ready(begin(
+        &Local,
+        &mut budget,
+        &mut heap,
+        child,
+        index,
+        Action::Set(value),
+    ))
+    .unwrap();
+    let size = Length::new(8).unwrap();
+    let length_step = ready(length(&Local, &mut budget, &mut heap, child, size)).unwrap();
+    for (step, key) in [
+        (index_step, Value::Number(123_456.0)),
+        (length_step, Value::String(length_name)),
+    ] {
+        let Some(CallStep::Call {
+            callee,
+            args,
+            resume,
+            ..
+        }) = step
+        else {
+            panic!("unexpected {step:?}")
+        };
+        assert_eq!(callee, heap.intrinsic(Intrinsic::ReflectSet).unwrap());
+        assert_eq!(
+            args.as_ref(),
+            [Value::Object(parent), key, value, Value::Object(child)]
+        );
+        for accepted in [false, true] {
+            assert_eq!(
+                resume.accepted::<()>(Value::Boolean(accepted)).unwrap(),
+                accepted
+            );
+        }
+        assert!(matches!(
+            resume.accepted::<()>(value),
+            Err(Fault::InvalidState)
+        ));
+    }
+    let step = ready(begin(
+        &Local,
+        &mut budget,
+        &mut heap,
+        parent,
+        index,
+        Action::Delete,
+    ))
+    .unwrap();
+    let Some(CallStep::Call { callee, args, .. }) = step else {
+        panic!("unexpected {step:?}")
+    };
+    assert_eq!(
+        callee,
+        heap.intrinsic(Intrinsic::ReflectDeleteProperty).unwrap()
+    );
+    assert_eq!(
+        args.as_ref(),
+        [Value::Object(parent), Value::Number(123_456.0)]
+    );
+    assert!(
+        heap.find_index(&Local, &mut budget, u32::try_from(index).unwrap())
+            .unwrap()
+            .is_none()
+    );
+    for action in [
+        Action::Delete,
+        Action::Define(value),
+        Action::Set(Value::Null),
+        Action::Delete,
+    ] {
+        assert!(
+            ready(begin(&Local, &mut budget, &mut heap, child, index, action))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(size_of::<array_write::Resume>(), 1);
+}
+
+/// A fuel stop during a proxy definition publishes neither the new
+/// name nor any descriptor fields. At success all attributes are own.
+#[test]
+fn atomic_definition_request() {
+    use array_write::{Action, begin};
+    use call::{Arguments, CallStep};
+    use intrinsic::Intrinsic;
+
+    let mut policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let object = proxy(&mut heap, &mut budget);
+    let before = heap.slot_count().unwrap();
+    let index = 999_999;
+    let value = Value::Number(42.0);
+    for fuel in 0..8192 {
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let mut trial = Budget::new(&policy);
+        let result = ready(begin(
+            &Local,
+            &mut trial,
+            &mut heap,
+            object,
+            index,
+            Action::Define(value),
+        ));
+        match result {
+            Err(Fault::Exhausted(Resource::Fuel)) => {
+                assert_eq!(heap.slot_count().unwrap(), before);
+                assert!(
+                    heap.find_index(&Local, &mut budget, u32::try_from(index).unwrap())
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            Ok(Some(CallStep::Call {
+                callee,
+                args: Arguments::Three([parent, Value::String(name), Value::Object(desc)]),
+                resume,
+                ..
+            })) => {
+                assert_eq!(
+                    callee,
+                    heap.intrinsic(Intrinsic::ReflectDefineProperty).unwrap()
+                );
+                assert_eq!(parent, Value::Object(object));
+                assert_eq!(heap.string(name).unwrap(), b"999999".map(u16::from));
+                assert_eq!(heap.prototype(desc).unwrap(), None);
+                for attr in ["value", "configurable", "writable", "enumerable"] {
+                    let expected = if attr == "value" {
+                        value
+                    } else {
+                        Value::Boolean(true)
+                    };
+                    let attr: Vec<_> = attr.encode_utf16().collect();
+                    assert_eq!(
+                        data(
+                            heap.own_units(&Local, &mut budget, desc, &attr).unwrap(),
+                            true
+                        ),
+                        expected
+                    );
+                }
+                assert!(!resume.accepted::<()>(Value::Boolean(false)).unwrap());
+                return;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    panic!("no successful definition");
+}
