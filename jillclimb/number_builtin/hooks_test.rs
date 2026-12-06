@@ -9,6 +9,7 @@ use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Pristine, Realm, Resource,
     Value, compile,
 };
+use snapshot_examples::{Encoding, Output};
 
 /// Explicit conversion rounds to nearest binary64, including ties and
 /// overflow. Numeric predicates distinguish coercing and static methods.
@@ -198,5 +199,57 @@ fn intercepted_wrapper_prototypes() {
     for limits in [policy, Policy::permissive()] {
         let realm = Realm::new(&Local, &limits);
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Both encodings preserve Number slots and their aliases for a pending
+/// job. Map keys equate signed zeros and NaNs without changing a boxed
+/// negative zero or the original bytes of a signaling NaN.
+#[test]
+fn restored_number_slots() {
+    let source = "
+        let verified = false;
+        {
+            const view = new DataView(new ArrayBuffer(8));
+            view.setUint32(0, 0x7ff00001);
+            view.setUint32(4, 0x13579bdf);
+            const zero = new Number(-0);
+            const wide = new Number(2 ** 67);
+            const keys = new Map([[view.getFloat64(0), zero], [-0, wide]]);
+            const format = Number.prototype.toString;
+            delete Number.prototype.toString;
+            Object.setPrototypeOf(wide, null);
+            Promise.resolve(zero).then(alias => {
+                verified = keys.get(NaN) === alias && zero === alias
+                    && Object.is(zero.valueOf(), -0) && keys.get(0) === wide
+                    && format.call(wide, 27) === '19b5f5f5fpid000'
+                    && view.getUint32(0) === 0x7ff00001
+                    && view.getUint32(4) === 0x13579bdf;
+            });
+        }
+        verified";
+    let options = CompileOptions::default();
+    let policy = Policy::default();
+    let start = run(compile(&Local, source, options, &policy)).unwrap();
+    let check = run(compile(&Local, "verified", options, &policy)).unwrap();
+    for limits in [policy, Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &limits);
+            assert_eq!(run(realm.execute(&start)).unwrap(), Value::Boolean(false));
+            let mut output = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut output).unwrap();
+            let restored = run(Realm::restore(
+                &Local,
+                &limits,
+                &checkpoint,
+                &mut output.input(),
+            ))
+            .unwrap();
+            for instance in [&realm, &restored] {
+                assert!(run(instance.run_next_job()).unwrap());
+                assert!(!run(instance.run_next_job()).unwrap());
+                assert_eq!(run(instance.execute(&check)).unwrap(), Value::Boolean(true));
+            }
+        }
     }
 }

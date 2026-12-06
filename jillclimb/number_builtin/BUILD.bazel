@@ -45,6 +45,7 @@ host_test(
     src = "hooks_test.rs",
     deps = [
         "//conformance/host",
+        "//conformance/snapshot_examples",
         "//jillclimb",
     ],
 )
