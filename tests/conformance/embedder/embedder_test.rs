@@ -782,3 +782,111 @@ fn invalid_parts() {
         assert!(output.stdout.is_empty(), "{payload}");
     }
 }
+
+/// An async module must settle successfully, even if the guest has
+/// already signaled success. Async tests also need a completion signal.
+#[test]
+fn module_completion() {
+    let completed = "print('Test262:AsyncTestComplete');";
+    for mode in ["module", "async-module"] {
+        let evaluate = |source| request_parts(mode, &[source, "m.js", "default"]);
+        let subject = format!("await 42; {completed}");
+        assert_eq!(evaluate(&subject), "ok\n");
+        let pending = format!("{completed} await new Promise(() => {{}});");
+        let output = send(&frame(mode, &[&pending, "m.js", "default"]));
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"failure\n");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("missing module completion"));
+        let rejected = format!("{completed} await Promise.reject(new RangeError());");
+        assert_eq!(evaluate(&rejected), "throw RangeError\n");
+    }
+    let source = ["await 1;", "m.js", "default"];
+    assert_eq!(request_parts("module", &source), "ok\n");
+    assert_eq!(request_parts("async-module", &source), "failure\n");
+    let failed = "print('Test262:AsyncTestFailure:bad'); await 42; throw new RangeError();";
+    assert_eq!(
+        request_parts("async-module", &[failed, "m.js", "default"]),
+        "failure\n"
+    );
+    assert_eq!(raw("new Promise(() => {});"), "ok\n");
+}
+
+/// The root's ready jobs advance in FIFO order after linking, and a
+/// rejection after resumption keeps its runtime phase and original value.
+#[test]
+fn module_job_order() {
+    let source = "
+        import {trace} from './dep.js';
+        Promise.resolve().then(() => trace.push('before'));
+        await 1;
+        trace.push('middle');
+        Promise.resolve().then(() => trace.push('after'));
+        await 2;
+        if (trace.join('|') !== 'dep|before|middle|after') throw new Error();
+        print('Test262:AsyncTestComplete');";
+    let parts = [
+        source,
+        "root.js",
+        "default",
+        "./dep.js",
+        "export const trace = ['dep'];",
+    ];
+    assert_eq!(request_parts("async-module", &parts), "ok\n");
+    let thrown = "await 0; throw new Test262Error();";
+    assert_eq!(
+        request_parts(
+            "module",
+            &[
+                thrown,
+                "root.js",
+                "default",
+                "harness/e.js",
+                "function Test262Error() {}"
+            ]
+        ),
+        "throw Test262Error\n"
+    );
+}
+
+/// Only the exact evaluation promise supplies a module's runtime error.
+/// A second rejection of the same object is still a detached failure.
+#[test]
+fn rejected_evaluation_identity() {
+    for mode in ["module", "async-module"] {
+        let mut bytes = Vec::new();
+        for body in [
+            "await 0; throw reason;",
+            "Promise.reject(reason); await 0; throw reason;",
+            "await 0; Promise.resolve().then(() => { throw reason }); throw reason;",
+            "let p = Promise.reject(reason); Promise.resolve().then(() => p.catch(() => {})); await 0; throw reason;",
+            "await 0; Promise.reject(reason);",
+        ] {
+            let subject = format!(
+                "const reason = new RangeError(); print('Test262:AsyncTestComplete'); {body}"
+            );
+            bytes.extend(frame(mode, &[&subject, "root.js", "default"]));
+        }
+        let output = send(&bytes);
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout,
+            b"throw RangeError\nunsupported\nunsupported\nthrow RangeError\nunsupported\n"
+        );
+        assert_eq!(output.stderr, b"request 2: unhandled promise rejection after throw RangeError\nrequest 3: unhandled promise rejection after throw RangeError\nrequest 5: unhandled promise rejection after ok\n");
+    }
+}
+
+/// Jobs can change the prototype of the object already thrown. Capture
+/// its original synchronous classification before advancing the queue.
+#[test]
+fn immediate_throw_precedes_job_mutation() {
+    for mode in ["script", "module"] {
+        let subject = "let reason = new TypeError();
+            Promise.resolve().then(() => Object.setPrototypeOf(reason, RangeError.prototype));
+            throw reason;";
+        assert_eq!(
+            request_parts(mode, &[subject, "root.js", "default"]),
+            "throw TypeError\n"
+        );
+    }
+}

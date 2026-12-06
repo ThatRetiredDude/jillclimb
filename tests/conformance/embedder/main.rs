@@ -9,7 +9,8 @@ use jillclimb_fixtures::Fixtures;
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, ModuleError,
-    Policy, Pristine, Program, Realm, Resource, Value, compile, parse,
+    ObjectId, Policy, Pristine, Program, Realm, Resource, UnhandledRejections, Value, compile,
+    parse,
 };
 use jillclimb_services::{HarnessError, Services, Signal};
 
@@ -69,6 +70,7 @@ enum Reply {
     Unsupported,
     Terminal(Fault<TryReserveError>),
     NoCompletion,
+    PendingModule,
     Withheld(Completion, PostError),
     Failure,
 }
@@ -133,9 +135,18 @@ impl fmt::Display for Reply {
                 PostError::FailedSignal | PostError::Execution(_) => "failure",
             }),
             Self::Unsupported => f.write_str("unsupported"),
-            Self::Terminal(_) | Self::NoCompletion | Self::Failure => f.write_str("failure"),
+            Self::Terminal(_) | Self::NoCompletion | Self::PendingModule | Self::Failure => {
+                f.write_str("failure")
+            }
         }
     }
+}
+
+/// The evaluation promise belongs to the graph that returned it. In
+/// particular, an object returned by a script is never a module result.
+enum Observation {
+    Immediate(Completion),
+    Module(ObjectId),
 }
 
 /// Preserve an otherwise creditable subject observation while jobs drain.
@@ -158,14 +169,13 @@ impl Completion {
         }
     }
 
-    fn finish(self, realm: &Realm<'_, Services>, services: &Services, asynchronous: bool) -> Reply {
-        if let Err(error) = drain_jobs(realm) {
-            return if matches!(self, Self::Normal) {
-                Reply::execution(realm, Err(error)).setup()
-            } else {
-                Reply::Withheld(self, PostError::Execution(error))
-            };
-        }
+    fn finish(
+        self,
+        realm: &Realm<'_, Services>,
+        services: &Services,
+        asynchronous: bool,
+        rejected_root: Option<ObjectId>,
+    ) -> Reply {
         if asynchronous {
             match services.signal() {
                 Signal::Failed if matches!(self, Self::Normal) => return Reply::Failure,
@@ -177,7 +187,19 @@ impl Completion {
         // A detached async assertion can reject after a completion signal or
         // alongside a synchronous throw. An idle scan also lets late handlers
         // run. An intentional unhandled rejection is ambiguous to the host.
-        match realm.has_unhandled_rejection() {
+        let detached = if let Some(root) = rejected_root {
+            // The root's rejection supplied the runtime exception. Every
+            // other rejection must veto it, even one with the same reason.
+            match realm.unhandled_rejections() {
+                Ok(UnhandledRejections::None) => Ok(false),
+                Ok(UnhandledRejections::One(id)) => Ok(id != root),
+                Ok(UnhandledRejections::Multiple) => Ok(true),
+                Err(error) => Err(error),
+            }
+        } else {
+            realm.has_unhandled_rejection()
+        };
+        match detached {
             Ok(false) => self.reply(),
             Ok(true) => Reply::Withheld(self, PostError::Rejection),
             Err(error) => Reply::Withheld(self, PostError::Execution(error)),
@@ -329,6 +351,7 @@ fn run_cases(mut ordinal: u64, stride: u64) -> io::Result<()> {
         match &reply {
             Reply::Terminal(error) => diagnostic(ordinal, error)?,
             Reply::NoCompletion => diagnostic(ordinal, "missing async completion")?,
+            Reply::PendingModule => diagnostic(ordinal, "missing module completion")?,
             Reply::Withheld(completion, post) => {
                 diagnostic(ordinal, format_args!("{post} after {}", completion.reply()))?;
             }
@@ -464,40 +487,68 @@ fn test262(
         Ok(class) => class,
         Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
     };
-    let finish = |outcome: Completion| outcome.finish(realm, services, subject.asynchronous);
-    let result = if subject.goal == Goal::Module {
-        match modules.execute(realm, program, policy) {
-            Ok(value) => Ok(value),
-            Err(ModuleError::Link(kind)) => return Ok(finish(Completion::Resolution(kind))),
-            Err(ModuleError::Execution(error)) => Err(error),
-        }
-    } else {
-        run(realm.execute(&program))
+    let result = match subject.goal {
+        Goal::Module => modules.execute(realm, program, policy),
+        Goal::Script => run(realm.execute(&program)).map_err(ModuleError::Execution),
+        Goal::Eval => return Ok(Reply::Terminal(Fault::InvalidState)),
     };
-    if let Err(error) = result {
-        // An explicit async failure is final. A subsequent guest throw
-        // cannot satisfy a negative test. Keep terminal faults visible.
-        if subject.asynchronous
-            && services.signal() == Signal::Failed
-            && matches!(error, ExecutionError::Exception(_))
-        {
-            return Ok(Reply::Failure);
+    let capture = |error: ExecutionError<TryReserveError>| {
+        // Terminal faults cannot resume. An explicit async failure is final.
+        let ExecutionError::Exception(value) = error else {
+            return Err(Reply::execution(realm, Err(error)));
+        };
+        if subject.asynchronous && services.signal() == Signal::Failed {
+            return Err(Reply::Failure);
         }
-        if let ExecutionError::Exception(Value::Object(id)) = error
-            && let Some(class) = harness_error
+        if let Value::Object(id) = value
+            && let Some(class) = &harness_error
         {
             match class.matches(realm, id) {
-                Ok(true) => return Ok(finish(Completion::HarnessError)),
+                Ok(true) => return Ok(Completion::HarnessError),
                 Ok(false) => {}
-                Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
+                Err(error) => return Err(Reply::execution(realm, Err(error)).setup()),
             }
         }
-        return Ok(match Reply::execution(realm, Err(error)) {
-            Reply::Throw(kind) => finish(Completion::Throw(kind)),
-            other => other,
+        match Reply::execution(realm, Err(error)) {
+            Reply::Throw(kind) => Ok(Completion::Throw(kind)),
+            other => Err(other),
+        }
+    };
+    let observation = match result {
+        Ok(Value::Object(id)) if subject.goal == Goal::Module => Observation::Module(id),
+        Ok(Value::Undefined) => Observation::Immediate(Completion::Normal),
+        Ok(_) if subject.goal == Goal::Script => Observation::Immediate(Completion::Normal),
+        Ok(_) => return Ok(Reply::Terminal(Fault::InvalidState)),
+        Err(ModuleError::Link(kind)) => Observation::Immediate(Completion::Resolution(kind)),
+        Err(ModuleError::Execution(error)) => match capture(error) {
+            Ok(completion) => Observation::Immediate(completion),
+            Err(reply) => return Ok(reply),
+        },
+    };
+    if let Err(error) = drain_jobs(realm) {
+        return Ok(match observation {
+            Observation::Immediate(Completion::Normal) | Observation::Module(_) => {
+                Reply::execution(realm, Err(error)).setup()
+            }
+            Observation::Immediate(negative) => {
+                Reply::Withheld(negative, PostError::Execution(error))
+            }
         });
     }
-    Ok(finish(Completion::Normal))
+    // An async completion signal cannot settle a pending evaluation.
+    let (completion, rejected_root) = match observation {
+        Observation::Immediate(completion) => (completion, None),
+        Observation::Module(root) => match realm.promise_result(root) {
+            Ok(Some(Value::Undefined)) => (Completion::Normal, None),
+            Ok(None) => return Ok(Reply::PendingModule),
+            Ok(Some(_)) => return Ok(Reply::Terminal(Fault::InvalidState)),
+            Err(error) => match capture(error) {
+                Ok(completion) => (completion, Some(root)),
+                Err(reply) => return Ok(reply),
+            },
+        },
+    };
+    Ok(completion.finish(realm, services, subject.asynchronous, rejected_root))
 }
 
 fn syntax(source: &str, goal: Goal, policy: &Policy) -> Reply {

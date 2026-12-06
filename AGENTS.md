@@ -398,8 +398,12 @@
   inspect native promise rejections through the idle public API. A detached
   assertion can fail after an async completion signal or beside a synchronous
   exception. Preserve the original observation in a numbered diagnostic.
-  Treat unhandled rejections as ambiguous and withhold credit without
-  disclosing guest values or inspecting source to infer intent.
+  For an asynchronous module, first require settlement of the exact evaluation
+  promise returned by the graph. If `promise_result` yields its guest
+  exception, `unhandled_rejections` must report none or only that promise.
+  Another promise can reject with the same reason. Treat every other unhandled
+  rejection as ambiguous and withhold credit without disclosing guest values
+  or inspecting source to infer intent.
 - Keep supplemental profiles in `tests/conformance/additional` separate from
   the six pinned suites. Before measuring, review each upstream family, its
   license, overlap and exclusions. Pin the revision, file hashes and ordered
