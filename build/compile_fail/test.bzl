@@ -10,6 +10,7 @@ def _compiler_impl(ctx):
         "--sysroot=" + tc.sysroot_anchor.short_path.rpartition("/")[0],
         "--target=" + tc.target_triple.str,
     ]
+    args.extend(tc.extra_rustc_flags)
     direct = []
     transitive = []
     for dep in ctx.attr.deps:

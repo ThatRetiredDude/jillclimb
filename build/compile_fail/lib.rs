@@ -24,12 +24,10 @@ pub fn check(accepted: &str, from: &str, to: &str, code: &str) {
     let span = start..start + to.chars().count();
 
     let config = fs::read_to_string(env::var_os("RUST_CLIENT_ARGS").unwrap()).unwrap();
-    let mut args = config.lines();
-    let mut rustc = Command::new(args.next().unwrap());
+    let mut rustc = compiler(&config);
     let dir = PathBuf::from(env::var_os("TEST_TMPDIR").unwrap());
     let metadata = dir.join(format!("{:?}.rmeta", thread::current().id()));
     rustc
-        .args(args)
         .args([
             "--edition=2024",
             "--crate-name=jillclimb_typecheck_client",
@@ -65,6 +63,30 @@ pub fn check(accepted: &str, from: &str, to: &str, code: &str) {
         matched && single,
         "expected {code} on line {line} in {span:?}\n{rejected}\n{diagnostics}"
     );
+}
+
+// Metadata-only client compilations run inside a Bazel test, outside the
+// ordinary Rustc actions. Check the resolved toolchain and the complete
+// argument list before spawning either compiler process.
+fn compiler(config: &str) -> Command {
+    let mut lines = config.lines();
+    let path = lines.next().expect("missing client compiler");
+    let args = lines.clone();
+    let root = lines.next().unwrap().strip_prefix("--sysroot=").unwrap();
+    let name = root.strip_prefix("build/toolchains/jill_").unwrap();
+    assert!(!name.contains('/') && name.ends_with("_rust_toolchain"));
+    assert_eq!(path, format!("{root}/bin/rustc"));
+    assert!(lines.next().unwrap().starts_with("--target="));
+    assert_eq!(lines.next(), Some("-Funsafe_code"));
+    for arg in lines {
+        assert!(
+            arg.starts_with("--extern=") || arg.starts_with("-Ldependency="),
+            "unexpected client compiler argument {arg:?}"
+        );
+    }
+    let mut command = Command::new(path);
+    command.args(args);
+    command
 }
 
 fn compile(rustc: &mut Command, source: &str) -> Output {
