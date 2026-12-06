@@ -42,47 +42,63 @@ impl Style {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
+        let capacity = self.capacity(value)?;
+        heap.reserve(host, budget, 1, capacity).await?;
+        heap.create_string(host, budget, capacity, |_, output, budget| {
+            self.write(host, budget, value, output)
+        })
+    }
+
+    fn capacity<E>(self, value: BigInt<'_>) -> Result<usize, Fault<E>> {
         let radix = self.radix();
         let len = match bigint_convert::format_capacity(value, radix) {
             Ok(len) => len,
             Err(Error::SizeOverflow) => return Err(Fault::Overflow),
             Err(_) => return Err(Fault::InvalidState),
         };
-        let capacity = len
-            .checked_add(self.separators(len, value.negative()))
-            .ok_or(Fault::Overflow)?;
-        heap.reserve(host, budget, 1, capacity).await?;
-        heap.create_string(host, budget, capacity, |_, output, budget| {
-            let mut tick = || budget.charge(host, Resource::Fuel, 1);
-            let len = match bigint_convert::format(value, radix, output, &mut tick) {
-                Ok(text) => text.len(),
-                Err(Error::Interrupted(cause)) => return Err(cause),
-                Err(Error::SizeOverflow) => return Err(Fault::Overflow),
-                Err(Error::Capacity) => return Err(Fault::Capacity),
-                Err(_) => return Err(Fault::InvalidState),
-            };
-            let groups = self.separators(len, value.negative());
-            let end = len.checked_add(groups).ok_or(Fault::Overflow)?;
-            let mut src = len;
-            let mut dest = end;
-            // Move complete triples from the back. The leading digits and
-            // any minus sign stay at their original positions.
-            for _ in 0..groups {
-                tick()?;
-                src = src.checked_sub(3).ok_or(Fault::InvalidState)?;
-                dest = dest.checked_sub(4).ok_or(Fault::InvalidState)?;
-                let &[a, b, c] = output
-                    .get(src..)
-                    .and_then(<[_]>::first_chunk)
-                    .ok_or(Fault::Capacity)?;
-                let group = output
-                    .get_mut(dest..)
-                    .and_then(<[_]>::first_chunk_mut)
-                    .ok_or(Fault::Capacity)?;
-                *group = [u16::from(b','), a, b, c];
-            }
-            Ok(end)
-        })
+        len.checked_add(self.separators(len, value.negative()))
+            .ok_or(Fault::Overflow)
+    }
+
+    fn write<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        value: BigInt<'_>,
+        output: &mut [u16],
+    ) -> Result<usize, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let mut tick = || budget.charge(host, Resource::Fuel, 1);
+        let len = match bigint_convert::format(value, self.radix(), output, &mut tick) {
+            Ok(text) => text.len(),
+            Err(Error::Interrupted(cause)) => return Err(cause),
+            Err(Error::SizeOverflow) => return Err(Fault::Overflow),
+            Err(Error::Capacity) => return Err(Fault::Capacity),
+            Err(_) => return Err(Fault::InvalidState),
+        };
+        let groups = self.separators(len, value.negative());
+        let end = len.checked_add(groups).ok_or(Fault::Overflow)?;
+        let mut src = len;
+        let mut dest = end;
+        // Move complete triples from the back. The leading digits and
+        // any minus sign stay at their original positions.
+        for _ in 0..groups {
+            tick()?;
+            src = src.checked_sub(3).ok_or(Fault::InvalidState)?;
+            dest = dest.checked_sub(4).ok_or(Fault::InvalidState)?;
+            let &[a, b, c] = output
+                .get(src..)
+                .and_then(<[_]>::first_chunk)
+                .ok_or(Fault::Capacity)?;
+            let group = output
+                .get_mut(dest..)
+                .and_then(<[_]>::first_chunk_mut)
+                .ok_or(Fault::Capacity)?;
+            *group = [u16::from(b','), a, b, c];
+        }
+        Ok(end)
     }
 }
 
@@ -112,4 +128,48 @@ where
     H: HeapHost,
 {
     Style::English.intern(host, budget, heap, value).await
+}
+
+/// Concatenate with a string in one publication, without interning the
+/// integer's decimal spelling as a temporary value.
+pub async fn concatenate<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    value: BigInt<'_>,
+    other: StringId,
+    integer_first: bool,
+) -> Result<StringId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let style = Style::Radix(10);
+    let capacity = style
+        .capacity(value)?
+        .checked_add(heap.string(other)?.len())
+        .ok_or(Fault::Overflow)?;
+    heap.reserve(host, budget, 1, capacity).await?;
+    heap.create_string(host, budget, capacity, |strings, output, budget| {
+        let units = strings.get(other).ok_or(Fault::InvalidState)?;
+        let digits = if integer_first {
+            let len = style.write(host, budget, value, output)?;
+            heap::copy(
+                host,
+                budget,
+                units,
+                output.get_mut(len..).ok_or(Fault::Capacity)?,
+            )?;
+            len
+        } else {
+            heap::copy(host, budget, units, output)?;
+            style.write(
+                host,
+                budget,
+                value,
+                output.get_mut(units.len()..).ok_or(Fault::Capacity)?,
+            )?
+        };
+        digits.checked_add(units.len()).ok_or(Fault::Overflow)
+    })
 }

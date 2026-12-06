@@ -130,3 +130,52 @@ fn locale_groups() {
         );
     }
 }
+
+/// Concatenation on either side preserves UTF-16, including a lone
+/// surrogate. Only the complete result is interned, even after a refusal.
+#[test]
+fn concatenate_once() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let value = BigInt::new(true, &[0, 0, 1]).unwrap();
+        let digits: Vec<u16> = "-18446744073709551616".encode_utf16().collect();
+        let units = [0xd800, 0x3a];
+        finish(heap.reserve(&host, &mut budget, 1, units.len())).unwrap();
+        let text = heap.intern(&host, &mut budget, &units).unwrap();
+        host.refuse = true;
+        let memory = budget.used(Resource::MemoryBytes);
+        assert_eq!(
+            finish(bigint_format::concatenate(
+                &host,
+                &mut budget,
+                &mut heap,
+                value,
+                text,
+                true
+            )),
+            Err(Fault::Host(fmt::Error))
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
+        host.refuse = false;
+        for first in [true, false] {
+            let id = finish(bigint_format::concatenate(
+                &host,
+                &mut budget,
+                &mut heap,
+                value,
+                text,
+                first,
+            ))
+            .unwrap();
+            let expected = if first {
+                [digits.as_slice(), units.as_slice()].concat()
+            } else {
+                [units.as_slice(), digits.as_slice()].concat()
+            };
+            assert_eq!(heap.string(id).unwrap(), expected);
+            assert!(heap.find(&host, &mut budget, &digits).unwrap().is_none());
+        }
+    }
+}
