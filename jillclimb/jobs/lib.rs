@@ -506,6 +506,7 @@ pub enum Settlement {
 pub enum Function {
     Resolve(Resolver),
     Reject(Resolver),
+    Executor { id: ObjectId, capture: Capture },
 }
 
 impl Function {
@@ -517,12 +518,29 @@ impl Function {
         H: Host,
         W: Writer,
     {
-        let (tag, pair) = match self {
-            Self::Resolve(pair) => (0, pair),
-            Self::Reject(pair) => (1, pair),
-        };
-        out.u8(tag)?;
-        pair.write_snapshot(out)
+        match *self {
+            Self::Resolve(pair) => {
+                out.u8(0)?;
+                pair.write_snapshot(out)
+            }
+            Self::Reject(pair) => {
+                out.u8(1)?;
+                pair.write_snapshot(out)
+            }
+            Self::Executor { id, capture } => {
+                out.u8(2)?;
+                out.u32(id.index())?;
+                match capture {
+                    Capture::Empty => out.u8(0),
+                    Capture::Invalid => out.u8(1),
+                    Capture::Ready(callbacks) => {
+                        out.u8(2)?;
+                        out.u32(callbacks.resolve.index())?;
+                        out.u32(callbacks.reject.index())
+                    }
+                }
+            }
+        }
     }
 
     pub fn read_snapshot<H, R>(
@@ -535,9 +553,31 @@ impl Function {
         match input.u8()? {
             0 => Ok(Self::Resolve(Resolver::read_snapshot(input)?)),
             1 => Ok(Self::Reject(Resolver::read_snapshot(input)?)),
+            2 => {
+                let id = ObjectId::new(input.u32()?);
+                let capture = match input.u8()? {
+                    0 => Capture::Empty,
+                    1 => Capture::Invalid,
+                    2 => Capture::Ready(Callbacks {
+                        resolve: ObjectId::new(input.u32()?),
+                        reject: ObjectId::new(input.u32()?),
+                    }),
+                    _ => return Err(SnapshotError::Invalid),
+                };
+                Ok(Self::Executor { id, capture })
+            }
             _ => Err(SnapshotError::Invalid),
         }
     }
+}
+
+/// State of a capability executor. Two undefined arguments leave it
+/// empty. Other invalid arguments fail only after construction returns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Capture {
+    Empty,
+    Invalid,
+    Ready(Callbacks),
 }
 
 /// Identity of the shared one-shot cell for a resolve/reject pair.

@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 use heap::{Heap, HeapHost, ObjectKind};
-use jobs::{Callbacks, Function, Job, JobHost, Jobs, Promise, Reactions, Restore, Settlement};
+use jobs::{
+    Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Restore, Settlement,
+};
 use policy::{Budget, Host};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{BigIntId, ObjectId, Value};
@@ -115,8 +117,22 @@ where
                     return Err(SnapshotError::Invalid);
                 }
             } else if let Some(ObjectKind::PromiseFunction(function)) = kind {
-                let (Function::Resolve(resolver) | Function::Reject(resolver)) = function;
-                if !resolver.issued(source(heap, resolver.promise())?) {
+                let valid = match function {
+                    Function::Resolve(resolver) | Function::Reject(resolver) => {
+                        resolver.issued(source(heap, resolver.promise())?)
+                    }
+                    Function::Executor { id: owner, capture } => {
+                        id == owner
+                            && match capture {
+                                Capture::Empty | Capture::Invalid => true,
+                                Capture::Ready(pair) => {
+                                    heap.kind(pair.resolve).is_ok_and(ObjectKind::is_callable)
+                                        && heap.kind(pair.reject).is_ok_and(ObjectKind::is_callable)
+                                }
+                            }
+                    }
+                };
+                if !valid {
                     return Err(SnapshotError::Invalid);
                 }
             }

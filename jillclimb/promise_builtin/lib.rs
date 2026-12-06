@@ -3,13 +3,19 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use bootstrap::guest_error;
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, PromiseMethod, WellKnownSymbol};
-use jobs::{Callbacks, Function, Job, JobHost, Jobs, Promise, Reactions, Resolver, Settlement};
+use jobs::{
+    Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Resolver, Settlement,
+};
 use policy::{Budget, Fault, Resource};
-use promise_objects::{Functions, attach, new_capability, new_promise, with_resolvers};
+use promise_objects::{
+    Capability, Functions, attach, capture, new_capability, new_promise, with_resolvers,
+};
 use property::{Descriptor, Kind};
 use to_object::to_object;
 use value::{ObjectId, PropertyKey, Value};
@@ -27,6 +33,11 @@ pub struct Resume(Next);
 enum Next {
     Forward,
     Try(ObjectId),
+    Capability {
+        executor: ObjectId,
+        purpose: Purpose,
+    },
+    Settled(ObjectId),
     Executor {
         pair: Resolver,
         returns: Value,
@@ -59,18 +70,43 @@ struct Then {
     rejected: Option<ObjectId>,
 }
 
+#[derive(Clone, Copy, Debug)]
 enum Purpose {
-    Construct(ObjectId),
     Then(Then),
     WithResolvers,
     Settle(Settlement),
+}
+
+#[derive(Clone, Copy)]
+enum Create {
+    Construct {
+        prototype: ObjectId,
+        executor: ObjectId,
+    },
+    Intrinsic(Purpose),
+    Custom(ObjectId, Purpose),
+    Captured(Capability, Purpose),
+}
+
+impl Create {
+    /// Upper bounds for heap slots and UTF-16 units needed by this batch.
+    const fn storage(self) -> (usize, usize) {
+        match self {
+            Self::Construct { .. } | Self::Intrinsic(Purpose::Then(_)) => (10, 10),
+            Self::Intrinsic(Purpose::Settle(_)) => (1, 0),
+            Self::Intrinsic(Purpose::WithResolvers) => (17, 30),
+            Self::Custom(..) => (6, 10),
+            Self::Captured(_, Purpose::WithResolvers) => (7, 20),
+            Self::Captured(_, Purpose::Then(_) | Purpose::Settle(_)) => (0, 0),
+        }
+    }
 }
 
 enum Action {
     Yield(Step),
     Get(ObjectId, Key, Next),
     InvokeThen(Value, Value),
-    Create(ObjectId, Purpose),
+    Create(Create),
     Adopt(Resolver, ObjectId, ObjectId, Value),
     RejectTypeError(Next),
 }
@@ -214,10 +250,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
 
     fn capability(&self, ctor: ObjectId, purpose: Purpose) -> Result<Action, Fault<H::Error>> {
         if ctor == self.heap.intrinsic(Intrinsic::Promise)? {
-            return Ok(Action::Create(
-                self.heap.intrinsic(Intrinsic::PromisePrototype)?,
-                purpose,
-            ));
+            return Ok(Action::Create(Create::Intrinsic(purpose)));
         }
         let kind = self.heap.kind(ctor)?;
         if !kind.is_callable()
@@ -226,8 +259,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         {
             return Ok(Action::TYPE_ERROR);
         }
-        // TODO(anp) construct custom species on the VM stack.
-        Err(Fault::Unsupported)
+        Ok(Action::Create(Create::Custom(ctor, purpose)))
     }
 
     /// Consume the shared resolving cell before invoking a then getter.
@@ -353,6 +385,8 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                         returns,
                     ),
                     Next::Forward
+                    | Next::Capability { .. }
+                    | Next::Settled(_)
                     | Next::CheckIdentity { .. }
                     | Next::Prototype { .. }
                     | Next::Constructor(_)
@@ -364,6 +398,24 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
         match next {
             Next::Forward => Ok(Action::returned(value)),
             Next::Try(ctor) => self.promise_resolve(ctor, value),
+            Next::Settled(id) => Ok(Action::returned(Value::Object(id))),
+            Next::Capability { executor, purpose } => {
+                let Value::Object(promise) = value else {
+                    return Err(Fault::InvalidState);
+                };
+                let ObjectKind::PromiseFunction(Function::Executor { capture, .. }) =
+                    self.heap.kind(executor)?
+                else {
+                    return Err(Fault::InvalidState);
+                };
+                let Capture::Ready(callbacks) = capture else {
+                    return Ok(Action::TYPE_ERROR);
+                };
+                Ok(Action::Create(Create::Captured(
+                    Capability { promise, callbacks },
+                    purpose,
+                )))
+            }
             Next::Executor { returns, .. } => Ok(Action::returned(returns)),
             Next::Handler(capability) => forward(capability, Settlement::Fulfilled(value)),
             Next::Then {
@@ -394,7 +446,10 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                 } else {
                     self.heap.intrinsic(Intrinsic::PromisePrototype)?
                 };
-                Ok(Action::Create(prototype, Purpose::Construct(executor)))
+                Ok(Action::Create(Create::Construct {
+                    prototype,
+                    executor,
+                }))
             }
             Next::Constructor(then) => {
                 if let Value::Object(ctor) = value {
@@ -440,7 +495,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                 Action::Get(object, key, next) => self.read(object, key, next),
                 Action::InvokeThen(receiver, handler) => {
                     if let Some(target) =
-                        to_object(self.host, self.budget, self.heap, receiver).await?
+                        pin!(to_object(self.host, self.budget, self.heap, receiver)).await?
                     {
                         Ok(Action::Get(
                             target,
@@ -451,9 +506,9 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                         Ok(Action::TYPE_ERROR)
                     }
                 }
-                Action::Create(prototype, purpose) => self.create(prototype, purpose).await,
+                Action::Create(work) => pin!(self.create(work)).await,
                 Action::Adopt(pair, target, then, returns) => {
-                    self.jobs.reserve(self.host, self.budget).await?;
+                    pin!(self.jobs.reserve(self.host, self.budget)).await?;
                     let mut promise = self.resolving(pair)?;
                     self.heap
                         .transition(self.host, self.budget, pair.promise(), |budget| {
@@ -464,46 +519,65 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                     Ok(Action::returned(returns))
                 }
                 Action::RejectTypeError(next) => {
-                    let error =
-                        guest_error(self.host, self.budget, self.heap, ErrorKind::Type).await?;
+                    let error = pin!(guest_error(
+                        self.host,
+                        self.budget,
+                        self.heap,
+                        ErrorKind::Type
+                    ))
+                    .await?;
                     self.advance(next, Err(error))
                 }
             }?;
         }
     }
 
-    async fn create(
-        &mut self,
-        prototype: ObjectId,
-        purpose: Purpose,
-    ) -> Result<Action, Fault<H::Error>> {
-        if let Purpose::Then(_) = purpose {
-            self.jobs.reserve(self.host, self.budget).await?;
+    async fn create(&mut self, work: Create) -> Result<Action, Fault<H::Error>> {
+        if let Create::Intrinsic(Purpose::Then(_)) | Create::Captured(_, Purpose::Then(_)) = work {
+            pin!(self.jobs.reserve(self.host, self.budget)).await?;
         }
-        let (slots, units) = match purpose {
-            Purpose::Settle(_) => (1, 0),
-            // Promise + two functions, four properties and three interned names.
-            Purpose::Then(_) | Purpose::Construct(_) => (10, 10),
-            // Include the result object, its three properties and their names.
-            Purpose::WithResolvers => (17, 30),
-        };
-        self.heap
-            .reserve(self.host, self.budget, slots, units)
-            .await?;
+        let (slots, units) = work.storage();
+        if slots != 0 {
+            pin!(self.heap.reserve(self.host, self.budget, slots, units)).await?;
+        }
+        self.publish(work)
+    }
+
+    fn publish(&mut self, work: Create) -> Result<Action, Fault<H::Error>> {
         let mut batch = self.heap.batch();
-        match purpose {
-            Purpose::Settle(result) => {
+        let (cap, purpose) = match work {
+            Create::Intrinsic(Purpose::Settle(result)) => {
+                let prototype = batch.intrinsic(Intrinsic::PromisePrototype)?;
                 let pair = new_promise(self.host, self.budget, &mut batch, prototype)?;
                 batch.commit();
-                self.resolve(pair, result, Value::Object(pair.promise()))
+                return self.resolve(pair, result, Value::Object(pair.promise()));
             }
-            Purpose::Construct(executor) => {
+            Create::Intrinsic(purpose) => {
+                (new_capability(self.host, self.budget, &mut batch)?, purpose)
+            }
+            Create::Captured(cap, purpose) => (cap, purpose),
+            Create::Custom(ctor, purpose) => {
+                let executor = Functions::new(self.host, self.budget, &mut batch)?.executor()?;
+                self.budget.check(self.host)?;
+                batch.commit();
+                return Ok(Action::Yield(Step::Forward {
+                    callee: ctor,
+                    receiver: Value::Undefined,
+                    new_target: Some(ctor),
+                    args: call::Source::Values(Arguments::One(Value::Object(executor))),
+                    resume: Resume(Next::Capability { executor, purpose }),
+                }));
+            }
+            Create::Construct {
+                prototype,
+                executor,
+            } => {
                 let pair = new_promise(self.host, self.budget, &mut batch, prototype)?;
                 let callbacks =
                     Functions::new(self.host, self.budget, &mut batch)?.callbacks(pair)?;
                 self.budget.check(self.host)?;
                 batch.commit();
-                Ok(Action::call(
+                return Ok(Action::call(
                     executor,
                     Value::Undefined,
                     arguments(callbacks),
@@ -511,10 +585,16 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                         pair,
                         returns: Value::Object(pair.promise()),
                     },
-                ))
+                ));
             }
+        };
+        match purpose {
+            Purpose::Settle(result) => Ok(settlement_call(
+                cap.callbacks,
+                result,
+                Next::Settled(cap.promise),
+            )),
             Purpose::Then(then) => {
-                let cap = new_capability(self.host, self.budget, &mut batch)?;
                 let reactions = Reactions {
                     fulfilled: then.fulfilled,
                     rejected: then.rejected,
@@ -531,7 +611,6 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                 Ok(Action::returned(Value::Object(cap.promise)))
             }
             Purpose::WithResolvers => {
-                let cap = new_capability(self.host, self.budget, &mut batch)?;
                 let record = with_resolvers(self.host, self.budget, &mut batch, cap)?;
                 self.budget.check(self.host)?;
                 batch.commit();
@@ -561,10 +640,10 @@ where
         jobs,
     };
     let action = context.start(method, call)?;
-    context.run(action).await
+    pin!(context.run(action)).await
 }
 
-/// Invoke one of the anonymous resolving functions.
+/// Invoke an anonymous built-in belonging to a promise or result capability.
 pub async fn invoke<H>(
     host: &H,
     budget: &mut Budget,
@@ -580,18 +659,35 @@ where
     if call.new_target.is_some() {
         return Ok(Step::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
-    let (pair, outcome) = match function {
-        Function::Resolve(pair) => (pair, Settlement::Fulfilled(call.arg(0))),
-        Function::Reject(pair) => (pair, Settlement::Rejected(call.arg(0))),
-    };
     let mut context = Context {
         host,
         budget,
         heap,
         jobs,
     };
-    let action = context.resolve(pair, outcome, Value::Undefined)?;
-    context.run(action).await
+    let action = match function {
+        Function::Resolve(pair) => {
+            context.resolve(pair, Settlement::Fulfilled(call.arg(0)), Value::Undefined)?
+        }
+        Function::Reject(pair) => {
+            context.resolve(pair, Settlement::Rejected(call.arg(0)), Value::Undefined)?
+        }
+        Function::Executor { id, .. } => {
+            if capture(
+                host,
+                context.budget,
+                context.heap,
+                id,
+                call.arg(0),
+                call.arg(1),
+            )? {
+                Action::returned(Value::Undefined)
+            } else {
+                Action::TYPE_ERROR
+            }
+        }
+    };
+    pin!(context.run(action)).await
 }
 
 /// Continue after a guest call, including a throwing accessor.
@@ -614,7 +710,7 @@ where
         jobs,
     };
     let action = context.advance(resume.0, result)?;
-    context.run(action).await
+    pin!(context.run(action)).await
 }
 
 /// Prepare the next guest call. Failed allocation of a thenable's pair
@@ -700,16 +796,15 @@ const fn forward<E>(
             Settlement::Rejected(_) => Err(Fault::InvalidState),
         };
     };
+    Ok(settlement_call(pair, outcome, Next::Forward))
+}
+
+const fn settlement_call(pair: Callbacks, outcome: Settlement, next: Next) -> Action {
     let (callee, arg) = match outcome {
         Settlement::Fulfilled(value) => (pair.resolve, value),
         Settlement::Rejected(value) => (pair.reject, value),
     };
-    Ok(Action::call(
-        callee,
-        Value::Undefined,
-        Arguments::One(arg),
-        Next::Forward,
-    ))
+    Action::call(callee, Value::Undefined, Arguments::One(arg), next)
 }
 
 const fn arguments(pair: Callbacks) -> Arguments {

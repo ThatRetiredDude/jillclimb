@@ -410,3 +410,44 @@ fn failed_and_cancelled_restore() {
         Instance::restore(&host, tape, &checkpoint, &policy).unwrap();
     }
 }
+
+/// Escaped capability executors retain their one-shot state. Forged
+/// owners and non-callable callback references cannot be restored.
+#[test]
+fn capability_executor_references() {
+    let host = Store::default();
+    let policy = Policy::default();
+    let mut instance = Instance::example(&host, &policy);
+    for capture in [
+        jobs::Capture::Empty,
+        jobs::Capture::Invalid,
+        jobs::Capture::Ready(Callbacks {
+            resolve: RESOLVE,
+            reject: REJECT,
+        }),
+    ] {
+        let kind = ObjectKind::PromiseFunction(Function::Executor {
+            id: RESOLVE,
+            capture,
+        });
+        instance.heap.set_kind(RESOLVE, kind).unwrap();
+        let (checkpoint, tape) = instance.write(&host);
+        let restored = Instance::restore(&host, tape.clone(), &checkpoint, &policy).unwrap();
+        assert_eq!(restored.heap.kind(RESOLVE).unwrap(), kind);
+        for n in [12, 13, 14, 15] {
+            if n >= 14 && !matches!(capture, jobs::Capture::Ready(_)) {
+                continue;
+            }
+            let mut bad = tape.clone();
+            bad.0[n] = if n == 13 {
+                Atom::U8(255)
+            } else {
+                Atom::U32(THENABLE.index())
+            };
+            assert!(matches!(
+                Instance::restore(&host, bad, &checkpoint, &policy),
+                Err(SnapshotError::Invalid)
+            ));
+        }
+    }
+}

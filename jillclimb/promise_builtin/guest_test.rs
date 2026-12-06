@@ -144,3 +144,96 @@ fn thenable_chain_fits_a_small_stack() {
         .join()
         .unwrap();
 }
+
+/// Generic Promise methods construct with a fresh executor and then
+/// call the captured function, ignoring its own return value.
+#[test]
+fn custom_promise_constructor() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        let seen=0;
+        function yes(n) { seen=seen*10+n; return false; }
+        function no(n) { seen=seen*10-n; return false; }
+        function C(executor) {
+            if (new.target !== C || executor.length !== 2 || executor.name !== "") throw 1;
+            executor();
+            executor(yes, no);
+            this.value=seen;
+        }
+        C.resolve=Promise.resolve;
+        C.reject=Promise.reject;
+        C.withResolvers=Promise.withResolvers;
+        const a=C.resolve(4);
+        const b=C.reject(1);
+        const d=C.withResolvers();
+        a.value===0 && b.value===4 && d.promise.value===39 &&
+            d.resolve===yes && d.reject===no;
+    "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// An invalid pair is recorded without throwing. A second initialization
+/// throws immediately, and the constructor's own throw takes precedence.
+#[test]
+fn capability_executor_reentry_and_throw_order() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        let seen=0;
+        function C(executor) {
+            executor(undefined, 1);
+            seen=1;
+            try { executor(); } catch(e) { seen=2; }
+            throw 9;
+        }
+        C.withResolvers=Promise.withResolvers;
+        try { C.withResolvers(); } catch(e) { seen=seen*10+e; }
+        seen;
+    "#,
+    );
+    assert_eq!(result, Value::Number(29.0));
+    let result = eval(
+        &realm,
+        r#"
+        let saved;
+        function D(e) { saved=e; e(null,null); seen=3; }
+        D.reject=Promise.reject;
+        try {D.reject();} catch(e) {seen=seen*10+1;}
+        try {saved();} catch(e) {seen=seen*10+2;}
+        seen;
+    "#,
+    );
+    assert_eq!(result, Value::Number(312.0));
+}
+
+/// Then selects the guest species constructor and defers settlement of
+/// its result capability until the reaction job runs.
+#[test]
+fn then_calls_custom_species() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        let seen=0;
+        function C(e) {
+            this.tag=7;
+            e(n => {seen=n}, n => {seen=-n});
+        }
+        const p=Promise.resolve(18);
+        const ctor={};
+        ctor[Symbol.species]=C;
+        p.constructor=ctor;
+        const child=p.then(n => {throw n;});
+        child.tag===7 && seen===0;
+    "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(eval(&realm, "seen"), Value::Number(-18.0));
+    assert!(!run(realm.run_next_job()).unwrap());
+}

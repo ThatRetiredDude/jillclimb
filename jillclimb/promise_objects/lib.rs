@@ -5,7 +5,7 @@
 
 use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
-use jobs::{Callbacks, Function, JobHost, Jobs, Promise, Reactions, Resolver};
+use jobs::{Callbacks, Capture, Function, JobHost, Jobs, Promise, Reactions, Resolver};
 use policy::{Budget, Fault};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, StringId, Value};
@@ -53,6 +53,26 @@ impl<'a, H: HeapHost> Functions<'a, H> {
         })
     }
 
+    /// Create a callback to receive the two functions provided by a
+    /// guest constructor during `NewPromiseCapability`.
+    pub fn executor(&mut self) -> Result<ObjectId, Fault<H::Error>> {
+        let id = self.heap.create_object(
+            self.host,
+            self.budget,
+            ObjectKind::Ordinary,
+            Some(self.prototype),
+        )?;
+        self.heap.set_kind(
+            id,
+            ObjectKind::PromiseFunction(Function::Executor {
+                id,
+                capture: Capture::Empty,
+            }),
+        )?;
+        self.metadata(id, 2)?;
+        Ok(id)
+    }
+
     fn function(&mut self, kind: Function) -> Result<ObjectId, Fault<H::Error>> {
         let id = self.heap.create_object(
             self.host,
@@ -60,8 +80,13 @@ impl<'a, H: HeapHost> Functions<'a, H> {
             ObjectKind::PromiseFunction(kind),
             Some(self.prototype),
         )?;
+        self.metadata(id, 1)?;
+        Ok(id)
+    }
+
+    fn metadata(&mut self, id: ObjectId, length: u8) -> Result<(), Fault<H::Error>> {
         for (key, value) in [
-            (self.length, Value::Number(1.0)),
+            (self.length, Value::Number(f64::from(length))),
             (self.name, Value::String(self.empty)),
         ] {
             let descriptor = Descriptor {
@@ -82,7 +107,7 @@ impl<'a, H: HeapHost> Functions<'a, H> {
                 return Err(Fault::InvalidState);
             }
         }
-        Ok(id)
+        Ok(())
     }
 }
 
@@ -176,4 +201,45 @@ where
         }
     }
     Ok(object)
+}
+
+/// Record the constructor's arguments once. A second call is a guest
+/// error unless both stored arguments are still undefined.
+pub fn capture<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+    resolve: Value,
+    reject: Value,
+) -> Result<bool, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let ObjectKind::PromiseFunction(Function::Executor { id: owner, capture }) = heap.kind(id)?
+    else {
+        return Err(Fault::InvalidState);
+    };
+    if id != owner {
+        return Err(Fault::InvalidState);
+    }
+    if capture != Capture::Empty {
+        return Ok(false);
+    }
+    let capture = match (resolve, reject) {
+        (Value::Undefined, Value::Undefined) => return Ok(true),
+        (Value::Object(resolve), Value::Object(reject))
+            if heap.kind(resolve)?.is_callable() && heap.kind(reject)?.is_callable() =>
+        {
+            Capture::Ready(Callbacks { resolve, reject })
+        }
+        _ => Capture::Invalid,
+    };
+    heap.transition(host, budget, id, |_| {
+        Ok(ObjectKind::PromiseFunction(Function::Executor {
+            id,
+            capture,
+        }))
+    })?;
+    Ok(true)
 }
