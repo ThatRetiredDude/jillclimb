@@ -39,12 +39,22 @@ fn shortest_digits() {
         (1e23_f64.next_down(), "9.999999999999997e+22"),
         (1e15 + 0.25, "1000000000000000.2"),
         (1e15 + 0.75, "1000000000000000.8"),
+        (2_f64.powi(149), "7.1362384635298e+44"),
         (f64::from_bits(1), "5e-324"),
         (f64::MIN_POSITIVE, "2.2250738585072014e-308"),
         (f64::MAX, "1.7976931348623157e+308"),
     ] {
         assert_eq!(decimal(value).unwrap().as_bytes(), expected.as_bytes());
     }
+}
+
+/// In base 30, 243/900 rounds to 0.27. For 0.5 in base 29, only the
+/// upper candidate at eleven digits fits the asymmetric rounding interval.
+#[test]
+fn shortest_fractional_radix_spellings() {
+    let mut bytes = [0; 13];
+    assert_eq!(radix(0.27, 30, &mut bytes).unwrap(), b"0.83");
+    assert_eq!(radix(0.5, 29, &mut bytes).unwrap(), b"0.eeeeeeeeeef");
 }
 
 /// The notation switch uses the rounded exponent. Both decimal methods

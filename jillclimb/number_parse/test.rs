@@ -188,6 +188,16 @@ fn integer_strings() {
     }
 }
 
+/// Here adjacent binary64 integers are 16 apart. The exact hexadecimal
+/// value is one below their midpoint, so both conversions must round down.
+#[test]
+fn hexadecimal_rounding_below_midpoint() {
+    let input: Vec<_> = "0x17ffffffffffff7".encode_utf16().collect();
+    let expected = 0x4377_ffff_ffff_ffff;
+    assert_eq!(string_to_number(&input, FREE).unwrap().to_bits(), expected);
+    assert_eq!(parse_int(&input, 16, FREE).unwrap().to_bits(), expected);
+}
+
 /// Whitespace, prefixes and incomplete exponents consume budget even
 /// when an uncharged suffix would yield an ordinary value or NaN.
 #[test]
