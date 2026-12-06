@@ -7,7 +7,7 @@ use std::io;
 
 use host::{Local, run};
 use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
-use support::{Support, frontmatter_lines, skipped_guard};
+use support::{Support, frontmatter_lines, skipped_checks};
 
 /// Exact features, dotted clauses and prototype sections all reflect
 /// the same public observations. A similar prefix is not a requirement.
@@ -138,7 +138,7 @@ fn guarded_assertions() -> Result<(), Box<dyn Error>> {
         ))?;
         assert_eq!(run(realm.execute(&code))?, Value::Undefined);
         assert_eq!(
-            skipped_guard(&subject)?,
+            skipped_checks(&subject, &[])?,
             Some(format!("guard[{}]", condition.escape_debug()))
         );
     }
@@ -151,7 +151,7 @@ fn guarded_assertions() -> Result<(), Box<dyn Error>> {
         "if (typeof absent === 'function') { throw 'assert'; }",
         "if (typeof absent === 'function' || true) { assert(true); }",
     ] {
-        assert_eq!(skipped_guard(subject)?, None, "{subject}");
+        assert_eq!(skipped_checks(subject, &[])?, None, "{subject}");
     }
     Ok(())
 }
@@ -164,9 +164,9 @@ fn guarded_setup() -> Result<(), Box<dyn Error>> {
     let guarded = |name| {
         format!("{setup} if (typeof {name} != 'undefined' && helper()) {{ assert(false); }}")
     };
-    assert!(skipped_guard(&guarded("absent"))?.is_some());
-    assert_eq!(skipped_guard(&guarded("Object"))?, None);
-    assert_eq!(skipped_guard(&guarded("helper"))?, None);
+    assert!(skipped_checks(&guarded("absent"), &[])?.is_some());
+    assert_eq!(skipped_checks(&guarded("Object"), &[])?, None);
+    assert_eq!(skipped_checks(&guarded("helper"), &[])?, None);
 
     let membership = |locale| {
         format!(
@@ -175,16 +175,51 @@ fn guarded_setup() -> Result<(), Box<dyn Error>> {
          if (wanted.indexOf(sorter.resolvedOptions().locale) !== -1) {{ assert(true); }}"
         )
     };
-    assert!(skipped_guard(&membership("qaa"))?.is_some());
-    assert_eq!(skipped_guard(&membership("en"))?, None);
+    assert!(skipped_checks(&membership("qaa"), &[])?.is_some());
+    assert_eq!(skipped_checks(&membership("en"), &[])?, None);
     assert_eq!(
-        skipped_guard(&format!("{} assert(true);", membership("qaa")))?,
+        skipped_checks(&format!("{} assert(true);", membership("qaa")), &[])?,
         None
     );
     assert_eq!(
-        skipped_guard(&format!("var x = fail(); {}", membership("qaa")))?,
+        skipped_checks(&format!("var x = fail(); {}", membership("qaa")), &[])?,
         None
     );
+    Ok(())
+}
+
+/// Discarded rejections and uncalled functions cannot signal a failed
+/// assertion to a synchronous script. Keep real invocations and handlers.
+#[test]
+fn unobserved_assertions() -> Result<(), Box<dyn Error>> {
+    let inert = "var root = this; function check() { assert.sameValue(root, 0); }";
+    let ignored = "(async function () { assert(false); })();";
+    assert_eq!(
+        skipped_checks(inert, &[])?.as_deref(),
+        Some("uninvoked-assertions")
+    );
+    assert_eq!(
+        skipped_checks(ignored, &[])?.as_deref(),
+        Some("discarded-async-assertions")
+    );
+    assert_eq!(skipped_checks(ignored, &["async"])?, None);
+    assert_eq!(skipped_checks(ignored, &["module"])?, None);
+    assert_eq!(
+        skipped_checks("(async () => { assert(false); })()", &[])?.as_deref(),
+        Some("discarded-async-assertions")
+    );
+    for subject in [
+        "function f() { return 'assert(false)'; }",
+        "function f() { pass(assert); }",
+        "function f() { assert(false); } f();",
+        "var result = f(); function f() { assert(false); }",
+        "(function () { assert(false); })();",
+        "(async function () { assert(false); })().catch(report);",
+        "assert(true); (async function () { assert(false); })();",
+        "function f() {} if (Object.keys(f).length) { assert(false); }",
+    ] {
+        assert_eq!(skipped_checks(subject, &[])?, None, "{subject}");
+    }
     Ok(())
 }
 

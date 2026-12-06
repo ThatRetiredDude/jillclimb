@@ -9,7 +9,7 @@ use std::iter::Peekable;
 use std::path::Path;
 
 use harness::{Ordered, Result};
-use support::{Support, frontmatter_lines, skipped_guard};
+use support::{Support, frontmatter_lines, skipped_checks};
 
 type Files = BTreeMap<String, Vec<u8>>;
 
@@ -152,7 +152,7 @@ fn execute(
     let mut missing =
         support.missing_in(meta.esid, &meta.features, &meta.locales, meta.frontmatter)?;
     if missing.is_none() && meta.expected == "ok" {
-        missing = skipped_guard(meta.body)?;
+        missing = skipped_checks(meta.body, &meta.flags)?;
     }
     let asynchronous = meta.flags.contains(&"async");
     let mode = match (meta.flags.contains(&"module"), asynchronous) {

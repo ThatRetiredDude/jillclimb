@@ -325,23 +325,34 @@ pub fn frontmatter_lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().flat_map(|line| line.split('\r'))
 }
 
-/// Some positive tests put every assertion in one optional branch. In
-/// this pin the compared globals are the same with and without the
-/// prelude. Probe the prerequisite apart from the unchanged subject.
-pub fn skipped_guard(body: &str) -> Result<Option<String>, Box<dyn Error>> {
+/// Withhold credit for unobserved checks in positive tests. In this
+/// pin the compared globals are the same with and without the prelude.
+/// Probe any prerequisite apart from the unchanged subject.
+pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<dyn Error>> {
     let start = body.trim_start();
     let global = (start.starts_with("if")
         || (start.starts_with("function") && body.contains("&&")))
         && body.contains("typeof");
     let locale =
         body.contains("resolvedOptions") && body.contains("indexOf") && body.contains("Intl.");
-    if !(global || locale) || !body.contains("assert") {
+    let end = body.trim_end();
+    let dormant = !flags.contains(&"async")
+        && !flags.contains(&"module")
+        && ((end.ends_with('}') && body.contains("function"))
+            || (end.trim_end_matches(';').ends_with("()") && body.contains("async")));
+    if !(global || locale || dormant) || !body.contains("assert") {
         return Ok(None);
     }
     let policy = Policy::default();
     let options = CompileOptions::default();
     let tree = run(parse(&Probe, body, options, &policy))?;
     let nodes = tree.nodes().ok_or("missing prerequisite syntax tree")?;
+    if dormant && let Some(reason) = unobserved_assertions(body, nodes) {
+        return Ok(Some(reason.to_owned()));
+    }
+    if !(global || locale) {
+        return Ok(None);
+    }
     let Some((prefix, condition)) = guarded_condition(body, nodes) else {
         return Ok(None);
     };
@@ -352,6 +363,77 @@ pub fn skipped_guard(body: &str) -> Result<Option<String>, Box<dyn Error>> {
         Value::Boolean(true) => Ok(None),
         Value::Boolean(false) => Ok(Some(format!("guard[{}]", condition.escape_debug()))),
         _ => Err("missing boolean guard result".into()),
+    }
+}
+
+// No ordinary calls or observable completion handlers. In synchronous
+// scripts an assertion thrown within an ignored async invocation only
+// rejects its promise. A declaration alone never runs its function body.
+fn unobserved_assertions(body: &str, nodes: &[Node]) -> Option<&'static str> {
+    let mut next = nodes.last()?.first_child;
+    let mut discarded = false;
+    let mut asserted = false;
+    while let Some(id) = next {
+        let statement = nodes.get(id.index())?;
+        next = statement.next;
+        let subtree = nodes.get(usize::try_from(statement.subtree_start).ok()?..id.index())?;
+        match statement.kind {
+            Kind::FunctionDeclaration | Kind::AsyncFunctionDeclaration => {}
+            Kind::ExpressionStatement => {
+                let call = nodes.get(statement.first_child?.index())?;
+                let mut function = nodes.get(call.first_child?.index())?;
+                if call.kind != Kind::Call || function.next.is_some() {
+                    return None;
+                }
+                while function.kind == Kind::Group {
+                    function = nodes.get(function.first_child?.index())?;
+                }
+                if !matches!(
+                    function.kind,
+                    Kind::AsyncFunctionExpression | Kind::AsyncArrow
+                ) {
+                    return None;
+                }
+                discarded = true;
+            }
+            Kind::Var | Kind::Let | Kind::Const => {
+                for node in subtree {
+                    if !matches!(
+                        node.kind,
+                        Kind::Binding
+                            | Kind::BindingIdentifier
+                            | Kind::Identifier
+                            | Kind::This
+                            | Kind::String
+                            | Kind::Number
+                            | Kind::Boolean
+                            | Kind::Null
+                    ) {
+                        return None;
+                    }
+                }
+                continue;
+            }
+            _ => return None,
+        }
+        for node in subtree {
+            if node.kind == Kind::Identifier && node.token.text(body)? == "assert" {
+                let mut owner = nodes.get(node.parent?.index())?;
+                if owner.kind == Kind::Member {
+                    owner = nodes.get(owner.parent?.index())?;
+                }
+                if owner.kind == Kind::Call && owner.span.start == node.span.start {
+                    asserted = true;
+                }
+            }
+        }
+    }
+    if !asserted {
+        None
+    } else if discarded {
+        Some("discarded-async-assertions")
+    } else {
+        Some("uninvoked-assertions")
     }
 }
 
