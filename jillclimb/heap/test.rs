@@ -768,6 +768,74 @@ fn rollback() {
     assert_eq!(heap.find(&host, &mut budget, &[0xdc00, 0]).unwrap(), None);
 }
 
+/// A failed registration rolls back its object and preserves earlier sites.
+/// A cache hit still observes cancellation and the current fuel policy.
+#[test]
+fn template_publication() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        finish(heap.reserve(&host, &mut budget, 6, 0)).unwrap();
+        let site = heap::TemplateSite {
+            program: 3,
+            target: 5,
+        };
+        let kind = ObjectKind::Array {
+            length: 1,
+            writable: false,
+        };
+        let mut batch = heap.batch();
+        let object = batch.create_object(&host, &mut budget, kind, None).unwrap();
+        assert_eq!(
+            batch.commit_template(&host, &mut budget, site, object),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(heap.kind(object), Err(Fault::InvalidState));
+        assert_eq!(heap.template(&host, &mut budget, site), Ok(None));
+        let mut batch = heap.batch();
+        let array = batch.create_object(&host, &mut budget, kind, None).unwrap();
+        batch.prevent_extensions(&host, &mut budget, array).unwrap();
+        batch
+            .commit_template(&host, &mut budget, site, array)
+            .unwrap();
+        let mut batch = heap.batch();
+        let other = batch.create_object(&host, &mut budget, kind, None).unwrap();
+        batch.prevent_extensions(&host, &mut budget, other).unwrap();
+        assert_eq!(
+            batch.commit_template(&host, &mut budget, site, other),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(heap.kind(other), Err(Fault::InvalidState));
+        assert_eq!(heap.template(&host, &mut budget, site), Ok(Some(array)));
+        let mut data = Packet::default();
+        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+        assert_eq!(
+            heap.write_snapshot(&mut out),
+            Err(SnapshotError::Fault(Fault::Unsupported))
+        );
+        assert_eq!(
+            heap.template(
+                &host,
+                &mut budget,
+                heap::TemplateSite { program: 4, ..site }
+            ),
+            Ok(None)
+        );
+        let mut restricted = policy;
+        restricted.set(Resource::Fuel, Limit::Finite(0));
+        assert_eq!(
+            heap.template(&host, &mut Budget::new(&restricted), site),
+            Err(Fault::Exhausted(Resource::Fuel))
+        );
+        host.cancelled.set(true);
+        assert_eq!(
+            heap.template(&host, &mut budget, site),
+            Err(Fault::Cancelled)
+        );
+    }
+}
+
 /// Root links are installed once. Prototype mutation rejects cycles,
 /// invalid handles and changing the intrinsic object prototype.
 #[test]

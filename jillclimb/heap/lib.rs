@@ -65,6 +65,7 @@ impl<H: HeapHost> Heap<H> {
                 replacements: 0,
                 units: 0,
                 last_string: None,
+                last_template: None,
             },
             floor: None,
         }
@@ -340,6 +341,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
             | Entry::Root(_)
+            | Entry::Template { .. }
             | Entry::String { .. }
             | Entry::Object(_)
             | Entry::Parameter(_)
@@ -387,6 +389,7 @@ impl<H: HeapHost> Heap<H> {
             Entry::RegisteredSymbol(key) => Ok(Some(key)),
             Entry::Empty
             | Entry::Root(_)
+            | Entry::Template { .. }
             | Entry::String { .. }
             | Entry::Object(_)
             | Entry::Parameter(_)
@@ -474,6 +477,25 @@ impl<H: HeapHost> Heap<H> {
         })
     }
 
+    /// Copy a declared number of UTF-16 units into reserved storage.
+    pub fn intern_iter(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        mut units: impl ExactSizeIterator<Item = u16>,
+    ) -> Result<StringId, Fault<H::Error>> {
+        self.create_string(host, budget, units.len(), |_, dest, budget| {
+            for slot in dest.iter_mut() {
+                budget.charge(host, Resource::Fuel, 1)?;
+                *slot = units.next().ok_or(Fault::InvalidState)?;
+            }
+            if units.next().is_some() {
+                return Err(Fault::InvalidState);
+            }
+            Ok(dest.len())
+        })
+    }
+
     /// UTF-8 byte length bounds the required UTF-16 capacity.
     pub fn intern_str(
         &mut self,
@@ -512,6 +534,37 @@ impl<H: HeapHost> Heap<H> {
         let mut buffer = [0u16; 20];
         let text = index_units(offset(index)?, &mut buffer).ok_or(Fault::Overflow)?;
         self.find(host, budget, text)
+    }
+
+    /// A template site is private to this realm and its retained code.
+    pub fn template(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        site: TemplateSite,
+    ) -> Result<Option<ObjectId>, Fault<H::Error>> {
+        let mut next = self.cursor.last_template;
+        while let Some(index) = next {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let Entry::Template {
+                site: current,
+                value,
+                previous,
+            } = self.slot(index)?
+            else {
+                return Err(Fault::InvalidState);
+            };
+            if value.index() >= index || previous.is_some_and(|p| p >= index) {
+                return Err(Fault::InvalidState);
+            }
+            if current == site {
+                budget.check(host)?;
+                return Ok(Some(value));
+            }
+            next = previous;
+        }
+        budget.check(host)?;
+        Ok(None)
     }
 
     pub fn create_object(
@@ -1186,6 +1239,10 @@ impl<H: HeapHost> Heap<H> {
         if self.floor.is_some() {
             return Err(SnapshotError::Busy);
         }
+        // TODO(anp) Preserve template sites once restore checks them against retained code.
+        if self.cursor.last_template.is_some() {
+            return Err(Fault::Unsupported.into());
+        }
         out.u32(encode(self.slots.as_ref().map_or(0, |s| s.as_ref().len()))?)?;
         out.u32(encode(self.units.as_ref().map_or(0, |s| s.as_ref().len()))?)?;
         out.u32(encode(self.cursor.slots)?)?;
@@ -1195,7 +1252,7 @@ impl<H: HeapHost> Heap<H> {
         }
         for slot in self.slots()? {
             let record = match slot.0 {
-                Entry::Empty => return Err(Fault::InvalidState.into()),
+                Entry::Empty | Entry::Template { .. } => return Err(Fault::InvalidState.into()),
                 // TODO(anp) Encode live parameter references when restore validates aliases.
                 Entry::Parameter(_)
                 | Entry::Property(Property {
@@ -1425,7 +1482,9 @@ impl<H: HeapHost> Heap<H> {
                     }
                     self.check_descriptor(d)?;
                 }
-                Entry::Empty | Entry::Parameter(_) => return Err(SnapshotError::Invalid),
+                Entry::Empty | Entry::Parameter(_) | Entry::Template { .. } => {
+                    return Err(SnapshotError::Invalid);
+                }
                 Entry::Root(None)
                 | Entry::String { .. }
                 | Entry::Symbol(_)
@@ -1730,6 +1789,13 @@ impl<H: HeapHost> Default for Heap<H> {
 /// Opaque typed storage for one heap record.
 #[derive(Clone, Copy, Default)]
 pub struct HeapSlot(Entry);
+
+/// An instruction offset in a retained realm-local program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TemplateSite {
+    pub program: u32,
+    pub target: u32,
+}
 
 /// Cursor over own keys in ECMAScript order. The cursor contains no
 /// borrowed data or hidden storage and only applies to its original heap.
@@ -2063,6 +2129,35 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         }
     }
 
+    /// The first evaluation publishes the frozen arrays and their site together.
+    pub fn commit_template(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        site: TemplateSite,
+        value: ObjectId,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        self.heap.writable(offset(value.index())?)?;
+        if self.heap.template(host, budget, site)?.is_some()
+            || !matches!(self.heap.kind(value)?, ObjectKind::Array { .. })
+            || !self
+                .heap
+                .test_integrity(host, budget, value, Integrity::Frozen)?
+        {
+            return Err(Fault::InvalidState);
+        }
+        let entry = Entry::Template {
+            site,
+            value,
+            previous: self.heap.cursor.last_template,
+        };
+        let index = self.heap.push(host, budget, entry)?;
+        self.heap.cursor.last_template = Some(index);
+        self.commit();
+        Ok(())
+    }
+
     pub fn commit(mut self) {
         self.cursor = self.heap.cursor;
     }
@@ -2267,6 +2362,7 @@ struct Cursor {
     replacements: usize,
     units: usize,
     last_string: Option<StringId>,
+    last_template: Option<u32>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2281,6 +2377,11 @@ enum Entry {
     },
     Symbol(Option<StringId>),
     RegisteredSymbol(StringId),
+    Template {
+        site: TemplateSite,
+        value: ObjectId,
+        previous: Option<u32>,
+    },
     Object(Object),
     Property(Property),
     Parameter(Value),

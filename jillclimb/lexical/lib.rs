@@ -125,7 +125,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                     return Err(Fault::InvalidState);
                 };
                 let units = program.text(text).ok_or(Fault::InvalidState)?;
-                let name = intern(self.host, self.budget, &mut properties, units)?;
+                let name = properties.intern_iter(self.host, self.budget, units)?;
                 if vars && split && declarations.variable_conflict(self.host, self.budget, name)? {
                     if kind == Declaration::LegacyVar {
                         continue;
@@ -384,7 +384,7 @@ where
 {
     let units = program.text(text).ok_or(Fault::InvalidState)?;
     heap.reserve(host, budget, 1, units.len()).await?;
-    intern(host, budget, heap, units)
+    heap.intern_iter(host, budget, units)
 }
 
 pub async fn intern_name<H, B>(
@@ -402,24 +402,6 @@ where
         return Err(Fault::InvalidState);
     };
     intern_text(host, budget, heap, program, text).await
-}
-
-fn intern<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    units: impl ExactSizeIterator<Item = u16>,
-) -> Result<StringId, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    heap.create_string(host, budget, units.len(), |_, dest, budget| {
-        for (slot, unit) in dest.iter_mut().zip(units) {
-            budget.charge(host, Resource::Fuel, 1)?;
-            *slot = unit;
-        }
-        Ok(dest.len())
-    })
 }
 
 const fn variable(kind: Declaration) -> bool {
