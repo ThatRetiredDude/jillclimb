@@ -52,19 +52,20 @@ fn getter_order() {
     );
 }
 
-/// A cause inherited through a getter runs after message conversion
-/// and produces an own property even when it is undefined.
+/// The provided new target controls the prototype. A cause inherited
+/// through a getter remains an own property even when it is undefined.
 #[test]
-fn inherited_cause() {
+fn custom_new_target() {
     check(
         r#"
+        function Target() {}
         let log = "";
         const message = { toString() { log += "a"; return 17; } };
         const options = Object.create({ get cause() { log += "b"; } });
-        const e = new RangeError(message, options);
+        const e = Reflect.construct(RangeError, [message, options], Target);
         const c = Object.getOwnPropertyDescriptor(e, "cause");
         log === "ab" && e.message === "17" && Error.isError(e) &&
-          Object.getPrototypeOf(e) === RangeError.prototype &&
+          Object.getPrototypeOf(e) === Target.prototype &&
           c.value === undefined && c.writable && c.configurable && !c.enumerable
     "#,
     );
@@ -81,6 +82,22 @@ fn suppressed_values() {
         e.error === current && e.suppressed === current &&
           e.toString() === "SuppressedError: true" &&
           Error.isError(e) && !Object.hasOwn(e, "cause")
+    "#,
+    );
+}
+
+/// Converting raw integers uses the intrinsic decimal formatter. The
+/// execution never reads the guest-writable prototype method.
+#[test]
+fn integer_formatting() {
+    check(
+        r#"
+        BigInt.prototype.toString = function () { throw "wrong function"; };
+        const value = BigInt("9007199254740993");
+        const e = Error(value);
+        e.name = value;
+        e.message === "9007199254740993" &&
+          String(e) === "9007199254740993: 9007199254740993"
     "#,
     );
 }
