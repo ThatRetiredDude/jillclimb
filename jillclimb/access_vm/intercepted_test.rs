@@ -408,3 +408,61 @@ fn distinct_receiver_traps() {
         );
     }
 }
+
+/// A super assignment whose receiver is a namespace first honors the
+/// original base. Reading an uninitialized receiver export can throw.
+#[test]
+fn namespace_receiver() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let ns = ready(heap.create_namespace(&Local, &mut budget, 0)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 4, 1)).unwrap();
+        let name = heap.intern_index(&Local, &mut budget, 1).unwrap();
+        let mut batch = heap.batch();
+        let cell = batch.create_export(&Local, &mut budget, 1, None).unwrap();
+        batch.commit();
+        heap.prepend_export(
+            &Local,
+            &mut budget,
+            ns,
+            name,
+            heap::NamespaceTarget::Cell(cell),
+        )
+        .unwrap();
+        let base = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let receiver = Value::Object(ns);
+        let value = Value::Number(9.0);
+        let action = Action::SetFrom {
+            base,
+            value,
+            strict: true,
+        };
+        let step = ready(resolved(
+            &Local,
+            &mut budget,
+            &mut heap,
+            receiver,
+            PropertyKey::String(name),
+            action,
+        ))
+        .unwrap();
+        let next = requested(
+            &heap,
+            step,
+            Intrinsic::ReflectSet,
+            &[Value::Object(base), Value::String(name), value, receiver],
+        );
+        let result = ready(resume_resolved(
+            &Local,
+            &mut budget,
+            &mut heap,
+            next,
+            Err(receiver),
+        ))
+        .unwrap();
+        assert_eq!(complete(result), BuiltinStep::Throw(receiver));
+    }
+}

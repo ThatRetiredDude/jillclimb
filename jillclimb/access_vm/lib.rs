@@ -372,10 +372,7 @@ impl Reference {
         };
         if let Action::SetFrom { base, .. } = self.action
             && let Value::Object(id) = self.receiver
-            && matches!(
-                heap.kind(id)?,
-                ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
-            )
+            && descriptor_value::requires_dispatch(heap.kind(id)?)
         {
             // The original base controls setters and writability. An exotic
             // receiver controls its own descriptor and the final definition.

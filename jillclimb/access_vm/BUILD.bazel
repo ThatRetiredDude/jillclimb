@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/bigint_store",
         "//jillclimb/call",
         "//jillclimb/coerce",
+        "//jillclimb/descriptor_value",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/length",
