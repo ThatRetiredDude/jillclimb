@@ -24,6 +24,7 @@ interpreter_library(
         "//jillclimb/operand",
         "//jillclimb/operators",
         "//jillclimb/policy",
+        "//jillclimb/template",
         "//jillclimb/value",
         "//jillclimb/vm_flow",
         "//jillclimb/vm_function",

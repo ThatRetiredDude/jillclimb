@@ -72,7 +72,6 @@ impl<'a> Action<'a> {
             | Instruction::CallList { .. }
             | Instruction::DisposeResult { .. }
             | Instruction::CallEval { .. }
-            | Instruction::Template { .. }
             | Instruction::Await { .. }
             | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
@@ -102,6 +101,9 @@ impl<'a> Action<'a> {
             }
             Instruction::CopyDataProperties { dst, src, count } => {
                 return Self::copy(slots, dst, src, count);
+            }
+            Instruction::Template { dst, .. } => {
+                Self::Heap(HeapAction::Literal(dst, Literal::Template))
             }
             Instruction::NewObject { dst } => {
                 Self::Heap(HeapAction::Property(Property::Object(dst)))
@@ -327,8 +329,15 @@ impl<'a> Action<'a> {
             Constant::Null => Value::Null,
             Constant::Boolean(value) => Value::Boolean(value),
             Constant::Number(value) => Value::Number(value),
-            Constant::String(text) => return Ok(Self::Heap(HeapAction::Literal(dst, text))),
-            Constant::BigInt(limbs) => return Ok(Self::Heap(HeapAction::Integer(dst, limbs))),
+            Constant::String(text) => {
+                return Ok(Self::Heap(HeapAction::Literal(dst, Literal::String(text))));
+            }
+            Constant::BigInt(limbs) => {
+                return Ok(Self::Heap(HeapAction::Literal(
+                    dst,
+                    Literal::Integer(limbs),
+                )));
+            }
             _ => return Err(Fault::InvalidState),
         };
         Ok(Self::Direct(Step::Write(dst, value)))
@@ -341,8 +350,7 @@ pub enum HeapAction<'a> {
     StoreBlockFunction(ConstantId, Value),
     Property(Property),
     Expression(Register, Expression),
-    Literal(Register, Text),
-    Integer(Register, Limbs),
+    Literal(Register, Literal),
     This(Register),
     NewTarget(Register),
     Function(FunctionAction),
@@ -391,14 +399,10 @@ impl HeapAction<'_> {
             Self::Expression(dst, op) => {
                 return pin!(op.run(host, budget, heap, integers, dst)).await;
             }
-            Self::Literal(dst, text) => {
-                let id = pin!(lexical::intern_text(host, budget, heap, program, text)).await?;
-                Step::Write(dst, Value::String(id))
-            }
-            Self::Integer(dst, limbs) => {
-                let words = program.limbs(limbs).ok_or(Fault::InvalidState)?;
-                let id = pin!(bigint_ops::constant(host, budget, integers, words)).await?;
-                Step::Write(dst, Value::BigInt(id))
+            Self::Literal(dst, literal) => {
+                let value =
+                    pin!(literal.value(host, budget, heap, integers, program, context)).await?;
+                Step::Write(dst, value)
             }
             Self::This(dst) => {
                 let value =
@@ -467,6 +471,47 @@ impl HeapAction<'_> {
             }
         };
         Ok(direct.into())
+    }
+}
+
+/// Literals backed by the realm's stores.
+pub enum Literal {
+    String(Text),
+    Integer(Limbs),
+    Template,
+}
+
+impl Literal {
+    async fn value<H, B>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        integers: &mut BigInts<H>,
+        program: &Program<B>,
+        context: &Cursor,
+    ) -> Result<Value, Fault<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+        B: AsRef<[u8]>,
+    {
+        match self {
+            Self::Template => {
+                let code = context.code.ok_or(Fault::InvalidState)?;
+                let object =
+                    pin!(template::get(host, budget, heap, program, code, context.pc)).await?;
+                Ok(Value::Object(object))
+            }
+            Self::String(text) => {
+                let id = pin!(lexical::intern_text(host, budget, heap, program, text)).await?;
+                Ok(Value::String(id))
+            }
+            Self::Integer(limbs) => {
+                let words = program.limbs(limbs).ok_or(Fault::InvalidState)?;
+                let id = pin!(bigint_ops::constant(host, budget, integers, words)).await?;
+                Ok(Value::BigInt(id))
+            }
+        }
     }
 }
 

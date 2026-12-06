@@ -534,14 +534,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Action::Heap(op) => {
                     let heap = pin!(self.heap(budget, heap)).await?;
                     *dirty = true;
-                    // Retain the original only if a closure is actually
-                    // created. All closures from this run share the copy.
+                    // Closures and tagged template sites share the executing
+                    // script's realm-local code identity.
                     if context.code.is_none()
                         && matches!(
                             instruction,
                             Instruction::Closure { .. }
                                 | Instruction::NamedClosure { .. }
                                 | Instruction::DefineMethod { .. }
+                                | Instruction::Template { .. }
                         )
                     {
                         let original = root.ok_or(Fault::InvalidState)?;

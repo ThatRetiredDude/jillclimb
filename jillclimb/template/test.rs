@@ -6,7 +6,7 @@ use bytecode::{Instruction, Program, Target};
 use heap::{Heap, Integrity, ObjectKind, TemplateSite};
 use host::{Local, run};
 use intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb::{CompileOptions, Policy, compile};
+use jillclimb::{CompileOptions, Policy, Realm, compile};
 use policy::{Budget, Fault, Limit, Resource};
 use programs::CodeId;
 use property::Kind;
@@ -225,4 +225,51 @@ fn fuel_rollback() {
             }
         }
     }
+}
+
+/// Guest calls receive the saved method base and unconverted substitutions
+/// in evaluation order. Distinct sites have distinct frozen arrays.
+#[test]
+fn tagged_execution() {
+    let policy = Policy::default();
+    for source in [
+        "let f = s => s; let g = () => f`x`; let a = g(); let b = g(); a === b && a.raw === b.raw && a !== f`x`",
+        "let f = function(s, v) { return this === obj && v === obj; }; let obj = {tag: f}; (obj.tag)`${obj}`",
+        r"let f = s => s; let a = f`\uD800${0}\xZ`; a[0] === '\uD800' && a[1] === undefined && a.raw[1] === '\\xZ'",
+        "let n = 0; let f = (s, a, b) => a === 1 && b === 2 && n === 2; f`${++n}${++n}`",
+        "let f = s => s; let a = f`x`; Object.isFrozen(a) && Object.isFrozen(a.raw) && Object.getPrototypeOf(a.raw) === Array.prototype",
+        r"String.raw`\xZ${42}\n` === '\\xZ42\\n'",
+        "let f = s => s; let a = f`x`; a[0] = 0; a.raw[0] = 1; a.raw = 2; a[0] === 'x' && a.raw[0] === 'x'",
+    ] {
+        let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        for _ in 0..2 {
+            let result = run(Realm::new(&Local, &policy).execute(&code));
+            assert!(
+                matches!(result, Ok(Value::Boolean(true))),
+                "{source}: {result:?}"
+            );
+        }
+    }
+}
+
+/// The identity belongs to retained code, even after the original program
+/// is dropped and another script has been evaluated in the same realm.
+#[test]
+fn retained_site() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let source = "() => (s => s)`same`";
+    let mut functions = Vec::new();
+    for _ in 0..2 {
+        let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        let Value::Object(f) = run(realm.execute(&code)).unwrap() else {
+            panic!("expected closure");
+        };
+        functions.push(f);
+    }
+    let call = |f| run(realm.call(f, Value::Undefined, &[])).unwrap();
+    let first = call(functions[0]);
+    assert!(matches!(first, Value::Object(_)));
+    assert_ne!(first, call(functions[1]));
+    assert_eq!(first, call(functions[0]));
 }
