@@ -252,3 +252,69 @@ fn class_homes() {
     ",
     );
 }
+
+/// Escaped arrows share a derived constructor's binding before and after
+/// restore. A repeated super call constructs the base but cannot replace
+/// the receiver or initialize its private field twice.
+#[test]
+fn retained_derived_receiver() {
+    let setup = program(
+        "
+        let bases = 0, fields = 0;
+        class Base {
+            constructor() { this.target = new.target; ++bases }
+        }
+        class Derived extends Base {
+            #value = ++fields;
+            constructor(get = () => this) {
+                return { get, bind: () => super(), read: () => this.#value }
+            }
+        }
+        class Child extends Derived {}
+        const handles = new Child();
+        ",
+    );
+    let bind = program(
+        "
+        let absent = false;
+        try { handles.get() } catch (e) { absent = e instanceof ReferenceError }
+        const receiver = handles.bind();
+        absent && receiver.target === Child && receiver instanceof Child &&
+            receiver === handles.get() && handles.read() === 1 && bases === 1
+        ",
+    );
+    let repeat = program(
+        "
+        let duplicate = false;
+        try { handles.bind() } catch (e) { duplicate = e instanceof ReferenceError }
+        duplicate && receiver === handles.get() && handles.read() === 1 &&
+            bases === 2 && fields === 1
+        ",
+    );
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        for policy in [Policy::default(), Policy::permissive()] {
+            let original = Realm::new(&Local, &policy);
+            run(original.execute(&setup)).unwrap();
+            let mut resumed = None;
+            for step in [&bind, &repeat] {
+                let mut output = Output::new(encoding);
+                let checkpoint = resumed
+                    .as_ref()
+                    .unwrap_or(&original)
+                    .snapshot(&mut output)
+                    .unwrap();
+                let restored = run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &checkpoint,
+                    &mut output.input(),
+                ))
+                .unwrap();
+                for realm in [&restored, &original] {
+                    assert_eq!(run(realm.execute(step)).unwrap(), Value::Boolean(true));
+                }
+                resumed = Some(restored);
+            }
+        }
+    }
+}
