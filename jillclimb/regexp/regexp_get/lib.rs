@@ -10,9 +10,9 @@ use intrinsic::{Builtin, Intrinsic, Key, RegExpMethod};
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
 use property::{Descriptor, Kind};
-use value::{ObjectId, PropertyKey, StringId, Value};
+use value::{ObjectId, StringId, Value};
 
-pub use access::Get;
+pub use access::{Get, named as lookup};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -294,22 +294,6 @@ where
     Ok(TYPE_ERROR)
 }
 
-pub fn lookup<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    id: ObjectId,
-    key: &[u16],
-) -> Result<Get, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let Some(key) = heap.find(host, budget, key)? else {
-        return Ok(Get::Value(Value::Undefined));
-    };
-    access::get(host, budget, heap, id, PropertyKey::String(key))
-}
-
 pub fn read<H>(
     host: &H,
     budget: &mut Budget,
@@ -397,6 +381,7 @@ where
         Ok(value) => value,
         Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),
     };
+    heap.check_value(value)?;
     let next = resume.next;
     let input = match resume.after {
         After::Get => Input::Value(value),
@@ -442,10 +427,13 @@ where
                     input = Input::Flags(Flags::new(id));
                     continue;
                 }
-                let step = if matches!(
-                    kind,
-                    ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Source))
-                ) {
+                // An aliased source getter can allocate arbitrary-length text.
+                // Native flags collection reserves room for just eight letters.
+                let step = if matches!(next, Next::Source(_))
+                    && matches!(
+                        kind,
+                        ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Source))
+                    ) {
                     pin!(source(host, budget, heap, receiver)).await?
                 } else if let ObjectKind::Builtin(Builtin::RegExp(method)) = kind
                     && flag(method).is_some()

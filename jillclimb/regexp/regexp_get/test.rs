@@ -219,3 +219,39 @@ fn resume_checks_budget() {
     ));
     assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
 }
+
+/// A source getter installed as "flags" needs its own guest frame, because
+/// its output can exceed the eight units reserved for an intrinsic flags read.
+#[test]
+fn aliased_source_getter() {
+    let mut f = Realm::new();
+    let key = PropertyKey::String(f.heap.intern_str(&Local, &mut f.budget, "flags").unwrap());
+    let getter = f
+        .heap
+        .create_object(
+            &Local,
+            &mut f.budget,
+            ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Source)),
+            None,
+        )
+        .unwrap();
+    let desc = Descriptor {
+        configurable: true,
+        enumerable: false,
+        kind: Kind::Accessor {
+            get: Some(getter),
+            set: None,
+        },
+    };
+    assert!(
+        f.heap
+            .define(&Local, &mut f.budget, f.id, key, desc.into())
+            .unwrap()
+    );
+    let step = ready(begin_flags(&Local, &mut f.budget, &mut f.heap, f.id)).unwrap();
+    let state = call(step, getter, f.id);
+    assert!(matches!(
+        f.delivered(state, Err(Value::Null)),
+        CallStep::Complete(BuiltinStep::Throw(Value::Null))
+    ));
+}
