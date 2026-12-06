@@ -678,3 +678,70 @@ fn restored_function_scope() {
         Value::Object(arrow)
     );
 }
+
+/// Construction requires an object receiver and a constructable
+/// new.target. A guest arrow retaining the receiver survives both encodings.
+#[test]
+fn constructor_scope_and_wrong_target() {
+    let policy = Policy::permissive();
+    let original = Realm::new(&Local, &policy);
+    let eval = |src: &str| {
+        let code = run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
+        run(original.execute(&code)).unwrap()
+    };
+    let Value::Object(class) =
+        eval("class C {constructor(){this.show=()=>this}} var obj=new C(); C")
+    else {
+        panic!()
+    };
+    let Value::Object(arrow) = eval("obj.show") else {
+        panic!()
+    };
+    let Value::String(string) = eval("'z'") else {
+        panic!()
+    };
+    let object = eval("obj");
+    for format in [Encoding::Fixed, Encoding::Varint] {
+        let mut data = Output::new(format);
+        let checkpoint = original.snapshot(&mut data).unwrap();
+        let copy = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut data.input(),
+        ))
+        .unwrap();
+        assert_eq!(
+            run(copy.call(arrow, Value::Undefined, &[])).unwrap(),
+            object
+        );
+        let mut input = data.input();
+        let mut records = Vec::new();
+        while let Some(atom) = input.read().unwrap() {
+            records.push(atom);
+        }
+        let at=records.windows(7).position(|row|matches!(row,[Atom::U8(7),Atom::U32(_),Atom::U32(callee),Atom::U8(6),Atom::U32(_),Atom::U8(1),Atom::U32(target)] if *callee==class.index() && *target==class.index())).unwrap();
+        for receiver in [true, false] {
+            let mut bad = records.clone();
+            if receiver {
+                bad[at + 3] = Atom::U8(5);
+                bad[at + 4] = Atom::U32(string.index());
+            } else {
+                bad[at + 6] = Atom::U32(arrow.index());
+            }
+            let mut data = Output::new(format);
+            for atom in bad {
+                data.write(atom).unwrap();
+            }
+            assert!(matches!(
+                run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &checkpoint,
+                    &mut data.input()
+                )),
+                Err(SnapshotError::Invalid)
+            ));
+        }
+    }
+}
