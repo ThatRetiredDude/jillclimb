@@ -473,6 +473,20 @@ fn module_captures() {
         let restored = run(Realm::restore(
             &Local,
             &stricter,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        assert_eq!(run(restored.execute(&next)).unwrap(), Value::Number(42.0));
+        assert_eq!(run(original.execute(&read)).unwrap(), Value::Number(41.0));
+        assert_eq!(run(original.execute(&next)).unwrap(), Value::Number(42.0));
+        assert_eq!(run(restored.execute(&read)).unwrap(), Value::Number(42.0));
+        assert!(matches!(
+            run(restored.execute(&module)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Modules)))
+        ));
+    }
+}
 
 /// Properties, lexical aliases and queued reactions retain one integer
 /// identity. Both formats restore the same canonical limbs and spent fuel.
@@ -501,17 +515,6 @@ fn bigint_references() {
             &mut output.input(),
         ))
         .unwrap();
-        assert_eq!(run(restored.execute(&next)).unwrap(), Value::Number(42.0));
-        assert_eq!(run(original.execute(&read)).unwrap(), Value::Number(41.0));
-        assert_eq!(run(original.execute(&next)).unwrap(), Value::Number(42.0));
-        assert_eq!(run(restored.execute(&read)).unwrap(), Value::Number(42.0));
-        assert!(matches!(
-            run(restored.execute(&module)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Modules)))
-        ));
-    }
-}
-
         for instance in [&original, &restored] {
             instance
                 .with_bigint(id, |negative, limbs| {
