@@ -37,11 +37,13 @@ pub struct ReadLease<'a, T, L: Lock<Option<T>>> {
 }
 
 impl<'a, T, L: Lock<Option<T>>> ReadLease<'a, T, L> {
-    // Match either lease directly on entry. Wrapping a lease in a Result
-    // can duplicate the whole guest state on the native stack.
+    // Borrow the transfer before applying `?` and match the resulting
+    // lease directly. Intermediate results can duplicate the whole
+    // guest state on the native stack.
     pub fn new(lock: &'a L) -> Option<Self> {
+        let mut transfer = lock.acquire();
         Some(Self {
-            owned: lock.acquire()?,
+            owned: transfer.as_mut()?.take(),
             lock,
         })
     }
@@ -66,9 +68,10 @@ pub struct WriteLease<'a, T, L: Lock<Option<T>>> {
 
 impl<'a, T, L: Lock<Option<T>>> WriteLease<'a, T, L> {
     pub fn new(lock: &'a L) -> Option<Self> {
+        let mut transfer = lock.acquire();
         Some(Self {
             slot: ReadLease {
-                owned: lock.acquire()?,
+                owned: transfer.as_mut()?.take(),
                 lock,
             },
             changes: Changes { pending: false },
