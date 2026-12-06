@@ -1,0 +1,47 @@
+load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+    deps = ["//jillclimb/ucd/cldr_xml"],
+)
+
+genrule(
+    name = "patterns",
+    srcs = [
+        "@cldr//:common/main/en.xml",
+        "@cldr//:common/main/root.xml",
+    ],
+    outs = ["patterns.in"],
+    cmd = "$(location :generate) $(location @cldr//:common/main/en.xml) " +
+          "$(location @cldr//:common/main/root.xml) > $@",
+    tools = [":generate"],
+)
+
+interpreter_library(
+    name = "relative_format",
+    src = "lib.rs",
+    compile_data = [":patterns"],
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/number_localize",
+        "//jillclimb/number_round",
+        "//jillclimb/number_style",
+        "//jillclimb/policy",
+        "//jillclimb/relative_style",
+    ],
+)
+
+host_test(
+    name = "relative_format_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":relative_format",
+        "//jillclimb/number_localize",
+        "//jillclimb/number_round",
+        "//jillclimb/numbering_system",
+        "//jillclimb/policy",
+        "//jillclimb/relative_style",
+    ],
+)
