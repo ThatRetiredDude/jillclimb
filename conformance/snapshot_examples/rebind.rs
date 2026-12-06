@@ -67,6 +67,23 @@ fn rebind_parked_callback() {
     );
 }
 
+/// Clearing the global does not clear a parked alias. The first resumed
+/// job still requires a new grant, even inside a guest exception handler.
+#[test]
+fn rebind_awaited_callback() {
+    for body in [
+        "(async()=>{try{return f(await 3)}catch(e){return 99}})().then(f);",
+        "async function* g(){try{const n=f(await 3); f(await n)}catch(e){return 99}}
+         g().next();",
+        "function C(){return {set length(n){if(n===1)f(this[0])}}}
+         Array.fromAsync.call(C, {0:3,length:1}, x=>{try{return f(x)}catch(e){return 99}});",
+    ] {
+        let source =
+            format!("(function(f){{record=null; {body} return record===null && f}})(record)");
+        check_rebinding(&source, 1);
+    }
+}
+
 fn check_rebinding(source: &str, parked: usize) {
     for policy in [Policy::default(), Policy::permissive()] {
         let setup = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
