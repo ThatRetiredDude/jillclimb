@@ -38,3 +38,12 @@ host_test(
         "//jillclimb/value",
     ],
 )
+
+host_test(
+    name = "hooks_test",
+    src = "hooks_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
