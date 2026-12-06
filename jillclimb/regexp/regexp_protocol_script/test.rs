@@ -361,3 +361,51 @@ fn proxy_constructor_selection() {
     "#,
     );
 }
+
+/// A zero-width match updates legacy history even without a split.
+/// On nonempty input the splitter never tries the terminal position.
+#[test]
+fn last_split_attempt() {
+    check(
+        r#"
+        const split = RegExp.prototype[Symbol.split];
+        const pieces = split.call(/^()|()$/v, "ab");
+        const first = RegExp.input === "ab" && RegExp.lastMatch === "" &&
+            RegExp.leftContext === "" && RegExp.rightContext === "ab";
+        const tail = split.call(/$/, "xy");
+        pieces.length === 1 && pieces[0] === "ab" && first &&
+            tail.length === 1 && tail[0] === "xy" && RegExp.input === "ab"
+        "#,
+    );
+}
+
+/// A failing lastIndex write precedes the legacy history update.
+/// Earlier successful matches, including one from coercion, stay visible.
+#[test]
+fn rejected_index_write_keeps_history() {
+    check(
+        r#"
+        const sticky = /(x)/y;
+        const replace = sticky[Symbol.replace];
+        if (replace.call(sticky, "x", "y") !== "y") throw 1;
+        sticky.lastIndex = 0;
+        Object.defineProperty(sticky, "lastIndex", { writable: false });
+        if (!/(old)/.test("old")) throw 2;
+        let rejected = 0;
+        try { sticky.test("x"); } catch(e) { if (e instanceof TypeError) ++rejected; }
+        const kept = RegExp.$1 === "old";
+        try { replace.call(sticky, "x", "y"); }
+        catch(e) { if (e instanceof TypeError) ++rejected; }
+        const same = RegExp.$1 === "old";
+        const global = /(x)/g;
+        global.lastIndex = { valueOf() {
+            if (/(inner)/.exec("!inner?")[1] !== "inner") throw 3;
+            return 0;
+        }};
+        Object.defineProperty(global, "lastIndex", { writable: false });
+        try { global.exec("x"); } catch(e) { if (e instanceof TypeError) ++rejected; }
+        kept && same && rejected === 3 && RegExp.$1 === "inner" &&
+            RegExp.input === "!inner?" && RegExp.leftContext === "!"
+        "#,
+    );
+}
