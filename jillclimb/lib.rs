@@ -9,6 +9,8 @@ use parser::ParseError;
 use policy::Budget;
 
 pub use bytecode::{CodeHost, CompileOptions, Goal, Program};
+pub use environment::{EnvironmentHost, EnvironmentSlot};
+pub use heap::{HeapHost, HeapSlot};
 pub use lower::{LowerFrame, LowerHost};
 pub use parser::{Kind, Node, ParseFrame, ParseHost, Tree};
 pub use policy::{Fault, Host, Limit, Policy, Resource};

@@ -8,7 +8,8 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
-    CodeHost, Host, LowerFrame, LowerHost, Node, ParseFrame, ParseHost, Runtime, Value,
+    CodeHost, EnvironmentHost, EnvironmentSlot, HeapHost, HeapSlot, Host, LowerFrame, LowerHost,
+    Node, ParseFrame, ParseHost, Runtime, Value,
 };
 
 /// A host for bounded, deterministic tests. Its storage requests complete
@@ -49,6 +50,30 @@ impl CodeHost for Local {
 
     async fn bytecode_buffer(&self, bytes: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
         storage(bytes)
+    }
+}
+
+impl HeapHost for Local {
+    type HeapSlots = Vec<HeapSlot>;
+    type StringUnits = Vec<u16>;
+
+    async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+        storage(count)
+    }
+
+    async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
+        storage(count)
+    }
+}
+
+impl EnvironmentHost for Local {
+    type EnvironmentBuffer = Vec<EnvironmentSlot>;
+
+    async fn environment_buffer(
+        &self,
+        slots: usize,
+    ) -> Result<Self::EnvironmentBuffer, Self::Error> {
+        storage(slots)
     }
 }
 

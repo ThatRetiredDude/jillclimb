@@ -8,12 +8,14 @@ use core::fmt;
 use core::future::Future;
 
 use bytecode::{Condition, Constant, Goal, Instruction, Program, Register, Target};
+use environment::{EnvironmentHost, EnvironmentId, Environments};
+use heap::{Heap, HeapHost};
 use operators::{binary, to_boolean, unary};
-use policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use value::Value;
+use policy::{Budget, Fault, Limit, Policy, Resource};
+use value::{StringId, Value};
 
 /// Execution services. Compiled programs never contain these capabilities.
-pub trait Runtime: Host {
+pub trait Runtime: HeapHost + EnvironmentHost {
     type Lock<T>: Lock<T>;
     type Registers: AsRef<[Value]> + AsMut<[Value]>;
 
@@ -49,15 +51,32 @@ impl<T> Lock<T> for Cell<Option<T>> {
 /// One isolated guest instance. Cumulative execution charges survive calls.
 pub struct Realm<'h, H: Runtime> {
     host: &'h H,
-    state: H::Lock<Budget>,
+    state: H::Lock<State<H>>,
 }
 
 impl<'h, H: Runtime> Realm<'h, H> {
     pub fn new(host: &'h H, policy: &Policy) -> Self {
         Self {
             host,
-            state: H::Lock::occupied(Budget::new(policy)),
+            state: H::Lock::occupied(State {
+                budget: Budget::new(policy),
+                heap: None,
+                environments: Environments::new(),
+            }),
         }
+    }
+
+    /// Inspect UTF-16 code units, including unpaired surrogates. The handle
+    /// must originate in this realm. Execution stays excluded during the read.
+    pub fn with_string<T>(
+        &self,
+        id: StringId,
+        read: impl FnOnce(&[u16]) -> T,
+    ) -> Result<T, ExecutionError<H::Error>> {
+        let lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let state = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        Ok(read(heap.string(id)?))
     }
 
     /// Run verified instructions without consuming or reparsing the program.
@@ -67,7 +86,11 @@ impl<'h, H: Runtime> Realm<'h, H> {
         B: AsRef<[u8]>,
     {
         let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
-        let budget = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let State {
+            budget,
+            heap,
+            environments,
+        } = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
         let host = self.host;
         budget.check(host)?;
         for (resource, size) in [
@@ -99,11 +122,30 @@ impl<'h, H: Runtime> Realm<'h, H> {
             *slot = Value::Undefined;
         }
         let mut cursor = Target(0);
+        let mut scope = EnvironmentId::GLOBAL;
         loop {
             memory.charge(host, Resource::Fuel, 1)?;
             let instruction = program.instruction(cursor).ok_or(Fault::InvalidState)?;
             cursor.0 = cursor.0.checked_add(1).ok_or(Fault::Overflow)?;
             let (dst, value) = match instruction {
+                Instruction::EnterScope => {
+                    environments.reserve(host, &mut memory, 1).await?;
+                    scope = environments.nest(scope)?;
+                    continue;
+                }
+                Instruction::LeaveScope => {
+                    scope = environments.outer(scope)?.ok_or(Fault::InvalidState)?;
+                    continue;
+                }
+                // TODO(anp) Dispatch declarations and reads with the global object.
+                Instruction::Declare { .. }
+                | Instruction::Initialize { .. }
+                | Instruction::LoadName { .. }
+                | Instruction::StoreName { .. }
+                | Instruction::TypeofName { .. }
+                | Instruction::CloneScope => {
+                    return Err(Fault::Unsupported.into());
+                }
                 Instruction::Move { dst, src } => (dst, read(slots, src)?),
                 Instruction::Jump { target } => {
                     cursor = target;
@@ -133,6 +175,24 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         Constant::Null => Value::Null,
                         Constant::Boolean(value) => Value::Boolean(value),
                         Constant::Number(value) => Value::Number(value),
+                        Constant::String(text) => {
+                            let units = program.text(text).ok_or(Fault::InvalidState)?;
+                            let heap = heap.get_or_insert_with(Heap::new);
+                            let len = units.len();
+                            heap.reserve(host, &mut memory, 1, len).await?;
+                            Value::String(heap.create_string(
+                                host,
+                                &mut memory,
+                                len,
+                                |_, dest, budget| {
+                                    for (slot, unit) in dest.iter_mut().zip(units) {
+                                        budget.charge(host, Resource::Fuel, 1)?;
+                                        *slot = unit;
+                                    }
+                                    Ok(len)
+                                },
+                            )?)
+                        }
                         _ => return Err(Fault::Unsupported.into()),
                     };
                     (dst, value)
@@ -145,12 +205,18 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     right,
                 } => (dst, binary(op, read(slots, left)?, read(slots, right)?)?),
                 Instruction::Return { src } => return Ok(read(slots, src)?),
-                _ => return Err(Fault::Unsupported.into()),
+                _ => return Err(Fault::InvalidState.into()),
             };
             let index = usize::try_from(dst.0).map_err(|_| Fault::Overflow)?;
             *slots.get_mut(index).ok_or(Fault::InvalidState)? = value;
         }
     }
+}
+
+struct State<H: Runtime> {
+    budget: Budget,
+    heap: Option<Heap<H>>,
+    environments: Environments<H>,
 }
 
 struct Lease<'a, T, L: Lock<T>> {

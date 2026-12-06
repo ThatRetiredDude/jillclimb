@@ -6,6 +6,8 @@ interpreter_library(
     visibility = ["//visibility:public"],
     deps = [
         "//jillclimb/bytecode",
+        "//jillclimb/environment",
+        "//jillclimb/heap",
         "//jillclimb/lower",
         "//jillclimb/parser",
         "//jillclimb/policy",
