@@ -816,3 +816,136 @@ fn staged_getters() {
     assert!(realm.descriptor(target, "third").is_none());
     assert!(!realm.heap.has_work());
 }
+
+/// Prototype queries coerce the key before checking the receiver. Static
+/// methods reject nullish targets first, and preserve symbols from hooks.
+#[test]
+fn property_coercion_order() {
+    let mut realm = Realm::new();
+    let key = realm.object(Value::Null);
+    let getter = realm.heap.intrinsic(Intrinsic::Object).unwrap();
+    realm.put(key, "toString", Value::Object(getter));
+    let args = [Value::Object(key)];
+    let call = Call {
+        receiver: Value::Null,
+        new_target: None,
+        args: &args,
+    };
+    for method in [
+        ObjectMethod::HasOwnProperty,
+        ObjectMethod::PropertyIsEnumerable,
+    ] {
+        let CallStep::Call {
+            callee,
+            receiver,
+            resume,
+            ..
+        } = realm.begin(method, call)
+        else {
+            panic!()
+        };
+        assert_eq!(callee, getter);
+        assert_eq!(receiver, Value::Object(key));
+        let CallStep::Complete(step) = realm.resume(resume, call, Err(Value::Number(3.0))) else {
+            panic!()
+        };
+        assert_eq!(step, BuiltinStep::Throw(Value::Number(3.0)));
+    }
+    assert_eq!(
+        realm.call(
+            ObjectMethod::HasOwn,
+            Value::Null,
+            &[Value::Null, Value::Object(key)]
+        ),
+        TYPE_ERROR
+    );
+    let attrs = realm.object(Value::Null);
+    let value_key = realm.text("value");
+    realm.call(
+        ObjectMethod::DefineGetter,
+        Value::Object(attrs),
+        &[value_key, Value::Object(getter)],
+    );
+    let target = Value::Object(realm.object(Value::Null));
+    let symbol = Value::Symbol(realm.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+    let args = [target, Value::Object(key), Value::Object(attrs)];
+    let call = Call {
+        args: &args,
+        ..call
+    };
+    let CallStep::Call { resume, .. } = realm.begin(ObjectMethod::DefineProperty, call) else {
+        panic!()
+    };
+    let CallStep::Call {
+        receiver, resume, ..
+    } = realm.resume(resume, call, Ok(symbol))
+    else {
+        panic!()
+    };
+    assert_eq!(receiver, Value::Object(attrs));
+    let CallStep::Complete(step) = realm.resume(resume, call, Ok(Value::Null)) else {
+        panic!()
+    };
+    assert_eq!(step, Return(target));
+    assert_eq!(
+        realm.list(ObjectMethod::GetOwnPropertySymbols, target),
+        [symbol]
+    );
+}
+
+/// A distinct new target's prototype getter runs with the constructor
+/// receiver and a primitive result falls back to the realm's original.
+#[test]
+fn constructor_getter() {
+    let mut realm = Realm::new();
+    let name = realm.text("prototype");
+    let getter = realm.heap.intrinsic(Intrinsic::Object).unwrap();
+    let parent = realm.object(Value::Null);
+    assert_eq!(
+        realm.call(
+            ObjectMethod::DefineGetter,
+            Value::Object(parent),
+            &[name, Value::Object(getter)]
+        ),
+        Return(Value::Undefined)
+    );
+    let target = realm
+        .heap
+        .create_object(
+            &Local,
+            &mut realm.budget,
+            ObjectKind::Builtin(intrinsic::Builtin::Object(ObjectMethod::Constructor)),
+            Some(parent),
+        )
+        .unwrap();
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: Some(target),
+        args: &[Value::Number(42.0)],
+    };
+    for value in [Value::Null, Value::Object(parent)] {
+        let CallStep::Call {
+            callee,
+            receiver,
+            resume,
+            ..
+        } = realm.begin(ObjectMethod::Constructor, call)
+        else {
+            panic!()
+        };
+        assert_eq!(callee, getter);
+        assert_eq!(receiver, Value::Object(target));
+        let CallStep::Complete(Return(Value::Object(object))) =
+            realm.resume(resume, call, Ok(value))
+        else {
+            panic!()
+        };
+        assert_eq!(realm.heap.kind(object).unwrap(), ObjectKind::Ordinary);
+        let expected = if let Value::Object(id) = value {
+            id
+        } else {
+            realm.heap.intrinsic(Intrinsic::ObjectPrototype).unwrap()
+        };
+        assert_eq!(realm.heap.prototype(object).unwrap(), Some(expected));
+    }
+}
