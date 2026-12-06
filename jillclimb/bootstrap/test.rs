@@ -269,3 +269,102 @@ fn collection_aliases() {
     assert_eq!(lookup(Intrinsic::SetPrototype, iterator), values);
     assert_eq!(lookup(Intrinsic::SetPrototype, Key::String("keys")), values);
 }
+
+/// Restricted accessors and the initial iterator remain realm originals.
+#[test]
+fn restricted_functions() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let thrower = heap.intrinsic(Intrinsic::ThrowTypeError).unwrap();
+    assert!(!heap.extensible(thrower).unwrap());
+    assert_eq!(
+        heap.kind(thrower).unwrap(),
+        ObjectKind::Builtin(Builtin::Function(FunctionMethod::ThrowTypeError))
+    );
+    for prop in ["caller", "arguments"] {
+        let descriptor = own(
+            &heap,
+            &mut budget,
+            Intrinsic::FunctionPrototype,
+            Key::String(prop),
+        );
+        assert!(descriptor.configurable && !descriptor.enumerable);
+        let Kind::Accessor { get, set } = descriptor.kind else {
+            panic!("expected restricted accessor")
+        };
+        assert_eq!(get, Some(thrower));
+        assert_eq!(set, get);
+    }
+    for prop in ["length", "name"] {
+        let descriptor = own(
+            &heap,
+            &mut budget,
+            Intrinsic::ThrowTypeError,
+            Key::String(prop),
+        );
+        assert!(!descriptor.configurable && !descriptor.enumerable);
+        assert!(matches!(
+            descriptor.kind,
+            Kind::Data {
+                writable: false,
+                ..
+            }
+        ));
+    }
+    let values = heap.intrinsic(Intrinsic::ArrayValues).unwrap();
+    assert_eq!(
+        object(own(
+            &heap,
+            &mut budget,
+            Intrinsic::ArrayPrototype,
+            Key::String("values")
+        )),
+        values
+    );
+    let key = key(&heap, &mut budget, Key::String("values"));
+    let prototype = heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
+    assert!(heap.delete(&Local, &mut budget, prototype, key).unwrap());
+    assert_eq!(heap.intrinsic(Intrinsic::ArrayValues).unwrap(), values);
+}
+
+/// Generator links are initially read-only and the constructor has no global binding.
+#[test]
+fn generator_intrinsics() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let global = heap.intrinsic(Intrinsic::Global).unwrap();
+    let name = key(&heap, &mut budget, Key::String("GeneratorFunction"));
+    assert!(
+        heap.own(&Local, &mut budget, global, name)
+            .unwrap()
+            .is_none()
+    );
+    for (root, name, target) in [
+        (
+            Intrinsic::GeneratorFunctionPrototype,
+            "constructor",
+            Intrinsic::GeneratorFunction,
+        ),
+        (
+            Intrinsic::GeneratorFunctionPrototype,
+            "prototype",
+            Intrinsic::GeneratorPrototype,
+        ),
+        (
+            Intrinsic::GeneratorPrototype,
+            "constructor",
+            Intrinsic::GeneratorFunctionPrototype,
+        ),
+    ] {
+        let descriptor = own(&heap, &mut budget, root, Key::String(name));
+        assert!(descriptor.configurable);
+        assert!(matches!(
+            descriptor.kind,
+            Kind::Data {
+                writable: false,
+                ..
+            }
+        ));
+        assert_eq!(object(descriptor), heap.intrinsic(target).unwrap());
+    }
+}

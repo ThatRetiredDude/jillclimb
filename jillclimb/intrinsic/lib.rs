@@ -135,6 +135,9 @@ macro_rules! builtins {
     (@member prototype) => {
         (Role::FunctionPrototype, Key::String("prototype"), "")
     };
+    (@member thrower) => {
+        (Role::ThrowTypeError, Key::String("caller"), "")
+    };
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,6 +159,7 @@ pub enum Role {
     Getter,
     Setter,
     FunctionPrototype,
+    ThrowTypeError,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -259,6 +263,16 @@ intrinsics! {
     91 WeakMapPrototype => ObjectPrototype;
     92 WeakSet => FunctionPrototype;
     93 WeakSetPrototype => ObjectPrototype;
+    94 NumberFormat => FunctionPrototype;
+    95 NumberFormatPrototype => ObjectPrototype;
+    96 DateTimeFormat => FunctionPrototype;
+    97 DateTimeFormatPrototype => ObjectPrototype;
+    98 ArrayValues => FunctionPrototype;
+    99 ThrowTypeError => FunctionPrototype;
+    100 GeneratorFunction => Function;
+    101 GeneratorFunctionPrototype => FunctionPrototype;
+    102 GeneratorPrototype => IteratorPrototype;
+    103 Eval => FunctionPrototype;
 }
 
 symbols! {
@@ -327,6 +341,7 @@ builtins! {
     Function(FunctionMethod) {
         Global {
             100 Constructor(1, "Function", Function, FunctionPrototype);
+            108 Eval(1, "eval");
         }
         Function {
             101 Prototype(0, prototype);
@@ -337,6 +352,7 @@ builtins! {
             104 Call(1, "call");
             105 ToString(0, "toString");
             106 HasInstance(1, [HasInstance]);
+            107 ThrowTypeError(0, thrower);
         }
     }
     Iterator(IteratorMethod) {
@@ -954,6 +970,46 @@ builtins! {
             2242 WeakSetAdd(1, "add");
             2243 WeakSetDelete(1, "delete");
             2244 WeakSetHas(1, "has");
+        }
+    }
+    NumberFormat(NumberFormatMethod) {
+        Intl {
+            2300 Constructor(0, "NumberFormat", NumberFormat, NumberFormatPrototype);
+        }
+        NumberFormat {
+            2301 SupportedLocalesOf(1, "supportedLocalesOf");
+        }
+        NumberFormatPrototype {
+            2302 Format(0, get "format");
+            2303 FormatToParts(1, "formatToParts");
+            2304 FormatRange(2, "formatRange");
+            2305 FormatRangeToParts(2, "formatRangeToParts");
+            2306 ResolvedOptions(0, "resolvedOptions");
+        }
+    }
+    DateTimeFormat(DateTimeFormatMethod) {
+        Intl {
+            2400 Constructor(0, "DateTimeFormat", DateTimeFormat, DateTimeFormatPrototype);
+        }
+        DateTimeFormat {
+            2401 SupportedLocalesOf(1, "supportedLocalesOf");
+        }
+        DateTimeFormatPrototype {
+            2402 Format(0, get "format");
+            2403 FormatToParts(1, "formatToParts");
+            2404 FormatRange(2, "formatRange");
+            2405 FormatRangeToParts(2, "formatRangeToParts");
+            2406 ResolvedOptions(0, "resolvedOptions");
+        }
+    }
+    Generator(GeneratorMethod) {
+        GeneratorFunction {
+            2500 Constructor(1, "GeneratorFunction", GeneratorFunction, GeneratorFunctionPrototype);
+        }
+        GeneratorPrototype {
+            2501 Next(1, "next");
+            2502 Return(1, "return");
+            2503 Throw(1, "throw");
         }
     }
 }

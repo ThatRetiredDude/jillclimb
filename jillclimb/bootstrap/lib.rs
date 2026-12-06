@@ -40,6 +40,10 @@ const TAGS: &[(Intrinsic, &str)] = &[
     (Intrinsic::SymbolPrototype, "Symbol"),
     (Intrinsic::PromisePrototype, "Promise"),
     (Intrinsic::SegmenterPrototype, "Intl.Segmenter"),
+    (Intrinsic::NumberFormatPrototype, "Intl.NumberFormat"),
+    (Intrinsic::DateTimeFormatPrototype, "Intl.DateTimeFormat"),
+    (Intrinsic::GeneratorFunctionPrototype, "GeneratorFunction"),
+    (Intrinsic::GeneratorPrototype, "Generator"),
     (Intrinsic::ArrayIteratorPrototype, "Array Iterator"),
     (Intrinsic::StringIteratorPrototype, "String Iterator"),
     (
@@ -356,6 +360,13 @@ impl<'a, H: HeapHost> Installer<'a, H> {
         let root = match def.role {
             Role::Constructor { function, .. } => Some(function),
             Role::FunctionPrototype => Some(Intrinsic::FunctionPrototype),
+            Role::ThrowTypeError => Some(Intrinsic::ThrowTypeError),
+            Role::Method if builtin == Builtin::Array(ArrayMethod::Values) => {
+                Some(Intrinsic::ArrayValues)
+            }
+            Role::Method if builtin == Builtin::Function(FunctionMethod::Eval) => {
+                Some(Intrinsic::Eval)
+            }
             Role::Method | Role::Getter | Role::Setter => None,
         };
         let id = if let Some(root) = root {
@@ -371,16 +382,36 @@ impl<'a, H: HeapHost> Installer<'a, H> {
                 Some(proto),
             )?
         };
+        let metadata = |value| {
+            if def.role == Role::ThrowTypeError {
+                fixed(value)
+            } else {
+                attribute(value)
+            }
+        };
         let name = self.heap.intern_str(self.host, self.budget, def.name)?;
         self.define(
             id,
             self.length,
-            attribute(Value::Number(f64::from(def.length))).into(),
+            metadata(Value::Number(f64::from(def.length))).into(),
         )?;
-        self.define(id, self.name, attribute(Value::String(name)).into())?;
+        self.define(id, self.name, metadata(Value::String(name)).into())?;
         let value = Value::Object(id);
         let descriptor = match def.role {
             Role::FunctionPrototype => return Ok(()),
+            Role::ThrowTypeError => {
+                self.heap.prevent_extensions(self.host, self.budget, id)?;
+                let restricted = Descriptor {
+                    configurable: true,
+                    enumerable: false,
+                    kind: Kind::Accessor {
+                        get: Some(id),
+                        set: Some(id),
+                    },
+                };
+                self.data(def.owner, Key::String("arguments"), restricted)?;
+                restricted.into()
+            }
             Role::Constructor {
                 function,
                 prototype,
@@ -443,7 +474,20 @@ impl<'a, H: HeapHost> Installer<'a, H> {
         let proto = self.heap.intrinsic(prototype)?;
         self.define(id, self.prototype, fixed(Value::Object(proto)).into())?;
         // Iterator.prototype has a constructor accessor.
-        if prototype != Intrinsic::IteratorPrototype {
+        if prototype == Intrinsic::GeneratorFunctionPrototype {
+            let generator = self.heap.intrinsic(Intrinsic::GeneratorPrototype)?;
+            self.define(proto, self.constructor, attribute(Value::Object(id)).into())?;
+            self.define(
+                proto,
+                self.prototype,
+                attribute(Value::Object(generator)).into(),
+            )?;
+            self.define(
+                generator,
+                self.constructor,
+                attribute(Value::Object(proto)).into(),
+            )?;
+        } else if prototype != Intrinsic::IteratorPrototype {
             self.define(proto, self.constructor, method(Value::Object(id)).into())?;
         }
         if prototype == Intrinsic::ErrorPrototype
@@ -511,6 +555,8 @@ impl Capacity {
         let mut c = Self::default();
         c.add(Intrinsic::ALL.len().checked_mul(2)?, 0)?;
         c.add(6, "lengthnameprototypeconstructormessage".len())?;
+        // Restricted arguments accessor and two additional generator links.
+        c.add(4, "arguments".len())?;
         for &key in WellKnownSymbol::ALL {
             // Root, symbol, description, constructor property, property key.
             c.add(5, key.key().len().checked_add(key.description().len())?)?;

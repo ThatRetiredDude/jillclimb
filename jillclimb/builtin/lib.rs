@@ -48,6 +48,9 @@ where
     if builtin == Builtin::Function(FunctionMethod::Prototype) {
         return Ok(BuiltinStep::Return(Value::Undefined));
     }
+    if builtin == Builtin::Function(FunctionMethod::ThrowTypeError) {
+        return Ok(BuiltinStep::Error(ErrorKind::Type));
+    }
     let def = builtin.definition();
     if builtin == Builtin::Iterator(IteratorMethod::Iterator)
         || (def.role == Role::Getter && def.key == Key::Symbol(WellKnownSymbol::Species))
