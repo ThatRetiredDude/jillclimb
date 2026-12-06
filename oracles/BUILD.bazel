@@ -1,20 +1,32 @@
 load("//build:rust.bzl", "host_test")
 
+ENGINES = {
+    "BUN": "@oracle_bun//:bun",
+    "NODE": "@oracle_node//:bin/node",
+    "QJS": "@oracle_qjs//file",
+}
+
+PLATFORMS = [
+    "@platforms//cpu:x86_64",
+    "@platforms//os:linux",
+]
+
 host_test(
     name = "smoke_test",
     src = "smoke_test.rs",
-    data = [
-        "@oracle_bun//:bun",
-        "@oracle_node//:bin/node",
-        "@oracle_qjs//file",
-    ],
-    env = {
-        "BUN": "$(rootpath @oracle_bun//:bun)",
-        "NODE": "$(rootpath @oracle_node//:bin/node)",
-        "QJS": "$(rootpath @oracle_qjs//file)",
-    },
-    target_compatible_with = [
-        "@platforms//cpu:x86_64",
-        "@platforms//os:linux",
+    data = ENGINES.values(),
+    env = {name: "$(rootpath %s)" % target for name, target in ENGINES.items()},
+    target_compatible_with = PLATFORMS,
+)
+
+host_test(
+    name = "differential_test",
+    src = "differential_test.rs",
+    data = ENGINES.values(),
+    env = {name: "$(rootpath %s)" % target for name, target in ENGINES.items()},
+    target_compatible_with = PLATFORMS,
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
     ],
 )

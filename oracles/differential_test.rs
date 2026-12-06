@@ -1,0 +1,263 @@
+//! Native engines have host access. All source comes from bounded templates in this test.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::fmt::Write;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use host::{Local, run};
+use jillclimb::{CompileError, CompileOptions, ExecutionError, Policy, Realm, Value, compile};
+
+const ENGINES: [&str; 3] = ["NODE", "BUN", "QJS"];
+
+const DRIVER: &str = r"
+function value(v) {
+    if (v === undefined) return 'undefined';
+    if (v === null) return 'null';
+    if (typeof v === 'boolean') return String(v);
+    if (typeof v === 'number') {
+        if (Number.isNaN(v)) return 'NaN';
+        const bits = new DataView(new ArrayBuffer(8));
+        bits.setFloat64(0, v);
+        return 'f64:' + bits.getUint32(0).toString(16).padStart(8, '0')
+                      + bits.getUint32(4).toString(16).padStart(8, '0');
+    }
+    if (typeof v === 'string') {
+        let result = 'utf16:';
+        for (let i = 0; i < v.length; ++i) {
+            result += v.charCodeAt(i).toString(16).padStart(4, '0');
+        }
+        return result;
+    }
+    throw new Error('unexpected oracle value');
+}
+
+// Select the eval context independently of each CLI's own strictness.
+const evaluate = Function('source', 'probe', (strict ? '\'use strict\';' : '') + 'return eval(source)');
+function run(index, source) {
+    let calls = 0;
+    function probe(arg) {
+        console.log(index + ' call:' + value(arg));
+        return ++calls;
+    }
+    let result;
+    try {
+        result = evaluate(source, probe);
+    } catch (e) {
+        if (e instanceof Error) return 'error:' + e.name;
+        return 'throw:' + value(e);
+    }
+    return 'normal:' + value(result);
+}
+";
+
+struct Sequence(u32);
+
+impl Sequence {
+    fn draw(&mut self) -> u32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        self.0 >> 16
+    }
+
+    fn number(&mut self) -> u32 {
+        match self.draw() % 8 {
+            0 => 0,
+            1 => 1,
+            2 => 2_147_483_648,
+            3 => u32::MAX,
+            _ => self.draw(),
+        }
+    }
+
+    fn choose(&mut self, values: &[&'static str]) -> &'static str {
+        values[usize::try_from(self.draw()).unwrap() % values.len()]
+    }
+
+    fn expression(&mut self) -> String {
+        let mut value = self.number().to_string();
+        for _ in 0..6 {
+            let rhs = self.choose(&[
+                "true",
+                "false",
+                "null",
+                "(void 0)",
+                "0",
+                "(-0)",
+                "5e-324",
+                "1.7976931348623157e308",
+                "9007199254740993",
+                "0.1",
+                "1e309",
+            ]);
+            let binary = self.choose(&["+", "-", "*", "/", "%"]);
+            let unary = self.choose(&["!", "+", "-", "~", "void"]);
+            value = match self.draw() % 4 {
+                0 => format!("{unary} ({value})"),
+                1 => format!("{rhs} {binary} ({value})"),
+                2 => format!("({value}) {binary} {rhs}"),
+                _ => format!("{value} {binary} {rhs}"),
+            };
+        }
+        value
+    }
+}
+
+fn programs(seed: u32) -> Vec<String> {
+    let mut inputs = Vec::new();
+    let mut seq = Sequence(seed);
+    for _ in 0..32 {
+        let a = seq.number();
+        let b = seq.number();
+        let c = seq.number();
+        inputs.extend([
+            format!("{a} + {b} * {c};"),
+            format!("{a} - {b} - {c};"),
+            format!("-({a} * {b}) % {c};"),
+            format!("{a} / {b} / {c};"),
+            format!("{a} / ({b} - {c});"),
+            format!("!+({a} % {b});"),
+            format!("~(-{a} / {b});"),
+            format!("void ({a} * {b});"),
+            format!("-{a} ** {b};"),
+            format!("{a}; {{ {}; }} {{ ; }}", seq.expression()),
+            format!("0x{a:x} + 0o{b:o} * 0b{c:b};"),
+            format!("1_{a}.0_1e-1;"),
+            format!("0{a:o};"),
+        ]);
+    }
+    inputs
+}
+
+fn observe(source: &str, strict: bool) -> String {
+    let policy = Policy::default();
+    let options = CompileOptions {
+        strict,
+        ..CompileOptions::default()
+    };
+    let program = match run(compile(&Local, source, options, &policy)) {
+        Ok(program) => program,
+        Err(CompileError::Syntax { .. }) => return "error:SyntaxError".to_owned(),
+        Err(error) => return format!("compile:{error:?}"),
+    };
+    let realm = Realm::new(&Local, &policy);
+    let (completion, value) = match run(realm.execute(&program)) {
+        Ok(value) => ("normal", value),
+        Err(ExecutionError::Exception(value)) => ("throw", value),
+        Err(error) => return format!("execute:{error:?}"),
+    };
+    let result = match value {
+        Value::Undefined => "undefined".to_owned(),
+        Value::Null => "null".to_owned(),
+        Value::Boolean(value) => value.to_string(),
+        Value::Number(value) if value.is_nan() => "NaN".to_owned(),
+        Value::Number(value) => format!("f64:{:016x}", value.to_bits()),
+        unexpected => format!("unexpected:{unexpected:?}"),
+    };
+    format!("{completion}:{result}")
+}
+
+fn oracle(engine: &str, sources: &[String], strict: bool) -> Vec<String> {
+    let mut driver = format!("const strict = {strict};\n{DRIVER}");
+    for (index, source) in sources.iter().enumerate() {
+        // Printable ASCII's Rust Debug escapes for strings are also valid JavaScript.
+        assert!(source.bytes().all(|b| (b' '..=b'~').contains(&b)));
+        writeln!(
+            driver,
+            "console.log('{index} ' + run({index}, {source:?}));"
+        )
+        .unwrap();
+    }
+    let output = Command::new(env::var_os(engine).unwrap())
+        .env_clear()
+        .args(["-e", &driver])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{engine} {output:?}");
+    let mut results = vec![String::new(); sources.len()];
+    let mut completions = 0;
+    for line in std::str::from_utf8(&output.stdout).unwrap().lines() {
+        let (index, result) = line.split_once(' ').unwrap();
+        let index = index.parse::<usize>().unwrap();
+        if !result.starts_with("call:") {
+            assert_eq!(index, completions, "{engine}");
+            completions += 1;
+        }
+        let trace = &mut results[index];
+        if !trace.is_empty() {
+            trace.push(' ');
+        }
+        trace.push_str(result);
+    }
+    assert_eq!(completions, sources.len(), "{engine}");
+    results
+}
+
+/// Observations preserve signed zero, NaN, lone surrogates and abrupt completion.
+#[test]
+fn oracle_controls() {
+    let sources = [
+        "-0",
+        "0/0",
+        "'\\uD800'",
+        "throw 0",
+        "1 * ;",
+        "probe(null); throw probe(false)",
+        "Promise.resolve().then(() => probe(true)).then(() => probe(false)); \
+         Promise.resolve().then(() => probe(null)); probe(undefined)",
+    ]
+    .map(String::from);
+    for engine in ENGINES {
+        assert_eq!(
+            oracle(engine, &sources, false),
+            [
+                "normal:f64:8000000000000000",
+                "normal:NaN",
+                "normal:utf16:d800",
+                "throw:f64:0000000000000000",
+                "error:SyntaxError",
+                "call:null call:false throw:f64:4000000000000000",
+                "call:undefined normal:f64:3ff0000000000000 call:true call:null call:false",
+            ],
+            "{engine}"
+        );
+    }
+}
+
+/// Reproducible probes expose precedence, associativity, rounding and syntax errors.
+/// Replay a held-out run using `--test_env=JILLCLIMB_DIFFERENTIAL_SEED=<decimal u32>`.
+#[test]
+fn seeded_expressions() {
+    let seed = match env::var("JILLCLIMB_DIFFERENTIAL_SEED") {
+        Ok(value) => value.parse().unwrap(),
+        Err(env::VarError::NotPresent) => 0x57a9_0b6d,
+        Err(error) => panic!("{error}"),
+    };
+    let sources = programs(seed);
+    let mut report = String::from("seed\tstrict\tindex\tsource\tJILLCLIMB\tNODE\tBUN\tQJS\n");
+    let mut mismatches = 0;
+    for strict in [false, true] {
+        let [node, bun, qjs] = ENGINES.map(|engine| oracle(engine, &sources, strict));
+        for (index, source) in sources.iter().enumerate() {
+            let (n, b, q) = (&node[index], &bun[index], &qjs[index]);
+            let observed = observe(source, strict);
+            writeln!(
+                report,
+                "{seed}\t{strict}\t{index}\t{source}\t{observed}\t{n}\t{b}\t{q}"
+            )
+            .unwrap();
+            if observed != *n || n != b || n != q {
+                mismatches += 1;
+                eprintln!(
+                    "{seed}/{index} strict={strict} {source:?}: jillclimb={observed} node={n} bun={b} qjs={q}"
+                );
+            }
+        }
+    }
+    if let Some(directory) = env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
+        fs::write(PathBuf::from(directory).join("expressions.tsv"), report).unwrap();
+    }
+    assert_eq!(mismatches, 0, "seed={seed}, {} modes", 2 * sources.len());
+}
