@@ -167,3 +167,181 @@ fn nested_getters() {
         .join()
         .unwrap();
 }
+
+/// Names and symbols use the trap's order without reading descriptors.
+/// Entries test the current descriptor before each Get, even after deletion.
+#[test]
+fn intercepted_enumeration() {
+    check(&[
+        "let k=Symbol(), trace='', t={a:1, b:2}, desc=Reflect.getOwnPropertyDescriptor;
+         t[k]=3;
+         let p=new Proxy(t,{
+            ownKeys(){trace+='K';return [k,'b','a','x']},
+            getOwnPropertyDescriptor(t,key){trace+=key===k?'S':key;return desc(t,key)},
+            get(t,key,r){
+                if(r!==p) throw 0;
+                trace+='G';Reflect.deleteProperty(t,'a');return t[key];
+            }
+         });
+         Reflect.ownKeys=Reflect.get=Reflect.getOwnPropertyDescriptor=function(){throw 1};
+         let names=Object.getOwnPropertyNames(p), syms=Object.getOwnPropertySymbols(p);
+         let d=Object.getOwnPropertyDescriptors(p), keys=Object.keys(p), pairs=Object.entries(p);
+         names.length===3 && names[0]==='b' && names[1]==='a' && names[2]==='x'
+            && syms.length===1 && syms[0]===k
+            && d[k].value===3 && d.a.value===1 && !Object.hasOwn(d,'x')
+            && keys.length===2 && keys[0]==='b' && keys[1]==='a'
+            && pairs.length===1 && pairs[0][1]===2
+            && trace==='KKKSbaxKbaxKbGax'",
+        "let log='', inner=new Proxy({x: 2},{ownKeys(){log+='i';return ['x']}});
+         let outer=new Proxy(inner,{ownKeys(){log+='o';return ['y','x']}});
+         Object.values(outer)[0]===2 && log==='oi'",
+    ]);
+}
+
+/// Duplicate detection follows list creation. Invalid element types and
+/// omitted mandatory keys stop the operation before any value reads.
+#[test]
+fn intercepted_key_checks() {
+    check(&[
+        "let why={}, caught, p=new Proxy({},{
+            ownKeys(){return {length:3, 0:'a', 1:'a', get 2(){throw why}}}
+         });
+         try{Object.keys(p)}catch(e){caught=e}
+         caught===why",
+        "let caught, reads=0, p=new Proxy({},{
+            ownKeys(){return {length:2, 0:1, get 1(){reads++;return 'x'}}}
+         });
+         try{Object.values(p)}catch(e){caught=e}
+         caught instanceof TypeError && reads===0",
+        "let t={}, count=0, k=Symbol(), trap={ownKeys(){return [k,k]}};
+         let p=new Proxy(t,trap);
+         try{Object.keys(p)}catch(e){if(e instanceof TypeError)count++}
+         Object.defineProperty(t,'hidden',{value:7});
+         trap.ownKeys=function(){return []};
+         try{Object.getOwnPropertySymbols(p)}catch(e){if(e instanceof TypeError)count++}
+         trap.ownKeys=function(){return ['hidden','extra']};
+         Object.preventExtensions(t);
+         try{Object.values(p)}catch(e){if(e instanceof TypeError)count++}
+         count===3",
+    ]);
+}
+
+/// Bulk definitions convert a live source list before touching the
+/// destination. Later changes cannot retroactively edit converted fields.
+#[test]
+fn intercepted_definitions() {
+    check(&[
+        "let k=Symbol(), trace='', attrs={value: 1}, t={x:1,deleted:2};
+         t[k]=3;
+         let props=new Proxy(t,{
+            ownKeys(){trace+='K';return ['x','deleted',k]},
+            getOwnPropertyDescriptor(t,p){trace+='D';return Reflect.getOwnPropertyDescriptor(t,p)},
+            get(t,p,r){
+                if(r!==props)throw 1;
+                trace+='G';
+                if(p===k)attrs.value=2;
+                Reflect.deleteProperty(t,'deleted');
+                return attrs;
+            }
+         });
+         let dest={}, proxy=new Proxy(dest,{
+            defineProperty(t,p,d){trace+='W';return Reflect.defineProperty(t,p,d)}
+         });
+         Object.defineProperties(proxy,props)===proxy && trace==='KDGDDGWW'
+            && dest.x===1 && dest[k]===2 && !Object.hasOwn(dest,'deleted')",
+        "let reason={}, seen, writes=0, t=new Proxy({},{
+            defineProperty(){writes++;return true}
+         });
+         let props=new Proxy({first:{value: 1}, get last(){throw reason}},{});
+         try{Object.defineProperties(t,props)}catch(e){seen=e}
+         seen===reason && writes===0",
+        "let proto={}, sym=Symbol(), fields={};
+         fields[sym]=new Proxy({value: 6},{});
+         let o=Object.create(proto,new Proxy(fields,{}));
+         Object.getPrototypeOf(o)===proto && o[sym]===6 && !o.propertyIsEnumerable(sym)",
+    ]);
+}
+
+/// Seal does not request a live descriptor. Freeze reads it before
+/// writing and never inherits fields for its internally generated update.
+#[test]
+fn intercepted_integrity() {
+    check(&[
+        "let log='', t={x: 1}, p=new Proxy(t,{
+            preventExtensions(t){log+='p';return Reflect.preventExtensions(t)},
+            isExtensible(t){log+='i';return Reflect.isExtensible(t)},
+            ownKeys(t){log+='k';return Reflect.ownKeys(t)},
+            getOwnPropertyDescriptor(t,k){log+='g';return Reflect.getOwnPropertyDescriptor(t,k)},
+            defineProperty(t,k,d){
+                log+=Object.hasOwn(d,'writable')?'f':'s';
+                return Reflect.defineProperty(t,k,d);
+            }
+         });
+         Object.seal(p)===p && Object.freeze(p)===p && Object.isFrozen(p)
+            && log==='pkspkgfikg' && !Reflect.set(t,'x',2)",
+        "let t={get x(){throw 1}}, p=new Proxy(t,{});
+         Object.defineProperty(Object.prototype,'writable',{configurable:true,get(){throw 2}});
+         let frozen=Object.freeze(p)===p && Object.isFrozen(t);
+         Reflect.deleteProperty(Object.prototype,'writable') && frozen",
+        "let log='', p=new Proxy({},{
+            preventExtensions(){log+='P';return false}, ownKeys(){throw 1}
+         });
+         try{Object.seal(p)}catch(e){if(e instanceof TypeError)log+='T'}
+         log==='PT' && Object.isExtensible(p)",
+    ]);
+}
+
+/// Prototype traversal may revisit a stateful proxy. `GetV` preserves
+/// a primitive receiver, while tags select the array fallback before Get.
+#[test]
+fn intercepted_prototypes() {
+    check(&[
+        "let calls=0, parent={get x(){return 7}}, p=new Proxy({},{
+            getPrototypeOf(){calls++;return calls<3?p:parent}
+         });
+         let found=Object.prototype.isPrototypeOf.call(parent,p);
+         let get=Object.prototype.__lookupGetter__.call(p,'x');
+         found && calls===4 && get===Object.getOwnPropertyDescriptor(parent,'x').get",
+        "let v, p=new Proxy({},{
+            get(t,k,r){v=r;return function(){'use strict'; return this}}
+         });
+         Reflect.deleteProperty(Number.prototype,'toString');
+         Object.setPrototypeOf(Number.prototype,p);
+         Object.prototype.toLocaleString.call(2)===2 && v===2",
+        "let pair=Proxy.revocable([],{
+            get(t,key){if(key!==Symbol.toStringTag)throw 0;pair.revoke()}
+         });
+         let tag=Object.prototype.toString.call(pair.proxy), err;
+         try{Object.prototype.toString.call(pair.proxy)}catch(e){err=e}
+         tag==='[object Array]' && err instanceof TypeError",
+    ]);
+}
+
+/// Reentrant key getters keep separate lists on guest frames. A lowered
+/// frame limit remains terminal even inside a try statement.
+#[test]
+fn intercepted_stack() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = "let n=0, p=new Proxy({},{
+                ownKeys(){return {length:1, get 0(){
+                    n++;
+                    try {if(n<32)Object.getOwnPropertyNames(p)}catch(e){return 'caught'}
+                    return 'x'
+                }}}
+            }); Object.getOwnPropertyNames(p)[0]==='x' && n===32";
+            check(&[source]);
+            let mut policy = Policy::permissive();
+            policy.set(Resource::Frames, Limit::Finite(8));
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            let realm = Realm::new(&Local, &policy);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
