@@ -1,4 +1,4 @@
-//! ECMA-402 `CanonicalizeUnicodeLocaleId` and LDML Annex C.
+//! ECMA-402 locale canonicalization and LDML likely subtags.
 
 #![forbid(unsafe_code)]
 #![no_std]
@@ -32,16 +32,56 @@ const CHOICES: &[[Subtag; 2]] = include_bytes!("choices.bin")
     .0
     .as_chunks::<2>()
     .0;
-const LIKELY: &[[Subtag; 3]] = include_bytes!("likely.bin")
-    .as_chunks::<8>()
+const LIKELY: &[[[u8; 4]; 6]] = include_bytes!("likely.bin")
+    .as_chunks::<4>()
     .0
-    .as_chunks::<3>()
+    .as_chunks::<6>()
     .0;
 const VALUES: &[[[u8; 24]; 3]] = include_bytes!("values.bin")
     .as_chunks::<24>()
     .0
     .as_chunks::<3>()
     .0;
+
+/// The LDML operations used by `Intl.Locale` after canonicalization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Likely {
+    Maximize,
+    Minimize,
+}
+
+impl Likely {
+    /// Preserve the original canonical language ID when CLDR has no match.
+    /// Without an output buffer, return the exact result length in UTF-16.
+    pub fn apply<E>(
+        self,
+        tag: LanguageTag<'_>,
+        output: Option<&mut [u16]>,
+        step: impl FnMut() -> Result<(), E>,
+    ) -> Result<usize, Error<E>> {
+        Output::new(output, step).run(tag, Some(self))
+    }
+
+    fn replace(self, base: [Subtag; 3]) -> [Subtag; 3] {
+        let Some(maximal) = maximize(base) else {
+            return base;
+        };
+        if self == Self::Minimize {
+            let [language, script, region] = maximal;
+            // Remove Likely Subtags favors region over script.
+            for trial in [
+                [language, EMPTY, EMPTY],
+                [language, EMPTY, region],
+                [language, script, EMPTY],
+            ] {
+                if maximize(trial) == Some(maximal) {
+                    return trial;
+                }
+            }
+        }
+        maximal
+    }
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error<E> {
@@ -73,22 +113,44 @@ type Subtag = [u8; 8];
 type Rule = [Subtag; 8];
 
 struct Output<'a, F> {
-    buffer: Option<&'a mut [u16]>,
+    sink: Sink<'a>,
     len: usize,
     step: F,
 }
 
-impl<E, F> Output<'_, F>
+impl<'buf, E, F> Output<'buf, F>
 where
     F: FnMut() -> Result<(), E>,
 {
+    fn new(output: Option<&'buf mut [u16]>, step: F) -> Self {
+        Self {
+            sink: output.map_or(Sink::Count, Sink::Write),
+            len: 0,
+            step,
+        }
+    }
+
+    fn run(&mut self, tag: LanguageTag<'_>, likely: Option<Likely>) -> Result<usize, Error<E>> {
+        self.tick()?;
+        self.language(tag, false, likely)?;
+        self.extensions(tag.extensions())?;
+        Ok(self.len)
+    }
+
     fn tick(&mut self) -> Result<(), Error<E>> {
         (self.step)().map_err(Error::Step)
     }
 
     fn byte(&mut self, byte: u8) -> Result<(), Error<E>> {
-        if let Some(storage) = &mut self.buffer {
-            *storage.get_mut(self.len).ok_or(Error::Capacity)? = u16::from(byte);
+        let unit = u16::from(byte);
+        match &mut self.sink {
+            Sink::Count => {}
+            Sink::Write(storage) => {
+                *storage.get_mut(self.len).ok_or(Error::Capacity)? = unit;
+            }
+            Sink::Compare(remaining) => {
+                *remaining = remaining.and_then(|text| text.strip_prefix(&[unit]));
+            }
         }
         self.len = self.len.checked_add(1).ok_or(Error::Overflow)?;
         Ok(())
@@ -116,7 +178,21 @@ where
         Ok(())
     }
 
-    fn language(&mut self, tag: LanguageTag<'_>, transformed: bool) -> Result<(), Error<E>> {
+    fn aliases(&mut self, id: &mut Id) -> Result<(), Error<E>> {
+        self.tick()?;
+        while let Some(rule) = id.matching() {
+            self.tick()?;
+            id.replace(rule);
+        }
+        Ok(())
+    }
+
+    fn language(
+        &mut self,
+        tag: LanguageTag<'_>,
+        transformed: bool,
+        likely: Option<Likely>,
+    ) -> Result<(), Error<E>> {
         let language = part(tag.language())?;
         let mut id = Id {
             base: [
@@ -130,10 +206,12 @@ where
             self.tick()?;
             id.variants |= variant_mask(part(raw)?);
         }
-        self.tick()?;
-        while let Some(rule) = id.matching() {
+        self.aliases(&mut id)?;
+        if let Some(likely) = likely {
             self.tick()?;
-            id.replace(rule);
+            id.base = likely.replace(id.base);
+            // Constructing the resulting Locale canonicalizes the new base.
+            self.aliases(&mut id)?;
         }
         let [language, mut script, mut region] = id.base;
         self.append(if language == EMPTY { &UND } else { &language })?;
@@ -291,7 +369,7 @@ where
                         let tag = LanguageTag::parse(language, &mut self.step)
                             .map_err(Error::Step)?
                             .ok_or(Error::Overflow)?;
-                        self.language(tag, true)?;
+                        self.language(tag, true, None)?;
                     }
                     self.fields(fields, List::Transformed)?;
                 }
@@ -319,6 +397,12 @@ where
         }
         Ok(())
     }
+}
+
+enum Sink<'a> {
+    Count,
+    Write(&'a mut [u16]),
+    Compare(Option<&'a [u16]>),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -406,9 +490,10 @@ impl Id {
             mut new_region,
             new_variants,
         ] = rule;
+        let [language, writing_system, _] = self.base;
         if region != EMPTY
             && new_region != EMPTY
-            && let Some(likely) = self.likely_region()
+            && let Some([_, _, likely]) = maximize([language, writing_system, EMPTY])
             && CHOICES.binary_search(&[region, likely]).is_ok()
         {
             new_region = likely;
@@ -426,19 +511,6 @@ impl Id {
         self.variants &= !u64::from_le_bytes(variants);
         self.variants |= u64::from_le_bytes(new_variants);
     }
-
-    fn likely_region(&self) -> Option<Subtag> {
-        let [language, script, _] = self.base;
-        for key in [[language, script], [language, EMPTY]] {
-            if let Ok(index) =
-                LIKELY.binary_search_by_key(&key, |&[lang, script, _]| [lang, script])
-            {
-                let &[_, _, region] = LIKELY.get(index)?;
-                return Some(region);
-            }
-        }
-        None
-    }
 }
 
 /// Canonicalize a validated tag. Without an output buffer, return the exact
@@ -449,15 +521,59 @@ pub fn canonicalize<E>(
     output: Option<&mut [u16]>,
     step: impl FnMut() -> Result<(), E>,
 ) -> Result<usize, Error<E>> {
+    Output::new(output, step).run(tag, None)
+}
+
+/// Test a candidate `[[Locale]]` against the canonicalized stream of
+/// its own parsed components, without allocating an output buffer.
+pub fn is_canonical<E>(
+    text: &[u16],
+    mut step: impl FnMut() -> Result<(), E>,
+) -> Result<bool, Error<E>> {
+    let Some(tag) = LanguageTag::parse(text, &mut step).map_err(Error::Step)? else {
+        return Ok(false);
+    };
     let mut writer = Output {
-        buffer: output,
+        sink: Sink::Compare(Some(text)),
         len: 0,
         step,
     };
-    writer.tick()?;
-    writer.language(tag, false)?;
-    writer.extensions(tag.extensions())?;
-    Ok(writer.len)
+    writer.run(tag, None)?;
+    Ok(matches!(writer.sink, Sink::Compare(Some([]))))
+}
+
+fn maximize([lang, mut script, mut region]: [Subtag; 3]) -> Option<[Subtag; 3]> {
+    if script == *b"zzzz\0\0\0\0" {
+        script = EMPTY;
+    }
+    if region == *b"zz\0\0\0\0\0\0" {
+        region = EMPTY;
+    }
+    let mut base = [lang, script, region];
+    if !base.contains(&EMPTY) {
+        return Some(base);
+    }
+    for key in [
+        base,
+        [lang, script, EMPTY],
+        [lang, EMPTY, region],
+        [lang, EMPTY, EMPTY],
+    ] {
+        let wide = |[a, b, c, d]: [u8; 4]| [a, b, c, d, 0, 0, 0, 0];
+        let Ok(index) =
+            LIKELY.binary_search_by_key(&key, |&[l, s, r, ..]| [wide(l), wide(s), wide(r)])
+        else {
+            continue;
+        };
+        let &[_, _, _, l, s, r] = LIKELY.get(index)?;
+        for (current, replacement) in base.iter_mut().zip([l, s, r]) {
+            if *current == EMPTY {
+                *current = wide(replacement);
+            }
+        }
+        return Some(base);
+    }
+    None
 }
 
 fn subtags(text: &[u16]) -> impl Iterator<Item = &[u16]> {

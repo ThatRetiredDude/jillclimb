@@ -157,31 +157,6 @@ impl Rules {
         }
     }
 
-    fn likely_regions(&self, xml: &str) -> Vec<u8> {
-        let alternatives: BTreeSet<_> = self.choices.iter().map(|&(_, region)| region).collect();
-        let mut likely = BTreeMap::new();
-        for (kind, attrs) in elements(xml) {
-            if kind != "likelySubtag" {
-                continue;
-            }
-            let from = Id::parse(attribute(attrs, "from").unwrap()).unwrap();
-            let to = Id::parse(attribute(attrs, "to").unwrap()).unwrap();
-            let [language, script, region] = from.base;
-            let [_, _, target] = to.base;
-            if region == EMPTY && (script != EMPTY || alternatives.contains(&target)) {
-                // Preserve every script override, even those ruling out an alternative.
-                assert!(likely.insert((language, script), target).is_none());
-            }
-        }
-        let mut bytes = Vec::new();
-        for ((language, script), region) in likely {
-            bytes.extend(language);
-            bytes.extend(script);
-            bytes.extend(region);
-        }
-        bytes
-    }
-
     // Every compound substitution consumes variants that cannot be reintroduced,
     // or removes a match at the first significant base field. Between variant
     // substitutions, changes to later base fields cannot undo that progress.
@@ -211,7 +186,7 @@ impl Rules {
 
     fn write(self, directory: PathBuf, likely: &str) {
         self.check_progress();
-        fs::write(directory.join("likely.bin"), self.likely_regions(likely)).unwrap();
+        fs::write(directory.join("likely.bin"), likely_subtags(likely)).unwrap();
         let mut choices = Vec::new();
         for (from, alternative) in self.choices {
             choices.extend(from);
@@ -270,6 +245,28 @@ fn main() {
         rules.keywords(&fs::read_to_string(file).unwrap());
     }
     rules.write(directory, &likely);
+}
+
+fn likely_subtags(xml: &str) -> Vec<u8> {
+    let mut likely = BTreeMap::new();
+    for (kind, attrs) in elements(xml) {
+        if kind != "likelySubtag" {
+            continue;
+        }
+        let from = Id::parse(attribute(attrs, "from").unwrap()).unwrap();
+        let to = Id::parse(attribute(attrs, "to").unwrap()).unwrap();
+        assert!(from.variants.is_empty() && to.variants.is_empty());
+        assert!(likely.insert(from.base, to.base).is_none());
+    }
+    let mut bytes = Vec::new();
+    for (from, to) in likely {
+        for part in from.into_iter().chain(to) {
+            // The CLDR keys fit in four bytes. Guest languages may be longer.
+            assert_eq!(part[4..], [0; 4]);
+            bytes.extend(&part[..4]);
+        }
+    }
+    bytes
 }
 
 fn padded<const N: usize>(text: &str) -> [u8; N] {

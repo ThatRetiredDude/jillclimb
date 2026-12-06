@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 
-use canonical_tag::{Error, canonicalize};
+use canonical_tag::{Error, Likely, canonicalize, is_canonical};
 use language_tag::LanguageTag;
 
 const STEP: fn() -> Result<(), Infallible> = || Ok(());
@@ -24,6 +24,10 @@ fn run(text: &str) -> String {
 fn check(pairs: &[(&str, &str)]) {
     for &(source, expected) in pairs {
         assert_eq!(run(source), expected, "{source}");
+        let input: Vec<_> = source.encode_utf16().collect();
+        assert_eq!(is_canonical(&input, STEP), Ok(source == expected));
+        let output: Vec<_> = expected.encode_utf16().collect();
+        assert_eq!(is_canonical(&output, STEP), Ok(true));
         assert_eq!(
             run(expected),
             expected,
@@ -177,5 +181,88 @@ fn unfamiliar_fields() {
         ("en-US-POSIX", "en-US-posix"),
         ("en-u-aa-YES", "en-u-aa-yes"),
         ("en-u-ca-yes-kn-yes", "en-u-ca-yes-kn"),
+        ("en-t-m0-names-m0-native", "en-t-m0-native-m0-prprname"),
     ]);
+}
+
+/// Add and remove likely subtags using specific matches, retaining variants
+/// and extensions and preferring region when the script is inferable.
+#[test]
+fn likely_subtags() {
+    for (input, max, min) in [
+        ("en-Zzzz-ZZ", "en-Latn-US", "en"),
+        ("en-GB", "en-Latn-GB", "en-GB"),
+        ("und", "en-Latn-US", "en"),
+        ("und-TW", "zh-Hant-TW", "zh-TW"),
+        ("zh-Hant", "zh-Hant-TW", "zh-TW"),
+        ("sh", "sr-Latn-RS", "sr-Latn"),
+        ("sr-ME", "sr-Latn-ME", "sr-ME"),
+        ("und-Pcun", "und-Pcun-IQ", "und-Pcun"),
+        ("unknown-ZZ", "unknown-ZZ", "unknown-ZZ"),
+        ("unknown-Latn-GB", "unknown-Latn-GB", "unknown-Latn-GB"),
+        (
+            "hy-SU-fonipa-t-en-u-kn-x-y",
+            "hy-Armn-AM-fonipa-t-en-u-kn-x-y",
+            "hy-fonipa-t-en-u-kn-x-y",
+        ),
+    ] {
+        let units: Vec<_> = input.encode_utf16().collect();
+        let tag = parse(&units);
+        for (form, expected) in [(Likely::Maximize, max), (Likely::Minimize, min)] {
+            let n = form.apply(tag, None, STEP).unwrap();
+            let mut out = vec![0; n];
+            assert_eq!(form.apply(tag, Some(&mut out), STEP), Ok(n));
+            assert_eq!(String::from_utf16(&out).unwrap(), expected, "{input}");
+            assert_eq!(is_canonical(&out, STEP), Ok(true));
+            assert_eq!(
+                form.apply(tag, Some(&mut out[..n - 1]), STEP),
+                Err(Error::Capacity)
+            );
+        }
+    }
+}
+
+/// Restore must reject both malformed input and noncanonical spelling.
+/// A failed debit during validation stays distinguishable from either.
+#[test]
+fn verify_canonical() {
+    for bad in [
+        "en--US",
+        "en-u-kn-true",
+        "x-foo",
+        " en",
+        "EN-US",
+        "en-x-A",
+        "en-u-ca-ca",
+    ] {
+        assert_eq!(
+            is_canonical(&bad.encode_utf16().collect::<Vec<_>>(), STEP),
+            Ok(false)
+        );
+    }
+    assert_eq!(is_canonical(&[0xd800], STEP), Ok(false));
+    let text: Vec<_> = "hy-AM-1990-t-m0-prprname-u-ca-gregory"
+        .encode_utf16()
+        .collect();
+    let mut visits = 0;
+    assert_eq!(
+        is_canonical(&text, || {
+            visits += 1;
+            Ok::<_, Infallible>(())
+        }),
+        Ok(true)
+    );
+    for stop in 0..visits {
+        let mut remaining = stop;
+        assert_eq!(
+            is_canonical(&text, || {
+                if remaining == 0 {
+                    return Err(stop);
+                }
+                remaining -= 1;
+                Ok(())
+            }),
+            Err(Error::Step(stop))
+        );
+    }
 }
