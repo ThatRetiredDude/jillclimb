@@ -257,6 +257,12 @@ fn integer_operators() {
         "(1n << 128n) - 1n === 0xffffffffffffffffffffffffffffffffn",
         "-11n / 3n === -3n && -11n % 3n === -2n",
         "-1n < -0.5 && 9007199254740993n > 9007199254740992",
+        "-2147483647n > -2147483648",
+        "const tie = 1n - (1n << 54n), rounded = Number(tie); \
+         rounded === -18014398509481984 && tie > rounded && rounded < tie && tie != rounded",
+        "const overflow = (1n << 1024n) - (1n << 970n); \
+         Number(overflow - 1n) === Number.MAX_VALUE && Number(overflow) === Infinity && \
+         overflow < Infinity && -overflow > -Infinity",
         "0x41n == '065' && 1n != '1.0' && !(1n < '1.0')",
         "'x' + -5n === 'x-5' && -5n + 'y' === '-5y'",
         "let x = 2n; x++ === 2n && --x === 2n && ~x === -3n",
