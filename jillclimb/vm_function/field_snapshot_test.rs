@@ -193,3 +193,52 @@ fn malformed_fields() {
     .unwrap();
     assert_eq!(run(restored.execute(&check)).unwrap(), Value::Number(2.0));
 }
+
+/// A computed key can create a nested class between two outer fields.
+/// Their interleaved definitions retain distinct ordinal sequences and
+/// share exact arbitrary-precision values after either snapshot encoding.
+#[test]
+fn interleaved_classes_with_integer_capture() {
+    let limits = Policy::default();
+    let compile_script =
+        |text: &str| run(compile(&Local, text, CompileOptions::default(), &limits)).unwrap();
+    let init = compile_script(
+        "
+        let X, n=18446744073709551617n, track=0;
+        let C=class {
+            a=(track=track*10+1,n);
+            [(X=class { x=(track=track*10+3,-n); y=n+1n },'b')] = (track=track*10+2, new X);
+            a=(track=track*10+4, this.a + this.b.y)
+        };
+    ",
+    );
+    let verify = compile_script(
+        "let c=new C; track===1234 && c.a===36893488147419103235n && c.b.x===-n && c.b.y===n+1n",
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            run(realm.execute(&init)).unwrap();
+            let mut data = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut data).unwrap();
+            let clone = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut data.input(),
+            ))
+            .unwrap();
+            for r in [&realm, &clone] {
+                assert_eq!(run(r.execute(&verify)).unwrap(), Value::Boolean(true));
+            }
+            let mut left = Output::new(encoding);
+            let mut right = Output::new(encoding);
+            let a = realm.snapshot(&mut left).unwrap();
+            let b = clone.snapshot(&mut right).unwrap();
+            for &resource in Resource::ALL {
+                assert_eq!(a.budget().used(resource), b.budget().used(resource));
+            }
+            assert_eq!(left.bytes(), right.bytes());
+        }
+    }
+}
