@@ -2535,6 +2535,118 @@ impl<S> Work<S> {
             active: 0,
         }
     }
+
+    fn frame<E>(&self) -> Result<Keys, Fault<E>> {
+        Ok(Keys {
+            start: self.used,
+            next: self.used,
+            serial: self.serial.checked_add(1).ok_or(Fault::Overflow)?,
+            parent: self.active,
+        })
+    }
+
+    /// Preserve the live prefix in private storage until every fallible
+    /// step of a capture or append succeeds.
+    async fn grow<H>(
+        &self,
+        host: &H,
+        guard: &mut Reservation<'_>,
+        required: usize,
+    ) -> Result<Option<Storage<S>>, Fault<H::Error>>
+    where
+        H: HeapHost<HeapSlots = S>,
+        S: AsRef<[HeapSlot]> + AsMut<[HeapSlot]>,
+    {
+        let capacity = guard.growth::<HeapSlot, _>(self.slots.capacity(), required, usize::MAX)?;
+        if capacity == self.slots.capacity() {
+            return Ok(None);
+        }
+        let buffer =
+            pin!(guard.extend_storage(host, capacity, || host.heap_slots(capacity))).await?;
+        let mut slots = Storage::accepted(buffer, capacity);
+        let live = self.slots.read()?.get(..self.used).ok_or(Fault::Capacity)?;
+        copy(host, guard, live, slots.write()?)?;
+        Ok(Some(slots))
+    }
+
+    fn replace<E>(
+        &mut self,
+        budget: &mut Budget,
+        slots: Option<Storage<S>>,
+        used: usize,
+    ) -> Result<(), Fault<E>> {
+        if let Some(slots) = slots {
+            budget.release(Resource::MemoryBytes, byte_size(self.slots.capacity(), 0)?)?;
+            self.slots = slots;
+        }
+        self.used = used;
+        Ok(())
+    }
+}
+
+/// A frame collecting property keys from guest calls. Only the next element
+/// is reserved, regardless of the length reported by guest code.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyBuilder(Keys);
+
+impl KeyBuilder {
+    pub fn begin<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if heap.floor.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        let frame = heap.work.frame()?;
+        budget.charge(host, Resource::Fuel, 1)?;
+        heap.work.serial = frame.serial;
+        heap.work.active = frame.serial;
+        Ok(Self(frame))
+    }
+
+    /// The active key list belongs to the caller, which must release it
+    /// on failure or transfer it on success.
+    pub const fn keys(self) -> Keys {
+        let mut keys = self.0;
+        keys.rewind();
+        keys
+    }
+
+    pub async fn push<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        key: PropertyKey,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.0.check(heap)?;
+        if heap.floor.is_some() || self.0.next != heap.work.used {
+            return Err(Fault::InvalidState);
+        }
+        let value = match key {
+            PropertyKey::String(id) => Value::String(id),
+            PropertyKey::Symbol(id) => Value::Symbol(id),
+        };
+        heap.check_value(value)?;
+        let used = self.0.next.checked_add(1).ok_or(Fault::Overflow)?;
+        let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
+        let mut replacement = pin!(heap.work.grow(host, &mut guard, used)).await?;
+        let dest = replacement.as_mut().unwrap_or(&mut heap.work.slots);
+        let slot = dest.write()?.get_mut(self.0.next).ok_or(Fault::Capacity)?;
+        guard.charge(host, Resource::Fuel, 1)?;
+        slot.0 = Entry::Pending(key, None);
+        heap.work.replace(&mut guard, replacement, used)?;
+        self.0.next = used;
+        guard.keep();
+        Ok(())
+    }
 }
 
 /// Frame-local ordered keys. Only the innermost live frame can be read
@@ -3678,30 +3790,9 @@ where
     let units = virtual_keys.checked_mul(10).ok_or(Fault::Overflow)?;
     let start = heap.work.used;
     let required = start.checked_add(count).ok_or(Fault::Overflow)?;
-    let frame = Keys {
-        start,
-        next: start,
-        serial: heap.work.serial.checked_add(1).ok_or(Fault::Overflow)?,
-        parent: heap.work.active,
-    };
-    let capacity =
-        budget.growth::<HeapSlot, _>(heap.work.slots.capacity(), required, usize::MAX)?;
+    let frame = heap.work.frame()?;
     let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
-    let mut replacement = if capacity > heap.work.slots.capacity() {
-        let buffer =
-            pin!(guard.extend_storage(host, capacity, || host.heap_slots(capacity))).await?;
-        let mut slots = Storage::accepted(buffer, capacity);
-        let live = heap
-            .work
-            .slots
-            .read()?
-            .get(..start)
-            .ok_or(Fault::Capacity)?;
-        copy(host, &mut guard, live, slots.write()?)?;
-        Some(slots)
-    } else {
-        None
-    };
+    let mut replacement = pin!(heap.work.grow(host, &mut guard, required)).await?;
     // Until the last host request succeeds, the new scratch is privately
     // owned by the future and the old active frame is untouched.
     pin!(heap.reserve(host, &mut guard, virtual_keys, units)).await?;
@@ -3733,14 +3824,7 @@ where
         used = used.checked_add(1).ok_or(Fault::Overflow)?;
     }
     guard.check(host)?;
-    if let Some(slots) = replacement {
-        guard.release(
-            Resource::MemoryBytes,
-            byte_size(batch.work.slots.capacity(), 0)?,
-        )?;
-        batch.work.slots = slots;
-    }
-    batch.work.used = used;
+    batch.work.replace(&mut guard, replacement, used)?;
     batch.work.serial = frame.serial;
     batch.work.active = frame.serial;
     batch.commit();

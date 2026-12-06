@@ -1585,6 +1585,70 @@ fn failed_key_snapshots() {
     }
 }
 
+/// Growth preserves the active prefix on refusal, invalid capacity and
+/// pending-future drop. A stale builder cannot overwrite a newer key.
+#[test]
+fn key_builder_growth() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        let first = PropertyKey::String(heap.intern(&host, &mut budget, &[0xd800]).unwrap());
+        let second = PropertyKey::String(heap.intern(&host, &mut budget, &[0x61]).unwrap());
+        let mut list = heap::KeyBuilder::begin(&host, &mut budget, &mut heap).unwrap();
+        finish(list.push(&host, &mut budget, &mut heap, first)).unwrap();
+        let bytes = budget.used(Resource::MemoryBytes);
+        for request in [
+            Request::Refuse,
+            Request::Short,
+            Request::Long,
+            Request::Delay,
+        ] {
+            host.slots.set(request);
+            let poll = pin!(list.push(&host, &mut budget, &mut heap, second))
+                .poll(&mut Context::from_waker(Waker::noop()));
+            match request {
+                Request::Ready => panic!(),
+                Request::Refuse => assert!(matches!(poll, Poll::Ready(Err(Fault::Host(_))))),
+                Request::Short | Request::Long => {
+                    assert!(matches!(poll, Poll::Ready(Err(Fault::Capacity))))
+                }
+                Request::Delay => assert!(poll.is_pending()),
+            }
+            assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert_eq!(host.live.get(), 1);
+            let mut keys = list.keys();
+            assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), Some(first));
+            assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), None);
+        }
+        host.slots.set(Request::Ready);
+        let mut stale = list;
+        finish(list.push(&host, &mut budget, &mut heap, second)).unwrap();
+        assert!(matches!(
+            finish(stale.push(&host, &mut budget, &mut heap, first)),
+            Err(Fault::InvalidState)
+        ));
+        let mut inner = heap::KeyBuilder::begin(&host, &mut budget, &mut heap).unwrap();
+        finish(inner.push(&host, &mut budget, &mut heap, first)).unwrap();
+        assert!(list.keys().check(&heap).is_err());
+        inner.keys().release(&mut budget, &mut heap).unwrap();
+        let mut keys = list.keys();
+        assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), Some(first));
+        assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), Some(second));
+        assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), None);
+        host.cancel_on_write.set(true);
+        assert!(matches!(
+            finish(list.push(&host, &mut budget, &mut heap, second)),
+            Err(Fault::Cancelled)
+        ));
+        keys.release(&mut budget, &mut heap).unwrap();
+        assert!(!heap.has_work());
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(host.live.get(), 0);
+    }
+}
+
 /// Both suspension points remain cancellable with quotas disabled.
 #[test]
 fn cancelled_growth() {
