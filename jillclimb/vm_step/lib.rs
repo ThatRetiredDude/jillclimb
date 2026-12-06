@@ -14,7 +14,7 @@ use bytecode::{
 };
 use call::ErrorKind;
 use cursor::Cursor;
-use environment::EnvironmentHost;
+use environment::{EnvironmentHost, Environments};
 use functions::Invocation;
 use heap::{ArgumentList, Heap, HeapHost};
 use intrinsic::{Intrinsic, WellKnownSymbol};
@@ -33,10 +33,8 @@ pub enum Action<'a> {
     Park,
     Await(Value),
     ImportMeta(Register),
-    Enter,
-    EnterBody(bool),
+    Enter(Scope),
     Leave,
-    Clone,
     Heap(HeapAction<'a>),
 }
 
@@ -57,10 +55,10 @@ impl<'a> Action<'a> {
             Instruction::GeneratorStart
             | Instruction::Yield { .. }
             | Instruction::YieldResult { .. } => Self::Park,
-            Instruction::EnterScope => Self::Enter,
+            Instruction::EnterScope => Self::Enter(Scope::Block),
             Instruction::EnterBody {
                 parameter_expressions,
-            } => Self::EnterBody(parameter_expressions),
+            } => Self::Enter(Scope::Body(parameter_expressions)),
             Instruction::LeaveScope => Self::Leave,
             Instruction::Handler { .. } => Self::Direct(Step::Next),
             // TODO(anp) Supply the remaining object and iteration operations.
@@ -224,7 +222,7 @@ impl<'a> Action<'a> {
                 let start = matches!(instruction, Instruction::ForInStart { .. });
                 return enumeration(slots, cursor, value, start);
             }
-            Instruction::CloneScope => Self::Clone,
+            Instruction::CloneScope => Self::Enter(Scope::Iteration),
             Instruction::ImportMeta { dst } => Self::ImportMeta(dst),
             Instruction::This { dst } => Self::Heap(HeapAction::This(dst)),
             Instruction::NewTarget { dst } => Self::Heap(HeapAction::NewTarget(dst)),
@@ -470,6 +468,45 @@ impl<'a> Action<'a> {
             _ => return Err(Fault::InvalidState),
         };
         Ok(Self::Direct(Step::Write(dst, value)))
+    }
+}
+
+/// Selecting a single scope entry keeps its storage futures and
+/// function metadata off the guest instruction loop's poll stack.
+pub enum Scope {
+    Block,
+    Body(bool),
+    Iteration,
+}
+
+impl Scope {
+    pub async fn enter<H, B>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        env: &mut Environments<H>,
+        context: &mut Cursor,
+        program: &Program<B>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: EnvironmentHost,
+        B: AsRef<[u8]>,
+    {
+        match self {
+            Self::Block => pin!(context.enter(host, budget, env)).await,
+            Self::Body(expressions) => {
+                let id = context.function.ok_or(Fault::InvalidState)?;
+                let strict = program.function(id).ok_or(Fault::InvalidState)?.strict;
+                pin!(context.enter_body(host, budget, env, strict, expressions)).await
+            }
+            Self::Iteration => {
+                if context.current == context.base || context.current == context.variable_scope {
+                    return Err(Fault::InvalidState);
+                }
+                context.current = pin!(env.clone_scope(host, budget, context.current)).await?;
+                Ok(())
+            }
+        }
     }
 }
 

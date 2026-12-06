@@ -635,26 +635,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     }
                     return Ok(Flow::Async(Async::Value(value)));
                 }
-                Action::Enter => {
-                    pin!(context.enter(host, budget, environments)).await?;
-                    *dirty = true;
-                    Step::Next
-                }
-                Action::EnterBody(expressions) => {
-                    let id = context.function.ok_or(Fault::InvalidState)?;
-                    let strict = program.function(id).ok_or(Fault::InvalidState)?.strict;
-                    pin!(context.enter_body(host, budget, environments, strict, expressions))
-                        .await?;
-                    *dirty = true;
-                    Step::Next
-                }
-                Action::Clone => {
-                    if context.current == context.base || context.current == context.variable_scope
-                    {
-                        return Err(Fault::InvalidState);
-                    }
-                    context.current =
-                        pin!(environments.clone_scope(host, budget, context.current)).await?;
+                Action::Enter(scope) => {
+                    pin!(scope.enter(host, budget, environments, context, &program)).await?;
                     *dirty = true;
                     Step::Next
                 }
