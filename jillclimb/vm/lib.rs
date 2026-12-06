@@ -7,9 +7,10 @@ use core::error::Error;
 use core::fmt;
 use core::pin::pin;
 
+use bigint_store::{BigIntHost, BigInts};
 use bootstrap::Pristine;
 use builtin::BuiltinHost;
-use bytecode::{FunctionId, FunctionKind, Goal, Instruction, Program};
+use bytecode::{FunctionId, FunctionKind, Goal, Instruction, Program, Register};
 use call::{BuiltinStep, Call, ErrorKind};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
@@ -24,7 +25,7 @@ use lexical::Bindings;
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use programs::{CodeId, ProgramHost, Programs};
 use snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, StringId, Value};
+use value::{BigIntId, ObjectId, StringId, Value};
 use vm_call::{Activation, Calls, Flow};
 use vm_flow::{Step, write};
 use vm_step::Action;
@@ -33,7 +34,13 @@ const SNAPSHOT_VERSION: u32 = 2;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
-    BuiltinHost + EnvironmentHost + ExtensionHost + FrameHost<Activation> + ProgramHost + JobHost
+    BuiltinHost
+    + ExtensionHost
+    + EnvironmentHost
+    + FrameHost<Activation>
+    + ProgramHost
+    + JobHost
+    + BigIntHost
 {
     type Lock<T>: Lock<T>;
 }
@@ -105,7 +112,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
             environments,
             programs,
             jobs,
+            integers,
         } = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
+        // TODO(anp) Write the integer store with checked references in every section.
+        if integers.contains(BigIntId::new(1)) {
+            return Err(Fault::Unsupported.into());
+        }
         let mut out = Encoder::new(self.host, writer, budget, SNAPSHOT_VERSION)?;
         programs.write_snapshot(&mut out)?;
         out.flag(heap.is_some())?;
@@ -183,6 +195,20 @@ impl<'h, H: Runtime> Realm<'h, H> {
         state.budget.check(self.host)?;
         lease.dirty = false;
         Ok(())
+    }
+
+    /// Inspect a realm-local `BigInt` while execution is excluded. The callback
+    /// receives a negative flag and the magnitude, least significant word
+    /// first. Zero has no words and is never negative.
+    pub fn with_bigint<T>(
+        &self,
+        id: BigIntId,
+        read: impl FnOnce(bool, &[u32]) -> T,
+    ) -> Result<T, ExecutionError<H::Error>> {
+        let lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let state = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
+        let integer = state.integers.get(id)?;
+        Ok(read(integer.negative(), integer.limbs()))
     }
 
     /// Classify an intrinsic error object by its internal slot and direct
@@ -313,9 +339,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
         for value in core::iter::once(&receiver).chain(args) {
             state.budget.charge(host, Resource::Fuel, 1)?;
             heap.check_value(*value)?;
-            if matches!(value, Value::BigInt(_)) {
-                // TODO(anp) Validate integer references against the realm's integer table.
-                return Err(Fault::Unsupported.into());
+            if let Value::BigInt(id) = value {
+                state.integers.get(*id)?;
             }
         }
         let call = Invocation {
@@ -348,21 +373,21 @@ impl<'h, H: Runtime> Realm<'h, H> {
         entry: Entry<'_>,
         dirty: &mut bool,
     ) -> Result<Value, ExecutionError<H::Error>> {
-        let State {
-            budget,
-            heap,
-            environments,
-            programs,
-            jobs,
-        } = state;
         let host = self.host;
+        let mut stores = Stores {
+            heap: &mut state.heap,
+            environments: &mut state.environments,
+            programs: &mut state.programs,
+            jobs: &mut state.jobs,
+            integers: &mut state.integers,
+        };
         let root = if let Entry::Script(program) = entry {
             Some(program)
         } else {
             None
         };
         let memory = root.map_or(0, Program::byte_len);
-        let mut code = budget.reserve(host, Resource::MemoryBytes, memory)?;
+        let mut code = state.budget.reserve(host, Resource::MemoryBytes, memory)?;
         let mut stack = Stack::new(&mut code);
         let mut flow = match entry {
             Entry::Script(program) => {
@@ -378,26 +403,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Flow::Run
             }
             Entry::Call(target, args) => {
-                let heap = heap.as_mut().ok_or(Fault::InvalidState)?;
-                let mut calls = Calls {
-                    host,
-                    heap,
-                    environments,
-                    programs,
-                    jobs,
-                };
+                let mut calls = stores.calls(host)?;
                 *dirty = true;
                 pin!(calls.start(&mut stack, target, Arguments::Values(args))).await?
             }
             Entry::Job => {
-                let heap = heap.as_mut().ok_or(Fault::InvalidState)?;
-                let mut calls = Calls {
-                    host,
-                    heap,
-                    environments,
-                    programs,
-                    jobs,
-                };
+                let mut calls = stores.calls(host)?;
                 *dirty = true;
                 pin!(calls.job(&mut stack)).await?
             }
@@ -405,18 +416,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         loop {
             stack.budget().check(host)?;
             flow = match flow {
-                Flow::Run => {
-                    pin!(self.guest(&mut stack, root, programs, heap, environments, dirty)).await?
-                }
+                Flow::Run => pin!(self.guest(&mut stack, root, &mut stores, dirty)).await?,
                 Flow::Invoke(target, input) => {
-                    let heap = heap.as_mut().ok_or(Fault::InvalidState)?;
-                    let mut calls = Calls {
-                        host,
-                        heap,
-                        environments,
-                        programs,
-                        jobs,
-                    };
+                    let mut calls = stores.calls(host)?;
                     *dirty = true;
                     let args = vm_call::arguments(&input)?;
                     pin!(calls.start(&mut stack, target, args)).await?
@@ -424,7 +426,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Flow::Native(step) => vm_call::advance(&mut stack, step)?,
                 Flow::Error(kind) => {
                     let budget = stack.budget();
-                    let heap = pin!(self.heap(budget, heap)).await?;
+                    let heap = pin!(self.heap(budget, stores.heap)).await?;
                     *dirty = true;
                     let value = pin!(bootstrap::guest_error(host, budget, heap, kind)).await?;
                     Flow::Complete(None, Err(value))
@@ -433,50 +435,17 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     if stack.is_empty() {
                         return result.map_err(ExecutionError::Exception);
                     }
-                    let View {
-                        budget,
-                        context,
-                        registers,
-                        ..
-                    } = stack.top()?;
-                    match context {
-                        Activation::Guest(context) => match result {
-                            Ok(value) => {
-                                if let Some(dst) = dst {
-                                    write(registers, dst, value)?;
-                                }
-                                context.advance()?;
-                                Flow::Run
-                            }
-                            Err(value) => {
-                                let program = current(root, programs, context)?;
-                                let bounds = program
-                                    .bounds(context.function)
-                                    .ok_or(Fault::InvalidState)?;
-                                if let Some(handler) =
-                                    Handler::find(host, budget, &program, bounds, context.pc)?
-                                {
-                                    context.unwind(host, budget, environments, handler.scopes)?;
-                                    write(registers, handler.dst, value)?;
-                                    context.pc = handler.target;
-                                    Flow::Run
-                                } else {
-                                    stack.pop()?;
-                                    Flow::Complete(None, Err(value))
-                                }
-                            }
-                        },
-                        Activation::Native(_) => {
-                            let heap = heap.as_mut().ok_or(Fault::InvalidState)?;
-                            let mut calls = Calls {
-                                host,
-                                heap,
-                                environments,
-                                programs,
-                                jobs,
-                            };
-                            pin!(calls.resume(&mut stack, result)).await?
-                        }
+                    let mut view = stack.top()?;
+                    if matches!(view.context, Activation::Native(_)) {
+                        let mut calls = stores.calls(host)?;
+                        pin!(calls.resume(&mut stack, result)).await?
+                    } else if let Some(reason) =
+                        stores.complete_guest(host, root, &mut view, dst, result)?
+                    {
+                        stack.pop()?;
+                        Flow::Complete(None, Err(reason))
+                    } else {
+                        Flow::Run
                     }
                 }
             };
@@ -486,12 +455,17 @@ impl<'h, H: Runtime> Realm<'h, H> {
         &self,
         stack: &mut Stack<'_, H, Activation>,
         root: Option<&Program<&[u8]>>,
-        programs: &mut Programs<H>,
-        heap: &mut Option<Heap<H>>,
-        environments: &mut Environments<H>,
+        stores: &mut Stores<'_, H>,
         dirty: &mut bool,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
+        let Stores {
+            programs,
+            heap,
+            environments,
+            integers,
+            ..
+        } = stores;
         loop {
             let View {
                 budget,
@@ -557,7 +531,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         env: environments,
                         scope: context.current,
                     };
-                    pin!(op.run(bindings, &program, context, arguments)).await?
+                    pin!(op.run(bindings, &program, context, arguments, integers)).await?
                 }
             };
             budget.check(host)?;
@@ -583,6 +557,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     result
                 }
                 Step::Call(target, args) => Flow::Invoke(target, args),
+                Step::Suspend(dst, step) => pin!(vm_call::suspend(host, stack, dst, step)).await?,
             });
         }
     }
@@ -601,6 +576,7 @@ struct State<H: Runtime> {
     environments: Environments<H>,
     programs: Programs<H>,
     jobs: Jobs<H>,
+    integers: BigInts<H>,
 }
 
 impl<H: Runtime> State<H> {
@@ -611,6 +587,7 @@ impl<H: Runtime> State<H> {
             environments: Environments::new(),
             programs: Programs::new(),
             jobs: Jobs::new(),
+            integers: BigInts::new(),
         }
     }
 
@@ -723,6 +700,66 @@ impl<H: Runtime> State<H> {
             *dirty = false;
         }
         result
+    }
+}
+
+/// The frame stack owns the budget during execution. All entries and
+/// callbacks share these same stores, with lazy heap initialization.
+struct Stores<'a, H: Runtime> {
+    heap: &'a mut Option<Heap<H>>,
+    environments: &'a mut Environments<H>,
+    programs: &'a mut Programs<H>,
+    jobs: &'a mut Jobs<H>,
+    integers: &'a mut BigInts<H>,
+}
+
+impl<H: Runtime> Stores<'_, H> {
+    /// Advance a suspended instruction or transfer to its handler. An
+    /// uncaught exception must unwind this guest frame in the dispatch loop.
+    fn complete_guest(
+        &self,
+        host: &H,
+        root: Option<&Program<&[u8]>>,
+        view: &mut View<'_, Activation>,
+        dst: Option<Register>,
+        result: Result<Value, Value>,
+    ) -> Result<Option<Value>, Fault<H::Error>> {
+        let Activation::Guest(context) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        match result {
+            Ok(value) => {
+                if let Some(dst) = dst {
+                    write(view.registers, dst, value)?;
+                }
+                context.advance()?;
+            }
+            Err(value) => {
+                let program = current(root, self.programs, context)?;
+                let bounds = program
+                    .bounds(context.function)
+                    .ok_or(Fault::InvalidState)?;
+                let Some(handler) = Handler::find(host, view.budget, &program, bounds, context.pc)?
+                else {
+                    return Ok(Some(value));
+                };
+                context.unwind(host, view.budget, self.environments, handler.scopes)?;
+                write(view.registers, handler.dst, value)?;
+                context.pc = handler.target;
+            }
+        }
+        Ok(None)
+    }
+
+    fn calls<'a>(&'a mut self, host: &'a H) -> Result<Calls<'a, H>, Fault<H::Error>> {
+        Ok(Calls {
+            host,
+            heap: self.heap.as_mut().ok_or(Fault::InvalidState)?,
+            environments: self.environments,
+            programs: self.programs,
+            jobs: self.jobs,
+            integers: self.integers,
+        })
     }
 }
 

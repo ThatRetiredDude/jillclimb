@@ -4,9 +4,10 @@
 
 use core::pin::pin;
 
+use bigint_store::{BigIntHost, BigInts};
 use builtin::BuiltinHost;
 use bytecode::{
-    BinaryOp, Condition, Constant, ConstantId, FunctionId, Instruction, MethodKind, Program,
+    BinaryOp, Condition, Constant, ConstantId, FunctionId, Instruction, Limbs, MethodKind, Program,
     Register, Text, UnaryOp,
 };
 use call::ErrorKind;
@@ -18,9 +19,9 @@ use intrinsic::{Intrinsic, WellKnownSymbol};
 use lexical::Bindings;
 use method::Definition;
 use operators::{binary, to_boolean, unary};
-use policy::Fault;
+use policy::{Budget, Fault};
 use value::{PropertyKey, Value};
-use vm_flow::{Input, Step, read};
+use vm_flow::{Input, Resume, Step, read};
 use vm_reference::{Name, Property};
 
 pub enum Action {
@@ -44,15 +45,13 @@ impl Action {
         H: HeapHost,
         B: AsRef<[u8]>,
     {
-        let step = match instruction {
-            Instruction::EnterScope => return Ok(Self::Enter),
+        let action = match instruction {
+            Instruction::EnterScope => Self::Enter,
             Instruction::EnterBody {
                 parameter_expressions,
-            } => {
-                return Ok(Self::EnterBody(parameter_expressions));
-            }
-            Instruction::LeaveScope => return Ok(Self::Leave),
-            Instruction::Handler { .. } => Step::Next,
+            } => Self::EnterBody(parameter_expressions),
+            Instruction::LeaveScope => Self::Leave,
+            Instruction::Handler { .. } => Self::Direct(Step::Next),
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::RegExp { .. }
             | Instruction::CallEval { .. }
@@ -67,139 +66,111 @@ impl Action {
             | Instruction::ForInNext { .. }
             | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
-                return Ok(Self::Heap(HeapAction::Closure(dst, function)));
+                Self::Heap(HeapAction::Closure(dst, function))
             }
+            Instruction::Rest { dst, start } => Self::Heap(HeapAction::Rest(dst, start)),
             Instruction::DefineMethod {
                 object,
                 key,
                 function,
                 kind,
             } => return Self::method(slots, object, key, function, kind),
-            Instruction::Rest { dst, start } => {
-                return Ok(Self::Heap(HeapAction::Rest(dst, start)));
-            }
             Instruction::Arguments { dst, mapped } => {
-                return Ok(Self::Heap(HeapAction::Arguments(dst, mapped)));
+                Self::Heap(HeapAction::Arguments(dst, mapped))
             }
             Instruction::Argument { dst, index } => {
                 let index = usize::try_from(index).map_err(|_| Fault::Overflow)?;
-                Step::Write(dst, args.get(index).copied().unwrap_or(Value::Undefined))
+                Self::Direct(Step::Write(
+                    dst,
+                    args.get(index).copied().unwrap_or(Value::Undefined),
+                ))
             }
             Instruction::NewObject { dst } => {
-                return Ok(Self::Heap(HeapAction::Property(Property::Object(dst))));
+                Self::Heap(HeapAction::Property(Property::Object(dst)))
             }
-            Instruction::NewArray { dst } => {
-                return Ok(Self::Heap(HeapAction::Property(Property::Array(dst))));
-            }
-            Instruction::GetProperty { dst, object, key } => {
-                return Ok(Self::Heap(HeapAction::Property(Property::Get(
-                    dst,
-                    read(slots, object)?,
-                    read(slots, key)?,
-                ))));
-            }
+            Instruction::NewArray { dst } => Self::Heap(HeapAction::Property(Property::Array(dst))),
+            Instruction::GetProperty { dst, object, key } => Self::Heap(HeapAction::Property(
+                Property::Get(dst, read(slots, object)?, read(slots, key)?),
+            )),
             Instruction::SetProperty {
                 object,
                 key,
                 value,
                 strict,
-            } => {
-                return Ok(Self::Heap(HeapAction::Property(Property::Set(
-                    read(slots, object)?,
-                    read(slots, key)?,
-                    read(slots, value)?,
-                    strict,
-                ))));
-            }
-            Instruction::DefineProperty { object, key, value } => {
-                return Ok(Self::Heap(HeapAction::Property(Property::Define(
-                    read(slots, object)?,
-                    read(slots, key)?,
-                    read(slots, value)?,
-                ))));
-            }
-            Instruction::Declare { .. } => return Ok(Self::Heap(HeapAction::Declare)),
+            } => Self::Heap(HeapAction::Property(Property::Set(
+                read(slots, object)?,
+                read(slots, key)?,
+                read(slots, value)?,
+                strict,
+            ))),
+            Instruction::DefineProperty { object, key, value } => Self::Heap(HeapAction::Property(
+                Property::Define(read(slots, object)?, read(slots, key)?, read(slots, value)?),
+            )),
+            Instruction::Declare { .. } => Self::Heap(HeapAction::Declare),
             Instruction::Initialize { name, src } => {
-                return Ok(Self::Heap(HeapAction::Name(
-                    name,
-                    Name::Initialize(read(slots, src)?),
-                )));
+                Self::Heap(HeapAction::Name(name, Name::Initialize(read(slots, src)?)))
             }
-            Instruction::StoreName { name, src, strict } => {
-                return Ok(Self::Heap(HeapAction::Name(
-                    name,
-                    Name::Store(read(slots, src)?, strict),
-                )));
-            }
+            Instruction::StoreName { name, src, strict } => Self::Heap(HeapAction::Name(
+                name,
+                Name::Store(read(slots, src)?, strict),
+            )),
             Instruction::LoadName { name, dst } => {
-                return Ok(Self::Heap(HeapAction::Name(name, Name::Read(dst))));
+                Self::Heap(HeapAction::Name(name, Name::Read(dst)))
             }
             Instruction::TypeofName { name, dst } => {
-                return Ok(Self::Heap(HeapAction::Name(name, Name::Typeof(dst))));
+                Self::Heap(HeapAction::Name(name, Name::Typeof(dst)))
             }
             Instruction::DeleteName { name, dst } => {
-                return Ok(Self::Heap(HeapAction::Name(name, Name::Delete(dst))));
+                Self::Heap(HeapAction::Name(name, Name::Delete(dst)))
             }
-            Instruction::CloneScope => return Ok(Self::Clone),
-            Instruction::This { dst } => return Ok(Self::Heap(HeapAction::This(dst))),
-            Instruction::NewTarget { dst } => return Ok(Self::Heap(HeapAction::NewTarget(dst))),
-            Instruction::IteratorKey { dst } => {
-                return Ok(Self::Heap(HeapAction::IteratorKey(dst)));
-            }
+            Instruction::CloneScope => Self::Clone,
+            Instruction::This { dst } => Self::Heap(HeapAction::This(dst)),
+            Instruction::NewTarget { dst } => Self::Heap(HeapAction::NewTarget(dst)),
+            Instruction::IteratorKey { dst } => Self::Heap(HeapAction::IteratorKey(dst)),
             Instruction::RequireObject { src } => {
                 if matches!(read(slots, src)?, Value::Object(_)) {
-                    Step::Next
+                    Self::Direct(Step::Next)
                 } else {
-                    Step::Error(ErrorKind::Type)
+                    Self::Direct(Step::Error(ErrorKind::Type))
                 }
             }
-            Instruction::SetPrototype { object, value } => {
-                return Ok(Self::Heap(HeapAction::SetPrototype(
-                    read(slots, object)?,
-                    read(slots, value)?,
-                )));
-            }
+            Instruction::SetPrototype { object, value } => Self::Heap(HeapAction::SetPrototype(
+                read(slots, object)?,
+                read(slots, value)?,
+            )),
             Instruction::ToPropertyKey { dst, src } => {
-                return Ok(Self::Heap(HeapAction::PropertyKey(dst, read(slots, src)?)));
+                Self::Heap(HeapAction::PropertyKey(dst, read(slots, src)?))
             }
-            Instruction::ToString { dst, src } => {
-                return Ok(Self::Heap(HeapAction::String(dst, read(slots, src)?)));
-            }
+            Instruction::ToString { dst, src } => Self::Heap(HeapAction::Expression(
+                dst,
+                Expression::String(read(slots, src)?),
+            )),
             Instruction::Call { dst, callee, count }
             | Instruction::Construct { dst, callee, count } => {
                 let construct = matches!(instruction, Instruction::Construct { .. });
-                invoke(slots, dst, callee, count, construct)?
+                Self::Direct(invoke(slots, dst, callee, count, construct)?)
             }
-            Instruction::Move { dst, src } => Step::Write(dst, read(slots, src)?),
-            Instruction::Jump { target } => Step::Jump(target),
+            Instruction::Move { dst, src } => Self::Direct(Step::Write(dst, read(slots, src)?)),
+            Instruction::Jump { target } => Self::Direct(Step::Jump(target)),
             Instruction::Branch { test, when, target } => {
                 if taken(slots, test, when, heap)? {
-                    Step::Jump(target)
+                    Self::Direct(Step::Jump(target))
                 } else {
-                    Step::Next
+                    Self::Direct(Step::Next)
                 }
             }
-            Instruction::Throw { src } => Step::Throw(read(slots, src)?),
+            Instruction::Throw { src } => Self::Direct(Step::Throw(read(slots, src)?)),
             Instruction::LoadConstant { dst, constant } => {
-                let value = match program.constant(constant).ok_or(Fault::InvalidState)? {
-                    Constant::BigInt(_) => return Err(Fault::Unsupported),
-                    Constant::Undefined => Value::Undefined,
-                    Constant::Null => Value::Null,
-                    Constant::Boolean(value) => Value::Boolean(value),
-                    Constant::Number(value) => Value::Number(value),
-                    Constant::String(text) => {
-                        return Ok(Self::Heap(HeapAction::Literal(dst, text)));
-                    }
-                    _ => return Err(Fault::InvalidState),
-                };
-                Step::Write(dst, value)
+                let value = program.constant(constant).ok_or(Fault::InvalidState)?;
+                return Self::constant(dst, value);
             }
             Instruction::Unary { dst, op, src } => {
                 let arg = read(slots, src)?;
                 if op == UnaryOp::Typeof || heap.is_some() {
-                    return Ok(Self::Heap(HeapAction::Unary(dst, op, arg)));
+                    Self::Heap(HeapAction::Expression(dst, Expression::Unary(op, arg)))
+                } else {
+                    Self::Direct(Step::Write(dst, unary(op, arg)?))
                 }
-                Step::Write(dst, unary(op, arg)?)
             }
             Instruction::Binary {
                 dst,
@@ -210,15 +181,18 @@ impl Action {
                 let left = read(slots, left)?;
                 let right = read(slots, right)?;
                 if heap.is_some() || matches!(op, BinaryOp::In | BinaryOp::InstanceOf) {
-                    return Ok(Self::Heap(HeapAction::Binary(dst, op, left, right)));
+                    Self::Heap(HeapAction::Expression(
+                        dst,
+                        Expression::Binary(op, left, right),
+                    ))
+                } else {
+                    Self::Direct(Step::Write(dst, binary(op, left, right)?))
                 }
-                Step::Write(dst, binary(op, left, right)?)
             }
-            Instruction::Return { src } => Step::Return(read(slots, src)?),
+            Instruction::Return { src } => Self::Direct(Step::Return(read(slots, src)?)),
             _ => return Err(Fault::InvalidState),
         };
-
-        Ok(Self::Direct(step))
+        Ok(action)
     }
     fn method<E>(
         slots: &[Value],
@@ -234,15 +208,28 @@ impl Action {
         let definition = Definition { object, key, kind };
         Ok(Self::Heap(HeapAction::Method(function, definition)))
     }
+
+    const fn constant<E>(dst: Register, constant: Constant) -> Result<Self, Fault<E>> {
+        let value = match constant {
+            Constant::Undefined => Value::Undefined,
+            Constant::Null => Value::Null,
+            Constant::Boolean(value) => Value::Boolean(value),
+            Constant::Number(value) => Value::Number(value),
+            Constant::String(text) => return Ok(Self::Heap(HeapAction::Literal(dst, text))),
+            Constant::BigInt(limbs) => return Ok(Self::Heap(HeapAction::Integer(dst, limbs))),
+            _ => return Err(Fault::InvalidState),
+        };
+        Ok(Self::Direct(Step::Write(dst, value)))
+    }
 }
 
 pub enum HeapAction {
     Declare,
     Name(ConstantId, Name),
     Property(Property),
-    Unary(Register, UnaryOp, Value),
-    Binary(Register, BinaryOp, Value, Value),
+    Expression(Register, Expression),
     Literal(Register, Text),
+    Integer(Register, Limbs),
     This(Register),
     NewTarget(Register),
     Closure(Register, FunctionId),
@@ -252,7 +239,6 @@ pub enum HeapAction {
     IteratorKey(Register),
     SetPrototype(Value, Value),
     PropertyKey(Register, Value),
-    String(Register, Value),
 }
 
 impl HeapAction {
@@ -262,9 +248,10 @@ impl HeapAction {
         program: &Program<B>,
         context: &Cursor,
         args: &[Value],
+        integers: &mut BigInts<H>,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: BuiltinHost + EnvironmentHost,
+        H: BuiltinHost + EnvironmentHost + BigIntHost,
         B: AsRef<[u8]>,
     {
         let host = bindings.host;
@@ -277,17 +264,17 @@ impl HeapAction {
             },
             Self::Name(id, op) => pin!(op.run(&mut bindings, program, id)).await?,
             Self::Property(op) => pin!(op.run(host, budget, heap)).await?,
-            Self::Unary(dst, op, arg) => Step::builtin(
-                Some(dst),
-                pin!(expressions::unary(host, budget, heap, op, arg)).await?,
-            ),
-            Self::Binary(dst, op, left, right) => Step::builtin(
-                Some(dst),
-                pin!(expressions::binary(host, budget, heap, op, left, right)).await?,
-            ),
+            Self::Expression(dst, op) => {
+                return pin!(op.run(host, budget, heap, integers, dst)).await;
+            }
             Self::Literal(dst, text) => {
                 let id = pin!(lexical::intern_text(host, budget, heap, program, text)).await?;
                 Step::Write(dst, Value::String(id))
+            }
+            Self::Integer(dst, limbs) => {
+                let words = program.limbs(limbs).ok_or(Fault::InvalidState)?;
+                let id = pin!(bigint_ops::constant(host, budget, integers, words)).await?;
+                Step::Write(dst, Value::BigInt(id))
             }
             Self::This(dst) => {
                 let value =
@@ -389,7 +376,50 @@ impl HeapAction {
                 };
                 Step::Write(dst, value)
             }
-            Self::String(dst, value) => {
+        })
+    }
+}
+
+/// Operators and template substitutions may request guest coercions.
+pub enum Expression {
+    Unary(UnaryOp, Value),
+    Binary(BinaryOp, Value, Value),
+    String(Value),
+}
+
+impl Expression {
+    async fn run<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        integers: &mut BigInts<H>,
+        dst: Register,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        Ok(match self {
+            Self::Unary(op, arg) => Step::operation(
+                Some(dst),
+                pin!(operand::begin_unary(host, budget, heap, integers, op, arg))
+                    .await?
+                    .map_resume(Resume::Operand),
+            ),
+            Self::Binary(op, left, right) => Step::operation(
+                Some(dst),
+                pin!(operand::begin_binary(
+                    host, budget, heap, integers, op, left, right
+                ))
+                .await?
+                .map_resume(Resume::Operand),
+            ),
+            Self::String(Value::BigInt(id)) => {
+                let integer = integers.get(id)?;
+                let id = pin!(bigint_format::format(host, budget, heap, integer, 10)).await?;
+                Step::Write(dst, Value::String(id))
+            }
+            Self::String(value) => {
                 if let Some(id) = pin!(coerce::to_string(host, budget, heap, value)).await? {
                     Step::Write(dst, Value::String(id))
                 } else {

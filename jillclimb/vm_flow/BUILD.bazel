@@ -10,5 +10,6 @@ interpreter_library(
         "//jillclimb/functions",
         "//jillclimb/policy",
         "//jillclimb/value",
+        "//jillclimb/vm_call",
     ],
 )

@@ -70,6 +70,10 @@ impl HeapHost for Trigger {
     storage!(StringUnits, u16, string_units);
 }
 
+impl jillclimb::BigIntHost for Trigger {
+    storage!(BigIntBuffer, u32, bigint_buffer);
+}
+
 impl EnvironmentHost for Trigger {
     storage!(EnvironmentBuffer, EnvironmentSlot, environment_buffer);
 }

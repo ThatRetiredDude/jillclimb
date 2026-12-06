@@ -5,6 +5,8 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/bigint_builtin",
+        "//jillclimb/bigint_store",
         "//jillclimb/builtin",
         "//jillclimb/bytecode",
         "//jillclimb/call",
@@ -17,10 +19,10 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
+        "//jillclimb/operand",
         "//jillclimb/policy",
         "//jillclimb/programs",
         "//jillclimb/promise_builtin",
         "//jillclimb/value",
-        "//jillclimb/vm_flow",
     ],
 )

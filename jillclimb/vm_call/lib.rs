@@ -5,6 +5,7 @@
 
 use core::pin::pin;
 
+use bigint_store::{BigIntHost, BigInts};
 use builtin::BuiltinHost;
 use bytecode::{FunctionId, Register};
 use call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
@@ -19,7 +20,6 @@ use jobs::{JobHost, Jobs};
 use policy::{Fault, Resource};
 use programs::{CodeId, ProgramHost, Programs};
 use value::Value;
-use vm_flow::Input;
 
 /// An opaque storage slot holds either a guest cursor or a native continuation.
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +31,7 @@ pub enum Activation {
 #[derive(Clone, Copy, Debug)]
 pub struct Native {
     target: Option<Invocation>,
+    destination: Option<Register>,
     resume: Option<Resume>,
 }
 
@@ -38,6 +39,7 @@ impl Native {
     const fn new(target: Option<Invocation>) -> Self {
         Self {
             target,
+            destination: None,
             resume: None,
         }
     }
@@ -47,6 +49,15 @@ impl Native {
 pub enum Resume {
     Promise(promise_builtin::Resume),
     Builtin(builtin::Resume),
+    BigInt(bigint_builtin::Resume),
+    Operand(operand::Resume),
+}
+
+/// A checked register window or inputs owned by a native continuation.
+#[derive(Clone, Copy, Debug)]
+pub enum Input {
+    Registers { first: usize, count: usize },
+    Native(Source),
 }
 
 pub enum Flow {
@@ -61,23 +72,25 @@ pub enum Flow {
 
 pub struct Calls<'a, H>
 where
-    H: BuiltinHost + EnvironmentHost + ProgramHost + JobHost,
+    H: BuiltinHost + EnvironmentHost + ProgramHost + JobHost + BigIntHost,
 {
     pub host: &'a H,
     pub heap: &'a mut Heap<H>,
     pub environments: &'a mut Environments<H>,
     pub programs: &'a Programs<H>,
     pub jobs: &'a mut Jobs<H>,
+    pub integers: &'a mut BigInts<H>,
 }
 
 impl<H> Calls<'_, H>
 where
     H: BuiltinHost
+        + ExtensionHost
         + EnvironmentHost
         + ProgramHost
         + JobHost
         + FrameHost<Activation>
-        + ExtensionHost,
+        + BigIntHost,
 {
     pub async fn start(
         &mut self,
@@ -182,6 +195,17 @@ where
                 ))
                 .await?,
             )
+        } else if let ObjectKind::Builtin(Builtin::BigInt(method)) = kind {
+            pin!(bigint_builtin::begin(
+                host,
+                view.budget,
+                self.heap,
+                self.integers,
+                method,
+                call,
+            ))
+            .await?
+            .map_resume(Resume::BigInt)
         } else if let ObjectKind::Builtin(builtin) = kind {
             pin!(builtin::begin(host, view.budget, self.heap, builtin, call))
                 .await?
@@ -252,9 +276,48 @@ where
             ))
             .await?
             .map_resume(Resume::Promise),
+            Resume::BigInt(next) => pin!(bigint_builtin::resume(
+                self.host,
+                view.budget,
+                self.heap,
+                self.integers,
+                next,
+                result,
+            ))
+            .await?
+            .map_resume(Resume::BigInt),
+            Resume::Operand(next) => pin!(operand::resume(
+                self.host,
+                view.budget,
+                self.heap,
+                self.integers,
+                next,
+                result,
+            ))
+            .await?
+            .map_resume(Resume::Operand),
         };
         Ok(Flow::Native(step))
     }
+}
+
+/// An instruction has no callee of its own. Preserve its destination
+/// until all guest callbacks finish, or a throw unwinds this frame.
+pub async fn suspend<H>(
+    host: &H,
+    stack: &mut Stack<'_, H, Activation>,
+    destination: Option<Register>,
+    step: CallStep<Resume>,
+) -> Result<Flow, Fault<H::Error>>
+where
+    H: FrameHost<Activation>,
+{
+    let native = Native {
+        destination,
+        ..Native::new(None)
+    };
+    pin!(stack.push(host, Activation::Native(native), 0, Arguments::Values(&[]))).await?;
+    Ok(Flow::Native(step))
 }
 
 pub fn advance<H>(
@@ -269,7 +332,9 @@ where
             let Activation::Native(native) = stack.pop()? else {
                 return Err(Fault::InvalidState);
             };
-            let destination = native.target.and_then(|target| target.destination);
+            let destination = native
+                .target
+                .map_or(native.destination, |target| target.destination);
             return Ok(match done {
                 BuiltinStep::Return(value) => Flow::Complete(destination, Ok(value)),
                 BuiltinStep::Throw(value) => Flow::Complete(None, Err(value)),

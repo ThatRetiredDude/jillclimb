@@ -3,22 +3,34 @@
 #![forbid(unsafe_code)]
 
 use bytecode::{Register, Target};
-use call::{BuiltinStep, ErrorKind};
+use call::{BuiltinStep, CallStep, ErrorKind};
 use functions::Invocation;
 use policy::Fault;
 use value::Value;
+
+pub use vm_call::{Input, Resume};
 
 pub enum Step {
     Next,
     Write(Register, Value),
     Jump(Target),
     Call(Invocation, Input),
+    Suspend(Option<Register>, CallStep<Resume>),
     Throw(Value),
     Error(ErrorKind),
     Return(Value),
 }
 
 impl Step {
+    /// Save an instruction's destination across an observable guest
+    /// callback. A completed operation needs no continuation frame.
+    pub const fn operation(dst: Option<Register>, step: CallStep<Resume>) -> Self {
+        match step {
+            CallStep::Complete(result) => Self::builtin(dst, result),
+            CallStep::Call { .. } | CallStep::Forward { .. } => Self::Suspend(dst, step),
+        }
+    }
+
     pub const fn builtin(dst: Option<Register>, result: BuiltinStep) -> Self {
         match result {
             BuiltinStep::Return(value) => match dst {
@@ -29,13 +41,6 @@ impl Step {
             BuiltinStep::Error(kind) => Self::Error(kind),
         }
     }
-}
-
-/// A checked register window or inputs owned by a native continuation.
-#[derive(Clone, Copy, Debug)]
-pub enum Input {
-    Registers { first: usize, count: usize },
-    Native(call::Source),
 }
 
 pub fn read<E>(registers: &[Value], src: Register) -> Result<Value, Fault<E>> {

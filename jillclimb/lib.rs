@@ -8,6 +8,7 @@ use core::pin::pin;
 
 use parser::ParseError;
 
+pub use bigint_store::BigIntHost;
 pub use bootstrap::Pristine;
 pub use builtin::{JsonHost, JsonRecord};
 pub use bytecode::{CodeHost, CompileOptions, Goal, Program};

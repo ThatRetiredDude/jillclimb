@@ -1,10 +1,11 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//build:rust.bzl", "host_test", "interpreter_library")
 
 interpreter_library(
     name = "vm",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/bigint_store",
         "//jillclimb/bootstrap",
         "//jillclimb/builtin",
         "//jillclimb/bytecode",
@@ -27,5 +28,14 @@ interpreter_library(
         "//jillclimb/vm_call",
         "//jillclimb/vm_flow",
         "//jillclimb/vm_step",
+    ],
+)
+
+host_test(
+    name = "bigint_test",
+    src = "bigint_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
     ],
 )
