@@ -112,6 +112,11 @@ impl<R: Copy> WorkStep<R> {
 pub enum Source {
     /// Drop this many arguments from the invoking frame, up to its length.
     Skip(usize),
+    /// Read a checked subrange of the invoking frame's work registers.
+    Registers {
+        first: usize,
+        count: usize,
+    },
     /// Perform `CreateListFromArrayLike` after validating the target.
     ArrayLike(ObjectId),
     Values(Arguments),

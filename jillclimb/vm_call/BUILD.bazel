@@ -24,5 +24,6 @@ interpreter_library(
         "//jillclimb/programs",
         "//jillclimb/promise_builtin",
         "//jillclimb/value",
+        "//jillclimb/vm_forward",
     ],
 )

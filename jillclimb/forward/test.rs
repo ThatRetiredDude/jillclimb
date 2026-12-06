@@ -91,8 +91,7 @@ fn sources() {
     );
 }
 
-/// Length getters can return objects that require a number-hint primitive
-/// conversion. Read each index afterwards, including holes and later mutations.
+/// Read indices in order, including inherited getters, holes and later mutations.
 #[test]
 fn observable_order() {
     let mut meter = Budget::new(&Policy::default());
@@ -116,49 +115,14 @@ fn observable_order() {
             set: None,
         },
     };
-    for (name, target, descriptor) in [
-        ("length", parent, accessor),
-        ("0", parent, accessor),
-        ("valueOf", object, Descriptor::data(Value::Object(callee))),
-    ] {
-        let key = PropertyKey::String(heap.intern_str(&Local, &mut meter, name).unwrap());
-        assert!(
-            heap.define(&Local, &mut meter, target, key, descriptor.into())
-                .unwrap()
-        );
-    }
-    let step = ready(forward::length(&Local, &mut meter, &mut heap, list)).unwrap();
-    let resume = getter(step, callee, list);
-    let step = ready(forward::resume(
-        &Local,
-        &mut meter,
-        &mut heap,
-        &mut [],
-        resume,
-        Ok(Value::Object(object)),
-    ))
-    .unwrap();
-    let resume = getter(step, callee, object);
-    let step = ready(forward::resume(
-        &Local,
-        &mut meter,
-        &mut heap,
-        &mut [],
-        resume,
-        Ok(Value::Number(3.5)),
-    ))
-    .unwrap();
-    assert_eq!(done(step), BuiltinStep::Return(Value::Number(3.0)));
+    let key = PropertyKey::String(heap.intern_str(&Local, &mut meter, "0").unwrap());
+    assert!(
+        heap.define(&Local, &mut meter, parent, key, accessor.into())
+            .unwrap()
+    );
 
     let mut window = [Value::Null; 3];
-    let step = ready(forward::fill(
-        &Local,
-        &mut meter,
-        &mut heap,
-        list,
-        &mut window,
-    ))
-    .unwrap();
+    let step = forward::fill(&Local, &mut meter, &heap, list, &mut window).unwrap();
     let resume = getter(step, callee, list);
     let key = PropertyKey::String(heap.intern_str(&Local, &mut meter, "2").unwrap());
     let changed = Value::Object(object);
@@ -172,36 +136,22 @@ fn observable_order() {
         )
         .unwrap()
     );
-    let step = ready(forward::resume(
-        &Local,
-        &mut meter,
-        &mut heap,
-        &mut window,
-        resume,
-        Err(changed),
-    ))
-    .unwrap();
+    let step =
+        forward::resume(&Local, &mut meter, &heap, &mut window, resume, Err(changed)).unwrap();
     assert_eq!(done(step), BuiltinStep::Throw(changed));
     assert_eq!(window, [Value::Null; 3]);
     assert!(matches!(
-        ready(forward::resume(
-            &Local,
-            &mut meter,
-            &mut heap,
-            &mut [],
-            resume,
-            Ok(changed)
-        )),
+        forward::resume(&Local, &mut meter, &heap, &mut [], resume, Ok(changed)),
         Err(Fault::Capacity)
     ));
-    let step = ready(forward::resume(
+    let step = forward::resume(
         &Local,
         &mut meter,
-        &mut heap,
+        &heap,
         &mut window,
         resume,
         Ok(Value::Number(42.0)),
-    ))
+    )
     .unwrap();
     assert_eq!(done(step), BuiltinStep::Return(Value::Undefined));
     assert_eq!(window, [Value::Number(42.0), Value::Undefined, changed]);
@@ -210,14 +160,14 @@ fn observable_order() {
     policy.set(Resource::Fuel, Limit::Finite(0));
     let mut limited = Budget::new(&policy);
     assert!(matches!(
-        ready(forward::resume(
+        forward::resume(
             &Local,
             &mut limited,
-            &mut heap,
+            &heap,
             &mut window,
             resume,
             Err(changed)
-        )),
+        ),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
 }

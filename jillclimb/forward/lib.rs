@@ -7,9 +7,7 @@ use access::Get;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
 use heap::{Heap, HeapHost};
 use intrinsic::FunctionMethod;
-use length::Length;
 use policy::{Budget, Fault, Resource};
-use primitive::Hint;
 use value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -17,17 +15,10 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 /// Continuation for `CreateListFromArrayLike`. The length is captured once.
 /// Every element lookup observes prior getters and uses the original object.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Phase);
-
-#[derive(Clone, Copy, Debug)]
-enum Phase {
-    Length,
-    Primitive(primitive::Resume),
-    Element {
-        object: ObjectId,
-        index: usize,
-        count: usize,
-    },
+pub struct Resume {
+    object: ObjectId,
+    index: usize,
+    count: usize,
 }
 
 /// Request a call without converting the receiver. The target's own
@@ -75,50 +66,25 @@ where
     })
 }
 
-/// Run `LengthOfArrayLike` after checking the target and any new target.
-/// On success the VM reserves a frame window of the returned integer length.
-pub async fn length<H>(
+/// The VM captures the length using `LengthOfArrayLike` and supplies an
+/// unpublished frame window of that size. A failed window must be discarded.
+pub fn fill<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &mut Heap<H>,
-    object: ObjectId,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    match array_like::length_get(host, budget, heap, object).await? {
-        Get::Getter(callee) => Ok(CallStep::Call {
-            callee,
-            receiver: Value::Object(object),
-            args: Arguments::None,
-            resume: Resume(Phase::Length),
-        }),
-        Get::Value(value) => {
-            let step = primitive::begin(host, budget, heap, value, Hint::Number).await?;
-            to_length(host, budget, heap, step)
-        }
-    }
-}
-
-/// Collect arguments into unpublished frame registers. On a throw or
-/// terminal fault the VM must discard the window without calling the target.
-pub async fn fill<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
+    heap: &Heap<H>,
     object: ObjectId,
     window: &mut [Value],
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    elements(host, budget, heap, object, window, 0).await
+    elements(host, budget, heap, object, window, 0)
 }
 
-pub async fn resume<H>(
+pub fn resume<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &mut Heap<H>,
+    heap: &Heap<H>,
     window: &mut [Value],
     resume: Resume,
     result: Result<Value, Value>,
@@ -129,51 +95,24 @@ where
     budget.charge(host, Resource::Fuel, 1)?;
     let value = match result {
         Ok(value) => value,
-        Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
-    };
-    let step = match resume.0 {
-        Phase::Length => primitive::begin(host, budget, heap, value, Hint::Number).await?,
-        Phase::Primitive(next) => primitive::resume(host, budget, heap, next, Ok(value)).await?,
-        Phase::Element {
-            object,
-            index,
-            count,
-        } => {
-            if window.len() != count {
-                return Err(Fault::Capacity);
-            }
-            *window.get_mut(index).ok_or(Fault::Capacity)? = value;
-            let next = index.checked_add(1).ok_or(Fault::Overflow)?;
-            return elements(host, budget, heap, object, window, next).await;
+        Err(thrown) => {
+            heap.check_value(thrown)?;
+            return Ok(CallStep::Complete(BuiltinStep::Throw(thrown)));
         }
     };
-    to_length(host, budget, heap, step)
+    heap.check_value(value)?;
+    if window.len() != resume.count {
+        return Err(Fault::Capacity);
+    }
+    *window.get_mut(resume.index).ok_or(Fault::Capacity)? = value;
+    let next = resume.index.checked_add(1).ok_or(Fault::Overflow)?;
+    elements(host, budget, heap, resume.object, window, next)
 }
 
-fn to_length<H>(
+fn elements<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
-    step: CallStep<primitive::Resume>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-        return Ok(step.map_resume(|next| Resume(Phase::Primitive(next))));
-    };
-    let Some(number) = coerce::to_number(host, budget, heap, value)? else {
-        return Ok(CallStep::Complete(TYPE_ERROR));
-    };
-    Ok(CallStep::Complete(BuiltinStep::Return(Value::Number(
-        Length::from_number(number).number(),
-    ))))
-}
-
-async fn elements<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
     object: ObjectId,
     window: &mut [Value],
     first: usize,
@@ -184,23 +123,23 @@ where
     let count = window.len();
     for index in first..count {
         budget.charge(host, Resource::Fuel, 1)?;
-        let value = match array_like::element_get(host, budget, heap, object, index).await? {
-            None => Value::Undefined,
-            Some(Get::Value(value)) => value,
-            Some(Get::Getter(callee)) => {
+        let mut digits = [0; 20];
+        let name = heap::index_units(index, &mut digits).ok_or(Fault::Overflow)?;
+        match access::named(host, budget, heap, object, name)? {
+            Get::Value(value) => *window.get_mut(index).ok_or(Fault::Capacity)? = value,
+            Get::Getter(callee) => {
                 return Ok(CallStep::Call {
                     callee,
                     receiver: Value::Object(object),
                     args: Arguments::None,
-                    resume: Resume(Phase::Element {
+                    resume: Resume {
                         object,
                         index,
                         count,
-                    }),
+                    },
                 });
             }
-        };
-        *window.get_mut(index).ok_or(Fault::Capacity)? = value;
+        }
     }
     budget.check(host)?;
     Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined)))

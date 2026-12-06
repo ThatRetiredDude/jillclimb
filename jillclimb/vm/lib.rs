@@ -27,7 +27,7 @@ use policy::{Budget, Fault, Limit, Policy, Resource};
 use programs::{CodeId, ProgramHost, Programs};
 use snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{BigIntId, ObjectId, StringId, Value};
-use vm_call::{Activation, Calls, Flow};
+use vm_call::{Activation, CallArgs, Calls, Flow};
 use vm_flow::{Step, write};
 use vm_step::Action;
 
@@ -425,8 +425,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Flow::Invoke(target, input) => {
                     let mut calls = stores.calls(host)?;
                     *dirty = true;
-                    let args = vm_call::arguments(&input)?;
-                    pin!(calls.start(&mut stack, target, args)).await?
+                    pin!(calls.start(&mut stack, target, CallArgs::from(&input))).await?
                 }
                 Flow::Native(step) => vm_call::advance(&mut stack, step)?,
                 Flow::Error(kind) => {
@@ -598,7 +597,7 @@ impl Entry<'_> {
             Self::Call(target, args) => {
                 let mut calls = stores.calls(host)?;
                 *dirty = true;
-                return pin!(calls.start(stack, target, Arguments::Values(args))).await;
+                return pin!(calls.start(stack, target, CallArgs::Ready(Arguments::Values(args)))).await;
             }
             Self::Job => {
                 let mut calls = stores.calls(host)?;

@@ -1,0 +1,35 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "vm_forward",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/array_length",
+        "//jillclimb/bytecode",
+        "//jillclimb/call",
+        "//jillclimb/forward",
+        "//jillclimb/frames",
+        "//jillclimb/function_builtin",
+        "//jillclimb/functions",
+        "//jillclimb/heap",
+        "//jillclimb/policy",
+        "//jillclimb/programs",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "vm_forward_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":vm_forward",
+        "//conformance/host",
+        "//jillclimb",
+        "//jillclimb/bootstrap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/programs",
+    ],
+)

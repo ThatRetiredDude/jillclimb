@@ -1,0 +1,178 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use host::{Local, run};
+use intrinsic::Intrinsic;
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
+use policy::Budget;
+use programs::Programs;
+
+/// Constructor checks follow private targets. Snapshot readers can meter
+/// every hop independently of evaluation fuel, including the final target.
+#[test]
+fn constructor_work() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = run(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let programs = Programs::new();
+    for (target, expected) in [
+        (Intrinsic::Object, true),
+        (Intrinsic::FunctionPrototype, false),
+    ] {
+        let mut id = heap.intrinsic(target).unwrap();
+        run(heap.reserve(&Local, &mut budget, 2000, 0)).unwrap();
+        for _ in 0..1000 {
+            id = heap
+                .create_bound_function(&Local, &mut budget, id, None, Value::Undefined, &[])
+                .unwrap();
+        }
+        assert_eq!(
+            vm_forward::is_constructor(&Local, &mut budget, &heap, &programs, id).unwrap(),
+            expected
+        );
+        let mut remaining = 1000_u32;
+        let result = vm_forward::is_constructor_with(&heap, &programs, id, || {
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or(Fault::Exhausted(Resource::SnapshotWork))?;
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(Fault::Exhausted(Resource::SnapshotWork))
+        ));
+        assert_eq!(remaining, 0);
+    }
+}
+
+fn check(source: &str, expected: Value) {
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap_or_else(|error| panic!("cannot compile {source}: {error}"));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let value = run(realm.execute(&program))
+            .unwrap_or_else(|error| panic!("cannot execute {source}: {error}"));
+        assert!(expected.same_value(value), "{value:?}");
+    }
+}
+
+/// A getter for length and its numeric coercion precede indexed getters.
+/// Each subsequent lookup observes mutations made by earlier callbacks.
+#[test]
+fn getter_order() {
+    check(
+        r#"
+        let trace = 0;
+        const list = {
+            get length() {
+                trace = trace * 10 + 1;
+                return { valueOf() { trace = trace * 10 + 2; return 3.8; } };
+            },
+            get 0() { trace = trace * 10 + 3; this[1] = 4; return 7; },
+            1: 5
+        };
+        function f(a, b, c) {
+            "use strict";
+            if (this !== 19 || c !== undefined) throw 1;
+            return trace * 100 + a * 10 + b;
+        }
+        f.apply(19, list);
+        "#,
+        Value::Number(12374.0),
+    );
+}
+
+/// Chained calls can forward a staged register window and then drop its
+/// leading argument. Empty lists retain the strict receiver.
+#[test]
+fn nested_call() {
+    check(
+        r#"
+        function f(x) { "use strict"; return this + x; }
+        Function.prototype.call.apply(f, [7, 5]);
+        "#,
+        Value::Number(12.0),
+    );
+    check(
+        r#"function f() { "use strict"; return this; } f.apply(-0, null);"#,
+        Value::Number(-0.0),
+    );
+}
+
+/// An indexed throw stops collection before the next getter and the call.
+/// Both that throw and a throw by the final callee retain their identity.
+#[test]
+fn abrupt_completion() {
+    check(
+        r#"
+        const reason = {};
+        let n = 0;
+        function f() { n = n + 10; throw reason; }
+        const list = {
+            length: 2,
+            get 0() { throw reason; },
+            get 1() { n = 100; }
+        };
+        try { f.apply(null, list); } catch (e) { if (e === reason) n = n + 1; }
+        try { f.apply(null, []); } catch (e) { if (e === reason) n = n + 1; }
+        n;
+        "#,
+        Value::Number(12.0),
+    );
+}
+
+/// A huge guest-supplied length exhausts fuel or memory before storage
+/// is requested. Guest code cannot catch either terminal fault.
+#[test]
+fn hostile_length() {
+    let program = run(compile(
+        &Local,
+        "try { Object.apply(null, { length: 1e16 }); } catch (e) { 7; }",
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    let mut trusted = Policy::permissive();
+    trusted.set(Resource::MemoryBytes, Limit::Finite(16 * 1024 * 1024));
+    for (policy, expected) in [
+        (Policy::default(), Resource::Fuel),
+        (trusted, Resource::MemoryBytes),
+    ] {
+        let realm = Realm::new(&Local, &policy);
+        assert!(
+            matches!(run(realm.execute(&program)), Err(ExecutionError::Fault(Fault::Exhausted(r))) if r==expected)
+        );
+    }
+}
+
+/// Guest recursion through apply uses metered guest frames even when the
+/// host executes the program on a 128 KiB native stack.
+#[test]
+fn deep_apply() {
+    let source =
+        "function f(n) { if (n === 0) return 0; return 1 + f.apply(null, [n - 1]); } f(512);";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut policy = Policy::permissive();
+            policy.set(Resource::Frames, Limit::Finite(1538));
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(512.0));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

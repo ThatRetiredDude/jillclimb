@@ -19,7 +19,7 @@ use intrinsic::{Builtin, FunctionMethod};
 use jobs::{JobHost, Jobs};
 use policy::{Fault, Resource};
 use programs::{CodeId, ProgramHost, Programs};
-use value::Value;
+use value::{ObjectId, Value};
 
 /// An opaque storage slot holds either a guest cursor or a native continuation.
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +49,7 @@ impl Native {
 pub enum Resume {
     Promise(promise_builtin::Resume),
     Builtin(builtin::Resume),
+    Forward(vm_forward::Resume),
     BigInt(bigint_builtin::Resume),
     Operand(operand::Resume),
 }
@@ -96,11 +97,32 @@ where
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
         target: Invocation,
-        args: Arguments<'_>,
+        args: CallArgs<'_>,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
         stack.budget().charge(host, Resource::Fuel, 1)?;
         let kind = self.heap.kind(target.callee)?;
+        if !kind.is_callable() {
+            return Ok(Flow::Error(ErrorKind::Type));
+        }
+        // Reflect.construct must reject either invalid target before even
+        // reading the length of the argument list.
+        if let Some(new) = target.new_target {
+            let mut constructor =
+                |id| vm_forward::is_constructor(host, stack.budget(), self.heap, self.programs, id);
+            if !constructor(target.callee)? || (new != target.callee && !constructor(new)?) {
+                return Ok(Flow::Error(ErrorKind::Type));
+            }
+        }
+        let args = match args {
+            CallArgs::Ready(args) => args,
+            CallArgs::ArrayLike(object) => {
+                let frame = Activation::Native(Native::new(Some(target)));
+                pin!(stack.push(host, frame, 0, Arguments::Values(&[]))).await?;
+                let step = pin!(vm_forward::begin(host, self.heap, stack, target, object)).await?;
+                return Ok(Flow::Native(step.map_resume(Resume::Forward)));
+            }
+        };
         if let ObjectKind::Function {
             program,
             function,
@@ -137,10 +159,22 @@ where
             pin!(stack.push(host, Activation::Guest(context), registers, args)).await?;
             return Ok(Flow::Run);
         }
-        if !kind.is_callable() {
-            return Ok(Flow::Error(ErrorKind::Type));
-        }
+        pin!(self.native(stack, kind, target, args)).await
+    }
+
+    async fn native(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        kind: ObjectKind,
+        target: Invocation,
+        args: Arguments<'_>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
         pin!(stack.push(host, Activation::Native(Native::new(Some(target))), 0, args)).await?;
+        if matches!(kind, ObjectKind::BoundFunction { .. }) {
+            let step = pin!(vm_forward::bound(host, self.heap, stack, target)).await?;
+            return Ok(Flow::Native(step.map_resume(Resume::Forward)));
+        }
         let view = stack.top()?;
         let call = Call {
             receiver: target.receiver,
@@ -170,20 +204,16 @@ where
             .await?
             .map_resume(Resume::Promise)
         } else if let ObjectKind::Builtin(Builtin::Function(FunctionMethod::ToString)) = kind {
-            if call.new_target.is_some() {
-                CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
-            } else {
-                CallStep::Complete(
-                    pin!(function_source::to_string(
-                        host,
-                        view.budget,
-                        self.heap,
-                        self.programs,
-                        call.receiver,
-                    ))
-                    .await?,
-                )
-            }
+            CallStep::Complete(
+                pin!(function_source::to_string(
+                    host,
+                    view.budget,
+                    self.heap,
+                    self.programs,
+                    call.receiver,
+                ))
+                .await?,
+            )
         } else if let ObjectKind::HostFunction(service) = kind {
             CallStep::Complete(
                 pin!(extension::invoke(
@@ -266,6 +296,14 @@ where
                 .await?
                 .map_resume(Resume::Builtin)
             }
+            Resume::Forward(next) => {
+                let target = native.target.ok_or(Fault::InvalidState)?;
+                pin!(vm_forward::resume(
+                    self.host, self.heap, stack, target, next, result
+                ))
+                .await?
+                .map_resume(Resume::Forward)
+            }
             Resume::Promise(next) => pin!(promise_builtin::resume(
                 self.host,
                 view.budget,
@@ -318,6 +356,28 @@ where
     };
     pin!(stack.push(host, Activation::Native(native), 0, Arguments::Values(&[]))).await?;
     Ok(Flow::Native(step))
+}
+
+/// Ready values or an array-like input whose getters require guest execution.
+pub enum CallArgs<'a> {
+    Ready(Arguments<'a>),
+    ArrayLike(ObjectId),
+}
+
+impl<'a> From<&'a Input> for CallArgs<'a> {
+    fn from(input: &'a Input) -> Self {
+        let args = match input {
+            Input::Registers { first, count }
+            | Input::Native(Source::Registers { first, count }) => Arguments::Registers {
+                first: *first,
+                count: *count,
+            },
+            Input::Native(Source::Values(args)) => Arguments::Values(args.as_ref()),
+            Input::Native(Source::Skip(skip)) => Arguments::Forward { skip: *skip },
+            Input::Native(Source::ArrayLike(object)) => return Self::ArrayLike(*object),
+        };
+        Self::Ready(args)
+    }
 }
 
 pub fn advance<H>(
@@ -378,17 +438,4 @@ where
     };
     native.resume = Some(resume);
     Ok(Flow::Invoke(target, Input::Native(input)))
-}
-
-pub fn arguments<E>(input: &Input) -> Result<Arguments<'_>, Fault<E>> {
-    Ok(match input {
-        Input::Registers { first, count } => Arguments::Registers {
-            first: *first,
-            count: *count,
-        },
-        Input::Native(Source::Values(args)) => Arguments::Values(args.as_ref()),
-        Input::Native(Source::Skip(skip)) => Arguments::Forward { skip: *skip },
-        // TODO(anp) Stage array-like arguments after invoking indexed getters.
-        Input::Native(Source::ArrayLike(_)) => return Err(Fault::Unsupported),
-    })
 }
