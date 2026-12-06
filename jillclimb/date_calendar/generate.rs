@@ -42,8 +42,8 @@ fn main() {
 }
 
 fn tables(xml: Sources<'_>, rules: &str, primary: &str) {
-    // Only English permits localized named zones longer than 26 units.
-    // Keep its original, tighter label checks in the fixed renderer budget.
+    // Keep the tighter checks for English. Zone names have a separate
+    // bound derived by the metazone generator.
     let (day_width, month_width, era_width) = if primary == "en" {
         (9, 14, 15)
     } else {

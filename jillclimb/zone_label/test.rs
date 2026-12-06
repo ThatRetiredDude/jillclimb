@@ -1,9 +1,12 @@
-//! English time-zone labels.
+//! Translated time-zone labels.
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use date_style::{TimeZone, ZoneName};
-use zone_label::label;
+use date_style::{Language, TimeZone, ZoneName};
+
+fn label(zone: TimeZone, millis: i64, width: ZoneName) -> Option<&'static str> {
+    zone_label::label(Language::English, zone, millis, width)
+}
 
 fn zone(id: &str) -> TimeZone {
     TimeZone::parse(&id.encode_utf16().collect::<Vec<_>>()).unwrap()
@@ -100,31 +103,39 @@ fn fallbacks() {
 /// Requests for numeric offsets bypass the name data for every zone.
 #[test]
 fn width_and_offset_styles() {
-    for id in time_zone::primary_names() {
-        let zone = zone(id);
-        for ms in [
-            i64::MIN,
-            -1,
-            0,
-            717_555_600_000,
-            1_782_864_000_000,
-            i64::MAX,
-        ] {
-            for width in [
-                ZoneName::Short,
-                ZoneName::Long,
-                ZoneName::ShortGeneric,
-                ZoneName::LongGeneric,
+    for &language in Language::ALL {
+        for id in time_zone::primary_names() {
+            let zone = zone(id);
+            for ms in [
+                i64::MIN,
+                -1,
+                0,
+                717_555_600_000,
+                1_782_864_000_000,
+                i64::MAX,
             ] {
-                if let Some(text) = label(zone, ms, width) {
-                    assert!(!text.is_empty());
-                    let units = text.encode_utf16().count()
-                        + text.bytes().filter(u8::is_ascii_digit).count();
-                    assert!(units <= zone_label::WIDTH);
+                for width in [
+                    ZoneName::Short,
+                    ZoneName::Long,
+                    ZoneName::ShortGeneric,
+                    ZoneName::LongGeneric,
+                ] {
+                    if let Some(text) = zone_label::label(language, zone, ms, width) {
+                        assert!(!text.is_empty());
+                        let units = text.encode_utf16().count()
+                            + text.bytes().filter(u8::is_ascii_digit).count();
+                        assert!(units <= zone_label::WIDTH);
+                    }
                 }
+                assert_eq!(
+                    zone_label::label(language, zone, ms, ZoneName::ShortOffset),
+                    None
+                );
+                assert_eq!(
+                    zone_label::label(language, zone, ms, ZoneName::LongOffset),
+                    None
+                );
             }
-            assert_eq!(label(zone, ms, ZoneName::ShortOffset), None);
-            assert_eq!(label(zone, ms, ZoneName::LongOffset), None);
         }
     }
 }

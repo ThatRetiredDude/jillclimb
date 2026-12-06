@@ -20,19 +20,17 @@ use utf16::Writer;
 // most eleven fields and ten literals for a complete date/time pattern.
 // Labels are checked in date_calendar's generator. Including astral
 // digits and a signed i32 related year, fields take at most
-// 9+17+4+21+15+4+4+4+6+16 units plus a zone label.
-// Date separators, a connector and time separators take at most 8+5+5.
-// An appended second replaces two colons and four units of minute digits
-// with " (second: " and ")". This needs five more units. The missing
-// minute also leaves room for a trailing literal among the 21 parts.
-// Other languages need up to 10+21+4+21+23+4+4+4+6+16 units
-// for fields, 26 for a UTC/offset label and 27 for separators.
+// 10+21+4+21+23+4+4+4+6+16 units plus a zone label.
+// Date punctuation, a connector, and time punctuation take up to
+// 8+5+7 units. A labelled second without a minute costs up to seven
+// more, and has room for its closing literal in the omitted field.
+// Zone names have a generated bound. UTC and offsets need at most 26.
 const MAX_PARTS: usize = 21;
-const MAX_UNITS: usize = 123
-    + if zone_label::WIDTH > 43 {
+const MAX_UNITS: usize = 140
+    + if zone_label::WIDTH > 26 {
         zone_label::WIDTH
     } else {
-        43
+        26
     };
 
 #[derive(Clone, Copy)]
@@ -243,7 +241,7 @@ impl Buffer {
         );
         self.date(&date, fields, settings)?;
         let zone = fields.zone_name.zip(instant);
-        let zone_first = settings.language == Language::Chinese && settings.time_style.is_some();
+        let zone_first = settings.language == Language::Chinese;
         if zone_first && let Some((width, (millis, offset))) = zone {
             self.separator(" ")?;
             self.zone(settings, width, millis, offset)?;
@@ -419,7 +417,8 @@ impl Buffer {
         let names = Names::get(settings.language);
         let zone = settings.time_zone;
         let gmt = names.gmt();
-        if zone.is_utc() {
+        let explicit = matches!(width, ZoneName::ShortOffset | ZoneName::LongOffset);
+        if zone.is_utc() && !explicit {
             let label = match width {
                 ZoneName::Long => names.utc(),
                 ZoneName::Short => "UTC",
@@ -430,22 +429,26 @@ impl Buffer {
             };
             return self.push(Part::Zone, format_args!("{label}"));
         }
-        // TODO(anp) add translated metazone names. Use the localized
-        // GMT offset when the selected language has no such data.
-        if settings.language == Language::English
-            && let Some(label) = zone_label::label(zone, millis, width)
-        {
+        if let Some(label) = zone_label::label(settings.language, zone, millis, width) {
             return self.push(Part::Zone, format_args!("{label}"));
         }
         // The GMT fallback preserves historical sub-minute offsets.
-        if offset == 0 {
+        if offset == 0 && !explicit {
             return self.push(Part::Zone, format_args!("{gmt}"));
         }
         let short = matches!(
             width,
             ZoneName::Short | ZoneName::ShortOffset | ZoneName::ShortGeneric
         );
-        let sign = if offset < 0 { "-" } else { "+" };
+        // Among installed locales French overrides LDML's hourFormat
+        // negative sign. The timeZone identifier itself always uses ASCII.
+        let sign = if offset >= 0 {
+            "+"
+        } else if settings.language == Language::French {
+            "−"
+        } else {
+            "-"
+        };
         let total = offset.unsigned_abs();
         let hours = total.div_euclid(3600);
         let minutes = total.div_euclid(60).rem_euclid(60);
