@@ -3,6 +3,9 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "heap_storage",
     src = "lib.rs",
-    visibility = ["//jillclimb/heap:__pkg__"],
+    visibility = [
+        "//jillclimb/environment:__pkg__",
+        "//jillclimb/heap:__pkg__",
+    ],
     deps = ["//jillclimb/policy"],
 )

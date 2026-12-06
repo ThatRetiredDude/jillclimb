@@ -26,6 +26,7 @@ struct TestHost {
     cancelled: Cell<bool>,
     response: Cell<Response>,
     views: Rc<Cell<Option<usize>>>,
+    exposed: Rc<Cell<Option<usize>>>,
 }
 
 impl Host for TestHost {
@@ -51,23 +52,28 @@ impl EnvironmentHost for TestHost {
             Response::Pending => return pending().await,
         };
         let mut buffer = Vec::new();
-        buffer.try_reserve_exact(count).map_err(|_| fmt::Error)?;
-        buffer.resize(count, EnvironmentSlot::default());
+        buffer
+            .try_reserve_exact(count + 1)
+            .map_err(|_| fmt::Error)?;
+        buffer.resize(count + 1, EnvironmentSlot::default());
         Ok(Buffer {
-            buffer,
+            data: buffer,
             views: Rc::clone(&self.views),
+            exposed: Rc::clone(&self.exposed),
         })
     }
 }
 
 struct Buffer {
-    buffer: Vec<EnvironmentSlot>,
+    data: Vec<EnvironmentSlot>,
     views: Rc<Cell<Option<usize>>>,
+    exposed: Rc<Cell<Option<usize>>>,
 }
 
 impl AsRef<[EnvironmentSlot]> for Buffer {
     fn as_ref(&self) -> &[EnvironmentSlot] {
-        &self.buffer
+        let len = self.exposed.get().unwrap_or(self.data.len() - 1);
+        &self.data[..len]
     }
 }
 
@@ -76,7 +82,8 @@ impl AsMut<[EnvironmentSlot]> for Buffer {
         if let Some(n) = self.views.get() {
             self.views.set(Some(n.saturating_sub(1)));
         }
-        &mut self.buffer
+        let len = self.exposed.get().unwrap_or(self.data.len() - 1);
+        &mut self.data[..len]
     }
 }
 
@@ -613,6 +620,42 @@ fn function_scope() {
             new_target: None
         }))
     );
+}
+
+/// An index can still be in range when a host changes the view length.
+/// No read, write or declaration commit may use the changed view.
+#[test]
+fn accepted_extent() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut env = Environments::new();
+        let mut budget = Budget::new(&policy);
+        done(env.reserve(&host, &mut budget, 6)).unwrap();
+        let memory = budget.used(Resource::MemoryBytes);
+        let capacity = memory / size_of::<EnvironmentSlot>();
+        let scope = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let key = env
+            .create(&host, &mut budget, scope, X, BindingKind::Mutable)
+            .unwrap();
+        env.initialize(&host, &mut budget, key, Value::Null)
+            .unwrap();
+        for size in [capacity - 1, capacity + 1] {
+            let mut group = env.declarations(scope).unwrap();
+            group.private(&host, &mut budget, Y).unwrap().unwrap();
+            host.exposed.set(Some(size));
+            assert_eq!(group.commit(&host, &mut budget), Err(Fault::Capacity));
+            assert_eq!(env.get(key), Err(Fault::Capacity));
+            assert_eq!(
+                env.set(&host, &mut budget, key, Value::Undefined, false),
+                Err(Fault::Capacity)
+            );
+            assert_eq!(env.nest_module(&host, &mut budget), Err(Fault::Capacity));
+            host.exposed.set(None);
+            assert_eq!(env.get(key), Ok(Some(Value::Null)));
+            assert_eq!(env.resolve_private(&host, &mut budget, scope, Y), Ok(None));
+            assert_eq!(budget.used(Resource::MemoryBytes), memory);
+        }
+    }
 }
 
 /// A related allocation cannot publish an intermediate environment growth

@@ -6,6 +6,7 @@
 use core::future::Future;
 use core::num::NonZeroU32;
 
+use heap_storage::Storage;
 use policy::{Budget, Fault, Host, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ExportId, ObjectId, ParameterId, PrivateId, StringId, Value};
@@ -24,9 +25,8 @@ pub trait EnvironmentHost: Host {
 /// subsequent index denotes either a nested scope or one binding.
 pub struct Environments<H: EnvironmentHost> {
     global: Scope,
-    slots: Option<H::EnvironmentBuffer>,
+    slots: Storage<H::EnvironmentBuffer>,
     len: usize,
-    capacity: usize,
     parameters: u32,
 }
 
@@ -38,9 +38,8 @@ impl<H: EnvironmentHost> Environments<H> {
                 head: None,
                 kind: ScopeKind::Lexical,
             },
-            slots: None,
+            slots: Storage::empty(),
             len: 0,
-            capacity: 0,
             parameters: 0,
         }
     }
@@ -72,31 +71,25 @@ impl<H: EnvironmentHost> Environments<H> {
     {
         budget.check(host)?;
         let count = self.len.checked_add(additional).ok_or(Fault::Overflow)?;
-        if count <= self.capacity {
+        let capacity = self.slots.capacity();
+        if count <= capacity {
             return prepare(budget).await;
         }
         let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
-        let count = budget.growth::<EnvironmentSlot, _>(self.capacity, count, bound)?;
-        let (mut slots, mut memory) = budget
+        let count = budget.growth::<EnvironmentSlot, _>(capacity, count, bound)?;
+        let (buffer, mut memory) = budget
             .storage(host, count, || host.environment_buffer(count))
             .await?;
-        if let Some(previous) = &self.slots {
-            let source = previous.as_ref().get(..self.len).ok_or(Fault::Capacity)?;
-            let target = slots.as_mut().get_mut(..self.len).ok_or(Fault::Capacity)?;
-            for (src, dst) in source.iter().zip(target) {
-                memory.charge(host, Resource::Fuel, 1)?;
-                *dst = *src;
-            }
-        }
-        let old_bytes = self
-            .capacity
+        let mut slots = Storage::accepted(buffer, count);
+        let source = self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)?;
+        heap_storage::copy(host, &mut memory, source, slots.write()?)?;
+        let old_bytes = capacity
             .checked_mul(size_of::<EnvironmentSlot>())
             .ok_or(Fault::Overflow)?;
         memory.check(host)?;
         prepare(&mut memory).await?;
         memory.release(Resource::MemoryBytes, old_bytes)?;
-        self.slots = Some(slots);
-        self.capacity = count;
+        self.slots = slots;
         memory.keep();
         Ok(())
     }
@@ -537,9 +530,7 @@ impl<H: EnvironmentHost> Environments<H> {
         let end = usize::try_from(last.index()).map_err(|_| Fault::Overflow)?;
         let slots = self
             .slots
-            .as_mut()
-            .ok_or(Fault::InvalidState)?
-            .as_mut()
+            .write()?
             .get_mut(start..end)
             .ok_or(Fault::Capacity)?;
         for slot in slots.iter() {
@@ -723,13 +714,13 @@ impl<H: EnvironmentHost> Environments<H> {
 
     fn stage(&mut self, record: Record) -> Result<(NonZeroU32, usize), Fault<H::Error>> {
         let len = self.len.checked_add(1).ok_or(Fault::Overflow)?;
-        if len > self.capacity {
+        if len > self.slots.capacity() {
             return Err(Fault::Capacity);
         }
         let index = NonZeroU32::try_from(u32::try_from(len).map_err(|_| Fault::Overflow)?)
             .map_err(|_| Fault::InvalidState)?;
-        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?;
-        slots.as_mut().get_mut(self.len).ok_or(Fault::Capacity)?.0 = record;
+        let slots = self.slots.write()?;
+        slots.get_mut(self.len).ok_or(Fault::Capacity)?.0 = record;
         Ok((index, len))
     }
 
@@ -743,14 +734,14 @@ impl<H: EnvironmentHost> Environments<H> {
 
     fn record(&self, index: u32) -> Result<&Record, Fault<H::Error>> {
         let offset = self.position(index)?;
-        let slots = self.slots.as_ref().ok_or(Fault::InvalidState)?;
-        Ok(&slots.as_ref().get(offset).ok_or(Fault::Capacity)?.0)
+        let slots = self.slots.read()?;
+        Ok(&slots.get(offset).ok_or(Fault::Capacity)?.0)
     }
 
     fn record_mut(&mut self, index: u32) -> Result<&mut Record, Fault<H::Error>> {
         let offset = self.position(index)?;
-        let slots = self.slots.as_mut().ok_or(Fault::InvalidState)?;
-        Ok(&mut slots.as_mut().get_mut(offset).ok_or(Fault::Capacity)?.0)
+        let slots = self.slots.write()?;
+        Ok(&mut slots.get_mut(offset).ok_or(Fault::Capacity)?.0)
     }
 
     fn scope(&self, id: EnvironmentId) -> Result<&Scope, Fault<H::Error>> {
@@ -788,9 +779,9 @@ impl<H: EnvironmentHost> Environments<H> {
     where
         W: Writer,
     {
-        out.u32(u32::try_from(self.capacity).map_err(|_| Fault::Overflow)?)?;
+        out.u32(u32::try_from(self.slots.capacity()).map_err(|_| Fault::Overflow)?)?;
         out.u32(u32::try_from(self.len).map_err(|_| Fault::Overflow)?)?;
-        let slots: &[EnvironmentSlot] = self.slots.as_ref().map_or(&[], AsRef::as_ref);
+        let slots = self.slots.read()?;
         for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
             match slot.0 {
                 Record::Vacant => return Err(Fault::InvalidState.into()),
@@ -921,8 +912,7 @@ impl<H: EnvironmentHost> Environments<H> {
         let (slots, mut guard) = budget
             .storage(host, capacity, || host.environment_buffer(capacity))
             .await?;
-        env.slots = Some(slots);
-        env.capacity = capacity;
+        env.slots = Storage::accepted(slots, capacity);
         let mut largest_parameter = 0;
         for _ in 0..len {
             let tag = input.u8()?;
@@ -992,7 +982,7 @@ impl<H: EnvironmentHost> Environments<H> {
                 // A newly highest ID cannot have appeared earlier. For
                 // reordered links, check all preceding bindings explicitly.
                 if id.index() <= largest_parameter {
-                    let prior = env.slots.as_ref().ok_or(Fault::Capacity)?.as_ref();
+                    let prior = env.slots.read()?;
                     for slot in prior.get(..env.len).ok_or(Fault::Capacity)? {
                         input.work(1)?;
                         if matches!(slot.0, Record::Binding(b) if b.shared == Some(Shared::Parameter(id)))
@@ -1268,9 +1258,8 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         {
             let a = self.env.position(self.lexical.scope.index())?;
             let b = self.env.position(vars.scope.index())?;
-            let slots = self.env.slots.as_mut().ok_or(Fault::InvalidState)?;
+            let slots = self.env.slots.write()?;
             let [left, right] = slots
-                .as_mut()
                 .get_disjoint_mut([a, b])
                 .map_err(|_| Fault::Capacity)?;
             let (Record::Scope(lexical), Record::Scope(variable)) = (&mut left.0, &mut right.0)
