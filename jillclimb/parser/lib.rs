@@ -43,19 +43,25 @@ pub struct ParseFrame {
 }
 
 impl ParseFrame {
-    fn new(rule: Rule, context: Context) -> Result<Self, Error> {
-        let state = if matches!(
-            rule,
-            Rule::Program | Rule::Block | Rule::Body | Rule::Statement | Rule::Item
-        ) {
-            State::Statement(parse_stmt::State::new(rule))
-        } else if matches!(rule, Rule::Expression { .. }) {
-            State::Expression(parse_expr::State::new(rule))
-        } else {
-            // TODO(anp) dispatch additional grammar as its productions land.
-            return Err(Error::Unsupported);
+    fn new(rule: Rule, context: Context) -> Self {
+        let state = match rule {
+            Rule::Program | Rule::Block | Rule::Body | Rule::Statement | Rule::Item => {
+                State::Statement(parse_stmt::State::new(rule))
+            }
+            Rule::Expression { .. } => State::Expression(parse_expr::State::new(rule)),
+            Rule::MemberStart { .. } | Rule::MemberTail { .. } => {
+                State::Member(parse_member::State::new(rule))
+            }
+            Rule::Object | Rule::Array | Rule::PropertyName | Rule::BindingPattern => {
+                State::Literal(parse_literal::State::new(rule))
+            }
+            Rule::Function(_) | Rule::Method(_) | Rule::Parameters => {
+                State::Function(parse_function::State::new(rule))
+            }
+            Rule::Class(_) => State::Class(parse_class::State::new(rule)),
+            Rule::ModuleItem => State::Module(parse_module::State::new(rule)),
         };
-        Ok(Self { context, state })
+        Self { context, state }
     }
 
     fn step(
@@ -67,6 +73,11 @@ impl ParseFrame {
         let action = match &mut self.state {
             State::Statement(state) => state.step(&mut reader)?,
             State::Expression(state) => state.step(&mut reader)?,
+            State::Member(state) => state.step(&mut reader)?,
+            State::Literal(state) => state.step(&mut reader)?,
+            State::Function(state) => state.step(&mut reader)?,
+            State::Class(state) => state.step(&mut reader)?,
+            State::Module(state) => state.step(&mut reader)?,
         };
         self.context = reader.context;
         Ok((action, reader.finish()))
@@ -75,10 +86,7 @@ impl ParseFrame {
 
 impl Default for ParseFrame {
     fn default() -> Self {
-        Self {
-            context: Context::default(),
-            state: State::Statement(parse_stmt::State::new(Rule::Program)),
-        }
+        Self::new(Rule::Program, Context::default())
     }
 }
 
@@ -86,6 +94,11 @@ impl Default for ParseFrame {
 enum State {
     Statement(parse_stmt::State),
     Expression(parse_expr::State),
+    Member(parse_member::State),
+    Literal(parse_literal::State),
+    Function(parse_function::State),
+    Class(parse_class::State),
+    Module(parse_module::State),
 }
 
 /// Charge source bytes and parser work even if grammar fails. Only storage
@@ -119,7 +132,7 @@ where
         strict: strict || module,
         ..Context::default()
     };
-    *frames.as_mut().first_mut().ok_or(Fault::Capacity)? = ParseFrame::new(Rule::Program, context)?;
+    *frames.as_mut().first_mut().ok_or(Fault::Capacity)? = ParseFrame::new(Rule::Program, context);
 
     while let Some(index) = depth.checked_sub(1) {
         memory.charge(host, Resource::ParseWork, 1)?;
@@ -130,6 +143,10 @@ where
         )?;
         let context = frame.context;
         if let Some(node) = pending {
+            // TODO(anp) validate patterns before accepting RegExp literals.
+            if node.kind == Kind::RegExp {
+                return Err(Fault::Unsupported.into());
+            }
             if used == nodes.as_ref().len() {
                 grow(host, &mut memory, &mut nodes, |slots| {
                     host.parse_nodes(slots)
@@ -154,12 +171,21 @@ where
             })
             .await?;
         }
-        *frames.as_mut().get_mut(depth).ok_or(Fault::Capacity)? = ParseFrame::new(rule, context)?;
+        *frames.as_mut().get_mut(depth).ok_or(Fault::Capacity)? = ParseFrame::new(rule, context);
         depth = depth.checked_add(1).ok_or(Fault::Overflow)?;
     }
     let size = size_of_val(frames.as_ref());
     drop(frames);
     memory.shrink(size)?;
+    let output = nodes.as_mut().get_mut(..used).ok_or(Fault::Capacity)?;
+    strictness(host, &mut memory, output)?;
+    parse_literal::resolve(host, &mut memory, source, output)?;
+    parse_context::check(host, &mut memory, source, output)?;
+    parse_function::check(host, &mut memory, source, output)?;
+    parse_class::check(host, &mut memory, source, output)?;
+    parse_module::check(host, &mut memory, source, output)?;
+    parse_stmt::check(host, &mut memory, source, output)?;
+    parse_scope::check(host, &mut memory, source, output)?;
     let tree = Tree {
         buffer: nodes,
         used,
@@ -204,4 +230,40 @@ where
         .copy_from_slice(src);
     *buffer = next;
     memory.shrink(size)
+}
+
+/// Strictness also applies to text parsed before a directive, notably the
+/// function name, parameters and earlier literals in a directive prologue.
+fn strictness<H>(
+    host: &H,
+    budget: &mut Budget,
+    nodes: &mut [Node],
+) -> Result<(), ParseError<H::Error>>
+where
+    H: Host,
+{
+    for index in (0..nodes.len()).rev() {
+        budget.charge(host, Resource::ParseWork, 1)?;
+        let node = nodes.get(index).ok_or(Error::InvalidState)?;
+        let mut strict =
+            node.strict || matches!(node.kind, Kind::ClassDeclaration | Kind::ClassExpression);
+        if let Some(parent) = node.parent {
+            if parent.index() <= index {
+                return Err(Error::InvalidState.into());
+            }
+            strict |= nodes.get(parent.index()).ok_or(Error::InvalidState)?.strict;
+        }
+        if !strict && node.kind.is_function() {
+            // In postorder the last child immediately precedes its parent.
+            let previous = index.checked_sub(1).ok_or(Error::InvalidState)?;
+            let body = nodes.get(previous).ok_or(Error::InvalidState)?;
+            strict = body.kind == Kind::Block && body.strict;
+        }
+        if strict && node.legacy {
+            let offset = usize::try_from(node.token.start).map_err(|_| Error::Overflow)?;
+            return Err(ParseError::Syntax(offset));
+        }
+        nodes.get_mut(index).ok_or(Error::InvalidState)?.strict = strict;
+    }
+    Ok(())
 }

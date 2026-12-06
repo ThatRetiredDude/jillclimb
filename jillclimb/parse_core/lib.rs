@@ -276,7 +276,6 @@ pub enum Action {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
 pub enum Rule {
     Program,
     Block,
@@ -309,6 +308,22 @@ pub struct Context {
     pub strict: bool,
     pub module: bool,
     pub function: FunctionKind,
+}
+
+impl Context {
+    pub const fn allows_await(self) -> bool {
+        matches!(
+            self.function,
+            FunctionKind::Async | FunctionKind::AsyncGenerator | FunctionKind::AsyncArrow
+        ) || (self.module && matches!(self.function, FunctionKind::None))
+    }
+
+    pub const fn allows_yield(self) -> bool {
+        matches!(
+            self.function,
+            FunctionKind::Generator | FunctionKind::AsyncGenerator
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -403,6 +418,50 @@ impl<E: core::error::Error + 'static> core::error::Error for ParseError<E> {
             Self::Fault(fault) => Some(fault),
         }
     }
+}
+
+/// Unconditionally reserved spellings per ECMA-262 §12.7.2. Grammar
+/// lookahead supplies raw text. Identifier validation supplies decoded text.
+pub fn reserved(raw: &str) -> bool {
+    matches!(
+        raw,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+    )
 }
 
 pub fn span(token: Token<'_>) -> Result<Span, Error> {

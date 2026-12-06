@@ -73,6 +73,102 @@ where
     value
 }
 
+/// Function names, parameters and bodies use distinct Yield and Await contexts.
+/// Escapes cannot bypass restrictions, including the module-wide await ban.
+#[test]
+fn identifier_contexts() {
+    let host = Storage::default();
+    for (source, module, valid) in [
+        ("function* yield() { yield; }", false, true),
+        ("async function await() { await 0; }", false, true),
+        ("(function* yield() {})", false, false),
+        ("(async function await() {})", false, false),
+        (
+            "function* g() { (function yield() {}); () => yield; }",
+            false,
+            true,
+        ),
+        (
+            "async function f() { (function await() {}); () => await; }",
+            false,
+            true,
+        ),
+        ("async function f() { function await() {} }", false, false),
+        ("function* g() { function yield() {} }", false, false),
+        ("async function f(x = await 0) {}", false, false),
+        ("function* g(x = yield) {}", false, false),
+        ("(async (x = await) => x)", false, false),
+        (r"function* g() { (yi\u0065ld) => 0; }", false, false),
+        ("function f(x = async () => await 0) {}", false, true),
+        (
+            "async function f() { class C { [await x] = 0 } }",
+            false,
+            true,
+        ),
+        ("class C { static { await: ; } }", false, false),
+        ("function f() { var await; }", false, true),
+        ("function f() { var await; }", true, false),
+        (r"function f() { var aw\u0061it; }", true, false),
+        (r"var \u{00000000000069}nstanceof;", false, false),
+        (r"obj.\u0069nstanceof;", false, true),
+        (
+            r"function impl\u0065ments() { 'use strict'; }",
+            false,
+            false,
+        ),
+        ("function eval() { 'use strict'; }", false, false),
+        ("function f(arguments) { 'use strict'; }", false, false),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let result = run(parse(&host, &mut budget, source, module, false));
+        if valid {
+            result.unwrap_or_else(|e| panic!("{source}: {e}"));
+        } else {
+            assert!(matches!(result, Err(ParseError::Syntax(_))), "{source}");
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
+    }
+}
+
+/// Arrows inherit lexical references. Computed names and field initializers
+/// use different scopes, and strict delete looks through parentheses.
+#[test]
+fn lexical_contexts() {
+    let host = Storage::default();
+    for source in [
+        "function f() { () => new.target; }",
+        "class C extends B { constructor() { () => super(); } }",
+        "({ m(x = super.x) { () => super.y; } })",
+        "class C { x = () => super.x; static { new.target; super.x; } }",
+        "class C { [arguments] = function() { arguments; }; }",
+        "class C { static { arguments: ; } }",
+        "'use strict'; delete (0, x);",
+        "class C { #x; m() { delete this.#x.y; } }",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        run(parse(&host, &mut budget, source, false, false))
+            .unwrap_or_else(|e| panic!("{source}: {e}"));
+    }
+    for source in [
+        "() => new.target",
+        "function f() { super.x; }",
+        "({ m() { super(); } })",
+        "class C { constructor() { () => super(); } }",
+        "class C extends B { constructor() { (function() { super.x; }); } }",
+        "class C { [new.target]() {} }",
+        "class C { [super.x] = 0; }",
+        r"class C { x = () => arg\u0075ments; }",
+        "class C { static { ({arguments}); } }",
+        "'use strict'; delete (((x)));",
+        "class C { #x; m() { delete (this?.#x); } }",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let result = run(parse(&host, &mut budget, source, false, false));
+        assert!(matches!(result, Err(ParseError::Syntax(_))), "{source}");
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
 /// Binary precedence, source ranges and child order survive stack unwinding.
 #[test]
 fn arithmetic() {
@@ -100,6 +196,117 @@ fn arithmetic() {
     assert_eq!(budget.used(Resource::MemoryBytes), 8 * size_of::<Node>());
 }
 
+/// Dangling else binds to the nearest if, and omitted for fields retain
+/// their position without manufacturing an expression or a guest binding.
+#[test]
+fn statement_children() {
+    let source = "for (;true;) if (x) if (y) break; else continue;";
+    let tree = run(parse(
+        &Storage::default(),
+        &mut Budget::new(&Policy::default()),
+        source,
+        false,
+        false,
+    ))
+    .unwrap();
+    let nodes = tree.nodes().unwrap();
+    assert_eq!(
+        nodes.iter().map(|n| n.kind).collect::<Vec<_>>(),
+        [
+            Kind::Empty,
+            Kind::Boolean,
+            Kind::Empty,
+            Kind::Identifier,
+            Kind::Identifier,
+            Kind::Break,
+            Kind::Continue,
+            Kind::If,
+            Kind::If,
+            Kind::For,
+            Kind::Script
+        ]
+    );
+    assert_eq!(
+        nodes[7].span.text(source),
+        Some("if (y) break; else continue;")
+    );
+    assert_eq!(nodes[0].span.text(source), Some(""));
+    assert_eq!(nodes[2].span.text(source), Some(""));
+}
+
+/// Restricted productions, ASI, directives, lexical declarations and
+/// Annex B extensions depend on statement position and inherited context.
+#[test]
+fn statement_contexts() {
+    let host = Storage::default();
+    for source in [
+        "a: b: do { if (c) continue a; break b; } while (false) debugger",
+        r"a: while (false) continue \u0061",
+        "L: { break L; } L: ;",
+        "switch(x) { case 0: default: break; case 1: throw x; }",
+        "try {} catch ({a}) {} finally {} try {} catch {}",
+        "if (x) function f() {} else function g() {}",
+        "a: b: function f() {}",
+        "if (true) let\nx; let\nfunction f() {}",
+        "{ 'use strict'; with(x); }",
+        "('use strict'); with(x);",
+        "function f() { return /*\n*/ 1 }",
+        "for (var name = 1 in obj) ;",
+        "for (let in obj); for (let of of list);",
+        "for (const {a} of list); for (var [x] in obj);",
+        "for (using of list); for (using of = null;;);",
+        "{ using a = null; }",
+        "async function f() { for await (async of list); for (await using x of list); }",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        run(parse(&host, &mut budget, source, false, false))
+            .unwrap_or_else(|error| panic!("{source:?}: {error}"));
+    }
+    for source in [
+        "return",
+        "throw\n1",
+        "throw;",
+        "if (x)",
+        "try {}",
+        "try {} catch () {}",
+        "switch(x){default:default:}",
+        "break;",
+        "continue;",
+        "switch(x){default:continue;}",
+        "a: { while (true) continue a; }",
+        "a: { break\na; }",
+        "a: while (true) { function f() { break a; } }",
+        r"a: { \u0061: ; }",
+        "if (x) a: b: function f() {}",
+        "'use strict'; if (x) function f() {}",
+        "if (x) let\n[a];",
+        "if (x) const y=0;",
+        "'a'; 'use strict'; with(x);",
+        "function f() { 'use strict'; with(x); }",
+        "for (a\nb\nc);",
+        "for (a of x,y);",
+        "for (async of list);",
+        "for (let.x of list);",
+        "for (let x=1 in obj);",
+        "for (var [x]=a in obj);",
+        "for (var x=1 of list);",
+        "'use strict'; for (var x=1 in obj);",
+        "for (var a,b in obj);",
+        "for (const x;;);",
+        "for await (x of list);",
+        "async function f(){for await(x in obj);}",
+        "using x=null;",
+        "switch(x){case 0: using y=null;}",
+        "for (using x in obj);",
+        "for (using of of list);",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let result = run(parse(&host, &mut budget, source, false, false));
+        assert!(matches!(result, Err(ParseError::Syntax(_))), "{source:?}");
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
 /// Deep nesting and destruction both use the host's flat storage.
 #[test]
 fn nesting() {
@@ -109,6 +316,108 @@ fn nesting() {
     let mut budget = Budget::new(&Policy::permissive());
     let tree = run(parse(&host, &mut budget, &source, false, false)).unwrap();
     assert_eq!(tree.nodes().unwrap().len(), n + 3);
+}
+
+/// Binary powers, assignments, and conditional branches nest on the right.
+#[test]
+fn operators() {
+    let host = Storage::default();
+    for (source, expected) in [
+        ("a = b += c || d", "a b c d || += ="),
+        ("++a ** b-- ** -c", "a ++ b -- c - ** **"),
+        ("a ? b=c : d ? e : f", "a b c = d e f ? ?"),
+        ("(a ?? b) || c && d", "a b ?? c d && ||"),
+        ("a - b - c << d / e", "a b - c - d e / <<"),
+        ("(-a) ** -b", "a - b - **"),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
+        let mut tokens = Vec::new();
+        for node in tree.nodes().unwrap() {
+            let token = node.token.text(source).unwrap();
+            if !token.is_empty() {
+                tokens.push(token);
+            }
+        }
+        assert_eq!(tokens.join(" "), expected, "{source}");
+    }
+}
+
+/// Identical async heads resolve to argument values or bindings after the closing token.
+#[test]
+fn arrow_cover() {
+    let host = Storage::default();
+    for (source, root, first, rest) in [
+        (
+            "async(x = y, ...z)",
+            Kind::Call,
+            Kind::Assignment,
+            Kind::Spread,
+        ),
+        (
+            "async(x = y, ...z) => await x",
+            Kind::AsyncArrow,
+            Kind::DefaultValue,
+            Kind::Rest,
+        ),
+        (
+            "(x = y, ...z) => x",
+            Kind::Arrow,
+            Kind::DefaultValue,
+            Kind::Rest,
+        ),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
+        let nodes = tree.nodes().unwrap();
+        let expression = nodes[nodes.len() - 3];
+        assert_eq!(expression.kind, root);
+        let mut args = nodes[expression.first_child.unwrap().index()];
+        if root != Kind::Arrow {
+            assert_eq!(args.token.text(source), Some("async"));
+            args = nodes[args.next.unwrap().index()];
+        }
+        if root != Kind::Call {
+            assert_eq!(args.kind, Kind::Parameters);
+            args = nodes[args.first_child.unwrap().index()];
+        }
+        assert_eq!(args.kind, first);
+        assert_eq!(nodes[args.next.unwrap().index()].kind, rest);
+    }
+}
+
+/// Ungrouped logical mixtures, unary power bases and malformed covers are syntax errors.
+#[test]
+fn restricted_expressions() {
+    let host = Storage::default();
+    for source in [
+        "a || b ?? c",
+        "a && b ?? c",
+        "a ?? b || c",
+        "a ?? b && c",
+        "a ** -b ** c",
+        "+a ** b",
+        "typeof a ** b",
+        "async () => await a ** b",
+        "()",
+        "(a,)",
+        "(...a)",
+        "a + (b) => c",
+        "(...a,) => a",
+        "async(...a,b) => b",
+        "async a\n=> c",
+        "x\n=> x",
+        "(a,b)\n=> x",
+        "x ? y,z : w",
+        "new -x",
+        "new ++x",
+        "async () => new await x",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let result = run(parse(&host, &mut budget, source, false, false));
+        assert!(matches!(result, Err(ParseError::Syntax(_))), "{source}");
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
 }
 
 /// Every initial request and growth can fail, suspend, be cancelled or
@@ -187,6 +496,107 @@ fn storage_failures() {
     }
 }
 
+fn scope_cases(module: bool, cases: &[(bool, &str)]) {
+    let host = Storage::default();
+    for &(accepted, source) in cases {
+        let mut budget = Budget::new(&Policy::default());
+        match run(parse(&host, &mut budget, source, module, false)) {
+            Ok(tree) => {
+                assert!(accepted, "unexpected acceptance of {source}");
+                assert!(
+                    tree.nodes()
+                        .unwrap()
+                        .iter()
+                        .all(|node| node.scratch.is_none())
+                );
+            }
+            Err(ParseError::Syntax(offset)) => {
+                assert!(!accepted, "unexpected error at {offset} in {source}");
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            }
+            Err(error) => panic!("{error} in {source}"),
+        }
+    }
+}
+
+/// Lexical conflicts follow block boundaries, var hoisting, parameter
+/// uniqueness and the narrow Annex B exceptions for Script code.
+#[test]
+fn script_declarations() {
+    scope_cases(
+        false,
+        &[
+            (false, "let x; if (true) { var x; }"),
+            (false, "{ var x; } let x;"),
+            (true, "{ let x; } var x;"),
+            (false, "const {a: [x], b: \\u0078} = o;"),
+            (true, "var {a: [x], b: x} = o;"),
+            (false, "let [\\u006cet] = [];"),
+            (false, "switch (n) {case 1: let x; default: let x;}"),
+            (false, "for (let {x} of a) { var x; }"),
+            (true, "for (const x of a) { let x; }"),
+            (true, "try {} catch (x) { var x; }"),
+            (true, "'use strict'; try {} catch (x) { var x; }"),
+            (false, "try {} catch ([x]) { { var x; } }"),
+            (false, "try {} catch ([x, x]) {}"),
+            (false, "try {} catch (x) { function x() {} }"),
+            (true, "'use strict'; function f() {} function* f() {}"),
+            (true, "{ function f() {} function f() { 'use strict'; } }"),
+            (false, "{ function f() {} function* f() {} }"),
+            (false, "'use strict'; { function f() {} function f() {} }"),
+            (true, "let f; if (true) function f() {}"),
+            (true, "let x; function f() { var x; }"),
+            (true, "let x; class C { static { var x; } }"),
+            (false, "class C { static { let x; { var x; } } }"),
+            (true, "function f(x, x) { var x; }"),
+            (true, "function* f(x, x) {}"),
+            (true, "async function f(x, x) {}"),
+            (true, "async function* f(x, x) {}"),
+            (false, "function f(x, x) { 'use strict'; }"),
+            (false, "function f(x, x, y=0) {}"),
+            (false, "function f(x, ...x) {}"),
+            (false, "(x, x) => x;"),
+            (false, "({ f(x, x) {} });"),
+            (true, "function f({x}) { { let x; } }"),
+            (false, "function f({x}) { let x; }"),
+            (true, "let f = function f(f) { var f; };"),
+            (false, "let C; class C {}"),
+            (true, "let C = class C {};"),
+        ],
+    );
+}
+
+/// Local exports may refer to hoisted vars or imports. Re-exports do
+/// not require local bindings and module functions are lexical.
+#[test]
+fn module_declarations() {
+    scope_cases(
+        true,
+        &[
+            (true, "export {x}; { var x; }"),
+            (true, "import {x as y} from 'm'; export {y};"),
+            (true, "export {x} from 'm';"),
+            (true, "export default function f() {} export {f};"),
+            (false, "export {x}; { let x; }"),
+            (false, "export {x}; function f() { var x; }"),
+            (false, "import * as x from 'm'; var x;"),
+            (false, "import x, {y as x} from 'm';"),
+            (false, "function f() {} var f;"),
+            (false, "function f() {} function f() {}"),
+            (
+                true,
+                "export const {a: [x, ...y]} = obj; export {x as z, y as w};",
+            ),
+            (true, "export default class C {} export {C as D};"),
+            (false, "export default function () {} export {f};"),
+            (false, "export default (function f() {}); export {f};"),
+            (false, "export const {a: [x]} = obj; export {a};"),
+            (false, "export function f() {} export {f};"),
+            (false, "export const [x] = a; export {y as x} from 'm';"),
+        ],
+    );
+}
+
 /// Source, work, live memory and host requests have independent inclusive
 /// limits. Exhaustion is a terminal fault even under an otherwise open policy.
 #[test]
@@ -219,5 +629,367 @@ fn boundaries() {
                 assert_eq!(budget.used(Resource::HostOperations), 0);
             }
         }
+    }
+}
+
+/// The constructor takes its member as callee and completes before the
+/// optional chain starts. A chain includes all following calls and selectors.
+#[test]
+fn member_precedence() {
+    let source = r"new root.\u0063tor(x,...y,).member?.[k]?.(f).e()";
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
+    let nodes = tree.nodes().unwrap();
+    assert!(nodes.iter().map(|node| node.kind).eq([
+        Kind::Identifier,
+        Kind::PropertyName,
+        Kind::Member,
+        Kind::Identifier,
+        Kind::Identifier,
+        Kind::Spread,
+        Kind::New,
+        Kind::PropertyName,
+        Kind::Member,
+        Kind::Identifier,
+        Kind::OptionalMember,
+        Kind::Identifier,
+        Kind::OptionalCall,
+        Kind::PropertyName,
+        Kind::Member,
+        Kind::Call,
+        Kind::Chain,
+        Kind::ExpressionStatement,
+        Kind::Script,
+    ]));
+    assert!(nodes[6].trailing_comma);
+    assert_eq!(nodes[6].first_child.unwrap().index(), 2);
+    assert_eq!(nodes[10].token.text(source), Some("["));
+    assert_eq!(nodes[16].span.text(source), Some(source));
+}
+
+/// Template tails must restore their lexical goal even after expression
+/// lookahead. A tag permits malformed escapes in every component.
+#[test]
+fn nested_templates() {
+    let source = r"tag`\u${n++, inner`λ${({v:1}).v}`}\x${s?.t}\8`";
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let tree = run(parse(&host, &mut budget, source, false, true)).unwrap();
+    let parts: Vec<_> = tree
+        .nodes()
+        .unwrap()
+        .iter()
+        .filter(|n| n.kind == Kind::TemplatePart)
+        .map(|n| n.token.text(source).unwrap())
+        .collect();
+    assert_eq!(parts, [r"`\u${", "`λ${", "}`", r"}\x${", r"}\8`"]);
+}
+
+/// Calls and optional chains cannot serve directly as constructor heads.
+/// Grouping resets this restriction and permits a chain result to tag a template.
+#[test]
+fn member_grammar() {
+    let host = Storage::default();
+    for src in [
+        "new new F()()",
+        "new (f?.ctor)()",
+        "new f()?.m()",
+        "(f?.m)`x`",
+        "f[obj.x, f()].while",
+        "import(spec,)",
+        "import(spec, options,).then(f)",
+        "new (import(spec))()",
+        "(function(){ new.target; })",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        run(parse(&host, &mut budget, src, false, false)).unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+    let mut budget = Budget::new(&Policy::default());
+    run(parse(&host, &mut budget, "import.meta.url", true, false)).unwrap();
+    for src in [
+        "new import(x)",
+        "new f?.ctor()",
+        "new +f()",
+        "new ++f",
+        r"new.\u0074arget",
+        "import.meta",
+        "import()",
+        "import(x,y,z)",
+        "import(...x)",
+        "import(x,...y)",
+        "super",
+        "super?.x",
+        "super.#x",
+        "new super()",
+        "x?.`broken`",
+        "x?.y\n`broken`",
+        r"`\u`",
+        r"`${x}\x${y}`",
+        r"`${x}\8`",
+        "`${}`",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        assert!(
+            matches!(
+                run(parse(&host, &mut budget, src, false, false)),
+                Err(ParseError::Syntax(_))
+            ),
+            "{src}"
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+}
+
+/// Only the targets of a binding or assignment are reclassified. Computed
+/// keys and default expressions keep their ordinary expression semantics.
+#[test]
+fn nested_patterns() {
+    let host = Storage::default();
+    for (source, object, array, identifier) in [
+        (
+            "({[k]: [, {x = [0]}, ...[y]], ...z}) => 0",
+            Kind::ObjectBinding,
+            Kind::ArrayBinding,
+            Kind::BindingIdentifier,
+        ),
+        (
+            "({[k]: [, {x = [0]}, ...[y]], ...z} = input)",
+            Kind::ObjectPattern,
+            Kind::ArrayPattern,
+            Kind::Identifier,
+        ),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
+        let nodes = tree.nodes().unwrap();
+        for (kind, count) in [
+            (object, 2),
+            (array, 2),
+            (Kind::Rest, 2),
+            (Kind::Hole, 1),
+            (Kind::Array, 1),
+            (Kind::DefaultValue, 1),
+        ] {
+            assert_eq!(nodes.iter().filter(|node| node.kind == kind).count(), count);
+        }
+        for (name, kind) in [
+            ("k", Kind::Identifier),
+            ("x", identifier),
+            ("y", identifier),
+            ("z", identifier),
+        ] {
+            assert!(
+                nodes
+                    .iter()
+                    .any(|node| node.token.text(source) == Some(name) && node.kind == kind)
+            );
+        }
+    }
+}
+
+/// A cover grammar is checked according to its final role. Parentheses
+/// preserve simple references but cannot hide an invalid target.
+#[test]
+fn cover_grammar_errors() {
+    let host = Storage::default();
+    for source in [
+        r"({__proto__: x, '\x5f_proto__': y} = o)",
+        "({['__proto__']: x, __proto__: y, __proto__, get __proto__(){}, async *[k](){}})",
+        "[, ...xs, , y,]",
+        "({x: ((y)) = 0, ...o.z} = rhs)",
+        "(a?.b).c = 1",
+        "({get, async: x, set(){}})",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        assert!(
+            run(parse(&host, &mut budget, source, false, true)).is_ok(),
+            "{source}"
+        );
+    }
+    for source in [
+        r"({__proto__: x, '\x5f_proto__': y})",
+        r"({\u005f_proto__: x, __proto__: y})",
+        "({x = 1})",
+        "({x = {y = 1}} = o)",
+        "({[{x = 1}]: y} = o)",
+        "({m(){}} = o)",
+        "({...{x}} = o)",
+        "({...o.x}) => 0",
+        "[...x,] = a",
+        "[...x, y] = a",
+        "[...x = y] = a",
+        "([(x)]) => 0",
+        "([x]) = a",
+        "[x] += a",
+        "[x()] = a",
+        "a?.b.c = 1",
+        "(arguments)++",
+        r"({x: \u0065val} = o)",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        assert!(
+            matches!(
+                run(parse(&host, &mut budget, source, false, true)),
+                Err(ParseError::Syntax(_))
+            ),
+            "{source}"
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Class syntax retains the order, kind and source of each element for lowering.
+#[test]
+fn class_elements() {
+    let source = "(class C extends base() { constructor() {} static f = () => #x in this; \
+                  #x; async *[key]() {} static {} })";
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
+    let nodes = tree.nodes().unwrap();
+    let body = nodes
+        .iter()
+        .find(|node| node.kind == Kind::ClassBody)
+        .unwrap();
+    let mut next = body.first_child;
+    for (kind, text) in [
+        (Kind::Constructor, "constructor() {}"),
+        (Kind::Static, "static f = () => #x in this;"),
+        (Kind::Field, "#x;"),
+        (Kind::Method, "async *[key]() {}"),
+        (Kind::StaticBlock, "static {}"),
+    ] {
+        let node = &nodes[next.unwrap().index()];
+        assert_eq!(node.kind, kind);
+        assert_eq!(node.span.text(source), Some(text));
+        assert!(node.strict);
+        next = node.next;
+    }
+    assert!(next.is_none());
+    assert!(!nodes.last().unwrap().strict);
+}
+
+/// Private names allow forward and outer references, and only a matched
+/// getter/setter pair may declare the same name twice.
+#[test]
+fn class_private_names() {
+    let host = Storage::default();
+    for source in [
+        r"(class { m(o) { o?.#x; #\u0078 in o; } #x; })",
+        "(class { get #x() {} set #x(v) {} })",
+        "(class { static set #p(v) {} static get #p() {} })",
+        "(class { #x; C = class extends this.#x { #x; y = this.#x } })",
+        "(class { #x; C = class { [obj.#x]() {} } })",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        run(parse(&host, &mut budget, source, false, false))
+            .unwrap_or_else(|e| panic!("{source}: {e}"));
+    }
+    for source in [
+        "(class { get #x() {} static set #x(v) {} })",
+        "(class { get #x() {} set #x(v) {} get #x() {} })",
+        "(class { #x; set #x(v) {} })",
+        "(class extends obj.#x { #x })",
+        "(class { C = class { #x }; f(o) { #x in o } })",
+        "(class { #x }); obj.#x;",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        assert!(
+            matches!(
+                run(parse(&host, &mut budget, source, false, false)),
+                Err(ParseError::Syntax(_))
+            ),
+            "{source}"
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Fields use automatic semicolon insertion. Only non-computed names
+/// participate in constructor and prototype early errors.
+#[test]
+fn class_names_and_initializers() {
+    let host = Storage::default();
+    for source in [
+        "(class {a})",
+        "(class {a=0})",
+        "(class { static\nx\nasync\nm() {} })",
+        "(class { constructor(){} ['constructor'](){} static ['prototype'] })",
+        "(class { static constructor(){} static constructor(){} })",
+        "(class extends (a + b) {})",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        run(parse(&host, &mut budget, source, false, false))
+            .unwrap_or_else(|e| panic!("{source}: {e}"));
+    }
+    for source in [
+        "(class { get\nx; })",
+        "(class { a b })",
+        "(class extends a + b {})",
+        "(class { *constructor(){} })",
+        r"(class { 'construc\x74or'(){} constructor(){} })",
+        r"(class { static \u0070rototype(){} })",
+        "(class { static constructor = 0 })",
+        "(class { [a, b] = 0 })",
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        assert!(
+            matches!(
+                run(parse(&host, &mut budget, source, false, false)),
+                Err(ParseError::Syntax(_))
+            ),
+            "{source}"
+        );
+    }
+}
+
+/// A directive makes the function header and earlier literals strict without
+/// leaking strictness into the enclosing script or nested sibling functions.
+#[test]
+fn strictness() {
+    let host = Storage::default();
+    let source = r#"function f(x) { "other"; "use strict"; } function g(y) { "\8"; }"#;
+    let tree = run(parse(
+        &host,
+        &mut Budget::new(&Policy::default()),
+        source,
+        false,
+        false,
+    ))
+    .unwrap();
+    for node in tree.nodes().unwrap() {
+        assert_eq!(
+            node.strict,
+            usize::try_from(node.span.end).unwrap() <= source.find(" function g").unwrap(),
+            "{node:?}"
+        );
+    }
+    for source in [
+        r#""\1"; "use strict";"#,
+        r#"function f() { "\8"; "use strict"; }"#,
+        r#"() => { "\9"; "use strict"; }"#,
+        r#"class C { [010]() {} }"#,
+    ] {
+        let mut budget = Budget::new(&Policy::permissive());
+        assert!(
+            matches!(
+                run(parse(&host, &mut budget, source, false, false)),
+                Err(ParseError::Syntax(_))
+            ),
+            "{source}"
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+    for source in [r#"("use strict"); "\8";"#, r#""use\x20strict"; "\9";"#] {
+        run(parse(
+            &host,
+            &mut Budget::new(&Policy::default()),
+            source,
+            false,
+            false,
+        ))
+        .unwrap();
     }
 }

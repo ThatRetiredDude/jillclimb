@@ -57,3 +57,24 @@ fn links() -> Result<(), Error> {
     );
     Ok(())
 }
+
+/// Contextual keywords are decided by the production, including nested
+/// functions that remove the outer module's Await grammar parameter.
+#[test]
+fn keywords() {
+    assert!(parse_core::reserved("enum"));
+    for name in ["let", "yield", "await", "using", "of", r"els\u{65}"] {
+        assert!(!parse_core::reserved(name));
+    }
+    let mut context = Context {
+        module: true,
+        ..Context::default()
+    };
+    assert!(context.allows_await());
+    context.function = parse_core::FunctionKind::Normal;
+    assert!(!context.allows_await());
+    context.function = parse_core::FunctionKind::AsyncGenerator;
+    assert!(context.allows_await() && context.allows_yield());
+    assert!(Kind::Arrow.is_function());
+    assert!(!Kind::Method.is_function());
+}

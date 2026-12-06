@@ -1,0 +1,116 @@
+//! Direct tests of temporary name storage, work accounting and cancellation.
+
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::convert::Infallible;
+
+use parse_core::ParseError;
+use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use syntax::{Id, Kind, Node, Span};
+
+struct CancelAfter(Cell<usize>);
+
+impl Host for CancelAfter {
+    type Error = Infallible;
+
+    fn cancelled(&self) -> bool {
+        let left = self.0.get();
+        self.0.set(left.saturating_sub(1));
+        left == 0
+    }
+}
+
+// Eight slots force the names 'a' and 'i' in the same scope to collide.
+fn pair() -> [Node; 8] {
+    let mut nodes = [Node::default(); 8];
+    for (index, token) in [
+        (0, Span { start: 0, end: 1 }),
+        (3, Span { start: 2, end: 8 }),
+    ] {
+        nodes[index] = Node {
+            kind: Kind::BindingIdentifier,
+            token,
+            parent: Id::new(index + 1),
+            ..Node::default()
+        };
+        nodes[index + 1] = Node {
+            kind: Kind::Binding,
+            first_child: Id::new(index),
+            parent: Id::new(index + 2),
+            ..Node::default()
+        };
+        nodes[index + 2] = Node {
+            kind: Kind::Let,
+            first_child: Id::new(index + 1),
+            parent: Id::new(6),
+            ..Node::default()
+        };
+    }
+    nodes[2].next = Id::new(5);
+    nodes[6].kind = Kind::Block;
+    nodes[6].first_child = Id::new(2);
+    nodes[6].parent = Id::new(7);
+    nodes[7].kind = Kind::Script;
+    nodes[7].first_child = Id::new(6);
+    nodes
+}
+
+/// A hash collision does not imply equality. Escaped equal names conflict.
+#[test]
+fn decoded_names() {
+    let host = CancelAfter(Cell::new(usize::MAX));
+    let mut budget = Budget::new(&Policy::default());
+    let mut nodes = pair();
+    parse_scope::check(&host, &mut budget, r"a \u0069", &mut nodes).unwrap();
+    assert_eq!(nodes, pair());
+    let result = parse_scope::check(&host, &mut budget, r"a \u0061", &mut nodes);
+    assert!(matches!(result, Err(ParseError::Syntax(2))));
+    assert_eq!(nodes, pair());
+}
+
+/// Every refusal and cancellation point releases the scratch table and permits retry.
+#[test]
+fn all_stops() {
+    let mut policy = Policy::permissive();
+    let host = CancelAfter(Cell::new(usize::MAX));
+    let mut nodes = pair();
+    let mut budget = Budget::new(&policy);
+    let source = r"a \u0069";
+    parse_scope::check(&host, &mut budget, source, &mut nodes).unwrap();
+    let polls = usize::MAX - host.0.get();
+    let work = budget.used(Resource::ParseWork);
+    for left in 0..polls {
+        let cancel = CancelAfter(Cell::new(left));
+        let result = parse_scope::check(&cancel, &mut Budget::new(&policy), source, &mut nodes);
+        assert!(matches!(result, Err(ParseError::Fault(Fault::Cancelled))));
+        assert_eq!(nodes, pair());
+    }
+    for limit in 0..work {
+        policy.set(Resource::ParseWork, Limit::Finite(limit));
+        let result = parse_scope::check(&host, &mut Budget::new(&policy), source, &mut nodes);
+        assert!(matches!(
+            result,
+            Err(ParseError::Fault(Fault::Exhausted(Resource::ParseWork)))
+        ));
+        assert_eq!(nodes, pair());
+    }
+    policy.set(Resource::ParseWork, Limit::Finite(work));
+    parse_scope::check(&host, &mut Budget::new(&policy), source, &mut nodes).unwrap();
+    assert_eq!(nodes, pair());
+}
+
+/// A broken parent link must not cycle even with unlimited work.
+#[test]
+fn cycle() {
+    let mut nodes = pair();
+    nodes[1].parent = Id::new(1);
+    let host = CancelAfter(Cell::new(usize::MAX));
+    let mut budget = Budget::new(&Policy::permissive());
+    let result = parse_scope::check(&host, &mut budget, r"a \u0069", &mut nodes);
+    assert!(matches!(
+        result,
+        Err(ParseError::Fault(Fault::InvalidState))
+    ));
+}

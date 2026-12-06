@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/lexer",
         "//jillclimb/parse_core",
+        "//jillclimb/policy",
         "//jillclimb/syntax",
     ],
 )

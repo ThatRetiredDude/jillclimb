@@ -169,3 +169,23 @@ pub enum Kind {
     ExportDeclaration,
     ExportDefault,
 }
+
+impl Kind {
+    /// Function nodes introduce parameter and body contexts. Method nodes
+    /// enclose a property name and a separate function expression.
+    pub const fn is_function(self) -> bool {
+        matches!(
+            self,
+            Self::FunctionDeclaration
+                | Self::FunctionExpression
+                | Self::GeneratorDeclaration
+                | Self::GeneratorExpression
+                | Self::AsyncFunctionDeclaration
+                | Self::AsyncFunctionExpression
+                | Self::AsyncGeneratorDeclaration
+                | Self::AsyncGeneratorExpression
+                | Self::Arrow
+                | Self::AsyncArrow
+        )
+    }
+}
