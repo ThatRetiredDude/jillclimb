@@ -218,3 +218,76 @@ fn object_scope() {
         Ok(())
     }).result.unwrap();
 }
+
+/// Streaming shells preserve the prefix preceding a nested or throwing
+/// coercion. No separator appears for an argument whose conversion failed.
+#[test]
+fn streaming() {
+    let engine = Subject::new().unwrap();
+    let run = engine.run(Grants::default(), |session| {
+        session.install_streaming_print()?;
+        session.script(
+            "print(); print('a', {toString(){print('b'); return 'c';}}); print('d', Symbol());",
+        )
+    });
+    assert!(
+        matches!(run.result, Err(Error::Throw(Some(ErrorKind::Type), _))),
+        "{run:?}"
+    );
+    assert!(
+        run.output.iter().copied().eq("\nab\n c\nd".encode_utf16()),
+        "{run:?}"
+    );
+}
+
+/// A full transcript is valid. One extra newline hits the host cap
+/// outside guest catch blocks without dropping earlier output.
+#[test]
+fn transcript_limit() {
+    let engine = Subject::new().unwrap();
+    let run = engine.run(
+        Grants {
+            print: true,
+            eval: false,
+        },
+        |realm| {
+            realm.script("var row = 'x'.repeat(32767); for (var i=0; i<32; i++) print(row);")?;
+            realm.script("try {print();} catch(e) {}")
+        },
+    );
+    assert!(
+        matches!(run.result, Err(Error::OutputLimit)),
+        "{:?}",
+        run.result
+    );
+    assert_eq!(run.output.len(), 1 << 20);
+    assert!(
+        run.output
+            .as_chunks::<32768>()
+            .0
+            .iter()
+            .all(|row| row[32767] == 10 && row[..32767].iter().all(|&unit| unit == 120))
+    );
+}
+
+/// Only reached fixtures are compiled. A bad dependency is a link
+/// error while path escapes and ambiguous fixture identities fail setup.
+#[test]
+fn reached_fixtures() {
+    let engine = Subject::new().unwrap();
+    let fixtures = [("./unused.js", "export const = ;")];
+    engine
+        .run(Grants::default(), |s| s.module("", &fixtures))
+        .result
+        .unwrap();
+    let run = engine.run(Grants::default(), |s| {
+        s.module("import './unused.js';", &fixtures)
+    });
+    assert!(matches!(run.result, Err(Error::Link(ErrorKind::Syntax))));
+    for names in [["./x", "./x"], ["./x", "./../y"], ["./root.mjs", "./y"]] {
+        let run = engine.run(Grants::default(), |s| {
+            s.module("let =", &names.map(|name| (name, "")))
+        });
+        assert!(matches!(run.result, Err(Error::Setup(_))));
+    }
+}

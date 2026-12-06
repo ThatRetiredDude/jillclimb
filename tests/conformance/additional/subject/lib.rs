@@ -15,24 +15,26 @@ use jillclimb::{
 
 pub use jillclimb::{Capability, CompileOptions, ErrorKind, Goal, Kind, Node, Resource, Tree};
 
-const PRINT: ExtensionId = ExtensionId::new(0);
+const WRITE: ExtensionId = ExtensionId::new(0);
 const ASSERT: ExtensionId = ExtensionId::new(1);
 const MAX_OUTPUT_UNITS: usize = 1 << 20;
 
 // Convert each argument in the guest, including observable object coercions.
-// Capture only the completed line. A throw during coercion prints no prefix.
-const PRINT_SETUP: &str = r#"
-print = (function (send) {
+// Some shells emit a complete line and others publish each argument.
+const PRINTER: &str = r#"
+(function (send, streaming) {
     return function print() {
         var line = "";
         for (var i = 0; i < arguments.length; i++) {
-            if (i !== 0) line += " ";
-            line += `${arguments[i]}`;
+            var value = arguments[i];
+            var text = typeof value === "string" ? value : `${value}`;
+            if (i !== 0) text = " " + text;
+            if (streaming) send(text, false);
+            else line = i === 0 ? text : line + text;
         }
-        send(line);
+        send(line, true);
     };
-})(print);
-"#;
+})"#;
 
 /// Immutable, verified code can be reused across fresh sessions.
 pub type Code = Program<Vec<u8>>;
@@ -91,7 +93,7 @@ impl Subject {
             realm: Realm::from_template(&services, &self.policy, &self.template),
         };
         let result = if grants.print {
-            session.install_print().and_then(|()| action(&session))
+            session.install_print(false).and_then(|()| action(&session))
         } else {
             action(&session)
         };
@@ -147,7 +149,6 @@ impl Session<'_> {
             goal: Goal::Module,
             strict: true,
         };
-        let root = self.subject.compile(source, options)?;
         let mut loader = Fixtures::new("root.mjs").map_err(|e| Error::Setup(e.to_string()))?;
         for &(specifier, text) in fixtures {
             let Some(name) = specifier.strip_prefix("./") else {
@@ -157,6 +158,7 @@ impl Session<'_> {
                 .add(name, text.as_bytes())
                 .map_err(|e| Error::Setup(e.to_string()))?;
         }
+        let root = self.subject.compile(source, options)?;
         let result = loader.execute(&self.realm, root, &self.subject.policy);
         match result {
             Ok(value) => self.observe(value),
@@ -200,14 +202,20 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn install_print(&self) -> Result<(), Error> {
+    /// Opt into a shell that publishes each argument immediately, even
+    /// when converting a later argument throws. Use with `Grants.print`
+    /// disabled. The two print bindings cannot overwrite one another.
+    pub fn install_streaming_print(&self) -> Result<(), Error> {
+        self.install_print(true)
+    }
+
+    fn install_print(&self, streaming: bool) -> Result<(), Error> {
         let binding = HostBinding::Function {
             arity: 1,
-            service: PRINT,
+            service: WRITE,
         };
         self.outcome(run(self.realm.install(None, "print", binding)))?;
-        self.script(PRINT_SETUP)
-            .map_err(|error| Error::Setup(format!("print prelude: {error}")))?;
+        self.script(&format!("print = {PRINTER}(print, {streaming});"))?;
         Ok(())
     }
 
@@ -303,6 +311,8 @@ pub enum Error {
     Quota(Resource),
     OutputLimit,
     Assertion,
+    /// Reserved for an external per-case timeout. This deterministic
+    /// host uses finite fuel. A Bazel timeout invalidates the entire shard.
     Timeout,
     Fault(Fault<TryReserveError>),
     Setup(String),
@@ -387,7 +397,9 @@ impl ExtensionHost for Services {
     ) -> Result<Option<HostResult>, Self::Error> {
         if service == ASSERT {
             let valid = matches!(call.arguments(), [Value::Boolean(true)]);
-            let mut capture = self.capture.lock().expect("capture poisoned");
+            let Ok(mut capture) = self.capture.lock() else {
+                return Ok(None); // The final capture reports poisoning as a setup failure.
+            };
             if !valid {
                 capture.fault = Some(Error::Assertion);
                 return Ok(None);
@@ -395,23 +407,31 @@ impl ExtensionHost for Services {
             capture.assertions += 1;
             return Ok(Some(HostResult::Return(Value::Boolean(true))));
         }
-        if service != PRINT || !self.grants.print {
+        if service != WRITE {
             return Ok(None);
         }
-        let [Value::String(id)] = call.arguments() else {
+        let [Value::String(id), Value::Boolean(newline)] = call.arguments() else {
             return Ok(None);
         };
         let result = call.string(*id);
-        let mut capture = self.capture.lock().expect("capture poisoned");
+        let Ok(mut capture) = self.capture.lock() else {
+            return Ok(None); // The final capture reports poisoning as a setup failure.
+        };
         match result {
             Err(fault) => capture.fault = Some(fault.into()),
-            Ok(units) if units.len() >= MAX_OUTPUT_UNITS - capture.units.len() => {
+            Ok(units)
+                if units.len() + usize::from(*newline) > MAX_OUTPUT_UNITS - capture.units.len() =>
+            {
                 capture.fault = Some(Error::OutputLimit);
             }
             Ok(units) => {
-                capture.units.try_reserve(units.len() + 1)?;
+                capture
+                    .units
+                    .try_reserve(units.len() + usize::from(*newline))?;
                 capture.units.extend_from_slice(units);
-                capture.units.push(u16::from(b'\n'));
+                if *newline {
+                    capture.units.push(u16::from(b'\n'));
+                }
                 return Ok(Some(HostResult::Return(Value::Undefined)));
             }
         }
