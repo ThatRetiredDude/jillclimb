@@ -4,6 +4,7 @@
 
 use bytecode::{BinaryOp, CodeHost, Condition, Constant, Instruction, Register, Target, UnaryOp};
 use lower_core::{Exit, Pass, Slot, Task};
+use lower_iterator::{IteratorKind, Protocol};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -13,6 +14,7 @@ pub enum Step {
     Consequent(Id, Id),
     Alternate(Target, Id),
     Yield,
+    Delegate(IteratorKind),
 }
 
 pub fn start<H, F>(
@@ -36,8 +38,21 @@ where
         pass.push(dst, Task::Emit(Instruction::Await { dst, src: dst }))?;
         return pass.push(dst, Task::Node(first()?));
     }
+    if node.kind == Kind::YieldStar {
+        let kind = if async_generator(pass, node)? {
+            IteratorKind::Async
+        } else {
+            IteratorKind::Sync
+        };
+        pass.push(dst, Step::Delegate(kind))?;
+        let iterable = pass.after(dst)?;
+        return pass.push(iterable, Task::Node(first()?));
+    }
     if node.kind == Kind::Yield {
         pass.push(dst, Step::Yield)?;
+        if async_generator(pass, node)? {
+            pass.push(dst, Task::Emit(Instruction::Await { dst, src: dst }))?;
+        }
         return if let Some(value) = node.first_child {
             pass.push(dst, Task::Node(value))
         } else {
@@ -166,6 +181,15 @@ where
 {
     let target = Target(u32::MAX);
     match step {
+        Step::Delegate(kind) => {
+            let iterator = pass.after(dst)?;
+            let next = pass.after(iterator)?;
+            let result = pass.after(next)?;
+            let callee = pass.after(result)?;
+            Protocol::new(pass, iterator, callee)?
+                .with_kind(kind)
+                .delegate(dst, result)
+        }
         Step::Yield => {
             // A normal resume skips the return path. An injected return
             // unwinds all surrounding finally blocks and open iterators.
@@ -204,6 +228,26 @@ where
             pass.push(dst, Task::Node(no))
         }
     }
+}
+
+/// A nested ordinary function has its own return semantics even when
+/// enclosed by an asynchronous generator.
+pub fn async_generator<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    mut node: Node,
+) -> Result<bool, Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
+    while !node.kind.is_function() {
+        pass.charge(1)?;
+        node = pass.node(node.parent.ok_or(Fault::InvalidState)?)?;
+    }
+    Ok(matches!(
+        node.kind,
+        Kind::AsyncGeneratorExpression | Kind::AsyncGeneratorDeclaration
+    ))
 }
 
 pub fn skip_condition(token: &str) -> Option<Condition> {

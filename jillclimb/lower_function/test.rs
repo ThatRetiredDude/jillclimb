@@ -440,3 +440,43 @@ fn body_variable_sharing() {
         Instruction::Return { src }
     ] if dst == src));
 }
+
+/// Async delegation awaits each method result and reads its value outside
+/// the resumption handler. Ordinary yield and return await their operands.
+#[test]
+fn async_generator_awaits() {
+    let program =
+        program("async function* f(it) {yield 1; yield* it; function n(){return 2} return 3}");
+    let code = region(&program, Some(FunctionId(0)));
+    assert!(
+        code.iter()
+            .any(|op| matches!(op, Instruction::AsyncIteratorKey { .. }))
+    );
+    assert!(
+        code.iter()
+            .any(|op| matches!(op, Instruction::AsyncFromSync { .. }))
+    );
+    assert!(
+        !code
+            .iter()
+            .any(|op| matches!(op, Instruction::YieldResult { .. }))
+    );
+    assert!(code.windows(2).any(
+        |pair| matches!(pair,[Instruction::Await{dst,..},Instruction::Yield{src,..}] if dst==src)
+    ));
+    assert!(code.windows(3).any(|ops|matches!(ops,
+        [Instruction::GetProperty{dst:result,..},Instruction::Handler{dst:sent,..},Instruction::Yield{dst,src,..}]
+        if dst==sent && src==result)));
+    assert_eq!(
+        code.iter()
+            .filter(|op| matches!(op, Instruction::Await { .. }))
+            .count(),
+        6
+    );
+    let nested = region(&program, Some(FunctionId(1)));
+    assert!(
+        !nested
+            .iter()
+            .any(|op| matches!(op, Instruction::Await { .. }))
+    );
+}

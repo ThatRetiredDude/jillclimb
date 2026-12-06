@@ -251,6 +251,9 @@ where
     if node.kind == Kind::Return {
         pass.push(dst, Task::Abrupt(Exit::Return))?;
         return if let Some(value) = node.first_child {
+            if lower_expr::async_generator(pass, node)? {
+                pass.push(dst, Task::Emit(Instruction::Await { dst, src: dst }))?;
+            }
             pass.push(dst, Task::Node(value))
         } else {
             pass.load(dst, Constant::Undefined)

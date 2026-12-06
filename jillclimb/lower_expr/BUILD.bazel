@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/bytecode",
         "//jillclimb/lexer",
         "//jillclimb/lower_core",
+        "//jillclimb/lower_iterator",
         "//jillclimb/number_parse",
         "//jillclimb/policy",
         "//jillclimb/syntax",

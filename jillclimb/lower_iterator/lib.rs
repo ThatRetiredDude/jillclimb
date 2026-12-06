@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use bytecode::{CodeHost, Condition, Instruction, Register, Target};
-use lower_core::{Pass, Slot, Task};
+use bytecode::{CodeHost, Condition, Constant, Instruction, Register, Target};
+use lower_core::{Exit, Pass, Slot, Task};
 use policy::Fault;
 
 /// The iterator and its cached next method occupy two consecutive registers.
@@ -83,7 +83,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
             dst: self.callee,
             src: self.next,
         })?;
-        self.call_result(result)?;
+        self.call_result(result, None)?;
         self.pass.emit(Instruction::RequireObject { src: result })?;
         self.get(self.callee, result, "done")?;
         self.pass.emit(Instruction::Branch {
@@ -118,6 +118,114 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         Ok(())
     }
 
+    /// ECMA-262 yield* delegates to the cached next method and looks up
+    /// throw and return only on the corresponding abrupt resumption.
+    pub fn delegate(&mut self, sent: Register, result: Register) -> Result<(), Fault<H::Error>> {
+        if sent.0 >= self.iterator.0 || result.0 <= self.next.0 || result.0 >= self.callee.0 {
+            return Err(Fault::InvalidState);
+        }
+        self.open()?;
+        self.pass.load(sent, Constant::Undefined)?;
+        let next = self.pass.current();
+        self.pass.emit(Instruction::Move {
+            dst: self.callee,
+            src: self.next,
+        })?;
+        let step = self.pass.current();
+        self.send(sent, result)?;
+        let done = self.pass.emit(Instruction::Branch {
+            test: self.callee,
+            when: Condition::Truthy,
+            target: self.pass.current(),
+        })?;
+
+        // Only the suspended yield receives an injected throw. Exceptions
+        // from delegate calls and result getters escape to the outer scope.
+        let more = self.pass.current();
+        if self.kind == IteratorKind::Async {
+            self.value(result)?;
+        }
+        let scopes = self.pass.scopes()?;
+        let handler = self.pass.emit(Instruction::Handler {
+            dst: sent,
+            scopes,
+            target: self.pass.current(),
+        })?;
+        let returned = self.pass.current();
+        let suspend = self.pass.emit(match self.kind {
+            IteratorKind::Sync => Instruction::YieldResult {
+                dst: sent,
+                src: result,
+                returned,
+            },
+            IteratorKind::Async => Instruction::Yield {
+                dst: sent,
+                src: result,
+                returned,
+            },
+        })?;
+        self.pass.emit(Instruction::Jump { target: next })?;
+        self.pass.patch(handler, self.pass.current())?;
+        self.get(self.callee, self.iterator, "throw")?;
+        self.pass.emit(Instruction::Branch {
+            test: self.callee,
+            when: Condition::NotNullish,
+            target: step,
+        })?;
+
+        // If throw is missing, close normally first. An error from return
+        // takes precedence over the TypeError for the nullish throw method.
+        self.pass.emit(Instruction::Move {
+            dst: result,
+            src: self.callee,
+        })?;
+        self.close()?;
+        self.pass.emit(Instruction::RequireObject { src: result })?;
+
+        self.pass.patch(done, self.pass.current())?;
+        self.get(sent, result, "value")?;
+        let normal = self.pass.emit(Instruction::Jump {
+            target: self.pass.current(),
+        })?;
+
+        self.pass.patch(suspend, self.pass.current())?;
+        self.get(self.callee, self.iterator, "return")?;
+        let absent = self.pass.emit(Instruction::Branch {
+            test: self.callee,
+            when: Condition::Nullish,
+            target: self.pass.current(),
+        })?;
+        self.send(sent, result)?;
+        self.pass.emit(Instruction::Branch {
+            test: self.callee,
+            when: Condition::Falsy,
+            target: more,
+        })?;
+        self.get(sent, result, "value")?;
+        if self.kind == IteratorKind::Async {
+            let received = self.pass.emit(Instruction::Jump {
+                target: self.pass.current(),
+            })?;
+            self.pass.patch(absent, self.pass.current())?;
+            self.pass.emit(Instruction::Await {
+                dst: sent,
+                src: sent,
+            })?;
+            self.pass.patch(received, self.pass.current())?;
+        } else {
+            self.pass.patch(absent, self.pass.current())?;
+        }
+        self.pass.push(sent, Task::Patch(normal))?;
+        self.pass.push(sent, Task::Abrupt(Exit::Return))
+    }
+
+    /// Even the first next call in a delegation receives one argument.
+    fn send(&mut self, sent: Register, result: Register) -> Result<(), Fault<H::Error>> {
+        self.call_result(result, Some(sent))?;
+        self.pass.emit(Instruction::RequireObject { src: result })?;
+        self.get(self.callee, result, "done")
+    }
+
     fn open_sync(&mut self) -> Result<(), Fault<H::Error>> {
         self.method(Instruction::IteratorKey { dst: self.callee })?;
         self.create_iterator()?;
@@ -135,7 +243,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
     }
 
     fn create_iterator(&mut self) -> Result<(), Fault<H::Error>> {
-        self.call(self.iterator)?;
+        self.call(self.iterator, None)?;
         self.pass
             .emit(Instruction::RequireObject { src: self.iterator })?;
         Ok(())
@@ -148,7 +256,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
             when: Condition::Nullish,
             target: self.pass.current(),
         })?;
-        self.call_result(self.callee)?;
+        self.call_result(self.callee, None)?;
         if check_result {
             self.pass
                 .emit(Instruction::RequireObject { src: self.callee })?;
@@ -156,23 +264,31 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         self.pass.patch(absent, self.pass.current())
     }
 
-    fn call_result(&mut self, dst: Register) -> Result<(), Fault<H::Error>> {
-        self.call(dst)?;
+    fn call_result(
+        &mut self,
+        dst: Register,
+        sent: Option<Register>,
+    ) -> Result<(), Fault<H::Error>> {
+        self.call(dst, sent)?;
         if self.kind == IteratorKind::Async {
             self.pass.emit(Instruction::Await { dst, src: dst })?;
         }
         Ok(())
     }
 
-    fn call(&mut self, dst: Register) -> Result<(), Fault<H::Error>> {
+    fn call(&mut self, dst: Register, sent: Option<Register>) -> Result<(), Fault<H::Error>> {
         self.pass.emit(Instruction::Move {
             dst: self.receiver,
             src: self.iterator,
         })?;
+        if let Some(src) = sent {
+            let dst = self.pass.after(self.receiver)?;
+            self.pass.emit(Instruction::Move { dst, src })?;
+        }
         self.pass.emit(Instruction::Call {
             dst,
             callee: self.callee,
-            count: 0,
+            count: u32::from(sent.is_some()),
         })?;
         Ok(())
     }
