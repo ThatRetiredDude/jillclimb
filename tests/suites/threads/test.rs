@@ -5,6 +5,7 @@
 use std::collections::TryReserveError;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::task::{Context, Poll, Waker};
 use std::thread;
@@ -284,5 +285,57 @@ fn transfer_suspended_module() {
             run(pin!(realm.execute(&read))).unwrap(),
             Value::Number(42.0)
         );
+    }
+}
+
+/// Two simultaneous callers cannot take the same realm. The losing call
+/// has no guest effects and may retry after the winner publishes.
+#[test]
+fn competing_calls_have_one_owner() {
+    let setup = program(
+        "var total = 3; function add(x) { total += x; return total += pause(x); } add",
+        Goal::Script,
+    );
+    let read = program("total", Goal::Script);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Agent::default();
+        let realm = Realm::new(&host, &policy);
+        install(&realm);
+        let Value::Object(add) = run(pin!(realm.execute(&setup))).unwrap() else {
+            panic!("missing guest function")
+        };
+        let mut left = pin!(realm.call(add, Value::Undefined, &[Value::Number(3.0)]));
+        let mut right = pin!(realm.call(add, Value::Undefined, &[Value::Number(5.0)]));
+        let gate = Barrier::new(2);
+        let (a, b) = thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                gate.wait();
+                right.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            });
+            gate.wait();
+            let first = left.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            (first, other.join().unwrap())
+        });
+        let (owner, expected, retry) = match (a, b) {
+            (Poll::Pending, Poll::Ready(Err(ExecutionError::Busy))) => (left, 9.0, 5.0),
+            (Poll::Ready(Err(ExecutionError::Busy)), Poll::Pending) => (right, 13.0, 3.0),
+            unexpected => panic!("competing calls returned {unexpected:?}"),
+        };
+        assert_eq!(host.started.load(SeqCst), 1);
+        assert_eq!(host.finished.load(SeqCst), 0);
+        busy(&realm, &read);
+        assert_eq!(run(owner).unwrap(), Value::Number(expected));
+        assert_eq!(host.finished.load(SeqCst), 1);
+
+        let args = [Value::Number(retry)];
+        let mut later = pin!(realm.call(add, Value::Undefined, &args));
+        start(later.as_mut());
+        assert_eq!(run(later).unwrap(), Value::Number(19.0));
+        assert_eq!(
+            run(pin!(realm.execute(&read))).unwrap(),
+            Value::Number(19.0)
+        );
+        assert_eq!(host.started.load(SeqCst), 2);
+        assert_eq!(host.finished.load(SeqCst), 2);
     }
 }
