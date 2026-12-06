@@ -172,3 +172,142 @@ fn extremes() {
         }
     }
 }
+
+/// Calendar aliases share tokens and each epoch projects through its own
+/// era system. Ethiopian years before 1 count forward in the Amete Alem era.
+#[test]
+fn calendar_epochs() {
+    assert_eq!(
+        Calendar::parse(&units("ETHIOPIC-AMETE-ALEM")),
+        Some(Calendar::Ethioaa)
+    );
+    assert_eq!(
+        Calendar::parse(&units("ISLAMICC")),
+        Some(Calendar::IslamicCivil)
+    );
+    assert_eq!(Calendar::parse(&units("islamic")), None);
+    for (cal, year, month, day, era) in [
+        (Calendar::Coptic, 1686, 4, 23, Some("am")),
+        (Calendar::Ethiopic, 1962, 4, 23, Some("am")),
+        (Calendar::Ethioaa, 7462, 4, 23, Some("aa")),
+        (Calendar::Indian, 1891, 10, 11, Some("shaka")),
+        (Calendar::Persian, 1348, 10, 11, Some("ap")),
+        (Calendar::Hebrew, 5730, 4, 23, Some("am")),
+        (Calendar::IslamicCivil, 1389, 10, 22, Some("ah")),
+        (Calendar::IslamicTbla, 1389, 10, 23, Some("ah")),
+        (Calendar::UmAlQura, 1389, 10, 22, Some("ah")),
+        (Calendar::Chinese, 1969, 11, 24, None),
+        (Calendar::Dangi, 1969, 11, 24, None),
+    ] {
+        let f = cal.fields(Date::from_epoch_days(0));
+        assert_eq!((f.year, f.month, f.day), (year, month, day));
+        assert_eq!(f.era, era);
+        assert_eq!(f.era_year, era.map(|_| year));
+        assert_eq!(cal.supports_era(), era.is_some());
+        assert_eq!(cal.date(year, month, day), Some(Date::from_epoch_days(0)));
+    }
+    for (cal, year, era, era_year) in [
+        (Calendar::IslamicCivil, 0, "bh", 1),
+        (Calendar::UmAlQura, -2, "bh", 3),
+        (Calendar::Ethiopic, 0, "aa", 5500),
+        (Calendar::Ethiopic, -5501, "aa", -1),
+        (Calendar::Coptic, -1, "am", -1),
+        (Calendar::Hebrew, 0, "am", 0),
+    ] {
+        let date = cal.date(year, 1, 1).unwrap();
+        let f = cal.fields(date);
+        assert_eq!((f.era, f.era_year), (Some(era), Some(era_year)));
+        assert_eq!(cal.year(&units(era), era_year), Some(year));
+    }
+}
+
+/// Hebrew constrains a missing leap month forward; Chinese and Dangi
+/// constrain backward. A different leap insertion still affects the ordinal.
+#[test]
+fn leap_codes() {
+    for (cal, year, number, missing, expected) in [
+        (Calendar::Hebrew, 5784, 5, 5785, 6),
+        (Calendar::Chinese, 2017, 6, 2018, 6),
+        (Calendar::Dangi, 2017, 5, 2018, 5),
+        (Calendar::Chinese, 2033, 11, 2017, 12),
+    ] {
+        let code = MonthCode::new(number, true).unwrap();
+        assert_eq!(
+            cal.ordinal_month(year, code, Overflow::Reject),
+            Some(number + 1)
+        );
+        assert_eq!(cal.month_code(year, number + 1), Some(code));
+        assert_eq!(cal.ordinal_month(missing, code, Overflow::Reject), None);
+        assert_eq!(
+            cal.ordinal_month(missing, code, Overflow::Constrain),
+            Some(expected)
+        );
+    }
+    let intercalary = MonthCode::new(13, false).unwrap();
+    assert!(Calendar::Coptic.supports_code(intercalary));
+    assert!(!Calendar::Hebrew.supports_code(intercalary));
+    assert!(!Calendar::Chinese.supports_code(intercalary));
+}
+
+/// Leap month reference dates include pre-1972 leap years, the most
+/// recent day 30, and the month straddling ISO years 2033 and 2034.
+#[test]
+fn reference_dates() {
+    for (cal, text, day, iso_year) in [
+        (Calendar::Hebrew, "M05L", 1, 1970),
+        (Calendar::Chinese, "M03", 30, 1966),
+        (Calendar::Dangi, "M03", 30, 1968),
+        (Calendar::Chinese, "M10L", 29, 1984),
+        (Calendar::Dangi, "M07L", 30, 1938),
+        (Calendar::Chinese, "M11L", 10, 2033),
+        (Calendar::Chinese, "M11L", 11, 2034),
+    ] {
+        let code = MonthCode::parse(&units(text)).unwrap();
+        let date = cal.month_day(code, day, Overflow::Reject).unwrap();
+        assert_eq!(date.fields().year, iso_year);
+        assert_eq!(
+            (cal.fields(date).month_code, cal.fields(date).day),
+            (code, day)
+        );
+    }
+    for (text, day) in [("M01L", 1), ("M12L", 1), ("M02L", 30), ("M11L", 30)] {
+        let code = MonthCode::parse(&units(text)).unwrap();
+        let cal = Calendar::Chinese;
+        assert_eq!(cal.month_day(code, day, Overflow::Reject), None);
+        let date = cal.month_day(code, day, Overflow::Constrain).unwrap();
+        assert_eq!(
+            cal.fields(date).month_code,
+            MonthCode::new(code.number(), false).unwrap()
+        );
+        assert_eq!(cal.fields(date).day, day);
+    }
+}
+
+/// Every supported code can be constrained to a stable reference date.
+#[test]
+fn reference_coverage() {
+    for &cal in Calendar::ALL {
+        for month in 1..=13 {
+            for leap in [false, true] {
+                let code = MonthCode::new(month, leap).unwrap();
+                if !cal.supports_code(code) {
+                    continue;
+                }
+                for day in 1..=31 {
+                    let date = cal
+                        .month_day(code, day, Overflow::Constrain)
+                        .unwrap_or_else(|| panic!("{cal:?} {code} {day}"));
+                    let f = cal.fields(date);
+                    assert_eq!(
+                        cal.month_day(f.month_code, f.day, Overflow::Reject),
+                        Some(date)
+                    );
+                    if let Some(strict) = cal.month_day(code, day, Overflow::Reject) {
+                        assert_eq!(strict, date);
+                        assert_eq!((f.month_code, f.day), (code, day));
+                    }
+                }
+            }
+        }
+    }
+}

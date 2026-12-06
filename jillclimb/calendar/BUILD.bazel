@@ -4,7 +4,10 @@ interpreter_library(
     name = "calendar",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
-    deps = ["//jillclimb/gregorian"],
+    deps = [
+        "//jillclimb/calendar_year",
+        "//jillclimb/gregorian",
+    ],
 )
 
 host_test(

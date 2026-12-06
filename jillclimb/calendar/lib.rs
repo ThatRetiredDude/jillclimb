@@ -5,6 +5,7 @@
 
 use core::fmt::{self, Display, Formatter};
 
+use calendar_year::{Lunar, Rule, Year};
 use gregorian::Date;
 
 // Keep each stable snapshot token next to its canonical calendar identifier.
@@ -43,10 +44,27 @@ calendars! {
     Buddhist(2, "buddhist"),
     Roc(3, "roc"),
     Japanese(4, "japanese"),
+    Coptic(5,"coptic"),
+    Ethiopic(6,"ethiopic"),
+    Ethioaa(7,"ethioaa"),
+    Indian(8,"indian"),
+    Persian(9,"persian"),
+    Hebrew(10,"hebrew"),
+    IslamicCivil(11,"islamic-civil"),
+    IslamicTbla(12,"islamic-tbla"),
+    UmAlQura(13,"islamic-umalqura"),
+    Chinese(14,"chinese"),
+    Dangi(15,"dangi"),
 }
 
 impl Calendar {
     pub fn parse(input: &[u16]) -> Option<Self> {
+        if ascii_equal(input, "ethiopic-amete-alem") {
+            return Some(Self::Ethioaa);
+        }
+        if ascii_equal(input, "islamicc") {
+            return Some(Self::IslamicCivil);
+        }
         Self::ALL
             .iter()
             .copied()
@@ -55,62 +73,102 @@ impl Calendar {
 
     /// Convert a date without applying Temporal's class-specific range limits.
     pub fn fields(self, date: Date) -> Fields {
-        let iso = date.fields();
-        let year = iso.year.saturating_sub(self.epoch());
-        let era = self
-            .eras()
-            .iter()
-            .find(|e| (year, iso.month, iso.day) >= e.start);
+        let year = self.rule().at(date);
+        // The containing year has at most 385 days. Its ordinal months
+        // have strictly positive lengths and together span the entire year.
+        let elapsed = i64::from(date.epoch_days()).saturating_sub(year.start());
+        let day_of_year = u32::try_from(elapsed).unwrap_or_default().saturating_add(1);
+        let mut day = day_of_year;
+        let mut month = 1;
+        let mut days_in_month = 0;
+        for ordinal in 1..=year.months() {
+            days_in_month = year.length(ordinal).unwrap_or_default();
+            if day <= days_in_month {
+                month = ordinal;
+                break;
+            }
+            day = day.saturating_sub(days_in_month);
+        }
+        let number = year.number();
+        let era = self.eras().iter().find(|e| (number, month, day) >= e.start);
         Fields {
-            year,
-            month: iso.month,
-            day: iso.day,
-            month_code: MonthCode {
-                number: iso.month,
-                leap: false,
-            },
-            day_of_week: iso.day_of_week,
-            day_of_year: iso.day_of_year,
+            year: number,
+            month,
+            day,
+            month_code: MonthCode::at(year, month),
+            day_of_week: date.fields().day_of_week,
+            day_of_year,
             week: (self == Self::Iso).then(|| date.iso_week()),
-            months_in_year: 12,
-            // The Gregorian month is always in 1..=12.
-            days_in_month: gregorian::days_in_month(iso.year, iso.month).unwrap_or_default(),
-            days_in_year: gregorian::days_in_year(iso.year),
-            in_leap_year: gregorian::is_leap_year(iso.year),
+            months_in_year: year.months(),
+            days_in_month,
+            days_in_year: year.days(),
+            in_leap_year: year.in_leap_year(),
             era: era.map(|e| e.name),
-            era_year: era.map(|e| e.era_year(year)),
+            era_year: era.map(|e| e.era_year(number)),
         }
     }
 
     /// Require a real date in the given calendar. Month and day are one-based.
     pub fn date(self, year: i32, month: u32, day: u32) -> Option<Date> {
-        Date::new(year.checked_add(self.epoch())?, month, day)
+        self.rule().year(year).date(month, day)
     }
 
-    pub const fn months_in_year(self, _year: i32) -> u32 {
-        12
+    pub fn months_in_year(self, year: i32) -> u32 {
+        self.rule().year(year).months()
     }
 
     /// Differences count ordinal months, including leap months.
     pub fn months_before_year(self, year: i32) -> i64 {
-        i64::from(year).saturating_mul(12)
+        self.rule().months_before_year(year)
     }
 
     pub fn days_in_month(self, year: i32, month: u32) -> Option<u32> {
-        // Reducing modulo the Gregorian cycle supports years at both i32 endpoints.
-        gregorian::days_in_month(year.rem_euclid(400).saturating_add(self.epoch()), month)
+        self.rule().year(year).length(month)
     }
 
     pub fn month_code(self, year: i32, month: u32) -> Option<MonthCode> {
-        if !(1..=self.months_in_year(year)).contains(&month) {
-            return None;
-        }
-        MonthCode::new(month, false)
+        let year = self.rule().year(year);
+        (1..=year.months())
+            .contains(&month)
+            .then(|| MonthCode::at(year, month))
     }
 
-    /// A syntactically valid code may not exist in this calendar or year.
-    pub fn ordinal_month(self, year: i32, code: MonthCode, _overflow: Overflow) -> Option<u32> {
-        (self.month_code(year, code.number)? == code).then_some(code.number)
+    /// Membership is independent of whether a leap month occurs this year.
+    pub const fn supports_code(self, code: MonthCode) -> bool {
+        matches!(
+            (self, code.number, code.leap),
+            (_, 1..=12, false)
+                | (Self::Coptic | Self::Ethiopic | Self::Ethioaa, 13, false)
+                | (Self::Chinese | Self::Dangi, 1..=12, true)
+                | (Self::Hebrew, 5, true)
+        )
+    }
+
+    /// If a leap month is missing, Hebrew advances to the next common month;
+    /// Chinese and Dangi choose the preceding common month.
+    pub fn ordinal_month(self, year: i32, code: MonthCode, overflow: Overflow) -> Option<u32> {
+        if !self.supports_code(code) {
+            return None;
+        }
+        self.ordinal(self.rule().year(year), code, overflow)
+    }
+
+    fn ordinal(self, year: Year, code: MonthCode, overflow: Overflow) -> Option<u32> {
+        let leap = year.leap_month();
+        let mut number = code.number;
+        if code.leap {
+            let ordinal = number.checked_add(1)?;
+            if leap == Some(ordinal) {
+                return Some(ordinal);
+            }
+            if overflow == Overflow::Reject {
+                return None;
+            }
+            if self == Self::Hebrew {
+                number = ordinal;
+            }
+        }
+        number.checked_add(u32::from(leap.is_some_and(|l| l <= number)))
     }
 
     /// Canonical ISO reference date for the calendar year and month.
@@ -121,11 +179,95 @@ impl Calendar {
 
     /// Canonical ISO reference date after resolving any supplied year.
     pub fn month_day(self, code: MonthCode, day: u32, overflow: Overflow) -> Option<Date> {
-        let year = 1972_i32.checked_sub(self.epoch())?;
-        let month = self.ordinal_month(year, code, overflow)?;
-        let max = self.days_in_month(year, month)?;
-        let day = overflow.limit(day, max)?;
-        self.date(year, month, day)
+        if !self.supports_code(code) {
+            return None;
+        }
+        let day = overflow.limit(day, self.max_day(code)?)?;
+        if matches!(self, Self::Chinese | Self::Dangi) {
+            let mut code = code;
+            let y = if let Some(y) = self.reference_year(code, day) {
+                y
+            } else {
+                if overflow == Overflow::Reject {
+                    return None;
+                }
+                code.leap = false;
+                self.reference_year(code, day)?
+            };
+            return self.latest(code, day, y, y);
+        }
+        // Every month/day of the remaining calendars occurs during this
+        // interval. Its latest occurrence is the canonical reference date.
+        self.latest(code, day, 1900, 1972)
+    }
+
+    fn latest(self, code: MonthCode, day: u32, first: i32, last: i32) -> Option<Date> {
+        let first = Date::new(first, 1, 1)?;
+        let last = Date::new(last, 12, 31)?;
+        let rule = self.rule();
+        let begin = rule.at(first).number();
+        let end = rule.at(last).number();
+        for number in (begin..=end).rev() {
+            let year = rule.year(number);
+            if let Some(month) = self.ordinal(year, code, Overflow::Reject)
+                && let Some(date) = year.date(month, day)
+                && (first..=last).contains(&date)
+            {
+                return Some(date);
+            }
+        }
+        None
+    }
+
+    fn max_day(self, code: MonthCode) -> Option<u32> {
+        // A long leap year maximizes every code in each arithmetic calendar.
+        // In the recorded calendars the maximum possible length is 30.
+        let rule = self.rule();
+        let year = match rule {
+            Rule::Gregorian(offset) => 1972i32.checked_sub(i32::from(offset))?,
+            Rule::Alexandrian(_) => 3,
+            Rule::Indian => 1894, // Gregorian 1972
+            Rule::Persian => 1,
+            Rule::Hebrew => 5776, // 385 days, including a long Cheshvan and Kislev.
+            Rule::Lunar(Lunar::IslamicCivil | Lunar::IslamicTbla) => 2,
+            Rule::Lunar(Lunar::Chinese | Lunar::Dangi | Lunar::UmAlQura) => return Some(30),
+        };
+        let year = rule.year(year);
+        year.length(self.ordinal(year, code, Overflow::Reject)?)
+    }
+
+    // Intl era and monthCode, Table 6. The years are ISO years; a single
+    // lunar month can straddle two of them.
+    const fn reference_year(self, code: MonthCode, day: u32) -> Option<i32> {
+        if code.leap {
+            return match (code.number, day) {
+                (3, 30) => Some(1955),
+                (4, 30) => Some(1944),
+                (5, 30) => Some(1952),
+                (6, 30) => Some(1941),
+                (7, 30) => Some(1938),
+                (_, 30) => None,
+                (2, _) => Some(1947),
+                (3, _) => Some(1966),
+                (4, _) => Some(1963),
+                (5, _) => Some(1971),
+                (6, _) => Some(1960),
+                (7, _) => Some(1968),
+                (8, _) => Some(1957),
+                (9, _) => Some(2014),
+                (10, _) => Some(1984),
+                (11, 1..=10) => Some(2033),
+                (11, _) => Some(2034),
+                _ => None,
+            };
+        }
+        Some(match (code.number, day) {
+            (1 | 4 | 11, 30) => 1970,
+            (3, 30) if matches!(self, Self::Dangi) => 1968,
+            (3, 30) => 1966,
+            (6 | 8, 30) => 1971,
+            _ => 1972,
+        })
     }
 
     pub const fn supports_era(self) -> bool {
@@ -138,11 +280,22 @@ impl Calendar {
         self.eras().iter().find(|e| e.matches(era))?.year(era_year)
     }
 
-    const fn epoch(self) -> i32 {
+    const fn rule(self) -> Rule {
         match self {
-            Self::Iso | Self::Gregory | Self::Japanese => 0,
-            Self::Buddhist => -543,
-            Self::Roc => 1911,
+            Self::Iso | Self::Gregory | Self::Japanese => Rule::Gregorian(0),
+            Self::Buddhist => Rule::Gregorian(-543),
+            Self::Roc => Rule::Gregorian(1911),
+            Self::Coptic => Rule::Alexandrian(0),
+            Self::Ethiopic => Rule::Alexandrian(-276),
+            Self::Ethioaa => Rule::Alexandrian(-5776),
+            Self::Indian => Rule::Indian,
+            Self::Persian => Rule::Persian,
+            Self::Hebrew => Rule::Hebrew,
+            Self::IslamicCivil => Rule::Lunar(Lunar::IslamicCivil),
+            Self::IslamicTbla => Rule::Lunar(Lunar::IslamicTbla),
+            Self::UmAlQura => Rule::Lunar(Lunar::UmAlQura),
+            Self::Chinese => Rule::Lunar(Lunar::Chinese),
+            Self::Dangi => Rule::Lunar(Lunar::Dangi),
         }
     }
 
@@ -150,7 +303,22 @@ impl Calendar {
     // Japanese dates before the 1873 reform use the Gregorian eras.
     const fn eras(self) -> &'static [Era] {
         match self {
-            Self::Iso => &[],
+            Self::Iso | Self::Chinese | Self::Dangi => &[],
+            Self::Coptic | Self::Hebrew => const { &[Era::only("am")] },
+            Self::Ethioaa => const { &[Era::only("aa")] },
+            Self::Ethiopic => {
+                const {
+                    &[
+                        Era::forward("am", (1, 1, 1), 0),
+                        Era::forward("aa", (i32::MIN, 1, 1), -5500),
+                    ]
+                }
+            }
+            Self::Indian => const { &[Era::only("shaka")] },
+            Self::Persian => const { &[Era::only("ap")] },
+            Self::IslamicCivil | Self::IslamicTbla | Self::UmAlQura => {
+                const { &[Era::forward("ah", (1, 1, 1), 0), Era::reverse("bh")] }
+            }
             Self::Gregory => &[CE, BCE],
             Self::Buddhist => const { &[Era::only("be")] },
             Self::Roc => const { &[Era::forward("roc", (1, 1, 1), 0), Era::reverse("broc")] },
@@ -218,6 +386,15 @@ impl MonthCode {
             .checked_mul(10)?
             .checked_add(b.checked_sub(0x30)?)?;
         Self::new(u32::from(number), leap)
+    }
+
+    fn at(year: Year, month: u32) -> Self {
+        let leap = year.leap_month();
+        let number = month.saturating_sub(u32::from(leap.is_some_and(|l| l <= month)));
+        Self {
+            number,
+            leap: leap == Some(month),
+        }
     }
 
     pub const fn number(self) -> u32 {
