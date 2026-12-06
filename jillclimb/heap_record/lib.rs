@@ -308,6 +308,10 @@ where
         | ObjectKind::RegExpStringIterator { .. }
         | ObjectKind::ArrayBuffer(_)
         | ObjectKind::TypedArray { .. }
+        | ObjectKind::Locale(_)
+        | ObjectKind::DateTimeFormat { .. }
+        | ObjectKind::NumberFormat { .. }
+        | ObjectKind::FormatFunction(_)
         | ObjectKind::DataView { .. } => Err(Fault::Unsupported.into()),
     }
 }

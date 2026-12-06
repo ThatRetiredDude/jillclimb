@@ -1832,6 +1832,10 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::RegExpStringIterator { .. }
             | ObjectKind::ArrayBuffer(_)
             | ObjectKind::TypedArray { .. }
+            | ObjectKind::Locale(_)
+            | ObjectKind::DateTimeFormat { .. }
+            | ObjectKind::NumberFormat { .. }
+            | ObjectKind::FormatFunction(_)
             | ObjectKind::DataView { .. } => {
                 return Err(SnapshotError::Invalid);
             }

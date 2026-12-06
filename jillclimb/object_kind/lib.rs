@@ -66,6 +66,18 @@ pub enum ObjectKind {
         buffer: ObjectId,
         view: DataView,
     },
+    Locale(StringId),
+    DateTimeFormat {
+        locale: StringId,
+        options: date_style::Options,
+        bound: Option<ObjectId>,
+    },
+    NumberFormat {
+        locale: StringId,
+        options: number_style::Options,
+        bound: Option<ObjectId>,
+    },
+    FormatFunction(ObjectId),
     Segmenter {
         granularity: StringId,
         locale: StringId,
@@ -90,6 +102,7 @@ impl ObjectKind {
             self,
             Self::Builtin(_)
                 | Self::HostFunction(_)
+                | Self::FormatFunction(_)
                 | Self::Function { .. }
                 | Self::BoundFunction { .. }
                 | Self::PromiseFunction(_)

@@ -6,8 +6,10 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/buffers",
+        "//jillclimb/date_style",
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
+        "//jillclimb/number_style",
         "//jillclimb/typed_array",
         "//jillclimb/value",
     ],
