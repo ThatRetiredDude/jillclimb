@@ -422,3 +422,45 @@ fn intercepted_stack() {
         .join()
         .unwrap();
 }
+
+/// A strict grouping callback receives `undefined` as `this` and two arguments.
+/// Both consumers build their arrays with own data properties.
+#[test]
+fn grouping_bypasses_inherited_setters() {
+    check(&["let trace='', calls=0;
+         function group(v,i) {
+             'use strict';
+             if (this!==undefined || arguments.length!==2) throw 1;
+             trace+=v+':'+i+' ';
+             return 0;
+         }
+         Object.defineProperty(Array.prototype, '1', {set(){calls++}});
+         let a=Map.groupBy([3,4],group).get(0), b=Object.groupBy([3,4],group)[0];
+         trace==='3:0 4:1 3:0 4:1 ' && calls===0
+             && Object.hasOwn(a,1) && a[1]===4 && Object.hasOwn(b,1) && b[1]===4"]);
+}
+
+/// A failed iterator step propagates directly. A failed entry read or
+/// mapper closes the iterator and preserves the original exception.
+#[test]
+fn iterator_step_and_consumer_errors() {
+    check(&["let reason={}, reads=0;
+         function fail(){throw reason}
+         function probe(consume,step,expected) {
+             reads=0;
+             let n=0, seq={
+                 [Symbol.iterator](){return this},
+                 next(){return n++===0 ? step() : {done:true}},
+                 get return(){reads++; throw 2}
+             };
+             try { consume(seq, fail) } catch(e) { return n===1 && e===reason && reads===expected }
+             return false;
+         }
+         probe(Object.fromEntries, fail, 0)
+             && probe(Object.fromEntries, ()=>({get done(){throw reason}}), 0)
+             && probe(Object.fromEntries, ()=>({get value(){throw reason}}), 0)
+             && probe(Object.fromEntries, ()=>({value:{get 0(){throw reason}}}), 1)
+             && probe(Object.fromEntries, ()=>({value:{get 1(){throw reason}}}), 1)
+             && probe(Map.groupBy, ()=>({value:1}), 1)
+             && probe(Object.groupBy, ()=>({value:1}), 1)"]);
+}
