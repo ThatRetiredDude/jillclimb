@@ -58,9 +58,6 @@ impl Layout {
     pub fn copy<E>(self, indexed: Indexed) -> Result<Creation<'static>, Failure<E>> {
         let shape = indexed.backing.shape;
         indexed.view.bounds(shape)?;
-        if indexed.view.element().is_bigint() != self.element.is_bigint() {
-            return Err(Failure::Guest(ErrorKind::Type));
-        }
         let source = Source::View(indexed, Selection::Raw { first: 0 });
         Ok(self.allocate(indexed.view.length(shape), source))
     }
@@ -138,6 +135,15 @@ impl Creation<'_> {
         let view = TypedArray::new(element, shape, 0, Some(length))?;
         let base = state.heap.intrinsic(Intrinsic::ArrayBufferPrototype)?;
         let pending = pin!(state.buffers.prepare(host, state.budget, shape)).await?;
+        // InitializeTypedArrayFromTypedArray allocates before comparing
+        // content types, even for a copy containing no elements.
+        if let Source::View(indexed, Selection::Raw { .. }) = &source
+            && indexed.view.element().is_bigint() != element.is_bigint()
+        {
+            drop(pending);
+            state.budget.check(host)?;
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
         let mut pending = pending.initialize(|buffers, bytes, budget| {
             let mut input = Inputs {
                 host,

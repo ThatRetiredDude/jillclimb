@@ -18,7 +18,7 @@ macro_rules! small_storage {
 
         async fn buffer_bytes(&self, count: usize) -> Result<Vec<u8>, Self::Error> {
             let length = u8::try_from(count).expect("unaddressable request");
-            if matches!(self, Self::Refuse) {
+            if matches!(self, Self::Refuse(size) if count == *size) {
                 // The element count overflows the layout before any allocation.
                 return Err(Vec::<u16>::new().try_reserve(usize::MAX).unwrap_err());
             }
@@ -32,7 +32,7 @@ macro_rules! small_storage {
 
 enum Small {
     Ready,
-    Refuse,
+    Refuse(usize),
 }
 
 impl Host for Small {
@@ -96,7 +96,7 @@ fn initial_allocation_failure() {
         "try{new SharedArrayBuffer(1,{maxByteLength: 256})}catch(e){e instanceof RangeError}",
     );
     for policy in [Policy::default(), Policy::permissive()] {
-        let realm = Realm::new(&Small::Refuse, &policy);
+        let realm = Realm::new(&Small::Refuse(1), &policy);
         assert_eq!(run(realm.execute(&shared)).unwrap(), Value::Boolean(true));
         assert!(matches!(
             run(realm.execute(&ordinary)),
@@ -119,6 +119,29 @@ fn transfer_and_typed_creation() {
             && a.length===255 && s.byteLength===255 && new Uint16Array(127).byteLength===254
             && range(()=>new Uint16Array(128)) && range(()=>Uint32Array.from({length: 64}))";
     check(source);
+}
+
+/// A typed copy allocates its backing before rejecting a content type
+/// mismatch. An empty iterable passed to `from` has no values to convert.
+#[test]
+fn typed_copy_allocation_order() {
+    check(
+        "function rejected(n,kind){
+            try{new BigInt64Array(new Uint8Array(n))}
+            catch(e){return e instanceof kind}
+            return false;
+        }
+        rejected(32,RangeError) && rejected(31,TypeError) && rejected(0,TypeError)
+            && BigInt64Array.from(new Uint8Array(0)).length===0",
+    );
+    let program = script("try{new BigInt64Array(new Uint8Array(1))}catch(e){true}");
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Small::Refuse(8), &policy);
+        assert!(matches!(
+            run(realm.execute(&program)),
+            Err(ExecutionError::Fault(Fault::Host(_)))
+        ));
+    }
 }
 
 /// Restore rechecks live blocks and their maximum on the destination.
