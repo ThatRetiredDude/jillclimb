@@ -421,3 +421,81 @@ fn numbering_systems() {
         assert_eq!(js.parts(parts).0, expected);
     }
 }
+
+/// Aliases resolve within their country and unknown names throw `RangeError`.
+/// The primary and numeric zero identifiers remain distinct on reuse.
+#[test]
+fn named_identifiers() {
+    let mut js = Realm::new();
+    for (alias, primary) in [
+        ("Atlantic/Jan_Mayen", "Arctic/Longyearbyen"),
+        ("asia/CALCUTTA", "Asia/Kolkata"),
+        (
+            "America/Argentina/ComodRivadavia",
+            "America/Argentina/Catamarca",
+        ),
+        ("Pacific/Truk", "Pacific/Chuuk"),
+        ("Etc/GMT+0", "UTC"),
+        ("-00:00", "+00:00"),
+    ] {
+        let options = js.options(&[("timeZone", alias)]);
+        let formatter = js.build(Value::Undefined, options);
+        let resolved = js.call(DateTimeFormatMethod::ResolvedOptions, formatter, &[]);
+        let zone = js.get(resolved, "timeZone");
+        assert_eq!(js.string(zone), primary);
+    }
+    for bad in [
+        "Etc/Unknown",
+        "nowhere",
+        "Asia/KOLKATA ",
+        "UTC\0",
+        "GMT+1",
+        "Europe/Kİev",
+    ] {
+        let options = js.options(&[("timeZone", bad)]);
+        assert!(matches!(
+            js.execute(
+                DateTimeFormatMethod::Constructor,
+                Value::Undefined,
+                &[Value::Undefined, options]
+            ),
+            BuiltinStep::Error(ErrorKind::Range)
+        ));
+    }
+}
+
+/// ECMA-402 Table 6 collapses equal local fields even when the displayed
+/// offsets differ. Shared parts must take their label from the first instant.
+#[test]
+fn repeated_hour() {
+    let mut js = Realm::new();
+    let instants = [
+        Value::Number(1_730_611_800_000.0),
+        Value::Number(1_730_615_400_000.0),
+    ];
+    let fields = [
+        ("timeZone", "America/New_York"),
+        ("hourCycle", "h23"),
+        ("hour", "numeric"),
+        ("minute", "numeric"),
+        ("timeZoneName", "longOffset"),
+    ];
+    for (length, expected) in [(4, "01:30"), (5, "01:30 GMT-04:00")] {
+        let options = js.options(&fields[..length]);
+        let fmt = js.build(Value::Undefined, options);
+        let range = js.call(DateTimeFormatMethod::FormatRange, fmt, &instants);
+        assert_eq!(js.string(range), expected);
+        let list = js.call(DateTimeFormatMethod::FormatRangeToParts, fmt, &instants);
+        let (joined, sources) = js.parts(list);
+        assert_eq!(joined, expected);
+        assert!(sources.iter().all(|s| s == "shared"));
+        if length == 5 {
+            let backwards = js.call(
+                DateTimeFormatMethod::FormatRange,
+                fmt,
+                &[instants[1], instants[0]],
+            );
+            assert_eq!(js.string(backwards), "01:30 GMT-05:00");
+        }
+    }
+}

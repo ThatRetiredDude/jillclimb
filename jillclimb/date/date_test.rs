@@ -164,3 +164,31 @@ fn offset_at_boundaries() {
         );
     }
 }
+
+/// Second-resolution offsets preserve millisecond precision. Even the
+/// largest representable offset cannot overflow the local day calculation.
+#[test]
+fn offset_seconds() {
+    for millis in [-1, 0, 17, 86_399_999] {
+        let time = Time::from_millis(millis).unwrap();
+        for offset in [i32::MIN, -86_400, -3601, -1, 0, 1, 1234, 86_399, i32::MAX] {
+            let shifted = millis + i64::from(offset) * 1000;
+            assert_eq!(
+                time.components_at_seconds(offset),
+                Time::from_millis(shifted).unwrap().components()
+            );
+        }
+    }
+    let before = Time::from_millis(-LIMIT).unwrap().components_at_seconds(-1);
+    assert_eq!(
+        (before.year, before.day, before.hour, before.second),
+        (-271_821, 19, 23, 59)
+    );
+    let after = Time::from_millis(LIMIT)
+        .unwrap()
+        .components_at_seconds(86_399);
+    assert_eq!(
+        (after.year, after.day, after.hour, after.second),
+        (275_760, 13, 23, 59)
+    );
+}

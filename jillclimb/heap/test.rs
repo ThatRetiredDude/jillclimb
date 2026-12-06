@@ -699,6 +699,71 @@ fn enumeration_storage_faults() {
     }
 }
 
+/// Named zones must belong to the current data revision. A malformed
+/// token, a duplicate encoding of UTC or a revision mismatch aborts restore.
+#[test]
+fn restored_named_zone() {
+    use date_style::{Mode, Options, Settings, TimeZone};
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 2, 2)).unwrap();
+        let locale = heap.intern_str(&host, &mut budget, "en").unwrap();
+        let time_zone = TimeZone::parse(&b"Asia/Katmandu".map(u16::from)).unwrap();
+        let options = Options::resolve(
+            Settings {
+                time_zone,
+                ..Settings::default()
+            },
+            Mode::Constructor,
+        )
+        .unwrap();
+        let kind = ObjectKind::DateTimeFormat {
+            locale,
+            options,
+            bound: None,
+        };
+        let object = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+        let mut data = saved.clone();
+        let (mut input, mut staging) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let heap = finish(Heap::read_snapshot(&host, &mut staging, &mut input)).unwrap();
+        input.finish().unwrap();
+        assert_eq!(heap.kind(object).unwrap(), kind);
+        assert_eq!(Packet::capture(&host, &staging, &heap).0.0, saved.0);
+        drop(heap);
+
+        let start = saved.0.iter().position(|a| *a == Atom::U8(24)).unwrap();
+        assert_eq!(saved.0[start + 3], Atom::U8(2));
+        let TimeZone::Named(utc) = TimeZone::UTC else {
+            panic!("UTC is named")
+        };
+        for (offset, value) in [
+            (3, Atom::U8(3)),
+            (4, Atom::U32(0)),
+            (5, Atom::U16(utc.token())),
+            (5, Atom::U16(u16::MAX)),
+        ] {
+            let mut data = saved.clone();
+            data.0[start + offset] = value;
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            let result = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
+            if offset == 4 {
+                assert!(matches!(result, Err(SnapshotError::Version)));
+            } else {
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
+            }
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
+    }
+}
+
 /// Formatter slots round-trip through typed options. Reject forged cache
 /// references, locale spellings and fields without retaining any storage.
 #[test]

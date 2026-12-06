@@ -3,8 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use date::Time;
-use date_pattern::{Buffer, Pattern};
+use date::{Components, Time};
+use date_pattern::{Buffer, Pattern, day_period};
 use date_style::{Fraction, Options};
 use heap::{Heap, HeapHost, copy};
 use intl_record::{Data, Parts, Size, Source};
@@ -45,7 +45,7 @@ impl Request {
             .map_err(|_| Fault::InvalidState)?;
         let sequence = if let Some(end) = end {
             let right = last.render(end, options).map_err(|_| Fault::InvalidState)?;
-            if left.units() == right.units() && same_fields(start, end, options) {
+            if same_fields(left.local(), right.local(), options) {
                 Sequence::Collapsed(left)
             } else {
                 Sequence::Range(left, right)
@@ -153,12 +153,14 @@ impl Sequence<'_> {
 
 // Compare all larger units through the displayed precision. Two-digit years,
 // narrow month names and repeated weekdays can produce identical text.
-// Text equality in the caller additionally checks localized day periods.
-fn same_fields(start: Time, end: Time, options: Options) -> bool {
-    let offset = options.settings().time_zone.offset_minutes();
-    let a = start.components_at(offset);
-    let b = end.components_at(offset);
+// ECMA-402 Table 6 omits timeZoneName, including in a repeated hour.
+fn same_fields(a: Components, b: Components, options: Options) -> bool {
     let f = options.fields();
+    if let Some(width) = f.day_period
+        && day_period(a, width) != day_period(b, width)
+    {
+        return false;
+    }
     let mut relevant = false;
     if let Some(fraction) = f.fraction {
         let truncate = |millis: u32| match fraction {

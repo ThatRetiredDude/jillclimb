@@ -192,19 +192,10 @@ impl Request {
             return Ok(Err(ErrorKind::Range));
         }
         if key == Key::TimeZone {
-            if let Some(zone) = TimeZone::parse_offset(units) {
-                self.settings.time_zone = zone;
-            } else if is_utc(units) {
-                self.settings.time_zone = TimeZone::UTC;
-            } else if units
-                .first()
-                .is_some_and(|u| matches!(u,0x41..=0x5a|0x61..=0x7a))
-            {
-                // TODO(anp) Resolve named zones against pinned IANA data.
-                return Err(Fault::Unsupported);
-            } else {
+            let Some(zone) = TimeZone::parse(units) else {
                 return Ok(Err(ErrorKind::Range));
-            }
+            };
+            self.settings.time_zone = zone;
             return Ok(Ok(()));
         }
         Ok(self.text(key, units).ok_or(ErrorKind::Range))
@@ -344,29 +335,4 @@ fn ascii_eq(units: &[u16], text: &str) -> bool {
         .iter()
         .zip(text.bytes())
         .all(|(&unit, b)| u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(&b)))
-}
-
-fn is_utc(units: &[u16]) -> bool {
-    [
-        "UTC",
-        "GMT",
-        "Etc/UTC",
-        "Etc/GMT",
-        "GMT0",
-        "GMT+0",
-        "GMT-0",
-        "Greenwich",
-        "UCT",
-        "Universal",
-        "Zulu",
-        "Etc/GMT0",
-        "Etc/GMT+0",
-        "Etc/GMT-0",
-        "Etc/Greenwich",
-        "Etc/UCT",
-        "Etc/Universal",
-        "Etc/Zulu",
-    ]
-    .into_iter()
-    .any(|name| ascii_eq(units, name))
 }

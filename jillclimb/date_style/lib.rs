@@ -6,6 +6,9 @@
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};
 
+use time_zone::Zone;
+use zone_rules::Rules;
+
 pub use numbering_system::System as NumberingSystem;
 
 // Use one spelling table for GetOption and resolvedOptions.
@@ -268,25 +271,44 @@ impl Fraction {
     }
 }
 
-/// The UTC named zone and explicit minute offsets have distinct identifiers,
-/// even for a zero offset.
+/// A primary IANA identifier or an explicit offset. A numeric zero
+/// retains its own identifier even though it has the same offset as UTC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TimeZone(Option<i16>);
+pub enum TimeZone {
+    Named(Primary),
+    Offset(Offset),
+}
 
 impl TimeZone {
-    pub const UTC: Self = Self(None);
+    pub const UTC: Self = Self::Named(Primary(Zone::UTC.token()));
+    pub const WIDTH: usize = Zone::WIDTH;
+    pub const VERSION: u32 = Zone::VERSION;
 
-    /// Construct an explicit minute offset. Zero keeps its numeric identity.
+    /// Links resolve to primary identifiers for Intl.DateTimeFormat.
+    pub fn parse(input: &[u16]) -> Option<Self> {
+        if let Some(offset) = Self::parse_offset(input) {
+            return Some(Self::Offset(offset));
+        }
+        let zone = Zone::parse(input)?.primary();
+        Some(Self::Named(Primary(zone.token())))
+    }
+
+    /// Require the exact revision and a canonical identifier on restore.
+    pub fn from_token(version: u32, token: u16) -> Option<Self> {
+        let zone = Zone::from_token(version, token)?;
+        (zone == zone.primary()).then_some(Self::Named(Primary(token)))
+    }
+
     pub const fn from_minutes(minutes: i16) -> Option<Self> {
         if minutes.unsigned_abs() < 1440 {
-            Some(Self(Some(minutes)))
+            Some(Self::Offset(Offset(minutes)))
         } else {
             None
         }
     }
 
     /// Parses `±HH`, `±HHmm` and `±HH:mm` (no seconds or fractional minutes).
-    pub fn parse_offset(input: &[u16]) -> Option<Self> {
+    pub fn parse_offset(input: &[u16]) -> Option<Offset> {
         let (&sign, input) = input.split_first()?;
         let sign = match u8::try_from(sign).ok()? {
             b'+' => 1,
@@ -307,21 +329,31 @@ impl TimeZone {
             .checked_mul(60)?
             .checked_add(minutes)?
             .checked_mul(sign)?;
-        Self::from_minutes(minutes)
+        Some(Offset(minutes))
     }
 
-    pub const fn offset_minutes(self) -> i16 {
-        match self.0 {
-            Some(minutes) => minutes,
-            None => 0,
+    /// Historical offsets can contain seconds. Query the pinned rules
+    /// for each instant using the same version as the name table.
+    pub fn offset_seconds(self, millis: i64) -> Option<i32> {
+        match self {
+            Self::Offset(offset) => i32::from(offset.0).checked_mul(60),
+            Self::Named(primary) => {
+                let zone = Zone::from_token(Self::VERSION, primary.0)?;
+                let ns = i128::from(millis).checked_mul(1_000_000)?;
+                Some(Rules::new(zone).offset_seconds(ns))
+            }
         }
     }
 }
 
 impl Display for TimeZone {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
-        let Some(minutes) = self.0 else {
-            return out.write_str("UTC");
+        let minutes = match *self {
+            Self::Named(primary) => {
+                let zone = Zone::from_token(Self::VERSION, primary.0).ok_or(fmt::Error)?;
+                return out.write_str(zone.name());
+            }
+            Self::Offset(offset) => offset.0,
         };
         let sign = if minutes < 0 { '-' } else { '+' };
         let minutes = minutes.unsigned_abs();
@@ -331,6 +363,26 @@ impl Display for TimeZone {
             minutes.div_euclid(60),
             minutes.rem_euclid(60)
         )
+    }
+}
+
+/// Only a verified primary can be stored in a formatter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Primary(u16);
+
+impl Primary {
+    pub const fn token(self) -> u16 {
+        self.0
+    }
+}
+
+/// A minute offset with magnitude less than one day.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Offset(i16);
+
+impl Offset {
+    pub const fn offset_minutes(self) -> i16 {
+        self.0
     }
 }
 

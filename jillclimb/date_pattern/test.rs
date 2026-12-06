@@ -70,7 +70,7 @@ fn styles_and_fixed_offset() {
         render(0, settings, Mode::Constructor),
         "Thursday, January 1, 1970 at 12:00:00 AM UTC"
     );
-    settings.time_zone = TimeZone::parse_offset(&b"-0430".map(u16::from)).unwrap();
+    settings.time_zone = TimeZone::parse(&b"-0430".map(u16::from)).unwrap();
     assert_eq!(
         render(0, settings, Mode::Constructor),
         "Wednesday, December 31, 1969 at 7:30:00 PM GMT-4:30"
@@ -153,4 +153,57 @@ fn all_component_subsets() {
             }
         }
     }
+}
+
+/// Historical offsets preserve sub-minute precision in both the local
+/// fields and the zone label, even on the opposite side of midnight.
+#[test]
+fn historical_seconds() {
+    for (name, width, expected) in [
+        (
+            "US/Eastern",
+            ZoneName::LongOffset,
+            "12/31/1799, 19:03:58 GMT-04:56:02",
+        ),
+        (
+            "Asia/Katmandu",
+            ZoneName::ShortOffset,
+            "1/1/1800, 05:41:16 GMT+5:41:16",
+        ),
+        (
+            "Europe/Paris",
+            ZoneName::ShortOffset,
+            "1/1/1800, 00:09:21 GMT+0:09:21",
+        ),
+    ] {
+        let settings = Settings {
+            hour_cycle: HourCycle::H23,
+            time_zone: TimeZone::parse(&name.encode_utf16().collect::<Vec<_>>()).unwrap(),
+            fields: Fields {
+                zone_name: Some(width),
+                ..Fields::default()
+            },
+            ..Settings::default()
+        };
+        assert_eq!(render(-5_364_662_400_000, settings, Mode::Both), expected);
+    }
+}
+
+/// A full-day transition applies exactly at the first instant after the
+/// skipped local date. Neither instant is clipped after applying its offset.
+#[test]
+fn skipped_date() {
+    let settings = Settings {
+        time_zone: TimeZone::parse(&b"Pacific/Apia".map(u16::from)).unwrap(),
+        calendar: Calendar::Iso,
+        ..Settings::default()
+    };
+    assert_eq!(
+        render(1_325_239_199_999, settings, Mode::Date),
+        "2011-12-29"
+    );
+    assert_eq!(
+        render(1_325_239_200_000, settings, Mode::Date),
+        "2011-12-31"
+    );
 }

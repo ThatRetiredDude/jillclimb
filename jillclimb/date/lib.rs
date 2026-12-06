@@ -83,12 +83,19 @@ impl Time {
     /// Convert a clipped instant to local fields without clipping again.
     /// Local time can lie outside the UTC bounds at either end of the range.
     pub fn components_at(self, offset_minutes: i16) -> Components {
-        // Even the full i16 range in minutes plus one day fits in i32.
-        let local = i32::from(offset_minutes)
-            .saturating_mul(60_000)
+        self.components_at_seconds(i32::from(offset_minutes).saturating_mul(60))
+    }
+
+    /// Resolve local fields for offsets including historical seconds.
+    /// Whole days are separated first so two sub-day values fit in i32.
+    pub fn components_at_seconds(self, offset: i32) -> Components {
+        let local = offset
+            .rem_euclid(86_400)
+            .saturating_mul(1000)
             .saturating_add(self.millis.cast_signed());
         let days = self
             .days
+            .saturating_add(offset.div_euclid(86_400))
             .saturating_add(local.div_euclid(DAY.cast_signed()));
         let millis = local.rem_euclid(DAY.cast_signed()).unsigned_abs();
         let fields = Date::from_epoch_days(days).fields();

@@ -4,12 +4,19 @@ interpreter_library(
     name = "date_style",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
-    deps = ["//jillclimb/numbering_system"],
+    deps = [
+        "//jillclimb/numbering_system",
+        "//jillclimb/time_zone",
+        "//jillclimb/zone_rules",
+    ],
 )
 
 host_test(
     name = "date_style_test",
     size = "small",
     src = "test.rs",
-    deps = [":date_style"],
+    deps = [
+        ":date_style",
+        "//jillclimb/time_zone",
+    ],
 )

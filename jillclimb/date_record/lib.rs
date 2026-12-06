@@ -54,10 +54,19 @@ where
 {
     let s = options.settings();
     let f = s.fields;
-    let utc = s.time_zone == TimeZone::UTC;
-    out.flag(utc)?;
-    if !utc {
-        out.u16(s.time_zone.offset_minutes().cast_unsigned())?;
+    // Preserve the existing numeric and UTC encodings. A regional
+    // identifier also binds to the revision of the pinned transition data.
+    match s.time_zone {
+        TimeZone::Offset(offset) => {
+            out.u8(0)?;
+            out.u16(offset.offset_minutes().cast_unsigned())?;
+        }
+        TimeZone::UTC => out.u8(1)?,
+        TimeZone::Named(primary) => {
+            out.u8(2)?;
+            out.u32(TimeZone::VERSION)?;
+            out.u16(primary.token())?;
+        }
     }
     out.u8(f.fraction.map_or(0, Fraction::digits))?;
     for name in [
@@ -96,10 +105,21 @@ where
     H: Host,
     R: Reader,
 {
-    let time_zone = if input.flag()? {
-        TimeZone::UTC
-    } else {
-        TimeZone::from_minutes(input.u16()?.cast_signed()).ok_or(SnapshotError::Invalid)?
+    let time_zone = match input.u8()? {
+        0 => TimeZone::from_minutes(input.u16()?.cast_signed()).ok_or(SnapshotError::Invalid)?,
+        1 => TimeZone::UTC,
+        2 => {
+            let version = input.u32()?;
+            if version != TimeZone::VERSION {
+                return Err(SnapshotError::Version);
+            }
+            let zone = TimeZone::from_token(version, input.u16()?).ok_or(SnapshotError::Invalid)?;
+            if zone == TimeZone::UTC {
+                return Err(SnapshotError::Invalid);
+            }
+            zone
+        }
+        _ => return Err(SnapshotError::Invalid),
     };
     let digits = input.u8()?;
     let fraction = if digits == 0 {

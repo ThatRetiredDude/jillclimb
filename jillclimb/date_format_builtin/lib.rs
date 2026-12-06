@@ -10,7 +10,7 @@ use coerce::to_number;
 use date::Time;
 use date_locale::{Locale, Mode};
 use date_parts::Request;
-use date_style::Options;
+use date_style::{Options, TimeZone};
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_record::{Data, Size, record};
 use intrinsic::{DateTimeFormatMethod, Intrinsic};
@@ -237,7 +237,7 @@ async fn resolved_options<H>(
 where
     H: HeapHost,
 {
-    let mut buffer = [0; 6];
+    let mut buffer = [0; TimeZone::WIDTH];
     let zone = spelling(&mut buffer, options.settings().time_zone)?;
     let mut size = Size::default();
     size.record(fields(locale, options, zone))?;

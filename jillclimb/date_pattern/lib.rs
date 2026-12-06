@@ -46,9 +46,15 @@ const MAX_UNITS: usize = 128;
 pub struct Pattern<'a> {
     units: &'a [u16],
     spans: &'a [Span],
+    local: Components,
 }
 
 impl<'a> Pattern<'a> {
+    /// Range comparison uses the same local fields as rendering.
+    pub const fn local(self) -> Components {
+        self.local
+    }
+
     pub const fn units(self) -> &'a [u16] {
         self.units
     }
@@ -97,16 +103,21 @@ impl Buffer {
         let settings = options.settings();
         self.system = settings.numbering_system;
         let fields = options.fields();
-        let parts = time.components_at(settings.time_zone.offset_minutes());
+        let offset = settings
+            .time_zone
+            .offset_seconds(time.as_millis())
+            .ok_or(fmt::Error)?;
+        let parts = time.components_at_seconds(offset);
         self.date(parts, fields, settings.calendar)?;
         self.time(parts, fields, settings)?;
         if let Some(width) = fields.zone_name {
             self.separator(" ")?;
-            self.zone(settings.time_zone, width)?;
+            self.zone(settings.time_zone, width, offset)?;
         }
         Ok(Pattern {
             units: self.units.get(..self.len).ok_or(fmt::Error)?,
             spans: self.spans.get(..self.count).ok_or(fmt::Error)?,
+            local: parts,
         })
     }
 
@@ -223,15 +234,7 @@ impl Buffer {
             }
         }
         if let Some(width) = f.day_period {
-            let period = match c.hour {
-                6..=11 => "in the morning",
-                12 if c.minute == 0 && c.second == 0 && c.millisecond == 0 => {
-                    if width == Name::Narrow { "n" } else { "noon" }
-                }
-                12..=17 => "in the afternoon",
-                18..=20 => "in the evening",
-                _ => "at night",
-            };
+            let period = day_period(c, width);
             self.separator(
                 if f.hour.is_none()
                     && f.minute.is_none()
@@ -252,7 +255,7 @@ impl Buffer {
         Ok(())
     }
 
-    fn zone(&mut self, zone: TimeZone, width: ZoneName) -> fmt::Result {
+    fn zone(&mut self, zone: TimeZone, width: ZoneName, offset: i32) -> fmt::Result {
         if zone == TimeZone::UTC {
             let label = match width {
                 ZoneName::Long => "Coordinated Universal Time",
@@ -262,24 +265,35 @@ impl Buffer {
                 | ZoneName::ShortGeneric
                 | ZoneName::LongGeneric => "GMT",
             };
-            self.push(Part::Zone, format_args!("{label}"))
-        } else if zone.offset_minutes() == 0 {
-            self.push(Part::Zone, format_args!("GMT"))
-        } else if matches!(
+            return self.push(Part::Zone, format_args!("{label}"));
+        }
+        // TODO(anp) Use localized specific and generic names when
+        // metazone data is available. The GMT fallback preserves seconds.
+        if offset == 0 {
+            return self.push(Part::Zone, format_args!("GMT"));
+        }
+        let short = matches!(
             width,
             ZoneName::Short | ZoneName::ShortOffset | ZoneName::ShortGeneric
-        ) {
-            let minutes = zone.offset_minutes();
-            let sign = if minutes < 0 { "-" } else { "+" };
-            let hours = minutes.unsigned_abs().div_euclid(60);
-            let minutes = minutes.unsigned_abs().rem_euclid(60);
-            if minutes == 0 {
-                self.push(Part::Zone, format_args!("GMT{sign}{hours}"))
-            } else {
-                self.push(Part::Zone, format_args!("GMT{sign}{hours}:{minutes:02}"))
-            }
+        );
+        let sign = if offset < 0 { "-" } else { "+" };
+        let total = offset.unsigned_abs();
+        let hours = total.div_euclid(3600);
+        let minutes = total.div_euclid(60).rem_euclid(60);
+        let seconds = total.rem_euclid(60);
+        let padding = if short { 1 } else { 2 };
+        if seconds != 0 {
+            self.push(
+                Part::Zone,
+                format_args!("GMT{sign}{hours:0padding$}:{minutes:02}:{seconds:02}"),
+            )
+        } else if short && minutes == 0 {
+            self.push(Part::Zone, format_args!("GMT{sign}{hours}"))
         } else {
-            self.push(Part::Zone, format_args!("GMT{zone}"))
+            self.push(
+                Part::Zone,
+                format_args!("GMT{sign}{hours:0padding$}:{minutes:02}"),
+            )
         }
     }
 
@@ -398,5 +412,22 @@ impl Part {
             Self::Period => "dayPeriod",
             Self::Zone => "timeZoneName",
         }
+    }
+}
+
+/// The same localized day period is used for rendering and range collapse.
+pub fn day_period(c: Components, width: Name) -> &'static str {
+    match c.hour {
+        6..=11 => "in the morning",
+        12 if c.minute == 0 && c.second == 0 && c.millisecond == 0 => {
+            if width == Name::Narrow {
+                "n"
+            } else {
+                "noon"
+            }
+        }
+        12..=17 => "in the afternoon",
+        18..=20 => "in the evening",
+        _ => "at night",
     }
 }

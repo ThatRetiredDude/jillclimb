@@ -79,8 +79,10 @@ fn offsets() {
         ("-23:59", -1439, "-23:59"),
         ("+23", 1380, "+23:00"),
     ] {
-        let zone = TimeZone::parse_offset(&units(input)).unwrap();
-        assert_eq!(zone.offset_minutes(), minutes);
+        let offset = TimeZone::parse_offset(&units(input)).unwrap();
+        assert_eq!(offset.offset_minutes(), minutes);
+        let zone = TimeZone::parse(&units(input)).unwrap();
+        assert_eq!(TimeZone::from_minutes(minutes), Some(zone));
         assert_eq!(zone.to_string(), canonical);
         assert_ne!(zone, TimeZone::UTC);
     }
@@ -114,4 +116,27 @@ fn option_values() {
     }
     assert_eq!(Fraction::from_number(1.8), Some(Fraction::One));
     assert_eq!(Fraction::from_number(3.0), Some(Fraction::Three));
+}
+
+/// Only canonical named tokens from this exact data version can be
+/// installed, and every supported name resolves to one of those tokens.
+#[test]
+fn canonical_tokens() {
+    use time_zone::Zone;
+
+    for token in 0..=u16::MAX {
+        let saved = TimeZone::from_token(TimeZone::VERSION, token);
+        let Some(zone) = Zone::from_token(Zone::VERSION, token) else {
+            assert!(saved.is_none());
+            continue;
+        };
+        let resolved = TimeZone::parse(&units(zone.name())).unwrap();
+        let primary = zone.primary();
+        assert_eq!(resolved.to_string(), primary.name());
+        assert_eq!(saved, (zone == primary).then_some(resolved));
+        assert_eq!(TimeZone::from_token(0, token), None);
+        for instant in [-8_640_000_000_000_000, 0, 8_640_000_000_000_000] {
+            assert!(resolved.offset_seconds(instant).unwrap().unsigned_abs() < 86_400);
+        }
+    }
 }
