@@ -3,9 +3,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use number_locale::Families;
+
 pub use number_locale::Locale;
 
-const TABLES: &Tables = &include!("tables.in");
+const TABLES: &Families<Patterns> = &include!("tables.in");
 
 /// Resolved options shared by list formatting and its parts.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -76,18 +78,7 @@ impl Format {
     }
 
     const fn pattern(self) -> &'static Pattern {
-        let [and, or, unit] = match self.locale {
-            Locale::German => &TABLES.de,
-            Locale::English | Locale::AmericanEnglish => &TABLES.en,
-            Locale::Spanish => &TABLES.es,
-            Locale::IndianEnglish => &TABLES.en_in,
-            Locale::Japanese => &TABLES.ja,
-            Locale::Korean => &TABLES.ko,
-            Locale::Portuguese => &TABLES.pt,
-            Locale::EuropeanPortuguese => &TABLES.pt_pt,
-            Locale::Chinese => &TABLES.zh,
-            Locale::TraditionalChinese | Locale::Taiwan => &TABLES.zh_hant,
-        };
+        let [and, or, unit] = TABLES.get(self.locale);
         let [long, short, narrow] = match self.kind {
             Type::Conjunction => and,
             Type::Disjunction => or,
@@ -193,19 +184,6 @@ impl Style {
 
 type Pattern = [&'static str; 4];
 type Patterns = [[Pattern; 3]; 3];
-
-struct Tables {
-    de: Patterns,
-    en: Patterns,
-    en_in: Patterns,
-    es: Patterns,
-    ja: Patterns,
-    ko: Patterns,
-    pt: Patterns,
-    pt_pt: Patterns,
-    zh: Patterns,
-    zh_hant: Patterns,
-}
 
 /// Spanish uses e before i or hi (except hia and hie), and u before
 /// o, ho, 8 or 11 as a word. Look only at the first three code units.

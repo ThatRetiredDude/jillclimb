@@ -105,3 +105,37 @@ impl Locale {
         None
     }
 }
+
+/// A generated table for each distinct CLDR pattern family. The compiler
+/// requires every generator to supply the same language and script keys.
+pub struct Families<T> {
+    pub de: T,
+    pub en: T,
+    pub en_in: T,
+    pub es: T,
+    pub ja: T,
+    pub ko: T,
+    pub pt: T,
+    pub pt_pt: T,
+    pub zh: T,
+    pub zh_hant: T,
+}
+
+impl<T> Families<T> {
+    /// US English and Taiwanese Chinese retain their resolved locale names
+    /// while inheriting the English and traditional Chinese patterns.
+    pub const fn get(&self, locale: Locale) -> &T {
+        match locale {
+            Locale::German => &self.de,
+            Locale::English | Locale::AmericanEnglish => &self.en,
+            Locale::IndianEnglish => &self.en_in,
+            Locale::Spanish => &self.es,
+            Locale::Japanese => &self.ja,
+            Locale::Korean => &self.ko,
+            Locale::Portuguese => &self.pt,
+            Locale::EuropeanPortuguese => &self.pt_pt,
+            Locale::Chinese => &self.zh,
+            Locale::TraditionalChinese | Locale::Taiwan => &self.zh_hant,
+        }
+    }
+}

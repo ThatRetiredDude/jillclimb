@@ -5,7 +5,7 @@
 use core::iter::Copied;
 use core::slice::Iter;
 
-use number_locale::Locale;
+use number_locale::{Families, Locale};
 use plural_rules::Category;
 
 const TABLES: &Tables = &include!("tables.in");
@@ -38,18 +38,7 @@ pub struct Table {
 
 impl Table {
     pub const fn get(locale: Locale) -> &'static Self {
-        match locale {
-            Locale::German => &TABLES.de,
-            Locale::English | Locale::AmericanEnglish => &TABLES.en,
-            Locale::Spanish => &TABLES.es,
-            Locale::IndianEnglish => &TABLES.en_in,
-            Locale::Japanese => &TABLES.ja,
-            Locale::Korean => &TABLES.ko,
-            Locale::Portuguese => &TABLES.pt,
-            Locale::EuropeanPortuguese => &TABLES.pt_pt,
-            Locale::Chinese => &TABLES.zh,
-            Locale::TraditionalChinese | Locale::Taiwan => &TABLES.zh_hant,
-        }
+        TABLES.families.get(locale)
     }
 
     pub fn currency(&self, code: &str) -> Option<&'static Currency> {
@@ -144,7 +133,7 @@ pub struct Currency {
 
 impl Currency {
     pub fn get(code: &str) -> Option<&'static Self> {
-        TABLES.en.currency(code)
+        Table::get(Locale::English).currency(code)
     }
 
     pub fn name(&self, category: Category) -> &'static str {
@@ -204,16 +193,7 @@ pub struct Label {
 struct Tables {
     active: &'static [&'static str],
     width: usize,
-    de: Table,
-    en: Table,
-    en_in: Table,
-    es: Table,
-    ja: Table,
-    ko: Table,
-    pt: Table,
-    pt_pt: Table,
-    zh: Table,
-    zh_hant: Table,
+    families: Families<Table>,
 }
 
 // TODO(anp) Use Forms when the label generator emits additional categories.

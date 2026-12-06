@@ -85,7 +85,7 @@ fn main() {
     }
     println!("&[");
     for name in UNITS {
-        println!("Unit {{ name: {name:?},");
+        println!("Unit {{ name: {name:?}, families: Families {{");
         for &(parents, _) in SOURCES {
             let language = parents[0].to_ascii_lowercase();
             let mut field = Field::default();
@@ -114,7 +114,7 @@ fn main() {
             }
             println!("}},");
         }
-        println!("}},");
+        println!("}} }},");
     }
     println!("]");
 }

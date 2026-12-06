@@ -100,6 +100,7 @@ fn main() {
     let files = locale_source::load(args);
     println!("Tables {{");
     let digits = currency_data(&files["en"], &supplemental);
+    println!("families: Families {{");
     let mut width = 0;
     for &(parents, plural) in SOURCES {
         let field = parents[0].to_ascii_lowercase();
@@ -121,7 +122,7 @@ fn main() {
         width = width.max(measures.emit());
         println!("}},");
     }
-    println!("width: {width} }}");
+    println!("}}, width: {width} }}");
 }
 
 fn currency_data<'a>(english: &'a str, supplemental: &'a str) -> BTreeMap<&'a str, u8> {
