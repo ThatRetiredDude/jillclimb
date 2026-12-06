@@ -102,6 +102,51 @@ fn helper_identity() {
     assert_eq!(output.stdout, b"ok\nok\nunsupported\nok\n");
 }
 
+/// Raw scripts see the real global object. A denied service is terminal
+/// even inside a guest catch block.
+#[test]
+fn host_bindings() {
+    let raw = |source| request_parts("script", &[source, "a.js", "default"]);
+    assert_eq!(
+        raw("if ($262.global !== globalThis || typeof print !== 'function') throw 1;"),
+        "ok\n"
+    );
+    assert_eq!(
+        raw("try { $262.agent.start(''); } catch (e) {}"),
+        "unsupported\n"
+    );
+}
+
+/// Completion must be observed once, during the current subject or a
+/// drained reaction. Neither another realm nor a prelude may supply it.
+#[test]
+fn async_signal() {
+    let done = "print('Test262:AsyncTestComplete');";
+    let fail = "print('Test262:AsyncTestFailure:Error: failed');";
+    let mode = "async-script";
+    let mut requests = Vec::new();
+    for source in [
+        &format!("Promise.resolve(1).then(function(){{{done}}});"),
+        "1;",
+        &format!("{done}{fail}"),
+        &format!("{fail}{done}"),
+        &format!("{done}{done}"),
+        "print('Test262:AsyncTestComplete!');",
+    ] {
+        requests.extend(frame(mode, &[source, "a.js", "default"]));
+    }
+    requests.extend(frame(
+        mode,
+        &["1;", "a.js", "default", "harness/bad.js", done],
+    ));
+    let output = send(&requests);
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        b"ok\nfailure\nfailure\nfailure\nfailure\nfailure\nfailure\n"
+    );
+}
+
 /// Ordinary script success, an unverified pass signal and inconsistent
 /// completion state must never become an A+ success.
 #[test]

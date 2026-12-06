@@ -1,0 +1,150 @@
+//! Deterministic, per-request capabilities for the conformance host.
+#![forbid(unsafe_code)]
+
+use std::cell::Cell;
+use std::collections::TryReserveError;
+
+use jillclimb::{
+    ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding, HostCall, HostResult,
+    Realm, Value,
+};
+
+const PRINT: ExtensionId = ExtensionId::new(0);
+const UNAVAILABLE: ExtensionId = ExtensionId::new(1);
+
+/// A call to `print` is observable only by this request. No output is
+/// written to the result channel and no state survives into another realm.
+#[derive(Default)]
+pub struct Services {
+    signal: Cell<Signal>,
+    fault: Cell<Option<Fault<TryReserveError>>>,
+    random: Cell<u64>,
+}
+
+impl Services {
+    /// Install the Test262 globals before evaluating any harness scripts.
+    /// Unavailable methods terminate outside guest exception handling.
+    pub async fn install(realm: &Realm<'_, Self>) -> Result<(), ExecutionError<TryReserveError>> {
+        realm
+            .install(
+                None,
+                "print",
+                HostBinding::Function {
+                    arity: 1,
+                    service: PRINT,
+                },
+            )
+            .await?;
+        let object = realm.install(None, "$262", HostBinding::Object).await?;
+        realm
+            .install(Some(object), "global", HostBinding::Global)
+            .await?;
+        let agent = realm
+            .install(Some(object), "agent", HostBinding::Object)
+            .await?;
+        // TODO(anp) Grant the individual services once their host APIs
+        // exist and expose the realm's actual AbstractModuleSource intrinsic.
+        for (parent, name, arity) in [
+            (object, "createRealm", 0),
+            (object, "detachArrayBuffer", 1),
+            (object, "evalScript", 1),
+            (object, "gc", 0),
+            (agent, "start", 1),
+            (agent, "broadcast", 2),
+            (agent, "getReport", 0),
+            (agent, "sleep", 1),
+            (agent, "monotonicNow", 0),
+        ] {
+            let binding = HostBinding::Function {
+                arity,
+                service: UNAVAILABLE,
+            };
+            realm.install(Some(parent), name, binding).await?;
+        }
+        Ok(())
+    }
+
+    pub fn signal(&self) -> Signal {
+        self.signal.get()
+    }
+
+    pub fn take_fault(&self) -> Option<Fault<TryReserveError>> {
+        self.fault.take()
+    }
+
+    fn observe(&self, units: &[u16]) {
+        let failure = "Test262:AsyncTestFailure:";
+        if units
+            .iter()
+            .copied()
+            .eq("Test262:AsyncTestComplete".encode_utf16())
+        {
+            self.signal.set(match self.signal.get() {
+                Signal::Pending => Signal::Complete,
+                Signal::Complete | Signal::Failed => Signal::Failed,
+            });
+        } else if units
+            .iter()
+            .copied()
+            .take(failure.len())
+            .eq(failure.encode_utf16())
+        {
+            self.signal.set(Signal::Failed);
+        }
+    }
+}
+
+impl Host for Services {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
+        Ok(Some(0))
+    }
+
+    /// `SplitMix64` with the same initial seed in each realm.
+    async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
+        let mut bits = self.random.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.random.set(bits);
+        bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Ok(Some(bits ^ (bits >> 31)))
+    }
+}
+
+impl ExtensionHost for Services {
+    async fn extension(
+        &self,
+        service: ExtensionId,
+        call: HostCall<'_, Self>,
+    ) -> Result<Option<HostResult>, Self::Error> {
+        if service != PRINT {
+            return Ok(None);
+        }
+        // TODO(anp) Request guest ToString for non-string arguments.
+        let Some(Value::String(id)) = call.arguments().first() else {
+            return Ok(None);
+        };
+        match call.string(*id) {
+            Ok(units) => self.observe(units),
+            Err(error) => {
+                self.fault.set(Some(error));
+                return Ok(None);
+            }
+        }
+        Ok(Some(HostResult::Return(Value::Undefined)))
+    }
+}
+
+host::implement_storage!(Services);
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub enum Signal {
+    #[default]
+    Pending,
+    Complete,
+    Failed,
+}

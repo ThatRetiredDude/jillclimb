@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "services",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//conformance/embedder:__pkg__"],
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

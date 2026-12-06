@@ -10,6 +10,7 @@ use jillclimb::{
     CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, Policy, Pristine,
     Program, Realm, Resource, Value, compile, parse,
 };
+use services::{Services, Signal};
 
 /// Keep only verified code. Every helper still executes in the new realm.
 /// Helper options and compilation policy are fixed throughout a suite.
@@ -29,7 +30,7 @@ impl Helpers {
         }
     }
 
-    fn execute(&mut self, realm: &Realm<'_, Local>, source: &str, policy: &Policy) -> Reply {
+    fn execute(&mut self, realm: &Realm<'_, Services>, source: &str, policy: &Policy) -> Reply {
         for program in &self.programs {
             if program.source_bytes() == Some(source.as_bytes()) {
                 return Reply::execution(realm, run(realm.execute(program)));
@@ -64,6 +65,7 @@ enum Reply {
     Throw(ErrorKind),
     Unsupported,
     Terminal(Fault<TryReserveError>),
+    NoCompletion,
     Failure,
 }
 
@@ -76,7 +78,7 @@ impl Reply {
     }
 
     fn execution(
-        realm: &Realm<'_, Local>,
+        realm: &Realm<'_, Services>,
         result: Result<Value, ExecutionError<TryReserveError>>,
     ) -> Self {
         match result {
@@ -98,6 +100,14 @@ impl Reply {
             _ => Self::Terminal(error),
         }
     }
+
+    /// Failures outside the subject never provide an expected guest error.
+    fn setup(self) -> Self {
+        match self {
+            Self::Terminal(_) => self,
+            _ => Self::Unsupported,
+        }
+    }
 }
 
 impl fmt::Display for Reply {
@@ -110,7 +120,7 @@ impl fmt::Display for Reply {
             Self::SyntaxError => f.write_str("parse SyntaxError"),
             Self::Throw(kind) => write!(f, "throw {kind}"),
             Self::Unsupported => f.write_str("unsupported"),
-            Self::Terminal(_) | Self::Failure => f.write_str("failure"),
+            Self::Terminal(_) | Self::NoCompletion | Self::Failure => f.write_str("failure"),
         }
     }
 }
@@ -185,7 +195,7 @@ fn main() -> io::Result<()> {
 /// Each request is a little-endian u32 byte count followed by an opaque payload.
 fn run_cases() -> io::Result<()> {
     let policy = Policy::default();
-    let template = run(Pristine::new(&Local, &policy)).map_err(io::Error::other)?;
+    let template = run(Pristine::new(&Services::default(), &policy)).map_err(io::Error::other)?;
     let mut helpers = Helpers::new(&policy);
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
@@ -203,10 +213,16 @@ fn run_cases() -> io::Result<()> {
         payload.resize(size, 0);
         input.read_exact(&mut payload)?;
         ordinal += 1;
-        let realm = Realm::from_template(&Local, &policy, &template);
-        let reply = request(&payload, &realm, &policy, &mut helpers)?;
-        if let Reply::Terminal(error) = &reply {
-            eprintln!("request {ordinal}: {error}");
+        let services = Services::default();
+        let realm = Realm::from_template(&services, &policy, &template);
+        let mut reply = request(&payload, &realm, &policy, &mut helpers, &services)?;
+        if let Some(error) = services.take_fault() {
+            reply = Reply::Terminal(error);
+        }
+        match &reply {
+            Reply::Terminal(error) => eprintln!("request {ordinal}: {error}"),
+            Reply::NoCompletion => eprintln!("request {ordinal}: missing async completion"),
+            _ => {}
         }
         writeln!(output, "{reply}")?;
         output.flush()?;
@@ -218,9 +234,10 @@ fn run_cases() -> io::Result<()> {
 /// concatenated parts. Source bytes can contain LF or invalid UTF-8.
 fn request(
     payload: &[u8],
-    realm: &Realm<'_, Local>,
+    realm: &Realm<'_, Services>,
     policy: &Policy,
     helpers: &mut Helpers,
+    services: &Services,
 ) -> io::Result<Reply> {
     let mut lines = payload.splitn(2, |byte| *byte == b'\n');
     let header = lines.next().ok_or_else(invalid)?;
@@ -254,19 +271,20 @@ fn request(
                 return Err(invalid());
             }
             let source = str::from_utf8(code).map_err(|_| invalid())?;
-            test262(realm, policy, source, mode, parts, helpers)
+            test262(realm, policy, source, mode, parts, helpers, services)
         }
         _ => Err(invalid()),
     }
 }
 
 fn test262(
-    realm: &Realm<'_, Local>,
+    realm: &Realm<'_, Services>,
     policy: &Policy,
     source: &str,
     mode: &str,
     mut parts: Parts<'_>,
     helpers: &mut Helpers,
+    services: &Services,
 ) -> io::Result<Reply> {
     let can_block = parts.next()?.ok_or_else(invalid)?;
     if !matches!(can_block, b"default" | b"true" | b"false") {
@@ -294,22 +312,43 @@ fn test262(
         Ok(program) => program,
         Err(error) => return Ok(Reply::compilation(error)),
     };
-    // TODO(anp) Link fixtures, install Test262 host capabilities and wait
-    // for the async completion signal when those services are supported.
-    if mode != "script" || can_block == b"true" {
+    // TODO(anp) Link fixtures and enable blocking agents when supported.
+    if goal == Goal::Module || can_block == b"true" {
         return Ok(Reply::Unsupported);
+    }
+    if let Err(error) = run(Services::install(realm)) {
+        return Ok(Reply::execution(realm, Err(error)).setup());
     }
     while let Some((path, bytes)) = files.file()? {
         if path.starts_with("harness/") {
             let helper = str::from_utf8(bytes).map_err(|_| invalid())?;
             match helpers.execute(realm, helper, policy) {
                 Reply::Ok => {}
-                terminal @ Reply::Terminal(_) => return Ok(terminal),
-                _ => return Ok(Reply::Unsupported),
+                other => return Ok(other.setup()),
+            }
+            if let Err(error) = drain_jobs(realm) {
+                return Ok(Reply::execution(realm, Err(error)).setup());
             }
         }
     }
-    Ok(Reply::execution(realm, run(realm.execute(&program))))
+    let asynchronous = mode == "async-script";
+    if asynchronous && services.signal() != Signal::Pending {
+        return Ok(Reply::Failure);
+    }
+    if let Err(error) = run(realm.execute(&program)) {
+        return Ok(Reply::execution(realm, Err(error)));
+    }
+    if let Err(error) = drain_jobs(realm) {
+        return Ok(Reply::execution(realm, Err(error)).setup());
+    }
+    if asynchronous {
+        return Ok(match services.signal() {
+            Signal::Pending => Reply::NoCompletion,
+            Signal::Complete => Reply::Ok,
+            Signal::Failed => Reply::Failure,
+        });
+    }
+    Ok(Reply::Ok)
 }
 
 fn syntax(source: &str, goal: Goal, policy: &Policy) -> Reply {
@@ -330,7 +369,7 @@ fn syntax(source: &str, goal: Goal, policy: &Policy) -> Reply {
     }
 }
 
-fn script(realm: &Realm<'_, Local>, policy: &Policy, source: &str) -> Reply {
+fn script(realm: &Realm<'_, Services>, policy: &Policy, source: &str) -> Reply {
     let program = match run(compile(&Local, source, CompileOptions::default(), policy)) {
         Ok(program) => program,
         Err(error) => return Reply::compilation(error),
@@ -338,7 +377,7 @@ fn script(realm: &Realm<'_, Local>, policy: &Policy, source: &str) -> Reply {
     Reply::execution(realm, run(realm.execute(&program)))
 }
 
-fn promises(realm: &Realm<'_, Local>, policy: &Policy, source: &str) -> Reply {
+fn promises(realm: &Realm<'_, Services>, policy: &Policy, source: &str) -> Reply {
     match script(realm, policy, source) {
         Reply::Ok => {}
         other => return other,
@@ -364,7 +403,7 @@ fn promises(realm: &Realm<'_, Local>, policy: &Policy, source: &str) -> Reply {
 /// FIFO to quiescence before each timer and after the final hooks.
 /// Every iteration consumes the original realm's finite execution fuel.
 fn drive_timers(
-    realm: &Realm<'_, Local>,
+    realm: &Realm<'_, Services>,
     step: &Program<Vec<u8>>,
     finish: &Program<Vec<u8>>,
 ) -> Result<bool, ExecutionError<TryReserveError>> {
@@ -391,7 +430,7 @@ fn drive_timers(
     }
 }
 
-fn drain_jobs(realm: &Realm<'_, Local>) -> Result<(), ExecutionError<TryReserveError>> {
+fn drain_jobs(realm: &Realm<'_, Services>) -> Result<(), ExecutionError<TryReserveError>> {
     while run(realm.run_next_job())? {}
     Ok(())
 }

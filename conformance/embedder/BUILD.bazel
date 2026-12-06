@@ -6,6 +6,7 @@ host_binary(
     src = "main.rs",
     visibility = ["//conformance:__pkg__"],
     deps = [
+        "//conformance/embedder/services",
         "//conformance/host",
         "//jillclimb",
         "//jillclimb/fingerprint",
