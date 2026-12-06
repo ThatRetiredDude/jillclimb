@@ -113,6 +113,9 @@ macro_rules! builtins {
                     Role::Method if matches!(self, Self::BigInt(BigIntMethod::ToString)) => {
                         Some(Intrinsic::BigIntToString)
                     }
+                    Role::Method if matches!(self, Self::Promise(PromiseMethod::Resolve)) => {
+                        Some(Intrinsic::PromiseResolve)
+                    }
                     Role::Method | Role::Getter | Role::Setter => None,
                 }
             }
@@ -316,6 +319,9 @@ intrinsics! {
     124 PlainYearMonthPrototype => ObjectPrototype;
     125 PlainMonthDay => FunctionPrototype;
     126 PlainMonthDayPrototype => ObjectPrototype;
+    127 AsyncIteratorPrototype => ObjectPrototype;
+    128 AsyncFromSyncIteratorPrototype => AsyncIteratorPrototype;
+    129 PromiseResolve => FunctionPrototype;
 }
 
 symbols! {
@@ -1388,6 +1394,17 @@ builtins! {
             3509 ToJson(0, "toJSON");
             3510 ValueOf(0, "valueOf");
             3511 ToPlainDate(1, "toPlainDate");
+        }
+    }
+    AsyncIterator(AsyncIteratorMethod) {
+        AsyncIteratorPrototype {
+            3700 AsyncDispose(0, [AsyncDispose]);
+            3701 AsyncIterator(0, [AsyncIterator]);
+        }
+        AsyncFromSyncIteratorPrototype {
+            3702 Next(0, "next");
+            3703 Return(0, "return");
+            3704 Throw(0, "throw");
         }
     }
 }

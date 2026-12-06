@@ -509,3 +509,38 @@ fn temporal_namespace() {
         );
     }
 }
+
+/// Async-from-sync wrappers inherit the async iterator methods. The
+/// original promise resolver survives arbitrary changes to public properties.
+#[test]
+fn async_iteration() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let wrapper = heap
+        .intrinsic(Intrinsic::AsyncFromSyncIteratorPrototype)
+        .unwrap();
+    let prototype = heap.intrinsic(Intrinsic::AsyncIteratorPrototype).unwrap();
+    assert_eq!(heap.prototype(wrapper).unwrap(), Some(prototype));
+    for name in ["next", "return", "throw"] {
+        let method = object(own(
+            &heap,
+            &mut budget,
+            Intrinsic::AsyncFromSyncIteratorPrototype,
+            Key::String(name),
+        ));
+        let ObjectKind::Builtin(builtin) = heap.kind(method).unwrap() else {
+            panic!("expected native method")
+        };
+        assert_eq!(builtin.definition().length, 0);
+        assert!(!builtin.is_constructor());
+    }
+    let promise = heap.intrinsic(Intrinsic::Promise).unwrap();
+    let key = key(&heap, &mut budget, Key::String("resolve"));
+    let resolve = object(
+        heap.own(&Local, &mut budget, promise, key)
+            .unwrap()
+            .unwrap(),
+    );
+    assert!(heap.delete(&Local, &mut budget, promise, key).unwrap());
+    assert_eq!(heap.intrinsic(Intrinsic::PromiseResolve).unwrap(), resolve);
+}

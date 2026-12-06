@@ -229,6 +229,7 @@ fn restored_originals() {
         Intrinsic::Eval,
         Intrinsic::ThrowTypeError,
         Intrinsic::BigIntToString,
+        Intrinsic::PromiseResolve,
     ] {
         let id = heap.intrinsic(name).unwrap();
         let original = heap.kind(id).unwrap();
