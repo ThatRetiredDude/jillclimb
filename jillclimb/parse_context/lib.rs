@@ -126,9 +126,9 @@ where
                     None
                 }
                 // A computed field name is evaluated outside the initializer.
-                (Kind::Field, _) if node.first_child == Some(child) => None,
+                (Kind::Field | Kind::AutoAccessor, _) if node.first_child == Some(child) => None,
                 (Kind::Script | Kind::Module, _) => Some(FunctionKind::None),
-                (Kind::Field, _) => Some(FunctionKind::Field),
+                (Kind::Field | Kind::AutoAccessor, _) => Some(FunctionKind::Field),
                 (Kind::StaticBlock, _) => Some(FunctionKind::StaticBlock),
                 (Kind::FunctionDeclaration | Kind::FunctionExpression, _) => {
                     Some(FunctionKind::Normal)
@@ -189,7 +189,10 @@ where
     }
 
     fn allows_super(&self, node: &Node, usage: Usage) -> Result<bool, Error> {
-        if matches!(node.kind, Kind::Field | Kind::StaticBlock) {
+        if matches!(
+            node.kind,
+            Kind::Field | Kind::AutoAccessor | Kind::StaticBlock
+        ) {
             return Ok(usage == Usage::SuperProperty);
         }
         if !node.kind.is_function() {

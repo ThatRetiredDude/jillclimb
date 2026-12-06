@@ -368,6 +368,11 @@ where
         pass.charge(1)?;
         let outer = pass.node(id)?;
         let member = member(pass, outer)?;
+        // TODO(anp) Synthesize the private slot and its paired accessors
+        // before enabling auto-accessor execution.
+        if member.kind == Kind::AutoAccessor {
+            return Err(Fault::Unsupported);
+        }
         if member.kind == Kind::Constructor {
             let key = pass.take(member.first_child.ok_or(Fault::InvalidState)?)?;
             explicit = Some(key.next.ok_or(Fault::InvalidState)?);

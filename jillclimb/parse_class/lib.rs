@@ -70,9 +70,9 @@ impl State {
                 self.open_body(reader)
             }
             Phase::Element => self.element(reader),
-            Phase::Key(element, method) => self.after_key(reader, element, method),
+            Phase::Key(element, prefix) => self.after_key(reader, element, prefix),
             Phase::Finish(element, kind) => {
-                if kind == Kind::Field {
+                if matches!(kind, Kind::Field | Kind::AutoAccessor) {
                     reader.semicolon()?;
                 }
                 reader.emit(kind, element.start, Span::default())?;
@@ -133,8 +133,18 @@ impl State {
                 element.start = reader.mark()?;
             }
         }
-        let method = method_prefix(reader)?;
-        self.phase = Phase::Key(element, method);
+        let prefix = if reader.peek()?.raw == "accessor" {
+            let next = reader.lookahead()?;
+            if !next.newline && starts_name(next) {
+                reader.bump()?;
+                Prefix::AutoAccessor
+            } else {
+                Prefix::Method(Method::Ordinary)
+            }
+        } else {
+            Prefix::Method(method_prefix(reader)?)
+        };
+        self.phase = Phase::Key(element, prefix);
         if reader.peek()?.kind == lexer::Kind::PrivateIdentifier {
             let token = reader.bump()?;
             reader.leaf(Kind::PrivateIdentifier, token)?;
@@ -148,7 +158,7 @@ impl State {
         &mut self,
         reader: &mut Reader<'_, '_>,
         element: Element,
-        method: Method,
+        prefix: Prefix,
     ) -> Result<Action, Error> {
         let key = reader.node(reader.last()?)?;
         let at = usize::try_from(key.span.start).map_err(|_| Error::Overflow)?;
@@ -160,6 +170,9 @@ impl State {
         }
         let constructor = static_name(reader.source(), key, "constructor")?;
         if reader.peek()?.raw == "(" {
+            let Prefix::Method(method) = prefix else {
+                return Err(Error::Syntax(at));
+            };
             let kind = if constructor && !is_static {
                 if self.constructor || method != Method::Ordinary {
                     return Err(Error::Syntax(at));
@@ -172,10 +185,15 @@ impl State {
             self.phase = Phase::Finish(element, kind);
             return Ok(Action::Call(Rule::Method(method.function())));
         }
-        if constructor || method != Method::Ordinary {
+        if constructor {
             return Err(Error::Syntax(at));
         }
-        self.phase = Phase::Finish(element, Kind::Field);
+        let kind = match prefix {
+            Prefix::AutoAccessor => Kind::AutoAccessor,
+            Prefix::Method(Method::Ordinary) => Kind::Field,
+            Prefix::Method(_) => return Err(Error::Syntax(at)),
+        };
+        self.phase = Phase::Finish(element, kind);
         if reader.eat("=")? {
             let context = Context {
                 function: FunctionKind::Field,
@@ -199,7 +217,7 @@ enum Phase {
     Tail,
     Heritage(Mark),
     Element,
-    Key(Element, Method),
+    Key(Element, Prefix),
     Finish(Element, Kind),
     Static(Mark),
     End,
@@ -210,4 +228,10 @@ enum Phase {
 struct Element {
     start: Mark,
     static_prefix: Option<Mark>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Prefix {
+    Method(Method),
+    AutoAccessor,
 }

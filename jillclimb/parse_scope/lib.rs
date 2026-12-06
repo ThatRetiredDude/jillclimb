@@ -205,7 +205,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         if first
             && matches!(
                 node.kind,
-                Kind::Method | Kind::Getter | Kind::Setter | Kind::Field
+                Kind::Method | Kind::Getter | Kind::Setter | Kind::Field | Kind::AutoAccessor
             )
         {
             let mut scope = node.parent.ok_or_else(invalid)?;

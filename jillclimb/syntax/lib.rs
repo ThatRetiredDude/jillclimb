@@ -192,6 +192,7 @@ pub enum Kind {
     DeferredImport,
     SourceImportCall,
     DeferredImportCall,
+    AutoAccessor,
 }
 
 impl Kind {

@@ -1503,6 +1503,76 @@ fn class_elements() {
     assert!(!nodes.last().unwrap().strict);
 }
 
+/// A class auto-accessor modifier must be unescaped and share a line
+/// with the property name. Other uses of the identifier remain ordinary.
+#[test]
+fn class_auto_accessors() {
+    for module in [false, true] {
+        for head in ["class C", "let C = class"] {
+            for prefix in ["", "static "] {
+                for (element, accepted) in [
+                    ("accessor x;", true),
+                    ("accessor #x = 3;", true),
+                    ("accessor [k] = super.x;", true),
+                    ("accessor accessor;", true),
+                    ("accessor get;", true),
+                    ("accessor() {}", true),
+                    ("accessor = 5;", true),
+                    (r"accessor \u0078;", true),
+                    (r"acc\u0065ssor;", true),
+                    (r"acc\u0065ssor x;", false),
+                    ("accessor x() {}", false),
+                    ("accessor get x() {}", false),
+                    ("accessor constructor;", false),
+                    ("accessor #constructor;", false),
+                    ("accessor #x; #x;", false),
+                    ("accessor #x; get #x() {}", false),
+                    ("accessor x = arguments;", false),
+                    ("accessor x = super();", false),
+                ] {
+                    let source = format!("{head} {{ {prefix}{element} }}");
+                    scope_cases(module, &[(accepted, &source)]);
+                }
+            }
+        }
+        scope_cases(
+            module,
+            &[
+                (false, "class C { static accessor prototype; }"),
+                (true, "class C { accessor #p; f() { return this.#p; } }"),
+                (
+                    true,
+                    "function f() { return class { accessor [arguments[0]] = 1; } }",
+                ),
+            ],
+        );
+    }
+    let host = Storage::default();
+    for (separator, auto, ordinary) in [
+        (" ", 1, 0),
+        ("/*prefix*/", 1, 0),
+        ("\r\n", 0, 2),
+        ("\u{2028}", 0, 2),
+        ("/*\n*/", 0, 2),
+    ] {
+        let source = format!("class C {{ static accessor{separator}name }}");
+        let mut budget = Budget::new(&Policy::default());
+        let tree = run(parse(&host, &mut budget, &source, false, false)).unwrap();
+        let nodes = tree.nodes().unwrap();
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| n.kind == Kind::AutoAccessor)
+                .count(),
+            auto
+        );
+        assert_eq!(
+            nodes.iter().filter(|n| n.kind == Kind::Field).count(),
+            ordinary
+        );
+    }
+}
+
 /// Private names allow forward and outer references, and only a matched
 /// getter/setter pair may declare the same name twice.
 #[test]

@@ -43,6 +43,29 @@ fn phase_imports_require_backend_support() {
     }
 }
 
+/// Valid auto-accessors must never silently become ordinary fields.
+#[test]
+fn auto_accessors_require_backend_support() {
+    for source in [
+        "class C { accessor x; }",
+        "class C { static accessor #x = 3; }",
+        "(class { accessor [name]; })",
+    ] {
+        assert!(
+            matches!(
+                run(compile(
+                    &Local,
+                    source,
+                    CompileOptions::default(),
+                    &Policy::default()
+                )),
+                Err(CompileError::Fault(Fault::Unsupported))
+            ),
+            "{source}"
+        );
+    }
+}
+
 /// Pattern declarations exclude computed keys and bind nested names
 /// in order. Defaults and property reads stay in the executable body.
 #[test]
