@@ -54,22 +54,10 @@ impl intl_render::Pattern for Pattern<'_> {
         match self {
             Self::Single(amount) => amount.parts(|kind, text| emit(kind, text, None)),
             Self::Approximate(amount) => {
-                emit(
-                    "approximatelySign",
-                    Part::Text(amount.approximately_sign()),
-                    Some(Source::Shared),
-                )?;
-                amount.parts(|kind, text| emit(kind, text, Some(Source::Shared)))
+                amount.approximate_parts(|kind, text| emit(kind, text, Some(Source::Shared)))
             }
             Self::Range(start, end) => {
-                // CollapseNumberRange permits keeping both complete patterns.
-                start.parts(|kind, text| emit(kind, text, Some(Source::Start)))?;
-                emit(
-                    "literal",
-                    Part::Text(start.range_separator()),
-                    Some(Source::Shared),
-                )?;
-                end.parts(|kind, text| emit(kind, text, Some(Source::End)))
+                start.range_parts(end, |kind, text, source| emit(kind, text, Some(source)))
             }
         }
     }

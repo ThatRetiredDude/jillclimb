@@ -4,7 +4,7 @@
 
 use std::convert::Infallible;
 
-use number_localize::{Localized, Part, integer_capacity};
+use number_localize::{Localized, Part, Source, integer_capacity};
 use number_round::WIDTH;
 use number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Locale, Notation,
@@ -72,6 +72,50 @@ fn grouping() {
         }
     });
     assert_eq!(fail, Err(Fault::Cancelled));
+}
+
+/// Each emission can fail, including the final shared part. Do not
+/// invoke the visitor again after a failure or mix foreign options.
+#[test]
+fn range_visitors() {
+    let o = Options {
+        locale: Locale::German,
+        style: Style::Percent,
+        sign: Sign::Always,
+        system: System::Mathbold,
+        ..Options::default()
+    };
+    let mut first = [0; WIDTH];
+    let mut last = [0; WIDTH];
+    let left = Localized::number(0.125, o, &mut first).unwrap();
+    let right = Localized::number(0.25, o, &mut last).unwrap();
+    let mut parts = Vec::new();
+    left.range_parts::<Infallible>(&right, |kind, part, source| {
+        parts.push((kind, spelling(part), source));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(parts.first().unwrap().2, Source::Shared);
+    assert_eq!(parts.last().unwrap().2, Source::Shared);
+    for stop in 0..parts.len() {
+        let mut count = 0;
+        let result = left.range_parts(&right, |kind, part, source| {
+            assert!(count <= stop);
+            assert_eq!(parts[count], (kind, spelling(part), source));
+            if count == stop {
+                return Err(Fault::Host(stop));
+            }
+            count += 1;
+            Ok(())
+        });
+        assert_eq!(result, Err(Fault::Host(stop)));
+        assert_eq!(count, stop);
+    }
+    let wrong = Localized::number(0.25, Options::default(), &mut last).unwrap();
+    assert_eq!(
+        left.range_parts::<Infallible>(&wrong, |_, _, _| panic!()),
+        Err(Fault::InvalidState),
+    );
 }
 
 /// Rounding carries into the next local scale. The compact affix

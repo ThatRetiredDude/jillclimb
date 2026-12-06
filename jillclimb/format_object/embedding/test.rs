@@ -256,7 +256,9 @@ fn native_stack() {
                     if (depth < 350) return inner(item);
                     return 1;
                 }};
-                fmt.formatRange('1e308', '1.5e308').length === 1649 &&
+                var range = fmt.formatRange('1e308', '1.5e308');
+                range.length === 1651 &&
+                    range === fmt.format('1e308') + ' – ' + fmt.format('1.5e308') &&
                     inner(item) === '1' && depth === 350;
             ";
             let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();

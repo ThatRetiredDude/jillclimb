@@ -15,7 +15,7 @@ use number_unit::{UNIT_WIDTH, Unit};
 use numbering_system::System;
 use policy::Fault;
 
-pub use intl_part::Part;
+pub use intl_part::{Part, Source};
 
 /// No guest storage is borrowed. Both the sizing and emission passes use
 /// the same rounded magnitude and already resolved formatting options.
@@ -109,85 +109,231 @@ impl<'a> Localized<'a> {
         &self,
         mut visit: impl FnMut(&'static str, Part<'_>) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
-        let mut emit = |kind, text: &str| visit(kind, Part::Text(text));
-        let style = self.options.style;
-        let system = self.options.system;
-        let table = Table::get(self.options.locale);
-        let mut pattern = self.currency_pattern(table);
-        if pattern.is_some() && self.has_compact_scale() {
-            // Compact currency affixes use the locale's plain placement
-            // and minus sign. Grouping keeps the original style.
-            pattern = Some(&table.standard);
+        self.pattern(Span::Single, |kind, part, _| visit(kind, part))
+    }
+
+    /// Equal displays use one approximate value. A unit prefix still
+    /// precedes the approximately sign and the signed numeral.
+    pub fn approximate_parts<E>(
+        &self,
+        mut visit: impl FnMut(&'static str, Part<'_>) -> Result<(), Fault<E>>,
+    ) -> Result<(), Fault<E>> {
+        self.pattern(Span::Approximate, |kind, part, _| visit(kind, part))
+    }
+
+    /// Collapse shared labels around two distinct, already rounded values.
+    /// Signs are part of the currency or percent pattern. Share that entire
+    /// pattern only when it agrees at both ends. Never elide a scale.
+    pub fn range_parts<E>(
+        &self,
+        end: &Self,
+        visit: impl FnMut(&'static str, Part<'_>, Source) -> Result<(), Fault<E>>,
+    ) -> Result<(), Fault<E>> {
+        if self.options != end.options || self.is_nan() || end.is_nan() {
+            return Err(Fault::InvalidState);
         }
+        self.pattern(Span::Range(end), visit)
+    }
+
+    fn pattern<E>(
+        &self,
+        span: Span<'_, 'a>,
+        mut visit: impl FnMut(&'static str, Part<'_>, Source) -> Result<(), Fault<E>>,
+    ) -> Result<(), Fault<E>> {
+        let end = match span {
+            Span::Range(other) => Some(other),
+            Span::Single | Span::Approximate => None,
+        };
+        let table = Table::get(self.options.locale);
         let mut buffer = [0; LABEL_WIDTH];
         let mut unit_after = "";
-        if let Style::Unit { unit, display } = style {
-            let one = self.label_is_one(table, false)?;
-            let (before, after) =
-                unit_label(table, unit, display, one, &mut buffer).ok_or(Fault::InvalidState)?;
-            label("unit", before, &mut emit)?;
+        if let Style::Unit { unit, display } = self.options.style {
+            let category = self.label_category(table, false, end)?;
+            let (before, after) = unit_label(table, unit, display, category, &mut buffer)
+                .ok_or(Fault::InvalidState)?;
+            label("unit", before, &mut |kind, text| {
+                visit(kind, Part::Text(text), Source::Shared)
+            })?;
             unit_after = after;
         }
-        let show_sign = self.show_sign();
-        let parentheses = show_sign && self.negative && pattern.is_some_and(|p| p.parentheses);
-        if show_sign {
-            if parentheses {
-                emit("literal", "(")?;
-            } else if self.negative {
-                self.sign("minusSign", "-", &mut emit)?;
+
+        let left = self.affixes(table)?;
+        if let Some(other) = end {
+            let right = other.affixes(table)?;
+            let shared = left == right && left.shareable(table, self.options.system);
+            let start = if shared {
+                Source::Shared
             } else {
-                self.sign("plusSign", "+", &mut emit)?;
+                Source::Start
+            };
+            let finish = if shared { Source::Shared } else { Source::End };
+            self.prefix(left, start, &mut visit)?;
+            self.numeral(Source::Start, &mut visit)?;
+            if !shared {
+                self.suffix(left, start, &mut visit)?;
             }
+            let separator = if self.has_compact_scale() || (!shared && left != Affixes::EMPTY) {
+                table.spaced_range
+            } else {
+                table.range
+            };
+            visit("literal", Part::Text(separator), Source::Shared)?;
+            if !shared {
+                other.prefix(right, finish, &mut visit)?;
+            }
+            other.numeral(Source::End, &mut visit)?;
+            other.suffix(right, finish, &mut visit)?;
+        } else {
+            if matches!(span, Span::Approximate) {
+                let sign = self.approximately_sign();
+                if !sign.is_empty() {
+                    visit("approximatelySign", Part::Text(sign), Source::Shared)?;
+                }
+            }
+            self.prefix(left, Source::Shared, &mut visit)?;
+            self.numeral(Source::Shared, &mut visit)?;
+            self.suffix(left, Source::Shared, &mut visit)?;
         }
-        let symbol = if let Style::Currency {
-            ref code, display, ..
-        } = style
-            && display != CurrencyDisplay::Name
+
+        if let Style::Currency {
+            ref code,
+            display: CurrencyDisplay::Name,
+            ..
+        } = self.options.style
         {
             let code = code.code().ok_or(Fault::InvalidState)?;
-            Some(match (display, table.currency(code)) {
-                (CurrencyDisplay::Symbol, Some(data)) => data.symbol,
-                (CurrencyDisplay::NarrowSymbol, Some(data)) => data.narrow,
-                _ => code,
-            })
-        } else {
-            None
-        };
-        if let (Some(symbol), Some(pattern)) = (symbol, pattern)
-            && pattern.placement != Placement::Suffix
-        {
-            emit("currency", symbol)?;
-            // The bundled non-symbol prefixes end in a letter or a
-            // period. CLDR currencySpacing separates them from digits.
-            if pattern.placement == Placement::SpacedPrefix
-                || (matches!(self.amount, Amount::Finite(_) | Amount::Integer(..))
-                    && symbol
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_alphabetic() || c == '.'))
-            {
-                emit("literal", "\u{a0}")?;
+            let name = if let Some(data) = table.currency(code) {
+                if data.one != data.other
+                    && self.label_category(table, false, end)? == PluralCategory::One
+                {
+                    data.one
+                } else {
+                    data.other
+                }
+            } else {
+                code
+            };
+            if !table.name_space.is_empty() {
+                visit("literal", Part::Text(table.name_space), Source::Shared)?;
             }
+            visit("currency", Part::Text(name), Source::Shared)?;
+        } else {
+            label("unit", unit_after, &mut |kind, text| {
+                visit(kind, Part::Text(text), Source::Shared)
+            })?;
         }
+        Ok(())
+    }
+
+    fn numeral<E>(
+        &self,
+        source: Source,
+        visit: &mut impl FnMut(&'static str, Part<'_>, Source) -> Result<(), Fault<E>>,
+    ) -> Result<(), Fault<E>> {
+        let mut emit = |kind, data: Part<'_>| visit(kind, data, source);
         match self.amount {
-            Amount::Nan => emit("nan", table.nan)?,
-            Amount::Infinity => emit("infinity", "∞")?,
+            Amount::Nan => emit("nan", Part::Text(Table::get(self.options.locale).nan)),
+            Amount::Infinity => emit("infinity", Part::Text("∞")),
             Amount::Finite(n) => {
                 let mut units = [0; WIDTH * 2];
                 let numeral = Numeral::new(n, self.options, &mut units, || Ok(()))?;
-                self.finite(numeral, n.power, n.exponent, &mut visit)?;
+                self.finite(numeral, n.power, n.exponent, &mut emit)
             }
-            Amount::Integer(n, numeral) => self.finite(numeral, n.power, n.exponent, &mut visit)?,
+            Amount::Integer(n, numeral) => self.finite(numeral, n.power, n.exponent, &mut emit),
         }
-        let mut emit = |kind, text: &str| visit(kind, Part::Text(text));
-        if let (Some(symbol), Some(pattern)) = (symbol, pattern)
-            && pattern.placement == Placement::Suffix
-        {
-            emit("literal", "\u{a0}")?;
-            emit("currency", symbol)?;
+    }
+
+    fn affixes<E>(&self, table: &'static Table) -> Result<Affixes<'_>, Fault<E>> {
+        let mut pattern = self.currency_pattern(table);
+        if pattern.is_some() && self.has_compact_scale() {
+            // Compact currency uses plain placement and sign, but
+            // grouping still follows the original style.
+            pattern = Some(&table.standard);
         }
-        match style {
-            Style::Percent => {
+        let sign = if !self.show_sign() {
+            Mark::None
+        } else if !self.negative {
+            Mark::Plus
+        } else if pattern.is_some_and(|p| p.parentheses) {
+            Mark::Parentheses
+        } else {
+            Mark::Minus
+        };
+        let symbol = match self.options.style {
+            Style::Percent => Symbol::Percent,
+            Style::Decimal
+            | Style::Unit { .. }
+            | Style::Currency {
+                display: CurrencyDisplay::Name,
+                ..
+            } => Symbol::None,
+            Style::Currency {
+                ref code, display, ..
+            } => {
+                let code = code.code().ok_or(Fault::InvalidState)?;
+                let text = match (display, table.currency(code)) {
+                    (CurrencyDisplay::Symbol, Some(data)) => data.symbol,
+                    (CurrencyDisplay::NarrowSymbol, Some(data)) => data.narrow,
+                    _ => code,
+                };
+                let pattern = pattern.ok_or(Fault::InvalidState)?;
+                match pattern.placement {
+                    Placement::Suffix => Symbol::Suffix(text),
+                    Placement::SpacedPrefix => Symbol::Prefix { text, spaced: true },
+                    Placement::Prefix => {
+                        // CLDR currencySpacing separates prefixes ending
+                        // in a letter or a period from a following digit.
+                        let spaced = matches!(self.amount, Amount::Finite(_) | Amount::Integer(..))
+                            && text
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| c.is_alphabetic() || c == '.');
+                        Symbol::Prefix { text, spaced }
+                    }
+                }
+            }
+        };
+        Ok(Affixes { sign, symbol })
+    }
+
+    fn prefix<E>(
+        &self,
+        affixes: Affixes<'_>,
+        source: Source,
+        visit: &mut impl FnMut(&'static str, Part<'_>, Source) -> Result<(), Fault<E>>,
+    ) -> Result<(), Fault<E>> {
+        let mut emit = |kind, text: &str| visit(kind, Part::Text(text), source);
+        match affixes.sign {
+            Mark::None => {}
+            Mark::Plus => self.sign("plusSign", "+", &mut emit)?,
+            Mark::Minus => self.sign("minusSign", "-", &mut emit)?,
+            Mark::Parentheses => emit("literal", "(")?,
+        }
+        if let Symbol::Prefix { text, spaced } = affixes.symbol {
+            emit("currency", text)?;
+            if spaced {
+                emit("literal", "\u{a0}")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn suffix<E>(
+        &self,
+        affixes: Affixes<'_>,
+        source: Source,
+        visit: &mut impl FnMut(&'static str, Part<'_>, Source) -> Result<(), Fault<E>>,
+    ) -> Result<(), Fault<E>> {
+        let mut emit = |kind, text: &str| visit(kind, Part::Text(text), source);
+        match affixes.symbol {
+            Symbol::None | Symbol::Prefix { .. } => {}
+            Symbol::Suffix(text) => {
+                emit("literal", "\u{a0}")?;
+                emit("currency", text)?;
+            }
+            Symbol::Percent => {
+                let table = Table::get(self.options.locale);
+                let system = self.options.system;
                 if system != System::Arab && !table.percent_space.is_empty() {
                     emit("literal", table.percent_space)?;
                 }
@@ -200,28 +346,8 @@ impl<'a> Localized<'a> {
                     emit("percentSign", "%")?;
                 }
             }
-            Style::Currency {
-                code,
-                display: CurrencyDisplay::Name,
-                ..
-            } => {
-                let code = code.code().ok_or(Fault::InvalidState)?;
-                let label = match table.currency(code) {
-                    Some(data) if data.one != data.other && self.label_is_one(table, false)? => {
-                        data.one
-                    }
-                    Some(data) => data.other,
-                    None => code,
-                };
-                if !table.name_space.is_empty() {
-                    emit("literal", table.name_space)?;
-                }
-                emit("currency", label)?;
-            }
-            Style::Unit { .. } => label("unit", unit_after, &mut emit)?,
-            Style::Decimal | Style::Currency { .. } => {}
         }
-        if parentheses {
+        if affixes.sign == Mark::Parentheses {
             emit("literal", ")")?;
         }
         Ok(())
@@ -263,12 +389,25 @@ impl<'a> Localized<'a> {
         }
     }
 
-    fn label_is_one<E>(&self, table: &Table, mantissa: bool) -> Result<bool, Fault<E>> {
+    /// A shared measurement or currency name follows the locale's
+    /// cardinal range rule. Coefficients on compact scales stay separate.
+    fn label_category<E>(
+        &self,
+        table: &Table,
+        mantissa: bool,
+        end: Option<&Self>,
+    ) -> Result<PluralCategory, Fault<E>> {
         let locale = PluralLocale::lookup(table.plural).ok_or(Fault::InvalidState)?;
-        match self.amount {
-            Amount::Nan | Amount::Infinity => Ok(false),
-            Amount::Finite(number) => cardinal_one(locale, number, mantissa),
-            Amount::Integer(number, _) => cardinal_one(locale, number, mantissa),
+        let select = |value: &Self| match value.amount {
+            Amount::Nan | Amount::Infinity => Ok(PluralCategory::Other),
+            Amount::Finite(number) => cardinal(locale, number, mantissa),
+            Amount::Integer(number, _) => cardinal(locale, number, mantissa),
+        };
+        let start = select(self)?;
+        if let Some(end) = end {
+            Ok(locale.range(PluralKind::Cardinal, start, select(end)?))
+        } else {
+            Ok(start)
         }
     }
 
@@ -449,7 +588,9 @@ impl<'a> Localized<'a> {
                 if power != 0 {
                     let scale = number_round::compact_label(self.options, power, position)
                         .ok_or(Fault::InvalidState)?;
-                    let text = if scale.one != scale.other && self.label_is_one(table, true)? {
+                    let text = if scale.one != scale.other
+                        && self.label_category(table, true, None)? == PluralCategory::One
+                    {
                         scale.one
                     } else {
                         scale.other
@@ -460,6 +601,58 @@ impl<'a> Localized<'a> {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum Span<'v, 'a> {
+    Single,
+    Approximate,
+    Range(&'v Localized<'a>),
+}
+
+/// Signs and currency or percent marks form one pattern. A bare sign
+/// always travels with its own value, including in a named unit range.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Affixes<'a> {
+    sign: Mark,
+    symbol: Symbol<'a>,
+}
+
+impl Affixes<'_> {
+    const EMPTY: Self = Self {
+        sign: Mark::None,
+        symbol: Symbol::None,
+    };
+
+    fn shareable(self, table: &Table, system: System) -> bool {
+        // UTS #35 recommends repeating single-code-point symbols.
+        match self.symbol {
+            Symbol::None => false,
+            Symbol::Suffix(_) => true, // Includes a separating space.
+            Symbol::Prefix { text, spaced } => {
+                self.sign != Mark::None || spaced || text.chars().nth(1).is_some()
+            }
+            Symbol::Percent => {
+                self.sign != Mark::None || system == System::Arab || !table.percent_space.is_empty()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mark {
+    None,
+    Plus,
+    Minus,
+    Parentheses,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Symbol<'a> {
+    None,
+    Prefix { text: &'a str, spaced: bool },
+    Suffix(&'a str),
+    Percent,
 }
 
 #[derive(Clone, Copy)]
@@ -589,11 +782,11 @@ where
     Ok(true)
 }
 
-fn cardinal_one<D, E>(
+fn cardinal<D, E>(
     locale: PluralLocale,
     number: Rounded<'_, D>,
     mantissa: bool,
-) -> Result<bool, Fault<E>>
+) -> Result<PluralCategory, Fault<E>>
 where
     D: Copy + Into<u16>,
 {
@@ -605,14 +798,13 @@ where
         .checked_sub(power)
         .ok_or(Fault::Overflow)?;
     let fraction = u16::try_from(places.max(0)).map_err(|_| Fault::Overflow)?;
-    let category = locale.select(
+    Ok(locale.select(
         PluralKind::Cardinal,
         number.digits,
         exponent,
         fraction,
         u32::try_from(power).unwrap_or(0),
-    );
-    Ok(category == PluralCategory::One)
+    ))
 }
 
 fn label<E>(
@@ -640,7 +832,7 @@ fn unit_label<'a>(
     table: &Table,
     unit: Unit,
     display: UnitDisplay,
-    one: bool,
+    category: PluralCategory,
     output: &'a mut [u8; LABEL_WIDTH],
 ) -> Option<(&'a str, &'a str)> {
     let patterns = |name: &str| -> Option<&'static Patterns> {
@@ -651,7 +843,13 @@ fn unit_label<'a>(
             UnitDisplay::Long => &data.long,
         })
     };
-    let label = |p: &Patterns| if one { p.one } else { p.other };
+    let label = |p: &Patterns| {
+        if category == PluralCategory::One {
+            p.one
+        } else {
+            p.other
+        }
+    };
     let mut name = [0; UNIT_WIDTH];
     if let Some(complete) = patterns(unit.identifier(&mut name)?) {
         let direct = label(complete);

@@ -20,6 +20,7 @@ pub struct Table {
     pub nan: &'static str,
     pub approx: &'static str,
     pub range: &'static str,
+    pub spaced_range: &'static str,
     pub percent_space: &'static str,
     pub name_space: &'static str,
     pub secondary: usize,

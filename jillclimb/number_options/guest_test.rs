@@ -401,6 +401,72 @@ fn integer_ranges() {
     );
 }
 
+/// A shared currency affix includes its sign and spacing. Parts and text
+/// must agree and distinguish mixed signs, even with accounting parentheses.
+#[test]
+fn currency_ranges() {
+    expect_true(
+        r"
+        function inspect(locale, currency, signDisplay, currencySign, a, b, expected, sources) {
+            var n = new Intl.NumberFormat(locale, {
+                style:'currency', currency, signDisplay, currencySign, maximumFractionDigits:0
+            });
+            var text = '', fields = '';
+            for (var p of n.formatRangeToParts(a,b)) {
+                text += p.value;
+                fields += p.source === 'shared' ? '=' : p.source === 'startRange' ? '<' :
+                    p.source === 'endRange' ? '>' : '?';
+            }
+            return text === expected && text === n.formatRange(a,b) && fields === sources;
+        }
+        inspect('en','USD','auto','standard',2n,7,'$2 – $7','<<=>>') &&
+        inspect('en','USD','always','standard',2n,7,'+$2–7','==<=>') &&
+        inspect('pt-PT','EUR','always','standard',2,7n,'+2 - 7\u00a0€','=<=>==') &&
+        inspect('en','USD','auto','accounting',-2,-7n,'($2–7)','==<=>=') &&
+        inspect('en','USD','auto','accounting',-2,7n,'($2) – $7','<<<<=>>') &&
+        inspect('en','USD','auto','standard',2.1,'2','~$2','===');
+        ",
+    );
+}
+
+/// Measurement names follow the locale's plural range rule. Compact
+/// scales stay with both endpoints so their magnitudes remain distinct.
+#[test]
+fn named_ranges() {
+    expect_true(
+        r"
+        var mph = new Intl.NumberFormat('ja',{style:'unit',unit:'mile-per-hour',unitDisplay:'long'});
+        var length = new Intl.NumberFormat('en',{style:'unit',unit:'meter',unitDisplay:'long'});
+        var money = new Intl.NumberFormat('en',{style:'currency',currency:'USD',
+            currencyDisplay:'name', maximumFractionDigits:0});
+        var compact = new Intl.NumberFormat('en',{style:'currency',currency:'USD',
+            notation:'compact',maximumFractionDigits:0});
+        var parts = length.formatRangeToParts(2n,1);
+        length.formatRange(2n,1) === '2–1 meters' && parts[4].source === 'shared' &&
+            parts[4].type === 'unit' && parts[4].value === 'meters' &&
+            money.formatRange(2n,1) === '2–1 US dollars' &&
+            mph.formatRange(2,4) === '時速 2～4 マイル' &&
+            mph.formatRange(2,2n) === '時速 約2 マイル' &&
+            compact.formatRange(1000000,2000000) === '$1M – $2M' &&
+            compact.formatRange(1,2000000) === '$1 – $2M';
+        ",
+    );
+}
+
+/// A directional mark can make a bare sign longer than one code point.
+/// Sharing that sign would equate two ranges with opposite end signs.
+#[test]
+fn range_polarity() {
+    expect_true(
+        r"
+        var fmt = new Intl.NumberFormat('pt-PT-u-nu-arab');
+        fmt.formatRange(-2,-5) === fmt.format(-2)+' - '+fmt.format(-5) &&
+            fmt.formatRange(-2,5) === fmt.format(-2)+' - '+fmt.format(5) &&
+            fmt.formatRange(-2,-5) !== fmt.formatRange(-2,5);
+        ",
+    );
+}
+
 /// Receiver validation takes precedence over locale access. For a valid
 /// receiver, even NaN, locale and option exceptions remain observable.
 #[test]

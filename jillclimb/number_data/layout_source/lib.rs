@@ -42,6 +42,16 @@ pub fn emit(numbers: &[&str]) {
         .unwrap();
     assert!(!range.is_empty() && !range.contains(['{', '}']));
     println!("range: {range:?},");
+    // Repeated signs and symbols need separation. Keep any spacing
+    // that is already part of the locale's range pattern.
+    let mut spaced = range.to_owned();
+    if !spaced.starts_with(char::is_whitespace) {
+        spaced.insert(0, ' ');
+    }
+    if !spaced.ends_with(char::is_whitespace) {
+        spaced.push(' ');
+    }
+    println!("spaced_range: {spaced:?},");
 
     let decimal = sections(numbers, "decimalFormats", "latn");
     let skeleton = standard(&decimal, "decimalFormat", None).unwrap();
