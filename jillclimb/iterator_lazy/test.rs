@@ -181,6 +181,48 @@ fn flattening() {
     );
 }
 
+/// Flattened proxy methods retain the original receiver. Capture each
+/// inner next exactly once and never close an exhausted inner.
+#[test]
+fn inner_capture() {
+    check(
+        r#"
+        let reads=0, n=0;
+        const inner=new Proxy({}, {get(t,k,r){
+            if(r!==inner)throw 1;
+            if(k===Symbol.iterator)return undefined;
+            if(k!=='next'||++reads!==1)throw 2;
+            return function(){if(this!==inner)throw 3;return {value:++n,done:n>2}};
+        }});
+        Reflect.get=null;
+        const h=[0,1].values().flatMap(i=>i===0 ? inner : [9]);
+        h.next().value===1 && h.next().value===2 && h.next().value===9 &&
+            h.return().done && reads===1 && n===3;
+    "#,
+    );
+}
+
+/// Joint and unary helpers share next and return without accepting
+/// forged receivers. Closing a live row closes the nested sources.
+#[test]
+fn joint_helpers() {
+    check(
+        r#"
+        let log="";
+        function source(n){
+            return Iterator.prototype.map.call({
+                next(){return {value:n}},return(){log+=n;return {}}
+            },x=>x);
+        }
+        const a=source(1), b=source(2);
+        const c=Iterator.concat(a,b), z=Iterator.zip([c,b]);
+        const one=z.map(x=>x[0]+x[1]).take(1);
+        a.next===z.next && one.return===c.return && one.next().value===3 &&
+            one.next().done && z.next().done && c.next().done && log==="21";
+    "#,
+    );
+}
+
 /// Aliases, subsequent callbacks and a later-created inner record
 /// behave identically after restore through either host encoding.
 #[test]

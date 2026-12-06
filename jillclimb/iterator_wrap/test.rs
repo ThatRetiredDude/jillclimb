@@ -120,6 +120,59 @@ fn primitive_admission() {
     );
 }
 
+/// Intercepted iterator and result fields must pass the original receiver
+/// and honor the lookup order even after public Reflect methods change.
+#[test]
+fn intercepted_reads() {
+    check(
+        r#"
+        let order="";
+        const proxy=new Proxy({}, {get(t,k,r){
+            if(r!==src)throw 1;
+            if(k===Symbol.iterator){order+="i";return ()=>src;}
+            if(k==='next'){
+                order+="n";
+                return function(){
+                    if(this!==src)throw 2;
+                    return new Proxy({}, {get(t,k){order+=k;return k.length>4?9:false;}});
+                };
+            }
+            if(k==='return'){order+="r";return function(){if(this!==src)throw 3;return {}};}
+            throw 4;
+        }});
+        const src=Object.create(proxy);
+        Reflect.get=null;
+        const h=Iterator.from(src);
+        const seen=h.some(v=>v===9);
+        Iterator.prototype[Symbol.dispose].call(src);
+        seen && order==="indonevaluerr";
+    "#,
+    );
+}
+
+/// A throwing proxy close cannot mask a predicate exception. A revoked
+/// proxy next read is a catchable guest error with no extra close.
+#[test]
+fn intercepted_failures() {
+    check(
+        r#"
+        let n=0;
+        const reason={}, i=new Proxy({}, {get(t,k){
+            if(k==='next')return ()=>({ value: 1 });
+            if(k==='return')n++;
+            throw 8;
+        }});
+        try{Iterator.prototype.some.call(i,()=>{throw reason;});}
+        catch(e){if(e===reason)n++;}
+        const p=Proxy.revocable({}, {});
+        p.revoke();
+        try{Iterator.prototype.every.call(p.proxy,()=>true);}
+        catch(e){if(e instanceof TypeError)n++;}
+        n===3;
+    "#,
+    );
+}
+
 /// Rebinding a public next property cannot change the captured closure.
 /// Both encodings retain identity and mutable closure state.
 #[test]

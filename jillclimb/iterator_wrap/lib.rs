@@ -4,10 +4,9 @@
 
 use core::pin::pin;
 
-use access::Get;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{Intrinsic, IteratorMethod};
+use intrinsic::{Intrinsic, IteratorField, IteratorMethod};
 use iterator_record::{Progress, Record, Strings};
 use policy::{Budget, Fault};
 use value::{ObjectId, Value};
@@ -142,23 +141,18 @@ where
         }
         (receiver, Return::Wrapped)
     };
-    let got = pin!(access::named_v(
+    let step = pin!(proxy_trap::read_named_v(
         host,
         budget,
         heap,
         receiver,
-        &b"return".map(u16::from)
+        IteratorField::Return.units()
     ))
     .await?;
-    match got {
-        None => Ok(TYPE_ERROR),
-        Some(Get::Value(method)) => pin!(mode.apply(host, budget, heap, receiver, method)).await,
-        Some(Get::Getter(callee)) => Ok(request(
-            callee,
-            receiver,
-            Next::ReturnMethod(receiver, mode),
-        )),
+    if let CallStep::Complete(BuiltinStep::Return(method)) = step {
+        return pin!(mode.apply(host, budget, heap, receiver, method)).await;
     }
+    Ok(step.map_resume(|()| Resume(Next::ReturnMethod(receiver, mode))))
 }
 
 async fn acquire<H>(

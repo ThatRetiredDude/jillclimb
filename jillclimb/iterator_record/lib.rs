@@ -4,10 +4,9 @@
 
 use core::pin::pin;
 
-use access::{Get, named};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use heap::{Heap, HeapHost};
-use intrinsic::WellKnownSymbol;
+use heap::{Heap, HeapHost, Selection};
+use intrinsic::{IteratorField, WellKnownSymbol};
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, PropertyKey, Value};
 
@@ -58,7 +57,7 @@ impl Record {
     where
         H: HeapHost,
     {
-        pin!(Source::Iterable.open(host, budget, heap, source)).await
+        pin!(Protocol::Iterable.open(host, budget, heap, source)).await
     }
 
     /// `GetIteratorFlattenable` accepts a bare iterator when the
@@ -74,15 +73,10 @@ impl Record {
     where
         H: HeapHost,
     {
-        match (source, strings) {
-            (Value::Object(_), _) | (Value::String(_), Strings::Iterate) => {
-                pin!(Source::Flattenable.open(host, budget, heap, source)).await
-            }
-            _ => {
-                budget.charge(host, Resource::Fuel, 1)?;
-                Ok(Progress::complete(TYPE_ERROR))
-            }
+        if matches!((source, strings), (Value::String(_), Strings::Iterate)) {
+            return pin!(Protocol::Flattenable.open(host, budget, heap, source)).await;
         }
+        Protocol::Flattenable.object(host, budget, heap, source)
     }
 
     /// `GetIteratorFromMethod`, also used with the keys method of a set-like object.
@@ -117,14 +111,11 @@ impl Record {
     where
         H: HeapHost,
     {
-        match named(host, budget, heap, object, &b"next".map(u16::from))? {
-            Get::Getter(callee) => Ok(Progress::call(
-                callee,
-                Value::Object(object),
-                Stage::Next(object),
-            )),
-            Get::Value(next) => Ok(Progress::Opened(Self::new(object, next))),
+        let step = field(host, budget, heap, object, IteratorField::Next)?;
+        if let CallStep::Complete(BuiltinStep::Return(next)) = step {
+            return Ok(Progress::Opened(Self::new(object, next)));
         }
+        Ok(Progress::pending(step, Stage::Next(object)))
     }
 
     /// `IteratorStepValue`. The returned call uses the cached next method.
@@ -203,12 +194,33 @@ pub enum Strings {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Source {
+pub enum Protocol {
     Iterable,
     Flattenable,
 }
 
-impl Source {
+impl Protocol {
+    /// Reject all primitives before looking up the iterator method.
+    /// Object-only protocols do not need wrapper storage.
+    pub fn object<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        source: Value,
+    ) -> Result<Progress, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let Value::Object(object) = source else {
+            return Ok(Progress::complete(TYPE_ERROR));
+        };
+        let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);
+        let step = proxy_trap::read_key(host, budget, heap, object, key, source)?;
+        self.lookup(host, budget, heap, source, step)
+    }
+
     async fn open<H>(
         self,
         host: &H,
@@ -221,14 +233,25 @@ impl Source {
     {
         budget.charge(host, Resource::Fuel, 1)?;
         let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);
-        let method = pin!(access::get_v(host, budget, heap, source, key)).await?;
-        match method {
-            Some(Get::Getter(callee)) => {
-                Ok(Progress::call(callee, source, Stage::Method(source, self)))
-            }
-            Some(Get::Value(method)) => self.method(host, budget, heap, source, method),
-            None => Ok(Progress::complete(TYPE_ERROR)),
+        let step = pin!(proxy_trap::read_key_v(host, budget, heap, source, key)).await?;
+        self.lookup(host, budget, heap, source, step)
+    }
+
+    fn lookup<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        source: Value,
+        step: CallStep<()>,
+    ) -> Result<Progress, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let CallStep::Complete(BuiltinStep::Return(method)) = step {
+            return self.method(host, budget, heap, source, method);
         }
+        Ok(Progress::pending(step, Stage::Method(source, self)))
     }
 
     fn method<H>(
@@ -262,6 +285,10 @@ pub enum Progress {
 }
 
 impl Progress {
+    fn pending(step: CallStep<()>, stage: Stage) -> Self {
+        Self::Step(step.map_resume(|()| Resume(stage)))
+    }
+
     const fn complete(outcome: BuiltinStep) -> Self {
         Self::Step(CallStep::Complete(outcome))
     }
@@ -321,12 +348,11 @@ impl Resume {
                 let Value::Object(object) = value else {
                     return Ok(Progress::complete(TYPE_ERROR));
                 };
-                match named(host, budget, heap, object, &b"done".map(u16::from))? {
-                    Get::Getter(callee) => {
-                        Ok(Progress::call(callee, value, Stage::Done(object, read)))
-                    }
-                    Get::Value(done) => read_value(host, budget, heap, object, done, read),
+                let step = field(host, budget, heap, object, IteratorField::Done)?;
+                if let CallStep::Complete(BuiltinStep::Return(done)) = step {
+                    return read_value(host, budget, heap, object, done, read);
                 }
+                Ok(Progress::pending(step, Stage::Done(object, read)))
             }
             Stage::Done(object, read) => read_value(host, budget, heap, object, value, read),
             Stage::Value => Ok(Progress::Value(value)),
@@ -344,7 +370,7 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
-    Method(Value, Source),
+    Method(Value, Protocol),
     Iterator,
     Next(ObjectId),
     Result(Read),
@@ -372,14 +398,49 @@ pub fn close<H>(
 where
     H: HeapHost,
 {
-    match named(host, budget, heap, object, &b"return".map(u16::from))? {
-        Get::Getter(callee) => Ok(Progress::call(
-            callee,
-            Value::Object(object),
-            Stage::Return(object, completion),
-        )),
-        Get::Value(method) => close_with(heap, object, completion, method),
+    let step = field(host, budget, heap, object, IteratorField::Return)?;
+    match step {
+        CallStep::Complete(BuiltinStep::Return(method)) => {
+            close_with(heap, object, completion, method)
+        }
+        CallStep::Complete(error) => Ok(close_error(completion, error)),
+        CallStep::Call { .. } | CallStep::Forward { .. } => {
+            Ok(Progress::pending(step, Stage::Return(object, completion)))
+        }
     }
+}
+
+/// Resolve a retained protocol key through the original Reflect method
+/// when an object or a prototype intercepts the read.
+pub fn field<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    object: ObjectId,
+    name: IteratorField,
+) -> Result<CallStep<()>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some(id) = heap.find(host, budget, name.units())? else {
+        // Bare heaps can lack a spelling. Only a genuinely absent
+        // property may take this path. Initialized realms retain all five.
+        if !matches!(
+            heap::select_named(host, budget, heap, object, name.units())?,
+            Selection::Absent
+        ) {
+            return Err(Fault::InvalidState);
+        }
+        return Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined)));
+    };
+    proxy_trap::read_key(
+        host,
+        budget,
+        heap,
+        object,
+        PropertyKey::String(id),
+        Value::Object(object),
+    )
 }
 
 fn read_value<H>(
@@ -399,10 +460,11 @@ where
     if let Read::Result = read {
         return Ok(Progress::Value(Value::Object(object)));
     }
-    match named(host, budget, heap, object, &b"value".map(u16::from))? {
-        Get::Getter(callee) => Ok(Progress::call(callee, Value::Object(object), Stage::Value)),
-        Get::Value(value) => Ok(Progress::Value(value)),
+    let step = field(host, budget, heap, object, IteratorField::Value)?;
+    if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+        return Ok(Progress::Value(value));
     }
+    Ok(Progress::pending(step, Stage::Value))
 }
 
 fn close_with<H>(

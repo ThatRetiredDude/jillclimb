@@ -8,7 +8,7 @@ use core::pin::pin;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, IteratorMethod};
-use iterator_record::{Progress, Record, Strings};
+use iterator_record::{Progress, Protocol, Record};
 use iterator_state::{Cursor, Operation, State};
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -47,7 +47,7 @@ impl Resume {
                 let item = next.resume(host, cx.budget, cx.heap, result)?;
                 cx.item(visit, item)
             }
-            Next::Callback(visit, value) => pin!(cx.callback(visit, value, result)).await,
+            Next::Callback(visit, value) => cx.callback(visit, value, result),
             Next::Inner(visit, next) => {
                 let item = next.resume(host, cx.budget, cx.heap, result)?;
                 cx.inner(visit, item)
@@ -280,7 +280,7 @@ where
         Ok(Work::Yield(visit, value))
     }
 
-    async fn callback(
+    fn callback(
         &mut self,
         mut visit: Visit,
         value: Value,
@@ -303,14 +303,8 @@ where
                 }
             }
             Operation::FlatMap(_) => {
-                let item = pin!(Record::flattenable(
-                    self.host,
-                    self.budget,
-                    self.heap,
-                    mapped,
-                    Strings::Reject
-                ))
-                .await?;
+                let item =
+                    Protocol::Flattenable.object(self.host, self.budget, self.heap, mapped)?;
                 self.inner(visit, item)
             }
             Operation::Take | Operation::Drop | Operation::Inner { .. } => Err(Fault::InvalidState),
