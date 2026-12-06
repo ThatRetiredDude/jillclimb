@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/intl_record",
+        "//jillclimb/intl_render",
         "//jillclimb/number_localize",
         "//jillclimb/number_options",
         "//jillclimb/number_parse",
