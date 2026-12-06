@@ -15,8 +15,10 @@ interpreter_library(
         "//jillclimb/handler",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/lexical",
         "//jillclimb/policy",
         "//jillclimb/value",
+        "//jillclimb/vm_flow",
         "//jillclimb/vm_step",
     ],
 )

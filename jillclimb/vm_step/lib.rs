@@ -3,18 +3,26 @@
 #![forbid(unsafe_code)]
 
 use builtin::BuiltinHost;
-use bytecode::{Condition, Constant, Instruction, Program, Register, Target, Text};
+use bytecode::{
+    BinaryOp, Condition, Constant, ConstantId, Instruction, Program, Register, Target, Text,
+    UnaryOp,
+};
 use call::{BuiltinStep, Call, ErrorKind};
+use environment::EnvironmentHost;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, WellKnownSymbol};
+use lexical::Bindings;
 use operators::{binary, to_boolean, unary};
 use policy::{Budget, Fault};
 use value::{PropertyKey, Value};
+use vm_flow::{Step, read};
+use vm_reference::{Name, Property};
 
 pub enum Action {
     Direct(Step),
     Enter,
     Leave,
+    Clone,
     Heap(HeapAction),
 }
 
@@ -33,27 +41,68 @@ impl Action {
             Instruction::EnterScope => return Ok(Self::Enter),
             Instruction::LeaveScope => return Ok(Self::Leave),
             Instruction::Handler { .. } => Step::Next,
-            // TODO(anp) Dispatch object operations and bindings with the global object.
-            Instruction::NewObject { .. }
-            | Instruction::NewArray { .. }
-            | Instruction::GetProperty { .. }
-            | Instruction::SetProperty { .. }
-            | Instruction::DefineProperty { .. }
-            | Instruction::RegExp { .. }
+            // TODO(anp) Dispatch guest functions, regular expressions and deletion.
+            Instruction::RegExp { .. }
             | Instruction::Closure { .. }
             | Instruction::Rest { .. }
             | Instruction::Argument { .. }
-            | Instruction::DeleteName { .. }
-            | Instruction::DeleteProperty { .. }
-            | Instruction::Declare { .. }
-            | Instruction::Initialize { .. }
-            | Instruction::LoadName { .. }
-            | Instruction::StoreName { .. }
-            | Instruction::TypeofName { .. }
-            | Instruction::CloneScope => {
-                return Err(Fault::Unsupported);
+            | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
+            Instruction::NewObject { dst } => {
+                return Ok(Self::Heap(HeapAction::Property(Property::Object(dst))));
             }
-
+            Instruction::NewArray { dst } => {
+                return Ok(Self::Heap(HeapAction::Property(Property::Array(dst))));
+            }
+            Instruction::GetProperty { dst, object, key } => {
+                return Ok(Self::Heap(HeapAction::Property(Property::Get(
+                    dst,
+                    read(slots, object)?,
+                    read(slots, key)?,
+                ))));
+            }
+            Instruction::SetProperty {
+                object,
+                key,
+                value,
+                strict,
+            } => {
+                return Ok(Self::Heap(HeapAction::Property(Property::Set(
+                    read(slots, object)?,
+                    read(slots, key)?,
+                    read(slots, value)?,
+                    strict,
+                ))));
+            }
+            Instruction::DefineProperty { object, key, value } => {
+                return Ok(Self::Heap(HeapAction::Property(Property::Define(
+                    read(slots, object)?,
+                    read(slots, key)?,
+                    read(slots, value)?,
+                ))));
+            }
+            Instruction::Declare { .. } => return Ok(Self::Heap(HeapAction::Declare)),
+            Instruction::Initialize { name, src } => {
+                return Ok(Self::Heap(HeapAction::Name(
+                    name,
+                    Name::Initialize(read(slots, src)?),
+                )));
+            }
+            Instruction::StoreName { name, src, strict } => {
+                return Ok(Self::Heap(HeapAction::Name(
+                    name,
+                    Name::Store(read(slots, src)?, strict),
+                )));
+            }
+            Instruction::LoadName { name, dst } => {
+                return Ok(Self::Heap(HeapAction::Name(name, Name::Read(dst))));
+            }
+            Instruction::TypeofName { name, dst } => {
+                return Ok(Self::Heap(HeapAction::Name(name, Name::Typeof(dst))));
+            }
+            Instruction::DeleteName { name, dst } => {
+                return Ok(Self::Heap(HeapAction::Name(name, Name::Delete(dst))));
+            }
+            Instruction::CloneScope => return Ok(Self::Clone),
             Instruction::This { dst } => return Ok(Self::Heap(HeapAction::This(dst))),
             Instruction::NewTarget { dst } => Step::Write(dst, Value::Undefined),
             Instruction::IteratorKey { dst } => {
@@ -125,13 +174,26 @@ impl Action {
                 };
                 Step::Write(dst, value)
             }
-            Instruction::Unary { dst, op, src } => Step::Write(dst, unary(op, read(slots, src)?)?),
+            Instruction::Unary { dst, op, src } => {
+                let arg = read(slots, src)?;
+                if op == UnaryOp::Typeof || heap.is_some() {
+                    return Ok(Self::Heap(HeapAction::Unary(dst, op, arg)));
+                }
+                Step::Write(dst, unary(op, arg)?)
+            }
             Instruction::Binary {
                 dst,
                 op,
                 left,
                 right,
-            } => Step::Write(dst, binary(op, read(slots, left)?, read(slots, right)?)?),
+            } => {
+                let left = read(slots, left)?;
+                let right = read(slots, right)?;
+                if heap.is_some() || matches!(op, BinaryOp::In | BinaryOp::InstanceOf) {
+                    return Ok(Self::Heap(HeapAction::Binary(dst, op, left, right)));
+                }
+                Step::Write(dst, binary(op, left, right)?)
+            }
             Instruction::Return { src } => Step::Return(read(slots, src)?),
             _ => return Err(Fault::InvalidState),
         };
@@ -141,6 +203,11 @@ impl Action {
 }
 
 pub enum HeapAction {
+    Declare,
+    Name(ConstantId, Name),
+    Property(Property),
+    Unary(Register, UnaryOp, Value),
+    Binary(Register, BinaryOp, Value, Value),
     Literal(Register, Text),
     This(Register),
     IteratorKey(Register),
@@ -158,17 +225,33 @@ pub enum HeapAction {
 impl HeapAction {
     pub async fn run<H, B>(
         self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
+        mut bindings: Bindings<'_, H>,
         program: &Program<B>,
         slots: &[Value],
+        pc: Target,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: BuiltinHost,
+        H: BuiltinHost + EnvironmentHost,
         B: AsRef<[u8]>,
     {
+        let host = bindings.host;
+        let heap = &mut *bindings.heap;
+        let budget = &mut *bindings.budget;
         Ok(match self {
+            Self::Declare => match bindings.instantiate(program, pc).await? {
+                Ok(next) => Step::Jump(next),
+                Err(kind) => Step::Error(kind),
+            },
+            Self::Name(id, op) => op.run(&mut bindings, program, id).await?,
+            Self::Property(op) => op.run(host, budget, heap).await?,
+            Self::Unary(dst, op, arg) => Step::builtin(
+                Some(dst),
+                expressions::unary(host, budget, heap, op, arg).await?,
+            ),
+            Self::Binary(dst, op, left, right) => Step::builtin(
+                Some(dst),
+                expressions::binary(host, budget, heap, op, left, right).await?,
+            ),
             Self::Literal(dst, text) => {
                 let id = lexical::intern_text(host, budget, heap, program, text).await?;
                 Step::Write(dst, Value::String(id))
@@ -220,39 +303,6 @@ impl HeapAction {
             }
         })
     }
-}
-
-pub enum Step {
-    Next,
-    Write(Register, Value),
-    Jump(Target),
-    Throw(Value),
-    Error(ErrorKind),
-    Return(Value),
-}
-
-impl Step {
-    pub const fn builtin(dst: Option<Register>, result: BuiltinStep) -> Self {
-        match result {
-            BuiltinStep::Return(value) => match dst {
-                Some(dst) => Self::Write(dst, value),
-                None => Self::Next,
-            },
-            BuiltinStep::Throw(value) => Self::Throw(value),
-            BuiltinStep::Error(kind) => Self::Error(kind),
-        }
-    }
-}
-
-fn read<E>(registers: &[Value], src: Register) -> Result<Value, Fault<E>> {
-    let index = usize::try_from(src.0).map_err(|_| Fault::Overflow)?;
-    registers.get(index).copied().ok_or(Fault::InvalidState)
-}
-
-pub fn write<E>(registers: &mut [Value], dst: Register, value: Value) -> Result<(), Fault<E>> {
-    let index = usize::try_from(dst.0).map_err(|_| Fault::Overflow)?;
-    *registers.get_mut(index).ok_or(Fault::InvalidState)? = value;
-    Ok(())
 }
 
 async fn invoke<H>(

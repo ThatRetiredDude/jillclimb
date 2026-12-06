@@ -1,0 +1,19 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "vm_reference",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/access_vm",
+        "//jillclimb/bytecode",
+        "//jillclimb/call",
+        "//jillclimb/environment",
+        "//jillclimb/expressions",
+        "//jillclimb/heap",
+        "//jillclimb/lexical",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+        "//jillclimb/vm_flow",
+    ],
+)

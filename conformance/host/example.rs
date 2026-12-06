@@ -73,3 +73,29 @@ fn decode_json_data() {
         .with_string(id, |units| assert_eq!(units, [0xdfff]))
         .unwrap();
 }
+
+/// Globals survive evaluation. Lexical bindings remain local to each realm
+/// and loop iterations evaluate against the current scope.
+#[test]
+fn lexical_loop_and_globals() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let initialize = run(compile(
+        &Local,
+        "let sum = 0; for (let i = 0; i < 4; i++) sum += i; sum",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let read = run(compile(&Local, "sum", CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(run(realm.execute(&initialize)).unwrap(), Value::Number(6.0));
+    assert_eq!(run(realm.execute(&read)).unwrap(), Value::Number(6.0));
+    let fresh = Realm::new(&Local, &policy);
+    let Err(ExecutionError::Exception(error)) = run(fresh.execute(&read)) else {
+        panic!("missing reference failure")
+    };
+    assert_eq!(
+        fresh.error_kind(error).unwrap(),
+        Some(jillclimb::ErrorKind::Reference)
+    );
+}

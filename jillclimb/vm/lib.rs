@@ -16,9 +16,11 @@ use frames::{Arguments, FrameHost, Stack, View};
 use handler::Handler;
 use heap::{Heap, ObjectKind};
 use intrinsic::{Builtin, JsonMethod};
+use lexical::Bindings;
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use value::{StringId, Value};
-use vm_step::{Action, Step, write};
+use vm_flow::{Step, write};
+use vm_step::Action;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime: BuiltinHost + EnvironmentHost + FrameHost<Cursor> {
@@ -240,6 +242,16 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     *dirty = true;
                     Step::Next
                 }
+                Action::Clone => {
+                    if context.current == context.base {
+                        return Err(Fault::InvalidState.into());
+                    }
+                    context.current = environments
+                        .clone_scope(host, budget, context.current)
+                        .await?;
+                    *dirty = true;
+                    Step::Next
+                }
                 Action::Leave => {
                     context.leave(environments)?;
                     Step::Next
@@ -247,7 +259,14 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Action::Heap(op) => {
                     let heap = self.heap(budget, heap).await?;
                     *dirty = true;
-                    op.run(host, budget, heap, program, slots).await?
+                    let bindings = Bindings {
+                        host,
+                        budget,
+                        heap,
+                        env: environments,
+                        scope: context.current,
+                    };
+                    op.run(bindings, program, slots, context.pc).await?
                 }
             };
             match step {
