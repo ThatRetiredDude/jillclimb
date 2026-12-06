@@ -330,18 +330,12 @@ where
                 return Ok(BuiltinStep::Return(pattern));
             }
         }
-        if let ObjectKind::RegExp {
-            source: original_source,
-            flags: original_flags,
-        } = heap.kind(id)?
-        {
-            source = Value::String(original_source);
-            if matches!(flags, Value::Undefined) {
-                flags = Value::String(original_flags)
-            }
-        } else if regexp {
-            source = read(host, budget, heap, id, &b"source".map(u16::from))?;
-            if matches!(flags, Value::Undefined) {
+        let (text, original) = object_source(host, budget, heap, id, regexp)?;
+        source = text;
+        if matches!(flags, Value::Undefined) {
+            if let Some(original) = original {
+                flags = Value::String(original);
+            } else if regexp {
                 flags = read(host, budget, heap, id, &b"flags".map(u16::from))?;
             }
         }
@@ -354,6 +348,47 @@ where
     Target::Fresh(prototype)
         .initialize(host, budget, heap, source, flags)
         .await
+}
+
+/// Resolve intrinsic construction with an explicit flags argument. Native
+/// split can keep an inaccessible matcher's slots in temporary storage.
+/// Even a branded receiver must observe the match symbol and new prototype.
+pub fn clone_arguments<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    receiver: ObjectId,
+    target: ObjectId,
+) -> Result<(ObjectId, Value), Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let regexp = is_regexp(host, budget, heap, receiver)?;
+    let (source, _) = object_source(host, budget, heap, receiver, regexp)?;
+    let prototype =
+        get_prototype_from_constructor(host, budget, heap, target, Intrinsic::RegExpPrototype)?;
+    Ok((prototype, source))
+}
+
+fn object_source<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    id: ObjectId,
+    regexp: bool,
+) -> Result<(Value, Option<StringId>), Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let ObjectKind::RegExp { source, flags } = heap.kind(id)? {
+        return Ok((Value::String(source), Some(flags)));
+    }
+    let source = if regexp {
+        read(host, budget, heap, id, &b"source".map(u16::from))?
+    } else {
+        Value::Object(id)
+    };
+    Ok((source, None))
 }
 
 pub async fn compile<H>(
