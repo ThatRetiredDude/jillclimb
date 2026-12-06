@@ -66,8 +66,8 @@ impl Closure {
     /// properties in an outer transaction. A nonempty name is pre-interned.
     pub fn capacity<E>(meta: Function) -> Result<(usize, usize), Fault<E>> {
         Ok(match Prototypes::for_kind(meta.kind)? {
-            Prototypes::Plain => (PLAIN_SLOTS, PLAIN_UNITS),
-            Prototypes::Generator => (PROTOTYPE_SLOTS, PROTOTYPE_UNITS),
+            Prototypes::Plain(_) => (PLAIN_SLOTS, PLAIN_UNITS),
+            Prototypes::Generator(_, _) => (PROTOTYPE_SLOTS, PROTOTYPE_UNITS),
             Prototypes::Constructor => (PROTOTYPE_SLOTS + 2, CONSTRUCTOR_UNITS),
         })
     }
@@ -87,15 +87,12 @@ impl Closure {
     {
         let prototypes = Prototypes::for_kind(meta.kind)?;
         let (parent, root) = match prototypes {
-            Prototypes::Plain => (Intrinsic::FunctionPrototype, None),
+            Prototypes::Plain(parent) => (parent, None),
             Prototypes::Constructor => (
                 Intrinsic::FunctionPrototype,
                 Some(Intrinsic::ObjectPrototype),
             ),
-            Prototypes::Generator => (
-                Intrinsic::GeneratorFunctionPrototype,
-                Some(Intrinsic::GeneratorPrototype),
-            ),
+            Prototypes::Generator(parent, root) => (parent, Some(root)),
         };
         let parent = batch.intrinsic(parent)?;
         let object = batch.create_object(host, budget, self.kind(), Some(parent))?;
@@ -167,7 +164,7 @@ impl Closure {
         }
         pin!(scopes.reserve(host, budget, 1)).await?;
         let mut construct = None;
-        let base = if meta.kind == FunctionKind::Arrow {
+        let base = if meta.kind.is_arrow() {
             // Lexical this and new.target resolve through the captured scope.
             scopes.nest_checked(host, budget, self.environment)?
         } else {
@@ -237,28 +234,31 @@ pub enum Construction {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Prototypes {
-    Plain,
+    Plain(Intrinsic),
     Constructor,
-    Generator,
+    Generator(Intrinsic, Intrinsic),
 }
 
 impl Prototypes {
     const fn for_kind<E>(kind: FunctionKind) -> Result<Self, Fault<E>> {
         if kind.is_constructor() {
             Ok(Self::Constructor)
-        } else if matches!(
-            kind,
-            FunctionKind::Method | FunctionKind::Arrow | FunctionKind::Initializer
-        ) {
-            Ok(Self::Plain)
-        } else if matches!(
-            kind,
-            FunctionKind::Generator | FunctionKind::GeneratorMethod
-        ) {
-            Ok(Self::Generator)
+        } else if kind.is_async() && kind.is_generator() {
+            Ok(Self::Generator(
+                Intrinsic::AsyncGeneratorFunctionPrototype,
+                Intrinsic::AsyncGeneratorPrototype,
+            ))
+        } else if kind.is_async() {
+            Ok(Self::Plain(Intrinsic::AsyncFunctionPrototype))
+        } else if kind.is_generator() {
+            Ok(Self::Generator(
+                Intrinsic::GeneratorFunctionPrototype,
+                Intrinsic::GeneratorPrototype,
+            ))
+        } else if kind.is_method() || kind.is_arrow() || matches!(kind, FunctionKind::Initializer) {
+            Ok(Self::Plain(Intrinsic::FunctionPrototype))
         } else {
-            // TODO(anp) Support async functions once the VM can return and settle their promises.
-            Err(Fault::Unsupported)
+            Err(Fault::InvalidState)
         }
     }
 }

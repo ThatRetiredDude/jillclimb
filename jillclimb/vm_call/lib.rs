@@ -401,6 +401,10 @@ where
             .ok_or(Fault::InvalidState)?
             .function(function)
             .ok_or(Fault::InvalidState)?;
+        // TODO(anp) Replace this guard when async entry and completion are available.
+        if meta.kind.is_async() && target.new_target.is_none() {
+            return Err(Fault::Unsupported);
+        }
         let environment = self.environments.environment(environment)?;
         let closure = Closure {
             code,

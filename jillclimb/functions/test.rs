@@ -130,42 +130,41 @@ fn constructor_objects() {
         function: FunctionId(3),
         ..CLOSURE
     };
-    let meta = Function {
-        kind: FunctionKind::Arrow,
-        ..FUNCTION
-    };
-    let g = ready(arrow.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
-    assert!(get(&heap, &mut budget, g, "prototype").is_none());
-    let lexical = ready(arrow.enter(
-        &Local,
-        &mut budget,
-        &mut heap,
-        &mut scopes,
-        meta,
-        call(g, Value::Null),
-    ))
-    .unwrap()
-    .unwrap();
-    let inherited = scopes
-        .this(&Local, &mut budget, lexical.base)
+    for kind in [FunctionKind::Arrow, FunctionKind::AsyncArrow] {
+        let meta = Function { kind, ..FUNCTION };
+        let g = ready(arrow.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+        assert!(get(&heap, &mut budget, g, "prototype").is_none());
+        let lexical = ready(arrow.enter(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut scopes,
+            meta,
+            call(g, Value::Null),
+        ))
         .unwrap()
         .unwrap();
-    assert_eq!(inherited.this, binding.this);
-    assert_eq!(inherited.callee, Some(f));
-    assert_eq!(inherited.new_target, binding.new_target);
-    assert_eq!(lexical.returned(Value::Null), Value::Null);
-    let invalid = Invocation {
-        new_target: Some(Construction::Base {
-            target: g,
-            prototype: proto,
-        }),
-        ..call(g, Value::Null)
-    };
-    assert!(
-        ready(arrow.enter(&Local, &mut budget, &mut heap, &mut scopes, meta, invalid))
+        let inherited = scopes
+            .this(&Local, &mut budget, lexical.base)
             .unwrap()
-            .is_none()
-    );
+            .unwrap();
+        assert_eq!(inherited.this, binding.this);
+        assert_eq!(inherited.callee, Some(f));
+        assert_eq!(inherited.new_target, binding.new_target);
+        assert_eq!(lexical.returned(Value::Null), Value::Null);
+        let invalid = Invocation {
+            new_target: Some(Construction::Base {
+                target: g,
+                prototype: proto,
+            }),
+            ..call(g, Value::Null)
+        };
+        assert!(
+            ready(arrow.enter(&Local, &mut budget, &mut heap, &mut scopes, meta, invalid))
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 /// Sloppy methods use the realm global for nullish receivers and box
@@ -300,28 +299,41 @@ fn base_class() {
     assert_eq!(heap.prototype(instance).unwrap(), Some(prototype));
 }
 
-/// Both generator forms have a fresh prototype with no own constructor
-/// link. They can enter a parameter prologue but cannot be constructors.
+/// Sync and async generators have a fresh prototype with no own
+/// constructor link. Generator methods have the same shape.
 #[test]
 fn generator_prototypes() {
     let (mut heap, mut budget) = setup();
     let mut scopes = Environments::new();
-    for kind in [FunctionKind::Generator, FunctionKind::GeneratorMethod] {
+    for kind in [
+        FunctionKind::Generator,
+        FunctionKind::GeneratorMethod,
+        FunctionKind::AsyncGenerator,
+        FunctionKind::AsyncGeneratorMethod,
+    ] {
         let meta = Function { kind, ..FUNCTION };
         let f = ready(CLOSURE.create(&Local, &mut budget, &mut heap, meta, None)).unwrap();
+        let (parent, root) = if kind.is_async() {
+            (
+                Intrinsic::AsyncGeneratorFunctionPrototype,
+                Intrinsic::AsyncGeneratorPrototype,
+            )
+        } else {
+            (
+                Intrinsic::GeneratorFunctionPrototype,
+                Intrinsic::GeneratorPrototype,
+            )
+        };
         assert_eq!(
             heap.prototype(f).unwrap(),
-            Some(
-                heap.intrinsic(Intrinsic::GeneratorFunctionPrototype)
-                    .unwrap()
-            )
+            Some(heap.intrinsic(parent).unwrap())
         );
         let Value::Object(proto) = data(&heap, &mut budget, f, "prototype", true, false) else {
             panic!()
         };
         assert_eq!(
             heap.prototype(proto).unwrap(),
-            Some(heap.intrinsic(Intrinsic::GeneratorPrototype).unwrap())
+            Some(heap.intrinsic(root).unwrap())
         );
         assert!(get(&heap, &mut budget, proto, "constructor").is_none());
         let mut invocation = call(f, Value::Null);
