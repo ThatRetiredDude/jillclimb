@@ -1,0 +1,36 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "array_from",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/access",
+        "//jillclimb/array_length",
+        "//jillclimb/array_species",
+        "//jillclimb/array_write",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/iterator_record",
+        "//jillclimb/length",
+        "//jillclimb/object_receiver",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "factory_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":array_from",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)

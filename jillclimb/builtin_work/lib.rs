@@ -41,6 +41,7 @@ where
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
     Sum,
+    From(ArrayMethod),
     Sort(ArrayMethod),
     String(StringMethod),
     Replace(StringMethod),
@@ -49,6 +50,7 @@ pub enum Method {
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
     Sum(math_sum::Resume),
+    From(array_from::Resume),
     Sort(array_sort::Resume),
     String(string_arguments::Resume),
     Replace(string_call::Resume),
@@ -57,6 +59,9 @@ pub enum Resume {
 pub const fn resolve(builtin: Builtin) -> Option<Method> {
     if let Builtin::Math(MathMethod::SumPrecise) = builtin {
         return Some(Method::Sum);
+    }
+    if let Builtin::Array(method @ (ArrayMethod::From | ArrayMethod::Of)) = builtin {
+        return Some(Method::From(method));
     }
     if let Builtin::Array(method) = builtin
         && array_sort::handles(method)
@@ -96,6 +101,12 @@ where
         Method::Sum => pin!(math_sum::begin(host, budget, heap, call))
             .await?
             .map_resume(Resume::Sum),
+        Method::From(method) => {
+            let mut factory = array_from::Factory::new(host, budget, heap, call, |b, h, id| {
+                context.is_constructor(b, h, id)
+            });
+            WorkStep::Run(pin!(factory.begin(method)).await?.map_resume(Resume::From))
+        }
         Method::Sort(method) => pin!(array_sort::begin(host, budget, heap, method, call))
             .await?
             .map_resume(Resume::Sort),
@@ -124,6 +135,16 @@ where
     Ok(match next {
         Resume::Sum(next) => {
             math_sum::resume(host, budget, heap, registers, next, result)?.map_resume(Resume::Sum)
+        }
+        Resume::From(next) => {
+            let mut factory = array_from::Factory::new(host, budget, heap, call, |b, h, id| {
+                context.is_constructor(b, h, id)
+            });
+            WorkStep::Run(
+                pin!(factory.resume(next, result))
+                    .await?
+                    .map_resume(Resume::From),
+            )
         }
         Resume::Sort(next) => pin!(array_sort::resume(
             host,
