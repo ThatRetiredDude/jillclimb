@@ -12,7 +12,6 @@ use descriptor_value::Definition;
 use heap::{Heap, HeapHost};
 use intrinsic::ObjectMethod;
 use policy::{Budget, Fault, Resource};
-use primitive::Hint;
 use property::{Change, Kind, Partial};
 use to_object::to_object;
 use value::{ObjectId, Value};
@@ -24,7 +23,7 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Key(Operation, primitive::Resume),
+    Key(Operation, text_primitive::Resume),
     Define(ObjectId, property_definition::Resume),
 }
 
@@ -54,7 +53,7 @@ impl Operation {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         call: Call<'_>,
-        step: CallStep<primitive::Resume>,
+        step: CallStep<text_primitive::Resume>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
@@ -204,7 +203,7 @@ where
         };
         (op, call.arg(0))
     };
-    let step = pin!(primitive::begin(host, budget, heap, key, Hint::String)).await?;
+    let step = pin!(text_primitive::begin(host, budget, heap, key)).await?;
     pin!(op.apply(host, budget, heap, call, step)).await
 }
 
@@ -230,7 +229,7 @@ where
     heap.check_value(value)?;
     match state.0 {
         Phase::Key(op, next) => {
-            let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
+            let step = pin!(text_primitive::resume(host, budget, heap, next, Ok(value))).await?;
             pin!(op.apply(host, budget, heap, call, step)).await
         }
         Phase::Define(id, next) => {

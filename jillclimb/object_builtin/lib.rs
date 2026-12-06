@@ -41,7 +41,7 @@ impl Resume {
         H: HeapHost,
     {
         match self.0 {
-            Action::Value(_) | Action::Property(_) => Ok(()),
+            Action::Value(_) | Action::Property(_) | Action::Iterable(_) => Ok(()),
             Action::Definitions(next) => next.abandon(budget, heap),
             Action::Enumerable(next) => next.abandon(budget, heap),
             Action::Assign(next) => next.copy.abandon(budget, heap),
@@ -55,6 +55,7 @@ enum Action {
     Property(object_property::Resume),
     Definitions(object_definitions::Resume),
     Enumerable(own_properties::Resume),
+    Iterable(object_iterable::Resume),
     Assign(Assignment),
 }
 
@@ -80,6 +81,7 @@ enum Operation {
     Immediate(Immediate),
     Definitions(Target),
     Enumerable(Properties),
+    Iterable,
     String,
 }
 
@@ -128,6 +130,10 @@ where
         Operation::Property => invoke!(
             Property,
             object_property::begin(host, budget, heap, method, call)
+        ),
+        Operation::Iterable => invoke!(
+            Iterable,
+            object_iterable::begin(host, budget, heap, method, call)
         ),
         Operation::Done(outcome) => Ok(Complete(outcome)),
         Operation::Immediate(op) => {
@@ -260,9 +266,8 @@ where
         ObjectMethod::Entries => return Ok(Operation::Enumerable(Properties::Entries)),
         ObjectMethod::Values => return Ok(Operation::Enumerable(Properties::Values)),
         ObjectMethod::Assign => return Ok(Operation::Assign),
-        // TODO(anp) route shared iterable operations.
         ObjectMethod::FromEntries | ObjectMethod::GroupBy => {
-            return Err(Fault::Unsupported);
+            return Ok(Operation::Iterable);
         }
     };
     Ok(Operation::Done(step))
@@ -332,6 +337,12 @@ where
             return invoke!(
                 Property,
                 object_property::resume(host, budget, heap, next, call, result)
+            );
+        }
+        Action::Iterable(next) => {
+            return invoke!(
+                Iterable,
+                object_iterable::resume(host, budget, heap, next, call, result)
             );
         }
         Action::Definitions(next) => {

@@ -732,6 +732,89 @@ fn assign_sources() {
     assert!(!realm.heap.has_work());
 }
 
+/// Iterable calls reject a missing callback before accessing an iterator.
+/// Iterator errors cross the Object family unchanged.
+#[test]
+fn iterable_dispatch() {
+    let mut realm = Realm::new();
+    let iterable = realm.object(Value::Null);
+    let key = Value::Symbol(realm.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+    let getter = realm.heap.intrinsic(Intrinsic::Object).unwrap();
+    let target = Value::Object(iterable);
+    assert_eq!(
+        realm.call(
+            ObjectMethod::DefineGetter,
+            target,
+            &[key, Value::Object(getter)]
+        ),
+        Return(Value::Undefined)
+    );
+    assert_eq!(
+        realm.call(ObjectMethod::GroupBy, Value::Null, &[target]),
+        TYPE_ERROR
+    );
+    let args = [target, Value::Object(getter)];
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &args,
+    };
+    for method in [ObjectMethod::FromEntries, ObjectMethod::GroupBy] {
+        let CallStep::Call {
+            callee,
+            receiver,
+            resume,
+            ..
+        } = realm.begin(method, call)
+        else {
+            panic!()
+        };
+        assert_eq!(callee, getter);
+        assert_eq!(receiver, target);
+        let CallStep::Complete(step) = realm.resume(resume, call, Err(target)) else {
+            panic!()
+        };
+        assert_eq!(step, BuiltinStep::Throw(target));
+    }
+}
+
+/// Nonzero `BigInt` property keys request the retained intrinsic even when
+/// the prototype's current `toString` property has been replaced.
+#[test]
+fn bigint_property() {
+    let mut realm = Realm::new();
+    let prototype = realm.heap.intrinsic(Intrinsic::BigIntPrototype).unwrap();
+    realm.put(prototype, "toString", Value::Null);
+    let object = realm.object(Value::Null);
+    realm.put(object, "-123", Value::Undefined);
+    let text = realm.text("-123");
+    let key = Value::BigInt(value::BigIntId::new(1));
+    let args = [Value::Object(object), key];
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &args,
+    };
+    let CallStep::Call {
+        callee,
+        receiver,
+        resume,
+        ..
+    } = realm.begin(ObjectMethod::HasOwn, call)
+    else {
+        panic!()
+    };
+    assert_eq!(
+        callee,
+        realm.heap.intrinsic(Intrinsic::BigIntToString).unwrap()
+    );
+    assert_eq!(receiver, key);
+    let CallStep::Complete(step) = realm.resume(resume, call, Ok(text)) else {
+        panic!()
+    };
+    assert_eq!(step, Return(Value::Boolean(true)));
+}
+
 /// The @@toStringTag getter receives a boxed object. A non-string result
 /// uses the original built-in tag and an abrupt completion propagates.
 #[test]
