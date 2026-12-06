@@ -5415,3 +5415,44 @@ fn atomic_instance_methods() {
         assert_eq!(heap.slot_count(), Ok(8));
     }
 }
+
+/// Restore derives all property links, including across large slot gaps.
+/// A repeated key is valid only when its earlier record was deleted.
+#[test]
+fn restore_property_duplicates() {
+    let owner = ObjectId::new(0);
+    let mut rows = vec![Record::Object {
+        kind: ObjectKind::Ordinary,
+        prototype: None,
+        extensible: true,
+    }];
+    let mut first = None;
+    for i in 0..768 {
+        if i == 128 {
+            rows.extend((0..300).map(|_| Record::Symbol(None)));
+        }
+        let id = value::SymbolId::new(u32::try_from(rows.len()).unwrap());
+        rows.push(Record::Symbol(None));
+        let record = Record::Property {
+            owner,
+            key: PropertyKey::Symbol(id),
+            descriptor: Some(Descriptor::data(Value::Null)),
+        };
+        if i == 0 {
+            first = Some((rows.len(), id));
+        }
+        rows.push(record);
+    }
+    let (index, id) = first.unwrap();
+    rows.push(Record::Property {
+        owner,
+        key: PropertyKey::Symbol(id),
+        descriptor: Some(Descriptor::data(Value::Boolean(true))),
+    });
+    check_image(&rows, &[], false);
+    let Record::Property { descriptor, .. } = &mut rows[index] else {
+        panic!();
+    };
+    *descriptor = None;
+    check_image(&rows, &[], true);
+}

@@ -176,7 +176,11 @@ fn lookup_limits() {
             );
             names.push((key, value));
         }
-        for (index, (key, value)) in names.into_iter().rev().enumerate() {
+        // One own lookup charge plus one for each candidate on the
+        // backward path. Hash prefixes can skip unrelated properties.
+        let visits = [2, 3, 3, 4, 4, 3, 5, 4];
+        assert_eq!(names.len(), visits.len());
+        for ((key, value), visits) in names.into_iter().rev().zip(visits) {
             let read = |budget: &mut Budget| {
                 let Some(Descriptor {
                     kind: Kind::Data { value, .. },
@@ -187,7 +191,6 @@ fn lookup_limits() {
                 };
                 Ok(value)
             };
-            let visits = 2 + index;
             let mut exact = policy.clone();
             exact.set(Resource::Fuel, Limit::Finite(visits));
             let mut bucket = Budget::new(&exact);
@@ -202,6 +205,116 @@ fn lookup_limits() {
             assert_eq!(read(&mut Budget::new(&policy)), Err(Fault::Cancelled));
             host.checks_left.set(None);
             assert_eq!(read(&mut budget), Ok(value));
+        }
+    }
+}
+
+/// Every cancelled search or link construction leaves the previously
+/// published head unchanged. A retry can reuse the same reserved slot.
+#[test]
+fn interrupted_property_links() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut budget, 66, 0)).unwrap();
+        let owner = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let mut keys = Vec::new();
+        let data = Descriptor::data(Value::Null);
+        for unit in 0..64 {
+            let key = PropertyKey::String(heap.intern(&host, &mut budget, &[unit]).unwrap());
+            assert!(
+                heap.define(&host, &mut budget, owner, key, data.into())
+                    .unwrap()
+            );
+            keys.push(key);
+        }
+        let key = PropertyKey::String(heap.intern(&host, &mut budget, &[65535]).unwrap());
+        let count = heap.slot_count().unwrap();
+        let mut committed = false;
+        for checks in 0..150 {
+            host.checks_left.set(Some(checks));
+            let result = heap.define(&host, &mut Budget::new(&policy), owner, key, data.into());
+            host.checks_left.set(None);
+            if result == Ok(true) {
+                committed = true;
+                break;
+            }
+            assert_eq!(result, Err(Fault::Cancelled));
+            assert_eq!(heap.slot_count().unwrap(), count);
+            assert!(heap.own(&host, &mut budget, owner, key).unwrap().is_none());
+        }
+        assert!(committed);
+        for key in keys.into_iter().chain([key]) {
+            assert!(heap.own(&host, &mut budget, owner, key).unwrap().is_some());
+        }
+        assert_eq!(host.requests.get(), 1);
+    }
+}
+
+/// Compare interleaved owners and permuted, previously interned keys to
+/// independent tables through deletion and recreation, even across slot gaps.
+#[test]
+fn permuted_keys() {
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    ready(heap.reserve(&host, &mut budget, 8000, 2048)).unwrap();
+    let mut keys = Vec::new();
+    for unit in 0..1024 {
+        let name = heap.intern(&host, &mut budget, &[unit, 0xd800]).unwrap();
+        let symbol = heap.create_symbol(&host, &mut budget, Some(name)).unwrap();
+        keys.extend([PropertyKey::String(name), PropertyKey::Symbol(symbol)]);
+    }
+    let first = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let second = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let mut tables = [
+        (first, vec![None; keys.len()]),
+        (second, vec![None; keys.len()]),
+    ];
+    for round in 0..3 {
+        for i in 0..keys.len() {
+            let index = (i * 787 + round) % keys.len();
+            let key = keys[index];
+            // Interleave the owners, except for a run exceeding the width
+            // of every short link in the first object's history.
+            let choice = usize::from((500..900).contains(&i) || i.is_multiple_of(3));
+            let (owner, expected) = &mut tables[choice];
+            if round == 1 {
+                assert!(heap.delete(&host, &mut budget, *owner, key).unwrap());
+                expected[index] = None;
+            } else {
+                let value =
+                    Value::Number(f64::from(u32::try_from(i + round * keys.len()).unwrap()));
+                assert!(
+                    heap.define(
+                        &host,
+                        &mut budget,
+                        *owner,
+                        key,
+                        Descriptor::data(value).into()
+                    )
+                    .unwrap()
+                );
+                expected[index] = Some(value);
+            }
+        }
+        for (owner, expected) in &tables {
+            for (&key, &value) in keys.iter().zip(expected) {
+                let actual = heap.own(&host, &mut budget, *owner, key).unwrap().map(|d| {
+                    let Kind::Data { value, .. } = d.kind else {
+                        panic!()
+                    };
+                    value
+                });
+                assert_eq!(actual, value);
+            }
         }
     }
 }

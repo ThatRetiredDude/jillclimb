@@ -15,6 +15,7 @@ use intrinsic::{Builtin, Intrinsic, IteratorField, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use private_element::{Link, Member};
 use property::{Change, Descriptor, Kind, Partial, array_index};
+use property_index::Links;
 use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use string_index::{Index, Placement};
@@ -2109,31 +2110,23 @@ impl<H: HeapHost> Heap<H> {
                 self.symbol(id)?;
             }
         }
-        let mut next = object.last;
-        if next.is_none() {
+        if object.last.is_none() {
             return Ok(None);
         }
-        // No guest effects intervene. Keep one checked view through the
-        // walk and through any mapped parameter read on a matching entry.
+        // Keep one checked view through lookup and mapped parameter reads.
         let slots = self.slots()?;
-        while let Some(index) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let Some(HeapSlot(Entry::Property(property))) = slots.get(offset(index)?) else {
-                return Err(Fault::InvalidState);
-            };
-            next = property.previous_for(owner, index)?;
-            if property.key == key {
-                let mut current = *property;
-                current.materialize(slots)?;
-                if let Some(descriptor) = current.descriptor {
-                    return Ok(Some(Located {
-                        index: Some(index),
-                        descriptor,
-                    }));
-                }
-            }
-        }
-        Ok(None)
+        let Some((index, found)) = Property::search(slots, owner, object.last, key, || {
+            budget.charge(host, Resource::Fuel, 1)
+        })?
+        else {
+            return Ok(None);
+        };
+        let mut current = *found;
+        current.materialize(slots)?;
+        Ok(Some(Located {
+            index: Some(index),
+            descriptor: current.descriptor.ok_or(Fault::InvalidState)?,
+        }))
     }
 
     /// Install an own property without invoking inherited setters.
@@ -2200,6 +2193,9 @@ impl<H: HeapHost> Heap<H> {
             descriptor: Some(updated),
             parameter: None,
             previous: object.last,
+            links: Property::links(self.slots()?, id, object.last, key, || {
+                budget.charge(host, Resource::Fuel, 1)
+            })?,
         };
         object.last = Some(encode(self.cursor.slots)?);
         self.link_entry(host, budget, id, object, Entry::Property(property))?;
@@ -3095,13 +3091,15 @@ impl<H: HeapHost> Heap<H> {
                     descriptor,
                 } => {
                     let object = self.object(owner)?;
-                    self.check_property(input, object, key, descriptor.is_some())?;
+                    let links =
+                        self.check_property(input, owner, object, key, descriptor.is_some())?;
                     let previous = self.object_mut(owner)?.last.replace(encode(index)?);
                     Entry::Property(Property {
                         owner,
                         key,
                         descriptor,
                         previous,
+                        links,
                         parameter: None,
                     })
                 }
@@ -4138,10 +4136,11 @@ impl<H: HeapHost> Heap<H> {
     fn check_property<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
+        owner: ObjectId,
         object: Object,
         key: PropertyKey,
         live: bool,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    ) -> Result<Links, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
@@ -4169,18 +4168,11 @@ impl<H: HeapHost> Heap<H> {
                 self.symbol(id)?;
             }
         }
-        let mut next = object.last;
-        while let Some(index) = next {
-            input.work(1)?;
-            let Entry::Property(previous) = self.slot(index)? else {
-                return Err(SnapshotError::Invalid);
-            };
-            if previous.key == key && previous.descriptor.is_some() {
-                return Err(SnapshotError::Invalid);
-            }
-            next = previous.previous;
+        let slots = self.slots()?;
+        if Property::search(slots, owner, object.last, key, || input.work(1))?.is_some() {
+            return Err(SnapshotError::Invalid);
         }
-        Ok(())
+        Property::links(slots, owner, object.last, key, || input.work(1))
     }
 }
 
@@ -5198,6 +5190,7 @@ impl<H: HeapHost> GlobalBatch<'_, H> {
             descriptor: Some(descriptor),
             parameter: None,
             previous: self.global.last,
+            links: Links::EMPTY,
         };
         if let Some(current) = self.locate(host, budget, self.id, self.global, key)? {
             if matches!(kind, Declaration::Var) {
@@ -5230,6 +5223,9 @@ impl<H: HeapHost> GlobalBatch<'_, H> {
         if !self.global.extensible {
             return Ok(false);
         }
+        property.links = Property::links(self.slots()?, self.id, self.global.last, key, || {
+            budget.charge(host, Resource::Fuel, 1)
+        })?;
         self.global.last = Some(self.batch.push(host, budget, Entry::Property(property))?);
         Ok(true)
     }
@@ -5414,6 +5410,7 @@ struct Property {
     descriptor: Option<Descriptor>,
     parameter: Option<ParameterId>,
     previous: Option<u32>,
+    links: Links,
 }
 
 #[derive(Clone, Copy)]
@@ -5710,6 +5707,54 @@ impl<H: HeapHost> Heap<H> {
 }
 
 impl Property {
+    // Construct only from already-checked records belonging to this owner.
+    // On rollback the original list head and all its links remain valid.
+    fn links<E, F>(
+        slots: &[HeapSlot],
+        owner: ObjectId,
+        last: Option<u32>,
+        key: PropertyKey,
+        mut work: impl FnMut() -> Result<(), F>,
+    ) -> Result<Links, F>
+    where
+        F: From<Fault<E>>,
+    {
+        Links::prepend::<E, F>(key, last, |index| {
+            work()?;
+            let p = Self::at::<E>(slots, owner, index)?;
+            Ok((p.key, p.previous, p.links))
+        })
+    }
+
+    fn search<E, F>(
+        slots: &[HeapSlot],
+        owner: ObjectId,
+        mut next: Option<u32>,
+        key: PropertyKey,
+        mut work: impl FnMut() -> Result<(), F>,
+    ) -> Result<Option<(u32, &Self)>, F>
+    where
+        F: From<Fault<E>>,
+    {
+        while let Some(index) = next {
+            work()?;
+            let p = Self::at::<E>(slots, owner, index)?;
+            if p.key == key && p.descriptor.is_some() {
+                return Ok(Some((index, p)));
+            }
+            next = p.links.next::<E>(key, p.key, p.previous)?;
+        }
+        Ok(None)
+    }
+
+    fn at<E>(slots: &[HeapSlot], owner: ObjectId, index: u32) -> Result<&Self, Fault<E>> {
+        let Some(HeapSlot(Entry::Property(p))) = slots.get(offset(index)?) else {
+            return Err(Fault::InvalidState);
+        };
+        p.previous_for(owner, index)?;
+        Ok(p)
+    }
+
     /// Linked data properties read their live environment value.
     fn materialize<E>(&mut self, slots: &[HeapSlot]) -> Result<(), Fault<E>> {
         if let Some(id) = self.parameter {

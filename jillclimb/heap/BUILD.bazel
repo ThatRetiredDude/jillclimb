@@ -20,6 +20,7 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/private_element",
         "//jillclimb/property",
+        "//jillclimb/property_index",
         "//jillclimb/segment",
         "//jillclimb/snapshot",
         "//jillclimb/string_index",
