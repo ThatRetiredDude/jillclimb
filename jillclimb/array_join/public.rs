@@ -73,6 +73,118 @@ fn locales() {
     );
 }
 
+/// Element Get reads through holes in index order after converting the separator.
+/// Earlier conversions can change later properties on the same receiver.
+#[test]
+fn intercepted_elements() {
+    check(
+        r#"
+        let log = "";
+        const e = {toString() { log += "e"; data[2] = 3; return "a"; }};
+        const data = [e,,0];
+        const p = new Proxy(data, {
+            get(t,k,r) { if (r !== p) throw 1; log += k; return t[k]; },
+            has() { throw 2; }
+        });
+        Reflect.get = function() { throw 3; };
+        const sep = {toString() { log += "b"; data.length = 1; return "/"; }};
+        Array.prototype.join.call(p, sep) === "a//3" && log === "lengthb0e12";
+        "#,
+    );
+}
+
+/// A revoked proxy throws in the fallback. The method is looked up
+/// before the intrinsic tag, even if the public methods are replaced.
+#[test]
+fn intercepted_join_method() {
+    check(
+        r#"
+        const r = Proxy.revocable([], {get(t,k) {
+            if (k === "join") { r.revoke(); return 0; }
+            throw 1;
+        }});
+        let refused = false;
+        try { Array.prototype.toString.call(r.proxy); } catch(e) {
+            refused = e instanceof TypeError;
+        }
+        delete Object.prototype.toString;
+        const p = new Proxy([], {get(t,k,receiver) {
+            if (receiver !== p) throw 2;
+            return k === Symbol.toStringTag ? "Guest" : null;
+        }});
+        refused && Array.prototype.toString.call(p) === "[object Guest]";
+        "#,
+    );
+}
+
+/// An inherited join method receives the same wrapper observed by its trap.
+#[test]
+fn intercepted_wrapper() {
+    check(
+        r#"
+        const proto = new Proxy({}, {get(t,k,r) {
+            if (k !== "join") throw 1;
+            return function() { "use strict"; return this === r && this.valueOf() === true; };
+        }});
+        Object.setPrototypeOf(Boolean.prototype, proto);
+        Array.prototype.toString.call(true);
+        "#,
+    );
+}
+
+/// Locale method lookup and invocation pass the original primitive receiver
+/// to an inherited interceptor and the two ECMA-402 arguments to the method.
+#[test]
+fn intercepted_locale_method() {
+    check(
+        r#"
+        const opts = {};
+        const proto = new Proxy({}, {get(t,k,r) {
+            if (k !== "toLocaleString" || r !== 7) throw 1;
+            return function(l,o) {
+                "use strict";
+                if (this !== r || l !== "en" || o !== opts) throw 2;
+                return "seven";
+            };
+        }});
+        delete Number.prototype.toLocaleString;
+        Object.setPrototypeOf(Number.prototype, proto);
+        [7,null].toLocaleString("en",opts) === "seven," &&
+            new Int8Array([7]).toLocaleString("en",opts) === "seven";
+        "#,
+    );
+}
+
+/// An abrupt Get stops traversal before the next index. Nested calls retain
+/// the outer join's work values without retaining native call frames.
+#[test]
+fn abrupt_and_nested_elements() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            check(
+                r#"
+            const mark = {};
+            let last = 0;
+            function join(n) {
+                const p = new Proxy([1,2], {get(t,k) {
+                    if (k === "1") { ++last; return "x"; }
+                    if (k !== "0") return t[k];
+                    if (n === 1) throw mark;
+                    try { return join(n-1); }
+                    catch(e) { if (e === mark) return "a"; throw e; }
+                }});
+                return Array.prototype.join.call(p, "");
+            }
+            join(40).length === 40 && last === 39;
+            "#,
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Typed methods use intrinsic length even with a conflicting property.
 /// Borrowed Array methods use that property but read the same live bytes.
 #[test]
