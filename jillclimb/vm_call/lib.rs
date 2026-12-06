@@ -368,14 +368,27 @@ where
         {
             return pin!(self.work(stack, Work::Begin(method), false)).await;
         }
-        let view = stack.top()?;
         if let ObjectKind::Builtin(Builtin::Generator(method)) = kind
             && method != GeneratorMethod::Constructor
         {
+            let view = stack.top()?;
             let sent = view.arguments.first().copied().unwrap_or(Value::Undefined);
             stack.pop()?;
             return Ok(Flow::Generator(Generator::Resume(method, target, sent)));
         }
+        pin!(self.dispatch(stack, kind, target)).await
+    }
+
+    /// The native frame is ready. Isolate handler polling from frame
+    /// preparation and forwarding to bound the native stack in debug builds.
+    async fn dispatch(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        kind: ObjectKind,
+        target: Invocation,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        let view = stack.top()?;
         let call = Call {
             receiver: target.receiver,
             new_target: target.new_target,
