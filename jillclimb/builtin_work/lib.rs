@@ -79,6 +79,7 @@ where
 pub enum Method {
     Aggregate,
     ToArray,
+    IteratorJoin,
     Joint(IteratorMethod),
     JointStep(IteratorMethod),
     Join(ArrayMethod),
@@ -101,6 +102,7 @@ pub enum Method {
 pub enum Resume {
     Aggregate(aggregate_builtin::Resume),
     ToArray(iterator_list::Resume),
+    IteratorJoin(iterator_join::Resume),
     Joint(iterator_joint::Resume),
     JointStep(iterator_joint_step::Resume),
     Join(array_join::Resume),
@@ -320,6 +322,9 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
     if let Builtin::Iterator(IteratorMethod::ToArray) = builtin {
         return Some(Method::ToArray);
     }
+    if let Builtin::Iterator(IteratorMethod::Join) = builtin {
+        return Some(Method::IteratorJoin);
+    }
     if let Builtin::Array(method) = builtin
         && array_join::handles(method)
     {
@@ -424,6 +429,11 @@ where
             let step = iterator_list::to_array(host, budget, heap, call)?;
             return Ok(step.map_resume(Resume::ToArray));
         }
+        Method::IteratorJoin => invoke!(
+            output,
+            Resume::IteratorJoin,
+            iterator_join::begin(host, budget, heap, call)
+        ),
         Method::Join(method) => invoke!(
             output,
             Resume::Join,
@@ -556,6 +566,11 @@ where
             output,
             Resume::ToArray,
             next.resume_array(host, budget, heap, registers, result)
+        ),
+        Resume::IteratorJoin(next) => invoke!(
+            output,
+            Resume::IteratorJoin,
+            next.resume(host, budget, heap, registers, result)
         ),
         Resume::Join(next) => invoke!(
             output,
