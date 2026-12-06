@@ -17,6 +17,7 @@ use segment::{Granularity, Segments};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, ParameterId, PrivateId, PropertyKey, StringId, SymbolId, Value};
 
+pub use heap_record::ClassField;
 pub use heap_storage::copy;
 pub use object_kind::{ArrayIteration, GeneratorState, ObjectKind};
 pub use private_element::{PrivateElement, PrivateSet};
@@ -585,12 +586,25 @@ impl<H: HeapHost> Heap<H> {
         Ok(link.ok_or(Fault::InvalidState)?.field)
     }
 
-    fn find_field(
+    fn field_link(&self, index: u32) -> Result<FieldLink, Fault<H::Error>> {
+        let Entry::ClassField(link) = self.slot(index)? else {
+            return Err(Fault::InvalidState);
+        };
+        if link.previous.is_some_and(|p| p >= index) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(link)
+    }
+
+    fn find_field<E>(
         &self,
         class: ObjectId,
         ordinal: Option<u32>,
-        mut charge: impl FnMut() -> Result<(), Fault<H::Error>>,
-    ) -> Result<Option<FieldLink>, Fault<H::Error>> {
+        mut charge: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<FieldLink>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
         let mut next = self.cursor.last_field;
         while let Some(index) = next {
             charge()?;
@@ -598,12 +612,7 @@ impl<H: HeapHost> Heap<H> {
             if index <= class.index() {
                 break;
             }
-            let Entry::ClassField(link) = self.slot(index)? else {
-                return Err(Fault::InvalidState);
-            };
-            if link.previous.is_some_and(|p| p >= index) {
-                return Err(Fault::InvalidState);
-            }
+            let link = self.field_link(index)?;
             if link.field.class == class && ordinal.is_none_or(|n| n == link.ordinal) {
                 return Ok(Some(link));
             }
@@ -612,7 +621,7 @@ impl<H: HeapHost> Heap<H> {
         Ok(None)
     }
 
-    fn check_field(&self, field: ClassField) -> Result<(), Fault<H::Error>> {
+    fn field_functions(&self, field: ClassField) -> Result<FieldFunctions, Fault<H::Error>> {
         let ObjectKind::Function {
             program,
             environment,
@@ -629,16 +638,32 @@ impl<H: HeapHost> Heap<H> {
         else {
             return Err(Fault::InvalidState);
         };
-        if program != other
-            || environment != scope
-            || function == initializer
-            || field.class.index() >= field.initializer.index()
-            || self
-                .cursor
-                .last_field
-                .is_some_and(|previous| previous >= field.initializer.index())
-        {
+        if program != other || environment != scope || function == initializer {
             return Err(Fault::InvalidState);
+        }
+        Ok(FieldFunctions {
+            program,
+            class: function,
+            initializer,
+        })
+    }
+
+    fn prepare_field<E>(
+        &self,
+        field: ClassField,
+        charge: impl FnMut() -> Result<(), E>,
+    ) -> Result<FieldLink, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
+        self.field_functions(field)?;
+        let previous = self.cursor.last_field;
+        // Every successful attachment publishes a fresh initializer after
+        // its constructor. This also prevents reuse across different lists.
+        if field.class.index() >= field.initializer.index()
+            || previous.is_some_and(|p| p >= field.initializer.index())
+        {
+            return Err(Fault::InvalidState.into());
         }
         match field.key {
             PropertyKey::String(id) => {
@@ -647,6 +672,38 @@ impl<H: HeapHost> Heap<H> {
             PropertyKey::Symbol(id) => {
                 self.symbol(id)?;
             }
+        }
+        let prior = self.find_field(field.class, None, charge)?;
+        let ordinal = if let Some(link) = prior {
+            link.ordinal.checked_add(1).ok_or(Fault::Overflow)?
+        } else {
+            0
+        };
+        Ok(FieldLink {
+            field,
+            ordinal,
+            previous,
+        })
+    }
+
+    /// Resolve the staged field lists against the restored program table.
+    /// A class definition that threw may have only a prefix of its fields.
+    pub fn check_fields<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        accepts: impl Fn(FieldFunctions, u32) -> bool,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let mut next = self.cursor.last_field;
+        while let Some(index) = next {
+            input.work(1)?;
+            let link = self.field_link(index)?;
+            if !accepts(self.field_functions(link.field)?, link.ordinal) {
+                return Err(SnapshotError::Invalid);
+            }
+            next = link.previous;
         }
         Ok(())
     }
@@ -1612,10 +1669,6 @@ impl<H: HeapHost> Heap<H> {
         if self.floor.is_some() || self.has_work() {
             return Err(SnapshotError::Busy);
         }
-        // TODO(anp) encode fields once restore validates their constructor and initializer roles.
-        if self.cursor.last_field.is_some() {
-            return Err(Fault::Unsupported.into());
-        }
         // TODO(anp) Preserve template sites once restore checks them against retained code.
         if self.cursor.last_template.is_some() {
             return Err(Fault::Unsupported.into());
@@ -1629,12 +1682,10 @@ impl<H: HeapHost> Heap<H> {
         }
         for (index, slot) in self.slots()?.iter().enumerate() {
             let record = match slot.0 {
-                Entry::Empty
-                | Entry::Pending(..)
-                | Entry::ClassField(_)
-                | Entry::Template { .. } => {
+                Entry::Empty | Entry::Pending(..) | Entry::Template { .. } => {
                     return Err(Fault::InvalidState.into());
                 }
+                Entry::ClassField(link) => Record::ClassField(link.field),
                 Entry::ForIn(state) => Record::ForIn(state.object),
                 Entry::ForInKey(key) => {
                     let state = self.for_in(key.owner)?;
@@ -1814,6 +1865,11 @@ impl<H: HeapHost> Heap<H> {
                     self.check_value(value)?;
                     Entry::BoundArgument(value)
                 }
+                Record::ClassField(field) => {
+                    let link = self.prepare_field(field, || input.work(1))?;
+                    self.cursor.last_field = Some(encode(index)?);
+                    Entry::ClassField(link)
+                }
                 Record::ForIn(object) => Entry::ForIn(ForIn {
                     object,
                     pending: None,
@@ -1941,11 +1997,11 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::Pending(..)
                 | Entry::Private(_)
                 | Entry::Parameter(_)
-                | Entry::ClassField(_)
                 | Entry::Template { .. } => {
                     return Err(SnapshotError::Invalid);
                 }
                 Entry::Root(None)
+                | Entry::ClassField(_)
                 | Entry::BoundArgument(_)
                 | Entry::String { .. }
                 | Entry::Symbol(_)
@@ -2439,13 +2495,12 @@ impl<H: HeapHost> Default for Heap<H> {
 #[derive(Clone, Copy, Default)]
 pub struct HeapSlot(Entry);
 
-/// One public instance field. The evaluated key and initializer are private
-/// to this class definition and never appear among its own property keys.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ClassField {
-    pub class: ObjectId,
-    pub key: PropertyKey,
-    pub initializer: ObjectId,
+/// Function table coordinates for an instance field. Its constructor and
+/// initializer always have the same program and lexical capture.
+pub struct FieldFunctions {
+    pub program: u32,
+    pub class: u32,
+    pub initializer: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -3094,23 +3149,12 @@ impl<'a, H: HeapHost> Batch<'a, H> {
     ) -> Result<(), Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         self.heap.writable(offset(field.initializer.index())?)?;
-        self.heap.check_field(field)?;
-        let prior = self
+        let link = self
             .heap
-            .find_field(field.class, None, || budget.charge(host, Resource::Fuel, 1))?;
-        let ordinal = if let Some(link) = prior {
-            link.ordinal.checked_add(1).ok_or(Fault::Overflow)?
-        } else {
-            0
-        };
-        if !accepts(ordinal) {
+            .prepare_field(field, || budget.charge(host, Resource::Fuel, 1))?;
+        if !accepts(link.ordinal) {
             return Err(Fault::InvalidState);
         }
-        let link = FieldLink {
-            field,
-            ordinal,
-            previous: self.heap.cursor.last_field,
-        };
         let index = self.heap.push(host, budget, Entry::ClassField(link))?;
         self.heap.cursor.last_field = Some(index);
         self.commit();

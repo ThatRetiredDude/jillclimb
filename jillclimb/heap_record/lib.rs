@@ -32,6 +32,7 @@ pub enum Record {
         key: PropertyKey,
         descriptor: Option<Descriptor>,
     },
+    ClassField(ClassField),
     ForIn(Option<ObjectId>),
     ForInKey {
         owner: u32,
@@ -50,6 +51,12 @@ impl Record {
         W: Writer,
     {
         match *self {
+            Self::ClassField(field) => {
+                out.u8(12)?;
+                out.u32(field.class.index())?;
+                write_key(out, field.key)?;
+                out.u32(field.initializer.index())
+            }
             Self::ForIn(object) => {
                 out.u8(10)?;
                 write_index(out, object.map(ObjectId::index))
@@ -101,10 +108,7 @@ impl Record {
             } => {
                 out.u8(5)?;
                 out.u32(owner.index())?;
-                match key {
-                    PropertyKey::String(id) => out.value(Value::String(id))?,
-                    PropertyKey::Symbol(id) => out.value(Value::Symbol(id))?,
-                }
+                write_key(out, key)?;
                 out.flag(descriptor.is_some())?;
                 if let Some(d) = descriptor {
                     out.flag(d.configurable)?;
@@ -135,6 +139,11 @@ impl Record {
         R: Reader,
     {
         match input.u8()? {
+            12 => Ok(Self::ClassField(ClassField {
+                class: ObjectId::new(input.u32()?),
+                key: read_key(input)?,
+                initializer: ObjectId::new(input.u32()?),
+            })),
             10 => Ok(Self::ForIn(read_index(input)?.map(ObjectId::new))),
             9 => Ok(Self::ForInKey {
                 owner: input.u32()?,
@@ -158,16 +167,7 @@ impl Record {
             }),
             5 => {
                 let owner = ObjectId::new(input.u32()?);
-                let key = match input.value()? {
-                    Value::String(id) => PropertyKey::String(id),
-                    Value::Symbol(id) => PropertyKey::Symbol(id),
-                    Value::Undefined
-                    | Value::Null
-                    | Value::Boolean(_)
-                    | Value::Number(_)
-                    | Value::Object(_)
-                    | Value::BigInt(_) => return Err(SnapshotError::Invalid),
-                };
+                let key = read_key(input)?;
                 let descriptor = if input.flag()? {
                     let configurable = input.flag()?;
                     let enumerable = input.flag()?;
@@ -199,6 +199,15 @@ impl Record {
             _ => Err(SnapshotError::Invalid),
         }
     }
+}
+
+/// One instance field. The evaluated key and initializer are private
+/// to this class definition and never appear among its own property keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClassField {
+    pub class: ObjectId,
+    pub key: PropertyKey,
+    pub initializer: ObjectId,
 }
 
 /// Only the live suffix of a level's keys is pending. Consumed entries
@@ -504,4 +513,37 @@ where
         _ => return Err(SnapshotError::Invalid),
     };
     Ok(kind)
+}
+
+fn write_key<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    key: PropertyKey,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    match key {
+        PropertyKey::String(id) => out.value(Value::String(id)),
+        PropertyKey::Symbol(id) => out.value(Value::Symbol(id)),
+    }
+}
+
+fn read_key<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<PropertyKey, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    match input.value()? {
+        Value::String(id) => Ok(PropertyKey::String(id)),
+        Value::Symbol(id) => Ok(PropertyKey::Symbol(id)),
+        Value::Undefined
+        | Value::Null
+        | Value::Boolean(_)
+        | Value::Number(_)
+        | Value::Object(_)
+        | Value::BigInt(_) => Err(SnapshotError::Invalid),
+    }
 }

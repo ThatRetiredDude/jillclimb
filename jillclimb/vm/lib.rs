@@ -898,6 +898,17 @@ impl<H: Runtime> State<H> {
                         .map_err(|_| SnapshotError::Invalid)?;
                 }
             }
+            heap.check_fields(&mut input, |field, ordinal| {
+                let Some(code) = programs.get(CodeId(field.program)) else {
+                    return false;
+                };
+                vm_function::valid_field(
+                    code,
+                    FunctionId(field.class),
+                    FunctionId(field.initializer),
+                    ordinal,
+                )
+            })?;
         }
         for &resource in Resource::ALL {
             if self.budget.used(resource) != checkpoint.budget().used(resource) {

@@ -5,7 +5,7 @@
 use core::convert::Infallible;
 use core::pin::pin;
 
-use bytecode::{FunctionId, FunctionKind, Instruction, Program, Register, Target};
+use bytecode::{Function, FunctionId, FunctionKind, Instruction, Program, Register, Target};
 use call::{Arguments, ErrorKind, Source};
 use cursor::Cursor;
 use environment::EnvironmentHost;
@@ -140,14 +140,7 @@ impl Field {
             return Err(Fault::InvalidState);
         }
         let class = FunctionId(function);
-        let meta = program
-            .function(closure.function)
-            .ok_or(Fault::InvalidState)?;
-        if meta.kind != FunctionKind::Initializer
-            || program.function(class).ok_or(Fault::InvalidState)?.kind != FunctionKind::Class
-        {
-            return Err(Fault::InvalidState);
-        }
+        let meta = field_meta(program, class, closure.function).ok_or(Fault::InvalidState)?;
         let (slots, units) = Closure::capacity(meta)?;
         let slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
         pin!(heap.reserve(host, budget, slots, units)).await?;
@@ -199,6 +192,37 @@ fn capture<E>(context: &Cursor, function: FunctionId) -> Result<Closure, Fault<E
         function,
         environment: context.current,
     })
+}
+
+/// Roles and ordinal must match the retained, verified program both at
+/// initial attachment and before a staged realm can resume execution.
+pub fn valid_field<B>(
+    program: &Program<B>,
+    class: FunctionId,
+    initializer: FunctionId,
+    index: u32,
+) -> bool
+where
+    B: AsRef<[u8]>,
+{
+    field_meta(program, class, initializer).is_some() && permits(program, class, index)
+}
+
+fn field_meta<B>(
+    program: &Program<B>,
+    class: FunctionId,
+    initializer: FunctionId,
+) -> Option<Function>
+where
+    B: AsRef<[u8]>,
+{
+    let meta = program.function(initializer)?;
+    if meta.kind != FunctionKind::Initializer
+        || program.function(class)?.kind != FunctionKind::Class
+    {
+        return None;
+    }
+    Some(meta)
 }
 
 fn permits<B>(program: &Program<B>, class: FunctionId, index: u32) -> bool

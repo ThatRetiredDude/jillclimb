@@ -1748,10 +1748,16 @@ fn instance_fields() {
         assert_eq!(heap.own_key_count(&host, &mut budget, a), Ok(0));
         let mut data = Packet::default();
         let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
-        assert_eq!(
-            heap.write_snapshot(&mut out),
-            Err(SnapshotError::Fault(Fault::Unsupported))
-        );
+        heap.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let live = host.live.get();
+        assert!(matches!(
+            finish(Heap::read_snapshot(&host, &mut resumed, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        assert_eq!(host.live.get(), live);
         let mut batch = heap.batch();
         let initializer = batch
             .create_object(&host, &mut budget, closure(2, 1), None)

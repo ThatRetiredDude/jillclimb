@@ -38,6 +38,7 @@ interpreter_library(
         "//jillclimb/vm_dynamic",
         "//jillclimb/vm_flow",
         "//jillclimb/vm_forward",
+        "//jillclimb/vm_function",
         "//jillclimb/vm_generator",
         "//jillclimb/vm_step",
     ],
