@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use call::ErrorKind;
 use coerce::to_number;
 use descriptor_read::Read;
@@ -40,7 +42,7 @@ where
     let Some(descriptor) = heap.own(host, budget, object, key)? else {
         return Ok(Value::Undefined);
     };
-    heap.reserve(host, budget, SLOTS, UNITS).await?;
+    pin!(heap.reserve(host, budget, SLOTS, UNITS)).await?;
     let mut batch = heap.batch();
     let result = from_descriptor(host, budget, &mut batch, descriptor)?;
     budget.check(host)?;
@@ -64,14 +66,31 @@ where
     let Value::Object(attributes) = attributes else {
         return Ok(Definition::Error(ErrorKind::Type));
     };
-    let Some(mut update) = to_descriptor(host, budget, heap, attributes)? else {
+    let Some(update) = to_descriptor(host, budget, heap, attributes)? else {
         return Ok(Definition::Error(ErrorKind::Type));
     };
+    pin!(apply(host, budget, heap, object, key, update)).await
+}
+
+/// Define an already converted descriptor. Callers that allow guest calls
+/// must resolve object-valued array lengths before reaching this operation.
+pub async fn apply<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    key: PropertyKey,
+    mut update: Partial,
+) -> Result<Definition, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
     if let Some(error) = normalize_length(host, budget, heap, object, key, &mut update)? {
         return Ok(Definition::Error(error));
     }
     if heap.extensible(object)? && heap.own(host, budget, object, key)?.is_none() {
-        heap.reserve(host, budget, 1, 0).await?;
+        pin!(heap.reserve(host, budget, 1, 0)).await?;
     }
     if heap.define(host, budget, object, key, update)? {
         Ok(Definition::Applied)
@@ -119,15 +138,10 @@ where
     else {
         return Ok(None);
     };
-    let PropertyKey::String(id) = key else {
-        return Ok(None);
-    };
-    if !matches!(heap.kind(object)?, ObjectKind::Array { .. })
-        || heap.string(id)? != b"length".map(u16::from)
-    {
+    if !is_array_length(heap, object, key)? {
         return Ok(None);
     }
-    // TODO(anp) resume both independently observable conversions for objects.
+    // TODO(anp) route remaining direct callers through property_definition.
     if matches!(value, Value::Object(_)) {
         return Err(Fault::Unsupported);
     }
@@ -139,6 +153,21 @@ where
     };
     *value = Value::Number(f64::from(length));
     Ok(None)
+}
+
+pub fn is_array_length<H>(
+    heap: &Heap<H>,
+    object: ObjectId,
+    key: PropertyKey,
+) -> Result<bool, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let PropertyKey::String(id) = key else {
+        return Ok(false);
+    };
+    Ok(matches!(heap.kind(object)?, ObjectKind::Array { .. })
+        && heap.string(id)? == b"length".map(u16::from))
 }
 
 /// ECMA-262 `FromPropertyDescriptor` for an existing, complete property.
