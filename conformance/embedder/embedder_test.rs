@@ -107,6 +107,11 @@ fn parse_comparison() {
     assert_ne!(parse("({1.0: 3})"), parse("({'1.0': 3})"));
     assert_ne!(parse("({x: 3})"), parse("({y: 3})"));
     assert_ne!(parse("({x: 3})"), parse("({[x]: 3})"));
+    let setter = parse("({__proto__: null})");
+    assert_eq!(setter, parse("({'__proto__': null})"));
+    assert_ne!(setter, parse("({['__proto__']: null})"));
+    assert_ne!(setter, parse("({__proto__})"));
+    assert_ne!(setter, parse("({set __proto__(p) {}})"));
     assert_ne!(parse("x.y"), parse("x[y]"));
     assert_ne!(parse("x?.y.z"), parse("(x?.y).z"));
     assert_ne!(parse("new f()"), parse("f()"));

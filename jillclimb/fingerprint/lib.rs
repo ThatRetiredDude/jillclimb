@@ -36,6 +36,7 @@ pub fn normalized(source: &str, nodes: &[Node]) -> Option<u64> {
                         matches!(
                             node.kind,
                             Kind::Property
+                                | Kind::PrototypeSetter
                                 | Kind::Method
                                 | Kind::Getter
                                 | Kind::Setter
