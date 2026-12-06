@@ -168,6 +168,8 @@ pub struct Ordered {
     suite: Suite,
     pending: VecDeque<Pending>,
     submitted: usize,
+    unsupported_matches: Option<BufWriter<File>>,
+    rejected: usize,
 }
 
 impl Ordered {
@@ -182,10 +184,21 @@ impl Ordered {
     }
 
     fn workers(shard: Option<Shard>) -> Result<Self> {
+        let unsupported_matches = if shard.is_some() {
+            let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR")?;
+            let path = Path::new(&dir).join("unsupported_matches.tsv");
+            let mut report = BufWriter::new(File::create(path)?);
+            writeln!(report, "case\tobservation\tmissing")?;
+            Some(report)
+        } else {
+            None
+        };
         Ok(Self {
             suite: Suite::workers(WORKERS, shard)?,
             pending: VecDeque::new(),
             submitted: 0,
+            unsupported_matches,
+            rejected: 0,
         })
     }
 
@@ -196,6 +209,24 @@ impl Ordered {
         id: String,
         expected: &str,
     ) -> Result<()> {
+        self.submit_checked(mode, parts, id, expected, None)
+    }
+
+    /// Keep prerequisites and expectations in this host. Every assigned
+    /// request reaches the interpreter without either field.
+    pub fn submit_checked(
+        &mut self,
+        mode: &'static str,
+        parts: &[&[u8]],
+        id: String,
+        expected: &str,
+        missing: Option<&str>,
+    ) -> Result<()> {
+        if let Some(names) = missing
+            && (!valid_id(names) || self.unsupported_matches.is_none())
+        {
+            return Err("invalid unsupported-match evidence".into());
+        }
         let ordinal = self.submitted;
         self.submitted = ordinal.checked_add(1).ok_or("request ordinal overflow")?;
         if let Some(shard) = self.suite.shard
@@ -215,6 +246,7 @@ impl Ordered {
             mode,
             id,
             expected: expected.to_owned(),
+            missing: missing.map(str::to_owned),
         });
         Ok(())
     }
@@ -225,14 +257,33 @@ impl Ordered {
             .suite
             .receive(case.lane, case.mode)
             .map_err(|error| format!("{}: {error}", case.id))?;
-        self.suite
-            .record(&case.id, result == case.expected, &result)?;
+        let mut passed = result == case.expected;
+        if passed
+            && (result == "ok" || result.starts_with("throw "))
+            && let Some(missing) = case.missing
+        {
+            // Retain both the raw runtime reply and its reason for zero
+            // credit. Syntax and link errors precede runtime prerequisites.
+            let report = self
+                .unsupported_matches
+                .as_mut()
+                .ok_or("missing unsupported-match ledger")?;
+            writeln!(report, "{}\t{result}\t{missing}", case.id)?;
+            self.rejected += 1;
+            self.suite.unsupported = true;
+            passed = false;
+        }
+        self.suite.record(&case.id, passed, &result)?;
         Ok(case.lane)
     }
 
     pub fn finish(mut self) -> Result<()> {
         while !self.pending.is_empty() {
             self.record_first()?;
+        }
+        if let Some(mut report) = self.unsupported_matches {
+            report.flush()?;
+            println!("unsupported matches={}", self.rejected);
         }
         self.suite.finish()
     }
@@ -266,6 +317,7 @@ struct Pending {
     mode: &'static str,
     id: String,
     expected: String,
+    missing: Option<String>,
 }
 
 struct Worker {

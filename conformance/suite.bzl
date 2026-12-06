@@ -28,7 +28,7 @@ def suite(name, src, count, digest, paths = {}, data = [], compile_data = [], kn
         args = ["--nocapture"],
         compile_data = compile_data,
         data = data + files.values(),
-        deps = ["//conformance/harness"],
+        deps = ["//conformance/harness"] + (["//conformance/support"] if name == "test262" else []),
         env = env,
         size = "large" if count > 100000 else "medium",
         # Each ordered test action runs four interpreter processes.

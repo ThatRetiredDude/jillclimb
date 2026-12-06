@@ -49,7 +49,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             _ => {}
         }
-        writeln!(output, "ok {ordinal}")?;
+        match mode {
+            b"success" => writeln!(output, "ok")?,
+            b"throw" => writeln!(output, "throw TypeError")?,
+            b"parse" => writeln!(output, "parse SyntaxError")?,
+            b"link" => writeln!(output, "resolution SyntaxError")?,
+            _ => writeln!(output, "ok {ordinal}")?,
+        }
         output.flush()?;
         match mode {
             b"ordered" if stride != 1 && ordinal == 2 => fs::write(&marker, [])?,
@@ -67,6 +73,25 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn probe(control: Option<&str>) -> harness::Result<()> {
     let mut suite = harness::Ordered::sharded()?;
     for ordinal in 1..=33 {
+        if control == Some("prerequisites") {
+            let (mode, expected, missing) = match ordinal {
+                1 => ("success", "ok", Some("Missing")),
+                5 => ("throw", "throw TypeError", Some("First,Second")),
+                9 => ("parse", "parse SyntaxError", Some("Missing")),
+                13 => ("link", "resolution SyntaxError", Some("Missing")),
+                17 => ("throw", "throw TypeError", None),
+                21 => ("throw", "throw RangeError", Some("Missing")),
+                _ => ("success", "ok", None),
+            };
+            suite.submit_checked(
+                mode,
+                &[b"\0\xff\n", b""],
+                ordinal.to_string(),
+                expected,
+                missing,
+            )?;
+            continue;
+        }
         let id = if ordinal == 2 && control == Some("duplicate") {
             1
         } else {

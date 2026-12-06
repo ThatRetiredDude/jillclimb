@@ -87,11 +87,42 @@ fn complete_shards() -> Result<()> {
         assert_eq!(
             String::from_utf8(output.stdout)?,
             format!(
-                "transport_test: shard {index}/4, inventory=33 (564f36ba39a54150), assigned={count} recorded={count} PASS={count} XFAIL=0 XPASS=0 FAIL=0 unsupported=0\n"
+                "unsupported matches=0\ntransport_test: shard {index}/4, inventory=33 (564f36ba39a54150), assigned={count} recorded={count} PASS={count} XFAIL=0 XPASS=0 FAIL=0 unsupported=0\n"
             )
         );
     }
     assert!(seen.into_iter().all(|seen| seen));
+    Ok(())
+}
+
+/// Only runtime matches lose credit for a missing prerequisite. Preserve
+/// all raw replies and require an exact, separate ledger of rejected matches.
+#[test]
+fn unsupported_matches() -> Result<()> {
+    let dir = Path::new(&env::var("TEST_TMPDIR")?).join("matches");
+    fs::create_dir(&dir)?;
+    let output = probe(&dir, 0)?.arg("prerequisites").output()?;
+    assert!(!output.status.success());
+    let log = String::from_utf8(output.stdout)?;
+    assert!(log.contains("unsupported matches=2\n"));
+    assert!(log.contains("PASS=6 XFAIL=0 XPASS=0 FAIL=3 unsupported=2"));
+    assert_eq!(
+        fs::read_to_string(dir.join("unsupported_matches.tsv"))?,
+        "case\tobservation\tmissing\n1\tok\tMissing\n5\tthrow TypeError\tFirst,Second\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("results.tsv"))?,
+        "case\tverdict\tobservation\n\
+        1\tFAIL\tok\n\
+        5\tFAIL\tthrow TypeError\n\
+        9\tPASS\tparse SyntaxError\n\
+        13\tPASS\tresolution SyntaxError\n\
+        17\tPASS\tthrow TypeError\n\
+        21\tFAIL\tthrow TypeError\n\
+        25\tPASS\tok\n\
+        29\tPASS\tok\n\
+        33\tPASS\tok\n"
+    );
     Ok(())
 }
 

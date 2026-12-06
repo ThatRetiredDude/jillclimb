@@ -10,10 +10,13 @@ use std::path::Path;
 use std::str::Lines;
 
 use harness::{Ordered, Result};
+use support::Support;
 
 type Files = BTreeMap<String, Vec<u8>>;
 
 struct Metadata<'a> {
+    esid: &'a str,
+    features: Vec<&'a str>,
     flags: Vec<&'a str>,
     includes: Vec<&'a str>,
     expected: String,
@@ -26,6 +29,8 @@ impl<'a> Metadata<'a> {
         let (_, rest) = source.split_once("/*---").ok_or("missing frontmatter")?;
         let (frontmatter, _) = rest.split_once("---*/").ok_or("unterminated frontmatter")?;
         let mut meta = Self {
+            esid: "",
+            features: Vec::new(),
             flags: Vec::new(),
             includes: Vec::new(),
             expected: "ok".into(),
@@ -41,6 +46,10 @@ impl<'a> Metadata<'a> {
                         _ => return Err(format!("unknown flag {flag}").into()),
                     }
                 }
+            } else if let Some(value) = line.strip_prefix("esid:") {
+                meta.esid = value.trim();
+            } else if let Some(value) = line.strip_prefix("features:") {
+                meta.features = list(value, &mut lines)?;
             } else if let Some(value) = line.strip_prefix("includes:") {
                 meta.includes = list(value, &mut lines)?;
             } else if line.starts_with("negative:") {
@@ -123,12 +132,14 @@ fn files(root: &Path) -> Result<Vec<String>> {
 /// resolve relative to the program. Async success requires the completion signal.
 fn execute(
     suite: &mut Ordered,
+    support: &Support,
     path: &str,
     source: &str,
     harness: &Files,
     fixtures: Option<&Files>,
 ) -> Result<()> {
     let meta = Metadata::parse(source)?;
+    let missing = support.missing(meta.esid, &meta.features);
     let asynchronous = meta.flags.contains(&"async");
     let mode = match (meta.flags.contains(&"module"), asynchronous) {
         (true, true) => "async-module",
@@ -172,7 +183,13 @@ fn execute(
         };
         let mut parts = vec![code.as_bytes()];
         parts.extend_from_slice(&context);
-        suite.submit(mode, &parts, format!("{path}:{variant}"), &meta.expected)?;
+        suite.submit_checked(
+            mode,
+            &parts,
+            format!("{path}:{variant}"),
+            &meta.expected,
+            missing.as_deref(),
+        )?;
     }
     Ok(())
 }
@@ -211,12 +228,21 @@ fn run() -> Result<()> {
     if fixtures.values().map(Files::len).sum::<usize>() != 313 {
         return Err("fixture inventory differs from pinned Test262".into());
     }
+    let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR")?;
+    let support = Support::probe(fs::File::create(Path::new(&dir).join("support.tsv"))?)?;
     let mut suite = Ordered::sharded()?;
     for path in programs {
         let (dir, _) = path.rsplit_once('/').ok_or("missing test directory")?;
         let source = fs::read_to_string(test.join(&path))?;
-        execute(&mut suite, &path, &source, &harness, fixtures.get(dir))
-            .map_err(|error| format!("{path}: {error}"))?;
+        execute(
+            &mut suite,
+            &support,
+            &path,
+            &source,
+            &harness,
+            fixtures.get(dir),
+        )
+        .map_err(|error| format!("{path}: {error}"))?;
     }
     suite.finish()
 }
