@@ -38,6 +38,7 @@ host_test(
     deps = [
         ":heap",
         "//jillclimb/bootstrap",
+        "//jillclimb/call",
         "//jillclimb/collator_style",
         "//jillclimb/date_style",
         "//jillclimb/display_style",
@@ -48,7 +49,9 @@ host_test(
         "//jillclimb/heap_record",
         "//jillclimb/intrinsic",
         "//jillclimb/iterator_state",
+        "//jillclimb/list_format",
         "//jillclimb/list_style",
+        "//jillclimb/locale_array",
         "//jillclimb/number_style",
         "//jillclimb/number_unit",
         "//jillclimb/numbering_system",

@@ -86,6 +86,14 @@ impl HeapHost for Provider {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ListOp {
+    Locale,
+    Text,
+    Parts,
+    Options,
+}
+
 #[derive(Default, Clone, Copy)]
 enum Request {
     #[default]
@@ -1732,6 +1740,179 @@ fn number_formatter_links() {
         false,
     );
     image(Locale::English, "en", System::Latn, bound, 2, false);
+}
+
+async fn list_output(
+    op: ListOp,
+    host: &Provider,
+    budget: &mut Budget,
+    heap: &mut Heap<Provider>,
+    resume: locale_array::Resume,
+    tag: Value,
+    tags: &mut [Value],
+) -> Result<Value, Fault<ParseBoolError>> {
+    use call::{BuiltinStep, Call, CallStep, WorkStep};
+    use list_format::{Output, render, resolved};
+    let format = list_style::Format::default();
+    match op {
+        ListOp::Locale => {
+            let call = Call {
+                args: &[tag],
+                receiver: Value::Null,
+                new_target: None,
+            };
+            let result =
+                pin!(resume.resume(host, budget, heap, call, tags, Ok(Value::Undefined))).await?;
+            let WorkStep::Run(CallStep::Complete(BuiltinStep::Return(value))) = result else {
+                panic!("{result:?}")
+            };
+            Ok(value)
+        }
+        ListOp::Text => {
+            pin!(render(
+                host,
+                budget,
+                heap,
+                format,
+                Output::Text,
+                &[tag, tag]
+            ))
+            .await
+        }
+        ListOp::Parts => {
+            pin!(render(
+                host,
+                budget,
+                heap,
+                format,
+                Output::Parts,
+                &[tag, tag]
+            ))
+            .await
+        }
+        ListOp::Options => pin!(resolved(host, budget, heap, format)).await,
+    }
+}
+
+/// Interrupt both list services at each output reservation. A typed
+/// failure or dropped future leaves no partial result or pending request.
+#[test]
+fn interrupted_list_growth() {
+    use call::{Call, WorkStep};
+    use locale_array::Service;
+    for policy in [Policy::default(), Policy::permissive()] {
+        for op in [ListOp::Locale, ListOp::Text, ListOp::Parts, ListOp::Options] {
+            for strings in [true, false] {
+                for (request, cancel) in [
+                    (Request::Refuse, false),
+                    (Request::Short, false),
+                    (Request::Long, false),
+                    (Request::Delay, false),
+                    (Request::Delay, true),
+                ] {
+                    let host = Provider::default();
+                    let mut budget = Budget::new(&policy);
+                    let mut heap = Heap::new();
+                    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+                    finish(heap.reserve(&host, &mut budget, roots + 3, 5)).unwrap();
+                    heap.initialize_roots(&host, &mut budget).unwrap();
+                    let proto = heap
+                        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+                        .unwrap();
+                    heap.install_intrinsic(Intrinsic::ObjectPrototype, proto)
+                        .unwrap();
+                    let array = heap
+                        .create_object(
+                            &host,
+                            &mut budget,
+                            ObjectKind::Array {
+                                length: 0,
+                                writable: true,
+                            },
+                            Some(proto),
+                        )
+                        .unwrap();
+                    heap.install_intrinsic(Intrinsic::ArrayPrototype, array)
+                        .unwrap();
+                    let id = heap.intern_str(&host, &mut budget, "IW-il").unwrap();
+                    let tag = Value::String(id);
+                    let call = Call {
+                        args: &[tag],
+                        receiver: Value::Null,
+                        new_target: None,
+                    };
+                    let start =
+                        finish(Service::Canonical.begin(&host, &mut budget, &mut heap, call))
+                            .unwrap();
+                    let WorkStep::Prepare { slots: 1, resume } = start else {
+                        panic!("{start:?}")
+                    };
+                    let mut tags = [Value::Null];
+                    let slots = heap.slot_count().unwrap();
+                    let bytes = budget.used(Resource::MemoryBytes);
+                    let target = if strings { &host.units } else { &host.slots };
+                    target.set(request);
+                    {
+                        let mut run = pin!(list_output(
+                            op,
+                            &host,
+                            &mut budget,
+                            &mut heap,
+                            resume,
+                            tag,
+                            &mut tags
+                        ));
+                        let mut cx = Context::from_waker(Waker::noop());
+                        let poll = run.as_mut().poll(&mut cx);
+                        match request {
+                            Request::Refuse => {
+                                assert!(matches!(poll, Poll::Ready(Err(Fault::Host(_)))))
+                            }
+                            Request::Short | Request::Long => {
+                                assert!(matches!(poll, Poll::Ready(Err(Fault::Capacity))))
+                            }
+                            Request::Delay => {
+                                assert!(poll.is_pending());
+                                assert_eq!(host.live.get(), if strings { 4 } else { 3 });
+                                if cancel {
+                                    host.cancelled.set(true);
+                                    assert!(matches!(
+                                        run.poll(&mut cx),
+                                        Poll::Ready(Err(Fault::Cancelled))
+                                    ));
+                                    host.cancelled.set(false);
+                                }
+                            }
+                            Request::Ready => unreachable!(),
+                        }
+                    }
+                    target.set(Request::Ready);
+                    assert_eq!(tags, [Value::Null]);
+                    assert_eq!(host.live.get(), 2);
+                    assert_eq!(heap.slot_count().unwrap(), slots);
+                    assert_eq!(heap.string(id).unwrap(), b"IW-il".map(u16::from));
+                    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+                    assert_eq!(budget.used(Resource::HostOperations), 0);
+                    let result = finish(list_output(
+                        op,
+                        &host,
+                        &mut budget,
+                        &mut heap,
+                        resume,
+                        tag,
+                        &mut tags,
+                    ));
+                    if cancel {
+                        assert_eq!(result, Err(Fault::Cancelled));
+                    } else {
+                        result.unwrap();
+                    }
+                    drop(heap);
+                    assert_eq!(host.live.get(), 0);
+                }
+            }
+        }
+    }
 }
 
 /// List options carry no guest links. Every defined token pair round-trips,
