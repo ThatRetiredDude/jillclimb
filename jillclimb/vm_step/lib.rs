@@ -152,22 +152,7 @@ impl Action {
             Instruction::Move { dst, src } => Step::Write(dst, read(slots, src)?),
             Instruction::Jump { target } => Step::Jump(target),
             Instruction::Branch { test, when, target } => {
-                let value = read(slots, test)?;
-                let nullish = matches!(value, Value::Undefined | Value::Null);
-                let taken = match when {
-                    Condition::Truthy | Condition::Falsy => {
-                        let truthy = if let Some(heap) = heap {
-                            coerce::to_boolean(heap, value)?
-                        } else {
-                            to_boolean(value)?
-                        };
-                        truthy == (when == Condition::Truthy)
-                    }
-                    Condition::Nullish => nullish,
-                    Condition::NotNullish => !nullish,
-                    _ => return Err(Fault::Unsupported),
-                };
-                if taken {
+                if taken(slots, test, when, heap)? {
                     Step::Jump(target)
                 } else {
                     Step::Next
@@ -343,6 +328,32 @@ impl HeapAction {
                 }
             }
         })
+    }
+}
+
+fn taken<H>(
+    slots: &[Value],
+    test: Register,
+    when: Condition,
+    heap: Option<&Heap<H>>,
+) -> Result<bool, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let value = read(slots, test)?;
+    let nullish = matches!(value, Value::Undefined | Value::Null);
+    match when {
+        Condition::Truthy | Condition::Falsy => {
+            let truthy = if let Some(heap) = heap {
+                coerce::to_boolean(heap, value)?
+            } else {
+                to_boolean(value)?
+            };
+            Ok(truthy == (when == Condition::Truthy))
+        }
+        Condition::Nullish => Ok(nullish),
+        Condition::NotNullish => Ok(!nullish),
+        _ => Err(Fault::Unsupported),
     }
 }
 
