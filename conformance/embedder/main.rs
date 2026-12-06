@@ -344,8 +344,9 @@ fn test262(
         Ok(program) => program,
         Err(error) => return Ok(Reply::compilation(error)),
     };
-    // TODO(anp) Link fixtures and enable blocking agents when supported.
-    if goal == Goal::Module || can_block == b"true" {
+    // TODO(anp) Enable blocking agents when supported. Until a module
+    // loader is supplied, static requests fail before module execution.
+    if can_block == b"true" {
         return Ok(Reply::Unsupported);
     }
     if let Err(error) = run(Services::install(realm)) {
@@ -363,7 +364,7 @@ fn test262(
             }
         }
     }
-    let asynchronous = mode == "async-script";
+    let asynchronous = matches!(mode, "async-script" | "async-module");
     if asynchronous && services.signal() != Signal::Pending {
         return Ok(Reply::Failure);
     }

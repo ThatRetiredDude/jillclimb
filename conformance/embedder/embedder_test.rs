@@ -90,6 +90,39 @@ fn test_phases() {
     assert_ne!(context("async-script", "1;", "2;"), "ok\n");
 }
 
+/// The module goal isolates declarations, inherits the global prelude
+/// and distinguishes parse errors, denied dependencies and guest throws.
+#[test]
+fn standalone_modules() {
+    let module = |source| {
+        request_parts(
+            "module",
+            &[
+                source,
+                "root.js",
+                "default",
+                "harness/globals.js",
+                "let local = 3; function read() { return local; }",
+                "./irrelevant.js",
+                "/*",
+            ],
+        )
+    };
+    assert_eq!(
+        module("export let local = 4; if (this !== undefined || read() !== 3) throw 1;"),
+        "ok\n"
+    );
+    assert_eq!(module("with ({}) {}"), "parse SyntaxError\n");
+    assert_eq!(module("export const x = 1; x = 2;"), "throw TypeError\n");
+    assert_eq!(module("import './absent.js'; throw 1;"), "unsupported\n");
+    let asynchronous = |source| request_parts("async-module", &[source, "root.js", "default"]);
+    assert_eq!(asynchronous("export default 1;"), "failure\n");
+    assert_eq!(
+        asynchronous("Promise.resolve().then(function(){print('Test262:AsyncTestComplete')});"),
+        "ok\n"
+    );
+}
+
 /// Reused helper code must execute in each fresh global environment.
 /// A changed script under the same filename must never use the old code.
 #[test]
