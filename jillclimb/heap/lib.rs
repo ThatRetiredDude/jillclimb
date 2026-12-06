@@ -21,6 +21,7 @@ use value::{ExportId, ObjectId, ParameterId, PrivateId, PropertyKey, StringId, S
 
 pub use heap_record::ClassField;
 pub use heap_storage::copy;
+pub use namespace::{PropertyRead, Target as NamespaceTarget};
 pub use object_kind::{ArrayIteration, GeneratorState, ObjectKind};
 pub use private_element::{PrivateElement, PrivateSet};
 
@@ -377,6 +378,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::ClassField(_)
             | Entry::Private(_)
             | Entry::Export { .. }
+            | Entry::Namespace(_)
             | Entry::ForIn(_)
             | Entry::ForInKey(_)
             | Entry::Property(_) => Err(Fault::InvalidState),
@@ -434,6 +436,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::ClassField(_)
             | Entry::Private(_)
             | Entry::Export { .. }
+            | Entry::Namespace(_)
             | Entry::ForIn(_)
             | Entry::ForInKey(_)
             | Entry::Property(_) => Err(Fault::InvalidState),
@@ -1172,14 +1175,25 @@ impl<H: HeapHost> Heap<H> {
         id: ObjectId,
         key: PropertyKey,
     ) -> Result<Option<Descriptor>, Fault<H::Error>> {
+        self.read_property(host, budget, id, key)?.ordinary()
+    }
+
+    pub fn read_property(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        key: PropertyKey,
+    ) -> Result<PropertyRead, Fault<H::Error>> {
         let mut next = Some(id);
         while let Some(id) = next {
-            if let Some(descriptor) = self.own(host, budget, id, key)? {
-                return Ok(Some(descriptor));
+            let property = self.read_own(host, budget, id, key)?;
+            if property.is_present() {
+                return Ok(property);
             }
             next = self.prototype(id)?;
         }
-        Ok(None)
+        Ok(PropertyRead::Absent)
     }
 
     /// Read a string property without interning a missing name. Stored
@@ -1192,16 +1206,26 @@ impl<H: HeapHost> Heap<H> {
         id: ObjectId,
         units: &[u16],
     ) -> Result<Option<Descriptor>, Fault<H::Error>> {
-        let mut found = None;
+        self.read_named(host, budget, id, units)?.ordinary()
+    }
+
+    pub fn read_named(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        units: &[u16],
+    ) -> Result<PropertyRead, Fault<H::Error>> {
+        let mut found = PropertyRead::Absent;
         if let Some(key) = self.find(host, budget, units)? {
-            found = self.lookup(host, budget, id, PropertyKey::String(key))?;
+            found = self.read_property(host, budget, id, PropertyKey::String(key))?;
         } else {
             let mut next = Some(id);
             while let Some(id) = next {
                 budget.charge(host, Resource::Fuel, 1)?;
                 let object = self.object(id)?;
-                found = self.virtual_property(object.kind, units)?;
-                if found.is_some() {
+                if let Some(desc) = self.virtual_property(object.kind, units)? {
+                    found = PropertyRead::Present(desc);
                     break;
                 }
                 next = object.prototype;
@@ -1273,10 +1297,39 @@ impl<H: HeapHost> Heap<H> {
         id: ObjectId,
         key: PropertyKey,
     ) -> Result<Option<Descriptor>, Fault<H::Error>> {
+        self.read_own(host, budget, id, key)?.ordinary()
+    }
+
+    pub fn read_own(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        key: PropertyKey,
+    ) -> Result<PropertyRead, Fault<H::Error>> {
         let object = self.object(id)?;
-        Ok(self
-            .locate(host, budget, object, key)?
-            .map(|p| p.descriptor))
+        if let (ObjectKind::ModuleNamespace { mut exports, .. }, PropertyKey::String(name)) =
+            (object.kind, key)
+        {
+            self.string(name)?;
+            budget.charge(host, Resource::Fuel, 1)?;
+            while let Some(index) = exports {
+                budget.charge(host, Resource::Fuel, 1)?;
+                let entry = self.namespace_entry(id, index)?;
+                if entry.name == name {
+                    let value = self.namespace_value(entry.target)?;
+                    budget.check(host)?;
+                    return Ok(PropertyRead::export(value));
+                }
+                exports = entry.next;
+            }
+            return Ok(PropertyRead::Absent);
+        }
+        if let Some(property) = self.locate(host, budget, object, key)? {
+            Ok(PropertyRead::Present(property.descriptor))
+        } else {
+            Ok(PropertyRead::Absent)
+        }
     }
 
     /// Count all own keys without interning virtual names. This lets callers
@@ -1291,6 +1344,12 @@ impl<H: HeapHost> Heap<H> {
         let mut count = offset(keys.units)?
             .checked_add(usize::from(keys.virtual_length))
             .ok_or(Fault::Overflow)?;
+        let mut exports = keys.exports;
+        while let Some(index) = exports {
+            budget.charge(host, Resource::Fuel, 1)?;
+            exports = self.namespace_entry(id, index)?.next;
+            count = count.checked_add(1).ok_or(Fault::Overflow)?;
+        }
         let mut next = keys.head;
         while let Some(index) = next {
             budget.charge(host, Resource::Fuel, 1)?;
@@ -1325,8 +1384,14 @@ impl<H: HeapHost> Heap<H> {
         } else {
             0
         };
+        let exports = if let ObjectKind::ModuleNamespace { exports, .. } = object.kind {
+            exports
+        } else {
+            None
+        };
         Ok(OwnKeys {
             id,
+            exports,
             head: object.last,
             after: None,
             virtual_length,
@@ -1423,6 +1488,19 @@ impl<H: HeapHost> Heap<H> {
     ) -> Result<bool, Fault<H::Error>> {
         self.writable(offset(id.index())?)?;
         let mut object = self.object(id)?;
+        if matches!(object.kind, ObjectKind::ModuleNamespace { .. })
+            && matches!(key, PropertyKey::String(_))
+        {
+            let Some(current) = self.own(host, budget, id, key)? else {
+                return Ok(false);
+            };
+            let Kind::Data { value, .. } = current.kind else {
+                return Err(Fault::InvalidState);
+            };
+            self.check_descriptor(descriptor.complete())?;
+            budget.check(host)?;
+            return Ok(namespace::compatible(value, descriptor));
+        }
         let current = self.locate(host, budget, object, key)?;
         if matches!(object.kind, ObjectKind::Array { .. })
             && matches!(current, Some(Located { index: None, .. }))
@@ -1657,9 +1735,13 @@ impl<H: HeapHost> Heap<H> {
         id: ObjectId,
         key: PropertyKey,
     ) -> Result<bool, Fault<H::Error>> {
-        let Some(Located { index, descriptor }) =
-            self.locate(host, budget, self.object(id)?, key)?
-        else {
+        let object = self.object(id)?;
+        if matches!(object.kind, ObjectKind::ModuleNamespace { .. })
+            && matches!(key, PropertyKey::String(_))
+        {
+            return Ok(!self.read_own(host, budget, id, key)?.is_present());
+        }
+        let Some(Located { index, descriptor }) = self.locate(host, budget, object, key)? else {
             return Ok(true);
         };
         if !descriptor.configurable {
@@ -1723,6 +1805,115 @@ impl<H: HeapHost> Heap<H> {
         property.parameter = Some(id);
         self.cursor.slots = next;
         Ok(id)
+    }
+
+    /// Reserve the namespace identity before attaching any exports so that
+    /// modules may refer to their own or each other's namespaces.
+    pub async fn create_namespace(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        program: u32,
+    ) -> Result<ObjectId, Fault<H::Error>> {
+        let tag = PropertyKey::Symbol(self.well_known(WellKnownSymbol::ToStringTag)?);
+        pin!(self.reserve(host, budget, 3, namespace::TAG.len())).await?;
+        let mut batch = self.batch();
+        let text = batch.intern(host, budget, &namespace::TAG)?;
+        let object = batch.create_object(host, budget, ObjectKind::Ordinary, None)?;
+        let desc = Partial::value(Value::String(text));
+        if !batch.define(host, budget, object, tag, desc)? {
+            return Err(Fault::InvalidState);
+        }
+        batch.prevent_extensions(host, budget, object)?;
+        batch.set_kind(
+            object,
+            ObjectKind::ModuleNamespace {
+                program,
+                exports: None,
+            },
+        )?;
+        budget.check(host)?;
+        batch.commit();
+        Ok(object)
+    }
+
+    /// Attach a smaller key to an unpublished shell during instantiation.
+    /// The list is immutable once a module body can observe the namespace.
+    pub fn prepend_export(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: ObjectId,
+        name: StringId,
+        target: NamespaceTarget,
+    ) -> Result<(), Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        self.writable(offset(owner.index())?)?;
+        let ObjectKind::ModuleNamespace { program, exports } = self.kind(owner)? else {
+            return Err(Fault::InvalidState);
+        };
+        self.namespace_value(target)?;
+        let text = self.string(name)?;
+        if let Some(head) = exports {
+            let first = self.namespace_entry(owner, head)?;
+            if !namespace::precedes(text, self.string(first.name)?, || {
+                budget.charge(host, Resource::Fuel, 1)
+            })? {
+                return Err(Fault::InvalidState);
+            }
+        }
+        let index = self.cursor.slots;
+        let id = encode(index)?;
+        let next = index.checked_add(1).ok_or(Fault::Overflow)?;
+        let slots = self.available_slots()?;
+        let [object, entry] = slots
+            .get_disjoint_mut([offset(owner.index())?, index])
+            .map_err(|_| Fault::Capacity)?;
+        let Entry::Object(object) = &mut object.0 else {
+            return Err(Fault::InvalidState);
+        };
+        budget.check(host)?;
+        entry.0 = Entry::Namespace(namespace::Export {
+            owner,
+            name,
+            target,
+            next: exports,
+        });
+        object.kind = ObjectKind::ModuleNamespace {
+            program,
+            exports: Some(id),
+        };
+        self.cursor.slots = next;
+        Ok(())
+    }
+
+    fn namespace_value(&self, target: NamespaceTarget) -> Result<Option<Value>, Fault<H::Error>> {
+        match target {
+            NamespaceTarget::Cell(id) => self.export(id),
+            NamespaceTarget::Namespace(id) => {
+                if !matches!(self.kind(id)?, ObjectKind::ModuleNamespace { .. }) {
+                    return Err(Fault::InvalidState);
+                }
+                Ok(Some(Value::Object(id)))
+            }
+        }
+    }
+
+    fn namespace_entry(
+        &self,
+        owner: ObjectId,
+        index: u32,
+    ) -> Result<namespace::Export, Fault<H::Error>> {
+        let Entry::Namespace(entry) = self.slot(index)? else {
+            return Err(Fault::InvalidState);
+        };
+        if entry.owner != owner
+            || index <= owner.index()
+            || entry.next.is_some_and(|id| id >= index)
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(entry)
     }
 
     /// A module binding without a value is still in the temporal dead zone.
@@ -1889,6 +2080,7 @@ impl<H: HeapHost> Heap<H> {
                 Entry::Private(_)
                 // TODO(anp) Encode live bindings once restore can verify environment owners.
                 | Entry::Export { .. }
+                | Entry::Namespace(_)
                 | Entry::Parameter(_)
                 | Entry::Property(Property {
                     parameter: Some(_), ..
@@ -2201,6 +2393,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::Private(_)
                 | Entry::Parameter(_)
                 | Entry::Export { .. }
+                | Entry::Namespace(_)
                 | Entry::Template { .. } => {
                     return Err(SnapshotError::Invalid);
                 }
@@ -2548,6 +2741,7 @@ impl<H: HeapHost> Heap<H> {
             }
             ObjectKind::HostFunction(Some(_))
             | ObjectKind::HtmlDda(Some(_))
+            | ObjectKind::ModuleNamespace { .. }
             | ObjectKind::Generator(_)
             | ObjectKind::Arguments { .. }
             | ObjectKind::Collection(_)
@@ -3029,6 +3223,7 @@ pub struct ForInKey {
 #[derive(Clone, Copy)]
 pub struct OwnKeys {
     id: ObjectId,
+    exports: Option<u32>,
     head: Option<u32>,
     after: Option<Rank>,
     virtual_length: bool,
@@ -3049,6 +3244,12 @@ impl OwnKeys {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
+        if let Some(index) = self.exports {
+            let entry = heap.namespace_entry(self.id, index)?;
+            budget.check(host)?;
+            self.exports = entry.next;
+            return Ok(Some(PropertyKey::String(entry.name)));
+        }
         if self.unit < self.units {
             let next = self.unit.checked_add(1).ok_or(Fault::Overflow)?;
             let id = if let Some(id) = heap.find_index(host, budget, self.unit)? {
@@ -3777,6 +3978,7 @@ enum Entry {
     },
     Object(Object),
     Property(Property),
+    Namespace(namespace::Export),
     Parameter(Value),
     ClassField(FieldLink),
     Private(Link),
@@ -3855,6 +4057,14 @@ impl Growth {
     }
 }
 
+/// The outcome of checking or applying a namespace integrity level.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NamespaceIntegrity {
+    Satisfied,
+    Rejected,
+    Uninitialized,
+}
+
 /// ECMA-262 integrity levels for own properties.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Integrity {
@@ -3863,6 +4073,33 @@ pub enum Integrity {
 }
 
 impl<H: HeapHost> Heap<H> {
+    /// Seal, freeze and integrity queries inspect exports in key order.
+    /// A freeze fails at the first writable export, before reading later ones.
+    pub fn namespace_integrity(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        level: Integrity,
+    ) -> Result<NamespaceIntegrity, Fault<H::Error>> {
+        let ObjectKind::ModuleNamespace { mut exports, .. } = self.kind(id)? else {
+            return Err(Fault::InvalidState);
+        };
+        while let Some(index) = exports {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let entry = self.namespace_entry(id, index)?;
+            if self.namespace_value(entry.target)?.is_none() {
+                return Ok(NamespaceIntegrity::Uninitialized);
+            }
+            if level == Integrity::Frozen {
+                return Ok(NamespaceIntegrity::Rejected);
+            }
+            exports = entry.next;
+        }
+        budget.check(host)?;
+        Ok(NamespaceIntegrity::Satisfied)
+    }
+
     /// Test all own properties, including non-enumerable properties and symbols.
     /// String indices and their length already satisfy both integrity levels.
     pub fn test_integrity(
@@ -3875,6 +4112,13 @@ impl<H: HeapHost> Heap<H> {
         budget.charge(host, Resource::Fuel, 1)?;
         let object = self.object(id)?;
         object.check_ordinary_elements()?;
+        if matches!(object.kind, ObjectKind::ModuleNamespace { .. }) {
+            return match self.namespace_integrity(host, budget, id, level)? {
+                NamespaceIntegrity::Uninitialized => Err(Fault::Unsupported),
+                NamespaceIntegrity::Satisfied => Ok(true),
+                NamespaceIntegrity::Rejected => Ok(false),
+            };
+        }
         let frozen = level == Integrity::Frozen;
         if object.extensible
             || frozen && matches!(object.kind, ObjectKind::Array { writable: true, .. })
@@ -3909,6 +4153,15 @@ impl<H: HeapHost> Heap<H> {
         budget.charge(host, Resource::Fuel, 1)?;
         let start = offset(id.index())?;
         self.writable(start)?;
+        if matches!(self.kind(id)?, ObjectKind::ModuleNamespace { .. }) {
+            return if self.namespace_integrity(host, budget, id, level)?
+                == NamespaceIntegrity::Satisfied
+            {
+                Ok(())
+            } else {
+                Err(Fault::Unsupported)
+            };
+        }
         let slots = self.slots.write()?;
         let slots = slots.get_mut(..self.cursor.slots).ok_or(Fault::Capacity)?;
         let Entry::Object(mut object) = slots.get(start).ok_or(Fault::InvalidState)?.0 else {

@@ -454,7 +454,8 @@ where
         }
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
-        ObjectKind::Arguments { .. }
+        ObjectKind::ModuleNamespace { .. }
+        | ObjectKind::Arguments { .. }
         | ObjectKind::Generator(_)
         | ObjectKind::Collection(_)
         | ObjectKind::CollectionIterator(_) => Err(Fault::Unsupported.into()),

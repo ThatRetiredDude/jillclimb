@@ -3632,3 +3632,100 @@ fn live_exports() {
         assert_eq!(budget.check(&host), Err(Fault::Cancelled));
     }
 }
+
+/// A namespace's keys are available before initialization and preserve
+/// lexical order even for numeric names. Aliases share the same live cell.
+#[test]
+fn namespace_keys() {
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = finish(bootstrap::initialize(&host, &mut budget)).unwrap();
+    let ns = finish(heap.create_namespace(&host, &mut budget, 0)).unwrap();
+    assert!(!heap.extensible(ns).unwrap());
+    assert_eq!(heap.prototype(ns).unwrap(), None);
+    finish(heap.reserve(&host, &mut budget, 12, 5)).unwrap();
+    let ten = heap.intern_index(&host, &mut budget, 10).unwrap();
+    let two = heap.intern_index(&host, &mut budget, 2).unwrap();
+    let z = heap.intern(&host, &mut budget, &[122]).unwrap();
+    let mut batch = heap.batch();
+    let cell = batch.create_export(&host, &mut budget, 1, None).unwrap();
+    batch.commit();
+    let target = heap::NamespaceTarget::Cell(cell);
+    heap.prepend_export(
+        &host,
+        &mut budget,
+        ns,
+        z,
+        heap::NamespaceTarget::Namespace(ns),
+    )
+    .unwrap();
+    for key in [two, ten] {
+        heap.prepend_export(&host, &mut budget, ns, key, target)
+            .unwrap();
+    }
+    for key in [ten, two] {
+        assert_eq!(
+            heap.prepend_export(&host, &mut budget, ns, key, target),
+            Err(Fault::InvalidState)
+        );
+    }
+    let tag = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToStringTag).unwrap());
+    let key = PropertyKey::String(ten);
+    assert!(matches!(
+        heap.read_own(&host, &mut budget, ns, key).unwrap(),
+        heap::PropertyRead::Uninitialized
+    ));
+    assert!(!heap.delete(&host, &mut budget, ns, key).unwrap());
+    assert_eq!(heap.own_key_count(&host, &mut budget, ns).unwrap(), 4);
+    let mut keys = heap.own_keys(&host, &mut budget, ns).unwrap();
+    for expected in [key, PropertyKey::String(two), PropertyKey::String(z), tag] {
+        assert_eq!(
+            keys.next(&host, &mut budget, &mut heap).unwrap(),
+            Some(expected)
+        );
+    }
+    assert_eq!(keys.next(&host, &mut budget, &mut heap).unwrap(), None);
+    for v in [
+        Value::Undefined,
+        Value::Number(f64::NAN),
+        Value::Number(-0.0),
+    ] {
+        heap.set_export(&host, &mut budget, cell, v).unwrap();
+        let other = PropertyKey::String(two);
+        let d = heap.own(&host, &mut budget, ns, other).unwrap().unwrap();
+        let Kind::Data {
+            value,
+            writable: true,
+        } = d.kind
+        else {
+            panic!("live data")
+        };
+        assert!(value.same_value(v));
+        assert!(d.enumerable && !d.configurable);
+        assert!(
+            heap.define(&host, &mut budget, ns, key, Partial::value(v))
+                .unwrap()
+        );
+        assert!(
+            !heap
+                .define(
+                    &host,
+                    &mut budget,
+                    ns,
+                    key,
+                    Partial::value(Value::Number(0.0))
+                )
+                .unwrap()
+        );
+    }
+    assert!(
+        heap.test_integrity(&host, &mut budget, ns, Integrity::Sealed)
+            .unwrap()
+    );
+    assert!(
+        !heap
+            .test_integrity(&host, &mut budget, ns, Integrity::Frozen)
+            .unwrap()
+    );
+    assert!(!heap.delete(&host, &mut budget, ns, tag).unwrap());
+}
