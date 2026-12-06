@@ -68,6 +68,7 @@ pub struct Native {
     target: Option<Invocation>,
     destination: Option<Register>,
     resume: Option<Resume>,
+    tail: bool,
 }
 
 impl Native {
@@ -76,6 +77,7 @@ impl Native {
             target,
             destination: None,
             resume: None,
+            tail: false,
         }
     }
 
@@ -86,6 +88,24 @@ impl Native {
             new_target: target.new_target,
             args,
         })
+    }
+
+    /// Discard only continuations that have finished all observable work.
+    /// A strict tail chain can pass through bound functions and proxies.
+    const fn forwards(&self) -> bool {
+        if let Some(Resume::Method(Method::Builtin(next))) = &self.resume {
+            return next.forwards();
+        }
+        if !self.tail {
+            return false;
+        }
+        if let Some(Resume::Method(Method::ProxyCall(next))) = &self.resume {
+            return next.forwards();
+        }
+        matches!(
+            self.resume,
+            Some(Resume::Forward(vm_forward::Resume::Forwarded))
+        )
     }
 
     /// A parked Array factory has no parent register or new target.
@@ -160,6 +180,7 @@ impl Native {
             let Some(target) = self.target.as_mut() else {
                 return Err(Fault::InvalidState);
             };
+            self.tail = false;
             return Ok((target.destination.take(), state.take_output()));
         }
         if self.draining().is_none() {
@@ -663,12 +684,59 @@ where
         advance(self.host, stack, &step, Resume::Fields)
     }
 
+    fn entry(
+        &self,
+        stack: &mut Stack<'_, H, Activation>,
+        target: &mut Invocation,
+    ) -> Result<Entry, Fault<H::Error>> {
+        if stack.is_empty() || target.new_target.is_some() {
+            return Ok(Entry::Push);
+        }
+        let view = stack.top()?;
+        if let Activation::Native(native) = view.context
+            && native.forwards()
+            && let Some(caller) = native.target
+            && caller.new_target.is_none()
+            && target.destination.is_none()
+        {
+            target.destination = caller.destination;
+            return Ok(Entry::Replace);
+        }
+        if let Activation::Guest(caller) = view.context
+            && caller.function.is_some()
+            && let Some(dst) = target.destination
+        {
+            let code = caller.code.ok_or(Fault::InvalidState)?;
+            let program = self.programs.borrowed(code)?;
+            if tail_call::returns_call(self.host, view.budget, &program, caller, dst)? {
+                target.destination = caller.destination;
+                return Ok(Entry::Replace);
+            }
+        }
+        Ok(Entry::Push)
+    }
+
+    async fn enter_native(
+        &self,
+        stack: &mut Stack<'_, H, Activation>,
+        target: &mut Invocation,
+        registers: usize,
+        args: Arguments<'_>,
+    ) -> Result<(), Fault<H::Error>> {
+        let entry = self.entry(stack, target)?;
+        let frame = Activation::Native(Native {
+            tail: matches!(entry, Entry::Replace),
+            ..Native::new(Some(*target))
+        });
+        pin!(entry.enter(self.host, stack, frame, registers, args)).await
+    }
+
     /// Stage spread and reflection arguments only after the target checks.
     /// Ordinary calls never hold these working values on the native stack.
     async fn stage(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        target: Invocation,
+        mut target: Invocation,
         args: PendingArgs,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
@@ -676,8 +744,7 @@ where
             PendingArgs::List(list) => self.heap.argument_count(list)?,
             PendingArgs::ArrayLike(_) => 0,
         };
-        let frame = Activation::Native(Native::new(Some(target)));
-        pin!(stack.push(host, frame, count, Arguments::Values(&[]))).await?;
+        pin!(self.enter_native(stack, &mut target, count, Arguments::Values(&[]))).await?;
         let step = match args {
             PendingArgs::List(list) => {
                 let view = stack.top()?;
@@ -695,7 +762,7 @@ where
     async fn guest(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        target: Invocation,
+        mut target: Invocation,
         args: Arguments<'_>,
         new_target: Option<Construction>,
     ) -> Result<Flow, Fault<H::Error>> {
@@ -709,6 +776,7 @@ where
         else {
             return Err(Fault::InvalidState);
         };
+        let entry = self.entry(stack, &mut target)?;
         let target = Invocation {
             callee: target.callee,
             receiver: target.receiver,
@@ -737,7 +805,7 @@ where
             return Ok(Flow::Error(ErrorKind::Type));
         };
         let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
-        pin!(stack.push(host, Activation::Guest(context), registers, args)).await?;
+        pin!(entry.enter(host, stack, Activation::Guest(context), registers, args)).await?;
         if meta.kind.is_async() && !meta.kind.is_generator() {
             return Ok(Flow::Async(Async::Start));
         }
@@ -748,11 +816,11 @@ where
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
         kind: ObjectKind,
-        target: Invocation,
+        mut target: Invocation,
         args: Arguments<'_>,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
-        pin!(stack.push(host, Activation::Native(Native::new(Some(target))), 0, args)).await?;
+        pin!(self.enter_native(stack, &mut target, 0, args)).await?;
         if matches!(kind, ObjectKind::BoundFunction { .. }) {
             let step = pin!(vm_forward::bound(host, self.heap, stack, target)).await?;
             return advance(host, stack, &step, Resume::Forward);
@@ -982,10 +1050,13 @@ where
             .first()
             .copied()
             .unwrap_or(Value::Undefined);
-        stack.pop()?;
-        // The intrinsic reaction has no public entry point. Require a
-        // Promise job to be the direct caller of an await handler.
-        if stack.is_empty()
+        let Activation::Native(native) = stack.pop()? else {
+            return Err(Fault::InvalidState);
+        };
+        // Dropping an intervening tail caller cannot make its call a
+        // direct invocation of an intrinsic reaction by a Promise job.
+        if native.tail
+            || stack.is_empty()
             || !matches!(
                 stack.top()?.context,
                 Activation::Native(Native {
@@ -1379,6 +1450,30 @@ where
 enum Work {
     Begin(builtin_work::Method),
     Resume(builtin_work::Resume, Result<Value, Value>),
+}
+
+enum Entry {
+    Push,
+    Replace,
+}
+
+impl Entry {
+    async fn enter<H>(
+        self,
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        frame: Activation,
+        registers: usize,
+        args: Arguments<'_>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: FrameHost<Activation>,
+    {
+        match self {
+            Self::Push => pin!(stack.push(host, frame, registers, args)).await,
+            Self::Replace => pin!(stack.replace(host, frame, registers, args)).await,
+        }
+    }
 }
 
 pub enum CallArgs<'a> {

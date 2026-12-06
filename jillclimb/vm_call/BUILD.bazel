@@ -37,6 +37,7 @@ interpreter_library(
         "//jillclimb/promise_builtin",
         "//jillclimb/proxy_builtin",
         "//jillclimb/proxy_call",
+        "//jillclimb/tail_call",
         "//jillclimb/temporal_builtin",
         "//jillclimb/value",
         "//jillclimb/view_access",
