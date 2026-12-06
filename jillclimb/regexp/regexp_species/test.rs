@@ -1,15 +1,15 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use call::{BuiltinStep, ErrorKind};
+use call::{BuiltinStep, CallStep, ErrorKind, Source};
 use coerce::ascii_string;
 use heap::{Heap, ObjectKind};
 use host::{Local, run};
 use intrinsic::{Intrinsic, WellKnownSymbol};
-use policy::{Budget, Policy};
+use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Descriptor;
 use regexp_instance::{LastIndex, create};
-use regexp_species::{Constructed, construct};
+use regexp_species::{Constructed, Resume, Step, begin, construct, resume};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 fn instance(heap: &mut Heap<Local>, budget: &mut Budget, flags: &[u8]) -> ObjectId {
@@ -130,4 +130,213 @@ fn overrides() {
     };
     assert!(modes.sticky && !modes.global);
     assert_eq!(Value::String(slots(&heap, matcher).1), valid);
+}
+
+fn install_getter(
+    heap: &mut Heap<Local>,
+    budget: &mut Budget,
+    object: ObjectId,
+    key: PropertyKey,
+    getter: ObjectId,
+) {
+    run(heap.reserve(&Local, budget, 1, 0)).unwrap();
+    let descriptor = Descriptor {
+        configurable: true,
+        enumerable: false,
+        kind: property::Kind::Accessor {
+            get: Some(getter),
+            set: None,
+        },
+    };
+    assert!(
+        heap.define(&Local, budget, object, key, descriptor.into())
+            .unwrap()
+    );
+}
+
+fn called(step: Step, getter: ObjectId, target: ObjectId) -> Resume {
+    let Step::Other(CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    }) = step
+    else {
+        panic!("{step:?}")
+    };
+    assert_eq!(callee, getter);
+    assert_eq!(receiver, Value::Object(target));
+    assert!(args.as_ref().is_empty());
+    resume
+}
+
+/// A constructor getter runs on the receiver. The species getter runs
+/// on that constructor and an invalid return prevents any flags lookup.
+#[test]
+fn ordered_callbacks() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = run(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let id = instance(&mut heap, &mut budget, b"g");
+    let fun = heap.intrinsic(Intrinsic::String).unwrap();
+    let ctor_key = PropertyKey::String(
+        run(ascii_string(&Local, &mut budget, &mut heap, b"constructor")).unwrap(),
+    );
+    let flags_key =
+        PropertyKey::String(run(ascii_string(&Local, &mut budget, &mut heap, b"flags")).unwrap());
+    install_getter(&mut heap, &mut budget, id, ctor_key, fun);
+    let step = run(begin(&Local, &mut budget, &mut heap, id)).unwrap();
+    let ctor = called(step, fun, id);
+    let step = run(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        ctor,
+        Ok(Value::Null),
+    ))
+    .unwrap();
+    assert!(matches!(
+        step,
+        Step::Other(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
+    ));
+    let sym = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species).unwrap());
+    let object = heap.intrinsic(Intrinsic::Object).unwrap();
+    install_getter(&mut heap, &mut budget, object, sym, fun);
+    let step = run(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        ctor,
+        Ok(Value::Object(object)),
+    ))
+    .unwrap();
+    let species = called(step, fun, object);
+    install_getter(&mut heap, &mut budget, id, flags_key, fun);
+    let step = run(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        species,
+        Ok(Value::Object(id)),
+    ))
+    .unwrap();
+    assert!(matches!(
+        step,
+        Step::Other(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
+    ));
+    let step = run(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        species,
+        Ok(Value::Object(fun)),
+    ))
+    .unwrap();
+    let flags = called(step, fun, id);
+    let text = run(ascii_string(&Local, &mut budget, &mut heap, b"?vgg")).unwrap();
+    // Later mutations must not trigger a second species read.
+    define(&mut heap, &mut budget, id, ctor_key, Value::Null);
+    let step = run(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        flags,
+        Ok(Value::String(text)),
+    ))
+    .unwrap();
+    let Step::Ready(request) = step else {
+        panic!("{step:?}")
+    };
+    assert!(request.modes.global && request.modes.unicode && !request.modes.sticky);
+    let CallStep::Forward {
+        callee,
+        receiver,
+        new_target,
+        args: Source::Values(args),
+        resume: 42,
+    } = request.forward(42)
+    else {
+        panic!()
+    };
+    assert_eq!(callee, fun);
+    assert_eq!(new_target, Some(fun));
+    assert_eq!(receiver, Value::Undefined);
+    assert_eq!(args.as_ref(), [Value::Object(id), Value::String(text)]);
+    for after in [ctor, species, flags] {
+        let step = run(resume(
+            &Local,
+            &mut budget,
+            &mut heap,
+            after,
+            Err(Value::Object(id)),
+        ))
+        .unwrap();
+        assert!(
+            matches!(step,Step::Other(CallStep::Complete(BuiltinStep::Throw(Value::Object(thrown)))) if thrown==id)
+        );
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(0));
+        let fault = run(resume(
+            &Local,
+            &mut Budget::new(&policy),
+            &mut heap,
+            after,
+            Ok(Value::Null),
+        ));
+        assert!(matches!(fault, Err(Fault::Exhausted(Resource::Fuel))));
+    }
+}
+
+/// Flags conversion preserves the string hint, the original object's
+/// identity and the intrinsic default selected for a null species.
+#[test]
+fn flags_conversion_after_default_species() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = run(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let id = instance(&mut heap, &mut budget, b"g");
+    let object = heap.intrinsic(Intrinsic::Object).unwrap();
+    let fun = heap.intrinsic(Intrinsic::String).unwrap();
+    let ctor = PropertyKey::String(
+        run(ascii_string(&Local, &mut budget, &mut heap, b"constructor")).unwrap(),
+    );
+    define(&mut heap, &mut budget, id, ctor, Value::Object(object));
+    let sym = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species).unwrap());
+    define(&mut heap, &mut budget, object, sym, Value::Null);
+    let flags =
+        PropertyKey::String(run(ascii_string(&Local, &mut budget, &mut heap, b"flags")).unwrap());
+    define(&mut heap, &mut budget, id, flags, Value::Object(object));
+    let exotic = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    define(&mut heap, &mut budget, object, exotic, Value::Object(fun));
+    let step = run(begin(&Local, &mut budget, &mut heap, id)).unwrap();
+    let Step::Other(CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume: after,
+    }) = step
+    else {
+        panic!("{step:?}")
+    };
+    assert_eq!(callee, fun);
+    assert_eq!(receiver, Value::Object(object));
+    let [Value::String(hint)] = args.as_ref() else {
+        panic!()
+    };
+    assert_eq!(heap.string(*hint).unwrap(), b"string".map(u16::from));
+    let step = run(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        after,
+        Ok(Value::Number(3.0)),
+    ))
+    .unwrap();
+    let Step::Ready(request) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(
+        request.constructor,
+        heap.intrinsic(Intrinsic::RegExp).unwrap()
+    );
+    assert_eq!(heap.string(request.flags).unwrap(), [51]);
+    assert_eq!(request.modes, Default::default());
 }

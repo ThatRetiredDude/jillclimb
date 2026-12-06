@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/primitive",
         "//jillclimb/property",
+        "//jillclimb/regexp/regexp_get",
         "//jillclimb/value",
     ],
 )

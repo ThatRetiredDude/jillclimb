@@ -24,6 +24,7 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 pub enum Op {
     String(Value),
     Number(Value),
+    Flags(ObjectId),
     LastIndex(ObjectId),
     LastLength(ObjectId),
     SetIndex(ObjectId, Value),
@@ -40,6 +41,7 @@ pub struct Resume(After);
 #[derive(Clone, Copy, Debug)]
 enum After {
     Get(Conversion),
+    Flags(regexp_get::Resume),
     Primitive(Conversion, primitive::Resume),
     Set,
 }
@@ -124,6 +126,10 @@ where
         Op::Number(value) => {
             return pin!(Conversion::Number.begin(host, budget, heap, value)).await;
         }
+        Op::Flags(id) => {
+            let step = pin!(regexp_get::begin_flags(host, budget, heap, id)).await?;
+            return pin!(flags(host, budget, heap, step)).await;
+        }
         Op::SetIndex(id, value) => return pin!(assign(host, budget, heap, id, value)).await,
         Op::LastIndex(id) => (id, last.as_slice(), Conversion::Raw),
         Op::LastLength(id) => (id, last.as_slice(), Conversion::Length),
@@ -166,12 +172,31 @@ where
     heap.check_value(value)?;
     match resume.0 {
         After::Get(how) => pin!(how.begin(host, budget, heap, value)).await,
+        After::Flags(after) => {
+            let step = pin!(regexp_get::resume(host, budget, heap, after, Ok(value))).await?;
+            pin!(flags(host, budget, heap, step)).await
+        }
         After::Primitive(how, after) => {
             let step = pin!(primitive::resume(host, budget, heap, after, Ok(value))).await?;
             pin!(how.finish(host, budget, heap, step)).await
         }
         After::Set => Ok(CallStep::Complete(BuiltinStep::Return(Value::Undefined))),
     }
+}
+
+async fn flags<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    step: CallStep<regexp_get::Resume>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let CallStep::Complete(BuiltinStep::Return(raw)) = step else {
+        return Ok(step.map_resume(|state| Resume(After::Flags(state))));
+    };
+    pin!(Conversion::String.begin(host, budget, heap, raw)).await
 }
 
 async fn assign<H>(

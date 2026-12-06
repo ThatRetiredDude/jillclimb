@@ -5,15 +5,15 @@
 
 use core::pin::pin;
 
-use call::{BuiltinStep, Call, ErrorKind};
-use coerce::to_string;
+use access::Get;
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, Intrinsic, RegExpMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Resource};
-use property::Kind;
 use regexp_host::PatternHost;
 use regexp_index::Modes;
-use regexp_instance::{constructor, get_flags, read};
+use regexp_instance::constructor;
+use regexp_steps::Op;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -23,6 +23,249 @@ pub enum Constructed {
     /// A new matcher and the iteration modes of the original flags string.
     Matcher(ObjectId, Modes),
     Abrupt(BuiltinStep),
+}
+
+/// Species and flags have been read. Nothing can observe a second lookup
+/// when a caller stages the arguments or resumes after constructing.
+#[derive(Clone, Copy, Debug)]
+pub struct Request {
+    pub receiver: ObjectId,
+    pub constructor: ObjectId,
+    pub flags: StringId,
+    pub modes: Modes,
+}
+
+impl Request {
+    pub const fn forward<R>(self, resume: R) -> CallStep<R>
+    where
+        R: Copy,
+    {
+        CallStep::Forward {
+            callee: self.constructor,
+            receiver: Value::Undefined,
+            new_target: Some(self.constructor),
+            args: Source::Values(Arguments::Two([
+                Value::Object(self.receiver),
+                Value::String(self.flags),
+            ])),
+            resume,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    Ready(Request),
+    Other(CallStep<Resume>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Resume {
+    receiver: ObjectId,
+    after: After,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Constructor,
+    Species,
+    Flags(ObjectId, regexp_steps::Resume),
+}
+
+fn selection<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    receiver: ObjectId,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    match access::named(host, budget, heap, receiver, &b"constructor".map(u16::from))? {
+        Get::Getter(callee) => Ok(CallStep::Call {
+            callee,
+            receiver: Value::Object(receiver),
+            args: Arguments::None,
+            resume: Resume {
+                receiver,
+                after: After::Constructor,
+            },
+        }),
+        Get::Value(value) => from_constructor(host, budget, heap, receiver, value),
+    }
+}
+
+fn from_constructor<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    receiver: ObjectId,
+    value: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if matches!(value, Value::Undefined) {
+        return selected(heap, Value::Undefined);
+    }
+    let Value::Object(ctor) = value else {
+        return Ok(CallStep::Complete(TYPE_ERROR));
+    };
+    let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species)?);
+    match access::get(host, budget, heap, ctor, key)? {
+        Get::Value(value) => selected(heap, value),
+        Get::Getter(callee) => {
+            if matches!(
+                heap.kind(callee)?,
+                ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Species))
+            ) {
+                return selected(heap, Value::Object(ctor));
+            }
+            Ok(CallStep::Call {
+                callee,
+                receiver: Value::Object(ctor),
+                args: Arguments::None,
+                resume: Resume {
+                    receiver,
+                    after: After::Species,
+                },
+            })
+        }
+    }
+}
+
+fn selected<H>(heap: &Heap<H>, value: Value) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if matches!(value, Value::Undefined | Value::Null) {
+        let id = heap.intrinsic(Intrinsic::RegExp)?;
+        return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(id))));
+    }
+    if let Value::Object(id) = value {
+        let kind = heap.kind(id)?;
+        if let ObjectKind::Builtin(method) = kind
+            && method.is_constructor()
+        {
+            return Ok(CallStep::Complete(BuiltinStep::Return(value)));
+        }
+        // TODO(anp) Query the program metadata before reading flags when
+        // the VM makes IsConstructor available to resumable built-ins.
+        if matches!(kind, ObjectKind::Function { .. }) {
+            return Err(Fault::Unsupported);
+        }
+    }
+    Ok(CallStep::Complete(TYPE_ERROR))
+}
+
+/// Native split uses only the constructor and keeps flags in temporary storage.
+pub fn species<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    receiver: ObjectId,
+) -> Result<Option<ObjectId>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let step = selection(host, budget, heap, receiver)?;
+    budget.check(host)?;
+    match regexp_get::immediate(step)? {
+        BuiltinStep::Return(Value::Object(id)) => Ok(Some(id)),
+        BuiltinStep::Error(ErrorKind::Type) => Ok(None),
+        BuiltinStep::Return(_) | BuiltinStep::Throw(_) | BuiltinStep::Error(_) => {
+            Err(Fault::InvalidState)
+        }
+    }
+}
+
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: ObjectId,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let step = selection(host, budget, heap, receiver)?;
+    pin!(prepare(host, budget, heap, receiver, step)).await
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    state: Resume,
+    result: Result<Value, Value>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => return Ok(Step::Other(CallStep::Complete(BuiltinStep::Throw(error)))),
+    };
+    heap.check_value(value)?;
+    let receiver = state.receiver;
+    let selection = match state.after {
+        After::Constructor => from_constructor(host, budget, heap, receiver, value)?,
+        After::Species => selected(heap, value)?,
+        After::Flags(ctor, pending) => {
+            let step = pin!(regexp_steps::resume(host, budget, heap, pending, Ok(value))).await?;
+            return finish(host, budget, heap, receiver, ctor, step);
+        }
+    };
+    pin!(prepare(host, budget, heap, receiver, selection)).await
+}
+
+async fn prepare<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: ObjectId,
+    selection: CallStep<Resume>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let CallStep::Complete(BuiltinStep::Return(Value::Object(ctor))) = selection else {
+        return Ok(Step::Other(selection));
+    };
+    let step = pin!(regexp_steps::begin(host, budget, heap, Op::Flags(receiver))).await?;
+    finish(host, budget, heap, receiver, ctor, step)
+}
+
+fn finish<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    receiver: ObjectId,
+    constructor: ObjectId,
+    step: CallStep<regexp_steps::Resume>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+        return Ok(Step::Other(step.map_resume(|pending| Resume {
+            receiver,
+            after: After::Flags(constructor, pending),
+        })));
+    };
+    let Value::String(flags) = value else {
+        return Err(Fault::InvalidState);
+    };
+    let modes = Modes::scan(host, budget, heap.string(flags)?)?;
+    Ok(Step::Ready(Request {
+        receiver,
+        constructor,
+        flags,
+        modes,
+    }))
 }
 
 /// `SpeciesConstructor` precedes the observable flags read. Splitting adds
@@ -37,22 +280,20 @@ pub async fn construct<H>(
 where
     H: HeapHost + PatternHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
-    let Some(target) = species(host, budget, heap, receiver)? else {
-        return Ok(Constructed::Abrupt(TYPE_ERROR));
+    let request = match pin!(begin(host, budget, heap, receiver)).await? {
+        Step::Ready(request) => request,
+        Step::Other(step) => return Ok(Constructed::Abrupt(regexp_get::immediate(step)?)),
     };
-    let result = pin!(get_flags(host, budget, heap, receiver)).await?;
-    let BuiltinStep::Return(raw) = result else {
-        return Ok(Constructed::Abrupt(result));
-    };
-    let Some(mut flags) = pin!(to_string(host, budget, heap, raw)).await? else {
-        return Ok(Constructed::Abrupt(TYPE_ERROR));
-    };
-    let modes = Modes::scan(host, budget, heap.string(flags)?)?;
+    let Request {
+        constructor: target,
+        mut flags,
+        modes,
+        ..
+    } = request;
     if force_sticky && !modes.sticky {
         flags = pin!(with_sticky(host, budget, heap, flags)).await?;
     }
-    // TODO(anp) invoke other constructors through the VM's guest call path.
+    // Direct callers handle only the intrinsic. Other requests use forward.
     if !matches!(
         heap.kind(target)?,
         ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor))
@@ -70,59 +311,6 @@ where
         BuiltinStep::Return(_) => Err(Fault::InvalidState),
         abrupt @ (BuiltinStep::Error(_) | BuiltinStep::Throw(_)) => Ok(Constructed::Abrupt(abrupt)),
     }
-}
-
-pub fn species<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    receiver: ObjectId,
-) -> Result<Option<ObjectId>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let default = heap.intrinsic(Intrinsic::RegExp)?;
-    let value = read(host, budget, heap, receiver, &b"constructor".map(u16::from))?;
-    if matches!(value, Value::Undefined) {
-        return Ok(Some(default));
-    }
-    let Value::Object(ctor) = value else {
-        return Ok(None);
-    };
-    let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species)?);
-    let Some(descriptor) = heap.lookup(host, budget, ctor, key)? else {
-        return Ok(Some(default));
-    };
-    let target = match descriptor.kind {
-        Kind::Data { value, .. } => value,
-        Kind::Accessor { get: None, .. } => Value::Undefined,
-        Kind::Accessor {
-            get: Some(getter), ..
-        } => {
-            // TODO(anp) resume after arbitrary species getters.
-            if !matches!(
-                heap.kind(getter)?,
-                ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Species))
-            ) {
-                return Err(Fault::Unsupported);
-            }
-            Value::Object(ctor)
-        }
-    };
-    if matches!(target, Value::Undefined | Value::Null) {
-        return Ok(Some(default));
-    }
-    let Value::Object(id) = target else {
-        return Ok(None);
-    };
-    let kind = heap.kind(id)?;
-    if let ObjectKind::Builtin(method) = kind {
-        return Ok(method.is_constructor().then_some(id));
-    }
-    if kind.is_callable() {
-        return Err(Fault::Unsupported);
-    }
-    Ok(None)
 }
 
 pub async fn with_sticky<H>(
