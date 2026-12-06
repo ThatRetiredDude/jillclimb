@@ -1,0 +1,180 @@
+//! Immutable code retained by closures and modules in a single realm.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::future::Future;
+use core::mem;
+
+use bytecode::{CodeHost, FunctionId, Program};
+use policy::{Budget, Fault, Host, Resource};
+
+/// Return exclusively owned, initialized slots. Both slice views must expose
+/// the same stable storage. A pending request must release storage on drop.
+pub trait ProgramHost: CodeHost {
+    type ProgramBuffer: AsRef<[ProgramSlot<Self::BytecodeBuffer>]>
+        + AsMut<[ProgramSlot<Self::BytecodeBuffer>]>;
+
+    fn program_buffer(
+        &self,
+        slots: usize,
+    ) -> impl Future<Output = Result<Self::ProgramBuffer, Self::Error>>;
+}
+
+/// Code references are local to this realm and remain stable across growth.
+pub struct Programs<H: ProgramHost> {
+    slots: Option<H::ProgramBuffer>,
+    count: u32,
+    capacity: usize,
+}
+
+impl<H: ProgramHost> Programs<H> {
+    pub const fn new() -> Self {
+        Self {
+            slots: None,
+            count: 0,
+            capacity: 0,
+        }
+    }
+
+    pub fn get(&self, id: CodeId) -> Option<&Program<H::BytecodeBuffer>> {
+        if id.0 >= self.count {
+            return None;
+        }
+        self.slots
+            .as_ref()?
+            .as_ref()
+            .get(usize::try_from(id.0).ok()?)?
+            .0
+            .as_ref()
+    }
+
+    /// Check an external closure reference against this realm's code table.
+    pub fn valid_function(&self, program: u32, function: u32) -> bool {
+        self.get(CodeId(program))
+            .is_some_and(|code| code.function(FunctionId(function)).is_some())
+    }
+
+    /// Retain once, when a program first needs to outlive this evaluation.
+    /// The code and its table entry commit together after all host operations.
+    pub async fn retain<B>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        program: &Program<B>,
+    ) -> Result<CodeId, Fault<H::Error>>
+    where
+        B: AsRef<[u8]>,
+    {
+        let id = CodeId(self.count);
+        let count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+        let size = usize::try_from(count).map_err(|_| Fault::Overflow)?;
+        let index = usize::try_from(self.count).map_err(|_| Fault::Overflow)?;
+        let (code, mut memory) = program.duplicate(host, budget).await?;
+        if size <= self.capacity {
+            let storage = self.slots.as_mut().ok_or(Fault::InvalidState)?;
+            let target = storage.as_mut().get_mut(index).ok_or(Fault::Capacity)?;
+            memory.charge(host, Resource::Fuel, 1)?;
+            target.0 = Some(code);
+            self.count = count;
+            memory.keep();
+            return Ok(id);
+        }
+        let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
+        let capacity =
+            memory.growth::<ProgramSlot<H::BytecodeBuffer>, _>(self.capacity, size, bound)?;
+        memory.charge(host, Resource::Fuel, capacity)?;
+        let mut slots = memory
+            .extend_storage(host, capacity, || host.program_buffer(capacity))
+            .await?;
+        let buffer = slots.as_mut();
+        if buffer.len() != capacity {
+            return Err(Fault::Capacity);
+        }
+        let (prefix, tail) = buffer.split_at_mut_checked(index).ok_or(Fault::Capacity)?;
+        let (last, spare) = tail.split_first_mut().ok_or(Fault::Capacity)?;
+        for slot in spare {
+            memory.check(host)?;
+            slot.0 = None;
+        }
+        if let Some(previous) = &mut self.slots {
+            Transfer {
+                source: previous.as_mut(),
+                target: prefix,
+                moved: 0,
+            }
+            .commit(host, &mut memory)?;
+        } else {
+            memory.check(host)?;
+        }
+        last.0 = Some(code);
+        self.slots = Some(slots);
+        self.capacity = capacity;
+        self.count = count;
+        memory.keep();
+        Ok(id)
+    }
+}
+
+impl<H: ProgramHost> Default for Programs<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CodeId(pub u32);
+
+/// The owned program is private so the host can initialize empty slots
+/// without being able to construct an executable from unverified data.
+pub struct ProgramSlot<B>(Option<Program<B>>);
+
+impl<B> Default for ProgramSlot<B> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+/// A move is reversible until the old storage charge is released.
+struct Transfer<'a, B> {
+    source: &'a mut [ProgramSlot<B>],
+    target: &'a mut [ProgramSlot<B>],
+    moved: usize,
+}
+
+impl<B> Transfer<'_, B> {
+    fn commit<H>(mut self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        if self.source.len() != self.target.len() {
+            return Err(Fault::Capacity);
+        }
+        let bytes = mem::size_of_val(self.source);
+        for (old, new) in self.source.iter_mut().zip(self.target.iter_mut()) {
+            budget.check(host)?;
+            if old.0.is_none() {
+                return Err(Fault::InvalidState);
+            }
+            self.moved = self.moved.checked_add(1).ok_or(Fault::Overflow)?;
+            mem::swap(old, new);
+        }
+        budget.check(host)?;
+        budget.release(Resource::MemoryBytes, bytes)?;
+        self.moved = 0;
+        Ok(())
+    }
+}
+
+impl<B> Drop for Transfer<'_, B> {
+    fn drop(&mut self) {
+        for (old, new) in self
+            .source
+            .iter_mut()
+            .zip(self.target.iter_mut())
+            .take(self.moved)
+        {
+            mem::swap(old, new);
+        }
+    }
+}
