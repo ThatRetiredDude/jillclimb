@@ -2,11 +2,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use call::{BuiltinStep, ErrorKind};
+use call::BuiltinStep;
 use heap::{Heap, HeapHost};
 use number_localize::Localized;
 use number_round::WIDTH;
-use number_style::Options;
 use policy::{Budget, Fault, Resource};
 use value::Value;
 
@@ -22,20 +21,12 @@ pub async fn locale_string<H>(
 where
     H: HeapHost,
 {
-    // The only available locale is English with Latin digits. Locale lists
-    // still require complete validation before inspecting any options.
-    if let Err(error) = locale_list::first(host, budget, heap, locales).await? {
-        return Ok(BuiltinStep::Error(error));
-    }
-    if matches!(options, Value::Null) {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
-    }
-    if !matches!(options, Value::Undefined) {
-        // TODO(anp) resolve non-default digit and presentation options.
-        return Err(Fault::Unsupported);
-    }
+    let resolved = match number_options::resolve(host, budget, heap, locales, options).await? {
+        Ok(resolved) => resolved,
+        Err(error) => return Ok(BuiltinStep::Error(error)),
+    };
     let mut digits = [0; WIDTH];
-    let formatted = Localized::number(number, Options::default(), &mut digits)
+    let formatted = Localized::number(number, resolved.options, &mut digits)
         .map_err(|_| Fault::InvalidState)?;
     string(host, budget, heap, formatted).await
 }

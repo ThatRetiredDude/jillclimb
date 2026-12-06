@@ -1,0 +1,289 @@
+//! Resolve and render guest options using the same heap as Number.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use call::{BuiltinStep, ErrorKind};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use number_options::Resolved;
+use number_style::{Grouping, Options, Precision, Range};
+use policy::{Budget, Policy};
+use property::Descriptor;
+use value::{BigIntId, ObjectId, PropertyKey, Value};
+
+struct Realm {
+    budget: Budget,
+    heap: Heap<Local>,
+}
+
+impl Realm {
+    fn new() -> Self {
+        Self {
+            budget: Budget::new(&Policy::default()),
+            heap: Heap::new(),
+        }
+    }
+
+    fn text(&mut self, data: &str) -> Value {
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, data.len())).unwrap();
+        Value::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, data)
+                .unwrap(),
+        )
+    }
+
+    fn set(&mut self, id: ObjectId, key: &str, value: Value) {
+        ready(self.heap.reserve(&Local, &mut self.budget, 2, key.len())).unwrap();
+        let key = self.heap.intern_str(&Local, &mut self.budget, key).unwrap();
+        assert!(
+            self.heap
+                .define(
+                    &Local,
+                    &mut self.budget,
+                    id,
+                    PropertyKey::String(key),
+                    Descriptor::data(value).into(),
+                )
+                .unwrap()
+        );
+    }
+
+    fn object(&mut self, fields: &[(&str, &str)]) -> ObjectId {
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, 0)).unwrap();
+        let id = self
+            .heap
+            .create_object(&Local, &mut self.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        for &(name, data) in fields {
+            let v = self.text(data);
+            self.set(id, name, v);
+        }
+        id
+    }
+
+    fn parse(&mut self, locales: Value, options: Value) -> Result<Resolved, ErrorKind> {
+        ready(number_options::resolve(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            locales,
+            options,
+        ))
+        .unwrap()
+    }
+
+    fn options(&mut self, fields: &[(&str, &str)]) -> Result<Options, ErrorKind> {
+        let object = self.object(fields);
+        self.parse(Value::Undefined, Value::Object(object))
+            .map(|r| r.options)
+    }
+
+    fn format(&mut self, fields: &[(&str, &str)], number: f64) -> String {
+        let object = Value::Object(self.object(fields));
+        let step = ready(number_format_builtin::locale_string(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            number,
+            Value::Undefined,
+            object,
+        ))
+        .unwrap();
+        let BuiltinStep::Return(Value::String(id)) = step else {
+            panic!("{step:?}")
+        };
+        String::from_utf16(self.heap.string(id).unwrap()).unwrap()
+    }
+}
+
+/// Style and notation jointly determine the default fractional precision.
+#[test]
+fn presentation() {
+    let mut js = Realm::new();
+    assert_eq!(
+        js.format(&[("style", "currency"), ("currency", "jPy")], 1234.56),
+        "¥1,235"
+    );
+    assert_eq!(
+        js.format(
+            &[
+                ("style", "currency"),
+                ("currency", "USD"),
+                ("currencySign", "accounting")
+            ],
+            -1.2
+        ),
+        "($1.20)"
+    );
+    assert_eq!(
+        js.format(
+            &[
+                ("style", "currency"),
+                ("currency", "JPY"),
+                ("notation", "scientific")
+            ],
+            12.5
+        ),
+        "¥1.25E1"
+    );
+    assert_eq!(js.format(&[("style", "percent")], 0.995), "100%");
+    assert_eq!(
+        js.format(
+            &[
+                ("style", "unit"),
+                ("unit", "foot-per-meter"),
+                ("unitDisplay", "long")
+            ],
+            -3.0
+        ),
+        "-3 feet per meter"
+    );
+    assert_eq!(
+        js.format(
+            &[("notation", "compact"), ("compactDisplay", "long")],
+            1234.0
+        ),
+        "1.2 thousand"
+    );
+    assert_eq!(
+        js.format(
+            &[
+                ("minimumFractionDigits", "2"),
+                ("maximumFractionDigits", "2"),
+                ("roundingIncrement", "5"),
+                ("roundingMode", "halfEven")
+            ],
+            1.125
+        ),
+        "1.10"
+    );
+}
+
+/// Validate options even for an unrelated style and reject missing
+/// currency or unit before reading options that follow it.
+#[test]
+fn errors() {
+    let mut js = Realm::new();
+    for field in [
+        ("currency", "xyz1"),
+        ("currencyDisplay", "CODE"),
+        ("currencySign", "negative"),
+        ("unit", "metre"),
+        ("unitDisplay", "narrower"),
+        ("localeMatcher", "LOOKUP"),
+        ("numberingSystem", "xy"),
+        ("compactDisplay", "full"),
+        ("signDisplay", "sometimes"),
+        ("roundingIncrement", "3"),
+        ("roundingMode", "away"),
+        ("roundingPriority", "more"),
+        ("trailingZeroDisplay", "strip"),
+        ("minimumIntegerDigits", "21.1"),
+        ("maximumFractionDigits", "100.9"),
+        ("maximumSignificantDigits", "NaN"),
+    ] {
+        assert_eq!(js.options(&[field]), Err(ErrorKind::Range), "{field:?}");
+    }
+    for fields in [
+        [("style", "currency"), ("currencyDisplay", "invalid")],
+        [("style", "unit"), ("unitDisplay", "invalid")],
+        [
+            ("roundingIncrement", "5"),
+            ("minimumSignificantDigits", "1"),
+        ],
+    ] {
+        assert_eq!(js.options(&fields), Err(ErrorKind::Type));
+    }
+    let tag = js.text("EN-us-u-NU-LATN");
+    assert_eq!(
+        js.parse(tag, Value::Undefined).unwrap().locale,
+        "en-u-nu-latn"
+    );
+}
+
+/// Fraction properties are read before significant properties but
+/// conversion of inactive values must never take place.
+#[test]
+fn active_ranges() {
+    let mut js = Realm::new();
+    let object = js.object(&[("maximumSignificantDigits", "4.9")]);
+    js.set(
+        object,
+        "minimumFractionDigits",
+        Value::BigInt(BigIntId::new(0)),
+    );
+    let result = js.parse(Value::Undefined, Value::Object(object)).unwrap();
+    assert_eq!(
+        result.options.digits.precision(),
+        Precision::Significant(Range { min: 1, max: 4 })
+    );
+    let mixed = js.text("morePrecision");
+    js.set(object, "roundingPriority", mixed);
+    assert_eq!(
+        js.parse(Value::Undefined, Value::Object(object)),
+        Err(ErrorKind::Type)
+    );
+    js.set(object, "minimumSignificantDigits", Value::Number(6.0));
+    assert_eq!(
+        js.parse(Value::Undefined, Value::Object(object)),
+        Err(ErrorKind::Range)
+    );
+    let object = js.object(&[("roundingIncrement", "3")]);
+    js.set(
+        object,
+        "minimumSignificantDigits",
+        Value::BigInt(BigIntId::new(0)),
+    );
+    assert_eq!(
+        js.parse(Value::Undefined, Value::Object(object)),
+        Err(ErrorKind::Range)
+    );
+}
+
+/// Boolean false disables grouping while the string "false" means the
+/// notation-specific default. Inherited options remain observable.
+#[test]
+fn grouping() {
+    let mut js = Realm::new();
+    let parent = js.object(&[("notation", "compact"), ("useGrouping", "false")]);
+    let child = js.object(&[]);
+    assert!(
+        js.heap
+            .set_prototype(&Local, &mut js.budget, child, Some(parent))
+            .unwrap()
+    );
+    let options = Value::Object(child);
+    assert_eq!(
+        js.parse(Value::Undefined, options)
+            .unwrap()
+            .options
+            .grouping,
+        Grouping::Min2
+    );
+    for value in [
+        Value::Null,
+        Value::Number(f64::NAN),
+        Value::Boolean(false),
+        js.text(""),
+    ] {
+        js.set(child, "useGrouping", value);
+        assert_eq!(
+            js.parse(Value::Undefined, options)
+                .unwrap()
+                .options
+                .grouping,
+            Grouping::Off
+        );
+    }
+    js.set(child, "useGrouping", Value::Boolean(true));
+    assert_eq!(
+        js.parse(Value::Undefined, options)
+            .unwrap()
+            .options
+            .grouping,
+        Grouping::Always
+    );
+    js.set(child, "useGrouping", Value::Number(1.0));
+    assert_eq!(js.parse(Value::Undefined, options), Err(ErrorKind::Range));
+}
