@@ -15,13 +15,13 @@ use value::{ObjectId, StringId, Value};
 #[derive(Clone, Copy, Debug)]
 pub enum Replacement {
     Function(ObjectId),
-    Template(StringId),
+    Template(Value),
 }
 
-/// Each record starts with the matched string and position. Functional
+/// Each record starts with the matched spelling and position. Functional
 /// records end with the validated primitive result. Template records hold
-/// a count, converted captures, a named-groups flag and one converted
-/// value per named reference, in encounter order.
+/// a count, capture pairs, a named-groups flag and one capture
+/// pair per named reference, in encounter order.
 #[derive(Clone, Copy, Debug)]
 pub struct Subject {
     pub input: StringId,
@@ -83,13 +83,13 @@ impl Subject {
         let mut next = 0usize;
         while !records.is_empty() {
             budget.charge(host, Resource::Fuel, 1)?;
-            let Some((&[Value::String(id), position, material], tail)) =
-                records.split_first_chunk::<3>()
+            let Some((&[matched, position, material], tail)) = records.split_first_chunk::<3>()
             else {
                 return Err(Fault::InvalidState);
             };
             records = tail;
-            let matched = strings.get(id).ok_or(Fault::InvalidState)?;
+            let word = Text::new(matched)?.ok_or(Fault::InvalidState)?;
+            let matched = word.units(strings)?;
             let pos = index(position)?;
             let end = pos.checked_add(matched.len()).ok_or(Fault::Overflow)?;
             if pos > subject.len() {
@@ -111,10 +111,12 @@ impl Subject {
                     }
                 }
                 Replacement::Template(template) => {
-                    let template = strings.get(template).ok_or(Fault::InvalidState)?;
+                    let text = Text::new(template)?.ok_or(Fault::InvalidState)?;
+                    let template = text.units(strings)?;
                     let count = index(material)?;
-                    let (captures, tail) =
-                        records.split_at_checked(count).ok_or(Fault::InvalidState)?;
+                    let (captures, tail) = records
+                        .split_at_checked(Capture::width(count)?)
+                        .ok_or(Fault::InvalidState)?;
                     let Some((&Value::Boolean(named), tail)) = tail.split_first() else {
                         return Err(Fault::InvalidState);
                     };
@@ -123,20 +125,26 @@ impl Subject {
                     while let Some(piece) =
                         scanner.next(template, || budget.charge(host, Resource::Fuel, 1))?
                     {
+                        let capture;
                         let text = match piece {
                             Piece::Text(range) => template.get(range),
                             Piece::Match => Some(matched),
                             Piece::Prefix => subject.get(..pos),
                             Piece::Suffix => subject.get(end.min(subject.len())..),
-                            Piece::Capture(number) => {
-                                let i = number.checked_sub(1).ok_or(Fault::InvalidState)?;
-                                capture(strings, *captures.get(i).ok_or(Fault::InvalidState)?)
-                            }
-                            Piece::Named(_) => {
-                                let (value, tail) =
-                                    records.split_first().ok_or(Fault::InvalidState)?;
-                                records = tail;
-                                capture(strings, *value)
+                            Piece::Capture(_) | Piece::Named(_) => {
+                                let value = if let Piece::Capture(number) = piece {
+                                    let i = number.checked_sub(1).ok_or(Fault::InvalidState)?;
+                                    Capture::read(captures, i)?
+                                } else {
+                                    let value = Capture::read(records, 0)?;
+                                    records = records
+                                        .get(Capture::width(1)?..)
+                                        .ok_or(Fault::InvalidState)?;
+                                    value
+                                };
+                                let Some(text) = value.text()? else { continue };
+                                capture = text;
+                                Some(capture.units(strings)?)
                             }
                         }
                         .ok_or(Fault::InvalidState)?;
@@ -157,13 +165,50 @@ impl Subject {
     }
 }
 
-fn capture(strings: Strings<'_>, value: Value) -> Option<&[u16]> {
-    if let Value::String(id) = value {
-        strings.get(id)
-    } else if matches!(value, Value::Undefined) {
-        Some(&[])
-    } else {
-        None
+/// Missing captures and a present value whose conversion returned
+/// `undefined` are different. Keep the presence bit in private registers
+/// rather than materializing a string that can outlive a later failure.
+#[derive(Clone, Copy, Debug)]
+pub enum Capture {
+    Absent,
+    Present(Value),
+}
+
+impl Capture {
+    pub fn width<E>(count: usize) -> Result<usize, Fault<E>> {
+        count.checked_mul(2).ok_or(Fault::Overflow)
+    }
+
+    pub fn read<E>(values: &[Value], index: usize) -> Result<Self, Fault<E>> {
+        let Some(&[Value::Boolean(present), value, ..]) = values.get(Self::width(index)?..) else {
+            return Err(Fault::InvalidState);
+        };
+        if present {
+            Ok(Self::Present(value))
+        } else if matches!(value, Value::Undefined) {
+            Ok(Self::Absent)
+        } else {
+            Err(Fault::InvalidState)
+        }
+    }
+
+    pub fn write<E>(self, values: &mut [Value], index: usize) -> Result<(), Fault<E>> {
+        let pair = values
+            .get_mut(Self::width(index)?..)
+            .and_then(<[Value]>::first_chunk_mut::<2>)
+            .ok_or(Fault::Capacity)?;
+        *pair = match self {
+            Self::Absent => [Value::Boolean(false), Value::Undefined],
+            Self::Present(value) => [Value::Boolean(true), value],
+        };
+        Ok(())
+    }
+
+    pub fn text<E>(self) -> Result<Option<Text>, Fault<E>> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Present(value) => Ok(Some(Text::new(value)?.ok_or(Fault::InvalidState)?)),
+        }
     }
 }
 
