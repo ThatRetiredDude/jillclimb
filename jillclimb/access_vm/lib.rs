@@ -336,7 +336,7 @@ impl Reference {
             .ok_or(Fault::InvalidState)?;
         // ECMA-262 10.4.6.9 rejects [[Set]] irrespective of the receiver.
         if matches!(selection, Selection::Namespace(_))
-            && let (Action::Set { value, strict } | Action::SetFrom { value, strict, .. }) =
+            && let Action::Set { value, strict } | Action::SetFrom { value, strict, .. } =
                 self.action
         {
             return Ok(Decision::Step(assigned(false, value, strict)));
