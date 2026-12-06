@@ -210,9 +210,19 @@ where
     if function_expression(node.kind) {
         return lower_function::start(pass, dst, node);
     }
-    if lower_binding::function_declaration(node.kind) {
+    if lower_function::is_declaration(node.kind) {
         // The scope prologue has already instantiated the function.
         return Ok(());
+    }
+    if matches!(
+        node.kind,
+        Kind::Import
+            | Kind::Export
+            | Kind::StarExport
+            | Kind::ExportDeclaration
+            | Kind::ExportDefault
+    ) {
+        return lower_module::item(pass, dst, node);
     }
     if node.kind == Kind::Return {
         pass.push(dst, Task::Abrupt(Exit::Return))?;
@@ -287,5 +297,5 @@ where
 }
 
 const fn function_expression(kind: Kind) -> bool {
-    kind.is_function() && !lower_binding::function_declaration(kind)
+    kind.is_function() && !lower_function::is_declaration(kind)
 }

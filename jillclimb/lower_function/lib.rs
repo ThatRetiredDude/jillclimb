@@ -357,7 +357,18 @@ where
     Ok(())
 }
 
-fn defer<H, F>(
+pub const fn is_declaration(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::FunctionDeclaration
+            | Kind::AsyncFunctionDeclaration
+            | Kind::GeneratorDeclaration
+            | Kind::AsyncGeneratorDeclaration
+    )
+}
+
+/// Queue a function body whose enclosing scope owns its creation.
+pub fn defer<H, F>(
     pass: &mut Pass<'_, H, F>,
     parameters: Id,
     name: Option<ConstantId>,

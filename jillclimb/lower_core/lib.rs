@@ -172,6 +172,19 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(FunctionId(id))
     }
 
+    pub fn module_entry(&mut self, entry: bytecode::ModuleEntry) -> Result<(), Fault<H::Error>> {
+        self.charge(1)?;
+        self.sections.module_entries = self
+            .sections
+            .module_entries
+            .checked_add(1)
+            .ok_or(Fault::Overflow)?;
+        if let Some(builder) = &mut self.builder {
+            builder.module_entry(entry).ok_or(Fault::InvalidState)?;
+        }
+        Ok(())
+    }
+
     pub fn end_function(&mut self, mut function: Function) -> Result<(), Fault<H::Error>> {
         if self.depth != 0 {
             return Err(Fault::InvalidState);
@@ -293,7 +306,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     pub fn name(&mut self, node: Node) -> Result<ConstantId, Fault<H::Error>> {
         let raw = self.token(node)?;
         self.charge(raw.len())?;
-        if matches!(node.kind, Kind::String | Kind::TemplatePart) {
+        if node.kind == Kind::TemplatePart || raw.starts_with(['\'', '"']) {
             let scanned = literal::scan(raw).map_err(|_| Fault::InvalidState)?;
             return self.string(scanned.cooked().ok_or(Fault::InvalidState)?);
         }

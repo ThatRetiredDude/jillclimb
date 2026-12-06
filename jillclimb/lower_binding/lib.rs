@@ -43,16 +43,17 @@ impl Scope {
         while let Some(id) = item {
             pass.charge(1)?;
             let statement = pass.node(id)?;
-            let function = function_declaration(statement.kind);
+            let function = lower_function::is_declaration(statement.kind);
             if function
                 || matches!(
                     statement.kind,
                     Kind::Let | Kind::Const | Kind::ClassDeclaration
                 )
             {
-                // TODO(anp) emit module initialization metadata when linkage lands.
                 if self == Self::Module {
-                    return Err(Fault::Unsupported);
+                    lower_module::declare(pass, statement, false)?;
+                    item = statement.next;
+                    continue;
                 }
                 if !entered {
                     pass.emit(Instruction::EnterScope)?;
@@ -116,7 +117,7 @@ impl Scope {
         while let Some(id) = item {
             pass.charge(1)?;
             let statement = pass.node(id)?;
-            if function_declaration(statement.kind) {
+            if lower_function::is_declaration(statement.kind) {
                 let name = declared_name(pass, statement)?;
                 lower_function::declaration(pass, src, statement, name)?;
                 let store = if self == Self::Block {
@@ -134,16 +135,6 @@ impl Scope {
         }
         Ok(())
     }
-}
-
-pub const fn function_declaration(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::FunctionDeclaration
-            | Kind::AsyncFunctionDeclaration
-            | Kind::GeneratorDeclaration
-            | Kind::AsyncGeneratorDeclaration
-    )
 }
 
 /// Class and function declarations keep the binding identifier as their
@@ -264,7 +255,7 @@ fn hoist<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task>,
+    F: Slot<Task> + Slot<lower_function::Step>,
 {
     let scope = pass.node(first)?.parent.ok_or(Fault::InvalidState)?;
     let mut id = first;
@@ -273,9 +264,10 @@ where
         let mut item = pass.node(id)?;
         if item.kind == Kind::Var {
             if scope_kind == Scope::Module {
-                return Err(Fault::Unsupported);
+                lower_module::declare(pass, item, false)?;
+            } else {
+                bindings(pass, item, scope_kind.var_kind())?;
             }
-            bindings(pass, item, scope_kind.var_kind())?;
         } else if matches!(
             item.kind,
             Kind::Block

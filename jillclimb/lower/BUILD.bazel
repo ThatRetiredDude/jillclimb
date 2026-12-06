@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/lower_function",
         "//jillclimb/lower_literal",
         "//jillclimb/lower_member",
+        "//jillclimb/lower_module",
         "//jillclimb/lower_pattern",
         "//jillclimb/lower_ref",
         "//jillclimb/lower_stmt",
