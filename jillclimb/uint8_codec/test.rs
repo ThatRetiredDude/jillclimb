@@ -266,3 +266,51 @@ fn storage_bounds() {
         Err(Fault::InvalidState)
     );
 }
+
+/// Exercise extraction/replay under every capacity, both alphabets and
+/// interleaved invalid characters, controls, padding and unpaired surrogates.
+#[test]
+fn seeded_prefix_replay() {
+    let host = Local::default();
+    let mut b = Budget::new(&Policy::permissive());
+    let chars = [
+        0x61, 0x31, 0x62, 0x2f, 0x5f, 0x2b, 0x2d, 0x46, 0x3d, 9, 0x20, 0x0c, 0x0b, 0xd800, 0x012b,
+    ];
+    let mut seed = 0x614c_e247_u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        usize::try_from(seed).unwrap()
+    };
+    for _ in 0..3000 {
+        let mut x: Vec<_> = (0..next() % 12)
+            .map(|_| chars[next() % chars.len()])
+            .collect();
+        if next() % 2 == 0 {
+            x.splice(..0, "0000".encode_utf16());
+        }
+        for mode in [
+            Decode::Hex,
+            LOOSE,
+            STRICT,
+            STOP,
+            Decode::Base64(Alphabet::Url, LastChunk::Loose),
+            Decode::Base64(Alphabet::Url, LastChunk::Strict),
+            Decode::Base64(Alphabet::Url, LastChunk::StopBeforePartial),
+        ] {
+            let unlimited = mode.measure(&host, &mut b, &x, usize::MAX).unwrap();
+            let mut expected = vec![0; unlimited.written()];
+            unlimited.write(&host, &mut b, &x, &mut expected).unwrap();
+            for cap in 0..10 {
+                let got = mode.measure(&host, &mut b, &x, cap).unwrap();
+                assert!(!got.invalid() || unlimited.invalid());
+                assert!(got.read() <= unlimited.read());
+                assert!(got.written() <= cap);
+                let mut bytes = vec![0xff; got.written()];
+                got.write(&host, &mut b, &x, &mut bytes).unwrap();
+                assert!(expected.starts_with(&bytes));
+            }
+        }
+    }
+}
