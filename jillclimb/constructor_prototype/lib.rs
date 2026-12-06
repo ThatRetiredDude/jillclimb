@@ -1,0 +1,83 @@
+//! Resumable ECMA-262 `GetPrototypeFromConstructor` in an isolated realm.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use call::{BuiltinStep, CallStep, ErrorKind};
+use heap::{Heap, HeapHost, ObjectKind};
+use intrinsic::Intrinsic;
+use policy::{Budget, Fault, Resource};
+use value::{ObjectId, Value};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    Ready(ObjectId),
+    Invoke(CallStep<()>),
+}
+
+/// Read `target.prototype` once. The caller establishes constructability,
+/// preserves the original target across the call and propagates any throw.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    target: ObjectId,
+    default: Intrinsic,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let name = b"prototype".map(u16::from);
+    let step = pin!(proxy_trap::read_named(host, budget, heap, target, &name)).await?;
+    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+        return Ok(Step::Invoke(step));
+    };
+    let Some(id) = finish(host, budget, heap, target, value, default)? else {
+        return Ok(Step::Invoke(CallStep::Complete(BuiltinStep::Error(
+            ErrorKind::Type,
+        ))));
+    };
+    Ok(Step::Ready(id))
+}
+
+/// Resolve a normal result from the property read. Only a non-object result
+/// requires `GetFunctionRealm`. That operation can encounter a proxy revoked
+/// by the getter, in which case `None` requests a guest `TypeError`.
+pub fn finish<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    mut target: ObjectId,
+    value: Value,
+    default: Intrinsic,
+) -> Result<Option<ObjectId>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    heap.check_value(Value::Object(target))?;
+    heap.check_value(value)?;
+    if let Value::Object(id) = value {
+        return Ok(Some(id));
+    }
+    loop {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let kind = heap.kind(target)?;
+        let next = if let ObjectKind::BoundFunction { target, .. } = kind {
+            target
+        } else if let ObjectKind::Proxy { slots, .. } = kind {
+            let Some(slots) = slots else {
+                return Ok(None);
+            };
+            slots.target
+        } else {
+            return Ok(Some(heap.intrinsic(default)?));
+        };
+        // Neither binding nor proxy creation can refer to a later object.
+        if next.index() >= target.index() {
+            return Err(Fault::InvalidState);
+        }
+        target = next;
+    }
+}
