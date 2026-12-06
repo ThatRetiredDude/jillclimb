@@ -1082,7 +1082,7 @@ impl<H: HeapHost> Heap<H> {
             }
             heap.units = Some(storage);
         }
-        if let Err(error) = heap.read_slots(input, slot_count, unit_count) {
+        if let Err(error) = heap.read_slots(host, &mut memory, input, slot_count, unit_count) {
             return Err(
                 if matches!(error, SnapshotError::Fault(Fault::InvalidState)) {
                     SnapshotError::Invalid
@@ -1098,6 +1098,8 @@ impl<H: HeapHost> Heap<H> {
 
     fn read_slots<R>(
         &mut self,
+        host: &H,
+        budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
         slot_count: usize,
         unit_count: usize,
@@ -1191,7 +1193,7 @@ impl<H: HeapHost> Heap<H> {
                     })
                 }
             };
-            self.push(entry)?;
+            self.push(host, budget, entry)?;
         }
         if self.cursor.units != unit_count {
             return Err(SnapshotError::Invalid);
