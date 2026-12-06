@@ -769,10 +769,12 @@ impl<H: Runtime> State<H> {
                 if environment != parent.index() || meta.kind.is_arrow() {
                     return false;
                 }
+                let object = matches!(binding.this, Value::Object(_));
                 if binding.new_target.is_some() {
-                    meta.kind.is_constructor() && matches!(binding.this, Value::Object(_))
+                    meta.kind.is_constructor() && object
                 } else {
-                    meta.kind != FunctionKind::Class
+                    // OrdinaryCallBindThis always binds an object in sloppy code.
+                    meta.kind != FunctionKind::Class && (meta.strict || object)
                 }
             },
         ))

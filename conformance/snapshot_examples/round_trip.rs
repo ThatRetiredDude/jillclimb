@@ -609,8 +609,8 @@ fn invalid_bigint_references() {
         .unwrap();
 }
 
-/// Valid object handles alone cannot authenticate a function scope. An
-/// arrow cannot own a receiver, and the callee must capture its parent.
+/// A function scope must agree with its callee's capture and this mode.
+/// Arrows inherit receivers, and sloppy calls always bind objects.
 #[test]
 fn restored_function_scope() {
     let policy = Policy::permissive();
@@ -645,16 +645,18 @@ fn restored_function_scope() {
         });
     let scope = positions.next().unwrap();
     assert!(positions.next().is_none());
-    for (offset, id) in [(1, 0), (2, arrow.index())] {
+    for (offset, replacement) in [
+        (1, &[Atom::U32(0)][..]),
+        (2, &[Atom::U32(arrow.index())][..]),
+        // BigInt zero is a valid primitive with the same encoded width.
+        (3, &[Atom::U8(8), Atom::U32(0)][..]),
+    ] {
+        let mut altered = records.clone();
+        let start = scope + offset;
+        altered[start..start + replacement.len()].copy_from_slice(replacement);
         let mut invalid = Output::new(Encoding::Varint);
-        for (index, &atom) in records.iter().enumerate() {
-            invalid
-                .write(if index == scope + offset {
-                    Atom::U32(id)
-                } else {
-                    atom
-                })
-                .unwrap();
+        for atom in altered {
+            invalid.write(atom).unwrap();
         }
         assert!(matches!(
             run(Realm::restore(
@@ -677,6 +679,41 @@ fn restored_function_scope() {
         run(copy.call(callee, Value::Undefined, &[])).unwrap(),
         Value::Object(arrow)
     );
+}
+
+/// Strict calls can capture a primitive receiver in an escaping arrow.
+/// Restoring either encoding preserves the original value.
+#[test]
+fn strict_receiver() {
+    let policy = Policy::default();
+    let program = run(compile(
+        &Local,
+        "(function() { 'use strict'; return () => this; }).call(7)",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &policy);
+        let Value::Object(arrow) = run(realm.execute(&program)).unwrap() else {
+            panic!("expected arrow");
+        };
+        let mut output = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut output).unwrap();
+        let copy = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        for target in [&realm, &copy] {
+            assert_eq!(
+                run(target.call(arrow, Value::Null, &[])).unwrap(),
+                Value::Number(7.0)
+            );
+        }
+    }
 }
 
 /// Construction requires an object receiver and a constructable
