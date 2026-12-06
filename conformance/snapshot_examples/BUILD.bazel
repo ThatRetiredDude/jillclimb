@@ -1,9 +1,22 @@
-load("//build:rust.bzl", "host_test")
+load("//build:rust.bzl", "host_library", "host_test")
+
+host_library(
+    name = "snapshot_examples",
+    testonly = True,
+    src = "lib.rs",
+    visibility = [
+        "//conformance:__subpackages__",
+        "//jillclimb:__subpackages__",
+        "//oracles:__subpackages__",
+    ],
+    deps = ["//jillclimb"],
+)
 
 host_test(
     name = "round_trip",
     src = "round_trip.rs",
     deps = [
+        ":snapshot_examples",
         "//conformance/host",
         "//jillclimb",
     ],

@@ -1,129 +1,13 @@
-//! Two host-chosen encodings for the same typed guest stream. Both use a
-//! one-byte type tag and at most ten payload bytes per field.
+//! Restore idle realms with two independent encodings of guest state.
 #![forbid(unsafe_code)]
 #![cfg(test)]
-
-use std::collections::TryReserveError;
-use std::io::{Error, ErrorKind};
 
 use host::{Local, run};
 use jillclimb::{
     Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
     SnapshotReader, SnapshotWriter, Value, compile,
 };
-
-#[derive(Clone, Copy)]
-enum Encoding {
-    Fixed,
-    Varint,
-}
-
-struct Output {
-    encoding: Encoding,
-    bytes: Vec<u8>,
-}
-
-impl Output {
-    fn new(encoding: Encoding) -> Self {
-        Self {
-            encoding,
-            bytes: Vec::new(),
-        }
-    }
-
-    fn input(&self) -> Input<'_> {
-        Input {
-            encoding: self.encoding,
-            bytes: &self.bytes,
-        }
-    }
-}
-
-impl SnapshotWriter for Output {
-    type Error = TryReserveError;
-
-    fn write(&mut self, atom: Atom) -> Result<(), Self::Error> {
-        let (tag, mut n) = match atom {
-            Atom::U8(n) => (1, u64::from(n)),
-            Atom::U16(n) => (2, u64::from(n)),
-            Atom::U32(n) => (4, u64::from(n)),
-            Atom::U64(n) => (8, n),
-        };
-        self.bytes.try_reserve(11)?;
-        self.bytes.push(tag);
-        match self.encoding {
-            Encoding::Fixed => self
-                .bytes
-                .extend_from_slice(&n.to_le_bytes()[..usize::from(tag)]),
-            Encoding::Varint => {
-                while n > 127 {
-                    self.bytes.push(n.to_le_bytes()[0] | 0x80);
-                    n >>= 7;
-                }
-                self.bytes.push(n.to_le_bytes()[0]);
-            }
-        }
-        Ok(())
-    }
-}
-
-struct Input<'a> {
-    encoding: Encoding,
-    bytes: &'a [u8],
-}
-
-impl Input<'_> {
-    fn varint(&mut self) -> Result<u64, Error> {
-        let mut n = 0;
-        for shift in (0..64).step_by(7) {
-            let (&b, rest) = self.bytes.split_first().ok_or(ErrorKind::UnexpectedEof)?;
-            self.bytes = rest;
-            if (shift == 63 && b > 1) || (shift > 0 && b == 0) {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            n |= u64::from(b & 127) << shift;
-            if b < 128 {
-                return Ok(n);
-            }
-        }
-        Err(ErrorKind::InvalidData.into())
-    }
-}
-
-impl SnapshotReader for Input<'_> {
-    type Error = Error;
-
-    fn read(&mut self) -> Result<Option<Atom>, Error> {
-        let Some((&tag, rest)) = self.bytes.split_first() else {
-            return Ok(None);
-        };
-        self.bytes = rest;
-        let n = match self.encoding {
-            Encoding::Varint => self.varint()?,
-            Encoding::Fixed => {
-                let mut word = [0u8; 8];
-                let dest = word
-                    .get_mut(..usize::from(tag))
-                    .ok_or(ErrorKind::InvalidData)?;
-                let (data, rest) = self
-                    .bytes
-                    .split_at_checked(dest.len())
-                    .ok_or(ErrorKind::UnexpectedEof)?;
-                self.bytes = rest;
-                dest.copy_from_slice(data);
-                u64::from_le_bytes(word)
-            }
-        };
-        let atom = match tag {
-            1 => Atom::U8(n.try_into().map_err(|_| ErrorKind::InvalidData)?),
-            2 => Atom::U16(n.try_into().map_err(|_| ErrorKind::InvalidData)?),
-            4 => Atom::U32(n.try_into().map_err(|_| ErrorKind::InvalidData)?),
-            8 => Atom::U64(n),
-            _ => return Err(ErrorKind::InvalidData.into()),
-        };
-        Ok(Some(atom))
-    }
-}
+use snapshot_examples::{Encoding, Input, Output};
 
 /// Both formats resume with the original spent fuel and enforce tighter
 /// ceilings. The new host and the protected checkpoint come from the caller.
@@ -176,13 +60,13 @@ fn snapshots_resume_in_isolation() {
             run(restricted.execute(&program)),
             Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
         ));
-        output.bytes.pop();
+        let (_, truncated) = output.bytes().split_last().unwrap();
         assert!(matches!(
             run(Realm::restore(
                 &host,
                 &policy,
                 &checkpoint,
-                &mut output.input()
+                &mut Input::new(encoding, truncated)
             )),
             Err(SnapshotError::Codec(_))
         ));
@@ -217,12 +101,7 @@ fn codecs_check_framing() {
         &[8, 0x81, 0],
         &[8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2],
     ] {
-        Input {
-            encoding: Encoding::Varint,
-            bytes,
-        }
-        .read()
-        .unwrap_err();
+        Input::new(Encoding::Varint, bytes).read().unwrap_err();
     }
 }
 
@@ -271,7 +150,7 @@ fn initialized_heap() {
         let before = realm.snapshot(&mut original).unwrap();
         let mut resumed = Output::new(encoding);
         let after = restored.snapshot(&mut resumed).unwrap();
-        assert_eq!(original.bytes, resumed.bytes);
+        assert_eq!(original.bytes(), resumed.bytes());
         for &resource in Resource::ALL {
             assert_eq!(
                 before.budget().used(resource),
@@ -397,7 +276,7 @@ fn promise_reactions() {
         let before = original.snapshot(&mut output).unwrap();
         let mut resumed = Output::new(encoding);
         let after = restored.snapshot(&mut resumed).unwrap();
-        assert_eq!(output.bytes, resumed.bytes);
+        assert_eq!(output.bytes(), resumed.bytes());
         assert_eq!(
             before.budget().used(Resource::Fuel),
             after.budget().used(Resource::Fuel)
@@ -458,7 +337,7 @@ fn closure_jobs_across_programs() {
         let mut after = Output::new(encoding);
         let a = original.snapshot(&mut before).unwrap();
         let b = restored.snapshot(&mut after).unwrap();
-        assert_eq!(before.bytes, after.bytes);
+        assert_eq!(before.bytes(), after.bytes());
         for &resource in Resource::ALL {
             assert_eq!(a.budget().used(resource), b.budget().used(resource));
         }
