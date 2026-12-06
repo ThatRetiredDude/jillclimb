@@ -197,6 +197,53 @@ fn programs(seed: u32) -> Vec<String> {
             format!("typeof missing{a}"),
         ]);
     }
+    for _ in 0..4 {
+        let a = seq.number();
+        let b = seq.number();
+        let index = seq.draw() % 4;
+        let unit = seq.draw();
+        inputs.extend([
+            format!("let o={{x:{a}}}, p=o; p.x += {b}; o.x;"),
+            format!("let o={{x:{a}}}, p={{__proto__:o}}; p.x+={b}; p.x-o.x"),
+            format!("let o={{'01':{a}, 1:{b}}}; o['01']-o[1]"),
+            format!("({{1_0:{a}, 0xff:{b}}})[255]"),
+            format!("let t=0; let o={{[++t]:{a}+(++t),[++t]:{b}+(++t)}}; o[1]-o[3]"),
+            format!("let x=[{a},,{b},]; x[{index}]"),
+            format!("let x=[,{a},,]; x.length"),
+            format!("let x=[{a},{b}]; x.length=1; x[1]"),
+            format!("let x=[]; x[{index}]={a}; x.length"),
+            format!("let x=[{a},{b}],i=0; x[i++] += i; x[0]"),
+            format!("let o={{v:{a}}}; o.v += o.v = {b}; o.v"),
+            format!("let o=null,t={a}; o?.[t++]; t"),
+            format!("let o=null,t={a}; o?.x.y(t++); t"),
+            format!("let t={a}; try {{ null[t++] = ++t; }} catch {{}} t"),
+            format!("null[{index}]"),
+            format!("({a})()"),
+            format!("JSON.parse('[{a},{b}]')[{index}]"),
+            format!("JSON.parse('[{a},]')"),
+            format!(r"JSON.parse('{{\x22x\x22:{a},\x22x\x22:{b}}}').x"),
+            format!(r"'\uD800\u{unit:04x}\uDC00'[{index}]"),
+            format!(r"'\uD800\u{unit:04x}\uDC00'.length"),
+            format!(r"('A\u030A' + {a}).normalize('NFC')"),
+            format!(r"'abc'.normalize('x{a}')"),
+            format!("let p=[{a}]; p.length = -1"),
+        ]);
+    }
+    for _ in 0..4 {
+        let a = seq.number();
+        let b = seq.number();
+        let index = seq.draw() % 3;
+        inputs.extend([
+            format!("function f(x) {{ return () => ++x; }} let inc=f({a}); inc()+inc()"),
+            format!("function f(n) {{ return n ? n+f(n-1) : {a}; }} f({index})"),
+            format!("function C(x, ...xs) {{ this.get=()=>this.x; this.x=x+xs[0]; return 7; }} new C({a},{b}).get()"),
+            format!("let x={a}; function read() {{ return x; }} {{ let x={b}; read(); }}"),
+            format!("let xs=[]; for(let i=0;i<3;i++) xs[i]=()=>i; xs[{index}]()"),
+            format!("let t=1; function f() {{ try {{ throw {a}; }} finally {{ t=t*10+2; }} }} try {{ f(); }} catch(x) {{ t=t*10+3; }} t"),
+            format!("function f() {{ try {{ return {a}; }} finally {{ if({index}) return {b}; }} }} f()"),
+            format!("function f(x) {{ return this===void 0 ? x : {b}; }} f({a})"),
+        ]);
+    }
     inputs
 }
 
