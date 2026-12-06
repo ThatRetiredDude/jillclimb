@@ -211,3 +211,21 @@ fn year_first_clock() {
     "#,
     );
 }
+
+/// Invalid dates preserve callback writes for setUTCDate. Full-year setters
+/// instead rebuild from the epoch captured before argument conversion.
+#[test]
+fn date_setters_capture_before_conversion() {
+    exercise(
+        r"
+        function check(method, value, expected, after) {
+            const d = new Date(NaN);
+            const arg = { valueOf() { d.setTime(1); return value; } };
+            return Object.is(d[method](arg), expected) && d.getTime() === after;
+        }
+        check('setUTCDate', 1, NaN, 1) &&
+            check('setUTCFullYear', 1970, 0, 0) &&
+            check('setYear', 70, 0, 0);
+    ",
+    );
+}
