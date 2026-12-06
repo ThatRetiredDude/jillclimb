@@ -145,7 +145,7 @@ fn language_prerequisites() -> Result<(), Box<dyn Error>> {
     };
     let mut inventory = BTreeSet::new();
     let mut any = BTreeSet::new();
-    let mut enumeration = BTreeSet::new();
+    let mut missing_enumerated = BTreeSet::new();
     let mut previous = ("", "");
     let mut count = 0;
     for row in rows {
@@ -168,15 +168,22 @@ fn language_prerequisites() -> Result<(), Box<dyn Error>> {
         );
         if supported {
             any.insert(language);
-            if matches!(
-                service,
-                "Intl.Collator"
-                    | "Intl.DateTimeFormat"
-                    | "Intl.DisplayNames"
-                    | "Intl.NumberFormat"
-                    | "Intl.RelativeTimeFormat"
-            ) {
-                enumeration.insert(language);
+        }
+        if matches!(
+            service,
+            "Intl.Collator"
+                | "Intl.DateTimeFormat"
+                | "Intl.DisplayNames"
+                | "Intl.NumberFormat"
+                | "Intl.RelativeTimeFormat"
+        ) {
+            let description = format!("description: Uses {service}.");
+            assert_eq!(
+                support.missing_in("sec-Intl.supportedValuesOf", &[], &[language], &description)?,
+                expected
+            );
+            if !supported {
+                missing_enumerated.insert(language);
             }
         }
         if language == "en" {
@@ -215,9 +222,40 @@ fn language_prerequisites() -> Result<(), Box<dyn Error>> {
         );
         assert_eq!(
             support.missing("sec-intl.supportedvaluesof", &[], &[language])?,
-            (!enumeration.contains(language))
+            missing_enumerated
+                .contains(language)
                 .then(|| format!("Intl.supportedValuesOf[{language}]"))
         );
+    }
+    Ok(())
+}
+
+/// Services cannot cover each other's missing locales. Only one distinct
+/// consumer in the description can narrow the enumeration prerequisite.
+#[test]
+fn enumeration_consumers() -> Result<(), Box<dyn Error>> {
+    let support = Support::probe(io::sink(), io::sink())?;
+    let section = "sec-Intl.supportedValuesOf";
+    let tags = ["en", "ar", "ko", "zh"];
+    let all = support.missing(section, &[], &tags)?;
+    let collator = support.missing("sec-Intl.Collator", &[], &tags)?;
+    for separator in ["\n", "\r", "\r\n"] {
+        let named = [
+            "description: >",
+            "  Collator (Intl.Collator).",
+            "info: |",
+            "  Intl.NumberFormat",
+        ]
+        .join(separator);
+        assert_eq!(support.missing_in(section, &[], &tags, &named)?, collator);
+        let ambiguous = ["description: Uses Collator", "  and NumberFormat."].join(separator);
+        assert_eq!(support.missing_in(section, &[], &tags, &ambiguous)?, all);
+    }
+    for description in [
+        "info: Uses NumberFormat.",
+        "description: TestNumberFormat NumberFormat_ $NumberFormat NumberFormat2",
+    ] {
+        assert_eq!(support.missing_in(section, &[], &tags, description)?, all);
     }
     Ok(())
 }
