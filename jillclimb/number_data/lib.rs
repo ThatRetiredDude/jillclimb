@@ -137,7 +137,8 @@ pub struct Currency {
     pub narrow: &'static str,
     pub one: &'static str,
     pub other: &'static str,
-    pub display: &'static str,
+    /// A translated name can be absent even when fraction digits are known.
+    pub display: Option<&'static str>,
 }
 
 impl Currency {

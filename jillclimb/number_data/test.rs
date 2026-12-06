@@ -29,7 +29,14 @@ fn currencies() {
     assert_eq!(Currency::get("CAD").unwrap().narrow, "$");
     assert_eq!(Currency::get("JPY").unwrap().digits, 0);
     assert_eq!(Currency::get("KWD").unwrap().digits, 3);
-    assert!(Currency::get("TTD").unwrap().display.contains(" & "));
+    assert_eq!(
+        Currency::get("TTD").unwrap().display,
+        Some("Trinidad & Tobago Dollar")
+    );
+    let xad = Currency::get("XAD").unwrap();
+    assert_eq!(xad.digits, 2);
+    assert_eq!(xad.display, None);
+    assert_eq!((xad.one, xad.other), ("XAD", "XAD"));
     assert!(Currency::get("DEM").is_some());
     assert!(!available_currencies().any(|c| c == "DEM"));
     assert!(Currency::get("ZZZ").is_none());

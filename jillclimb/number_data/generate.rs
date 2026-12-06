@@ -186,9 +186,9 @@ fn currencies(sources: &[&str], digits: &BTreeMap<&str, u8>) {
                 .find_map(|e| e.field("displayName", "count", count))
         };
         let display = name(None);
-        let display = display.as_deref().unwrap_or(code);
+        let display = display.as_deref();
         let other = name(Some("other"));
-        let other = other.as_deref().unwrap_or(display);
+        let other = other.as_deref().or(display).unwrap_or(code);
         let one = name(Some("one"));
         let one = one.as_deref().unwrap_or(other);
         let count = digits.get(code).copied().unwrap_or(2);

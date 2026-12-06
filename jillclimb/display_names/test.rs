@@ -113,6 +113,7 @@ fn fallback() {
         (Kind::Region, "Qx", "QX"),
         (Kind::Calendar, "Unknown-CAL", "unknown-cal"),
         (Kind::Currency, "qWx", "QWX"),
+        (Kind::Currency, "xAd", "XAD"),
     ] {
         let input: Vec<_> = raw.encode_utf16().collect();
         for locale in [

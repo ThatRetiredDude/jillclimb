@@ -270,7 +270,7 @@ pub fn of<E>(
             };
             let code = currency.code().ok_or(Error::Overflow)?;
             if settings.locale == Locale::English {
-                number_data::Currency::get(code).map(|currency| currency.display)
+                number_data::Currency::get(code).and_then(|currency| currency.display)
             } else {
                 let rows = labels.currencies;
                 match rows.binary_search_by_key(&code, |&(currency, _)| currency) {
