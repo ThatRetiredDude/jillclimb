@@ -6,14 +6,16 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/access",
+        "//jillclimb/bigint_format",
+        "//jillclimb/bigint_store",
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/descriptor_value",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
+        "//jillclimb/primitive",
         "//jillclimb/property",
-        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )
@@ -24,6 +26,8 @@ host_test(
     src = "test.rs",
     deps = [
         ":access_vm",
+        "//jillclimb/bigint_store",
+        "//jillclimb/bootstrap",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",

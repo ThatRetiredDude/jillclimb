@@ -53,6 +53,16 @@ impl Text {
         }
         .ok_or(Fault::InvalidState)
     }
+
+    /// Inline primitive spellings can be borrowed across heap growth.
+    /// A stored string must instead be resolved by its realm-local handle.
+    pub fn inline(&self) -> Option<&[u16]> {
+        match &self.0 {
+            Spelling::Inline { units, len } => units.get(..*len),
+            Spelling::Stored(_) => None,
+        }
+    }
+
     /// Use one pre-reserved slot and the length of the inline spelling.
     /// Stored strings do not consume capacity.
     pub fn intern<H>(

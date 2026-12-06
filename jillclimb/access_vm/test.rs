@@ -195,3 +195,282 @@ fn primitive_references() {
         BuiltinStep::Error(ErrorKind::Type)
     );
 }
+
+fn complete(step: call::CallStep<access_vm::Resume>) -> BuiltinStep {
+    let call::CallStep::Complete(done) = step else {
+        panic!("pending {step:?}");
+    };
+    done
+}
+
+/// A primitive remains the accessor receiver. An object key gets the string
+/// hint, may install the property, and may produce a symbol as its key.
+#[test]
+fn callbacks() {
+    use access_vm::{Action, begin, resume};
+    use bigint_store::BigInts;
+    use call::CallStep;
+    use policy::{Fault, Limit, Resource};
+
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let integers = BigInts::new();
+    ready(heap.reserve(&Local, &mut budget, 12, 32)).unwrap();
+    let accessor = heap.intrinsic(Intrinsic::Object).unwrap();
+    let key = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let hook = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            key,
+            hook,
+            Descriptor::data(Value::Object(accessor)).into()
+        )
+        .unwrap()
+    );
+    let key = Value::Object(key);
+    assert_eq!(
+        complete(
+            ready(begin(
+                &Local,
+                &mut budget,
+                &mut heap,
+                &integers,
+                Value::Null,
+                key,
+                Action::Get
+            ))
+            .unwrap()
+        ),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    let source = Value::Number(11.0);
+    let step = ready(begin(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &integers,
+        source,
+        key,
+        Action::Get,
+    ))
+    .unwrap();
+    let CallStep::Call {
+        receiver,
+        callee,
+        args,
+        resume: get_key,
+    } = step
+    else {
+        panic!("missing conversion")
+    };
+    assert_eq!(receiver, key);
+    assert_eq!(callee, accessor);
+    let [Value::String(hint)] = args.as_ref() else {
+        panic!("missing hint")
+    };
+    assert_eq!(heap.string(*hint).unwrap(), b"string".map(u16::from));
+    assert_eq!(
+        complete(
+            ready(resume(
+                &Local,
+                &mut budget,
+                &mut heap,
+                &integers,
+                get_key,
+                Err(source)
+            ))
+            .unwrap()
+        ),
+        BuiltinStep::Throw(source)
+    );
+
+    let parent = heap.intrinsic(Intrinsic::NumberPrototype).unwrap();
+    let descriptor = Descriptor {
+        kind: Kind::Accessor {
+            get: Some(accessor),
+            set: Some(accessor),
+        },
+        ..Descriptor::data(Value::Null)
+    };
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            parent,
+            PropertyKey::Symbol(symbol),
+            descriptor.into()
+        )
+        .unwrap()
+    );
+    let next = heap
+        .batch()
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let step = ready(resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &integers,
+        get_key,
+        Ok(Value::Symbol(symbol)),
+    ))
+    .unwrap();
+    let CallStep::Call {
+        receiver,
+        args,
+        resume: get_value,
+        ..
+    } = step
+    else {
+        panic!("missing getter")
+    };
+    assert_eq!(receiver, source);
+    assert!(args.as_ref().is_empty());
+    assert!(matches!(heap.kind(next), Err(Fault::InvalidState)));
+    assert_eq!(
+        complete(
+            ready(resume(
+                &Local,
+                &mut budget,
+                &mut heap,
+                &integers,
+                get_value,
+                Ok(key)
+            ))
+            .unwrap()
+        ),
+        BuiltinStep::Return(key)
+    );
+
+    let step = ready(begin(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &integers,
+        source,
+        Value::Symbol(symbol),
+        Action::Set {
+            value: key,
+            strict: true,
+        },
+    ))
+    .unwrap();
+    let CallStep::Call {
+        receiver,
+        args,
+        resume: set_value,
+        ..
+    } = step
+    else {
+        panic!("missing setter")
+    };
+    assert_eq!(receiver, source);
+    assert_eq!(args.as_ref(), [key]);
+    assert!(matches!(heap.kind(next), Err(Fault::InvalidState)));
+    for (result, expected) in [
+        (Ok(Value::Null), BuiltinStep::Return(key)),
+        (Err(key), BuiltinStep::Throw(key)),
+    ] {
+        assert_eq!(
+            complete(
+                ready(resume(
+                    &Local,
+                    &mut budget,
+                    &mut heap,
+                    &integers,
+                    set_value,
+                    result
+                ))
+                .unwrap()
+            ),
+            expected
+        );
+    }
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    assert!(matches!(
+        ready(resume(
+            &Local,
+            &mut Budget::new(&policy),
+            &mut heap,
+            &integers,
+            set_value,
+            Err(key)
+        )),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+}
+
+/// Integer keys keep all decimal digits, including beyond the exact Number
+/// range. Numeric reads of missing properties leave no temporary string.
+#[test]
+fn integer_keys() {
+    use access_vm::{Action, begin};
+    use bigint_store::BigInts;
+
+    let (mut budget, mut heap) = realm();
+    let mut integers = BigInts::new();
+    let object = result(ready(new_object(&Local, &mut budget, &mut heap)).unwrap());
+    let key =
+        Value::BigInt(ready(integers.intern64(&Local, &mut budget, u64::MAX, false)).unwrap());
+    let value = Value::Boolean(true);
+    for action in [Action::Define(value), Action::Get] {
+        assert_eq!(
+            complete(
+                ready(begin(
+                    &Local,
+                    &mut budget,
+                    &mut heap,
+                    &integers,
+                    object,
+                    key,
+                    action
+                ))
+                .unwrap()
+            ),
+            BuiltinStep::Return(value)
+        );
+    }
+    let name = heap
+        .find(&Local, &mut budget, &b"18446744073709551615".map(u16::from))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        complete(
+            ready(begin(
+                &Local,
+                &mut budget,
+                &mut heap,
+                &integers,
+                object,
+                key,
+                Action::ResolveKey
+            ))
+            .unwrap()
+        ),
+        BuiltinStep::Return(Value::String(name))
+    );
+    assert_eq!(
+        result(
+            ready(get(
+                &Local,
+                &mut budget,
+                &mut heap,
+                object,
+                Value::Number(1234.0)
+            ))
+            .unwrap()
+        ),
+        Value::Undefined
+    );
+    assert!(
+        heap.find_index(&Local, &mut budget, 1234)
+            .unwrap()
+            .is_none()
+    );
+}
