@@ -6,7 +6,8 @@ use std::convert::Infallible;
 use number_localize::Localized;
 use number_round::{Magnitude, WIDTH};
 use number_style::{
-    CompactDisplay, DigitOptions, Grouping, Notation, Options, Precision, Range, Sign, Style,
+    CompactDisplay, DigitOptions, Grouping, Notation, Options, Precision, Range, RoundingMode,
+    Sign, Style,
 };
 use policy::Fault;
 
@@ -119,4 +120,44 @@ fn exponent_and_symbols() {
         ..Options::default()
     };
     assert_eq!(format(2.5e12, options), "2.5 trillion");
+}
+
+/// `ComputeExponent` probes the absolute magnitude. `PartitionNumberPattern`
+/// then scales and rounds the original signed value with the new exponent.
+#[test]
+fn exponent_probe() {
+    let fixed = Precision::Fraction(Range { min: 0, max: 0 });
+    let options = Options {
+        notation: Notation::Scientific,
+        mode: RoundingMode::Ceil,
+        digits: DigitOptions::new(1, fixed, 1).unwrap(),
+        ..Options::default()
+    };
+    assert_eq!(format(-9.5, options), "-0E1");
+    let options = Options {
+        mode: RoundingMode::HalfExpand,
+        digits: DigitOptions::new(1, fixed, 2).unwrap(),
+        ..options
+    };
+    assert_eq!(format(9.5, options), "0E1");
+}
+
+/// The percent sign retains its own part type even after a compact suffix.
+#[test]
+fn compact_percent() {
+    let options = Options {
+        notation: Notation::Compact(CompactDisplay::Short),
+        style: Style::Percent,
+        ..Options::default()
+    };
+    let mut output = [0; WIDTH];
+    let localized = Localized::number(10.0, options, &mut output).unwrap();
+    let mut expected = [("integer", "1"), ("compact", "K"), ("percentSign", "%")].into_iter();
+    localized
+        .parts::<Infallible>(|kind, text| {
+            assert_eq!(expected.next(), Some((kind, text)));
+            Ok(())
+        })
+        .unwrap();
+    assert!(expected.next().is_none());
 }
