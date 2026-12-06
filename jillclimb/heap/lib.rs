@@ -433,33 +433,28 @@ impl<H: HeapHost> Heap<H> {
     }
 
     pub fn symbol(&self, id: SymbolId) -> Result<Option<StringId>, Fault<H::Error>> {
-        match self.slot(id.index())? {
-            Entry::Symbol(description) => Ok(description),
-            Entry::RegisteredSymbol(key) => Ok(Some(key)),
-            Entry::Empty
-            | Entry::Argument { .. }
-            | Entry::RegExpHead(_)
-            | Entry::RegExpTail(_)
-            | Entry::DurationTail(_)
-            | Entry::FinalizationCell { .. }
-            | Entry::BoundArgument(_)
-            | Entry::JointItem(_)
-            | Entry::Pending(..)
-            | Entry::Root(_)
-            | Entry::Realm(_)
-            | Entry::Template { .. }
-            | Entry::String { .. }
-            | Entry::Resource { .. }
-            | Entry::Object(_)
-            | Entry::Parameter(_)
-            | Entry::ClassField(_)
-            | Entry::Private(_)
-            | Entry::Export { .. }
-            | Entry::Namespace(_)
-            | Entry::ForIn(_)
-            | Entry::ForInKey(_)
-            | Entry::Property(_) => Err(Fault::InvalidState),
+        Ok(match self.read_symbol(id)? {
+            Symbol::Unique(description) => description,
+            Symbol::Registered(key) => Some(key),
+        })
+    }
+
+    pub fn symbol_key(&self, id: SymbolId) -> Result<Option<StringId>, Fault<H::Error>> {
+        Ok(match self.read_symbol(id)? {
+            Symbol::Unique(_) => None,
+            Symbol::Registered(key) => Some(key),
+        })
+    }
+
+    fn read_symbol(&self, id: SymbolId) -> Result<Symbol, Fault<H::Error>> {
+        let slot = self.slot(id.index())?;
+        if let Entry::Symbol(description) = slot {
+            return Ok(Symbol::Unique(description));
         }
+        if let Entry::RegisteredSymbol(key) = slot {
+            return Ok(Symbol::Registered(key));
+        }
+        Err(Fault::InvalidState)
     }
 
     /// The global symbol registry is private to this running instance.
@@ -486,11 +481,24 @@ impl<H: HeapHost> Heap<H> {
         key: StringId,
     ) -> Result<Option<SymbolId>, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
+        self.lookup_registered(key, || budget.charge(host, Resource::Fuel, 1))
+    }
+
+    /// Live queries and snapshot admission search the same interned keys.
+    /// Each caller charges its own quota for every slot visited.
+    fn lookup_registered<E>(
+        &self,
+        key: StringId,
+        mut work: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<SymbolId>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
         self.string(key)?;
         for (index, slot) in self.slots()?.iter().enumerate() {
-            budget.charge(host, Resource::Fuel, 1)?;
-            if matches!(slot.0,Entry::RegisteredSymbol(name) if name==key) {
-                return Ok(Some(SymbolId::new(encode(index)?)));
+            work()?;
+            if matches!(slot.0, Entry::RegisteredSymbol(name) if name == key) {
+                return Ok(Some(SymbolId::new(encode::<H::Error>(index)?)));
             }
         }
         Ok(None)
@@ -595,36 +603,6 @@ impl<H: HeapHost> Heap<H> {
             next = previous;
         }
         Ok(false)
-    }
-
-    pub fn symbol_key(&self, id: SymbolId) -> Result<Option<StringId>, Fault<H::Error>> {
-        match self.slot(id.index())? {
-            Entry::Symbol(_) => Ok(None),
-            Entry::RegisteredSymbol(key) => Ok(Some(key)),
-            Entry::Empty
-            | Entry::Argument { .. }
-            | Entry::RegExpHead(_)
-            | Entry::RegExpTail(_)
-            | Entry::DurationTail(_)
-            | Entry::FinalizationCell { .. }
-            | Entry::BoundArgument(_)
-            | Entry::JointItem(_)
-            | Entry::Pending(..)
-            | Entry::Root(_)
-            | Entry::Realm(_)
-            | Entry::Template { .. }
-            | Entry::String { .. }
-            | Entry::Resource { .. }
-            | Entry::Object(_)
-            | Entry::Parameter(_)
-            | Entry::ClassField(_)
-            | Entry::Private(_)
-            | Entry::Export { .. }
-            | Entry::Namespace(_)
-            | Entry::ForIn(_)
-            | Entry::ForInKey(_)
-            | Entry::Property(_) => Err(Fault::InvalidState),
-        }
     }
 
     pub fn strings(&self) -> Result<Strings<'_>, Fault<H::Error>> {
@@ -3222,12 +3200,8 @@ impl<H: HeapHost> Heap<H> {
                     Entry::Symbol(id)
                 }
                 Record::RegisteredSymbol(id) => {
-                    self.string(id)?;
-                    for slot in self.slots()? {
-                        input.work(1)?;
-                        if matches!(slot.0,Entry::RegisteredSymbol(key) if key==id) {
-                            return Err(SnapshotError::Invalid);
-                        }
+                    if self.lookup_registered(id, || input.work(1))?.is_some() {
+                        return Err(SnapshotError::Invalid);
                     }
                     Entry::RegisteredSymbol(id)
                 }
@@ -5946,6 +5920,11 @@ impl ArgumentList {
     pub const fn token(self) -> Value {
         Value::Object(ObjectId::new(self.0))
     }
+}
+
+enum Symbol {
+    Unique(Option<StringId>),
+    Registered(StringId),
 }
 
 #[derive(Clone, Copy, Default)]
