@@ -356,3 +356,97 @@ fn deep_arrays_materialize_without_guest_frames() {
     }
     assert_eq!(value, Value::Number(1.0));
 }
+
+fn stringify(test: &mut Fixture, args: &[Value]) -> Vec<u16> {
+    let BuiltinStep::Return(Value::String(id)) = test.invoke(JsonMethod::Stringify, args).unwrap()
+    else {
+        panic!("expected JSON text")
+    };
+    test.heap.string(id).unwrap().to_vec()
+}
+
+/// Nonfinite numbers serialize as null, signed zeros serialize as zero, and
+/// symbols and undefined have no top-level serialization.
+#[test]
+fn primitive_serialization() {
+    let mut test = Fixture::new(&Policy::default());
+    for (value, expected) in [
+        (Value::Null, "null"),
+        (Value::Boolean(false), "false"),
+        (Value::Number(f64::INFINITY), "null"),
+        (Value::Number(f64::NEG_INFINITY), "null"),
+        (Value::Number(f64::NAN), "null"),
+        (Value::Number(-0.0), "0"),
+        (Value::Number(1.0e21), "1e+21"),
+        (Value::Number(0.000_001), "0.000001"),
+    ] {
+        assert_eq!(
+            stringify(&mut test, &[value]),
+            expected.encode_utf16().collect::<Vec<_>>()
+        );
+    }
+    ready(test.heap.reserve(&test.host, &mut test.budget, 1, 0)).unwrap();
+    let symbol = test
+        .heap
+        .create_symbol(&test.host, &mut test.budget, None)
+        .unwrap();
+    for value in [Value::Symbol(symbol), Value::Undefined] {
+        assert_eq!(
+            test.invoke(JsonMethod::Stringify, &[value]),
+            Ok(BuiltinStep::Return(Value::Undefined))
+        );
+    }
+}
+
+/// Serialization preserves raw spelling and quotes lone surrogates.
+#[test]
+fn raw_and_string_serialization() {
+    let mut test = Fixture::new(&Policy::default());
+    let source = Value::String(test.source("9007199254740993"));
+    let BuiltinStep::Return(raw) = test.invoke(JsonMethod::RawJson, &[source]).unwrap() else {
+        panic!("expected raw JSON")
+    };
+    assert_eq!(
+        test.invoke(JsonMethod::Stringify, &[raw]),
+        Ok(BuiltinStep::Return(source))
+    );
+    let string = test.parse(r#""\udEaD\u000a""#);
+    assert_eq!(
+        stringify(&mut test, &[string]),
+        r#""\udead\n""#.encode_utf16().collect::<Vec<_>>()
+    );
+}
+
+/// Parsing applies `ToString` first. Symbols cause `TypeError` while omitted input
+/// becomes the invalid JSON spelling undefined. Numeric -0 loses its sign.
+#[test]
+fn primitive_input_coercion() {
+    let mut test = Fixture::new(&Policy::default());
+    for value in [Value::Null, Value::Boolean(true), Value::Number(42.0)] {
+        assert_eq!(
+            test.invoke(JsonMethod::Parse, &[value]),
+            Ok(BuiltinStep::Return(value))
+        );
+    }
+    let Ok(BuiltinStep::Return(Value::Number(zero))) =
+        test.invoke(JsonMethod::Parse, &[Value::Number(-0.0)])
+    else {
+        panic!("expected number")
+    };
+    assert_eq!(zero.to_bits(), 0);
+    ready(test.heap.reserve(&test.host, &mut test.budget, 1, 0)).unwrap();
+    let symbol = test
+        .heap
+        .create_symbol(&test.host, &mut test.budget, None)
+        .unwrap();
+    for method in [JsonMethod::Parse, JsonMethod::RawJson] {
+        assert_eq!(
+            test.invoke(method, &[]),
+            Ok(BuiltinStep::Error(ErrorKind::Syntax))
+        );
+        assert_eq!(
+            test.invoke(method, &[Value::Symbol(symbol)]),
+            Ok(BuiltinStep::Error(ErrorKind::Type))
+        );
+    }
+}

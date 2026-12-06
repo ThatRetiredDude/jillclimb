@@ -90,9 +90,8 @@ where
             Ok(BuiltinStep::Return(Value::Boolean(raw)))
         }
         JsonMethod::Parse | JsonMethod::RawJson => {
-            // TODO(anp) Use shared ToString when primitive coercion is available.
-            let Value::String(source) = value else {
-                return Err(Fault::Unsupported);
+            let Some(source) = coerce::to_string(host, budget, heap, value).await? else {
+                return Ok(BuiltinStep::Error(ErrorKind::Type));
             };
             if method == JsonMethod::Parse {
                 parse(host, budget, heap, source, call.arg(1)).await
@@ -100,8 +99,7 @@ where
                 raw(host, budget, heap, source).await
             }
         }
-        // TODO(anp) Route serialization through the resumable built-in protocol.
-        JsonMethod::Stringify => Err(Fault::Unsupported),
+        JsonMethod::Stringify => json_stringify::stringify(host, budget, heap, call).await,
     }
 }
 
