@@ -367,3 +367,25 @@ fn sparse_array() {
     assert!(!heap.delete(&host, &mut budget, array, length).unwrap());
     assert!(!heap.delete(&host, &mut budget, array, index).unwrap());
 }
+
+/// Ordinary symbols stay unique, even with a registered description. A
+/// registry lookup returns the same symbol even without spare capacity.
+#[test]
+fn registry() {
+    let host = Provider::default();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    finish(heap.reserve(&host, &mut budget, 3, 1)).unwrap();
+    let key = heap.intern(&host, &mut budget, &[0xd800]).unwrap();
+    assert_eq!(heap.strings().unwrap().get(key), Some(&[0xd800][..]));
+    let plain = heap.create_symbol(&host, &mut budget, Some(key)).unwrap();
+    let registered = heap.registered_symbol(&host, &mut budget, key).unwrap();
+    assert_ne!(plain, registered);
+    assert_eq!(heap.symbol(registered), Ok(Some(key)));
+    assert_eq!(heap.symbol_key(plain), Ok(None));
+    assert_eq!(heap.symbol_key(registered), Ok(Some(key)));
+    assert_eq!(
+        heap.registered_symbol(&host, &mut budget, key),
+        Ok(registered)
+    );
+}

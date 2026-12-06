@@ -254,13 +254,48 @@ impl<H: HeapHost> Heap<H> {
     }
 
     pub fn symbol(&self, id: SymbolId) -> Result<Option<StringId>, Fault<H::Error>> {
-        let Entry::Symbol(description) = self.slot(id.index())? else {
-            return Err(Fault::InvalidState);
-        };
-        Ok(description)
+        match self.slot(id.index())? {
+            Entry::Symbol(description) => Ok(description),
+            Entry::RegisteredSymbol(key) => Ok(Some(key)),
+            Entry::Empty
+            | Entry::Root(_)
+            | Entry::String { .. }
+            | Entry::Object(_)
+            | Entry::Property(_) => Err(Fault::InvalidState),
+        }
     }
 
-    fn strings(&self) -> Result<Strings<'_>, Fault<H::Error>> {
+    /// The global symbol registry is private to this running instance.
+    pub fn registered_symbol(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        key: StringId,
+    ) -> Result<SymbolId, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        self.string(key)?;
+        for (index, slot) in self.slots()?.iter().enumerate() {
+            budget.charge(host, Resource::Fuel, 1)?;
+            if matches!(slot.0,Entry::RegisteredSymbol(name) if name==key) {
+                return Ok(SymbolId::new(encode(index)?));
+            }
+        }
+        Ok(SymbolId::new(self.push(Entry::RegisteredSymbol(key))?))
+    }
+
+    pub fn symbol_key(&self, id: SymbolId) -> Result<Option<StringId>, Fault<H::Error>> {
+        match self.slot(id.index())? {
+            Entry::Symbol(_) => Ok(None),
+            Entry::RegisteredSymbol(key) => Ok(Some(key)),
+            Entry::Empty
+            | Entry::Root(_)
+            | Entry::String { .. }
+            | Entry::Object(_)
+            | Entry::Property(_) => Err(Fault::InvalidState),
+        }
+    }
+
+    pub fn strings(&self) -> Result<Strings<'_>, Fault<H::Error>> {
         Ok(Strings {
             slots: self.slots()?,
             units: self.units()?,
@@ -831,6 +866,7 @@ enum Entry {
         previous: Option<StringId>,
     },
     Symbol(Option<StringId>),
+    RegisteredSymbol(StringId),
     Object(Object),
     Property(Property),
 }
