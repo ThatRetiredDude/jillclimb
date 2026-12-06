@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/lower_core",
         "//jillclimb/lower_function",
         "//jillclimb/lower_iteration",
+        "//jillclimb/lower_try",
         "//jillclimb/policy",
         "//jillclimb/syntax",
     ],

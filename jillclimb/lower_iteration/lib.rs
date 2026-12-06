@@ -6,6 +6,7 @@
 use bytecode::{CodeHost, Condition, Constant, Declaration, Instruction, Register, Target};
 use lower_core::{Cleanup, Pass, PatternMode, Slot, Task};
 use lower_iterator::{IteratorKind, Protocol};
+use lower_try::Resources;
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -36,7 +37,10 @@ impl Head {
         } else {
             None
         };
-        let (target, binding) = if matches!(lhs.kind, Kind::Var | Kind::Let | Kind::Const) {
+        let (target, binding) = if matches!(
+            lhs.kind,
+            Kind::Var | Kind::Let | Kind::Const | Kind::Using | Kind::AwaitUsing
+        ) {
             pass.take(first)?;
             let item = pass.take(lhs.first_child.ok_or(Fault::InvalidState)?)?;
             if item.kind != Kind::Binding || item.next.is_some() {
@@ -53,17 +57,17 @@ impl Head {
                     return Err(Fault::InvalidState);
                 }
                 Binding::Initializer(init)
-            } else if lhs.kind == Kind::Let {
-                Binding::Lexical(Declaration::Let)
-            } else if lhs.kind == Kind::Const {
-                Binding::Lexical(Declaration::Const)
-            } else {
+            } else if lhs.kind == Kind::Var {
                 Binding::Assign
+            } else {
+                if matches!(lhs.kind, Kind::Using | Kind::AwaitUsing)
+                    && (iterator.is_none() || target.kind != Kind::BindingIdentifier)
+                {
+                    return Err(Fault::InvalidState);
+                }
+                Binding::Lexical(first)
             };
             (id, binding)
-        } else if matches!(lhs.kind, Kind::Using | Kind::AwaitUsing) {
-            // TODO(anp) dispose each iteration's resources before closing the iterator.
-            return Err(Fault::Unsupported);
         } else {
             (first, Binding::Assign)
         };
@@ -190,24 +194,41 @@ impl Head {
     pub fn body<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<H::Error>>
     where
         H: CodeHost,
-        F: Slot<Task>,
+        F: Slot<Task> + Slot<lower_try::Step>,
     {
-        let (body, value) = if self.iterator.is_some() {
+        let (mut body, value) = if self.iterator.is_some() {
             let regs = Registers::new(pass, dst)?;
             (regs.body, regs.value)
         } else {
             (dst, pass.after(dst)?)
         };
-        let mode = if let Binding::Lexical(kind) = self.binding {
+        let mut dispose = None;
+        let mode = if let Binding::Lexical(id) = self.binding {
+            let kind = pass.node(id)?.kind;
+            let binding = if kind == Kind::Let {
+                Declaration::Let
+            } else {
+                Declaration::Const
+            };
             pass.emit(Instruction::EnterScope)?;
-            lower_pattern::declare(pass, self.target, kind)?;
+            lower_pattern::declare(pass, self.target, binding)?;
             pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+            if matches!(kind, Kind::Using | Kind::AwaitUsing) {
+                // Dispose even on a local continue, before leaving the
+                // iteration scope or calling the iterator's return method.
+                body = lower_try::resources(pass, body, Resources::LoopHead(id))?;
+                dispose = Some(kind == Kind::AwaitUsing);
+            }
             PatternMode::Initialize
         } else {
             PatternMode::Assign
         };
         pass.push(body, Task::Node(self.body))?;
-        pass.push(value, Task::Pattern(self.target, mode))
+        pass.push(value, Task::Pattern(self.target, mode))?;
+        if let Some(asynchronous) = dispose {
+            lower_try::register(pass, value, asynchronous)?;
+        }
+        Ok(())
     }
 }
 
@@ -293,7 +314,7 @@ struct Region {
 enum Binding {
     Assign,
     Initializer(Id),
-    Lexical(Declaration),
+    Lexical(Id),
 }
 
 struct Registers {

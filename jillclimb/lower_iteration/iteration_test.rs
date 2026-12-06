@@ -248,6 +248,59 @@ fn binding_head_effects() {
     }
 }
 
+/// Each iteration disposes its captured resource before the next step
+/// or iterator close. Exhaustion and a local continue do not call return.
+#[test]
+fn iteration_resources() {
+    let setup = "
+        let log=0, step=0, it={}, item={ tag: 2 };
+        item[Symbol.dispose]=function(){ log=log*10+this.tag; };
+        it[Symbol.iterator]=()=>it;
+        it.next=()=> ++step>2 ? {done:true} : {value:item};
+        it.return=()=>{log=log*10+3;return {}};
+    ";
+    for (body, expected) in [
+        (
+            "a:for(using x of it){log=log*10+1;if(step===1)continue a;break a;}log",
+            12123.0,
+        ),
+        ("for(using x of it){x.tag=step;}log", 12.0),
+        (
+            "function f(){for(using x of it){try{return 4}finally{log=1}}}
+             let result=f(); log*10+result",
+            1234.0,
+        ),
+        (
+            "try{for(using x of it){x=null}}catch(e){e.name==='TypeError'?log:0}",
+            23.0,
+        ),
+        ("for(using x of it){if(step===1)item=null;}log", 2.0),
+        (
+            "try{for(using it of it);}catch(e){e.name==='ReferenceError' && !step ? 1:0}",
+            1.0,
+        ),
+        (
+            "item[Symbol.dispose]=0;
+             try{for(using x of it)log=1;}catch(e){e.name==='TypeError'?log:0}",
+            3.0,
+        ),
+        (
+            "item[Symbol.dispose]=()=>{log=2;throw 6};
+             it.return=()=>{log=log*10+3;throw 1};
+             try{for(using x of it)throw 7;}catch(e){log*100+e.error*10+e.suppressed}",
+            2367.0,
+        ),
+        (
+            "item[Symbol.dispose]=()=>{throw 4};
+             try{for(using x of it)continue;}catch(e){log*10+e}",
+            34.0,
+        ),
+    ] {
+        let source = format!("{setup}{body}");
+        assert_eq!(execute(&source), Value::Number(expected), "{body}");
+    }
+}
+
 /// A native guest iterator supplies each lexical pattern with its own value.
 #[test]
 fn segment_iterator() {

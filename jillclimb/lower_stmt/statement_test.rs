@@ -46,6 +46,38 @@ fn statement_values() {
     ]);
 }
 
+/// Classic for resources stay live across local continues and dispose
+/// in reverse order on any exit, including a failed initializer or update.
+#[test]
+fn classic_loop_resources() {
+    check(&[
+        ("1; for(using x=null;false;) throw 0", Value::Undefined),
+        ("for(using x=null;;){7;break;}", Value::Number(7.0)),
+        (
+            "let log=0, i=0, a={}, b={};
+             a[Symbol.dispose]=()=>log=log*10+1;
+             b[Symbol.dispose]=()=>log=log*10+2;
+             L:for(using x=a,y=b;i<2;i++){log=log*10+3;continue L;} log",
+            Value::Number(3321.0),
+        ),
+        (
+            "let n=0, r={}; r[Symbol.dispose]=()=>n++;
+             try{for(using x=r,y=missing;;)break;}catch(e){e.name==='ReferenceError'?n:0}",
+            Value::Number(1.0),
+        ),
+        (
+            "let n=0, r={}; r[Symbol.dispose]=()=>n++;
+             try{for(using x=r;n<2;x=null){n++}}catch(e){e.name==='TypeError'?n:0}",
+            Value::Number(2.0),
+        ),
+        (
+            "let n=0, r={}; r[Symbol.dispose]=()=>n++;
+             function f(){for(using x=r;;)return n;} let result=f(); n-result",
+            Value::Number(1.0),
+        ),
+    ]);
+}
+
 /// Every adjacent label names the same loop, including across a nested
 /// switch or inner iteration. Escaped labels compare by decoded spelling.
 #[test]

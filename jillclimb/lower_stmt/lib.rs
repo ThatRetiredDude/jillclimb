@@ -12,6 +12,7 @@ use bytecode::{BinaryOp, CodeHost, Condition, Constant, Instruction, Register, T
 use lexer::identifier_chars;
 use lower_core::{Exit, Pass, Slot, Task};
 use lower_iteration::{Head, Tail};
+use lower_try::Resources;
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -77,7 +78,11 @@ struct Flow<'p, 'a, H: CodeHost, F: Slot<Task> + Slot<Step>> {
     dst: Register,
 }
 
-impl<H: CodeHost, F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>> Flow<'_, '_, H, F> {
+impl<H, F> Flow<'_, '_, H, F>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step> + Slot<lower_try::Step>,
+{
     fn start(&mut self, node: Node) -> Result<(), Fault<H::Error>> {
         if matches!(node.kind, Kind::Break | Kind::Continue) {
             return self.abrupt(node);
@@ -92,12 +97,6 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>> Flow<
         }
         self.pass.load(self.dst, Constant::Undefined)?;
         let first = node.first_child.ok_or(Fault::InvalidState)?;
-        let arg = self.pass.after(self.dst)?;
-        if node.kind == Kind::If {
-            let then = self.sibling(first)?;
-            self.push(Action::If(then))?;
-            return self.pass.push(arg, Task::Node(first));
-        }
         if matches!(node.kind, Kind::While | Kind::DoWhile) {
             let second = self.sibling(first)?;
             let (entry, exit) = self.trampoline()?;
@@ -112,14 +111,22 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>> Flow<
             self.pass.patch(entry, paths.repeat)?;
             return self.loop_test(first, second, None, paths);
         }
-        if node.kind == Kind::For {
+        if node.kind == Kind::If {
+            let then = self.sibling(first)?;
+            self.push(Action::If(then))?;
+        } else if node.kind == Kind::For {
             let init = self.pass.node(first)?;
-            if matches!(init.kind, Kind::Let | Kind::Const) {
+            if matches!(
+                init.kind,
+                Kind::Let | Kind::Const | Kind::Using | Kind::AwaitUsing
+            ) {
                 self.scope()?;
                 lower_binding::declare(self.pass, init)?;
-            } else if matches!(init.kind, Kind::Using | Kind::AwaitUsing) {
-                // TODO(anp) dispose loop-head resources on every exit.
-                return Err(Fault::Unsupported);
+                if matches!(init.kind, Kind::Using | Kind::AwaitUsing) {
+                    // The resources outlive the test, body and update.
+                    self.dst =
+                        lower_try::resources(self.pass, self.dst, Resources::LoopHead(first))?;
+                }
             }
             let test = self.sibling(first)?;
             let update = self.sibling(test)?;
@@ -130,15 +137,15 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>> Flow<
                 update,
                 body,
             })?;
-            return self.pass.push(arg, Task::Node(first));
-        }
-        if node.kind == Kind::Switch {
+        } else if node.kind == Kind::Switch {
             if let Some(clause) = self.pass.node(first)?.next {
                 self.push(Action::Switch(clause))?;
             }
-            return self.pass.push(arg, Task::Node(first));
+        } else {
+            return Err(Fault::InvalidState);
         }
-        Err(Fault::InvalidState)
+        let arg = self.pass.after(self.dst)?;
+        self.pass.push(arg, Task::Node(first))
     }
 
     fn resume(&mut self, action: Action) -> Result<(), Fault<H::Error>> {
@@ -454,7 +461,7 @@ pub fn start<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
+    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step> + Slot<lower_try::Step>,
 {
     Flow { pass, dst }.start(node)
 }
@@ -467,7 +474,7 @@ pub fn resume<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
+    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step> + Slot<lower_try::Step>,
 {
     Flow { pass, dst }.resume(step.0)
 }
