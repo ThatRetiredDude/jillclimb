@@ -57,7 +57,9 @@
   errors without panicking or leaving partial guest state.
 - Route typed buffer requests through `Budget::storage` or
   `Reservation::extend_storage`. Require stable, exclusive views of exactly
-  the requested length. Initialize guest data before reading it. Count both
+  the requested length. Check the actual slice used by each consumer against
+  the charged extent, even after a successful reservation. Initialize guest
+  data before reading it. Count both
   buffers during replacement. Keep guards until storage is dropped, or
   transfer the charge with `keep` and release it when storage is freed.
   Never replace a budget through a guard.
@@ -97,7 +99,10 @@
 - Store suspended callers and resumable built-ins on the metered frame stack.
   Keep each caller at its pending instruction until a normal return. Unwind
   guest exceptions across frames, never host faults. Retain verified code in
-  the realm when closures escape the original evaluation. Host calls use
+  the realm when closures escape the original evaluation. A continuation
+  that owns temporary storage must release it even when its future is dropped
+  before the first poll. Transfer ownership only after validating the incoming
+  guest result. Host calls use
   realm-local handles. Promise executors run synchronously and reactions run
   FIFO when the embedder calls `Realm::run_next_job`. Charge ready jobs
   and queued async generator requests against `Resource::Jobs`. Count
@@ -173,6 +178,15 @@
 - Prefer integration tests through the public API and the conformance embedder.
   Document the invariant each test protects. Exercise cancellation and resource
   exhaustion. Check that restoring a snapshot preserves observable behavior.
+- Keep the 8 KiB stack lint and examine linked native frame sizes. Exercise
+  nested calls, jobs, restoration and cancellation on bounded native stacks.
+  Record aggregate use including caller frames. The lint cannot bound a whole
+  call chain. Hosts must allow for their own service, codec and polling stacks.
+- Keep test identities, expectations and verdicts in the test host. Preserve
+  raw replies and identify unsupported matches separately. A missing method
+  that happens to throw the expected error earns no credit. Require every
+  mode exactly once across a complete run and count modern specification
+  conflicts as failures in the original inventory.
 - Compare trusted probes with the pinned test-only engines. Use seeded
   simulations to reproduce inputs, host responses and scheduling. Minimize
   disagreements, consult the specification and add regression tests.
