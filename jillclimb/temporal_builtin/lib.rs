@@ -21,13 +21,16 @@ use value::Value;
 pub enum Resume {
     Construct(temporal_construct::Resume),
     Method(temporal_method::Resume),
+    DurationFormat(duration_format_builtin::Resume),
 }
 
 pub const fn handles(builtin: Builtin) -> bool {
     if Class::date_locale(builtin).is_some() {
         return false;
     }
-    matches!(builtin, Builtin::TemporalNow(_)) || Class::of(builtin).is_some()
+    matches!(builtin, Builtin::TemporalNow(_))
+        || Class::of(builtin).is_some()
+        || duration_format_builtin::handles(builtin)
 }
 
 pub async fn begin<H>(
@@ -50,6 +53,12 @@ where
     };
     if call.new_target.is_some() && !builtin.is_constructor() {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+    }
+    if duration_format_builtin::handles(builtin) {
+        return match pin!(duration_format_builtin::begin(&mut cx, builtin, call)).await {
+            Ok(step) => Ok(step.map_resume(Resume::DurationFormat)),
+            Err(error) => error.finish(),
+        };
     }
     if builtin.is_constructor()
         || matches!(
@@ -100,6 +109,12 @@ where
         integers,
     };
     match next {
+        Resume::DurationFormat(next) => {
+            match pin!(duration_format_builtin::resume(&mut cx, next, call, result)).await {
+                Ok(step) => Ok(step.map_resume(Resume::DurationFormat)),
+                Err(error) => error.finish(),
+            }
+        }
         Resume::Construct(next) => {
             match pin!(temporal_construct::resume(&mut cx, next, call, result)).await {
                 Ok(step) => Ok(step.map_resume(Resume::Construct)),

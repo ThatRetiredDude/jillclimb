@@ -17,6 +17,16 @@ pub struct Options {
 }
 
 impl Options {
+    /// An omitted options object uses the requested system and default
+    /// styles without consulting any inherited properties.
+    pub fn for_locale(extension: Option<System>) -> Self {
+        Self {
+            system: extension.unwrap_or_default(),
+            extension: extension.is_some(),
+            ..Self::default()
+        }
+    }
+
     pub const fn system(self) -> System {
         self.system
     }

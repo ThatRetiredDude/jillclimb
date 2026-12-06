@@ -29,10 +29,10 @@ pub fn parts<E>(
     let minutes_required = hours.style.numeric()
         && (hours.always || hour != 0.0)
         && (seconds.always || rest.into_iter().any(|v| v != 0.0));
-    let separator = if options.style() == Style::Narrow {
-        " "
-    } else {
-        ", "
+    let list = match options.style() {
+        Style::Long => list_style::Style::Long,
+        Style::Short | Style::Digital => list_style::Style::Short,
+        Style::Narrow => list_style::Style::Narrow,
     };
     let mut previous = None;
     let mut fields = Unit::ALL.into_iter().zip(units).peekable();
@@ -65,7 +65,11 @@ pub fn parts<E>(
         }
         let numeric = field.style.numeric();
         if let Some(prev) = previous {
-            let join = if prev && numeric { ":" } else { separator };
+            let join = if prev && numeric {
+                ":"
+            } else {
+                list.unit_separator()
+            };
             emit("literal", Part::Text(join), None)?;
         }
         // Only the first displayed unit carries the sign, even when zero.

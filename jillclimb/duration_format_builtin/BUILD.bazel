@@ -1,0 +1,39 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "duration_format_builtin",
+    src = "lib.rs",
+    visibility = ["//jillclimb/temporal_builtin:__pkg__"],
+    deps = [
+        "//jillclimb/bigint_store",
+        "//jillclimb/call",
+        "//jillclimb/constructor_prototype",
+        "//jillclimb/duration",
+        "//jillclimb/duration_format",
+        "//jillclimb/duration_options",
+        "//jillclimb/duration_style",
+        "//jillclimb/heap",
+        "//jillclimb/intl_record",
+        "//jillclimb/intl_render",
+        "//jillclimb/intrinsic",
+        "//jillclimb/locale_list",
+        "//jillclimb/locale_request",
+        "//jillclimb/policy",
+        "//jillclimb/temporal_input",
+        "//jillclimb/temporal_object",
+        "//jillclimb/temporal_read",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "duration_format_builtin_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
+        "//jillclimb",
+        "//jillclimb/temporal_test",
+    ],
+)

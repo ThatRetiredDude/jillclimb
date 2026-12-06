@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/date",
         "//jillclimb/date_builtin",
         "//jillclimb/duration",
+        "//jillclimb/duration_format_builtin",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",

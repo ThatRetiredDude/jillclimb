@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "duration_options",
+    src = "lib.rs",
+    visibility = ["//jillclimb/duration_format_builtin:__pkg__"],
+    deps = [
+        "//jillclimb/bigint_store",
+        "//jillclimb/binary",
+        "//jillclimb/call",
+        "//jillclimb/coerce",
+        "//jillclimb/duration",
+        "//jillclimb/duration_style",
+        "//jillclimb/heap",
+        "//jillclimb/intl_record",
+        "//jillclimb/language_tag",
+        "//jillclimb/locale_list",
+        "//jillclimb/numbering_system",
+        "//jillclimb/policy",
+        "//jillclimb/temporal_object",
+        "//jillclimb/temporal_read",
+        "//jillclimb/value",
+    ],
+)
