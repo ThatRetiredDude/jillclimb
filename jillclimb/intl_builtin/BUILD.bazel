@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/call",
         "//jillclimb/coerce",
+        "//jillclimb/collator_style",
         "//jillclimb/heap",
         "//jillclimb/intl_builtin/inputs",
         "//jillclimb/intl_record",

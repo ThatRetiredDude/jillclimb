@@ -71,6 +71,27 @@ fn specializations() {
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
 
+/// The collation inventory is a fresh, sorted array of canonical names.
+/// Each advertised order is selectable without a matching locale keyword.
+#[test]
+fn supported_collations() {
+    let policy = Policy::default();
+    let source = r"
+        let count = 0;
+        const key = { toString() { count += 1; return 'collation'; } };
+        const first = Intl.supportedValuesOf(key);
+        first[0] = null;
+        const orders = Intl.supportedValuesOf('collation');
+        count === 1 && first !== orders && orders.length === 2 &&
+            orders[0] === 'emoji' && orders[1] === 'eor' &&
+            Intl.Collator('en', { collation: orders[0] }).resolvedOptions().collation === orders[0] &&
+            Intl.Collator('en', { collation: orders[1] }).resolvedOptions().collation === orders[1];
+    ";
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
 /// Convert the two operands before reading locales or options. Each getter
 /// sees its original receiver and mutations are visible to subsequent reads.
 #[test]
