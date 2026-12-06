@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::fmt;
 use std::future::poll_fn;
+use std::mem::size_of_val;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -333,4 +334,127 @@ fn reservation_limits() {
             host.check(&budget, count * (SLOT + 1));
         }
     }
+}
+
+/// At each possible cancellation point of a multi-chunk transfer, preserve
+/// all aliases and live charges or publish the complete transfer exactly once.
+#[test]
+fn cancellation_at_every_transfer_boundary() {
+    const OLD: usize = 2049;
+    const NEW: usize = 4097;
+    let source = BufferId::new(1);
+    let shape = Buffer::new(OLD, Some(NEW)).unwrap();
+    let target = shape.transferred(Some(NEW), Transfer::Preserve).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        // Three occupied slots leave a vacancy. Four require table relocation.
+        for count in [3_u8, 4] {
+            let mut succeeded = false;
+            for checkpoint in 0..64 {
+                let host = TestHost::default();
+                let mut budget = Budget::new(&policy);
+                let mut buffers = Buffers::new();
+                for i in 0..count {
+                    let id = finish(buffers.prepare(&host, &mut budget, shape))
+                        .unwrap()
+                        .commit()
+                        .unwrap();
+                    buffers.get_mut(id).unwrap().1.fill(i);
+                }
+                let before = 4 * SLOT + usize::from(count) * OLD;
+                host.check(&budget, before);
+                let expected_id = BufferId::new(u32::from(count));
+                host.cancel_after.set(Some(checkpoint));
+                let operation = finish(buffers.prepare(&host, &mut budget, target))
+                    .and_then(|staged| staged.commit_transfer(source, Transfer::Preserve));
+                host.cancel_after.set(None);
+                match operation {
+                    Err(error) => {
+                        assert_eq!(error, Fault::Cancelled);
+                        assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+                        assert_eq!(buffers.get(expected_id), Err(Fault::InvalidState));
+                        host.check(&budget, before);
+                    }
+                    Ok(id) => {
+                        assert_eq!(id, expected_id);
+                        let (new, data) = buffers.get(id).unwrap();
+                        assert_eq!(new, target);
+                        assert_eq!(data.len(), NEW);
+                        assert!(data[..OLD].iter().all(|&b| b == 1));
+                        assert!(data[OLD..].iter().all(|&b| b == 0));
+                        assert_eq!(
+                            buffers.get(source).unwrap(),
+                            (shape.detached().unwrap(), &[][..])
+                        );
+                        let growth = if count == 4 { 4 * SLOT } else { 0 };
+                        host.check(&budget, before + NEW - OLD + growth);
+                        succeeded = true;
+                    }
+                }
+                for i in 0..count {
+                    let id = BufferId::new(u32::from(i));
+                    if id != source || !succeeded {
+                        let (old, bytes) = buffers.get(id).unwrap();
+                        assert_eq!(old, shape);
+                        assert_eq!(bytes.len(), OLD);
+                        assert!(bytes.iter().all(|&b| b == i));
+                    }
+                }
+                drop(buffers);
+                assert_eq!(host.live.get(), 0);
+                if succeeded {
+                    println!(
+                        "Transfer with {count} occupied slots passed {checkpoint} cancellation sites"
+                    );
+                    break;
+                }
+            }
+            assert!(succeeded);
+        }
+    }
+}
+
+/// Resuming a pending slot request and then a pending byte request must
+/// preserve ownership, fuel charges and exclusive construction until commit.
+#[test]
+fn repeated_suspension() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            for policy in [Policy::default(), Policy::permissive()] {
+                let host = TestHost::default();
+                let mut budget = Budget::new(&policy);
+                let mut buffers = Buffers::new();
+                let shape = Buffer::new(3073, Some(4097)).unwrap();
+                let mut cx = Context::from_waker(Waker::noop());
+                let id = {
+                    let mut task = pin!(buffers.prepare(&host, &mut budget, shape));
+                    println!("Prepare future {} bytes", size_of_val(&*task));
+                    assert!(size_of_val(&*task) <= 8192);
+                    for (service, live) in [(Service::Slots, 0), (Service::Bytes, SLOT)] {
+                        host.action.set(Some((service, Action::Wait)));
+                        for _ in 0..3 {
+                            assert!(task.as_mut().poll(&mut cx).is_pending());
+                            assert_eq!(host.live.get(), live);
+                        }
+                    }
+                    host.action.set(None);
+                    let Poll::Ready(result) = task.poll(&mut cx) else {
+                        panic!("still pending")
+                    };
+                    result.unwrap().commit().unwrap()
+                };
+                host.check(&budget, SLOT + 3073);
+                assert_eq!(budget.used(Resource::Fuel), 1 + 3073);
+                let task = buffers.resize(&host, &mut budget, id, shape.resized(4097).unwrap());
+                println!("Resize future {} bytes", size_of_val(&task));
+                assert!(size_of_val(&task) <= 8192);
+                finish(task).unwrap();
+                host.check(&budget, SLOT + 4097);
+                assert_eq!(budget.used(Resource::Fuel), 1 + 3073 + 4097);
+                assert!(buffers.get(id).unwrap().1.iter().all(|&b| b == 0));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
