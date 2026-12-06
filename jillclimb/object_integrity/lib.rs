@@ -7,7 +7,7 @@ use core::pin::pin;
 use call::BuiltinStep::{Error, Return, Throw};
 use call::CallStep::Complete;
 use call::{Arguments, CallStep, ErrorKind};
-use heap::{Heap, HeapHost, Integrity, ObjectKind};
+use heap::{Heap, HeapHost, Integrity};
 use intrinsic::ReflectMethod;
 use key_list::{Array, as_value};
 use policy::{Budget, Fault, Resource};
@@ -48,10 +48,7 @@ impl Request {
                 Self::Prevent | Self::Set(_) => target,
             })));
         };
-        if matches!(
-            heap.kind(id)?,
-            ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
-        ) {
+        if descriptor_value::requires_dispatch(heap.kind(id)?) {
             let method = match self {
                 Self::IsExtensible | Self::Test(_) => ReflectMethod::IsExtensible,
                 Self::Prevent | Self::Set(_) => ReflectMethod::PreventExtensions,

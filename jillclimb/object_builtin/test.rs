@@ -1695,3 +1695,145 @@ fn proxy_integrity_short_circuits() {
         }
     }
 }
+
+/// Only an absent own property permits a legacy accessor lookup to
+/// visit a proxy's parent. A data property shadows inherited accessors.
+#[test]
+fn proxy_accessor_lookup() {
+    let mut r = Realm::new();
+    let proxy = r.proxy();
+    let child = Value::Object(r.object(proxy));
+    let parent = Value::Object(r.object(Value::Null));
+    let key = r.text("item");
+    let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());
+    assert_eq!(
+        r.call(ObjectMethod::DefineGetter, parent, &[key, getter]),
+        Return(Value::Undefined)
+    );
+    let call = Call {
+        receiver: child,
+        new_target: None,
+        args: &[key],
+    };
+    let data = r.attrs(true);
+    for desc in [Value::Undefined, data] {
+        let step = r.begin(ObjectMethod::LookupGetter, call);
+        let next = r.request(
+            step,
+            Intrinsic::ReflectGetOwnPropertyDescriptor,
+            &[proxy, key],
+        );
+        let mut step = r.resume(next, call, Ok(desc));
+        let expected = if matches!(desc, Value::Undefined) {
+            let next = r.request(step, Intrinsic::ReflectGetPrototypeOf, &[proxy]);
+            step = r.resume(next, call, Ok(parent));
+            getter
+        } else {
+            Value::Undefined
+        };
+        let CallStep::Complete(outcome) = step else {
+            panic!()
+        };
+        assert_eq!(outcome, Return(expected));
+    }
+}
+
+/// Own checks distinguish absence from non-enumerability. A definition
+/// passes the original attributes through for a single conversion.
+#[test]
+fn proxy_single_property() {
+    let mut r = Realm::new();
+    let proxy = r.proxy();
+    let key = Value::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let desc = r.attrs(false);
+    let args = [proxy, key, desc];
+    let call = Call {
+        receiver: proxy,
+        new_target: None,
+        args: &args,
+    };
+    for (method, inputs, expected) in [
+        (ObjectMethod::HasOwn, &args[..2], Value::Boolean(true)),
+        (
+            ObjectMethod::HasOwnProperty,
+            &args[1..2],
+            Value::Boolean(true),
+        ),
+        (
+            ObjectMethod::PropertyIsEnumerable,
+            &args[1..2],
+            Value::Boolean(false),
+        ),
+        (ObjectMethod::GetOwnPropertyDescriptor, &args[..2], desc),
+    ] {
+        let call = Call {
+            args: inputs,
+            ..call
+        };
+        let step = r.begin(method, call);
+        let next = r.request(step, Intrinsic::ReflectGetOwnPropertyDescriptor, &args[..2]);
+        let CallStep::Complete(outcome) = r.resume(next, call, Ok(desc)) else {
+            panic!()
+        };
+        assert_eq!(outcome, Return(expected));
+    }
+    for applied in [true, false] {
+        let step = r.begin(ObjectMethod::DefineProperty, call);
+        let next = r.request(step, Intrinsic::ReflectDefineProperty, &args);
+        let CallStep::Complete(outcome) = r.resume(next, call, Ok(Value::Boolean(applied))) else {
+            panic!()
+        };
+        assert_eq!(outcome, if applied { Return(proxy) } else { TYPE_ERROR });
+    }
+    let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());
+    let call = Call {
+        args: &[key, getter],
+        ..call
+    };
+    let step = r.begin(ObjectMethod::DefineGetter, call);
+    let (next, attrs) = r.definition(step, proxy, key);
+    let get = r.key("get");
+    assert_eq!(r.read(attrs, get), getter);
+    assert!(r.descriptor(attrs, "set").is_none());
+    assert!(matches!(
+        r.resume(next, call, Ok(Value::Boolean(true))),
+        CallStep::Complete(Return(Value::Undefined))
+    ));
+}
+
+/// Primitive queries and discarded accessor installs leave no wrapper.
+/// String virtual indices remain enumerable and cannot be redefined.
+#[test]
+fn primitive_descriptor_queries() {
+    let mut r = Realm::new();
+    let text = r.text("A");
+    let key = r.text("0");
+    let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());
+    let before = r.heap.slot_count().unwrap();
+    assert_eq!(
+        r.call(ObjectMethod::PropertyIsEnumerable, text, &[key]),
+        Return(Value::Boolean(true))
+    );
+    assert_eq!(
+        r.call(ObjectMethod::DefineGetter, text, &[key, getter]),
+        TYPE_ERROR
+    );
+    assert_eq!(
+        r.call(
+            ObjectMethod::DefineGetter,
+            Value::Number(8.0),
+            &[key, getter]
+        ),
+        Return(Value::Undefined)
+    );
+    assert_eq!(r.heap.slot_count().unwrap(), before);
+    let Return(Value::Object(copy)) = r.call(
+        ObjectMethod::GetOwnPropertyDescriptor,
+        Value::Undefined,
+        &[text, key],
+    ) else {
+        panic!()
+    };
+    let value = r.key("value");
+    assert_eq!(r.read(copy, value), text);
+}

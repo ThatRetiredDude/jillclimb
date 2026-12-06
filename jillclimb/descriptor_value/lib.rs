@@ -36,6 +36,15 @@ pub enum Exposure {
     Internal,
 }
 
+/// These objects cannot answer all own-property operations from an
+/// ordinary heap slot. Use the VM's internal-method dispatch instead.
+pub const fn requires_dispatch(kind: ObjectKind) -> bool {
+    matches!(
+        kind,
+        ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
+    )
+}
+
 /// Resolve an own descriptor into a fresh ordinary object or undefined.
 /// No fields are published if storage or cancellation checks fail.
 pub async fn get_own<H>(

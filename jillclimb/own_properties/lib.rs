@@ -339,10 +339,7 @@ where
 {
     budget.check(host)?;
     if let Value::Object(source) = target {
-        if matches!(
-            heap.kind(source)?,
-            ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
-        ) {
+        if descriptor_value::requires_dispatch(heap.kind(source)?) {
             return reflect(
                 heap,
                 ReflectMethod::OwnKeys,

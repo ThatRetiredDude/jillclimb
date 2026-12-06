@@ -6,17 +6,20 @@ use core::pin::pin;
 
 use call::BuiltinStep::{Error, Return, Throw};
 use call::CallStep::Complete;
-use call::{Call, CallStep, ErrorKind};
+use call::{Arguments, Call, CallStep, ErrorKind};
 use coerce::to_property_key;
-use descriptor_value::Definition;
+use descriptor_value::{Definition, Exposure, requires_dispatch};
 use heap::{Heap, HeapHost};
-use intrinsic::ObjectMethod;
+use intrinsic::{ObjectMethod, ReflectMethod};
+use key_list::as_value;
 use policy::{Budget, Fault, Resource};
-use property::{Change, Kind, Partial};
-use to_object::to_object;
-use value::{ObjectId, Value};
+use property::{Change, Descriptor, Kind, Partial};
+use proxy_trap::reflect;
+use to_object::to_object_in;
+use value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
+const UNDEFINED: CallStep<Resume> = Complete(Return(Value::Undefined));
 
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Phase);
@@ -25,23 +28,18 @@ pub struct Resume(Phase);
 enum Phase {
     Key(Operation, text_primitive::Resume),
     Define(ObjectId, property_definition::Resume),
+    Applied(Value),
+    Descriptor(Query, ObjectId, PropertyKey),
+    Parent(Query, PropertyKey),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Operation {
-    HasOwn(ObjectId),
-    Receiver {
-        enumerable: bool,
-    },
-    Describe(ObjectId),
+    Query(Value, Query),
     Define(ObjectId),
     Install {
-        object: ObjectId,
+        receiver: Value,
         function: ObjectId,
-        getter: bool,
-    },
-    Lookup {
-        object: ObjectId,
         getter: bool,
     },
 }
@@ -62,21 +60,21 @@ impl Operation {
             return Ok(step.map_resume(|next| Resume(Phase::Key(self, next))));
         };
         let key = pin!(to_property_key(host, budget, heap, primitive)).await?;
-        let value = match self {
-            Self::HasOwn(id) => Value::Boolean(heap.own(host, budget, id, key)?.is_some()),
-            Self::Receiver { enumerable } => {
-                let Some(id) = pin!(to_object(host, budget, heap, call.receiver)).await? else {
-                    return Ok(TYPE_ERROR);
-                };
-                Value::Boolean(
-                    heap.own(host, budget, id, key)?
-                        .is_some_and(|d| !enumerable || d.enumerable),
-                )
-            }
-            Self::Describe(id) => {
-                pin!(descriptor_value::get_own(host, budget, heap, id, key)).await?
+        match self {
+            Self::Query(receiver, query) => {
+                pin!(query.begin(host, budget, heap, receiver, key)).await
             }
             Self::Define(id) => {
+                if requires_dispatch(heap.kind(id)?) {
+                    let target = Value::Object(id);
+                    // Pass the original object. Its fields have not yet been read.
+                    return reflect(
+                        heap,
+                        ReflectMethod::DefineProperty,
+                        Arguments::Three([target, as_value(key), call.arg(2)]),
+                        Resume(Phase::Applied(target)),
+                    );
+                }
                 let step = pin!(property_definition::define(
                     host,
                     budget,
@@ -86,10 +84,10 @@ impl Operation {
                     call.arg(2)
                 ))
                 .await?;
-                return Ok(defined(id, step));
+                Ok(defined(id, step))
             }
             Self::Install {
-                object,
+                receiver,
                 function,
                 getter,
             } => {
@@ -109,29 +107,124 @@ impl Operation {
                     enumerable: Some(true),
                     configurable: Some(true),
                 };
-                match pin!(descriptor_value::apply(
-                    host, budget, heap, object, key, update
-                ))
-                .await?
-                {
-                    Definition::Applied => Value::Undefined,
-                    Definition::Rejected => return Ok(TYPE_ERROR),
-                    Definition::Error(error) => return Ok(Complete(Error(error))),
-                }
+                pin!(install(host, budget, heap, receiver, key, update)).await
             }
-            Self::Lookup { object, getter } => {
-                if let Some(property) = heap.lookup(host, budget, object, key)?
-                    && let Kind::Accessor { get, set } = property.kind
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Query {
+    Has { enumerable: bool },
+    Describe,
+    Lookup { getter: bool },
+}
+
+impl Query {
+    async fn begin<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        receiver: Value,
+        key: PropertyKey,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let observation = if let Value::Object(id) = receiver {
+            self.inspect(host, budget, heap, id, key)?
+        } else if matches!(receiver, Value::Null | Value::Undefined) {
+            return Ok(TYPE_ERROR);
+        } else {
+            // A primitive wrapper cannot escape an own-descriptor query.
+            // An inherited interception concerns the ancestor alone.
+            pin!(heap.reserve(host, budget, 1, 0)).await?;
+            let mut batch = heap.batch();
+            let object =
+                to_object_in(host, budget, &mut batch, receiver)?.ok_or(Fault::InvalidState)?;
+            self.inspect(host, budget, &batch, object, key)?
+        };
+        let descriptor = match observation {
+            Observation::Intercept(id) => {
+                return reflect(
+                    heap,
+                    ReflectMethod::GetOwnPropertyDescriptor,
+                    Arguments::Two([Value::Object(id), as_value(key)]),
+                    Resume(Phase::Descriptor(self, id, key)),
+                );
+            }
+            Observation::Local(desc) => desc,
+        };
+        if let Self::Describe = self
+            && let Some(desc) = descriptor
+        {
+            let id = pin!(descriptor_value::publish(
+                host,
+                budget,
+                heap,
+                desc.into(),
+                Exposure::Guest
+            ))
+            .await?;
+            return Ok(Complete(Return(Value::Object(id))));
+        }
+        Ok(self.answer(descriptor))
+    }
+
+    fn inspect<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        mut object: ObjectId,
+        key: PropertyKey,
+    ) -> Result<Observation, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let mut remaining = heap.slot_count()?;
+        loop {
+            budget.charge(host, Resource::Fuel, 1)?;
+            remaining = remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
+            if requires_dispatch(heap.kind(object)?) {
+                return Ok(Observation::Intercept(object));
+            }
+            let descriptor = heap.own(host, budget, object, key)?;
+            if descriptor.is_some() || !matches!(self, Self::Lookup { .. }) {
+                return Ok(Observation::Local(descriptor));
+            }
+            let Some(parent) = heap.prototype(object)? else {
+                return Ok(Observation::Local(None));
+            };
+            object = parent;
+        }
+    }
+
+    fn answer(self, descriptor: Option<Descriptor>) -> CallStep<Resume> {
+        match self {
+            Self::Describe => UNDEFINED,
+            Self::Has { enumerable } => {
+                let present = descriptor.is_some_and(|desc| !enumerable || desc.enumerable);
+                Complete(Return(Value::Boolean(present)))
+            }
+            Self::Lookup { getter } => {
+                if let Some(desc) = descriptor
+                    && let Kind::Accessor { get, set } = desc.kind
                 {
                     let function = if getter { get } else { set };
-                    function.map_or(Value::Undefined, Value::Object)
+                    Complete(Return(function.map_or(Value::Undefined, Value::Object)))
                 } else {
-                    Value::Undefined
+                    UNDEFINED
                 }
             }
-        };
-        Ok(Complete(Return(value)))
+        }
     }
+}
+
+enum Observation {
+    Local(Option<Descriptor>),
+    Intercept(ObjectId),
 }
 
 pub async fn begin<H>(
@@ -149,10 +242,12 @@ where
         method,
         ObjectMethod::HasOwnProperty | ObjectMethod::PropertyIsEnumerable
     ) {
-        // These prototype methods coerce the key before even rejecting
-        // an undefined or null receiver.
+        // These prototype methods coerce the key before rejecting nullish receivers.
         let enumerable = method == ObjectMethod::PropertyIsEnumerable;
-        (Operation::Receiver { enumerable }, call.arg(0))
+        (
+            Operation::Query(call.receiver, Query::Has { enumerable }),
+            call.arg(0),
+        )
     } else if method == ObjectMethod::DefineProperty {
         let Value::Object(id) = call.arg(0) else {
             return Ok(TYPE_ERROR);
@@ -162,19 +257,23 @@ where
         method,
         ObjectMethod::GetOwnPropertyDescriptor | ObjectMethod::HasOwn
     ) {
-        let Some(id) = pin!(to_object(host, budget, heap, call.arg(0))).await? else {
+        let target = call.arg(0);
+        if matches!(target, Value::Null | Value::Undefined) {
             return Ok(TYPE_ERROR);
-        };
-        let op = if method == ObjectMethod::HasOwn {
-            Operation::HasOwn(id)
+        }
+        heap.check_value(target)?;
+        let query = if method == ObjectMethod::HasOwn {
+            Query::Has { enumerable: false }
         } else {
-            Operation::Describe(id)
+            Query::Describe
         };
-        (op, call.arg(1))
+        (Operation::Query(target, query), call.arg(1))
     } else {
-        let Some(object) = pin!(to_object(host, budget, heap, call.receiver)).await? else {
+        let receiver = call.receiver;
+        if matches!(receiver, Value::Null | Value::Undefined) {
             return Ok(TYPE_ERROR);
-        };
+        }
+        heap.check_value(receiver)?;
         let op = if matches!(
             method,
             ObjectMethod::DefineGetter | ObjectMethod::DefineSetter
@@ -186,7 +285,7 @@ where
                 return Ok(TYPE_ERROR);
             }
             Operation::Install {
-                object,
+                receiver,
                 function,
                 getter: method == ObjectMethod::DefineGetter,
             }
@@ -194,10 +293,12 @@ where
             method,
             ObjectMethod::LookupGetter | ObjectMethod::LookupSetter
         ) {
-            Operation::Lookup {
-                object,
-                getter: method == ObjectMethod::LookupGetter,
-            }
+            Operation::Query(
+                receiver,
+                Query::Lookup {
+                    getter: method == ObjectMethod::LookupGetter,
+                },
+            )
         } else {
             return Err(Fault::InvalidState);
         };
@@ -219,14 +320,11 @@ where
     H: HeapHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
-    let value = match result {
-        Ok(value) => value,
-        Err(value) => {
-            heap.check_value(value)?;
-            return Ok(Complete(Throw(value)));
-        }
-    };
+    let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
+    if result.is_err() {
+        return Ok(Complete(Throw(value)));
+    }
     match state.0 {
         Phase::Key(op, next) => {
             let step = pin!(text_primitive::resume(host, budget, heap, next, Ok(value))).await?;
@@ -243,7 +341,87 @@ where
             .await?;
             Ok(defined(id, step))
         }
+        Phase::Applied(target) => {
+            let Value::Boolean(success) = value else {
+                return Err(Fault::InvalidState);
+            };
+            Ok(if success {
+                Complete(Return(target))
+            } else {
+                TYPE_ERROR
+            })
+        }
+        Phase::Descriptor(query, id, key) => {
+            let descriptor = proxy_trap::descriptor(host, budget, heap, value)?;
+            if matches!(query, Query::Describe) {
+                return Ok(Complete(Return(value)));
+            }
+            if matches!(query, Query::Lookup { .. }) && descriptor.is_none() {
+                return reflect(
+                    heap,
+                    ReflectMethod::GetPrototypeOf,
+                    Arguments::One(Value::Object(id)),
+                    Resume(Phase::Parent(query, key)),
+                );
+            }
+            Ok(query.answer(descriptor))
+        }
+        Phase::Parent(query, key) => {
+            if matches!(value, Value::Null) {
+                Ok(UNDEFINED)
+            } else if matches!(value, Value::Object(_)) {
+                pin!(query.begin(host, budget, heap, value, key)).await
+            } else {
+                Err(Fault::InvalidState)
+            }
+        }
     }
+}
+
+/// Both accessor installation methods return undefined on success.
+async fn install<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: Value,
+    key: PropertyKey,
+    update: Partial,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Value::Object(object) = receiver else {
+        // String indices and length cannot accept an accessor.
+        pin!(heap.reserve(host, budget, 2, 0)).await?;
+        let mut batch = heap.batch();
+        let id = to_object_in(host, budget, &mut batch, receiver)?.ok_or(Fault::InvalidState)?;
+        let success = batch.define(host, budget, id, key, update)?;
+        budget.check(host)?;
+        return Ok(if success { UNDEFINED } else { TYPE_ERROR });
+    };
+    if requires_dispatch(heap.kind(object)?) {
+        return pin!(descriptor_value::request(
+            host,
+            budget,
+            heap,
+            object,
+            key,
+            update,
+            Resume(Phase::Applied(Value::Undefined))
+        ))
+        .await;
+    }
+    Ok(
+        match pin!(descriptor_value::apply(
+            host, budget, heap, object, key, update
+        ))
+        .await?
+        {
+            Definition::Applied => UNDEFINED,
+            Definition::Rejected => TYPE_ERROR,
+            Definition::Error(error) => Complete(Error(error)),
+        },
+    )
 }
 
 fn defined(id: ObjectId, step: CallStep<property_definition::Resume>) -> CallStep<Resume> {
