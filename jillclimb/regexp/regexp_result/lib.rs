@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use core::ops::Range;
+use core::pin::pin;
 
 use coerce::Text;
 use heap::{Batch, Heap, HeapHost, ObjectKind, Strings};
@@ -44,7 +45,7 @@ where
 /// Captures and their measured storage needs. The immutable pattern and
 /// search buffers are borrowed until the result has been written.
 pub struct Captures<'p, 'w> {
-    input: StringId,
+    input: Text,
     pattern: Pattern<'p>,
     matched: Match<'w>,
     whole: Range<usize>,
@@ -63,10 +64,32 @@ impl<'p, 'w> Captures<'p, 'w> {
     where
         H: HeapHost,
     {
+        Self::primitive(host, budget, heap, Value::String(input), pattern, matched)
+    }
+
+    /// Size an already converted subject. Its previously private spelling
+    /// becomes observable only when the result or callback arguments commit.
+    pub fn primitive<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        input: Value,
+        pattern: Pattern<'p>,
+        matched: Match<'w>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
         let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
-        let layout = Layout::measure(host, budget, heap.string(input)?.len(), pattern, &matched)?;
+        let text = Text::new(input)?.ok_or(Fault::InvalidState)?;
+        let len = text.units(heap.strings()?)?.len();
+        let mut layout = Layout::measure(host, budget, len, pattern, &matched)?;
+        if !matches!(input, Value::String(_)) {
+            layout.add(1, len)?;
+        }
         Ok(Self {
-            input,
+            input: text,
             pattern,
             matched,
             whole,
@@ -111,6 +134,7 @@ impl<'p, 'w> Captures<'p, 'w> {
         let registers = registers.get_mut(..count).ok_or(Fault::Capacity)?;
         let mut next = registers.iter_mut();
         let prototype = batch.intrinsic(Intrinsic::ArrayPrototype)?;
+        let input = self.input.intern(host, budget, batch)?;
         let mut builder = Builder {
             host,
             budget,
@@ -120,12 +144,12 @@ impl<'p, 'w> Captures<'p, 'w> {
         let groups = builder.groups(&self.layout)?;
         for i in 0..self.layout.length {
             builder.budget.charge(host, Resource::Fuel, 1)?;
-            let (name, value) = builder.member(self.input, self.pattern, &self.matched, i)?;
+            let (name, value) = builder.member(input, self.pattern, &self.matched, i)?;
             builder.named(groups, name, value)?;
             *next.next().ok_or(Fault::Capacity)? = value;
         }
         *next.next().ok_or(Fault::Capacity)? = number(self.whole.start)?;
-        *next.next().ok_or(Fault::Capacity)? = Value::String(self.input);
+        *next.next().ok_or(Fault::Capacity)? = Value::String(input);
         if let Some(groups) = groups {
             *next.next().ok_or(Fault::Capacity)? = Value::Object(groups);
         }
@@ -145,6 +169,7 @@ impl<'p, 'w> Captures<'p, 'w> {
         H: HeapHost,
     {
         let prototype = batch.intrinsic(Intrinsic::ArrayPrototype)?;
+        let input = self.input.intern(host, budget, batch)?;
         let mut builder = Builder {
             host,
             budget,
@@ -152,7 +177,7 @@ impl<'p, 'w> Captures<'p, 'w> {
             prototype,
         };
         builder.build(
-            self.input,
+            input,
             self.pattern,
             &self.matched,
             &self.layout,
@@ -707,14 +732,39 @@ pub async fn prepare<'h, H>(
 where
     H: HeapHost,
 {
-    let captured = Captures::measure(host, budget, heap, input, pattern, matched)?;
+    pin!(prepare_primitive(
+        host,
+        budget,
+        heap,
+        Value::String(input),
+        pattern,
+        matched,
+        update
+    ))
+    .await
+}
+
+/// Stage a text-compatible primitive and the complete result together.
+/// The caller must finish observable subject conversion before matching.
+pub async fn prepare_primitive<'h, H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &'h mut Heap<H>,
+    input: Value,
+    pattern: Pattern<'_>,
+    matched: Match<'_>,
+    update: Option<(ObjectId, PropertyKey)>,
+) -> Result<Pending<'h, H>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let captured = Captures::primitive(host, budget, heap, input, pattern, matched)?;
     let update = if let Some((id, key)) = update {
         Some((id, key, number(captured.range().end)?))
     } else {
         None
     };
-    heap.reserve(host, budget, captured.slots(), captured.units())
-        .await?;
+    pin!(heap.reserve(host, budget, captured.slots(), captured.units())).await?;
     let mut batch = heap.batch();
     let result = captured.write(host, budget, &mut batch)?;
     Ok(Pending {

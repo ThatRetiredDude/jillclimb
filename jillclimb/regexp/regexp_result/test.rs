@@ -462,3 +462,91 @@ fn guest_captures() {
     assert_eq!(f.get(id, "3"), Value::Undefined);
     assert_eq!(f.text(id, "4"), units("c"));
 }
+
+/// A primitive input spelling is part of the transaction. Dropping a
+/// staged match or callback cannot retain it or update `lastIndex`.
+#[test]
+fn primitive_publication() {
+    use regexp_result::{Captures, prepare_primitive};
+    let text = units("(?<all>.+)");
+    let mut slots = vec![Slot::default(); capacity(text.len()).unwrap()];
+    let step = || Ok::<(), Infallible>(());
+    let pattern = parse(&text, Flags::parse(&units("dg")).unwrap(), &mut slots, step).unwrap();
+    let mut frames = vec![Frame::default(); 96];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Fixture::new(&[], &policy);
+        let value = Value::Number(-1024.125);
+        let subject = units("-1024.125");
+        let count = f.heap.slot_count().unwrap();
+        for commit in [false, true] {
+            let Outcome::Matched(found) = Matcher::new(pattern, &subject, 0)
+                .run(&mut frames, step)
+                .unwrap()
+            else {
+                panic!()
+            };
+            let pending = ready(prepare_primitive(
+                &Local,
+                &mut f.budget,
+                &mut f.heap,
+                value,
+                pattern,
+                found,
+                Some((f.receiver, f.last_index)),
+            ))
+            .unwrap();
+            if commit {
+                let result = pending.commit(&Local, &mut f.budget).unwrap();
+                assert_eq!(f.text(result, "input"), subject);
+                assert_eq!(f.get(result, "0"), f.get(result, "input"));
+                assert_eq!(f.get(result, "1"), f.get(result, "input"));
+                assert_eq!(f.get(f.receiver, "lastIndex"), Value::Number(9.0));
+            } else {
+                drop(pending);
+                assert_eq!(f.heap.slot_count().unwrap(), count);
+                assert_eq!(f.get(f.receiver, "lastIndex"), Value::Number(0.0));
+            }
+        }
+        let subject = units("true");
+        let count = f.heap.slot_count().unwrap();
+        let Outcome::Matched(found) = Matcher::new(pattern, &subject, 0)
+            .run(&mut frames, step)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let cap = Captures::primitive(
+            &Local,
+            &mut f.budget,
+            &f.heap,
+            Value::Boolean(true),
+            pattern,
+            found,
+        )
+        .unwrap();
+        ready(
+            f.heap
+                .reserve(&Local, &mut f.budget, cap.slots(), cap.units()),
+        )
+        .unwrap();
+        let mut batch = f.heap.batch();
+        let mut regs = [Value::Undefined; 5];
+        assert_eq!(
+            cap.arguments(&Local, &mut f.budget, &mut batch, &mut regs)
+                .unwrap(),
+            5
+        );
+        let Value::String(id) = regs[3] else { panic!() };
+        assert_eq!(batch.string(id).unwrap(), subject);
+        assert_eq!(regs[0], Value::String(id));
+        assert_eq!(regs[1], Value::String(id));
+        drop(batch);
+        assert_eq!(f.heap.slot_count().unwrap(), count);
+        assert!(
+            f.heap
+                .find(&Local, &mut f.budget, &subject)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
