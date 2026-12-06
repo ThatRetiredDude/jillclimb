@@ -520,3 +520,19 @@ fn reviver_typed_proxy() {
         Value::Boolean(true)
     );
 }
+
+/// The last spelling of a duplicate survives even when both decimals round
+/// to the same Number. The reviver can recover its exact integer from source.
+#[test]
+fn duplicate_after_rounding() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const obj = JSON.parse('{"n":9007199254740992,"\\u006e":9007199254740993}',
+                (k, v, c) => k === 'n' ? BigInt(c.source) : v);
+            obj.n === 9007199254740993n;
+            "#
+        ),
+        Value::Boolean(true)
+    );
+}
