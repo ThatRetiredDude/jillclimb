@@ -1,0 +1,10 @@
+queue	0	1	2	let task = Promise.resolve(21).then().then(); task	!rejected && observed===21
+alias	0	1	2	const saved=Promise.resolve; const task=Promise.resolve(21).then().then(); Promise.resolve=null; task	Promise.original=saved; !rejected && observed===21 && Promise.resolve===null && Promise.original(task)===task
+closure	0	1	2	function Counter(x){this.add=n=>x+=n;} const c=new Counter(40); const step=c.add; let trace=0; let task=Promise.resolve(1).then(step).then(n=>{trace=n; return n;}); task	!rejected && observed===41 && trace===41 && step===c.add && c.add(1)===42 && step(1)===43
+thenable	0	1	2	let n=0; const t={then(r,j){n++;r(9);j(2);}}; const task=Promise.resolve(t).then(); task	!rejected && n===1 && observed===9
+executor	0	1	1	let captured,seen=0; function C(exec){captured=exec;exec(n=>{seen=n;},()=>{seen=-1;});} C.resolve=Promise.resolve; const own=C.resolve(17), alias=captured; const task=Promise.resolve(seen).then(); task	let once=false; try{alias();}catch(e){once=e instanceof TypeError;} !rejected && observed===17 && seen===17 && once && alias===captured && alias.length===2
+finally-resolve	0	1	4	let turn=0; const original={}; const task=Promise.resolve(original).finally(()=>{++turn;return 9;}); task	!rejected && observed===original && turn===1
+finally-reject	0	1	4	let turn=0; const original={}; const task=Promise.reject(original).finally(()=>{++turn;return 9;}); task	rejected && observed===original && turn===1
+thunk-resolve	1	2	3	let turn=0; const original={}; const task=Promise.resolve(original).finally(()=>{++turn;return 9;}); task	!rejected && observed===original && turn===1
+thunk-reject	1	2	3	let turn=0; const original={}; const task=Promise.reject(original).finally(()=>{++turn;return 9;}); task	rejected && observed===original && turn===1
+paired	0	2	2	const marker={}; const task=Promise.allSettled([Promise.resolve(2),Promise.reject(marker)]); task	!rejected && observed[0].status==='fulfilled' && observed[0].value===2 && observed[1].status==='rejected' && observed[1].reason===marker
