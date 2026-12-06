@@ -63,6 +63,40 @@ fn guest_exec_split() {
     ));
 }
 
+/// A getter can nest replace, flattening and another split while captures are
+/// pending. Their sign of zero and object identity survive without coercion.
+#[test]
+fn nested_raw_captures() {
+    check(String::from(
+        r#"
+        let log = "";
+        const raw = { toString() { log += "!"; return "converted" } };
+        const row = [0];
+        Object.defineProperty(row, 0, {
+            get() { log += "F"; return "a:b".split(/:/)[1] }
+        });
+        const captures = {
+            length: 4,
+            1: -0,
+            get 2() {
+                log += "G";
+                return "z".replace(/z/, () => [row].flat()[0]);
+            },
+            3: raw
+        };
+        const rx = /x/;
+        rx.constructor = {
+            [Symbol.species]: function () {
+                return { exec() { this.lastIndex = 1; return captures } };
+            }
+        };
+        const out = "x".split(rx, 4);
+        log === "GF" && out.length === 4 && out[0] === "" &&
+            Object.is(out[1], -0) && out[2] === "b" && out[3] === raw
+    "#,
+    ));
+}
+
 /// Nested guest splitters preserve each suspended capture window on a
 /// small native stack. A stricter frame limit cannot be caught by JS.
 #[test]
