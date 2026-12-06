@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "host_library", "host_test")
+
+host_library(
+    name = "decimal_spelling",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/conformance/additional:__subpackages__"],
+)
+
+host_test(
+    name = "spelling_test",
+    size = "small",
+    src = "test.rs",
+    deps = [":decimal_spelling"],
+)
