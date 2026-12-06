@@ -1,0 +1,62 @@
+//! Ownership of a temporary property list during one native frame step.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use call::CallStep;
+use heap::{Heap, HeapHost, Keys};
+use policy::{Budget, Fault};
+
+/// Guard the innermost list before acquiring any more host storage.
+/// A guest call transfers ownership back to the initiating VM frame.
+pub struct KeyScope<'a, H: HeapHost> {
+    keys: Option<Keys>,
+    budget: &'a mut Budget,
+    heap: &'a mut Heap<H>,
+}
+
+impl<'a, H: HeapHost> KeyScope<'a, H> {
+    pub fn new(
+        keys: Keys,
+        budget: &'a mut Budget,
+        heap: &'a mut Heap<H>,
+    ) -> Result<Self, Fault<H::Error>> {
+        keys.check(heap)?;
+        Ok(Self {
+            keys: Some(keys),
+            budget,
+            heap,
+        })
+    }
+
+    pub const fn parts(&mut self) -> (&mut Budget, &mut Heap<H>) {
+        (self.budget, self.heap)
+    }
+
+    /// The resume token in a guest call must carry a copy of the
+    /// cursor. All other outcomes end this list's lifetime.
+    pub fn finish<R>(
+        mut self,
+        step: Result<CallStep<R>, Fault<H::Error>>,
+    ) -> Result<CallStep<R>, Fault<H::Error>>
+    where
+        R: Copy,
+    {
+        let keys = self.keys.take().ok_or(Fault::InvalidState)?;
+        if matches!(step, Ok(CallStep::Call { .. } | CallStep::Forward { .. })) {
+            keys.check(self.heap)?;
+        } else {
+            keys.release(self.budget, self.heap)?;
+        }
+        step
+    }
+}
+
+impl<H: HeapHost> Drop for KeyScope<'_, H> {
+    fn drop(&mut self) {
+        if let Some(keys) = self.keys.take()
+            && keys.release(self.budget, self.heap).is_err()
+        {
+            self.budget.invalidate();
+        }
+    }
+}

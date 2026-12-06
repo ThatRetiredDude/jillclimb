@@ -2136,7 +2136,7 @@ pub struct Keys {
 }
 
 impl Keys {
-    const fn check<H>(&self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
+    pub const fn check<H>(&self, heap: &Heap<H>) -> Result<(), Fault<H::Error>>
     where
         H: HeapHost,
     {

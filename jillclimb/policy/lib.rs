@@ -194,6 +194,12 @@ impl Budget {
         }
     }
 
+    /// Fail closed when cleanup in a destructor detects inconsistent
+    /// state and cannot return an error. Preserve any earlier failure.
+    pub fn invalidate(&mut self) {
+        self.stopped.get_or_insert(Stop::InvalidState);
+    }
+
     /// Latch cancellation and repeat the first terminal failure.
     pub fn check<H>(&mut self, host: &H) -> Result<(), Fault<H::Error>>
     where
