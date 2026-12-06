@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "date_string",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/date"],
+)
+
+host_test(
+    name = "date_string_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":date_string",
+        "//jillclimb/date",
+    ],
+)
