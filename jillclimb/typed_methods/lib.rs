@@ -16,7 +16,7 @@ use typed_index::Index;
 use value::{ObjectId, Value};
 use view_access::{Indexed, Views};
 
-/// The default species is consulted by slice and subarray only.
+/// Copying methods that always use the same intrinsic element type.
 pub fn copy<H>(
     state: &mut Views<'_, H>,
     indexed: Indexed,
@@ -28,52 +28,24 @@ where
     H: HeapHost + BufferHost + BigIntHost,
 {
     let shape = indexed.backing.shape;
-    let element = indexed.view.element();
-    let Role::Constructor {
-        function,
-        prototype,
-    } = constructor(element).definition().role
-    else {
-        return Err(Fault::InvalidState.into());
-    };
-    if method != TypedArrayMethod::Subarray {
-        indexed.view.bounds(shape)?;
-    }
+    indexed.view.bounds(shape)?;
     let len = Length::new(indexed.view.length(shape)).ok_or(Fault::Overflow)?;
     if method == TypedArrayMethod::With {
         let index = state.inputs().integer(call.arg(0))?;
         return with(state, object, len, index, call.arg(1));
     }
-    let prototype = state.heap.intrinsic(prototype)?;
-    let (length, selection) = if method == TypedArrayMethod::ToReversed {
-        (len.get(), Selection::Reverse)
-    } else {
-        let mut input = state.inputs();
-        let first = len.clamped_index(input.integer(call.arg(0))?);
-        let end = if matches!(call.arg(1), Value::Undefined) {
-            None
-        } else {
-            Some(len.clamped_index(input.integer(call.arg(1))?))
-        };
-        input.default_species(object, function)?;
-        if method == TypedArrayMethod::Subarray {
-            let view = indexed.view.subarray(shape, first, end)?;
-            return Ok(Creation::Alias {
-                prototype,
-                buffer: indexed.backing.object,
-                view,
-            });
-        }
-        (
-            end.unwrap_or_else(|| len.get()).saturating_sub(first),
-            Selection::Raw { first },
-        )
+    if method != TypedArrayMethod::ToReversed {
+        return Err(Fault::InvalidState.into());
+    }
+    let element = indexed.view.element();
+    let Role::Constructor { prototype, .. } = constructor(element).definition().role else {
+        return Err(Fault::InvalidState.into());
     };
     Ok(Creation::Allocate {
-        prototype,
+        prototype: state.heap.intrinsic(prototype)?,
         element,
-        length,
-        source: Source::View(indexed, selection),
+        length: len.get(),
+        source: Source::View(indexed, Selection::Reverse),
     })
 }
 

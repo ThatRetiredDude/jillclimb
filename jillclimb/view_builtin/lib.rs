@@ -89,6 +89,13 @@ where
     let Builtin::TypedArray(method) = method else {
         return Err(Fault::InvalidState);
     };
+    if let Some(op) = typed_slice::Method::select(method) {
+        let step = pin!(op.begin(&mut state, call)).await?;
+        let CallStep::Complete(done) = step else {
+            return Err(Fault::Unsupported);
+        };
+        return Ok(done);
+    }
     let value = match typed(&mut state, method, call) {
         Err(error) => return error.completion(),
         Ok(Action::Return(value)) => value,
@@ -200,10 +207,7 @@ where
     }
     if matches!(
         method,
-        TypedArrayMethod::Slice
-            | TypedArrayMethod::Subarray
-            | TypedArrayMethod::ToReversed
-            | TypedArrayMethod::With
+        TypedArrayMethod::ToReversed | TypedArrayMethod::With
     ) {
         return Ok(Action::Typed(typed_methods::copy(
             state, indexed, object, method, call,

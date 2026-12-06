@@ -25,6 +25,7 @@ pub enum Resume {
     Arguments(typed_arguments::Resume),
     Codec(uint8_builtin::Resume),
     Visit(typed_visit::Resume),
+    Slice(typed_slice::Resume),
     Reflect(view_reflect::Resume),
     Atomics(atomics_builtin::Resume),
     Data(data_builtin::Resume),
@@ -72,6 +73,10 @@ where
             invoke!(output, Codec, uint8_builtin::begin(state, m, call));
             return output;
         }
+        if let Some(slice) = typed_slice::Method::select(m) {
+            invoke!(output, Slice, slice.begin(state, call));
+            return output;
+        }
         if let Some(visit) = typed_visit::Method::select(m) {
             invoke!(output, Visit, visit.begin(state, call));
             return output;
@@ -116,6 +121,7 @@ where
 {
     let mut output = Err(Fault::InvalidState);
     match next {
+        Resume::Slice(next) => invoke!(output, Slice, next.resume(state, call, result)),
         Resume::Visit(next) => invoke!(output, Visit, next.resume(state, result)),
         Resume::Reflect(next) => invoke!(
             output,

@@ -26,6 +26,7 @@ interpreter_library(
         "//jillclimb/typed_create",
         "//jillclimb/typed_iterator",
         "//jillclimb/typed_methods",
+        "//jillclimb/typed_slice",
         "//jillclimb/typed_write",
         "//jillclimb/uint8_builtin",
     ],
