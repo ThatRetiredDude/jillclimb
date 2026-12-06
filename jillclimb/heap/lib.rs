@@ -2645,14 +2645,25 @@ impl<H: HeapHost> Heap<H> {
         if duration_tail || self.cursor.units != unit_count {
             return Err(SnapshotError::Invalid);
         }
-        // Values and mutable prototypes can point forward. Resolve them only
-        // after constructing the complete table of stable, typed identities.
+        self.check_slots(input, &external)
+    }
+
+    /// Values and mutable prototypes can point forward. Resolve them after
+    /// constructing the complete table of stable, typed identities.
+    fn check_slots<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        external: &impl Fn(ObjectKind) -> bool,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
         for (index, slot) in self.slots()?.iter().enumerate() {
             input.work(1)?;
             match slot.0 {
                 Entry::Root(Some(id)) => self.check_root(input, index, id)?,
                 Entry::Object(object) => {
-                    self.check_object(input, encode(index)?, object, &external)?
+                    self.check_object(input, encode(index)?, object, external)?
                 }
                 Entry::Property(Property {
                     descriptor: Some(d),
