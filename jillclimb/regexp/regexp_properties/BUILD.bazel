@@ -1,0 +1,27 @@
+load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_properties",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = ["//jillclimb/regexp:__subpackages__"],
+)
+
+host_test(
+    name = "properties_test",
+    src = "test.rs",
+    deps = [":regexp_properties"],
+)
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+)
+
+genrule(
+    name = "tables",
+    srcs = ["@ucd_property_value_aliases//file"],
+    outs = ["tables.inc"],
+    cmd = "$(location :generate) $(SRCS) > $@",
+    tools = [":generate"],
+)
