@@ -129,14 +129,7 @@ impl Record {
     where
         H: HeapHost,
     {
-        match named(host, budget, heap, self.object, &b"return".map(u16::from))? {
-            Get::Getter(callee) => Ok(Progress::call(
-                callee,
-                Value::Object(self.object),
-                Stage::Return(self.object, completion),
-            )),
-            Get::Value(method) => close_with(heap, self.object, completion, method),
-        }
+        close(host, budget, heap, self.object, completion)
     }
 }
 
@@ -232,6 +225,28 @@ enum Stage {
     Value,
     Return(ObjectId, BuiltinStep),
     Closed(BuiltinStep),
+}
+
+/// Close using only the original iterator. A promise rejection handler
+/// need not retain the next method or retrieve it again.
+pub fn close<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    object: ObjectId,
+    completion: BuiltinStep,
+) -> Result<Progress, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    match named(host, budget, heap, object, &b"return".map(u16::from))? {
+        Get::Getter(callee) => Ok(Progress::call(
+            callee,
+            Value::Object(object),
+            Stage::Return(object, completion),
+        )),
+        Get::Value(method) => close_with(heap, object, completion, method),
+    }
 }
 
 fn read_value<H>(
