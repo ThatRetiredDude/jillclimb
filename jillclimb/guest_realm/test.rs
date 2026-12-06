@@ -108,6 +108,38 @@ fn check(realm: &Realm<'_, Services>, source: &str) {
     );
 }
 
+/// A built-in generator yields in its creator's realm and finishes in
+/// the borrowed next method's realm. Array iterators use next throughout.
+#[test]
+fn borrowed_iterator_next() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::enabled();
+        let realm = fresh(&host, &policy);
+        check(
+            &realm,
+            r#"
+                const g = child().global, h = child().global;
+                function verify(it, next, creator, pair) {
+                    Object.setPrototypeOf(it, null);
+                    const first = next.call(it);
+                    const last = next.call(it);
+                    const again = next.call(it);
+                    return !first.done && last.done && again.done &&
+                        Object.getPrototypeOf(first) === creator.Object.prototype &&
+                        (!pair || Object.getPrototypeOf(first.value) === creator.Array.prototype) &&
+                        Object.getPrototypeOf(last) === h.Object.prototype &&
+                        Object.getPrototypeOf(again) === h.Object.prototype;
+                }
+                verify(g.Map.prototype.entries.call(new Map([[1, 2]])), new h.Map().entries().next, g, true) &&
+                verify(g.Set.prototype.entries.call(new Set([3])), new h.Set().entries().next, g, true) &&
+                verify(g.String.prototype[Symbol.iterator].call('x'),
+                       h.String.prototype[Symbol.iterator].call('').next, g, false) &&
+                verify(g.Array.prototype.entries.call([4]), new h.Array().entries().next, h, true)
+            "#,
+        );
+    }
+}
+
 /// Host-requested creation and string compilation require independent
 /// grants. Revocation prevents new globals without changing existing ones.
 #[test]
