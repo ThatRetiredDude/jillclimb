@@ -10,8 +10,9 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Instruction,
-    Layout, Register, Target, UnaryOp,
+    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Cursor,
+    Declaration, Function, FunctionKind, Instruction, Layout, Program, Register, Sections, Target,
+    Text, UnaryOp,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Reservation, Resource};
 
@@ -360,6 +361,161 @@ fn interrupted_storage() {
                 }
             }
             host.assert_released(&budget);
+        }
+    }
+}
+
+fn private_program(
+    script: &[Instruction],
+    kind: FunctionKind,
+    body: &[Instruction],
+) -> Result<Program<Buffer>, Fault<io::Error>> {
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let instructions = u32::try_from(script.len() + body.len()).unwrap();
+    let sections = Sections {
+        text_units: 4,
+        functions: 1,
+        module_entries: 0,
+    };
+    let (mut code, mut memory) = ready(Builder::with_sections(
+        &host,
+        &mut budget,
+        "",
+        CompileOptions::default(),
+        layout(2, 4, instructions),
+        sections,
+    ))?;
+    for unit in [0x0123, 0x78, 0x23, 0x78] {
+        code.unit(unit).unwrap();
+    }
+    for constant in [
+        Constant::String(Text { start: 2, len: 2 }),
+        Constant::String(Text { start: 0, len: 2 }),
+        Constant::String(Text { start: 2, len: 1 }),
+        Constant::Undefined,
+    ] {
+        code.constant(constant).unwrap();
+    }
+    code.function(Function {
+        entry: Target(u32::try_from(script.len()).unwrap()),
+        registers: 2,
+        kind,
+        strict: true,
+        name: None,
+        length: 0,
+        source_start: 0,
+        source_end: 0,
+    })
+    .unwrap();
+    for &op in script.iter().chain(body) {
+        code.emit(op).unwrap();
+    }
+    ready(code.finish(&host, &mut memory))
+}
+
+/// Private declarations require a new lexical scope, even in a function
+/// with a separate parameter environment. Only an initializer can add a field.
+#[test]
+fn private_declarations_and_initialization() {
+    let name = ConstantId(0);
+    let declare = Instruction::Declare {
+        name,
+        kind: Declaration::PrivateName,
+    };
+    let script = [
+        Instruction::EnterScope,
+        declare,
+        Instruction::LeaveScope,
+        RETURN,
+    ];
+    let add = Instruction::AddPrivate {
+        object: Register(0),
+        name,
+        value: Register(1),
+    };
+    let kind = FunctionKind::Initializer;
+    let program = private_program(&script, kind, &[add, RETURN]).unwrap();
+    assert!(matches!(
+        program.instruction(Target(1)),
+        Some(Instruction::Declare {
+            name: ConstantId(0),
+            kind: Declaration::PrivateName,
+        })
+    ));
+    assert!(matches!(
+        program.instruction(Target(4)),
+        Some(Instruction::AddPrivate {
+            object: Register(0),
+            name: ConstantId(0),
+            value: Register(1),
+        })
+    ));
+    assert!(private_program(&[add, RETURN], kind, &[RETURN]).is_err());
+    assert!(private_program(&[declare, RETURN], kind, &[RETURN]).is_err());
+    for other in [
+        FunctionKind::Normal,
+        FunctionKind::Class,
+        FunctionKind::Method,
+    ] {
+        assert!(private_program(&script, other, &[add, RETURN]).is_err());
+    }
+    for parameter_expressions in [false, true] {
+        let body = [
+            Instruction::EnterBody {
+                parameter_expressions,
+            },
+            declare,
+            RETURN,
+        ];
+        assert!(private_program(&[RETURN], FunctionKind::Normal, &body).is_err());
+    }
+}
+
+/// Each private operation checks the complete UTF-16 number sign, a
+/// nonempty name and both ordinary registers, even in unreachable code.
+#[test]
+fn private_operands() {
+    let kind = FunctionKind::Initializer;
+    for index in [0, 1, 2, 3, u32::MAX] {
+        let name = ConstantId(index);
+        let declare = Instruction::Declare {
+            name,
+            kind: Declaration::PrivateName,
+        };
+        let script = [Instruction::EnterScope, declare, RETURN];
+        assert_eq!(
+            private_program(&script, kind, &[RETURN]).is_ok(),
+            index == 0
+        );
+        for (object, dst) in [(0, 1), (2, 1), (0, 2)] {
+            let object = Register(object);
+            let dst = Register(dst);
+            let ops = [
+                Instruction::GetPrivate { dst, object, name },
+                Instruction::HasPrivate { dst, object, name },
+                Instruction::SetPrivate {
+                    object,
+                    name,
+                    value: dst,
+                },
+                Instruction::AddPrivate {
+                    object,
+                    name,
+                    value: dst,
+                },
+            ];
+            assert_ne!(ops[0], ops[1]);
+            assert_ne!(ops[2], ops[3]);
+            for op in ops {
+                let program = private_program(&[RETURN], kind, &[RETURN, op, RETURN]);
+                assert_eq!(program.is_ok(), index == 0 && object.0 < 2 && dst.0 < 2);
+                if let Ok(program) = program {
+                    assert_eq!(program.instruction(Target(2)), Some(op));
+                    let list = Instruction::StartList { list: Cursor(0) };
+                    assert!(private_program(&[RETURN], kind, &[op, list, RETURN]).is_err());
+                }
+            }
         }
     }
 }

@@ -11,20 +11,21 @@ use records::{
     Function, FunctionId, FunctionKind, INSTRUCTION_BYTES, Instruction, MethodKind, Register,
     Target,
 };
-use sections::{CompileOptions, Goal, Image, Layout};
+use sections::{CompileOptions, Goal, Image};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Prologue {
     Entry,
     Scope,
+    Body,
     Done,
 }
 
 struct Verifier<'a> {
-    layout: Layout,
+    image: &'a Image,
+    bytes: &'a [u8],
     constants: &'a [[u8; CONSTANT_BYTES]],
     code: &'a [[u8; INSTRUCTION_BYTES]],
-    functions: u32,
     region: Range<u32>,
     strict: bool,
     kind: Option<FunctionKind>,
@@ -51,7 +52,7 @@ impl Verifier<'_> {
         H: Host,
     {
         let start = self.region.end;
-        if start >= end || end > self.layout.instructions {
+        if start >= end || end > self.image.layout.instructions {
             return Err(Fault::InvalidState);
         }
         self.region = start..end;
@@ -176,16 +177,16 @@ impl Verifier<'_> {
                 self.var_prefix = next;
             }
             if self.prologue == Prologue::Done
+                || (kind == Declaration::PrivateName && self.prologue != Prologue::Scope)
                 || (matches!(kind, Declaration::BodyVarCopy | Declaration::BodyVarShared)
-                    && (self.region.start == 0 || self.prologue != Prologue::Scope))
+                    && (self.region.start == 0 || self.prologue == Prologue::Entry))
             {
                 return false;
             }
-        } else if matches!(
-            instruction,
-            Instruction::EnterScope | Instruction::EnterBody { .. }
-        ) {
+        } else if matches!(instruction, Instruction::EnterScope) {
             self.prologue = Prologue::Scope;
+        } else if matches!(instruction, Instruction::EnterBody { .. }) {
+            self.prologue = Prologue::Body;
         } else {
             self.prologue = Prologue::Done;
         }
@@ -213,7 +214,7 @@ impl Verifier<'_> {
         let mut register = |id: Register| frame.register(id);
         match instruction {
             Instruction::LoadConstant { dst, constant } => {
-                register(dst) && constant.0 < self.layout.constants
+                register(dst) && constant.0 < self.image.layout.constants
             }
             Instruction::StartList { list } => frame.cursor(list),
             Instruction::AppendList { list, value } => register(value) && frame.cursor(list),
@@ -248,6 +249,26 @@ impl Verifier<'_> {
                 strict,
             } => (!self.strict || strict) && register(value) && frame.reference(reference),
             Instruction::EnterWith { object } => !self.strict && register(object),
+            Instruction::GetPrivate { dst, object, name }
+            | Instruction::HasPrivate { dst, object, name } => {
+                register(dst) && register(object) && self.private_name(name)
+            }
+            Instruction::AddPrivate {
+                object,
+                name,
+                value,
+            }
+            | Instruction::SetPrivate {
+                object,
+                name,
+                value,
+            } => {
+                (!matches!(instruction, Instruction::AddPrivate { .. })
+                    || self.kind == Some(FunctionKind::Initializer))
+                    && register(object)
+                    && register(value)
+                    && self.private_name(name)
+            }
             Instruction::AddField {
                 class,
                 key,
@@ -280,7 +301,9 @@ impl Verifier<'_> {
             | Instruction::NewArray { dst }
             | Instruction::IteratorKey { dst }
             | Instruction::This { dst } => register(dst),
-            Instruction::Closure { dst, function } => register(dst) && function.0 < self.functions,
+            Instruction::Closure { dst, function } => {
+                register(dst) && function.0 < self.image.sections.functions
+            }
             Instruction::DefineMethod {
                 object,
                 key,
@@ -400,6 +423,10 @@ impl Verifier<'_> {
             }
             Instruction::Jump { target } => self.branch(target),
             Instruction::Branch { test, target, .. } => register(test) && self.branch(target),
+            Instruction::Declare {
+                name,
+                kind: Declaration::PrivateName,
+            } => self.private_name(name),
             Instruction::Declare { name, .. } => self.name(name),
             Instruction::StoreBlockFunction { name, src } => {
                 !self.strict && self.name(name) && register(src)
@@ -419,14 +446,24 @@ impl Verifier<'_> {
         }
     }
 
+    fn constant(&self, id: ConstantId) -> Option<Constant> {
+        Constant::decode(self.constants.get(usize::try_from(id.0).ok()?)?)
+    }
+
     fn name(&self, name: ConstantId) -> bool {
-        let Ok(i) = usize::try_from(name.0) else {
+        matches!(self.constant(name), Some(Constant::String(_)))
+    }
+
+    fn private_name(&self, name: ConstantId) -> bool {
+        let Some(Constant::String(text)) = self.constant(name) else {
             return false;
         };
-        let Some(slot) = self.constants.get(i) else {
-            return false;
-        };
-        matches!(Constant::decode(slot), Some(Constant::String(_)))
+        text.len > 1
+            && self
+                .image
+                .text(text)
+                .and_then(|range| self.bytes.get(range))
+                .is_some_and(|units| units.starts_with(&[b'#', 0]))
     }
 
     fn branch(&mut self, target: Target) -> bool {
@@ -550,10 +587,10 @@ where
     };
     let source = bytes.get(..image.source).ok_or(Fault::Capacity)?;
     let mut verifier = Verifier {
-        layout: image.layout,
+        image,
+        bytes,
         constants,
         code,
-        functions: image.sections.functions,
         region: 0..0,
         strict: options.strict || options.goal == Goal::Module,
         kind: None,

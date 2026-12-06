@@ -45,11 +45,37 @@ macro_rules! records {
     ($(#[$doc:meta])* $kind:ident, $width:ident, $($tag:literal => $name:ident $({
         $($field:ident: $ty:ident),* $(; $extra:ident: $selector:ident)?
     })?,)+) => {
-        #[derive(Clone, Copy, Eq, PartialEq)]
+        #[derive(Clone, Copy, Eq)]
         #[non_exhaustive]
         $(#[$doc])*
         pub enum $kind {
             $( $name $( { $( $field: $ty, )* $( $extra: $selector, )? } )?, )+
+        }
+
+        impl $kind {
+            fn parts(self) -> (u8, u8, [u32; 3]) {
+                match self {
+                    $( Self::$name $( { $($field,)* $($extra,)? } )? => {
+                        $(
+                            $( let $field = records!(@encode $ty, $field); )*
+                            $( let $extra = $extra.encode(); )?
+                        )?
+                        (
+                            $tag,
+                            records!(@selector $( $($extra)? )?),
+                            records!(@words $( $($field)* )?),
+                        )
+                    }, )+
+                }
+            }
+        }
+
+        // The tag, selector and words uniquely identify the typed record.
+        // Sharing this mapping bounds stack use as the inventory grows.
+        impl PartialEq for $kind {
+            fn eq(&self, other: &Self) -> bool {
+                self.parts() == other.parts()
+            }
         }
 
         // Format one record at a time to bound the stack across opcode additions.
@@ -77,19 +103,7 @@ macro_rules! records {
         impl Encoding for $kind {
             fn encode(self, slot: &mut [u8]) -> Option<()> {
                 let slot = slot.first_chunk_mut::<$width>()?;
-                let (opcode, selector, words) = match self {
-                    $( Self::$name $( { $($field,)* $($extra,)? } )? => {
-                        $(
-                            $( let $field = records!(@encode $ty, $field); )*
-                            $( let $extra = $extra.encode(); )?
-                        )?
-                        (
-                            $tag,
-                            records!(@selector $( $($extra)? )?),
-                            records!(@words $( $($field)* )?),
-                        )
-                    }, )+
-                };
+                let (opcode, selector, words) = self.parts();
                 let (header, payload) = slot.split_first_chunk_mut::<2>()?;
                 let (dest, []) = payload.as_chunks_mut::<4>() else { return None; };
                 let (values, unused) = words.split_at_checked(dest.len())?;
@@ -236,6 +250,12 @@ records! {
     64 => AppendList { list: Cursor, value: Register },
     65 => CallList { dst: Register, callee: Register, list: Cursor; kind: CallKind },
     66 => DisposeResult { dst: Register; rejected: bool },
+    // Private identities are resolved in the captured environment. Only the
+    // decoded spelling, including the leading #, is stored in bytecode.
+    67 => GetPrivate { dst: Register, object: Register, name: ConstantId },
+    68 => SetPrivate { object: Register, name: ConstantId, value: Register },
+    69 => HasPrivate { dst: Register, object: Register, name: ConstantId },
+    70 => AddPrivate { object: Register, name: ConstantId, value: Register },
 }
 
 trait Selector: Sized {
@@ -259,7 +279,7 @@ impl Selector for bool {
 
 operators!(Declaration {
     Var = 0, Let = 1, Const = 2, FunctionName = 3, BodyVarCopy = 4, BodyVarShared = 5,
-    LegacyVar = 6, GlobalFunction = 7,
+    LegacyVar = 6, GlobalFunction = 7, PrivateName = 8,
 });
 operators!(UnaryOp {
     Plus = 0, Minus = 1, Not = 2, BitNot = 3, Void = 4, Typeof = 5,
