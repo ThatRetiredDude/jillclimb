@@ -315,3 +315,27 @@ pub enum IteratorKind {
     Sync,
     Async,
 }
+
+/// Array elements and spread arguments both use `IteratorStepValue`. Neither
+/// path calls return on exhaustion or abrupt completion of an iterator step.
+pub fn spread<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    iterator: Register,
+    append: impl FnOnce(&mut Pass<'_, H, F>, Register) -> Result<(), Fault<H::Error>>,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
+    let next = pass.after(iterator)?;
+    let value = pass.after(next)?;
+    let callee = pass.after(value)?;
+    let mut protocol = Protocol::new(pass, iterator, callee)?;
+    protocol.open()?;
+    let head = protocol.pass.current();
+    let done = protocol.advance(value)?;
+    protocol.value(value)?;
+    append(pass, value)?;
+    pass.emit(Instruction::Jump { target: head })?;
+    pass.patch(done, pass.current())
+}

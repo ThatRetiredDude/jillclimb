@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use bytecode::{Constant, ConstantId, Instruction, Register, Target};
+use bytecode::{CallKind, Constant, ConstantId, Cursor, Instruction, Register, Target};
 use host::{Local, run};
 use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 
@@ -86,6 +86,97 @@ fn optional_short_circuits() {
         let result = run(Realm::new(&Local, &policy).execute(&code)).unwrap();
         assert_eq!(result, Value::Undefined);
     }
+}
+
+/// Nested spreads keep disjoint lists. Ordinary and constructor calls
+/// preserve their own argument windows, including any prefix before a spread.
+#[test]
+fn spread_windows() {
+    let policy = Policy::default();
+    let src = "obj.f(1, 2, ...xs, new G(...ys), ...zs)";
+    let code = run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
+    let mut lists = (0..code.layout().instructions)
+        .map(|i| code.instruction(Target(i)).unwrap())
+        .filter(|op| {
+            matches!(
+                op,
+                Instruction::StartList { .. }
+                    | Instruction::AppendList { .. }
+                    | Instruction::CallList { .. }
+            )
+        });
+    let outer = Cursor(0);
+    assert_eq!(lists.next(), Some(Instruction::StartList { list: outer }));
+    for value in [Register(2), Register(3), Register(4)] {
+        assert_eq!(
+            lists.next(),
+            Some(Instruction::AppendList { list: outer, value })
+        );
+    }
+    assert_eq!(
+        lists.next(),
+        Some(Instruction::StartList { list: Cursor(1) })
+    );
+    assert!(matches!(
+        lists.next(),
+        Some(Instruction::AppendList {
+            list: Cursor(1),
+            ..
+        })
+    ));
+    assert!(matches!(
+        lists.next(),
+        Some(Instruction::CallList {
+            kind: CallKind::Construct,
+            list: Cursor(1),
+            ..
+        })
+    ));
+    for value in [Register(2), Register(4)] {
+        assert_eq!(
+            lists.next(),
+            Some(Instruction::AppendList { list: outer, value })
+        );
+    }
+    assert_eq!(
+        lists.next(),
+        Some(Instruction::CallList {
+            dst: Register(0),
+            callee: Register(0),
+            list: outer,
+            kind: CallKind::Call,
+        })
+    );
+    assert!(lists.next().is_none());
+}
+
+/// Spread syntax alone does not make eval indirect. Optional calls
+/// skip the entire list, including iterator acquisition.
+#[test]
+fn spread_eval_and_optional() {
+    let policy = Policy::default();
+    for (source, kind) in [
+        ("(eval)(...xs)", CallKind::Eval),
+        ("'use strict'; eval(...xs)", CallKind::StrictEval),
+        ("eval?.(...xs)", CallKind::Call),
+        ("(0,eval)(...xs)", CallKind::Call),
+    ] {
+        let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        assert!((0..code.layout().instructions).any(|i| matches!(
+            code.instruction(Target(i)), Some(Instruction::CallList { kind: call, .. }) if call == kind
+        )));
+    }
+    let code = run(compile(
+        &Local,
+        "null?.(...missing)",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    assert_eq!(
+        run(Realm::new(&Local, &policy).execute(&code)).unwrap(),
+        Value::Undefined
+    );
 }
 
 /// Consecutive calls reuse the same register window and one chain exit.

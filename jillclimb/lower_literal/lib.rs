@@ -4,7 +4,6 @@
 
 use bytecode::{CodeHost, Constant, Instruction, MethodKind, Register, UnaryOp};
 use lower_core::{Pass, Slot, Task};
-use lower_iterator::Protocol;
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -142,20 +141,11 @@ where
 {
     let key = pass.after(object)?;
     let iterator = pass.after(key)?;
-    let next = pass.after(iterator)?;
-    let value = pass.after(next)?;
-    let callee = pass.after(value)?;
-    Protocol::new(pass, iterator, callee)?.open()?;
-    let head = pass.current();
-    let mut protocol = Protocol::new(pass, iterator, callee)?;
-    let done = protocol.advance(value)?;
-    protocol.value(value)?;
-    // ArrayAccumulation neither calls return on exhaustion nor handles an
-    // abrupt IteratorStepValue completion (ECMA-262 §13.2.4.1).
-    pass.emit(Instruction::DefineProperty { object, key, value })?;
-    pass.emit(increment(key))?;
-    pass.emit(Instruction::Jump { target: head })?;
-    pass.patch(done, pass.current())
+    lower_iterator::spread(pass, iterator, |pass, value| {
+        pass.emit(Instruction::DefineProperty { object, key, value })?;
+        pass.emit(increment(key))?;
+        Ok(())
+    })
 }
 
 const fn increment(index: Register) -> Instruction {

@@ -3,7 +3,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use bytecode::{BinaryOp, CodeHost, Condition, Constant, Instruction, Register, Target};
+use bytecode::{
+    BinaryOp, CallKind, CodeHost, Condition, Constant, Cursor, Instruction, Register, Target,
+};
 use lower_core::{Pass, Slot, Task};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
@@ -16,6 +18,8 @@ enum Operation {
     Suffix(Id, Role, Option<Target>),
     Property(Id, Role, Option<Target>),
     Arguments(Arguments),
+    List(Option<Id>, Cursor, CallKind, Register),
+    Spread(Cursor),
     Template(Id, Register),
 }
 
@@ -37,6 +41,38 @@ struct Arguments {
 }
 
 impl Arguments {
+    /// Move any already evaluated arguments into the private list. Their
+    /// window can then serve as scratch space for the rest of the call.
+    fn list<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task> + Slot<Step>,
+    {
+        let list = pass.begin_cursor()?;
+        let kind = match self.invocation {
+            Invocation::Function | Invocation::Method => CallKind::Call,
+            Invocation::Construct => CallKind::Construct,
+            Invocation::Eval { strict: true } => CallKind::StrictEval,
+            Invocation::Eval { strict: false } => CallKind::Eval,
+        };
+        let mut previous = if kind == CallKind::Construct {
+            dst
+        } else {
+            pass.after(dst)?
+        };
+        let value = pass.after(previous)?;
+        pass.emit(Instruction::StartList { list })?;
+        for _ in 0..self.count {
+            pass.charge(1)?;
+            previous = pass.after(previous)?;
+            pass.emit(Instruction::AppendList {
+                list,
+                value: previous,
+            })?;
+        }
+        pass.push(dst, Step(Operation::List(self.next, list, kind, value)))
+    }
+
     /// Store interleaved cooked and raw constants before lowering substitutions.
     /// Only substitutions appear in the argument window after the template object.
     fn template<H, F>(&mut self, pass: &mut Pass<'_, H, F>) -> Result<(), Fault<H::Error>>
@@ -203,6 +239,31 @@ where
             }
             Ok(())
         }
+        Operation::List(next, list, kind, value) => {
+            let Some(id) = next else {
+                pass.emit(Instruction::CallList {
+                    dst,
+                    callee: dst,
+                    list,
+                    kind,
+                })?;
+                return pass.end_cursor();
+            };
+            let node = pass.node(id)?;
+            pass.push(dst, Step(Operation::List(node.next, list, kind, value)))?;
+            if node.kind == Kind::Spread {
+                let operand = pass.take(id)?.first_child.ok_or(Fault::InvalidState)?;
+                pass.push(value, Step(Operation::Spread(list)))?;
+                pass.push(value, Task::Node(operand))
+            } else {
+                pass.push(value, Task::Emit(Instruction::AppendList { list, value }))?;
+                pass.push(value, Task::Node(id))
+            }
+        }
+        Operation::Spread(list) => lower_iterator::spread(pass, dst, |pass, value| {
+            pass.emit(Instruction::AppendList { list, value })?;
+            Ok(())
+        }),
         Operation::Arguments(mut args) => {
             branch(pass, dst, args.guard.take())?;
             if args.count == 0 {
@@ -219,8 +280,7 @@ where
             if let Some(id) = args.next {
                 let argument = pass.node(id)?;
                 if argument.kind == Kind::Spread {
-                    // TODO(anp) Add a metered argument list for iterator expansion.
-                    return Err(Fault::Unsupported);
+                    return args.list(pass, dst);
                 }
                 args.next = if args.tagged {
                     pass.node(argument.next.ok_or(Fault::InvalidState)?)?.next
