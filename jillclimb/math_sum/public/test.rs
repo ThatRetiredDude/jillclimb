@@ -1,0 +1,107 @@
+//! Math.sumPrecise through the public compiler and execution API.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use host::{Local, run};
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
+
+fn check(source: &str) {
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap_or_else(|e| panic!("{source} failed compilation with {e}"));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let value = run(realm.execute(&program))
+            .unwrap_or_else(|e| panic!("{source} failed execution with {e}"));
+        assert_eq!(value, Value::Boolean(true), "{source}");
+    }
+}
+
+/// No intermediate rounding or overflow may discard a term. Empty
+/// sums and negative zeros retain their sign.
+#[test]
+fn exact_arrays() {
+    check(
+        "let s=Math.sumPrecise, big=1e308;
+         s([big, 1, -big])===1 && s([big, big, -big, -big, 5e-324])===5e-324
+          && 1/s([])===-Infinity && 1/s([-0,-0])===-Infinity
+          && 1/s([1,-1,-0])===Infinity && s([big,big])===Infinity",
+    );
+}
+
+/// A non-Number after NaN closes the iterator without calling `valueOf`.
+/// An exception from return cannot replace the original `TypeError`.
+#[test]
+fn invalid_value_closes_once() {
+    check(
+        "let count=0, closed=0, bad={valueOf:function(){throw 7}};
+         let iter={
+           next:function(){return { value: ++count===1 ? NaN : bad }},
+           return:function(){closed+=this===iter ? 1 : 10; throw 9}
+         };
+         iter[Symbol.iterator]=function(){return this};
+         try { Math.sumPrecise(iter); false }
+         catch(e) { count===2 && closed===1 && e instanceof TypeError }",
+    );
+}
+
+/// Abrupt step completion propagates by identity, even after infinity.
+/// `IteratorClose` only applies to errors consuming an obtained value.
+#[test]
+fn failed_step_does_not_close() {
+    check(
+        "let count=0, mark={}, closed=false;
+         let iter={
+           next:function(){return {get value(){if (++count===2) throw mark; return Infinity}}},
+           get return(){ closed=true; throw 7 }
+         };
+         iter[Symbol.iterator]=function(){return this};
+         try { Math.sumPrecise(iter); false }
+         catch(e) { e===mark && count===2 && !closed }",
+    );
+}
+
+/// Nested sums retain separate native register windows on a small
+/// stack. Guest handlers cannot intercept frame exhaustion.
+#[test]
+fn nested_sums() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = String::from(
+                "function sum(n){
+                   let i=0, iter={next:function(){
+                     if (++i===1) return { value: 1e100 };
+                     if (i===2) return { value: n===0 ? 1 : sum(n-1)+1 };
+                     if (i===3) return { value: -1e100 };
+                     return { done: true }
+                   }};
+                   iter[Symbol.iterator]=function(){return this};
+                   return Math.sumPrecise(iter)
+                 }
+                 try { sum(100) } catch(e) { 0 }",
+            );
+            let policy = Policy::permissive();
+            let program =
+                run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
+            drop(source);
+            let mut limited = policy.clone();
+            limited.set(Resource::Frames, Limit::Finite(32));
+            let realm = Realm::new(&Local, &limited);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(101.0));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

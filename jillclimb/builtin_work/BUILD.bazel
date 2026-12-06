@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/math_sum",
         "//jillclimb/policy",
         "//jillclimb/programs",
         "//jillclimb/string_arguments",

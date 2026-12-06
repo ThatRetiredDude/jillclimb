@@ -8,7 +8,7 @@ use bigint_store::{BigIntHost, BigInts};
 use builtin::BuiltinHost;
 use call::{Call, WorkStep};
 use heap::Heap;
-use intrinsic::{ArrayMethod, Builtin, StringMethod};
+use intrinsic::{ArrayMethod, Builtin, MathMethod, StringMethod};
 use policy::{Budget, Fault};
 use programs::{ProgramHost, Programs};
 use value::{ObjectId, Value};
@@ -40,6 +40,7 @@ where
 
 #[derive(Clone, Copy, Debug)]
 pub enum Method {
+    Sum,
     Sort(ArrayMethod),
     String(StringMethod),
     Replace(StringMethod),
@@ -47,12 +48,16 @@ pub enum Method {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
+    Sum(math_sum::Resume),
     Sort(array_sort::Resume),
     String(string_arguments::Resume),
     Replace(string_call::Resume),
 }
 
 pub const fn resolve(builtin: Builtin) -> Option<Method> {
+    if let Builtin::Math(MathMethod::SumPrecise) = builtin {
+        return Some(Method::Sum);
+    }
     if let Builtin::Array(method) = builtin
         && array_sort::handles(method)
     {
@@ -88,6 +93,9 @@ where
 {
     let host = context.host;
     Ok(match method {
+        Method::Sum => pin!(math_sum::begin(host, budget, heap, call))
+            .await?
+            .map_resume(Resume::Sum),
         Method::Sort(method) => pin!(array_sort::begin(host, budget, heap, method, call))
             .await?
             .map_resume(Resume::Sort),
@@ -114,6 +122,9 @@ where
 {
     let host = context.host;
     Ok(match next {
+        Resume::Sum(next) => {
+            math_sum::resume(host, budget, heap, registers, next, result)?.map_resume(Resume::Sum)
+        }
         Resume::Sort(next) => pin!(array_sort::resume(
             host, budget, heap, registers, next, result
         ))

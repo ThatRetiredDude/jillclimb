@@ -88,10 +88,8 @@ where
         return Ok(number(integer * (f64::EPSILON * 0.5)));
     }
     if method == MathMethod::SumPrecise {
-        if matches!(call.arg(0), Value::Null | Value::Undefined) {
-            return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
-        }
-        // TODO(anp) Route this method via a frame with exact sum storage.
+        // The VM dispatches sumPrecise through builtin_work so the
+        // invocation can reserve metered registers for its exact sum.
         return Err(Fault::Unsupported);
     }
     let args = if method == MathMethod::Max {
