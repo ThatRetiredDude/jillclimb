@@ -50,10 +50,27 @@ impl<H: EnvironmentHost> Environments<H> {
         budget: &mut Budget,
         additional: usize,
     ) -> Result<(), Fault<H::Error>> {
+        self.reserve_with(host, budget, additional, async |_| Ok(()))
+            .await
+    }
+
+    /// Keep a replacement provisional across a related storage request.
+    /// The callback must commit all its charges together on success and
+    /// release pending storage on failure or drop.
+    pub async fn reserve_with<F>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        additional: usize,
+        prepare: F,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        F: AsyncFnOnce(&mut Budget) -> Result<(), Fault<H::Error>>,
+    {
         budget.check(host)?;
         let count = self.len.checked_add(additional).ok_or(Fault::Overflow)?;
         if count <= self.capacity {
-            return Ok(());
+            return prepare(budget).await;
         }
         let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
         let count = budget.growth::<EnvironmentSlot, _>(self.capacity, count, bound)?;
@@ -67,12 +84,13 @@ impl<H: EnvironmentHost> Environments<H> {
                 memory.charge(host, Resource::Fuel, 1)?;
                 *dst = *src;
             }
-            let old_bytes = self
-                .capacity
-                .checked_mul(size_of::<EnvironmentSlot>())
-                .ok_or(Fault::Overflow)?;
-            memory.release(Resource::MemoryBytes, old_bytes)?;
         }
+        let old_bytes = self
+            .capacity
+            .checked_mul(size_of::<EnvironmentSlot>())
+            .ok_or(Fault::Overflow)?;
+        prepare(&mut memory).await?;
+        memory.release(Resource::MemoryBytes, old_bytes)?;
         self.slots = Some(slots);
         self.capacity = count;
         memory.keep();

@@ -365,3 +365,42 @@ fn function_scope() {
         }))
     );
 }
+
+/// A related allocation cannot publish an intermediate environment growth
+/// on refusal or cancellation. Spent work survives a safe retry.
+#[test]
+fn grouped_growth() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 1)).unwrap();
+        let id = env.nest(GLOBAL).unwrap();
+        let bytes = size_of::<EnvironmentSlot>();
+        assert_eq!(
+            done(env.reserve_with(&host, &mut budget, 1, async |meter| {
+                assert_eq!(meter.used(Resource::MemoryBytes), 3 * bytes);
+                Err(Fault::Host(fmt::Error))
+            })),
+            Err(Fault::Host(fmt::Error))
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        {
+            let future = pin!(env.reserve_with(&host, &mut budget, 1, async |meter| {
+                let _reservation = meter.reserve(&host, Resource::MemoryBytes, 8)?;
+                pending().await
+            }));
+            assert!(
+                future
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(budget.used(Resource::Fuel), 2);
+        assert_eq!(env.nest(id), Err(Fault::Capacity));
+        done(env.reserve(&host, &mut budget, 1)).unwrap();
+        assert_eq!(budget.used(Resource::MemoryBytes), 2 * bytes);
+        assert_eq!(env.outer(id), Ok(Some(GLOBAL)));
+    }
+}

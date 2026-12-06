@@ -56,9 +56,10 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         if start == end {
             return Err(Fault::InvalidState);
         }
-        self.env.reserve(self.host, self.budget, bindings).await?;
-        self.heap
-            .reserve(self.host, self.budget, slots, units)
+        self.env
+            .reserve_with(self.host, self.budget, bindings, async |budget| {
+                self.heap.reserve(self.host, budget, slots, units).await
+            })
             .await?;
         let mut properties = self.heap.batch().globals()?;
         let mut declarations = self.env.declarations(self.scope)?;

@@ -2,6 +2,7 @@
 #![cfg(test)]
 
 use std::fmt;
+use std::future::pending;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
@@ -18,7 +19,14 @@ use policy::{Budget, Fault, Host, Policy};
 use property::{Descriptor, Kind};
 use value::{PropertyKey, Value};
 
-struct Local;
+const READY: Local = Local::Ready;
+
+enum Local {
+    Ready,
+    RefuseSlots,
+    ShortUnits,
+    PendingUnits,
+}
 
 impl Host for Local {
     type Error = fmt::Error;
@@ -41,10 +49,17 @@ impl HeapHost for Local {
     type StringUnits = Vec<u16>;
 
     async fn heap_slots(&self, slots: usize) -> Result<Self::HeapSlots, Self::Error> {
+        if matches!(self, Self::RefuseSlots) {
+            return Err(fmt::Error);
+        }
         Ok(vec![HeapSlot::default(); slots])
     }
     async fn string_units(&self, units: usize) -> Result<Self::StringUnits, Self::Error> {
-        Ok(vec![0; units])
+        match self {
+            Self::ShortUnits => Ok(Vec::new()),
+            Self::PendingUnits => pending().await,
+            Self::Ready | Self::RefuseSlots => Ok(vec![0; units]),
+        }
     }
 }
 
@@ -77,7 +92,7 @@ fn program(
     };
     let mut budget = Budget::new(&Policy::default());
     let (mut code, mut memory) = run(Builder::with_text(
-        &Local,
+        &READY,
         &mut budget,
         "",
         CompileOptions::default(),
@@ -95,7 +110,7 @@ fn program(
         code.emit(*instruction).unwrap();
     }
     code.emit(Instruction::Return { src: Register(0) }).unwrap();
-    code.finish(&Local, &mut memory).unwrap()
+    code.finish(&READY, &mut memory).unwrap()
 }
 
 /// Materialization preserves unpaired surrogates and interns identical
@@ -111,9 +126,9 @@ fn decoded_names_and_literals() {
     );
     let mut budget = Budget::new(&Policy::default());
     let mut heap = Heap::new();
-    let first = run(intern_text(&Local, &mut budget, &mut heap, &code, a)).unwrap();
+    let first = run(intern_text(&READY, &mut budget, &mut heap, &code, a)).unwrap();
     let second = run(intern_name(
-        &Local,
+        &READY,
         &mut budget,
         &mut heap,
         &code,
@@ -124,15 +139,15 @@ fn decoded_names_and_literals() {
     assert_eq!(heap.string(first).unwrap(), &[0xd800, 0]);
     for bad in [ConstantId(2), ConstantId(3)] {
         assert_eq!(
-            run(intern_name(&Local, &mut budget, &mut heap, &code, bad)),
+            run(intern_name(&READY, &mut budget, &mut heap, &code, bad)),
             Err(Fault::InvalidState)
         );
     }
     let mut budget = Budget::new(&Policy::default());
     let mut other = Heap::new();
-    run(other.reserve(&Local, &mut budget, 1, 0)).unwrap();
-    other.create_symbol(&Local, &mut budget, None).unwrap();
-    let third = run(intern_text(&Local, &mut budget, &mut other, &code, a)).unwrap();
+    run(other.reserve(&READY, &mut budget, 1, 0)).unwrap();
+    other.create_symbol(&READY, &mut budget, None).unwrap();
+    let third = run(intern_text(&READY, &mut budget, &mut other, &code, a)).unwrap();
     assert_ne!(first, third);
     assert_eq!(heap.string(first), other.string(third));
 }
@@ -141,10 +156,10 @@ fn global() -> (Heap<Local>, Environments<Local>, Budget) {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = Heap::new();
     let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
-    run(heap.reserve(&Local, &mut budget, roots + 8, 12)).unwrap();
-    heap.initialize_roots(&Local, &mut budget).unwrap();
+    run(heap.reserve(&READY, &mut budget, roots + 8, 12)).unwrap();
+    heap.initialize_roots(&READY, &mut budget).unwrap();
     let global = heap
-        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .create_object(&READY, &mut budget, ObjectKind::Ordinary, None)
         .unwrap();
     heap.install_intrinsic(Intrinsic::Global, global).unwrap();
     (heap, Environments::new(), budget)
@@ -155,10 +170,10 @@ fn global() -> (Heap<Local>, Environments<Local>, Budget) {
 #[test]
 fn local_and_global() {
     let (mut heap, mut env, mut budget) = global();
-    let name = heap.intern_str(&Local, &mut budget, "unknown").unwrap();
-    run(env.reserve(&Local, &mut budget, 1)).unwrap();
+    let name = heap.intern_str(&READY, &mut budget, "unknown").unwrap();
+    run(env.reserve(&READY, &mut budget, 1)).unwrap();
     let mut b = Bindings {
-        host: &Local,
+        host: &READY,
         budget: &mut budget,
         heap: &mut heap,
         env: &mut env,
@@ -204,7 +219,7 @@ fn local_and_global() {
 #[test]
 fn global_attributes() {
     let (mut heap, mut env, mut budget) = global();
-    let name = heap.intern_str(&Local, &mut budget, "locked").unwrap();
+    let name = heap.intern_str(&READY, &mut budget, "locked").unwrap();
     let global = heap.intrinsic(Intrinsic::Global).unwrap();
     let data = Descriptor {
         enumerable: true,
@@ -216,7 +231,7 @@ fn global_attributes() {
     };
     assert!(
         heap.define(
-            &Local,
+            &READY,
             &mut budget,
             global,
             PropertyKey::String(name),
@@ -225,7 +240,7 @@ fn global_attributes() {
         .unwrap()
     );
     let mut b = Bindings {
-        host: &Local,
+        host: &READY,
         budget: &mut budget,
         heap: &mut heap,
         env: &mut env,
@@ -249,7 +264,7 @@ fn global_attributes() {
 fn script_prologues() {
     let (mut heap, mut env, mut budget) = global();
     let mut b = Bindings {
-        host: &Local,
+        host: &READY,
         budget: &mut budget,
         heap: &mut heap,
         env: &mut env,
@@ -295,4 +310,73 @@ fn script_prologues() {
         b.load(y, true).unwrap(),
         Access::Error(ErrorKind::Reference)
     );
+}
+
+/// Failure at the second or third host request drops all staged storage
+/// and restores live charges before a retry of the entire declaration group.
+#[test]
+fn failed_instantiation_releases_all_replacements() {
+    use bytecode::{Declaration, Target};
+    use policy::Resource;
+
+    let mut units = Vec::new();
+    let mut constants = Vec::new();
+    let mut declarations = Vec::new();
+    for i in 0..8 {
+        units.extend([120, 48 + u16::try_from(i).unwrap()]);
+        constants.push(Constant::String(Text {
+            start: i * 2,
+            len: 2,
+        }));
+        declarations.push(Instruction::Declare {
+            name: ConstantId(i),
+            kind: Declaration::Let,
+        });
+    }
+    let code = program(&units, &constants, &declarations);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let mut env = Environments::new();
+        let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+        run(heap.reserve(&READY, &mut budget, roots + 1, 0)).unwrap();
+        heap.initialize_roots(&READY, &mut budget).unwrap();
+        let id = heap
+            .create_object(&READY, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::Global, id).unwrap();
+        let bytes = budget.used(Resource::MemoryBytes);
+        let mut b = Bindings {
+            host: &READY,
+            budget: &mut budget,
+            heap: &mut heap,
+            env: &mut env,
+            scope: EnvironmentId::GLOBAL,
+        };
+        for host in [
+            &Local::RefuseSlots,
+            &Local::ShortUnits,
+            &Local::PendingUnits,
+        ] {
+            b.host = host;
+            {
+                let future = pin!(b.instantiate(&code, Target(0)));
+                let result = future.poll(&mut Context::from_waker(Waker::noop()));
+                match host {
+                    Local::RefuseSlots => {
+                        assert_eq!(result, Poll::Ready(Err(Fault::Host(fmt::Error))))
+                    }
+                    Local::ShortUnits => assert_eq!(result, Poll::Ready(Err(Fault::Capacity))),
+                    Local::PendingUnits => assert!(result.is_pending()),
+                    Local::Ready => unreachable!(),
+                }
+            }
+            assert_eq!(b.budget.used(Resource::MemoryBytes), bytes);
+            assert_eq!(b.budget.used(Resource::HostOperations), 0);
+            assert_eq!(b.env.nest(b.scope), Err(Fault::Capacity));
+            assert_eq!(b.heap.find(b.host, b.budget, &units[..2]).unwrap(), None);
+        }
+        b.host = &READY;
+        assert_eq!(run(b.instantiate(&code, Target(0))).unwrap(), Ok(Target(8)));
+    }
 }
