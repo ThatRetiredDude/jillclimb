@@ -6,6 +6,7 @@ use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ReflectMethod, StringMethod, WellKnownSymbol};
 use locale_request::{Goal, ListResume, ListStep, Step};
+use numbering_system::System;
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Change, Descriptor, Partial};
 use value::{BigIntId, ObjectId, PropertyKey, StringId, Value};
@@ -446,4 +447,42 @@ fn sparse_length_is_metered() {
         Ok(Value::Number(f64::INFINITY)),
     ));
     assert!(matches!(outcome, Err(Fault::Exhausted(Resource::Fuel))));
+}
+
+/// Inspect only the first matching locale's numbering system. Retain
+/// the original request but release the canonicalized spelling.
+#[test]
+fn numbering_system_extension() {
+    let mut r = Realm::new(&Policy::default());
+    for (spelling, expected) in [
+        ("EN-us-u-NU-arab", Some(System::Arab)),
+        ("en-u-nu-mathbold", Some(System::Mathbold)),
+        ("fr-u-nu-latn", None),
+        ("en-x-u-nu-latn", None),
+        ("en-u-nu-unknown", None),
+    ] {
+        let id = r.text(spelling);
+        let Step::Ready(selection) = r.begin(Value::String(id), Goal::English) else {
+            panic!()
+        };
+        let system = ready(locale_list::numbering_system(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            selection,
+        ))
+        .unwrap();
+        assert_eq!(system, expected);
+        assert!(
+            spelling
+                .encode_utf16()
+                .eq(r.heap.string(id).unwrap().iter().copied())
+        );
+    }
+    assert!(
+        r.heap
+            .find(&Local, &mut r.budget, &b"en-US-u-nu-arab".map(u16::from))
+            .unwrap()
+            .is_none()
+    );
 }

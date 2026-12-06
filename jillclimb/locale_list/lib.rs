@@ -9,7 +9,8 @@ use call::{BuiltinStep, ErrorKind};
 use canonical_tag::{Error, canonicalize};
 use coerce::Text;
 use heap::{Heap, HeapHost, ObjectKind, index_units};
-use language_tag::LanguageTag;
+use language_tag::{Keyword, LanguageTag};
+use numbering_system::System;
 use policy::{Budget, Fault, Host, Resource};
 use to_object::to_object_in;
 use value::{ObjectId, PropertyKey, StringId, Value};
@@ -342,6 +343,33 @@ where
     let result = inspect(budget, tag)?;
     budget.check(host)?;
     Ok(Ok(result))
+}
+
+/// Extract a supported Unicode numbering system from the original spelling
+/// of an already validated request. Release temporary canonical text.
+pub async fn numbering_system<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    selected: Option<StringId>,
+) -> Result<Option<System>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let Some(id) = selected else {
+        return Ok(None);
+    };
+    with_english(host, budget, heap, Value::String(id), |budget, tag| {
+        let Some(tag) = tag else { return Ok(None) };
+        let mut step = || budget.charge(host, Resource::Fuel, 1);
+        let tag = LanguageTag::parse(tag, &mut step)?.ok_or(Fault::InvalidState)?;
+        Ok(tag
+            .keyword(Keyword::NumberingSystem, step)?
+            .and_then(System::parse))
+    })
+    .await?
+    .map_err(|_| Fault::InvalidState)
 }
 
 async fn select<H>(

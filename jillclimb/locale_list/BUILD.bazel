@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/language_tag",
+        "//jillclimb/numbering_system",
         "//jillclimb/policy",
         "//jillclimb/to_object",
         "//jillclimb/value",

@@ -27,6 +27,8 @@ host_test(
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",
+        "//jillclimb/locale_list",
+        "//jillclimb/numbering_system",
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/value",
