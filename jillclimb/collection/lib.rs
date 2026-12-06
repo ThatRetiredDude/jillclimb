@@ -433,7 +433,7 @@ impl<H: CollectionHost> Collections<H> {
             }
             4 | 5 => {
                 let id = CollectionId(owner);
-                let table = self.table(id).map_err(link_error)?;
+                let table = self.table(id).map_err(SnapshotError::link)?;
                 if tag == 4 {
                     if table.kind.is_weak() || table.first.is_some() {
                         return Err(SnapshotError::Invalid);
@@ -475,9 +475,9 @@ impl<H: CollectionHost> Collections<H> {
     pub fn validate<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
-        owner: impl Fn(ObjectId, CollectionId) -> bool,
-        value: impl Fn(Value) -> bool,
-        weak_symbol: impl Fn(SymbolId) -> bool,
+        owner: impl Fn(ObjectId, CollectionId) -> Result<bool, Fault<H::Error>>,
+        value: impl Fn(Value) -> Result<bool, Fault<H::Error>>,
+        weak_symbol: impl Fn(SymbolId) -> Result<bool, Fault<H::Error>>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -487,19 +487,17 @@ impl<H: CollectionHost> Collections<H> {
             let index = u32::try_from(position).map_err(|_| Fault::Overflow)?;
             match self.slot(index)? {
                 Slot::Table(t) => {
-                    if !owner(t.owner, CollectionId(index)) {
-                        return Err(SnapshotError::Invalid);
-                    }
+                    SnapshotError::require_link(owner(t.owner, CollectionId(index)))?;
                 }
                 Slot::Item(item) => {
-                    if !value(item.key) || item.value.is_some_and(|v| !value(v)) {
-                        return Err(SnapshotError::Invalid);
+                    SnapshotError::require_link(value(item.key))?;
+                    if let Some(v) = item.value {
+                        SnapshotError::require_link(value(v))?;
                     }
                     if self.kind(item.owner)?.is_weak()
                         && let Value::Symbol(id) = item.key
-                        && !weak_symbol(id)
                     {
-                        return Err(SnapshotError::Invalid);
+                        SnapshotError::require_link(weak_symbol(id))?;
                     }
                 }
                 Slot::Cleared(_) => {}
@@ -514,7 +512,7 @@ impl<H: CollectionHost> Collections<H> {
         &self,
         id: CollectionId,
     ) -> Result<ObjectId, SnapshotError<H::Error, C>> {
-        self.owner(id).map_err(link_error)
+        self.owner(id).map_err(SnapshotError::link)
     }
 
     /// Resolve a serialized cursor only if its position and mode belong
@@ -523,12 +521,12 @@ impl<H: CollectionHost> Collections<H> {
         &self,
         iter: CollectionIterator,
     ) -> Result<ObjectId, SnapshotError<H::Error, C>> {
-        let table = self.table(iter.collection).map_err(link_error)?;
+        let table = self.table(iter.collection).map_err(SnapshotError::link)?;
         if table.kind.is_weak() || table.kind.is_set() && iter.mode == Mode::Keys {
             return Err(SnapshotError::Invalid);
         }
         if let Cursor::After(index) = iter.cursor {
-            let owner = match self.slot(index.get()).map_err(link_error)? {
+            let owner = match self.slot(index.get()).map_err(SnapshotError::link)? {
                 Slot::Item(item) => item.owner,
                 Slot::Cleared(id) => id,
                 Slot::Table(_) | Slot::Empty => return Err(SnapshotError::Invalid),
@@ -939,14 +937,6 @@ impl Search {
 
 fn offset<E>(n: u32) -> Result<usize, Fault<E>> {
     usize::try_from(n).map_err(|_| Fault::Overflow)
-}
-
-fn link_error<E, C>(fault: Fault<E>) -> SnapshotError<E, C> {
-    if let Fault::InvalidState = fault {
-        SnapshotError::Invalid
-    } else {
-        SnapshotError::Fault(fault)
-    }
 }
 
 /// ECMA-262 `CanonicalizeKeyedCollectionKey`.

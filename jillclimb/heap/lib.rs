@@ -3576,20 +3576,13 @@ impl<H: HeapHost> Heap<H> {
                 return Err(SnapshotError::Invalid);
             }
         }
-        let root_error = |error| {
-            if matches!(error, Fault::InvalidState) {
-                SnapshotError::Invalid
-            } else {
-                SnapshotError::Fault(error)
-            }
-        };
         for &symbol in WellKnownSymbol::ALL {
             input.work(1)?;
-            self.well_known(symbol).map_err(root_error)?;
+            self.well_known(symbol).map_err(SnapshotError::link)?;
         }
         for &name in Intrinsic::ALL {
             input.work(1)?;
-            let id = self.intrinsic(name).map_err(root_error)?;
+            let id = self.intrinsic(name).map_err(SnapshotError::link)?;
             let kind = self.kind(id)?;
             let valid = if name == Intrinsic::ArrayPrototype {
                 matches!(kind, ObjectKind::Array { .. })

@@ -952,11 +952,12 @@ impl<H: Runtime> State<H> {
         let heap = self.heap.as_ref();
         modules::check_meta(input, programs, heap)?;
         let valid_value = |value| match value {
-            Value::Undefined | Value::Null | Value::Boolean(_) | Value::Number(_) => true,
+            Value::Undefined | Value::Null | Value::Boolean(_) | Value::Number(_) => Ok(true),
             Value::Object(_) | Value::String(_) | Value::Symbol(_) => {
-                heap.is_some_and(|h| h.check_value(value).is_ok())
+                heap.ok_or(Fault::InvalidState)?.check_value(value)?;
+                Ok(true)
             }
-            Value::BigInt(id) => self.integers.contains(id),
+            Value::BigInt(id) => Ok(self.integers.contains(id)),
         };
         self.environments = pin!(Environments::read_linked_snapshot(
             host,
@@ -969,40 +970,42 @@ impl<H: Runtime> State<H> {
             },
             |link| match link {
                 // TODO(anp) Accept mapped cells after linking to restored arguments.
-                SnapshotLink::Parameter { .. } => false,
-                SnapshotLink::PrivateName(id) => heap.is_some_and(|h| {
-                    h.string(id)
-                        .is_ok_and(|text| text.len() > 1 && text.first() == Some(&u16::from(b'#')))
-                }),
+                SnapshotLink::Parameter { .. } => Ok(false),
+                SnapshotLink::PrivateName(id) => {
+                    let text = heap.ok_or(Fault::InvalidState)?.string(id)?;
+                    Ok(text.len() > 1 && text.first() == Some(&u16::from(b'#')))
+                }
             },
             |parent, id, binding| {
-                let Some(ObjectKind::Function {
+                let ObjectKind::Function {
                     program,
                     function,
                     environment,
                     ..
-                }) = heap.and_then(|h| h.kind(id).ok())
+                } = heap.ok_or(Fault::InvalidState)?.kind(id)?
                 else {
-                    return false;
+                    return Ok(false);
                 };
                 let Some(code) = programs.get(CodeId(program)) else {
-                    return false;
+                    return Ok(false);
                 };
                 let Some(meta) = code.function(FunctionId(function)) else {
-                    return false;
+                    return Ok(false);
                 };
                 if environment != parent.index() || meta.kind.is_arrow() {
-                    return false;
+                    return Ok(false);
                 }
                 let Some(receiver) = binding.receiver() else {
-                    return meta.kind == FunctionKind::DerivedClass && binding.new_target.is_some();
+                    return Ok(
+                        meta.kind == FunctionKind::DerivedClass && binding.new_target.is_some()
+                    );
                 };
                 let object = matches!(receiver, Value::Object(_));
                 if binding.new_target.is_some() {
-                    meta.kind.is_constructor() && object
+                    Ok(meta.kind.is_constructor() && object)
                 } else {
                     // OrdinaryCallBindThis always binds an object in sloppy code.
-                    !meta.kind.is_class() && (meta.strict || object)
+                    Ok(!meta.kind.is_class() && (meta.strict || object))
                 }
             },
         ))
@@ -1012,9 +1015,11 @@ impl<H: Runtime> State<H> {
         if let Some(heap) = heap {
             self.collections.validate(
                 input,
-                |owner, id| matches!(heap.kind(owner), Ok(ObjectKind::Collection(found)) if found == id),
+                |owner, id| {
+                    Ok(matches!(heap.kind(owner)?, ObjectKind::Collection(found) if found == id))
+                },
                 valid_value,
-                |id| matches!(heap.symbol_key(id), Ok(None)),
+                |id| Ok(heap.symbol_key(id)?.is_none()),
             )?;
             template::check_snapshot(input, heap, programs)?;
             let mut unclaimed = input.expected(Resource::Frames);

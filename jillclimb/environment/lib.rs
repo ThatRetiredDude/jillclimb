@@ -941,13 +941,13 @@ impl<H: EnvironmentHost> Environments<H> {
             host,
             budget,
             input,
-            valid_value,
+            move |value| Ok(valid_value(value)),
             is_constructor,
             move |link| match link {
-                SnapshotLink::Parameter { id, .. } => valid_parameter(id),
-                SnapshotLink::PrivateName(_) => false,
+                SnapshotLink::Parameter { id, .. } => Ok(valid_parameter(id)),
+                SnapshotLink::PrivateName(_) => Ok(false),
             },
-            valid_callee,
+            move |parent, id, binding| Ok(valid_callee(parent, id, binding)),
         )
     }
 
@@ -956,13 +956,17 @@ impl<H: EnvironmentHost> Environments<H> {
         host: &H,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
-        valid_value: impl Fn(Value) -> bool,
+        valid_value: impl Fn(Value) -> Result<bool, Fault<H::Error>>,
         is_constructor: impl Fn(
             &mut Decoder<'_, H, R>,
             ObjectId,
         ) -> Result<bool, SnapshotError<H::Error, R::Error>>,
-        valid_link: impl Fn(SnapshotLink) -> bool,
-        valid_callee: impl Fn(EnvironmentId, ObjectId, &FunctionBinding) -> bool,
+        valid_link: impl Fn(SnapshotLink) -> Result<bool, Fault<H::Error>>,
+        valid_callee: impl Fn(
+            EnvironmentId,
+            ObjectId,
+            &FunctionBinding,
+        ) -> Result<bool, Fault<H::Error>>,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -992,9 +996,7 @@ impl<H: EnvironmentHost> Environments<H> {
                 let kind = ScopeKind::read(tag, input, &valid_value, &is_constructor)?;
                 if let ScopeKind::Function(binding) = kind {
                     if let Some(callee) = binding.callee {
-                        if !valid_callee(parent, callee, &binding) {
-                            return Err(SnapshotError::Invalid);
-                        }
+                        SnapshotError::require_link(valid_callee(parent, callee, &binding))?;
                     } else if parent != EnvironmentId::GLOBAL
                         || binding.this != Some(Value::Undefined)
                         || binding.new_target.is_some()
@@ -1009,13 +1011,9 @@ impl<H: EnvironmentHost> Environments<H> {
                 return Err(SnapshotError::Invalid);
             }
             let name = StringId::new(input.u32()?);
-            if !valid_value(Value::String(name)) {
-                return Err(SnapshotError::Invalid);
-            }
+            SnapshotError::require_link(valid_value(Value::String(name)))?;
             if tag == 9 {
-                if !valid_link(SnapshotLink::PrivateName(name)) {
-                    return Err(SnapshotError::Invalid);
-                }
+                SnapshotError::require_link(valid_link(SnapshotLink::PrivateName(name)))?;
                 let mut group = env.declarations(parent)?;
                 match group.private_with(name, || input.work(1)) {
                     Ok(None) | Err(SnapshotError::Fault(Fault::InvalidState)) => {
@@ -1045,9 +1043,7 @@ impl<H: EnvironmentHost> Environments<H> {
                 else {
                     return Err(SnapshotError::Invalid);
                 };
-                if !valid_link(SnapshotLink::Parameter { id, callee }) {
-                    return Err(SnapshotError::Invalid);
-                }
+                SnapshotError::require_link(valid_link(SnapshotLink::Parameter { id, callee }))?;
                 // A newly highest ID cannot have appeared earlier. For
                 // reordered links, check all preceding bindings explicitly.
                 if id.index() <= largest_parameter {
@@ -1072,9 +1068,7 @@ impl<H: EnvironmentHost> Environments<H> {
             };
             let value = if parameter.is_none() && input.flag()? {
                 let v = input.value()?;
-                if !valid_value(v) {
-                    return Err(SnapshotError::Invalid);
-                }
+                SnapshotError::require_link(valid_value(v))?;
                 Some(v)
             } else {
                 None
@@ -1517,7 +1511,7 @@ impl ScopeKind {
     fn read<H, R>(
         tag: u8,
         input: &mut Decoder<'_, H, R>,
-        valid_value: impl Fn(Value) -> bool,
+        valid_value: impl Fn(Value) -> Result<bool, Fault<H::Error>>,
         is_constructor: impl Fn(
             &mut Decoder<'_, H, R>,
             ObjectId,
@@ -1532,9 +1526,7 @@ impl ScopeKind {
             0 => None,
             7 | 8 | 10 => {
                 let id = ObjectId::new(input.u32()?);
-                if !valid_value(Value::Object(id)) {
-                    return Err(SnapshotError::Invalid);
-                }
+                SnapshotError::require_link(valid_value(Value::Object(id)))?;
                 if tag == 8 {
                     return Ok(Self::With(id));
                 }
@@ -1546,14 +1538,13 @@ impl ScopeKind {
             None
         } else {
             let value = input.value()?;
-            if !valid_value(value) {
-                return Err(SnapshotError::Invalid);
-            }
+            SnapshotError::require_link(valid_value(value))?;
             Some(value)
         };
         let new_target = if tag == 10 || input.flag()? {
             let target = ObjectId::new(input.u32()?);
-            if !valid_value(Value::Object(target)) || !is_constructor(input, target)? {
+            SnapshotError::require_link(valid_value(Value::Object(target)))?;
+            if !is_constructor(input, target)? {
                 return Err(SnapshotError::Invalid);
             }
             Some(target)

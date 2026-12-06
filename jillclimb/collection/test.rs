@@ -449,9 +449,9 @@ fn resume_snapshot() {
     let mut restored = CollectionIterator::read_snapshot(&mut input).unwrap();
     copy.validate(
         &mut input,
-        |o, t| o == ObjectId::new(8) && t == id,
-        |_| true,
-        |_| false,
+        |o, t| Ok(o == ObjectId::new(8) && t == id),
+        |_| Ok(true),
+        |_| Ok(false),
     )
     .unwrap();
     input.finish().unwrap();
@@ -557,16 +557,33 @@ fn reject_malformed_snapshots() {
             Err(SnapshotError::Invalid)
         ));
     }
+    // Every heap callback can fail independently. A retry against intact
+    // backing storage must still see the original links.
+    for fail in 0..3 {
+        let check = |index| {
+            if index == fail {
+                Err(Fault::Capacity)
+            } else {
+                Ok(true)
+            }
+        };
+        assert!(matches!(
+            copy.validate(&mut input, |_, _| check(0), |_| check(1), |_| check(2)),
+            Err(SnapshotError::Fault(Fault::Capacity))
+        ));
+    }
+    copy.validate(&mut input, |_, _| Ok(true), |_| Ok(true), |_| Ok(true))
+        .unwrap();
     assert!(matches!(
-        copy.validate(&mut input, |_, _| true, |_| true, |_| false),
+        copy.validate(&mut input, |_, _| Ok(true), |_| Ok(true), |_| Ok(false)),
         Err(SnapshotError::Invalid)
     ));
     assert!(matches!(
-        copy.validate(&mut input, |_, _| true, |_| false, |_| true),
+        copy.validate(&mut input, |_, _| Ok(true), |_| Ok(false), |_| Ok(true)),
         Err(SnapshotError::Invalid)
     ));
     assert!(matches!(
-        copy.validate(&mut input, |_, _| false, |_| true, |_| true),
+        copy.validate(&mut input, |_, _| Ok(false), |_| Ok(true), |_| Ok(true)),
         Err(SnapshotError::Invalid)
     ));
 }

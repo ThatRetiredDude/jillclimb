@@ -1568,6 +1568,32 @@ fn private_scope_restore() {
             SnapshotLink::PrivateName(id) => [X, Y].contains(&id),
             SnapshotLink::Parameter { .. } => false,
         };
+        // A failed read of any external link drops provisional bindings
+        // and retains its storage error in both policies.
+        for fail in 0..3 {
+            let mut tape = data.clone();
+            let (mut input, mut staged) =
+                Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+            let check = |index| {
+                if index == fail {
+                    Err(Fault::Capacity)
+                } else {
+                    Ok(true)
+                }
+            };
+            let result = done(Environments::read_linked_snapshot(
+                &host,
+                &mut staged,
+                &mut input,
+                |_| check(0),
+                |_, _| Ok(false),
+                |_| check(1),
+                |_, _, _| check(2),
+            ));
+            assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))));
+            assert_eq!(staged.used(Resource::MemoryBytes), 0);
+            assert_eq!(staged.used(Resource::HostOperations), 0);
+        }
         // Global/impossible owners, a non-private spelling, duplicates,
         // and a valid callee with the wrong captured environment.
         for mutation in [
@@ -1589,10 +1615,10 @@ fn private_scope_restore() {
                 &host,
                 &mut staged,
                 &mut input,
-                |_| true,
+                |_| Ok(true),
                 |_, _| Ok(false),
-                valid,
-                |outer, callee, _| callee == function && outer == inner,
+                |link| Ok(valid(link)),
+                |outer, callee, _| Ok(callee == function && outer == inner),
             ));
             if mutation.is_some() {
                 assert!(

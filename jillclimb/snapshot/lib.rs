@@ -371,6 +371,16 @@ pub enum SnapshotError<E, C> {
 }
 
 impl<E, C> SnapshotError<E, C> {
+    /// Require a reference to have the expected role in a provisional store.
+    /// Keep a refusal or shortened storage view distinct from an invalid link.
+    pub fn require_link(valid: Result<bool, Fault<E>>) -> Result<(), Self> {
+        if valid.map_err(Self::link)? {
+            Ok(())
+        } else {
+            Err(Self::Invalid)
+        }
+    }
+
     /// Invalid links in an image are input errors. Storage and policy
     /// failures while checking those links retain their original types.
     pub fn link(fault: Fault<E>) -> Self {
