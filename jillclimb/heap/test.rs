@@ -696,6 +696,72 @@ fn enumeration_storage_faults() {
     }
 }
 
+/// A Locale retains a canonical string handle. Reject wrong slot kinds,
+/// malformed and noncanonical spelling, and interrupted validation.
+#[test]
+fn restored_locale() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let name = "zh-Hant-TW-u-ca-gregory-kn";
+        finish(heap.reserve(&host, &mut budget, 2, name.len())).unwrap();
+        let tag = heap.intern_str(&host, &mut budget, name).unwrap();
+        let kind = ObjectKind::Locale(tag);
+        let object = heap.create_object(&host, &mut budget, kind, None).unwrap();
+        let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+
+        let mut data = saved.clone();
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        input.finish().unwrap();
+        assert_eq!(restored.kind(object).unwrap(), kind);
+        assert_eq!(Packet::capture(&host, &resumed, &restored).0.0, saved.0);
+        drop(restored);
+
+        for bad in [
+            Atom::U16(0xd800),
+            Atom::U16(0x5a),
+            Atom::U32(object.index()),
+        ] {
+            let mut data = saved.clone();
+            if matches!(bad, Atom::U16(_)) {
+                *data
+                    .0
+                    .iter_mut()
+                    .find(|v| matches!(v, Atom::U16(_)))
+                    .unwrap() = bad;
+            } else {
+                *data.0.back_mut().unwrap() = bad;
+            }
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            assert!(matches!(
+                finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+                Err(SnapshotError::Invalid)
+            ));
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
+        // There is enough work to read the payload and inspect both slots.
+        let mut ceiling = Policy::permissive();
+        ceiling.set(Resource::SnapshotWork, Limit::Finite(saved.0.len() + 2));
+        let mut data = saved;
+        let (mut input, mut staging) =
+            Decoder::new(&host, &mut data, &checkpoint, &ceiling, 1).unwrap();
+        assert!(matches!(
+            finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+            Err(SnapshotError::Fault(Fault::Exhausted(
+                Resource::SnapshotWork
+            )))
+        ));
+        assert_eq!(staging.used(Resource::MemoryBytes), 0);
+        assert_eq!(host.live.get(), 0);
+    }
+}
+
 /// Reject malformed ownership, ranges, registry collisions, aliases to the
 /// wrong kind and cycles even under a fully permissive policy.
 #[test]

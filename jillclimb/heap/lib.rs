@@ -1944,6 +1944,16 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::String(id) => {
                 self.string(id)?;
             }
+            ObjectKind::Locale(id) => {
+                let text = self.string(id)?;
+                match canonical_tag::is_canonical(text, || input.work(1)) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(SnapshotError::Invalid),
+                    Err(canonical_tag::Error::Step(error)) => return Err(error),
+                    Err(canonical_tag::Error::Overflow) => return Err(Fault::Overflow.into()),
+                    Err(canonical_tag::Error::Capacity) => return Err(Fault::Capacity.into()),
+                }
+            }
             ObjectKind::Symbol(id) => {
                 self.symbol(id)?;
             }
@@ -2007,7 +2017,6 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::RegExpStringIterator { .. }
             | ObjectKind::ArrayBuffer(_)
             | ObjectKind::TypedArray { .. }
-            | ObjectKind::Locale(_)
             | ObjectKind::DateTimeFormat { .. }
             | ObjectKind::NumberFormat { .. }
             | ObjectKind::FormatFunction(_)

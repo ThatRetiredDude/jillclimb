@@ -284,6 +284,10 @@ where
             out.u8(7)?;
             out.u32(id.index())
         }
+        ObjectKind::Locale(id) => {
+            out.u8(23)?;
+            out.u32(id.index())
+        }
         ObjectKind::Symbol(id) => {
             out.u8(8)?;
             out.u32(id.index())
@@ -348,7 +352,6 @@ where
         | ObjectKind::RegExpStringIterator { .. }
         | ObjectKind::ArrayBuffer(_)
         | ObjectKind::TypedArray { .. }
-        | ObjectKind::Locale(_)
         | ObjectKind::DateTimeFormat { .. }
         | ObjectKind::NumberFormat { .. }
         | ObjectKind::FormatFunction(_)
@@ -387,6 +390,7 @@ where
             ObjectKind::Date(n)
         }
         7 => ObjectKind::String(StringId::new(input.u32()?)),
+        23 => ObjectKind::Locale(StringId::new(input.u32()?)),
         8 => ObjectKind::Symbol(SymbolId::new(input.u32()?)),
         9 => ObjectKind::StringIterator {
             string: StringId::new(input.u32()?),
