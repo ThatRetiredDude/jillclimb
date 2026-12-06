@@ -5,9 +5,9 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ObjectMethod, RegExpMethod, WellKnownSymbol};
-use policy::{Budget, Policy};
+use policy::{Budget, Fault, Policy, Resource};
 use property::{Descriptor, Kind, Partial};
-use regexp_instance::{Resume, begin, reset, resume};
+use regexp_instance::{PatternSource, Resume, begin, reset, resume};
 use value::{ObjectId, PropertyKey, Value};
 
 struct Realm {
@@ -112,6 +112,39 @@ fn returned(step: CallStep<Resume>) -> ObjectId {
         panic!("{step:?}")
     };
     id
+}
+
+/// A host may change the mutable view after validation. Reject either
+/// mismatch before parsing, release the scratch charge and allow a retry.
+#[test]
+fn pattern_view_must_match_reservation() {
+    let source = PatternSource::new(&[97], &[]).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        for larger in [false, true] {
+            let (mut slots, mut guard) = ready(source.reserve(&Local, &mut budget)).unwrap();
+            let expected = slots.len();
+            let fuel = guard.used(Resource::Fuel);
+            slots.resize_with(
+                if larger { expected + 1 } else { expected - 1 },
+                Default::default,
+            );
+            assert!(matches!(
+                source.parse(&Local, &mut guard, &mut slots),
+                Err(Fault::Capacity)
+            ));
+            assert_eq!(guard.used(Resource::Fuel), fuel);
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        let (mut slots, mut guard) = ready(source.reserve(&Local, &mut budget)).unwrap();
+        assert!(
+            source
+                .parse(&Local, &mut guard, &mut slots)
+                .unwrap()
+                .is_some()
+        );
+    }
 }
 
 /// Ordinary strict assignment creates an own data property without

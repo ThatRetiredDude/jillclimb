@@ -60,6 +60,13 @@ impl<'a> PatternSource<'a> {
     where
         H: Host,
     {
+        budget.check(host)?;
+        // The host supplied a new mutable view after reserve checked the
+        // buffer. The pattern borrows this exact view for its whole lifetime.
+        let count = regexp::capacity(self.units.len()).ok_or(Fault::Overflow)?;
+        if slots.len() != count {
+            return Err(Fault::Capacity);
+        }
         match regexp::parse(self.units, self.flags, slots, || {
             budget.charge(host, Resource::Fuel, 1)
         }) {
