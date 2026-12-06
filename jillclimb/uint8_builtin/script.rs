@@ -45,6 +45,34 @@ fn malformed_suffix() {
     );
 }
 
+/// Hex parity counts UTF-16 code units, including an unexamined suffix.
+/// An odd input rejects before any mutation. An invalid pair preserves
+/// earlier bytes when decoding reaches it.
+#[test]
+fn hex_code_unit_length() {
+    check(
+        "var a = new Uint8Array(1), b = new Uint8Array(2), n = 0; \
+         try { a.setFromHex('11\\u0141'); } catch(e) { if (e instanceof SyntaxError) n++; } \
+         var before = a[0], p = a.setFromHex('11\\u0141x'); \
+         try { b.setFromHex('11\\u0141x'); } catch(e) { if (e instanceof SyntaxError) n++; } \
+         n === 2 && before === 0 && p.read === 2 && p.written === 1 && \
+         a.toHex() === '11' && b.toHex() === '1100'",
+    );
+}
+
+/// A full chunk ends consumption immediately. A valid digit that
+/// makes the next chunk too large also shields the rest of the input.
+#[test]
+fn base64_capacity() {
+    check(
+        "var a = new Uint8Array(3), b = new Uint8Array(1); \
+         var p = a.setFromBase64('AQID?'), q = a.setFromBase64('AQID '); \
+         var r = b.setFromBase64('AQI?'); \
+         p.read === 4 && p.written === 3 && q.read === 4 && q.written === 3 && \
+         r.read === 0 && r.written === 0 && a.toHex() === '010203' && b[0] === 0",
+    );
+}
+
 /// Both option getters run before bounds checking. They can grow a
 /// length-tracking destination or detach the source before encoding.
 #[test]
