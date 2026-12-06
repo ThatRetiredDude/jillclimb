@@ -3,7 +3,7 @@
 
 use std::collections::TryReserveError;
 
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
@@ -66,6 +66,83 @@ impl Realm {
         );
     }
 
+    fn getter(&mut self, object: ObjectId, key: &str) -> ObjectId {
+        let getter = self
+            .heap
+            .create_object(
+                &Local,
+                &mut self.budget,
+                ObjectKind::Builtin(Builtin::Array(ArrayMethod::Keys)),
+                None,
+            )
+            .unwrap();
+        self.define(
+            object,
+            key,
+            Descriptor {
+                kind: Kind::Accessor {
+                    get: Some(getter),
+                    set: None,
+                },
+                ..Descriptor::data(Value::Null)
+            },
+        );
+        getter
+    }
+
+    fn callback(
+        &mut self,
+        iterator: ObjectId,
+        source: ObjectId,
+        getter: ObjectId,
+    ) -> array_iterator::Resume {
+        let call = Call {
+            receiver: Value::Object(iterator),
+            new_target: None,
+            args: &[],
+        };
+        let step = ready(array_iterator::begin(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            ArrayMethod::Next,
+            call,
+        ))
+        .unwrap();
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = step
+        else {
+            panic!("expected getter, got {step:?}")
+        };
+        assert_eq!(callee, getter);
+        assert_eq!(receiver, Value::Object(source));
+        assert!(args.as_ref().is_empty());
+        resume
+    }
+
+    fn resume(
+        &mut self,
+        resume: array_iterator::Resume,
+        result: Result<Value, Value>,
+    ) -> BuiltinStep {
+        let step = ready(array_iterator::resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            resume,
+            result,
+        ))
+        .unwrap();
+        let CallStep::Complete(step) = step else {
+            panic!("expected completion, got {step:?}")
+        };
+        step
+    }
+
     fn data(&mut self, object: ObjectId, name: &str) -> Value {
         let units: Vec<_> = name.encode_utf16().collect();
         let key = PropertyKey::String(
@@ -100,13 +177,17 @@ impl Realm {
             args: &[],
             new_target: None,
         };
-        ready(array_iterator::call(
+        let CallStep::Complete(step) = ready(array_iterator::begin(
             &Local,
             &mut self.budget,
             &mut self.heap,
             method,
             call,
-        ))
+        ))?
+        else {
+            panic!("unexpected guest callback")
+        };
+        Ok(step)
     }
 
     fn object(&mut self, method: ArrayMethod, receiver: Value) -> ObjectId {
@@ -200,27 +281,7 @@ fn boxed_string_entries() {
 fn keys_and_brand() {
     let mut realm = Realm::new(&Policy::default());
     let array = realm.array(1);
-    let getter = realm
-        .heap
-        .create_object(
-            &Local,
-            &mut realm.budget,
-            ObjectKind::Builtin(Builtin::Array(ArrayMethod::Keys)),
-            None,
-        )
-        .unwrap();
-    realm.define(
-        array,
-        "0",
-        Descriptor {
-            configurable: true,
-            enumerable: true,
-            kind: Kind::Accessor {
-                get: Some(getter),
-                set: None,
-            },
-        },
-    );
+    realm.getter(array, "0");
     let iter = realm.object(ArrayMethod::Keys, Value::Object(array));
     assert_eq!(realm.next(iter), Some(Value::Number(0.0)));
     assert_eq!(realm.next(iter), None);
@@ -275,4 +336,105 @@ fn atomic_step() {
             ));
         }
     }
+}
+
+/// A throwing length getter leaves the cursor alone. A nested call that
+/// exhausts the iterator cannot be undone by the suspended outer call.
+#[test]
+fn reentrant_length() {
+    let mut r = Realm::new(&Policy::default());
+    let object = r
+        .heap
+        .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let getter = r.getter(object, "length");
+    r.define(object, "0", Descriptor::data(Value::Boolean(true)));
+    let iterator = r.object(ArrayMethod::Values, Value::Object(object));
+    let initial = r.heap.kind(iterator).unwrap();
+    let throwing = r.callback(iterator, object, getter);
+    assert_eq!(
+        r.resume(throwing, Err(Value::Object(object))),
+        BuiltinStep::Throw(Value::Object(object))
+    );
+    assert_eq!(r.heap.kind(iterator).unwrap(), initial);
+    let outer = r.callback(iterator, object, getter);
+    let nested = r.callback(iterator, object, getter);
+    let BuiltinStep::Return(Value::Object(done)) = r.resume(nested, Ok(Value::Null)) else {
+        panic!()
+    };
+    assert_eq!(r.data(done, "done"), Value::Boolean(true));
+    let BuiltinStep::Return(Value::Object(result)) = r.resume(outer, Ok(Value::Number(1.0))) else {
+        panic!()
+    };
+    assert_eq!(r.data(result, "done"), Value::Boolean(false));
+    assert_eq!(r.data(result, "value"), Value::Boolean(true));
+    assert_eq!(r.next(iterator), None);
+}
+
+/// An element getter sees the consumed index. Both a throw and a
+/// normal return preserve any later progress from nested calls.
+#[test]
+fn reentrant_element() {
+    for throws in [false, true] {
+        let mut r = Realm::new(&Policy::default());
+        let array = r.array(2);
+        let parent = r.heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
+        let getter = r.getter(parent, "0");
+        r.define(array, "1", Descriptor::data(Value::Null));
+        let iterator = r.object(ArrayMethod::Entries, Value::Object(array));
+        let step = r.callback(iterator, array, getter);
+        let Some(Value::Object(next)) = r.next(iterator) else {
+            panic!()
+        };
+        assert_eq!(r.data(next, "0"), Value::Number(1.0));
+        assert_eq!(r.data(next, "1"), Value::Null);
+        if throws {
+            assert_eq!(
+                r.resume(step, Err(Value::Object(array))),
+                BuiltinStep::Throw(Value::Object(array))
+            );
+        } else {
+            let BuiltinStep::Return(Value::Object(result)) =
+                r.resume(step, Ok(Value::Object(array)))
+            else {
+                panic!()
+            };
+            let Value::Object(entry) = r.data(result, "value") else {
+                panic!()
+            };
+            assert_eq!(r.data(entry, "0"), Value::Number(0.0));
+            assert_eq!(r.data(entry, "1"), Value::Object(array));
+        }
+        assert_eq!(r.next(iterator), None);
+    }
+}
+
+/// Once a getter has run, interruption cannot publish a new result
+/// or undo the index advancement visible to guest code.
+#[test]
+fn interrupted_getter() {
+    let mut policy = Policy::permissive();
+    let mut r = Realm::new(&policy);
+    let array = r.array(1);
+    let getter = r.getter(array, "0");
+    let iterator = r.object(ArrayMethod::Entries, Value::Object(array));
+    let resume = r.callback(iterator, array, getter);
+    let advanced = r.heap.kind(iterator).unwrap();
+    let next = r
+        .heap
+        .batch()
+        .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let interrupted = ready(array_iterator::resume(
+        &Local,
+        &mut Budget::new(&policy),
+        &mut r.heap,
+        resume,
+        Ok(Value::Null),
+    ));
+    assert!(matches!(interrupted, Err(Fault::Exhausted(Resource::Fuel))));
+    assert!(matches!(r.heap.kind(next), Err(Fault::InvalidState)));
+    assert_eq!(r.heap.kind(iterator).unwrap(), advanced);
+    assert_eq!(r.next(iterator), None);
 }
