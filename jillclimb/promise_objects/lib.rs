@@ -119,13 +119,22 @@ impl<'a, H: HeapHost> Functions<'a, H> {
     }
 
     fn function(&mut self, kind: Function) -> Result<ObjectId, Fault<H::Error>> {
-        let id = self.heap.create_object(
-            self.host,
-            self.budget,
-            ObjectKind::PromiseFunction(kind),
-            Some(self.prototype),
-        )?;
         let length = u8::from(!matches!(kind, Function::Thunk(_)));
+        self.create(ObjectKind::PromiseFunction(kind), length)
+    }
+
+    /// Stage a callable native reaction with length one and an empty name.
+    pub fn reaction(&mut self, kind: ObjectKind) -> Result<ObjectId, Fault<H::Error>> {
+        if !kind.is_callable() {
+            return Err(Fault::InvalidState);
+        }
+        self.create(kind, 1)
+    }
+
+    fn create(&mut self, kind: ObjectKind, length: u8) -> Result<ObjectId, Fault<H::Error>> {
+        let id = self
+            .heap
+            .create_object(self.host, self.budget, kind, Some(self.prototype))?;
         self.metadata(id, length)?;
         Ok(id)
     }
