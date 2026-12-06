@@ -424,6 +424,60 @@ fn installation_storage() {
     }
 }
 
+/// A borrowed guest string or integer excludes all other readers and
+/// releases the realm when the callback returns.
+#[test]
+fn inspection_excludes_reentry() {
+    for (_, policy) in presets() {
+        let code = run(compile(&Local, "-7n", CompileOptions::default(), &policy)).unwrap();
+        let host = Probe::default();
+        let realm = Realm::new(&host, &policy);
+        let Value::BigInt(integer) = run(realm.execute(&code)).unwrap() else {
+            panic!("expected an integer");
+        };
+        let Value::String(text) = run(realm.parse_json(br#""\udfff""#)).unwrap() else {
+            panic!("expected a string");
+        };
+        let Err(ExecutionError::Exception(error)) = run(realm.parse_json(b"{")) else {
+            panic!("expected a syntax error");
+        };
+        let busy = || {
+            assert!(matches!(
+                realm.with_string(text, |_| ()),
+                Err(ExecutionError::Busy)
+            ));
+            assert!(matches!(
+                realm.with_bigint(integer, |_, _| ()),
+                Err(ExecutionError::Busy)
+            ));
+            assert!(matches!(realm.error_kind(error), Err(ExecutionError::Busy)));
+            assert!(matches!(
+                run(realm.parse_json(b"null")),
+                Err(ExecutionError::Busy)
+            ));
+        };
+        realm
+            .with_string(text, |units| {
+                busy();
+                assert_eq!(units, [0xdfff]);
+            })
+            .unwrap();
+        realm
+            .with_bigint(integer, |negative, words| {
+                busy();
+                assert!(negative);
+                assert_eq!(words, [7]);
+            })
+            .unwrap();
+        assert_eq!(
+            realm.error_kind(error).unwrap(),
+            Some(jillclimb::ErrorKind::Syntax)
+        );
+        drop(realm);
+        assert_eq!(host.live.get(), 0);
+    }
+}
+
 /// A suspended request holds exclusive access to the realm. Storage
 /// faults and cancellation escape guest handlers under either preset.
 #[test]
