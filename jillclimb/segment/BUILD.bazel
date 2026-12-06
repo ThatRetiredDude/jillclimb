@@ -1,0 +1,41 @@
+load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+)
+
+genrule(
+    name = "tables",
+    srcs = [
+        "@ucd_derived_core_properties//file",
+        "@ucd_emoji_data//file",
+        "@ucd_grapheme_break_property//file",
+        "@ucd_sentence_break_property//file",
+        "@ucd_word_break_property//file",
+    ],
+    outs = ["tables.in"],
+    cmd = """
+        $(location :generate) \\
+            $(location @ucd_grapheme_break_property//file) \\
+            $(location @ucd_word_break_property//file) \\
+            $(location @ucd_sentence_break_property//file) \\
+            $(location @ucd_derived_core_properties//file) \\
+            $(location @ucd_emoji_data//file) > $@
+    """,
+    tools = [":generate"],
+)
+
+interpreter_library(
+    name = "segment",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/utf16"],
+)
+
+host_test(
+    name = "segment_test",
+    src = "test.rs",
+    deps = [":segment"],
+)
