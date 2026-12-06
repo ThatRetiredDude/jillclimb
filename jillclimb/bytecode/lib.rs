@@ -33,6 +33,59 @@ macro_rules! operators {
     };
 }
 
+/// One opcode, up to three ordered words and an optional selector after `;`.
+/// Generate both directions from one inventory. Unused storage is always zero.
+macro_rules! instructions {
+    ($($tag:literal => $name:ident $({
+        $($field:ident: $ty:ident),* $(; $extra:ident: $selector:ident)?
+    })?,)+) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[non_exhaustive]
+        pub enum Instruction {
+            $( $name $( { $( $field: $ty, )* $( $extra: $selector, )? } )?, )+
+        }
+
+        impl Instruction {
+            fn encode(self, slot: &mut [u8]) -> Option<()> {
+                let slot = slot.first_chunk_mut::<INSTRUCTION_BYTES>()?;
+                let ([opcode, selector], payload) = slot.split_first_chunk_mut::<2>()?;
+                let mut words = payload.as_chunks_mut::<4>().0.iter_mut();
+                *selector = 0;
+                match self {
+                    $( Self::$name $( { $($field,)* $($extra,)? } )? => {
+                        *opcode = $tag;
+                        $(
+                            $( *words.next()? = $field.0.to_le_bytes(); )*
+                            $( *selector = $extra.encode(); )?
+                        )?
+                    }, )+
+                }
+                for unused in words {
+                    *unused = [0; 4];
+                }
+                Some(())
+            }
+
+            fn decode(slot: &[u8]) -> Option<Self> {
+                let slot = slot.first_chunk::<INSTRUCTION_BYTES>()?;
+                let (&[opcode, mut selector], payload) = slot.split_first_chunk::<2>()?;
+                let mut words = payload.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+                let instruction = match opcode {
+                    $( $tag => Self::$name $( {
+                        $( $field: $ty(words.next()?), )*
+                        $( $extra: $selector::decode(core::mem::take(&mut selector))?, )?
+                    } )?, )+
+                    _ => return None,
+                };
+                if selector != 0 || words.any(|unused| unused != 0) {
+                    return None;
+                }
+                Some(instruction)
+            }
+        }
+    };
+}
+
 const INSTRUCTION_BYTES: usize = 14;
 const CONSTANT_BYTES: usize = 9;
 
@@ -107,99 +160,52 @@ pub struct Layout {
     pub instructions: u32,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum Instruction {
-    LoadConstant {
-        dst: Register,
-        constant: ConstantId,
-    },
-    Unary {
-        dst: Register,
-        op: UnaryOp,
-        src: Register,
-    },
-    Binary {
-        dst: Register,
-        op: BinaryOp,
-        left: Register,
-        right: Register,
-    },
-    Return {
-        src: Register,
-    },
+instructions! {
+    0 => LoadConstant { dst: Register, constant: ConstantId },
+    1 => Unary { dst: Register, src: Register; op: UnaryOp },
+    2 => Binary { dst: Register, left: Register, right: Register; op: BinaryOp },
+    3 => Return { src: Register },
+    4 => Move { dst: Register, src: Register },
+    5 => Jump { target: Target },
+    6 => Branch { test: Register, target: Target; when: Condition },
+    7 => Throw { src: Register },
 }
 
 impl Instruction {
     fn valid(self, layout: Layout, last: bool) -> bool {
+        if last
+            && !matches!(
+                self,
+                Self::Return { .. } | Self::Throw { .. } | Self::Jump { .. }
+            )
+        {
+            return false;
+        }
         let register = |id: Register| id.0 < layout.registers;
         match self {
-            Self::LoadConstant { dst, constant } => {
-                !last && register(dst) && constant.0 < layout.constants
+            Self::LoadConstant { dst, constant } => register(dst) && constant.0 < layout.constants,
+            Self::Unary { dst, src, .. } | Self::Move { dst, src } => {
+                register(dst) && register(src)
             }
-            Self::Unary { dst, src, .. } => !last && register(dst) && register(src),
             Self::Binary {
                 dst, left, right, ..
-            } => !last && register(dst) && register(left) && register(right),
-            Self::Return { src } => register(src),
+            } => register(dst) && register(left) && register(right),
+            Self::Return { src } | Self::Throw { src } => register(src),
+            Self::Jump { target } => target.0 < layout.instructions,
+            Self::Branch { test, target, .. } => register(test) && target.0 < layout.instructions,
         }
-    }
-
-    fn encode(self, slot: &mut [u8]) -> Option<()> {
-        let (opcode, operands) = slot.split_first_chunk_mut::<2>()?;
-        let ([first, second, third], []) = operands.as_chunks_mut::<4>() else {
-            return None;
-        };
-        let (tag, sub, a, b, c) = match self {
-            Self::LoadConstant { dst, constant } => (0, 0, dst.0, constant.0, 0),
-            Self::Unary { dst, op, src } => (1, op.encode(), dst.0, src.0, 0),
-            Self::Binary {
-                dst,
-                op,
-                left,
-                right,
-            } => (2, op.encode(), dst.0, left.0, right.0),
-            Self::Return { src } => (3, 0, src.0, 0, 0),
-        };
-        *opcode = [tag, sub];
-        *first = a.to_le_bytes();
-        *second = b.to_le_bytes();
-        *third = c.to_le_bytes();
-        Some(())
-    }
-
-    fn decode(slot: &[u8]) -> Option<Self> {
-        let (&[tag, sub], operands) = slot.split_first_chunk::<2>()?;
-        let ([first, second, third], []) = operands.as_chunks::<4>() else {
-            return None;
-        };
-        let a = u32::from_le_bytes(*first);
-        let b = u32::from_le_bytes(*second);
-        let c = u32::from_le_bytes(*third);
-        Some(match (tag, sub, a, b, c) {
-            (0, 0, dst, constant, 0) => Self::LoadConstant {
-                dst: Register(dst),
-                constant: ConstantId(constant),
-            },
-            (1, op, dst, src, 0) => Self::Unary {
-                dst: Register(dst),
-                op: UnaryOp::decode(op)?,
-                src: Register(src),
-            },
-            (2, op, dst, left, right) => Self::Binary {
-                dst: Register(dst),
-                op: BinaryOp::decode(op)?,
-                left: Register(left),
-                right: Register(right),
-            },
-            (3, 0, src, 0, 0) => Self::Return { src: Register(src) },
-            _ => return None,
-        })
     }
 }
 
-operators!(UnaryOp { Plus = 0, Minus = 1, Not = 2, BitNot = 3, Void = 4 });
-operators!(BinaryOp { Add = 0, Subtract = 1, Multiply = 2, Divide = 3, Remainder = 4 });
+operators!(UnaryOp { Plus = 0, Minus = 1, Not = 2, BitNot = 3, Void = 4, Typeof = 5 });
+operators!(BinaryOp {
+    Add = 0, Subtract = 1, Multiply = 2, Divide = 3, Remainder = 4,
+    StrictEqual = 5, StrictNotEqual = 6, Equal = 7, NotEqual = 8,
+    Less = 9, LessEqual = 10, Greater = 11, GreaterEqual = 12,
+    BitAnd = 13, BitOr = 14, BitXor = 15, LeftShift = 16, RightShift = 17,
+    UnsignedRightShift = 18, Exponentiate = 19, In = 20, InstanceOf = 21,
+});
+operators!(Condition { Truthy = 0, Falsy = 1, Nullish = 2, NotNullish = 3 });
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Register(pub u32);
@@ -325,6 +331,22 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         instruction.encode(self.buffer.as_mut().get_mut(slot)?)?;
         self.instructions = self.instructions.checked_add(1)?;
         Some(target)
+    }
+
+    /// Resolve a forward branch. The final verifier checks even unpatched targets.
+    pub fn patch(&mut self, from: Target, to: Target) -> Option<()> {
+        if from.0 >= self.instructions {
+            return None;
+        }
+        let slot = self.image.instruction(from)?;
+        let bytes = self.buffer.as_mut().get_mut(slot)?;
+        let mut instruction = Instruction::decode(bytes)?;
+        let (Instruction::Jump { target } | Instruction::Branch { target, .. }) = &mut instruction
+        else {
+            return None;
+        };
+        *target = to;
+        instruction.encode(bytes)
     }
 
     /// Verify the entire final image, including unreachable instructions.

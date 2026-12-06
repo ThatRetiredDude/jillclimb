@@ -7,8 +7,8 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    BinaryOp, Builder, CodeHost, CompileOptions, Constant, ConstantId, Instruction, Layout,
-    Register, Target, UnaryOp,
+    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Instruction,
+    Layout, Register, Target, UnaryOp,
 };
 use policy::{Budget, Fault, Host, Policy, Resource};
 
@@ -134,5 +134,48 @@ fn reject_invalid_image() {
         ));
         drop(memory);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// A forward branch can be patched, but one past the last instruction is invalid.
+#[test]
+fn branch_targets() {
+    let layout = Layout {
+        registers: 1,
+        constants: 0,
+        instructions: 2,
+    };
+    let test = Register(0);
+    let when = Condition::NotNullish;
+    for target in [Target(1), Target(2)] {
+        let mut budget = Budget::new(&Policy::default());
+        let (mut builder, mut memory) = ready(Builder::new(
+            &Storage,
+            &mut budget,
+            "",
+            CompileOptions::default(),
+            layout,
+        ))
+        .unwrap();
+        let from = builder
+            .emit(Instruction::Branch {
+                test,
+                when,
+                target: Target(u32::MAX),
+            })
+            .unwrap();
+        let end = builder.emit(Instruction::Throw { src: test }).unwrap();
+        assert!(builder.patch(end, target).is_none());
+        builder.patch(from, target).unwrap();
+        let result = builder.finish(&Storage, &mut memory);
+        if target == end {
+            let code = result.unwrap();
+            assert_eq!(
+                code.instruction(from),
+                Some(Instruction::Branch { test, when, target })
+            );
+        } else {
+            assert!(matches!(result, Err(Fault::InvalidState)));
+        }
     }
 }
