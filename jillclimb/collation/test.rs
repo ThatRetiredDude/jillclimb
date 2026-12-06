@@ -154,6 +154,79 @@ fn mappings() {
     );
 }
 
+/// CLDR search groups Arabic variants by base letter and distinguishes
+/// their presentation forms at tertiary strength. Tatweel and phinthu
+/// acquire secondary weights without changing the default sort.
+#[test]
+fn arabic_and_thai_search() {
+    let settings = Settings {
+        usage: Usage::Search,
+        ..Settings::default()
+    };
+    let base = Settings {
+        sensitivity: Sensitivity::Base,
+        ..settings
+    };
+    let accent = Settings {
+        sensitivity: Sensitivity::Accent,
+        ..settings
+    };
+    for (left, right) in [
+        ("ا", "آ"),
+        ("آ", "أ"),
+        ("أ", "إ"),
+        ("و", "ؤ"),
+        ("ي", "ئ"),
+        ("ئ", "ى"),
+        ("ه", "ة"),
+        ("", "ـ"),
+        ("ـ", "ฺ"),
+    ] {
+        check(base, left, right, Ordering::Equal);
+        check(accent, left, right, Ordering::Less);
+    }
+    check(settings, "أ", "ا\u{654}", Ordering::Equal);
+    check(settings, "أ\u{650}", "ا\u{650}\u{654}", Ordering::Equal);
+    check(accent, "أ", "ﺄ", Ordering::Equal);
+    check(settings, "أ", "ﺄ", Ordering::Less);
+    check(settings, "ﺄ", "ﺃ", Ordering::Less);
+    check(Settings::default(), "", "ـ", Ordering::Equal);
+}
+
+/// Complex jamos expand in search even in Hangul syllables. The
+/// not-equal symbol acquires a primary between equals and greater-than.
+#[test]
+fn korean_and_symbol_search() {
+    let settings = Settings {
+        usage: Usage::Search,
+        ..Settings::default()
+    };
+    for (left, right) in [("각", "가ᄀ"), ("깨", "ᄀ가ᅵ"), ("ᆳ", "ᄅᄉ"), ("ᅰ", "ᅮᅥᅵ")]
+    {
+        check(settings, left, right, Ordering::Equal);
+        assert_ne!(
+            order(Settings::default(), &units(left), &units(right)),
+            Ordering::Equal
+        );
+    }
+    let base = Settings {
+        sensitivity: Sensitivity::Base,
+        ..settings
+    };
+    check(base, "=", "≠", Ordering::Less);
+    check(base, "≠", ">", Ordering::Less);
+    check(base, "=\u{338}", "≠", Ordering::Equal);
+    check(
+        Settings {
+            usage: Usage::Sort,
+            ..base
+        },
+        "=",
+        "≠",
+        Ordering::Equal,
+    );
+}
+
 /// Numeric collation uses significant digits across scripts and astral
 /// code points, with no machine integer or arbitrary run-length limit.
 #[test]

@@ -3,19 +3,22 @@ load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
 host_binary(
     name = "generate",
     src = "generate.rs",
+    deps = ["//jillclimb/normalize"],
 )
 
 genrule(
     name = "tables",
     srcs = [
+        "@cldr//:common/collation/root.xml",
         "@cldr//:common/uca/allkeys_CLDR.txt",
         "@ucd_unicode_data//file",
     ],
     outs = [
         "elements.bin",
         "nodes.bin",
+        "numeric.bin",
     ],
-    cmd = "$(location :generate) $(location @cldr//:common/uca/allkeys_CLDR.txt) $(location @ucd_unicode_data//file) $(@D)",
+    cmd = "$(location :generate) $(location @cldr//:common/uca/allkeys_CLDR.txt) $(location @ucd_unicode_data//file) $(location @cldr//:common/collation/root.xml) $(@D)",
     tools = [":generate"],
 )
 

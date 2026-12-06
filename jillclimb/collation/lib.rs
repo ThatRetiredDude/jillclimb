@@ -12,7 +12,9 @@ use utf16::CodePoint;
 
 const NODES: &[[u8; 12]] = include_bytes!("nodes.bin").as_chunks::<12>().0;
 const ELEMENTS: &[[u8; 6]] = include_bytes!("elements.bin").as_chunks::<6>().0;
+const NUMERIC: u16 = u16::from_le_bytes(*include_bytes!("numeric.bin"));
 const ROOT: u16 = u16::MAX;
+const SEARCH: u16 = ROOT - 1;
 
 struct Weights<'a> {
     units: &'a [u16],
@@ -40,16 +42,22 @@ impl<'a> Weights<'a> {
             match self.pending {
                 Pending::Elements([first, rest @ ..]) => {
                     self.pending = Pending::Elements(rest);
-                    let [p, q, s, t, tertiary, variable] = *first;
+                    let [p, q, s, t, tertiary, flags] = *first;
                     let primary = u16::from_le_bytes([p, q]);
                     // Shift variable weights and any following primary
                     // ignorables past the last level used by Intl.Collator.
                     if primary != 0 {
-                        self.shifted = settings.ignore_punctuation && variable != 0;
+                        self.shifted = settings.ignore_punctuation && flags & 1 != 0;
                     }
                     if !self.shifted {
                         let secondary = u16::from_le_bytes([s, t]);
-                        let value = level.weight(settings.case_first, primary, secondary, tertiary);
+                        let value = level.weight(
+                            settings.case_first,
+                            primary,
+                            secondary,
+                            tertiary,
+                            flags & 2 != 0,
+                        );
                         if value != 0 {
                             return Ok(Some(Weight(value, None)));
                         }
@@ -85,7 +93,7 @@ impl<'a> Weights<'a> {
                     self.pending = Pending::Trail(trail);
                 }
                 self.shifted = false;
-                let value = level.weight(settings.case_first, primary, 0x20, 2);
+                let value = level.weight(settings.case_first, primary, 0x20, 2, false);
                 return Ok(Some(Weight(value, None)));
             };
             while node.extends {
@@ -131,12 +139,12 @@ impl<'a> Weights<'a> {
         self.units = self.units.get(end..).ok_or(Fault::InvalidState)?;
         if level == Level::Primary {
             self.pending = Pending::Digits(digits);
-            // The generator verifies decimal digit primaries start at 0x2278.
+            // Numeric runs sort immediately before decimal digit primaries.
             // Unique prefix, then significant length and digits. No integer
             // conversion, run-length cap, or leading-zero tie breaker.
-            return Ok(Weight(0x2277, Some(length)));
+            return Ok(Weight(NUMERIC, Some(length)));
         }
-        Ok(Weight(level.weight(case, 0x2278, 0x20, 2), None))
+        Ok(Weight(level.weight(case, NUMERIC, 0x20, 2, false), None))
     }
 }
 
@@ -158,9 +166,14 @@ enum Level {
 }
 
 impl Level {
-    fn weight(self, first: CaseFirst, primary: u16, secondary: u16, tertiary: u8) -> u16 {
-        // UTS #35, Collation, "Case Parameters" for untailored mappings.
-        let upper = matches!(tertiary, 0x08..=0x0c | 0x0e | 0x11 | 0x12 | 0x1d);
+    fn weight(
+        self,
+        first: CaseFirst,
+        primary: u16,
+        secondary: u16,
+        tertiary: u8,
+        upper: bool,
+    ) -> u16 {
         let case = if upper == (first == CaseFirst::Upper) {
             1
         } else {
@@ -189,17 +202,12 @@ struct Node {
 
 impl Node {
     fn first(point: CodePoint, usage: Usage) -> Option<Self> {
-        let mut node = Self::get(ROOT, point)?;
-        // TODO(anp) extend root search tailoring to Arabic, Korean and symbols.
-        // CLDR root search suppresses middle-dot and logical-order contractions.
         if usage == Usage::Search
-            && matches!(point.value(),
-            0x4c | 0x6c | 0xe40..=0xe44 | 0xec0..=0xec4 |
-            0x19b5..=0x19b7 | 0x19ba | 0xaab5 | 0xaab6 | 0xaab9 | 0xaabb | 0xaabc)
+            && let Some(node) = Self::get(SEARCH, point)
         {
-            node.extends = false;
+            return Some(node);
         }
-        Some(node)
+        Self::get(ROOT, point)
     }
 
     fn get(parent: u16, point: CodePoint) -> Option<Self> {
