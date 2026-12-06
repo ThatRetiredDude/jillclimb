@@ -103,7 +103,7 @@ impl Source<'_> {
             return Ok(Err(ErrorKind::Syntax));
         }
         let options = CompileOptions {
-            goal: Goal::Script,
+            goal: Goal::Eval,
             strict: root.strict,
         };
         let code = pin!(lower::lower(host, &mut memory, source, options, nodes)).await?;

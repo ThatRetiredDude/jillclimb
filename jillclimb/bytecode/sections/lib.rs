@@ -20,6 +20,9 @@ pub enum Goal {
     #[default]
     Script,
     Module,
+    /// Retained guest-compiled code. Only dynamic invocation can enter
+    /// its script region with an inherited lexical environment.
+    Eval,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

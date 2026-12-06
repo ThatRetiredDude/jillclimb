@@ -95,6 +95,8 @@
   constructors share the realm's cumulative source, parsing, compilation,
   bytecode and verification limits. Charge their temporary storage alongside
   live guest memory. Never reset these counters on suspension or restore.
+  Keep `Goal::Eval` internal. Preserve it for retained code in snapshots
+  and reject it in public compilation, cache import and top-level execution.
 - Use bounded explicit stacks. Eliminate recursion throughout the interpreter,
   including mutual calls, traversal and destruction.
 - Design for panic freedom. Allocate fallibly and reserve wrapping arithmetic

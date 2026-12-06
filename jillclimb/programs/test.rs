@@ -424,6 +424,48 @@ fn module() -> Program<Vec<u8>> {
     builder.finish(&host, &mut memory).unwrap()
 }
 
+/// Restoring an internal eval image retains its goal. A changed goal cannot
+/// authorize a top-level script or module to read the caller's new.target.
+#[test]
+fn restored_eval_goal() {
+    let host = Storage::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let options = CompileOptions {
+        goal: Goal::Eval,
+        strict: true,
+    };
+    let (mut builder, mut memory) = ready(Builder::new(
+        &host,
+        &mut budget,
+        "new.target",
+        options,
+        Layout {
+            registers: 1,
+            constants: 0,
+            instructions: 2,
+        },
+    ))
+    .unwrap();
+    builder
+        .emit(Instruction::NewTarget { dst: Register(0) })
+        .unwrap();
+    builder
+        .emit(Instruction::Return { src: Register(0) })
+        .unwrap();
+    let program = builder.finish(&host, &mut memory).unwrap();
+    let mut programs = Programs::new();
+    let id = ready(programs.adopt(&host, program, memory)).unwrap();
+    let (mut atoms, saved) = save(&programs, &budget);
+    let (restored, _) = restore(&host, &atoms, &saved, &policy).unwrap();
+    assert_eq!(restored.get(id).unwrap().options(), options);
+    assert_eq!(atoms[4], Atom::U8(2));
+    for tag in [0, 1, 3] {
+        atoms[4] = Atom::U8(tag);
+        assert!(restore(&host, &atoms, &saved, &policy).is_err());
+    }
+}
+
 /// Restored closure and module IDs, source spanning a UTF-8 chunk boundary,
 /// spare slots and later growth match uninterrupted execution.
 #[test]

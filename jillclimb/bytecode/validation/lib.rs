@@ -27,7 +27,7 @@ struct Verifier<'a> {
     region: Range<u32>,
     strict: bool,
     kind: Option<FunctionKind>,
-    module: bool,
+    goal: Goal,
     phases: Phases,
     prologue: Prologue,
     arguments: Option<u32>,
@@ -95,7 +95,9 @@ impl Verifier<'_> {
     }
 
     fn asynchronous(&self) -> bool {
-        self.kind.map_or(self.module, FunctionKind::is_async) && !self.in_generator_prelude()
+        self.kind
+            .map_or(self.goal == Goal::Module, FunctionKind::is_async)
+            && !self.in_generator_prelude()
     }
 
     fn template<H>(
@@ -147,7 +149,7 @@ impl Verifier<'_> {
                     }));
         }
         if let Instruction::Declare { kind, .. } = instruction {
-            if self.module
+            if self.goal == Goal::Module
                 && self.kind.is_none()
                 && (self.prologue == Prologue::Entry || kind == Declaration::Var)
             {
@@ -321,9 +323,12 @@ impl Verifier<'_> {
                         .checked_add(count)
                         .is_some_and(|last| register(Register(last)))
             }
-            Instruction::Argument { dst, .. }
-            | Instruction::Rest { dst, .. }
-            | Instruction::NewTarget { dst } => self.region.start != 0 && register(dst),
+            Instruction::Argument { dst, .. } | Instruction::Rest { dst, .. } => {
+                self.kind.is_some() && register(dst)
+            }
+            Instruction::NewTarget { dst } => {
+                (self.kind.is_some() || self.goal == Goal::Eval) && register(dst)
+            }
             Instruction::DeleteName { dst, name } => {
                 !self.strict && register(dst) && self.name(name)
             }
@@ -514,7 +519,7 @@ where
         strict: options.strict || options.goal == Goal::Module,
         kind: None,
         phases: Phases::default(),
-        module: options.goal == Goal::Module,
+        goal: options.goal,
         prologue: Prologue::Entry,
         arguments: None,
         var_prefix: 0,

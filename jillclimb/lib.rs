@@ -117,14 +117,12 @@ async fn checked_parse<H>(
 where
     H: ParseHost,
 {
-    let result = pin!(parser::parse(
-        host,
-        budget,
-        source,
-        options.goal == Goal::Module,
-        options.strict,
-    ))
-    .await;
+    let module = match options.goal {
+        Goal::Script => false,
+        Goal::Module => true,
+        Goal::Eval => return Err(Fault::InvalidState.into()),
+    };
+    let result = pin!(parser::parse(host, budget, source, module, options.strict,)).await;
     if !matches!(result, Err(ParseError::Fault(_))) {
         budget.check(host)?;
     }

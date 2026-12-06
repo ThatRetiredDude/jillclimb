@@ -22,6 +22,8 @@ host_test(
     src = "test.rs",
     deps = [
         ":dynamic",
+        "//conformance/host",
+        "//jillclimb",
         "//jillclimb/bytecode",
         "//jillclimb/call",
         "//jillclimb/heap",

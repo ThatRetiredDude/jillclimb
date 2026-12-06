@@ -313,6 +313,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
         program.admit(self.host, &mut state.budget)?;
+        if program.options().goal == Goal::Eval {
+            return Err(Fault::InvalidState.into());
+        }
         // TODO(anp) Link modules before executing their bodies.
         if program.options().goal == Goal::Module {
             return Err(Fault::Unsupported.into());

@@ -88,7 +88,7 @@ where
     let (root, children) = nodes.split_last().ok_or(Fault::InvalidState)?;
     if !matches!(
         (root.kind, options.goal),
-        (Kind::Script, Goal::Script) | (Kind::Module, Goal::Module)
+        (Kind::Script, Goal::Script | Goal::Eval) | (Kind::Module, Goal::Module)
     ) {
         return Err(Fault::InvalidState);
     }

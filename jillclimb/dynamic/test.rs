@@ -12,6 +12,7 @@ use call::ErrorKind;
 use dynamic::{Constructor, DynamicHost, Entry, EvalScope, Source};
 use heap::Heap;
 use heap_test_host::{Local, ready};
+use jillclimb::{CompileError, CompileOptions, ExecutionError, Goal, Realm};
 use lower::{LowerFrame, LowerHost};
 use parser::{Node, ParseFrame, ParseHost, PatternHost, PatternSlot};
 use policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
@@ -213,6 +214,44 @@ fn permission_and_source() {
         assert!(result.code.options().strict);
         assert_eq!(result.code.source(), Some(text));
     }
+}
+
+/// The internal Eval goal allows inherited new.target in a function.
+/// A public parser, compiler or top-level execution cannot use this goal.
+#[test]
+fn eval_goal_is_internal() {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let units: Vec<_> = "new.target".encode_utf16().collect();
+    assert!(matches!(
+        ready(script(&units).compile(&host, &mut budget)),
+        Ok(Err(ErrorKind::Syntax))
+    ));
+    let source = Source::Eval {
+        units: &units,
+        strict: true,
+        scope: EvalScope::Function,
+    };
+    let compiled = ready(source.compile(&host, &mut budget)).unwrap().unwrap();
+    let options = CompileOptions {
+        goal: Goal::Eval,
+        strict: true,
+    };
+    assert_eq!(compiled.code.options(), options);
+    let realm = Realm::new(&host::Local, &policy);
+    assert!(matches!(
+        ready(realm.execute(&compiled.code)),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    assert!(matches!(
+        ready(jillclimb::compile(&host, "42", options, &policy)),
+        Err(CompileError::Fault(Fault::InvalidState))
+    ));
+    assert!(matches!(
+        ready(jillclimb::parse(&host, "42", options, &policy)),
+        Err(CompileError::Fault(Fault::InvalidState))
+    ));
 }
 
 /// A second eval cannot reset the compilation allowance. All cumulative

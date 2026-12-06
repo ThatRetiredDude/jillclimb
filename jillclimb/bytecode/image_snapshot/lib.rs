@@ -31,6 +31,7 @@ impl Header {
             goal: match decoder.u8()? {
                 0 => Goal::Script,
                 1 => Goal::Module,
+                2 => Goal::Eval,
                 _ => return Err(SnapshotError::Invalid),
             },
             strict: decoder.flag()?,
@@ -112,6 +113,7 @@ where
     encoder.u8(match options.goal {
         Goal::Script => 0,
         Goal::Module => 1,
+        Goal::Eval => 2,
     })?;
     encoder.flag(options.strict)?;
     encoder.size(image.source)?;
