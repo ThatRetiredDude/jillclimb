@@ -8,9 +8,9 @@ use bigint_store::{BigIntHost, BigInts};
 use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
 use call::{Call, CallStep, WorkStep};
-use heap::Heap;
+use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{
-    ArrayMethod, Builtin, DurationMethod, MathMethod, RegExpMethod, StringMethod, TypedArrayMethod,
+    ArrayMethod, Builtin, DurationMethod, IteratorMethod, MathMethod, RegExpMethod, StringMethod, TypedArrayMethod,
 };
 use policy::{Budget, Fault};
 use programs::{ProgramHost, Programs};
@@ -78,6 +78,8 @@ where
 pub enum Method {
     Aggregate,
     ToArray,
+    Joint(IteratorMethod),
+    JointStep(IteratorMethod),
     Join(ArrayMethod),
     TypedJoin(TypedArrayMethod),
     Sum,
@@ -95,6 +97,8 @@ pub enum Method {
 pub enum Resume {
     Aggregate(aggregate_builtin::Resume),
     ToArray(iterator_list::Resume),
+    Joint(iterator_joint::Resume),
+    JointStep(iterator_joint_step::Resume),
     Join(array_join::Resume),
     Sum(math_sum::Resume),
     RegExpMatch(regexp_match_call::Resume),
@@ -110,14 +114,40 @@ pub enum Resume {
     Replace(string_call::Resume),
 }
 
-pub const fn resolve(builtin: Builtin) -> Option<Method> {
+/// All iterator helpers share the same next and return methods. A joint
+/// iterator additionally stages the entire row in its native frame.
+pub fn resolve_for<H>(
+    builtin: Builtin,
+    heap: &Heap<H>,
+    receiver: Value,
+) -> Result<Option<Method>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Builtin::Iterator(method @ (IteratorMethod::HelperNext | IteratorMethod::HelperReturn)) =
+        builtin
+        && let Value::Object(object) = receiver
+        && matches!(heap.kind(object)?, ObjectKind::JointIterator(_))
+    {
+        return Ok(Some(Method::JointStep(method)));
+    }
+    Ok(resolve(builtin))
+}
+
+const fn resolve(builtin: Builtin) -> Option<Method> {
     if let Builtin::Duration(DurationMethod::Compare) = builtin {
         return Some(Method::CompareDurations);
     }
     if let Builtin::Error(intrinsic::ErrorMethod::AggregateError) = builtin {
         return Some(Method::Aggregate);
     }
-    if let Builtin::Iterator(intrinsic::IteratorMethod::ToArray) = builtin {
+    if let Builtin::Iterator(
+        method @ (IteratorMethod::Concat | IteratorMethod::Zip | IteratorMethod::ZipKeyed),
+    ) = builtin
+    {
+        return Some(Method::Joint(method));
+    }
+    if let Builtin::Iterator(IteratorMethod::ToArray) = builtin {
         return Some(Method::ToArray);
     }
     if let Builtin::Array(method) = builtin
@@ -198,6 +228,16 @@ where
             output,
             Resume::Aggregate,
             aggregate_builtin::begin(host, budget, heap, call)
+        ),
+        Method::Joint(method) => invoke!(
+            output,
+            Resume::Joint,
+            iterator_joint::begin(host, budget, heap, method, call)
+        ),
+        Method::JointStep(method) => invoke!(
+            output,
+            Resume::JointStep,
+            iterator_joint_step::begin(host, budget, heap, method, call)
         ),
         Method::ToArray => {
             let step = iterator_list::to_array(host, budget, heap, call)?;
@@ -321,6 +361,16 @@ where
             output,
             Resume::Aggregate,
             aggregate_builtin::resume(host, budget, heap, call, registers, next, result)
+        ),
+        Resume::Joint(next) => invoke!(
+            output,
+            Resume::Joint,
+            next.resume(host, budget, heap, call, registers, result)
+        ),
+        Resume::JointStep(next) => invoke!(
+            output,
+            Resume::JointStep,
+            next.resume(host, budget, heap, registers, result)
         ),
         Resume::ToArray(next) => invoke!(
             output,

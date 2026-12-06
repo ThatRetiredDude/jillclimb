@@ -16,6 +16,8 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/iterator_joint",
+        "//jillclimb/iterator_joint_step",
         "//jillclimb/iterator_list",
         "//jillclimb/math_sum",
         "//jillclimb/policy",

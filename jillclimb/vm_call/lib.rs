@@ -505,7 +505,7 @@ where
             return advance(host, stack, &step.map_resume(Resume::Forward));
         }
         if let ObjectKind::Builtin(builtin) = kind
-            && let Some(method) = builtin_work::resolve(builtin)
+            && let Some(method) = builtin_work::resolve_for(builtin, self.heap, target.receiver)?
         {
             return pin!(self.work(stack, Work::Begin(method), false)).await;
         }
