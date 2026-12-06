@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::future::pending;
 use std::io;
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use collection::{
@@ -53,6 +54,89 @@ enum Response {
     Pending,
 }
 
+#[derive(Default)]
+struct Controls {
+    cancel_write: Cell<bool>,
+    cancel_drop: Cell<bool>,
+    cancelled: Cell<bool>,
+    read_len: Cell<Option<usize>>,
+    write_len: Cell<Option<usize>>,
+}
+
+/// Retain one hidden slot and vary view lengths only after the host's
+/// initial read and write have passed admission.
+struct Buffer {
+    state: Rc<Controls>,
+    slots: Vec<CollectionSlot>,
+    admitted: bool,
+}
+
+impl AsRef<[CollectionSlot]> for Buffer {
+    fn as_ref(&self) -> &[CollectionSlot] {
+        let mut len = self.slots.len() - 1;
+        if self.admitted {
+            len = self.state.read_len.get().unwrap_or(len);
+        }
+        &self.slots[..len]
+    }
+}
+
+impl AsMut<[CollectionSlot]> for Buffer {
+    fn as_mut(&mut self) -> &mut [CollectionSlot] {
+        if self.state.cancel_write.replace(false) {
+            self.state.cancelled.set(true);
+        }
+        let mut len = self.slots.len() - 1;
+        if self.admitted {
+            len = self.state.write_len.get().unwrap_or(len);
+        }
+        self.admitted = true;
+        &mut self.slots[..len]
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.state.cancel_drop.replace(false) {
+            self.state.cancelled.set(true);
+        }
+    }
+}
+
+#[derive(Default)]
+struct TestHost(Rc<Controls>);
+
+impl TestHost {
+    fn map(&self, budget: &mut Budget, capacity: usize) -> (Collections<Self>, CollectionId) {
+        let mut tables = Collections::new();
+        ready(tables.reserve(self, budget, capacity)).unwrap();
+        let id = tables
+            .map_entry(self, budget, Value::Null, Value::Null, |_, _| {
+                Ok(ObjectId::new(0))
+            })
+            .unwrap();
+        (tables, id)
+    }
+}
+
+impl Host for TestHost {
+    type Error = io::Error;
+    fn cancelled(&self) -> bool {
+        self.0.cancelled.get()
+    }
+}
+
+impl CollectionHost for TestHost {
+    type CollectionBuffer = Buffer;
+    async fn collection_buffer(&self, n: usize) -> io::Result<Self::CollectionBuffer> {
+        Ok(Buffer {
+            state: Rc::clone(&self.0),
+            slots: vec![CollectionSlot::default(); n + 1],
+            admitted: false,
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 struct Fields {
     atoms: Vec<Atom>,
@@ -76,12 +160,15 @@ impl Reader for Fields {
     }
 }
 
-fn save(
-    host: &Store,
+fn save<H>(
+    host: &H,
     budget: &Budget,
-    tables: &Collections<Store>,
+    tables: &Collections<H>,
     cursor: CollectionIterator,
-) -> (Checkpoint, Fields) {
+) -> (Checkpoint, Fields)
+where
+    H: CollectionHost<Error = io::Error>,
+{
     let mut fields = Fields::default();
     let mut out = Encoder::new(host, &mut fields, budget, 1).unwrap();
     tables.write_snapshot(&mut out).unwrap();
@@ -568,54 +655,6 @@ fn atomic_set_copy() {
 /// observed before publishing an entry, replacement, deletion or clear.
 #[test]
 fn published_mutations_recheck_cancellation() {
-    use std::rc::Rc;
-
-    #[derive(Default)]
-    struct Cancel {
-        armed: Cell<bool>,
-        cancelled: Cell<bool>,
-    }
-
-    struct Buffer {
-        state: Rc<Cancel>,
-        slots: Vec<CollectionSlot>,
-    }
-
-    impl AsRef<[CollectionSlot]> for Buffer {
-        fn as_ref(&self) -> &[CollectionSlot] {
-            &self.slots
-        }
-    }
-
-    impl AsMut<[CollectionSlot]> for Buffer {
-        fn as_mut(&mut self) -> &mut [CollectionSlot] {
-            if self.state.armed.replace(false) {
-                self.state.cancelled.set(true);
-            }
-            &mut self.slots
-        }
-    }
-
-    #[derive(Default)]
-    struct TestHost(Rc<Cancel>);
-
-    impl Host for TestHost {
-        type Error = io::Error;
-        fn cancelled(&self) -> bool {
-            self.0.cancelled.get()
-        }
-    }
-
-    impl CollectionHost for TestHost {
-        type CollectionBuffer = Buffer;
-        async fn collection_buffer(&self, n: usize) -> io::Result<Self::CollectionBuffer> {
-            Ok(Buffer {
-                state: Rc::clone(&self.0),
-                slots: vec![CollectionSlot::default(); n],
-            })
-        }
-    }
-
     let mut failures = Vec::new();
     for policy in [Policy::default(), Policy::permissive()] {
         for action in [
@@ -642,7 +681,7 @@ fn published_mutations_recheck_cancellation() {
             let one = Value::Number(1.0);
             let two = Value::Number(2.0);
             ready(tables.set(&host, &mut budget, id, one, one)).unwrap();
-            host.0.armed.set(true);
+            host.0.cancel_write.set(true);
             let result = match action {
                 "create" => tables
                     .create(&host, &mut budget, Kind::Map, |_, _| {
@@ -699,5 +738,133 @@ fn atomic_first_map_entry() {
             Some(value)
         );
         assert_eq!(tables.owner(id).unwrap(), owner);
+    }
+}
+
+/// Later host views must match the admitted extent even when every
+/// live slot still fits. Refusing a changed view preserves data and charges.
+#[test]
+fn admitted_extent() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let (mut tables, id) = host.map(&mut budget, 3);
+        let key = Value::Null;
+        for len in [2, 4] {
+            host.0.read_len.set(Some(len));
+            assert!(matches!(tables.size(id), Err(Fault::Capacity)));
+            let mut fields = Fields::default();
+            let mut out = Encoder::new(&host, &mut fields, &budget, 1).unwrap();
+            assert!(matches!(
+                tables.write_snapshot(&mut out),
+                Err(SnapshotError::Fault(Fault::Capacity))
+            ));
+            assert!(matches!(
+                ready(tables.reserve(&host, &mut budget, 3)),
+                Err(Fault::Capacity)
+            ));
+            host.0.read_len.set(None);
+            host.0.write_len.set(Some(len));
+            assert!(matches!(
+                tables.set_reserved(&host, &mut budget, id, key, Value::Undefined),
+                Err(Fault::Capacity)
+            ));
+            host.0.write_len.set(None);
+            assert_eq!(tables.get(&host, &mut budget, id, key).unwrap(), Some(key));
+            assert_eq!(
+                budget.used(Resource::MemoryBytes),
+                3 * size_of::<CollectionSlot>()
+            );
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        for len in [5, 7] {
+            host.0.write_len.set(Some(len));
+            assert!(matches!(
+                ready(tables.reserve(&host, &mut budget, 3)),
+                Err(Fault::Capacity)
+            ));
+            host.0.write_len.set(None);
+            assert_eq!(tables.size(id).unwrap(), 1);
+            assert_eq!(
+                budget.used(Resource::MemoryBytes),
+                3 * size_of::<CollectionSlot>()
+            );
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        ready(tables.reserve(&host, &mut budget, 3)).unwrap();
+        assert_eq!(tables.size(id).unwrap(), 1);
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            6 * size_of::<CollectionSlot>()
+        );
+    }
+}
+
+/// A host view change during restore is a capacity fault. All reservations
+/// must be returned and the unchanged image must remain usable.
+#[test]
+fn restore_extent() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let (tables, id) = host.map(&mut budget, 3);
+        let (checkpoint, mut fields) = save(
+            &host,
+            &budget,
+            &tables,
+            CollectionIterator::new(id, Mode::Values),
+        );
+        for view in [&host.0.read_len, &host.0.write_len] {
+            for len in [2, 4] {
+                view.set(Some(len));
+                let mut source = fields.clone();
+                let (mut input, mut resumed) =
+                    Decoder::new(&host, &mut source, &checkpoint, &policy, 1).unwrap();
+                assert!(matches!(
+                    ready(Collections::read_snapshot(&host, &mut resumed, &mut input)),
+                    Err(SnapshotError::Fault(Fault::Capacity))
+                ));
+                assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+                assert_eq!(resumed.used(Resource::HostOperations), 0);
+                view.set(None);
+            }
+        }
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
+        let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        assert!(copy.valid_iterator(CollectionIterator::read_snapshot(&mut input).unwrap()));
+        input.finish().unwrap();
+        assert_eq!(copy.size(id).unwrap(), 1);
+        assert_eq!(
+            resumed.used(Resource::MemoryBytes),
+            budget.used(Resource::MemoryBytes)
+        );
+    }
+}
+
+/// Cancellation during retirement leaves only the replacement charged.
+/// No further guest mutation may publish after the old buffer drops.
+#[test]
+fn cancelled_retirement() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let (mut tables, id) = host.map(&mut budget, 2);
+        host.0.cancel_drop.set(true);
+        assert!(matches!(
+            ready(tables.reserve(&host, &mut budget, 1)),
+            Err(Fault::Cancelled)
+        ));
+        assert!(host.0.cancelled.replace(false));
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            4 * size_of::<CollectionSlot>()
+        );
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        assert!(matches!(
+            tables.set_reserved(&host, &mut budget, id, Value::Undefined, Value::Null),
+            Err(Fault::Cancelled)
+        ));
+        assert_eq!(tables.size(id).unwrap(), 1);
     }
 }

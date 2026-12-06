@@ -5,7 +5,8 @@
 
 use core::num::NonZeroU32;
 
-use policy::{Budget, Fault, Host, Limit, Resource};
+use heap_storage::Storage;
+use policy::{Budget, Fault, Host, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, SymbolId, Value};
 
@@ -23,14 +24,14 @@ pub trait CollectionHost: Host {
 // TODO(anp) compact deleted and cleared entries when the realm can reclaim
 // object slots and update cursors. Weak keys must not mark their referents.
 pub struct Collections<H: CollectionHost> {
-    buffer: Option<H::CollectionBuffer>,
+    buffer: Storage<H::CollectionBuffer>,
     used: usize,
 }
 
 impl<H: CollectionHost> Collections<H> {
     pub const fn new() -> Self {
         Self {
-            buffer: None,
+            buffer: Storage::empty(),
             used: 0,
         }
     }
@@ -58,50 +59,36 @@ impl<H: CollectionHost> Collections<H> {
     ) -> Result<(), Fault<H::Error>> {
         budget.check(host)?;
         let needed = self.used.checked_add(additional).ok_or(Fault::Overflow)?;
-        let old = self.buffer.as_ref().map_or(0, |b| b.as_ref().len());
-        if old < self.used {
-            return Err(Fault::Capacity);
-        }
+        let old = self.buffer.capacity();
         if needed <= old {
             reserve_object(budget).await?;
             return budget.check(host);
         }
         let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
-        if needed > bound {
-            return Err(Fault::Overflow);
-        }
-        let size = size_of::<CollectionSlot>();
-        let old_bytes = old.checked_mul(size).ok_or(Fault::Overflow)?;
-        let mut count = needed.max(old.saturating_mul(2).min(bound));
-        if let Limit::Finite(limit) = budget.policy().limit(Resource::MemoryBytes) {
-            let remaining = limit
-                .checked_sub(budget.used(Resource::MemoryBytes))
-                .ok_or(Fault::InvalidState)?;
-            if count.checked_mul(size).ok_or(Fault::Overflow)? > remaining {
-                count = needed;
-            }
-        }
-        let (mut buffer, mut guard) = budget
+        let count = budget.growth::<CollectionSlot, _>(old, needed, bound)?;
+        let old_bytes = old
+            .checked_mul(size_of::<CollectionSlot>())
+            .ok_or(Fault::Overflow)?;
+        let (buffer, mut guard) = budget
             .storage(host, count, || host.collection_buffer(count))
             .await?;
-        if let Some(source) = &self.buffer {
-            let items = source.as_ref().get(..self.used).ok_or(Fault::Capacity)?;
-            let out = buffer
-                .as_mut()
-                .get_mut(..self.used)
-                .ok_or(Fault::Capacity)?;
-            for (item, dest) in items.iter().zip(out) {
-                guard.charge(host, Resource::Fuel, 1)?;
-                *dest = *item;
-            }
-        }
+        let mut slots = Storage::accepted(buffer, count);
+        let source = self
+            .buffer
+            .read()?
+            .get(..self.used)
+            .ok_or(Fault::Capacity)?;
+        heap_storage::copy(host, &mut guard, source, slots.write()?)?;
         guard.check(host)?;
         reserve_object(&mut guard).await?;
         guard.check(host)?;
-        guard.release(Resource::MemoryBytes, old_bytes)?;
-        self.buffer = Some(buffer);
+        // Retiring the old host buffer can itself trigger cancellation.
+        // Both buffers stay charged through its drop.
+        self.buffer = slots;
+        let retired = guard.release(Resource::MemoryBytes, old_bytes);
         guard.keep();
-        Ok(())
+        retired?;
+        budget.check(host)
     }
 
     /// Publish an empty table after reserving one slot. Create its owner
@@ -116,7 +103,7 @@ impl<H: CollectionHost> Collections<H> {
         budget.charge(host, Resource::Fuel, 1)?;
         let next = self.used.checked_add(1).ok_or(Fault::Overflow)?;
         let id = CollectionId(u32::try_from(self.used).map_err(|_| Fault::Overflow)?);
-        let slots = self.buffer.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.buffer.write()?;
         let slot = slots.get_mut(self.used).ok_or(Fault::Capacity)?;
         budget.check(host)?;
         let object = owner(id, budget)?;
@@ -341,7 +328,7 @@ impl<H: CollectionHost> Collections<H> {
     where
         W: Writer,
     {
-        let capacity = self.buffer.as_ref().map_or(0, |b| b.as_ref().len());
+        let capacity = self.buffer.read()?.len();
         out.size(self.used)?;
         out.size(capacity)?;
         for position in 0..self.used {
@@ -412,7 +399,7 @@ impl<H: CollectionHost> Collections<H> {
             .storage(host, capacity, || host.collection_buffer(capacity))
             .await?;
         let mut result = Self {
-            buffer: Some(slots),
+            buffer: Storage::accepted(slots, capacity),
             used: 0,
         };
         for _ in 0..used {
@@ -446,7 +433,11 @@ impl<H: CollectionHost> Collections<H> {
             }
             4 | 5 => {
                 let id = CollectionId(owner);
-                let table = self.table(id).map_err(|_| SnapshotError::Invalid)?;
+                let table = match self.table(id) {
+                    Ok(table) => table,
+                    Err(Fault::InvalidState) => return Err(SnapshotError::Invalid),
+                    Err(fault) => return Err(fault.into()),
+                };
                 if tag == 4 {
                     if table.kind.is_weak() || table.first.is_some() {
                         return Err(SnapshotError::Invalid);
@@ -477,7 +468,7 @@ impl<H: CollectionHost> Collections<H> {
             }
             _ => return Err(SnapshotError::Invalid),
         };
-        let slots = self.buffer.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.buffer.write()?;
         slots.get_mut(self.used).ok_or(Fault::Capacity)?.0 = record;
         self.used = self.used.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(())
@@ -544,15 +535,13 @@ impl<H: CollectionHost> Collections<H> {
         if index >= self.used {
             return Err(Fault::InvalidState);
         }
-        let slots = self.buffer.as_ref().ok_or(Fault::Capacity)?.as_ref();
+        let slots = self.buffer.read()?;
         Ok(slots.get(index).ok_or(Fault::Capacity)?.0)
     }
 
     fn slots_mut(&mut self) -> Result<&mut [CollectionSlot], Fault<H::Error>> {
         self.buffer
-            .as_mut()
-            .ok_or(Fault::Capacity)?
-            .as_mut()
+            .write()?
             .get_mut(..self.used)
             .ok_or(Fault::Capacity)
     }
@@ -661,7 +650,7 @@ impl<H: CollectionHost> Collections<H> {
         if value.is_some() {
             table.size = table.size.checked_add(1).ok_or(Fault::Overflow)?;
         }
-        let slots = self.buffer.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = self.buffer.write()?;
         let (used, spare) = slots
             .split_at_mut_checked(self.used)
             .ok_or(Fault::Capacity)?;

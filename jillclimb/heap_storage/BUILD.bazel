@@ -4,6 +4,7 @@ interpreter_library(
     name = "heap_storage",
     src = "lib.rs",
     visibility = [
+        "//jillclimb/collection:__pkg__",
         "//jillclimb/environment:__pkg__",
         "//jillclimb/heap:__pkg__",
         "//jillclimb/regexp/regexp_exec:__pkg__",
