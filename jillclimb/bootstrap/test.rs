@@ -253,3 +253,19 @@ fn template_quotas() {
         assert_eq!(short.used(Resource::HostOperations), 0);
     }
 }
+
+/// Collection iterators and Set keys initially alias the original method objects.
+#[test]
+fn collection_aliases() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let mut lookup = |root, key| object(own(&heap, &mut budget, root, key));
+    let iterator = Key::Symbol(WellKnownSymbol::Iterator);
+    assert_eq!(
+        lookup(Intrinsic::MapPrototype, iterator),
+        lookup(Intrinsic::MapPrototype, Key::String("entries"))
+    );
+    let values = lookup(Intrinsic::SetPrototype, Key::String("values"));
+    assert_eq!(lookup(Intrinsic::SetPrototype, iterator), values);
+    assert_eq!(lookup(Intrinsic::SetPrototype, Key::String("keys")), values);
+}

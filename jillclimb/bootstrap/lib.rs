@@ -7,8 +7,8 @@ use core::f64::consts;
 use call::ErrorKind;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{
-    ArrayMethod, Builtin, DateMethod, FunctionMethod, Intrinsic, Key, NumberMethod, Role,
-    StringMethod, TypedArrayMethod, WellKnownSymbol,
+    ArrayMethod, Builtin, CollectionMethod, DateMethod, FunctionMethod, Intrinsic, Key,
+    NumberMethod, Role, StringMethod, TypedArrayMethod, WellKnownSymbol,
 };
 use policy::{Budget, Fault, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
@@ -31,6 +31,12 @@ const TAGS: &[(Intrinsic, &str)] = &[
     (Intrinsic::SharedArrayBufferPrototype, "SharedArrayBuffer"),
     (Intrinsic::DataViewPrototype, "DataView"),
     (Intrinsic::BigIntPrototype, "BigInt"),
+    (Intrinsic::MapPrototype, "Map"),
+    (Intrinsic::SetPrototype, "Set"),
+    (Intrinsic::WeakMapPrototype, "WeakMap"),
+    (Intrinsic::WeakSetPrototype, "WeakSet"),
+    (Intrinsic::MapIteratorPrototype, "Map Iterator"),
+    (Intrinsic::SetIteratorPrototype, "Set Iterator"),
     (Intrinsic::SymbolPrototype, "Symbol"),
     (Intrinsic::PromisePrototype, "Promise"),
     (Intrinsic::SegmenterPrototype, "Intl.Segmenter"),
@@ -103,6 +109,21 @@ const ELEMENT_WIDTHS: &[(Intrinsic, Intrinsic, u8)] = &[
 ];
 
 const ALIASES: &[(Builtin, Intrinsic, Key)] = &[
+    (
+        Builtin::Collection(CollectionMethod::SetValues),
+        Intrinsic::SetPrototype,
+        Key::String("keys"),
+    ),
+    (
+        Builtin::Collection(CollectionMethod::SetValues),
+        Intrinsic::SetPrototype,
+        Key::Symbol(WellKnownSymbol::Iterator),
+    ),
+    (
+        Builtin::Collection(CollectionMethod::MapEntries),
+        Intrinsic::MapPrototype,
+        Key::Symbol(WellKnownSymbol::Iterator),
+    ),
     (
         Builtin::Array(ArrayMethod::ToString),
         Intrinsic::TypedArrayPrototype,
