@@ -399,3 +399,62 @@ fn proxy_array_length_and_spacing() {
         Value::Boolean(true)
     );
 }
+
+/// Integer-indexed and named keys are captured together. After a
+/// resize the replacer still sees each key but reads the new bounds.
+#[test]
+fn typed_array_key_order_and_resize() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const buffer = new ArrayBuffer(3, {maxByteLength: 4});
+            const a = new Uint8Array(buffer);
+            a[0] = 1; a[1] = 2; a[2] = 3;
+            a["01"] = 4;
+            a[Symbol()] = 5;
+            let order = "";
+            const text = JSON.stringify(a, function(k,v) {
+                if (k === "") return v;
+                if (this !== a) throw 1;
+                order += k + "/";
+                if (k === "0") buffer.resize(1);
+                if (k === "1" || k === "2") {
+                    if (v !== undefined) throw 2;
+                    return null;
+                }
+                return v;
+            });
+            text === '{"0":1,"1":null,"2":null,"01":4}' && order === '0/1/2/01/' &&
+                JSON.stringify(a, ['01', 0, 'length']) === '{"01":4,"0":1,"length":1}';
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// Deleting an injected typed element fails silently. Defining the
+/// next one coerces its value and updates aliases of the same buffer.
+#[test]
+fn revive_typed_elements() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const a = new Uint8Array(2);
+            const alias = new Uint8Array(a.buffer);
+            a[0] = 10; a[1] = 11;
+            let count = 0;
+            const obj = JSON.parse('{"a":0,"b":[10,11]}', function(k,v,c) {
+                if (k === "a") this.b = a;
+                if (this === a) {
+                    if (c.source !== undefined) throw 1;
+                    if (k === "0") return undefined;
+                    return {valueOf() { count++; return 259; }};
+                }
+                return v;
+            });
+            obj.b === a && alias[0] === 10 && alias[1] === 3 && count === 1;
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
