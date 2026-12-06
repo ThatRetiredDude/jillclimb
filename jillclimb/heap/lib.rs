@@ -1455,25 +1455,7 @@ impl<H: HeapHost> Heap<H> {
         id: ObjectId,
         key: PropertyKey,
     ) -> Result<Option<Descriptor>, Fault<H::Error>> {
-        self.read_property(host, budget, id, key)?.ordinary()
-    }
-
-    pub fn read_property(
-        &self,
-        host: &H,
-        budget: &mut Budget,
-        id: ObjectId,
-        key: PropertyKey,
-    ) -> Result<PropertyRead, Fault<H::Error>> {
-        let mut next = Some(id);
-        while let Some(id) = next {
-            let property = self.read_own(host, budget, id, key)?;
-            if property.is_present() {
-                return Ok(property);
-            }
-            next = self.prototype(id)?;
-        }
-        Ok(PropertyRead::Absent)
+        select(host, budget, self, id, key)?.ordinary()
     }
 
     /// Read a string property without interning a missing name. Stored
@@ -1486,33 +1468,7 @@ impl<H: HeapHost> Heap<H> {
         id: ObjectId,
         units: &[u16],
     ) -> Result<Option<Descriptor>, Fault<H::Error>> {
-        self.read_named(host, budget, id, units)?.ordinary()
-    }
-
-    pub fn read_named(
-        &self,
-        host: &H,
-        budget: &mut Budget,
-        id: ObjectId,
-        units: &[u16],
-    ) -> Result<PropertyRead, Fault<H::Error>> {
-        let mut found = PropertyRead::Absent;
-        if let Some(key) = self.find(host, budget, units)? {
-            found = self.read_property(host, budget, id, PropertyKey::String(key))?;
-        } else {
-            let mut next = Some(id);
-            while let Some(id) = next {
-                budget.charge(host, Resource::Fuel, 1)?;
-                let object = self.object(id)?;
-                if let Some(desc) = self.virtual_property(object.kind, units)? {
-                    found = PropertyRead::Present(desc);
-                    break;
-                }
-                next = object.prototype;
-            }
-        }
-        budget.check(host)?;
-        Ok(found)
+        select_named(host, budget, self, id, units)?.ordinary()
     }
 
     /// Read an own string property without interning a missing name.
@@ -4464,6 +4420,91 @@ struct Located {
     descriptor: Descriptor,
 }
 
+/// The first property or intercepting object on a prototype chain.
+/// A proxy requires its internal method even after revocation. An
+/// indexed property requires a fresh witness for the current buffer.
+#[derive(Clone, Copy, Debug)]
+pub enum Selection {
+    Absent,
+    Own(Descriptor),
+    Proxy(ObjectId),
+    Indexed(ObjectId, typed_index::Index),
+}
+
+impl Selection {
+    const fn ordinary<E>(self) -> Result<Option<Descriptor>, Fault<E>> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Own(property) => Ok(Some(property)),
+            Self::Proxy(_) | Self::Indexed(..) => Err(Fault::Unsupported),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Name<'a> {
+    Existing(PropertyKey),
+    Unstored(&'a [u16]),
+}
+
+impl Name<'_> {
+    fn select<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        mut id: ObjectId,
+    ) -> Result<Selection, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.check(host)?;
+        let units = match self {
+            Self::Existing(PropertyKey::String(key)) => Some(heap.string(key)?),
+            Self::Existing(PropertyKey::Symbol(key)) => {
+                heap.symbol(key)?;
+                None
+            }
+            Self::Unstored(text) => Some(text),
+        };
+        // Ordinary prototypes are acyclic up to the first proxy. A
+        // longer walk must have revisited a slot, even with unlimited fuel.
+        let mut remaining = heap.cursor.slots;
+        loop {
+            remaining = remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
+            let object = heap.object(id)?;
+            if matches!(object.kind, ObjectKind::Proxy { .. }) {
+                budget.charge(host, Resource::Fuel, 1)?;
+                return Ok(Selection::Proxy(id));
+            }
+            if matches!(object.kind, ObjectKind::TypedArray { .. })
+                && let Some(units) = units
+            {
+                budget.charge(host, Resource::Fuel, 1)?;
+                if let Some(index) = typed_index::classify(units)? {
+                    budget.check(host)?;
+                    return Ok(Selection::Indexed(id, index));
+                }
+            }
+            let own = match self {
+                Self::Existing(key) => heap.read_own(host, budget, id, key)?.ordinary()?,
+                Self::Unstored(text) => {
+                    budget.charge(host, Resource::Fuel, 1)?;
+                    heap.virtual_property(object.kind, text)?
+                }
+            };
+            budget.check(host)?;
+            if let Some(descriptor) = own {
+                return Ok(Selection::Own(descriptor));
+            }
+            let Some(parent) = object.prototype else {
+                return Ok(Selection::Absent);
+            };
+            id = parent;
+        }
+    }
+}
+
 struct Replacement<H: HeapHost> {
     slots: Storage<H::HeapSlots>,
     units: Storage<H::StringUnits>,
@@ -4710,6 +4751,41 @@ fn length_descriptor(length: u32, writable: bool) -> Descriptor {
             writable,
         },
     }
+}
+
+/// Find where a property operation must run, preserving the receiver
+/// separately from any proxy or integer-indexed prototype.
+pub fn select<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    key: PropertyKey,
+) -> Result<Selection, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Name::Existing(key).select(host, budget, heap, target)
+}
+
+/// Resolve a spelling once. A name without a stored key can still
+/// reach a virtual property, an integer-indexed object or a proxy.
+pub fn select_named<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    units: &[u16],
+) -> Result<Selection, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let name = if let Some(id) = heap.find(host, budget, units)? {
+        Name::Existing(PropertyKey::String(id))
+    } else {
+        Name::Unstored(units)
+    };
+    name.select(host, budget, heap, target)
 }
 
 /// Capture `[[OwnPropertyKeys]]` before a guest effect. Exclusions, when

@@ -1,13 +1,17 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use access::{Get, Set, get, lookup, prepare_set};
-use heap::{Heap, ObjectKind};
+use access::{Get, Selection, Set, get, lookup, prepare_set, select, select_named};
+use binary::ElementType;
+use buffers::Buffers;
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, ObjectMethod};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
-use value::{ObjectId, PropertyKey, Value};
+use typed_array::{Buffer, TypedArray};
+use typed_index::Index;
+use value::{ObjectId, PropertyKey, SymbolId, Value};
 
 fn objects() -> (Heap<Local>, Budget, ObjectId, ObjectId, PropertyKey) {
     let mut heap = Heap::new();
@@ -345,4 +349,135 @@ fn temporary_primitives() {
         .unwrap()
         .is_none()
     );
+}
+
+/// An earlier own property shadows a proxy even when its value is
+/// undefined. Otherwise traversal stops there, including after revocation.
+#[test]
+fn intercepted_chain() {
+    let (mut heap, mut budget, target, handler, symbol) = objects();
+    let kind = ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(ProxySlots { target, handler }),
+    };
+    let proxy = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+    let revoker = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::ProxyRevoker(Some(proxy)),
+            None,
+        )
+        .unwrap();
+    let child = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(proxy))
+        .unwrap();
+    assert!(
+        matches!(select(&Local, &mut budget, &heap, child, symbol), Ok(Selection::Proxy(id)) if id == proxy)
+    );
+    let descriptor = Descriptor::data(Value::Undefined);
+    assert!(
+        heap.define(&Local, &mut budget, child, symbol, descriptor.into())
+            .unwrap()
+    );
+    let name = &b"unseen".map(u16::from);
+    let slots = heap.slot_count().unwrap();
+    for _ in 0..2 {
+        let Selection::Own(found) = select(&Local, &mut budget, &heap, child, symbol).unwrap()
+        else {
+            panic!("proxy shadowed an own property")
+        };
+        assert_eq!(Get::from_descriptor(found), Get::Value(Value::Undefined));
+        assert!(
+            matches!(select_named(&Local, &mut budget, &heap, child, name), Ok(Selection::Proxy(id)) if id == proxy)
+        );
+        assert!(matches!(
+            access::named(&Local, &mut budget, &heap, child, name),
+            Err(Fault::Unsupported)
+        ));
+        heap.revoke_proxy(&Local, &mut budget, revoker).unwrap();
+    }
+    assert_eq!(heap.slot_count().unwrap(), slots);
+    assert!(heap.find(&Local, &mut budget, name).unwrap().is_none());
+    let invalid = PropertyKey::Symbol(SymbolId::new(proxy.index()));
+    assert!(matches!(
+        select(&Local, &mut budget, &heap, proxy, invalid),
+        Err(Fault::InvalidState)
+    ));
+    let start = budget.used(Resource::Fuel);
+    select_named(&Local, &mut budget, &heap, child, name).unwrap();
+    let cost = budget.used(Resource::Fuel) - start;
+    assert!(cost >= 2);
+    for fuel in 0..=cost {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let result = select_named(&Local, &mut Budget::new(&policy), &heap, child, name);
+        if fuel == cost {
+            assert!(matches!(result, Ok(Selection::Proxy(id)) if id == proxy));
+        } else {
+            assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+        }
+    }
+}
+
+/// Any canonical numeric name stops at the first typed array. Invalid
+/// indices cannot expose a property or proxy from later prototypes.
+#[test]
+fn indexed_prototype() {
+    let (mut heap, mut budget, target, handler, symbol) = objects();
+    let proxy = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: Some(ProxySlots { target, handler }),
+            },
+            None,
+        )
+        .unwrap();
+    let shape = Buffer::new(1, None).unwrap();
+    let mut buffers = Buffers::new();
+    let id = ready(buffers.prepare(&Local, &mut budget, shape))
+        .unwrap()
+        .commit()
+        .unwrap();
+    let buffer = heap
+        .create_object(&Local, &mut budget, ObjectKind::ArrayBuffer(id), None)
+        .unwrap();
+    let view = TypedArray::new(ElementType::Uint8, shape, 0, None).unwrap();
+    let kind = ObjectKind::TypedArray { buffer, view };
+    let array = heap
+        .create_object(&Local, &mut budget, kind, Some(proxy))
+        .unwrap();
+    let child = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(array))
+        .unwrap();
+    for (name, index) in [
+        ("0", Index::At(0)),
+        ("13", Index::At(13)),
+        ("-0", Index::Invalid),
+        ("NaN", Index::Invalid),
+    ] {
+        let units: Vec<_> = name.encode_utf16().collect();
+        assert!(
+            matches!(select_named(&Local, &mut budget, &heap, child, &units), Ok(Selection::Indexed(object, found)) if object == array && found == index)
+        );
+        assert!(matches!(
+            access::named(&Local, &mut budget, &heap, child, &units),
+            Err(Fault::Unsupported)
+        ));
+    }
+    assert!(
+        matches!(select_named(&Local, &mut budget, &heap, child, &b"01".map(u16::from)), Ok(Selection::Proxy(id)) if id == proxy)
+    );
+    assert!(
+        matches!(select(&Local, &mut budget, &heap, child, symbol), Ok(Selection::Proxy(id)) if id == proxy)
+    );
+    let mut limits = Policy::permissive();
+    limits.set(Resource::Fuel, Limit::Finite(0));
+    assert!(matches!(
+        select(&Local, &mut Budget::new(&limits), &heap, array, symbol),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
 }

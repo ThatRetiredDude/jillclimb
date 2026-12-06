@@ -19,11 +19,15 @@ host_test(
     src = "test.rs",
     deps = [
         ":access",
+        "//jillclimb/binary",
+        "//jillclimb/buffers",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/typed_array",
+        "//jillclimb/typed_index",
         "//jillclimb/value",
     ],
 )

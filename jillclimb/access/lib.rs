@@ -8,6 +8,8 @@ use policy::{Budget, Fault};
 use property::{Descriptor, Kind, Partial};
 use value::{ObjectId, PropertyKey, Value};
 
+pub use heap::{Selection, select, select_named};
+
 /// Run a getter with the original receiver, even if lookup found it on a prototype.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Get {
@@ -16,7 +18,7 @@ pub enum Get {
 }
 
 impl Get {
-    const fn from_descriptor(property: Descriptor) -> Self {
+    pub const fn from_descriptor(property: Descriptor) -> Self {
         match property.kind {
             Kind::Data { value, .. } => Self::Value(value),
             Kind::Accessor { get: None, .. } => Self::Value(Value::Undefined),
