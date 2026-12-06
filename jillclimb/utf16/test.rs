@@ -1,7 +1,9 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use utf16::CodePoint;
+use std::fmt::Write;
+
+use utf16::{CodePoint, Writer};
 
 /// Every code point, including surrogates and noncharacters, survives both directions.
 #[test]
@@ -48,4 +50,20 @@ fn boundaries() {
     assert_eq!(CodePoint::at(&units, usize::MAX), None);
     assert_eq!(CodePoint::before(&units, 0), None);
     assert_eq!(CodePoint::before(&units, usize::MAX), None);
+}
+
+/// Short buffers cannot expose a lone high surrogate or a prefix of the
+/// failed write. Exact fits count UTF-16 units instead of UTF-8 bytes.
+#[test]
+fn bounded_text() {
+    let mut output = [0; 4];
+    let mut writer = Writer::new(&mut output);
+    writer.write_str("é").unwrap();
+    assert!(writer.write_str("ab🦆").is_err());
+    assert_eq!(writer.remaining(), 3);
+    writer.write_str("🦆").unwrap();
+    assert!(writer.write_char('🦆').is_err());
+    writer.write_str("").unwrap();
+    assert_eq!(writer.remaining(), 1);
+    assert_eq!(output, [0x00e9, 0xd83e, 0xdd86, 0]);
 }

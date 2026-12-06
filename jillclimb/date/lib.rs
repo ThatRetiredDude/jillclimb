@@ -86,12 +86,26 @@ impl Time {
     }
 
     pub fn components(self) -> Components {
+        self.components_at(0)
+    }
+
+    /// Convert a clipped instant to local fields without clipping again.
+    /// Local time can lie outside the UTC bounds at either end of the range.
+    pub fn components_at(self, offset_minutes: i16) -> Components {
+        // Even the full i16 range in minutes plus one day fits in i32.
+        let local = i32::from(offset_minutes)
+            .saturating_mul(60_000)
+            .saturating_add(self.millis.cast_signed());
+        let days = self
+            .days
+            .saturating_add(local.div_euclid(DAY.cast_signed()));
+        let millis = local.rem_euclid(DAY.cast_signed()).unsigned_abs();
         // Gregorian eras start in years 1, 401, ... . The last century
         // and the last year of a leap cycle may have one extra day.
-        // |days| <= 100,000,000, |era| <= 690 and 0 <= elapsed < 146,097.
-        let days = self.days.saturating_add(EPOCH_DAYS);
-        let era = days.div_euclid(146_097);
-        let mut elapsed = days.rem_euclid(146_097);
+        // |days| <= 100,000,023, |era| <= 690 and 0 <= elapsed < 146,097.
+        let ordinal = days.saturating_add(EPOCH_DAYS);
+        let era = ordinal.div_euclid(146_097);
+        let mut elapsed = ordinal.rem_euclid(146_097);
         let mut year = era.saturating_mul(400).saturating_add(1);
         for (span, length, max) in [(100, 36_524, 3), (4, 1461, 24), (1, 365, 3)] {
             let cycles = elapsed.div_euclid(length).min(max);
@@ -110,11 +124,11 @@ impl Time {
             year,
             month,
             day: elapsed.unsigned_abs().saturating_add(1),
-            weekday: self.days.saturating_add(4).rem_euclid(7).unsigned_abs(),
-            hour: self.millis.div_euclid(3_600_000),
-            minute: self.millis.div_euclid(60_000).rem_euclid(60),
-            second: self.millis.div_euclid(1000).rem_euclid(60),
-            millisecond: self.millis.rem_euclid(1000),
+            weekday: days.saturating_add(4).rem_euclid(7).unsigned_abs(),
+            hour: millis.div_euclid(3_600_000),
+            minute: millis.div_euclid(60_000).rem_euclid(60),
+            second: millis.div_euclid(1000).rem_euclid(60),
+            millisecond: millis.rem_euclid(1000),
         }
     }
 }

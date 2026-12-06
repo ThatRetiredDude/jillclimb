@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use core::fmt::{self, Write};
 use core::slice;
 
 /// A Unicode code point, including surrogate code points.
@@ -72,6 +73,35 @@ impl CodePoint {
             Repr::Scalar(scalar) => Some(scalar),
             Repr::Surrogate(_) => None,
         }
+    }
+}
+
+/// Write well-formed text to fixed scratch space. An individual `write_str`
+/// succeeds in full or leaves the cursor and buffer unchanged. Callers must
+/// meter unbounded input and publish formatted output only after success.
+pub struct Writer<'a>(slice::IterMut<'a, u16>);
+
+impl<'a> Writer<'a> {
+    pub fn new(output: &'a mut [u16]) -> Self {
+        Self(output.iter_mut())
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Write for Writer<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        // UTF-16 never takes more units than UTF-8 bytes. When the byte
+        // length does not prove capacity, check just one unit past the end.
+        if text.len() > self.remaining() && text.encode_utf16().nth(self.remaining()).is_some() {
+            return Err(fmt::Error);
+        }
+        for unit in text.encode_utf16() {
+            *self.0.next().ok_or(fmt::Error)? = unit;
+        }
+        Ok(())
     }
 }
 

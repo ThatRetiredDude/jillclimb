@@ -139,3 +139,28 @@ fn large_month() {
         Some(at(0, 8, 1))
     );
 }
+
+/// Fixed offsets shift local fields after clipping. A valid UTC instant
+/// may represent a civil time outside the UTC range.
+#[test]
+fn offset_at_boundaries() {
+    let min = Time::from_millis(-LIMIT).unwrap().components_at(-1);
+    assert_eq!(
+        (min.year, min.month, min.day, min.hour, min.minute),
+        (-271_821, 3, 19, 23, 59)
+    );
+    let max = Time::from_millis(LIMIT).unwrap().components_at(1439);
+    assert_eq!(
+        (max.year, max.month, max.day, max.hour, max.minute),
+        (275_760, 8, 13, 23, 59)
+    );
+    for minutes in [i16::MIN, -1439, 0, 1439, i16::MAX] {
+        let instant = Time::from_millis(-1).unwrap();
+        assert_eq!(
+            instant.components_at(minutes),
+            Time::from_millis(-1 + i64::from(minutes) * 60_000)
+                .unwrap()
+                .components()
+        );
+    }
+}

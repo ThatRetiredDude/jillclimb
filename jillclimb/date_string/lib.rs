@@ -5,9 +5,9 @@
 
 use core::error::Error;
 use core::fmt::{self, Display, Write};
-use core::slice::IterMut;
 
 use date::{Components, Time};
+use utf16::Writer;
 
 /// The longest local form has a negative six-digit year and no time zone name.
 pub const MAX_UNITS: usize = "Tue Apr 20 -271821 00:00:00 GMT+0000".len();
@@ -34,7 +34,7 @@ impl Format {
         time: Option<Time>,
         scratch: &mut [u16; MAX_UNITS],
     ) -> Result<&[u16], FormatError> {
-        let mut out = Output(scratch.iter_mut());
+        let mut out = Writer::new(scratch);
         match time {
             Some(time) => self.render(time, &mut out),
             None if self == Self::Iso => return Err(FormatError::InvalidTime),
@@ -42,14 +42,14 @@ impl Format {
         }
         .map_err(|_| FormatError::InvalidRepresentation)?;
         let written = MAX_UNITS
-            .checked_sub(out.0.len())
+            .checked_sub(out.remaining())
             .ok_or(FormatError::InvalidRepresentation)?;
         scratch
             .get(..written)
             .ok_or(FormatError::InvalidRepresentation)
     }
 
-    fn render(self, time: Time, out: &mut Output<'_>) -> fmt::Result {
+    fn render(self, time: Time, out: &mut Writer<'_>) -> fmt::Result {
         let Components {
             year,
             month,
@@ -114,17 +114,6 @@ impl Display for FormatError {
 }
 
 impl Error for FormatError {}
-
-struct Output<'a>(IterMut<'a, u16>);
-
-impl Write for Output<'_> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        for unit in text.encode_utf16() {
-            *self.0.next().ok_or(fmt::Error)? = unit;
-        }
-        Ok(())
-    }
-}
 
 struct Input<'a>(&'a [u16]);
 
