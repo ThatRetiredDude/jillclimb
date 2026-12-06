@@ -5,7 +5,9 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//visibility:public"],
     deps = [
+        "//jillclimb/builtin",
         "//jillclimb/bytecode",
+        "//jillclimb/call",
         "//jillclimb/cursor",
         "//jillclimb/environment",
         "//jillclimb/frames",

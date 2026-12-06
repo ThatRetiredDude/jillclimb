@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
     CodeHost, Cursor, EnvironmentHost, EnvironmentSlot, Frame, FrameHost, HeapHost, HeapSlot, Host,
-    LowerFrame, LowerHost, Node, ParseFrame, ParseHost, Runtime, Value,
+    JsonHost, JsonRecord, LowerFrame, LowerHost, Node, ParseFrame, ParseHost, Runtime, Value,
 };
 
 /// A host for bounded, deterministic tests. Its storage requests complete
@@ -73,6 +73,14 @@ impl EnvironmentHost for Local {
         &self,
         slots: usize,
     ) -> Result<Self::EnvironmentBuffer, Self::Error> {
+        storage(slots)
+    }
+}
+
+impl JsonHost for Local {
+    type JsonBuffer = Vec<JsonRecord>;
+
+    async fn json_buffer(&self, slots: usize) -> Result<Self::JsonBuffer, Self::Error> {
         storage(slots)
     }
 }

@@ -8,7 +8,9 @@ use core::fmt;
 use parser::ParseError;
 use policy::Budget;
 
+pub use builtin::{JsonHost, JsonRecord};
 pub use bytecode::{CodeHost, CompileOptions, Goal, Program};
+pub use call::ErrorKind;
 pub use cursor::Cursor;
 pub use environment::{EnvironmentHost, EnvironmentSlot};
 pub use frames::{Frame, FrameHost};
