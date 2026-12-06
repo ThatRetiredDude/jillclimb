@@ -3,8 +3,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::slice;
-
 use bootstrap::guest_error;
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
@@ -15,34 +13,10 @@ use property::{Descriptor, Kind};
 use to_object::to_object;
 use value::{ObjectId, PropertyKey, Value};
 
+pub use call::Arguments;
+
 /// Steps carry no borrows into guest storage.
-#[derive(Clone, Copy, Debug)]
-pub enum Step {
-    Complete(BuiltinStep),
-    Call {
-        callee: ObjectId,
-        receiver: Value,
-        args: Arguments,
-        resume: Resume,
-    },
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Arguments {
-    None,
-    One(Value),
-    Two([Value; 2]),
-}
-
-impl AsRef<[Value]> for Arguments {
-    fn as_ref(&self) -> &[Value] {
-        match self {
-            Self::None => &[],
-            Self::One(value) => slice::from_ref(value),
-            Self::Two(values) => values,
-        }
-    }
-}
+pub type Step = call::CallStep<Resume>;
 
 /// Only guest completions can be passed to a suspended builtin.
 #[derive(Clone, Copy, Debug)]
@@ -72,7 +46,7 @@ enum Next {
     },
     InvokeThen {
         receiver: Value,
-        args: Arguments,
+        handler: Value,
     },
 }
 
@@ -93,7 +67,7 @@ enum Purpose {
 enum Action {
     Yield(Step),
     Get(ObjectId, Key, Next),
-    InvokeThen(Value, Arguments),
+    InvokeThen(Value, Value),
     Create(ObjectId, Purpose),
     Adopt(Resolver, ObjectId, ObjectId, Value),
     SelfResolution(Resolver, Value),
@@ -151,7 +125,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
             ));
         }
         let first = call.arg(0);
-        let catch = || Action::InvokeThen(call.receiver, Arguments::Two([Value::Undefined, first]));
+        let catch = || Action::InvokeThen(call.receiver, first);
         let Value::Object(receiver) = call.receiver else {
             if method == PromiseMethod::Species {
                 return Ok(Action::returned(call.receiver));
@@ -426,11 +400,16 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                 };
                 self.capability(ctor, Purpose::Then(then))
             }
-            Next::InvokeThen { receiver, args } => {
+            Next::InvokeThen { receiver, handler } => {
                 let Some(then) = self.callable(value)? else {
                     return Ok(Action::TYPE_ERROR);
                 };
-                Ok(Action::call(then, receiver, args, Next::Forward))
+                Ok(Action::call(
+                    then,
+                    receiver,
+                    Arguments::Two([Value::Undefined, handler]),
+                    Next::Forward,
+                ))
             }
         }
     }
@@ -440,17 +419,21 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
             self.budget.charge(self.host, Resource::Fuel, 1)?;
             action = match action {
                 Action::Yield(step) => return Ok(step),
-                Action::Get(object, key, next) => self.read(object, key, next)?,
-                Action::InvokeThen(receiver, args) => {
+                Action::Get(object, key, next) => self.read(object, key, next),
+                Action::InvokeThen(receiver, handler) => {
                     if let Some(target) =
                         to_object(self.host, self.budget, self.heap, receiver).await?
                     {
-                        Action::Get(target, Key::Then, Next::InvokeThen { receiver, args })
+                        Ok(Action::Get(
+                            target,
+                            Key::Then,
+                            Next::InvokeThen { receiver, handler },
+                        ))
                     } else {
-                        Action::TYPE_ERROR
+                        Ok(Action::TYPE_ERROR)
                     }
                 }
-                Action::Create(prototype, purpose) => self.create(prototype, purpose).await?,
+                Action::Create(prototype, purpose) => self.create(prototype, purpose).await,
                 Action::Adopt(pair, target, then, returns) => {
                     self.jobs.reserve(self.host, self.budget).await?;
                     let mut promise = self.resolving(pair)?;
@@ -458,7 +441,7 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                         .adopt(self.host, self.budget, &mut promise, pair, target, then)?;
                     self.heap
                         .set_kind(pair.promise(), ObjectKind::Promise(promise))?;
-                    Action::returned(returns)
+                    Ok(Action::returned(returns))
                 }
                 Action::SelfResolution(pair, returns) => {
                     let error =
@@ -468,9 +451,9 @@ impl<H: HeapHost + JobHost> Context<'_, H> {
                         pair,
                         Settlement::Rejected(error),
                         returns,
-                    )?
+                    )
                 }
-            };
+            }?;
         }
     }
 
