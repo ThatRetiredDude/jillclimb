@@ -45,6 +45,28 @@ fn interleaved() {
     }
 }
 
+/// All 4,096 pairs differing only above bit 9 must remain searchable
+/// within the ordinary budget, including pairs with unpaired surrogates.
+#[test]
+fn high_utf16_bits() {
+    let host = Local;
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    ready(heap.reserve(&host, &mut budget, 4096, 8192)).unwrap();
+    let mut entries = Vec::new();
+    for left in 0..64u16 {
+        for right in 0..64u16 {
+            let text = [left << 10, right << 10];
+            let id = heap.intern(&host, &mut budget, &text).unwrap();
+            entries.push((text, id));
+        }
+    }
+    for (text, id) in entries {
+        assert_eq!(heap.find(&host, &mut budget, &text), Ok(Some(id)));
+        assert_eq!(heap.string(id).unwrap(), text);
+    }
+}
+
 /// Equal hashes and lengths cannot hide a difference in a later chunk.
 /// A failed metered lookup leaves the old root intact.
 #[test]
