@@ -6,7 +6,7 @@ use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
-use iterator_record::{Progress, Record, Resume};
+use iterator_record::{Progress, Record, Resume, Strings};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, Value};
@@ -295,4 +295,115 @@ fn bad_iterator() {
         Record::direct(&Local, &mut t.budget, &t.heap, ObjectId::new(u32::MAX)),
         Err(Fault::InvalidState)
     ));
+    let record = Record::captured(ObjectId::new(u32::MAX), None);
+    assert!(matches!(
+        record.step(&Local, &mut t.budget, &t.heap),
+        Err(Fault::InvalidState)
+    ));
+}
+
+/// Flattening a bare iterator still observes the symbol getter before
+/// next. An absent method falls back to the original receiver.
+#[test]
+fn flatten_bare_iterator() {
+    let mut t = Test::new();
+    let object = t.object();
+    let receiver = Value::Object(object);
+    let getter = t.getter(object, t.iterator);
+    let key = t.key("next");
+    let next = t.getter(object, key);
+    let first = ready(Record::flattenable(
+        &Local,
+        &mut t.budget,
+        &mut t.heap,
+        receiver,
+        Strings::Reject,
+    ))
+    .unwrap();
+    let r = call(first, getter, receiver);
+    for missing in [Value::Null, Value::Undefined] {
+        let opened = call(t.resume(r, Ok(missing)), next, receiver);
+        let Progress::Opened(record) = t.resume(opened, Ok(Value::Object(object))) else {
+            panic!()
+        };
+        assert_eq!(record.iterator(), object);
+        assert_eq!(record.next_method(), Some(object));
+        complete(
+            record.step(&Local, &mut t.budget, &t.heap).unwrap(),
+            BuiltinStep::Error(ErrorKind::Type),
+        );
+    }
+    complete(t.resume(r, Err(receiver)), BuiltinStep::Throw(receiver));
+    complete(
+        t.resume(r, Ok(Value::Boolean(false))),
+        BuiltinStep::Error(ErrorKind::Type),
+    );
+}
+
+/// Only permitted strings reach a primitive's iterator getter. Without
+/// a method, even a permitted string cannot serve as a bare iterator.
+#[test]
+fn flatten_string_policy() {
+    let mut t = Test::new();
+    let proto = t.object();
+    t.heap
+        .install_intrinsic(Intrinsic::StringPrototype, proto)
+        .unwrap();
+    let text = Value::String(t.heap.intern_str(&Local, &mut t.budget, "s").unwrap());
+    let getter = t.getter(proto, t.iterator);
+    let type_error = BuiltinStep::Error(ErrorKind::Type);
+    for (value, mode) in [
+        (text, Strings::Reject),
+        (Value::Number(7.0), Strings::Iterate),
+    ] {
+        complete(
+            ready(Record::flattenable(
+                &Local,
+                &mut t.budget,
+                &mut t.heap,
+                value,
+                mode,
+            ))
+            .unwrap(),
+            type_error,
+        );
+    }
+    let progress = ready(Record::flattenable(
+        &Local,
+        &mut t.budget,
+        &mut t.heap,
+        text,
+        Strings::Iterate,
+    ))
+    .unwrap();
+    let r = call(progress, getter, text);
+    complete(t.resume(r, Ok(Value::Null)), type_error);
+    let method = t.callable();
+    let invoked = call(t.resume(r, Ok(Value::Object(method))), method, text);
+    complete(t.resume(invoked, Ok(text)), type_error);
+}
+
+/// `IteratorStep` skips the value getter even for a live result.
+#[test]
+fn skip_value() {
+    let mut t = Test::new();
+    let object = t.object();
+    let next = t.callable();
+    let record = Record::captured(object, Some(next));
+    let output = t.object();
+    let key = t.key("value");
+    t.getter(output, key);
+    let step = record.step_result(&Local, &mut t.budget, &t.heap).unwrap();
+    let r = call(step, next, Value::Object(object));
+    let result = Value::Object(output);
+    assert!(matches!(t.resume(r, Ok(result)), Progress::Value(v) if v == result));
+    let done = t.key("done");
+    let getter = t.getter(output, done);
+    let g = call(t.resume(r, Ok(result)), getter, result);
+    assert!(matches!(t.resume(g, Ok(Value::Null)), Progress::Value(v) if v == result));
+    assert!(matches!(
+        t.resume(g, Ok(Value::Boolean(true))),
+        Progress::Done
+    ));
+    complete(t.resume(g, Err(result)), BuiltinStep::Throw(result));
 }

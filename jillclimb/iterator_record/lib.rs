@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use core::pin::pin;
+
 use access::{Get, named};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
@@ -28,7 +30,21 @@ impl Record {
         } else {
             None
         };
+        Self::captured(object, next)
+    }
+
+    /// Rebuild an earlier capture without repeating observable property
+    /// reads. Handles are checked against the heap when used.
+    pub const fn captured(object: ObjectId, next: Option<ObjectId>) -> Self {
         Self { object, next }
+    }
+
+    pub const fn iterator(self) -> ObjectId {
+        self.object
+    }
+
+    pub const fn next_method(self) -> Option<ObjectId> {
+        self.next
     }
 
     /// Synchronous `GetIterator`. Getter and method receive the original
@@ -42,12 +58,30 @@ impl Record {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
-        let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);
-        match access::get_v(host, budget, heap, source, key).await? {
-            Some(Get::Getter(callee)) => Ok(Progress::call(callee, source, Stage::Method(source))),
-            Some(Get::Value(method)) => Self::from_method(host, budget, heap, source, method),
-            None => Ok(Progress::complete(TYPE_ERROR)),
+        pin!(Source::Iterable.open(host, budget, heap, source)).await
+    }
+
+    /// `GetIteratorFlattenable` accepts a bare iterator when the
+    /// iterator method is null or undefined. Only Iterator.from also
+    /// admits primitive strings.
+    pub async fn flattenable<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        source: Value,
+        strings: Strings,
+    ) -> Result<Progress, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match (source, strings) {
+            (Value::Object(_), _) | (Value::String(_), Strings::Iterate) => {
+                pin!(Source::Flattenable.open(host, budget, heap, source)).await
+            }
+            _ => {
+                budget.charge(host, Resource::Fuel, 1)?;
+                Ok(Progress::complete(TYPE_ERROR))
+            }
         }
     }
 
@@ -103,14 +137,42 @@ impl Record {
     where
         H: HeapHost,
     {
+        self.advance(host, budget, heap, Read::Value)
+    }
+
+    /// `IteratorStep` returns the original result object without
+    /// accessing its value. Iterator.prototype.drop uses this to skip.
+    pub fn step_result<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+    ) -> Result<Progress, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.advance(host, budget, heap, Read::Result)
+    }
+
+    fn advance<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        read: Read,
+    ) -> Result<Progress, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         budget.charge(host, Resource::Fuel, 1)?;
+        heap.kind(self.object)?;
         if let Some(callee) = self.next
             && heap.kind(callee)?.is_callable()
         {
             Ok(Progress::call(
                 callee,
                 Value::Object(self.object),
-                Stage::Result,
+                Stage::Result(read),
             ))
         } else {
             Ok(Progress::complete(TYPE_ERROR))
@@ -130,6 +192,63 @@ impl Record {
         H: HeapHost,
     {
         close(host, budget, heap, self.object, completion)
+    }
+}
+
+/// Which primitive inputs `GetIteratorFlattenable` may iterate.
+#[derive(Clone, Copy, Debug)]
+pub enum Strings {
+    Iterate,
+    Reject,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    Iterable,
+    Flattenable,
+}
+
+impl Source {
+    async fn open<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        source: Value,
+    ) -> Result<Progress, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);
+        let method = pin!(access::get_v(host, budget, heap, source, key)).await?;
+        match method {
+            Some(Get::Getter(callee)) => {
+                Ok(Progress::call(callee, source, Stage::Method(source, self)))
+            }
+            Some(Get::Value(method)) => self.method(host, budget, heap, source, method),
+            None => Ok(Progress::complete(TYPE_ERROR)),
+        }
+    }
+
+    fn method<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        source: Value,
+        method: Value,
+    ) -> Result<Progress, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let Self::Flattenable = self
+            && matches!(method, Value::Null | Value::Undefined)
+            && let Value::Object(object) = source
+        {
+            return Record::direct(host, budget, heap, object);
+        }
+        Record::from_method(host, budget, heap, source, method)
     }
 }
 
@@ -184,7 +303,7 @@ impl Resume {
             }
         };
         match self.0 {
-            Stage::Method(source) => Record::from_method(host, budget, heap, source, value),
+            Stage::Method(source, kind) => kind.method(host, budget, heap, source, value),
             Stage::Iterator => {
                 let Value::Object(object) = value else {
                     return Ok(Progress::complete(TYPE_ERROR));
@@ -192,16 +311,18 @@ impl Resume {
                 Record::direct(host, budget, heap, object)
             }
             Stage::Next(object) => Ok(Progress::Opened(Record::new(object, value))),
-            Stage::Result => {
+            Stage::Result(read) => {
                 let Value::Object(object) = value else {
                     return Ok(Progress::complete(TYPE_ERROR));
                 };
                 match named(host, budget, heap, object, &b"done".map(u16::from))? {
-                    Get::Getter(callee) => Ok(Progress::call(callee, value, Stage::Done(object))),
-                    Get::Value(done) => read_value(host, budget, heap, object, done),
+                    Get::Getter(callee) => {
+                        Ok(Progress::call(callee, value, Stage::Done(object, read)))
+                    }
+                    Get::Value(done) => read_value(host, budget, heap, object, done, read),
                 }
             }
-            Stage::Done(object) => read_value(host, budget, heap, object, value),
+            Stage::Done(object, read) => read_value(host, budget, heap, object, value, read),
             Stage::Value => Ok(Progress::Value(value)),
             Stage::Return(object, original) => close_with(heap, object, original, value),
             Stage::Closed(original) => {
@@ -217,14 +338,20 @@ impl Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
-    Method(Value),
+    Method(Value, Source),
     Iterator,
     Next(ObjectId),
-    Result,
-    Done(ObjectId),
+    Result(Read),
+    Done(ObjectId, Read),
     Value,
     Return(ObjectId, BuiltinStep),
     Closed(BuiltinStep),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Read {
+    Value,
+    Result,
 }
 
 /// Close using only the original iterator. A promise rejection handler
@@ -255,12 +382,16 @@ fn read_value<H>(
     heap: &Heap<H>,
     object: ObjectId,
     done: Value,
+    read: Read,
 ) -> Result<Progress, Fault<H::Error>>
 where
     H: HeapHost,
 {
     if coerce::to_boolean(heap, done)? {
         return Ok(Progress::Done);
+    }
+    if let Read::Result = read {
+        return Ok(Progress::Value(Value::Object(object)));
     }
     match named(host, budget, heap, object, &b"value".map(u16::from))? {
         Get::Getter(callee) => Ok(Progress::call(callee, Value::Object(object), Stage::Value)),
