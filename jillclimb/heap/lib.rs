@@ -25,8 +25,8 @@ pub use heap_record::{ClassField, JointItem};
 pub use heap_storage::copy;
 pub use namespace::{PropertyRead, Target as NamespaceTarget};
 pub use object_kind::{
-    ActiveIterator, ArrayIteration, AsyncGenerator, GeneratorState, JointIterator, JointKind, ObjectKind,
-    ProxyKind, ProxySlots, ZipMode,
+    ActiveIterator, ArrayIteration, AsyncGenerator, GeneratorState, JointIterator, JointKind,
+    ObjectKind, ProxyKind, ProxySlots, ZipMode,
 };
 pub use private_element::{PrivateElement, PrivateSet};
 

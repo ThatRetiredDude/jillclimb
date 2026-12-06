@@ -65,6 +65,24 @@ struct Pending<'a, H: BuiltinHost> {
     resume: Resume,
 }
 
+impl<H> Pending<'_, H>
+where
+    H: BuiltinHost,
+{
+    /// Keep ownership during every check that can fail before dispatch.
+    fn validate(
+        &mut self,
+        host: &H,
+        call: Call<'_>,
+        result: Result<Value, Value>,
+    ) -> Result<(), Fault<H::Error>> {
+        let (budget, heap) = self.realm.as_mut().ok_or(Fault::InvalidState)?;
+        check_call(host, budget, heap, call)?;
+        let (Ok(value) | Err(value)) = result;
+        heap.check_value(value)
+    }
+}
+
 impl<H: BuiltinHost> Drop for Pending<'_, H> {
     fn drop(&mut self) {
         if let Some((budget, heap)) = self.realm.take()
@@ -347,10 +365,7 @@ async fn resume_pending<H>(
 where
     H: BuiltinHost,
 {
-    let (budget, heap) = pending.realm.as_mut().ok_or(Fault::InvalidState)?;
-    check_call(host, budget, heap, call)?;
-    let (Ok(value) | Err(value)) = result;
-    heap.check_value(value)?;
+    pending.validate(host, call, result)?;
     let mut output = Err(Fault::InvalidState);
     let (budget, heap) = pending.realm.take().ok_or(Fault::InvalidState)?;
     match pending.resume.0 {
