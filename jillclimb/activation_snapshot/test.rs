@@ -523,3 +523,35 @@ fn queued_generator_resumes() {
         }
     }
 }
+
+/// A parked chain of `yield*` delegates can point back to its outer generator.
+/// Restore, exception propagation and destruction must keep guest depth off the native stack.
+#[test]
+fn deep_delegation_unwinds_after_restore() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            replay(
+                "
+                const depth = 256;
+                let unwound = 0;
+                function* delegate(level) {
+                    try {
+                        if (level > 0) yield* delegate(level - 1);
+                        else yield outer;
+                    } finally {
+                        if (level !== unwound) throw 'out of order';
+                        ++unwound;
+                    }
+                }
+                const outer = delegate(depth - 1), alias = outer.next().value;
+                alias === outer && unwound === 0",
+                &["let caught;
+                     try { alias.throw(outer); } catch (reason) { caught = reason; }
+                     caught === outer && unwound === depth && outer.next().done"],
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
