@@ -1,0 +1,262 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
+use policy::{Budget, Fault, Limit, Policy, Resource};
+use property::Descriptor;
+use string_call::Resume;
+use value::{ObjectId, PropertyKey, Value};
+
+const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+
+struct Realm {
+    heap: Heap<Local>,
+    budget: Budget,
+    convert: ObjectId,
+}
+
+impl Realm {
+    fn new() -> Self {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&Policy::default());
+        let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+        ready(heap.reserve(&Local, &mut budget, roots + 64, 256)).unwrap();
+        heap.initialize_roots(&Local, &mut budget).unwrap();
+        for &name in WellKnownSymbol::ALL {
+            let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
+            heap.install_symbol(name, symbol).unwrap();
+        }
+        let array = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::ArrayPrototype, array)
+            .unwrap();
+        let convert = heap
+            .create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::Builtin(Builtin::String(StringMethod::Constructor)),
+                None,
+            )
+            .unwrap();
+        Self {
+            heap,
+            budget,
+            convert,
+        }
+    }
+
+    fn object(&mut self) -> Value {
+        let object = self
+            .heap
+            .create_object(&Local, &mut self.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let symbol = self.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap();
+        assert!(
+            self.heap
+                .define(
+                    &Local,
+                    &mut self.budget,
+                    object,
+                    PropertyKey::Symbol(symbol),
+                    Descriptor::data(Value::Object(self.convert)).into(),
+                )
+                .unwrap()
+        );
+        Value::Object(object)
+    }
+
+    fn text(&mut self, text: &str) -> Value {
+        Value::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, text)
+                .unwrap(),
+        )
+    }
+
+    fn begin(&mut self, method: StringMethod, call: Call<'_>) -> CallStep<Resume> {
+        ready(string_call::begin(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            method,
+            call,
+        ))
+        .unwrap()
+    }
+
+    fn resume(
+        &mut self,
+        state: Resume,
+        call: Call<'_>,
+        result: Result<Value, Value>,
+    ) -> CallStep<Resume> {
+        ready(string_call::resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            state,
+            call,
+            result,
+        ))
+        .unwrap()
+    }
+
+    fn pending(&self, step: CallStep<Resume>, subject: Value, hint: &str) -> Resume {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, self.convert);
+        assert_eq!(receiver, subject);
+        let [Value::String(name)] = args.as_ref() else {
+            panic!()
+        };
+        assert_eq!(
+            self.heap.string(*name).unwrap(),
+            hint.encode_utf16().collect::<Vec<_>>()
+        );
+        resume
+    }
+}
+
+fn invoke(receiver: Value, args: &[Value]) -> Call<'_> {
+    Call {
+        receiver,
+        new_target: None,
+        args,
+    }
+}
+
+fn done(step: CallStep<Resume>) -> BuiltinStep {
+    let CallStep::Complete(outcome) = step else {
+        panic!("{step:?}")
+    };
+    outcome
+}
+
+/// Coercions proceed from the subject through both endpoints. An object
+/// converting to undefined as the end index selects zero, not the default.
+#[test]
+fn ordered_endpoints() {
+    let mut realm = Realm::new();
+    let subject = realm.object();
+    let args = [realm.object(), realm.object()];
+    let call = invoke(subject, &args);
+    let input = realm.text("abcdef");
+    let expected = realm.text("abc");
+    let step = realm.begin(StringMethod::Substring, call);
+    let pending = realm.pending(step, subject, "string");
+    let step = realm.resume(pending, call, Ok(input));
+    let pending = realm.pending(step, args[0], "number");
+    let step = realm.resume(pending, call, Ok(Value::Number(3.9)));
+    let pending = realm.pending(step, args[1], "number");
+    assert_eq!(
+        done(realm.resume(pending, call, Ok(Value::Undefined))),
+        BuiltinStep::Return(expected)
+    );
+}
+
+/// A padder only converts a filler if padding is needed. An object
+/// yielding undefined contributes the spelling "undefined".
+#[test]
+fn conditional_padding() {
+    let mut realm = Realm::new();
+    let text = realm.text("x");
+    let filler = realm.object();
+    let method = StringMethod::PadEnd;
+    assert_eq!(
+        done(realm.begin(method, invoke(text, &[Value::Number(1.0), filler]))),
+        BuiltinStep::Return(text)
+    );
+    let args = [Value::Number(3.0), filler];
+    let call = invoke(text, &args);
+    let step = realm.begin(method, call);
+    let pending = realm.pending(step, filler, "string");
+    let expected = realm.text("xun");
+    assert_eq!(
+        done(realm.resume(pending, call, Ok(Value::Undefined))),
+        BuiltinStep::Return(expected)
+    );
+}
+
+/// The constructor's Symbol special case applies only to the original
+/// primitive argument. An earlier throw retains its identity across resumption.
+#[test]
+fn symbol_and_throw() {
+    let mut realm = Realm::new();
+    let arg = realm.object();
+    let args = [arg];
+    let call = invoke(Value::Null, &args);
+    let symbol = Value::Symbol(realm.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let step = realm.begin(StringMethod::Constructor, call);
+    let pending = realm.pending(step, arg, "string");
+    assert_eq!(done(realm.resume(pending, call, Ok(symbol))), TYPE);
+    let call = invoke(arg, &args);
+    let step = realm.begin(StringMethod::IndexOf, call);
+    let pending = realm.pending(step, arg, "string");
+    assert_eq!(
+        done(realm.resume(pending, call, Err(symbol))),
+        BuiltinStep::Throw(symbol)
+    );
+    assert_eq!(
+        done(realm.begin(StringMethod::Slice, invoke(symbol, &args))),
+        TYPE
+    );
+}
+
+/// A normalization form read through a callback is string-coerced even
+/// when its primitive is undefined. It cannot select the default NFC.
+#[test]
+fn normalization_form() {
+    let mut realm = Realm::new();
+    let input = realm.text("A\u{30a}");
+    let args = [realm.object()];
+    let call = invoke(input, &args);
+    let step = realm.begin(StringMethod::Normalize, call);
+    let pending = realm.pending(step, args[0], "string");
+    assert_eq!(
+        done(realm.resume(pending, call, Ok(Value::Undefined))),
+        BuiltinStep::Error(ErrorKind::Range)
+    );
+    let step = realm.begin(StringMethod::Normalize, call);
+    let pending = realm.pending(step, args[0], "string");
+    let nfc = realm.text("NFC");
+    let expected = realm.text("Å");
+    assert_eq!(
+        done(realm.resume(pending, call, Ok(nfc))),
+        BuiltinStep::Return(expected)
+    );
+}
+
+/// Guest exceptions do not bypass a stricter policy on resume.
+#[test]
+fn exhausted_callback() {
+    let mut realm = Realm::new();
+    let receiver = realm.object();
+    let call = invoke(receiver, &[]);
+    let step = realm.begin(StringMethod::Trim, call);
+    let pending = realm.pending(step, receiver, "string");
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let mut budget = Budget::new(&policy);
+    assert!(matches!(
+        ready(string_call::resume(
+            &Local,
+            &mut budget,
+            &mut realm.heap,
+            pending,
+            call,
+            Err(receiver)
+        )),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+}
