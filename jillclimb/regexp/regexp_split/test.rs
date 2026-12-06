@@ -1,0 +1,258 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::collections::TryReserveError;
+
+use call::{BuiltinStep, Call, ErrorKind};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Intrinsic, WellKnownSymbol};
+use policy::{Budget, Fault, Policy};
+use property::{Descriptor, Kind};
+use regexp_instance::{LastIndex, create};
+use value::{ObjectId, PropertyKey, StringId, Value};
+
+struct Fixture {
+    heap: Heap<Local>,
+    budget: Budget,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut budget = Budget::new(&Policy::default());
+        let heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        Self { heap, budget }
+    }
+
+    fn string(&mut self, text: &str) -> StringId {
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, text.len())).unwrap();
+        self.heap
+            .intern_str(&Local, &mut self.budget, text)
+            .unwrap()
+    }
+
+    fn instance(&mut self, source: &str, flags: &str) -> ObjectId {
+        let source = self.string(source);
+        let flags = self.string(flags);
+        let result = ready(create(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            source,
+            flags,
+        ))
+        .unwrap();
+        let BuiltinStep::Return(Value::Object(id)) = result else {
+            panic!("expected a RegExp, got {result:?}")
+        };
+        id
+    }
+
+    fn define(&mut self, id: ObjectId, key: &str, desc: Descriptor) {
+        let key = PropertyKey::String(self.string(key));
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, 0)).unwrap();
+        assert!(
+            self.heap
+                .define(&Local, &mut self.budget, id, key, desc.into())
+                .unwrap()
+        );
+    }
+
+    fn call(
+        &mut self,
+        receiver: Value,
+        input: Value,
+        limit: Value,
+    ) -> Result<BuiltinStep, Fault<TryReserveError>> {
+        ready(regexp_split::call(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            Call {
+                receiver,
+                args: &[input, limit],
+                new_target: None,
+            },
+        ))
+    }
+
+    fn split(&mut self, id: ObjectId, input: &str, limit: Value) -> Vec<Option<Vec<u16>>> {
+        let input = Value::String(self.string(input));
+        let result = self.call(Value::Object(id), input, limit).unwrap();
+        let BuiltinStep::Return(Value::Object(array)) = result else {
+            panic!("expected an array, got {result:?}")
+        };
+        let ObjectKind::Array {
+            length,
+            writable: true,
+        } = self.heap.kind(array).unwrap()
+        else {
+            panic!("expected an array with writable length")
+        };
+        assert_eq!(
+            self.heap.prototype(array).unwrap(),
+            Some(self.heap.intrinsic(Intrinsic::ArrayPrototype).unwrap())
+        );
+        let mut parts = Vec::new();
+        for index in 0..length {
+            let key = self
+                .heap
+                .find_index(&Local, &mut self.budget, index)
+                .unwrap()
+                .unwrap();
+            let Some(Descriptor {
+                configurable: true,
+                enumerable: true,
+                kind:
+                    Kind::Data {
+                        writable: true,
+                        value,
+                    },
+            }) = self
+                .heap
+                .own(&Local, &mut self.budget, array, PropertyKey::String(key))
+                .unwrap()
+            else {
+                panic!("missing own element {index}")
+            };
+            parts.push(match value {
+                Value::Undefined => None,
+                Value::String(text) => Some(self.heap.string(text).unwrap().to_vec()),
+                _ => panic!("unexpected split element"),
+            });
+        }
+        parts
+    }
+}
+
+fn units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+/// Captures occupy own array indices even when unmatched. The converted
+/// limit can truncate a sequence of captures, including after wraparound.
+#[test]
+fn captures_and_limit() {
+    let mut f = Fixture::new();
+    let id = f.instance("<(/)?([^<>]+)>", "dgy");
+    let input = "a<B>c</B>";
+    let expected = [
+        Some(units("a")),
+        None,
+        Some(units("B")),
+        Some(units("c")),
+        Some(units("/")),
+        Some(units("B")),
+        Some(units("")),
+    ];
+    assert_eq!(f.split(id, input, Value::Undefined), expected);
+    for (limit, count) in [
+        (0.0, 0),
+        (1.0, 1),
+        (4_294_967_298.5, 2),
+        (6.9, 6),
+        (-1.0, 7),
+    ] {
+        assert_eq!(f.split(id, input, Value::Number(limit)), expected[..count]);
+    }
+}
+
+/// Empty matches avoid leading and trailing separators. Both Unicode
+/// flags advance by whole characters, preserving surrogate pairs.
+#[test]
+fn empty_matches() {
+    let mut f = Fixture::new();
+    for flags in ["u", "v"] {
+        let id = f.instance("(?:)", flags);
+        assert_eq!(
+            f.split(id, "🐛X", Value::Undefined),
+            [Some(units("🐛")), Some(units("X"))]
+        );
+        assert!(f.split(id, "", Value::Undefined).is_empty());
+    }
+    let id = f.instance("(?:)", "");
+    assert_eq!(
+        f.split(id, "🐛X", Value::Undefined),
+        [Some(vec![0xd83d]), Some(vec![0xdc1b]), Some(units("X"))]
+    );
+    let id = f.instance("^|$", "g");
+    assert_eq!(f.split(id, "ab", Value::Undefined), [Some(units("ab"))]);
+    let id = f.instance("(?<=(b))c", "");
+    assert_eq!(f.split(id, "", Value::Undefined), [Some(units(""))]);
+    assert_eq!(
+        f.split(id, "abc", Value::Undefined),
+        [Some(units("ab")), Some(units("b")), Some(units(""))]
+    );
+}
+
+/// A fresh native splitter ignores an own exec override and read-only
+/// lastIndex. An inherited callable override cannot be replayed.
+#[test]
+fn original_and_splitter() {
+    let mut f = Fixture::new();
+    let id = f.instance(",", "");
+    let ctor = Value::Object(f.heap.intrinsic(Intrinsic::RegExp).unwrap());
+    f.define(id, "exec", Descriptor::data(ctor));
+    let symbol = Value::Symbol(f.heap.well_known(WellKnownSymbol::Species).unwrap());
+    f.define(
+        id,
+        "lastIndex",
+        Descriptor {
+            configurable: false,
+            enumerable: false,
+            kind: Kind::Data {
+                value: symbol,
+                writable: false,
+            },
+        },
+    );
+    assert_eq!(
+        f.split(id, ",a,,", Value::Undefined),
+        [
+            Some(units("")),
+            Some(units("a")),
+            Some(units("")),
+            Some(units(""))
+        ]
+    );
+    let last = LastIndex::get(&Local, &mut f.budget, &f.heap, id).unwrap();
+    assert_eq!(last.value, symbol);
+    assert!(!last.writable);
+
+    let proto = f.heap.intrinsic(Intrinsic::RegExpPrototype).unwrap();
+    f.define(proto, "exec", Descriptor::data(ctor));
+    assert!(f.split(id, "", Value::Number(0.0)).is_empty());
+    let input = Value::String(f.string(""));
+    assert!(matches!(
+        f.call(Value::Object(id), input, Value::Undefined),
+        Err(Fault::Unsupported)
+    ));
+    f.define(proto, "exec", Descriptor::data(Value::Null));
+    assert_eq!(
+        f.split(id, "b,c", Value::Undefined),
+        [Some(units("b")), Some(units("c"))]
+    );
+}
+
+/// Input coercion precedes construction. Construction precedes limit
+/// coercion and still validates flags when the limit is zero.
+#[test]
+fn abrupt_order() {
+    let mut f = Fixture::new();
+    let id = f.instance("x", "");
+    let input = Value::String(f.string("xyz"));
+    let symbol = Value::Symbol(f.heap.well_known(WellKnownSymbol::Species).unwrap());
+    let receiver = Value::Object(id);
+    let type_error = BuiltinStep::Error(ErrorKind::Type);
+    assert_eq!(f.call(Value::Null, input, Value::Null).unwrap(), type_error);
+    assert_eq!(f.call(receiver, input, symbol).unwrap(), type_error);
+    let invalid = Value::String(f.string("uu"));
+    f.define(id, "flags", Descriptor::data(invalid));
+    assert_eq!(f.call(receiver, symbol, Value::Null).unwrap(), type_error);
+    for limit in [symbol, Value::Number(0.0)] {
+        assert_eq!(
+            f.call(receiver, input, limit).unwrap(),
+            BuiltinStep::Error(ErrorKind::Syntax)
+        );
+    }
+}
