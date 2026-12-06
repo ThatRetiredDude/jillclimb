@@ -14,6 +14,11 @@ pub enum ObjectKind {
         writable: bool,
     },
     Builtin(Builtin),
+    ArrayIterator {
+        array: Option<ObjectId>,
+        index: usize,
+        kind: ArrayIteration,
+    },
     Function {
         program: u32,
         function: u32,
@@ -46,6 +51,7 @@ pub enum ObjectKind {
         index: usize,
     },
     RawJson,
+    Error,
     Promise(Promise),
     PromiseFunction(Function),
 }
@@ -57,4 +63,11 @@ impl ObjectKind {
             Self::Builtin(_) | Self::Function { .. } | Self::PromiseFunction(_)
         )
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArrayIteration {
+    Key,
+    Value,
+    Entry,
 }

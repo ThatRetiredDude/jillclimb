@@ -10,7 +10,7 @@ use policy::{Budget, Fault, Host, Limit, Resource};
 use property::{Descriptor, Kind, Partial, array_index};
 use value::{ObjectId, PropertyKey, StringId, SymbolId, Value};
 
-pub use object_kind::ObjectKind;
+pub use object_kind::{ArrayIteration, ObjectKind};
 
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 
@@ -636,10 +636,7 @@ impl<H: HeapHost> Heap<H> {
         }) = current
         {
             if let Some(index) = index {
-                let Entry::Property(property) = self.slot_mut(offset(index)?)? else {
-                    return Err(Fault::InvalidState);
-                };
-                property.descriptor = Some(updated);
+                self.property_mut(id, index)?.descriptor = Some(updated);
             } else if let ObjectKind::Array { length, .. } = object.kind {
                 // TODO(anp) apply ArraySetLength after the caller's numeric conversion.
                 let Kind::Data { value: old, .. } = old.kind else {
@@ -668,6 +665,7 @@ impl<H: HeapHost> Heap<H> {
             object.kind = ObjectKind::Array { length, writable };
         }
         let property = Property {
+            owner: id,
             key,
             descriptor: Some(updated),
             previous: object.last,
@@ -737,11 +735,23 @@ impl<H: HeapHost> Heap<H> {
             return Ok(false);
         }
         let index = index.ok_or(Fault::InvalidState)?;
+        self.property_mut(id, index)?.descriptor = None;
+        Ok(true)
+    }
+
+    fn property_mut(
+        &mut self,
+        owner: ObjectId,
+        index: u32,
+    ) -> Result<&mut Property, Fault<H::Error>> {
+        self.writable(offset(owner.index())?)?;
         let Entry::Property(property) = self.slot_mut(offset(index)?)? else {
             return Err(Fault::InvalidState);
         };
-        property.descriptor = None;
-        Ok(true)
+        if property.owner != owner {
+            return Err(Fault::InvalidState);
+        }
+        Ok(property)
     }
 }
 
@@ -822,6 +832,39 @@ pub struct Batch<'a, H: HeapHost> {
 }
 
 impl<H: HeapHost> Batch<'_, H> {
+    /// Publish together with a final write, for example an update of
+    /// `RegExp.lastIndex`. Accessors and virtual properties require VM steps.
+    pub fn commit_set(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        key: PropertyKey,
+        value: Value,
+    ) -> Result<(), Fault<H::Error>> {
+        let object = self.heap.object(id)?;
+        let Some(Located {
+            index: Some(index),
+            mut descriptor,
+        }) = self.heap.locate(host, budget, object, key)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let Kind::Data {
+            value: current,
+            writable: true,
+        } = &mut descriptor.kind
+        else {
+            return Err(Fault::InvalidState);
+        };
+        self.heap.check_value(value)?;
+        *current = value;
+        self.heap.floor = self.floor;
+        self.heap.property_mut(id, index)?.descriptor = Some(descriptor);
+        self.commit();
+        Ok(())
+    }
+
     pub fn commit(mut self) {
         self.cursor = self.heap.cursor;
     }
@@ -881,6 +924,7 @@ struct Object {
 
 #[derive(Clone, Copy)]
 struct Property {
+    owner: ObjectId,
     key: PropertyKey,
     descriptor: Option<Descriptor>,
     previous: Option<u32>,

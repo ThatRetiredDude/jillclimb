@@ -389,3 +389,48 @@ fn registry() {
         Ok(registered)
     );
 }
+
+/// Publishing an object and an existing property's final value is one
+/// transition. A nested batch cannot use it to escape its enclosing floor.
+#[test]
+fn batch_publication() {
+    let host = Provider::default();
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    finish(heap.reserve(&host, &mut budget, 4, 9)).unwrap();
+    let owner = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let key = PropertyKey::String(heap.intern_str(&host, &mut budget, "lastIndex").unwrap());
+    assert!(
+        heap.define(
+            &host,
+            &mut budget,
+            owner,
+            key,
+            Descriptor::data(Value::Null).into()
+        )
+        .unwrap()
+    );
+    let mut batch = heap.batch();
+    let mut nested = batch.batch();
+    let id = nested
+        .create_object(&host, &mut budget, ObjectKind::Error, None)
+        .unwrap();
+    assert_eq!(
+        nested.commit_set(&host, &mut budget, owner, key, Value::Object(id)),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(batch.kind(id), Err(Fault::InvalidState));
+    let id = batch
+        .create_object(&host, &mut budget, ObjectKind::Error, None)
+        .unwrap();
+    batch
+        .commit_set(&host, &mut budget, owner, key, Value::Object(id))
+        .unwrap();
+    let property = heap.own(&host, &mut budget, owner, key).unwrap().unwrap();
+    assert!(
+        matches!(property.kind,Kind::Data{value:Value::Object(current),writable:true} if current==id)
+    );
+    assert_eq!(heap.kind(id), Ok(ObjectKind::Error));
+}
