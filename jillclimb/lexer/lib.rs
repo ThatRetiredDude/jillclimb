@@ -74,22 +74,14 @@ impl<'a> Lexer<'a> {
                 self.remaining = regexp(input).ok_or(Error::Syntax(start))?;
                 Kind::RegExp
             }
-            Some(ch) if ch.is_ascii_digit() => {
-                self.remaining = input.trim_start_matches(|ch: char| ch.is_ascii_digit());
-                // TODO(anp) scan the remaining NumericLiteral productions.
-                if (input.starts_with('0') && self.position().saturating_sub(start) != 1)
-                    || self
-                        .remaining
-                        .starts_with(|ch: char| is_identifier_start(ch) || matches!(ch, '.' | '\\'))
-                {
-                    return Err(Error::Unsupported(start));
-                }
-                Kind::Number
+            Some(ch)
+                if ch.is_ascii_digit() || matches!(input.as_bytes(), [b'.', b'0'..=b'9', ..]) =>
+            {
+                let kind;
+                (self.remaining, kind, legacy) = numeric(input).ok_or(Error::Syntax(start))?;
+                kind
             }
             Some(_) => {
-                if matches!(input.as_bytes(), [b'.', b'0'..=b'9', ..]) {
-                    return Err(Error::Unsupported(start));
-                }
                 self.remaining = punctuator(input).ok_or(Error::Syntax(start))?;
                 Kind::Punctuator
             }
@@ -225,6 +217,14 @@ pub fn identifier_chars(raw: &str) -> impl Iterator<Item = char> + Clone {
     core::iter::from_fn(move || identifier_char(&mut chars))
 }
 
+/// Radix and body of a previously scanned number or bigint. Removes the
+/// explicit base prefix and bigint suffix, preserving digit separators.
+pub fn numeric_parts(raw: &str) -> (u8, &str) {
+    let raw = raw.strip_suffix('n').unwrap_or(raw);
+    let (radix, body) = radix_prefix(raw);
+    (legacy_radix(raw).unwrap_or(radix), body)
+}
+
 fn identifier(input: &str) -> Option<(&str, bool)> {
     let mut chars = input.chars();
     let mut escaped = input.starts_with('\\');
@@ -275,6 +275,92 @@ fn regexp(input: &str) -> Option<&str> {
         }
     }
     None
+}
+
+fn numeric(input: &str) -> Option<(&str, Kind, bool)> {
+    let (radix, body) = radix_prefix(input);
+    let legacy = legacy_radix(input);
+    let mut integer = legacy.is_none();
+    let mut rest;
+    if radix == 10 {
+        // A leading zero disallows separators in the integer part. If the
+        // whole integer is legacy octal it ends before a property-access dot.
+        rest = if input.starts_with('0') {
+            input.trim_start_matches(|ch: char| ch.is_ascii_digit())
+        } else if input.starts_with('.') {
+            input
+        } else {
+            digits(input, 10)?
+        };
+        if legacy != Some(8) {
+            if let Some(fraction) = rest.strip_prefix('.') {
+                integer = false;
+                rest = if fraction.starts_with(|ch: char| ch.is_ascii_digit()) {
+                    digits(fraction, 10)?
+                } else {
+                    fraction
+                };
+            }
+            if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
+                integer = false;
+                rest = digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent), 10)?;
+            }
+        }
+    } else {
+        rest = digits(body, radix)?;
+    }
+    let kind = if integer && let Some(suffix) = rest.strip_prefix('n') {
+        rest = suffix;
+        Kind::BigInt
+    } else {
+        Kind::Number
+    };
+    // ECMA-262 §12.9.3 forbids a following IdentifierStart or DecimalDigit.
+    if rest.starts_with(|ch: char| ch == '\\' || ch.is_ascii_digit() || is_identifier_start(ch)) {
+        return None;
+    }
+    Some((rest, kind, legacy.is_some()))
+}
+
+fn radix_prefix(input: &str) -> (u8, &str) {
+    let mut chars = input.chars();
+    let radix = match (chars.next(), chars.next()) {
+        (Some('0'), Some('b' | 'B')) => 2,
+        (Some('0'), Some('o' | 'O')) => 8,
+        (Some('0'), Some('x' | 'X')) => 16,
+        _ => return (10, input),
+    };
+    (radix, chars.as_str())
+}
+
+fn legacy_radix(input: &str) -> Option<u8> {
+    if !matches!(input.as_bytes(), [b'0', b'0'..=b'9', ..]) {
+        return None;
+    }
+    let suffix = input.trim_start_matches(|ch| matches!(ch, '0'..='7'));
+    if suffix.starts_with(['8', '9']) {
+        Some(10)
+    } else {
+        Some(8)
+    }
+}
+
+// Each group between separators must contain at least one digit.
+fn digits(mut input: &str, radix: u8) -> Option<&str> {
+    loop {
+        let rest = input.trim_start_matches(|ch: char| {
+            ch.to_digit(16)
+                .is_some_and(|digit| digit < u32::from(radix))
+        });
+        if rest.len() == input.len() {
+            return None;
+        }
+        if let Some(next) = rest.strip_prefix('_') {
+            input = next;
+        } else {
+            return Some(rest);
+        }
+    }
 }
 
 fn punctuator(input: &str) -> Option<&str> {
