@@ -207,6 +207,32 @@ fn helper_identity() {
     assert_eq!(output.stdout, b"ok\nok\nunsupported\nok\n");
 }
 
+/// A missing HTMLDDA property is also falsy. Require the actual callable
+/// object, including strict identity, nullish handling and method dispatch.
+#[test]
+fn web_host_object() {
+    let source = "
+        let object = $262.IsHTMLDDA;
+        if (object === undefined || object === null || object !== (object ?? 1)) throw 1;
+        if (object || typeof object !== 'undefined' || !(object == null)) throw 2;
+        if (object() !== null || object('') !== null || object?.() !== null) throw 3;";
+    assert_eq!(
+        request_parts("script", &[source, "x.js", "default"]),
+        "ok\n"
+    );
+    assert_ne!(
+        request_parts(
+            "script",
+            &[
+                "if ($262.IsHTMLDDA !== undefined) throw 1;",
+                "x.js",
+                "default"
+            ]
+        ),
+        "ok\n"
+    );
+}
+
 /// Raw scripts see the real global object. A denied service is terminal
 /// even inside a guest catch block.
 #[test]

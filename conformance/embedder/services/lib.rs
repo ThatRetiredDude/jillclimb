@@ -11,6 +11,7 @@ use jillclimb::{
 
 const PRINT: ExtensionId = ExtensionId::new(0);
 const UNAVAILABLE: ExtensionId = ExtensionId::new(1);
+const HTML_DDA: ExtensionId = ExtensionId::new(2);
 
 /// A call to `print` is observable only by this request. No output is
 /// written to the result channel and no state survives into another realm.
@@ -38,6 +39,13 @@ impl Services {
         let object = realm.install(None, "$262", HostBinding::Object).await?;
         realm
             .install(Some(object), "global", HostBinding::Global)
+            .await?;
+        realm
+            .install(
+                Some(object),
+                "IsHTMLDDA",
+                HostBinding::HtmlDda { service: HTML_DDA },
+            )
             .await?;
         let agent = realm
             .install(Some(object), "agent", HostBinding::Object)
@@ -127,6 +135,9 @@ impl ExtensionHost for Services {
         service: ExtensionId,
         call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
+        if service == HTML_DDA {
+            return Ok(Some(HostResult::Return(Value::Null)));
+        }
         if service != PRINT {
             return Ok(None);
         }
