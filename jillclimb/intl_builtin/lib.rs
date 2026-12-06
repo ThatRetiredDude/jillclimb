@@ -54,13 +54,16 @@ where
         let mut granularity = None;
         let options = call.arg(1);
         if let Value::Object(options) = options {
-            if let Err(error) =
-                locale_list::matcher(self.host, self.budget, self.heap, options).await?
-            {
+            if let Err(error) = locale_list::matcher(self.host, self.budget, self.heap, options)? {
                 return Ok(Action::Complete(BuiltinStep::Error(error)));
             }
-            let option =
-                locale_list::get(self.host, self.budget, self.heap, options, "granularity").await?;
+            let option = locale_list::get_option(
+                self.host,
+                self.budget,
+                self.heap,
+                options,
+                &b"granularity".map(u16::from),
+            )?;
             if !matches!(option, Value::Undefined) {
                 self.budget.charge(self.host, Resource::Fuel, 1)?;
                 let Some(name) = Text::new(option)? else {

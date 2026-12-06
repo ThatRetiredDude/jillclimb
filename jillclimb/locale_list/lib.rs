@@ -3,13 +3,13 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use access::Get;
 use call::ErrorKind;
 use coerce::{Text, to_number};
-use heap::{Heap, HeapHost};
+use heap::{Heap, HeapHost, index_units};
 use language_tag::LanguageTag;
 use length::Length;
 use policy::{Budget, Fault, Resource};
-use property::Kind;
 use to_object::to_object;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -87,10 +87,10 @@ impl List {
         };
         // Reuse the same space for missing index names. Existing properties
         // already reference interned names. No guest code runs in this batch.
-        let number = Length::new(index).ok_or(Fault::Overflow)?.number();
-        let text = Text::new(Value::Number(number))?.ok_or(Fault::InvalidState)?;
+        let mut digits = [0; 20];
+        let text = index_units(index, &mut digits).ok_or(Fault::Overflow)?;
         let mut scratch = heap.batch();
-        let key = text.intern(host, budget, &mut scratch)?;
+        let key = scratch.intern(host, budget, text)?;
         let Some(element) = lookup(host, budget, &scratch, object, key)? else {
             return Ok(Ok(None));
         };
@@ -138,16 +138,22 @@ where
 }
 
 /// Read the case-sensitive locale matcher, defaulting to best fit.
-pub async fn matcher<H>(
+pub fn matcher<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &mut Heap<H>,
+    heap: &Heap<H>,
     options: ObjectId,
 ) -> Result<Result<Matcher, ErrorKind>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let value = get(host, budget, heap, options, "localeMatcher").await?;
+    let value = get_option(
+        host,
+        budget,
+        heap,
+        options,
+        &b"localeMatcher".map(u16::from),
+    )?;
     if matches!(value, Value::Undefined) {
         return Ok(Ok(Matcher::BestFit));
     }
@@ -165,7 +171,28 @@ where
     }
 }
 
-/// Read an Intl option or other named data property.
+/// Look up an ordinary Intl option by its UTF-16 name. Ordinary
+/// properties already have interned names. Use `get` for virtual
+/// properties such as an array's length and a string wrapper's indices.
+pub fn get_option<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    object: ObjectId,
+    name: &[u16],
+) -> Result<Value, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    heap.check_value(Value::Object(object))?;
+    let Some(key) = heap.find(host, budget, name)? else {
+        return Ok(Value::Undefined);
+    };
+    Ok(lookup(host, budget, heap, object, key)?.unwrap_or(Value::Undefined))
+}
+
+/// Read a named property, including a virtual property with no interned name.
 pub async fn get<H>(
     host: &H,
     budget: &mut Budget,
@@ -177,8 +204,12 @@ where
     H: HeapHost,
 {
     heap.reserve(host, budget, 1, name.len()).await?;
-    let key = heap.intern_str(host, budget, name)?;
-    Ok(lookup(host, budget, heap, object, key)?.unwrap_or(Value::Undefined))
+    let mut scratch = heap.batch();
+    let key = scratch.intern_str(host, budget, name)?;
+    let value = lookup(host, budget, &scratch, object, key)?.unwrap_or(Value::Undefined);
+    drop(scratch);
+    heap.check_value(value)?;
+    Ok(value)
 }
 
 fn lookup<H>(
@@ -191,14 +222,11 @@ fn lookup<H>(
 where
     H: HeapHost,
 {
-    let Some(descriptor) = heap.lookup(host, budget, object, PropertyKey::String(key))? else {
-        return Ok(None);
-    };
-    match descriptor.kind {
-        Kind::Data { value, .. } => Ok(Some(value)),
-        Kind::Accessor { get: None, .. } => Ok(Some(Value::Undefined)),
+    match access::lookup(host, budget, heap, object, PropertyKey::String(key))? {
+        None => Ok(None),
+        Some(Get::Value(value)) => Ok(Some(value)),
         // TODO(anp) resume the operation after invoking the getter in a guest frame.
-        Kind::Accessor { get: Some(_), .. } => Err(Fault::Unsupported),
+        Some(Get::Getter(_)) => Err(Fault::Unsupported),
     }
 }
 

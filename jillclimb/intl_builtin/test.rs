@@ -453,3 +453,37 @@ fn bounded_stack() {
         .join()
         .unwrap();
 }
+
+/// Option reads use existing data properties along the prototype chain.
+/// Missing keys leave no new names in guest storage.
+#[test]
+fn inherited_options_without_allocation() {
+    let mut js = Fixture::new(&Policy::default());
+    let lookup = js.text("lookup");
+    let inherited = js.object(&[("localeMatcher", lookup)]);
+    let options = js.object(&[]);
+    assert!(
+        js.heap
+            .set_prototype(&js.host, &mut js.budget, id(options), Some(id(inherited)))
+            .unwrap()
+    );
+    js.host.refuse.set(true);
+    let memory = js.budget.used(Resource::MemoryBytes);
+    let matcher = locale_list::matcher(&js.host, &mut js.budget, &js.heap, id(options));
+    assert_eq!(matcher.unwrap().unwrap(), locale_list::Matcher::Lookup);
+    let name = b"minimumSignificantDigits".map(u16::from);
+    let missing = locale_list::get_option(&js.host, &mut js.budget, &js.heap, id(options), &name);
+    assert_eq!(missing.unwrap(), Value::Undefined);
+    assert!(
+        js.heap
+            .find(&js.host, &mut js.budget, &name)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(js.budget.used(Resource::MemoryBytes), memory);
+    js.host.cancel.set(true);
+    assert!(matches!(
+        locale_list::matcher(&js.host, &mut js.budget, &js.heap, id(options)),
+        Err(Fault::Cancelled)
+    ));
+}
