@@ -1,0 +1,199 @@
+//! `InstanceofOperator` and `Function.prototype[Symbol.hasInstance]`.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use access::Get;
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use heap::{Heap, HeapHost, ObjectKind};
+use intrinsic::{Builtin, FunctionMethod, WellKnownSymbol};
+use policy::{Budget, Fault, Resource};
+use value::{ObjectId, PropertyKey, Value};
+
+const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
+
+/// The getter or method may mutate either object's prototype. Keep only
+/// identities across a callback and read the prototype chain afterwards.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Phase);
+
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Method { target: ObjectId, value: Value },
+    Prototype(ObjectId),
+    Result,
+}
+
+#[derive(Clone, Copy)]
+enum Check {
+    Operator,
+    Method(Value),
+    Ordinary,
+}
+
+/// ECMA-262 `InstanceofOperator`. A custom method also works on a
+/// non-callable object and receives the original left-hand operand.
+pub fn operator<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    value: Value,
+    constructor: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let Value::Object(target) = constructor else {
+        return Ok(TYPE_ERROR);
+    };
+    check(host, budget, heap, target, value, Check::Operator)
+}
+
+/// ECMA-262 `OrdinaryHasInstance`, including its false result for
+/// non-callable receivers. Do not consult the receiver's custom handler.
+pub fn ordinary<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    constructor: Value,
+    value: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let Value::Object(target) = constructor else {
+        return Ok(boolean(false));
+    };
+    check(host, budget, heap, target, value, Check::Ordinary)
+}
+
+pub fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let input = match result {
+        Ok(input) => input,
+        Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
+    };
+    match resume.0 {
+        Phase::Method { target, value } => {
+            check(host, budget, heap, target, value, Check::Method(input))
+        }
+        Phase::Prototype(object) => contains(host, budget, heap, object, input),
+        Phase::Result => Ok(boolean(coerce::to_boolean(heap, input)?)),
+    }
+}
+
+fn check<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    value: Value,
+    operation: Check,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let handler = match operation {
+        Check::Operator => {
+            let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::HasInstance)?);
+            match access::get(host, budget, heap, target, key)? {
+                Get::Getter(callee) => {
+                    return Ok(CallStep::Call {
+                        callee,
+                        receiver: Value::Object(target),
+                        args: Arguments::None,
+                        resume: Resume(Phase::Method { target, value }),
+                    });
+                }
+                Get::Value(method) => Some(method),
+            }
+        }
+        Check::Method(method) => Some(method),
+        Check::Ordinary => None,
+    };
+    let kind = heap.kind(target)?;
+    if let Some(method) = handler {
+        match method {
+            Value::Null | Value::Undefined if kind.is_callable() => {}
+            Value::Object(callee) => {
+                let callee_kind = heap.kind(callee)?;
+                if !callee_kind.is_callable() {
+                    return Ok(TYPE_ERROR);
+                }
+                if !matches!(
+                    callee_kind,
+                    ObjectKind::Builtin(Builtin::Function(FunctionMethod::HasInstance))
+                ) {
+                    return Ok(CallStep::Call {
+                        callee,
+                        receiver: Value::Object(target),
+                        args: Arguments::One(value),
+                        resume: Resume(Phase::Result),
+                    });
+                }
+            }
+            Value::Undefined
+            | Value::Null
+            | Value::Boolean(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Symbol(_)
+            | Value::BigInt(_) => return Ok(TYPE_ERROR),
+        }
+    }
+    if !kind.is_callable() {
+        return Ok(boolean(false));
+    }
+    let Value::Object(object) = value else {
+        return Ok(boolean(false));
+    };
+    let Some(prototype) = heap.find(host, budget, &b"prototype".map(u16::from))? else {
+        return Ok(TYPE_ERROR);
+    };
+    match access::get(host, budget, heap, target, PropertyKey::String(prototype))? {
+        Get::Getter(callee) => Ok(CallStep::Call {
+            callee,
+            receiver: Value::Object(target),
+            args: Arguments::None,
+            resume: Resume(Phase::Prototype(object)),
+        }),
+        Get::Value(prototype) => contains(host, budget, heap, object, prototype),
+    }
+}
+
+fn contains<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    mut object: ObjectId,
+    prototype: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Value::Object(prototype) = prototype else {
+        return Ok(TYPE_ERROR);
+    };
+    while let Some(next) = heap.prototype(object)? {
+        budget.charge(host, Resource::Fuel, 1)?;
+        if next == prototype {
+            return Ok(boolean(true));
+        }
+        object = next;
+    }
+    Ok(boolean(false))
+}
+
+const fn boolean(value: bool) -> CallStep<Resume> {
+    CallStep::Complete(BuiltinStep::Return(Value::Boolean(value)))
+}

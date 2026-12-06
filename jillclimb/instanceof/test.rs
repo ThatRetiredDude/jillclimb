@@ -1,0 +1,241 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use call::{BuiltinStep, CallStep, ErrorKind};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use instanceof::Resume;
+use intrinsic::{Builtin, FunctionMethod, Intrinsic, WellKnownSymbol};
+use policy::{Budget, Fault, Limit, Policy, Resource};
+use property::{Descriptor, Kind};
+use value::{ObjectId, PropertyKey, Value};
+
+const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+
+struct Realm {
+    heap: Heap<Local>,
+    budget: Budget,
+}
+
+impl Realm {
+    fn new() -> Self {
+        let mut budget = Budget::new(&Policy::default());
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 24, 0)).unwrap();
+        Self { heap, budget }
+    }
+
+    fn obj(&mut self, kind: ObjectKind, proto: Option<ObjectId>) -> ObjectId {
+        self.heap
+            .create_object(&Local, &mut self.budget, kind, proto)
+            .unwrap()
+    }
+
+    fn intrinsic(&self, id: Intrinsic) -> ObjectId {
+        self.heap.intrinsic(id).unwrap()
+    }
+
+    fn define(&mut self, id: ObjectId, key: PropertyKey, kind: Kind) {
+        let data = Descriptor {
+            kind,
+            configurable: true,
+            enumerable: false,
+        };
+        assert!(
+            self.heap
+                .define(&Local, &mut self.budget, id, key, data.into())
+                .unwrap()
+        );
+    }
+
+    fn op(&mut self, value: Value, constructor: Value) -> CallStep<Resume> {
+        instanceof::operator(&Local, &mut self.budget, &self.heap, value, constructor).unwrap()
+    }
+
+    fn ordinary(&mut self, constructor: Value, value: Value) -> CallStep<Resume> {
+        instanceof::ordinary(&Local, &mut self.budget, &self.heap, constructor, value).unwrap()
+    }
+
+    fn resume(&mut self, state: Resume, result: Result<Value, Value>) -> CallStep<Resume> {
+        instanceof::resume(&Local, &mut self.budget, &self.heap, state, result).unwrap()
+    }
+}
+
+fn done(step: CallStep<Resume>) -> BuiltinStep {
+    let CallStep::Complete(result) = step else {
+        panic!("unexpected callback: {step:?}");
+    };
+    result
+}
+
+fn returned(value: bool) -> BuiltinStep {
+    BuiltinStep::Return(Value::Boolean(value))
+}
+
+/// The prototype must occur strictly above the instance in its chain.
+/// Neither a primitive instance nor a non-callable ordinary receiver triggers
+/// prototype lookup. The operator also rejects an invalid right operand.
+#[test]
+fn ordinary_prototypes() {
+    let mut realm = Realm::new();
+    let proto = realm.intrinsic(Intrinsic::TypeErrorPrototype);
+    let error = Value::Object(realm.obj(ObjectKind::Error, Some(proto)));
+    for constructor in [Intrinsic::TypeError, Intrinsic::Error, Intrinsic::Object] {
+        let ctor = Value::Object(realm.intrinsic(constructor));
+        assert_eq!(done(realm.op(error, ctor)), returned(true));
+        assert_eq!(done(realm.op(Value::Null, ctor)), returned(false));
+    }
+    let ctor = Value::Object(realm.intrinsic(Intrinsic::TypeError));
+    assert_eq!(done(realm.op(Value::Object(proto), ctor)), returned(false));
+    for non_callable in [Value::Null, Value::Number(1.0), error] {
+        assert_eq!(done(realm.op(error, non_callable)), TYPE_ERROR);
+        assert_eq!(done(realm.ordinary(non_callable, error)), returned(false));
+    }
+    let function = Value::Object(realm.intrinsic(Intrinsic::FunctionPrototype));
+    assert_eq!(done(realm.op(error, function)), TYPE_ERROR);
+    assert_eq!(done(realm.op(Value::Null, function)), returned(false));
+}
+
+/// `Symbol.hasInstance` can be inherited by a non-callable target. Both the
+/// getter and the method receive the target, and exceptions bypass `ToBoolean`.
+#[test]
+fn custom_method() {
+    let mut realm = Realm::new();
+    let base = realm.obj(ObjectKind::Ordinary, None);
+    let target = Value::Object(realm.obj(ObjectKind::Ordinary, Some(base)));
+    let symbol = PropertyKey::Symbol(realm.heap.well_known(WellKnownSymbol::HasInstance).unwrap());
+    let getter = realm.intrinsic(Intrinsic::Object);
+    let method = realm.intrinsic(Intrinsic::Array);
+    realm.define(
+        base,
+        symbol,
+        Kind::Accessor {
+            get: Some(getter),
+            set: None,
+        },
+    );
+    let instance = Value::Number(123.0);
+    assert_eq!(done(realm.ordinary(target, instance)), returned(false));
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = realm.op(instance, target)
+    else {
+        panic!("expected getter");
+    };
+    assert_eq!(callee, getter);
+    assert_eq!(receiver, target);
+    assert!(args.as_ref().is_empty());
+    assert_eq!(
+        done(realm.resume(resume, Err(instance))),
+        BuiltinStep::Throw(instance)
+    );
+    for bad in [Value::Null, Value::Undefined, Value::Boolean(false), target] {
+        assert_eq!(done(realm.resume(resume, Ok(bad))), TYPE_ERROR);
+    }
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = realm.resume(resume, Ok(Value::Object(method)))
+    else {
+        panic!("expected custom method");
+    };
+    assert_eq!(callee, method);
+    assert_eq!(receiver, target);
+    assert_eq!(args.as_ref(), [instance]);
+    assert_eq!(done(realm.resume(resume, Ok(target))), returned(true));
+    assert_eq!(
+        done(realm.resume(resume, Ok(Value::Number(-0.0)))),
+        returned(false)
+    );
+    assert_eq!(
+        done(realm.resume(resume, Err(instance))),
+        BuiltinStep::Throw(instance)
+    );
+}
+
+/// An accessor for prototype may change the instance's chain before returning.
+/// It runs only for object instances and must return an object.
+#[test]
+fn prototype_accessor() {
+    let mut realm = Realm::new();
+    let ctor = realm.obj(
+        ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call)),
+        None,
+    );
+    let instance = realm.obj(ObjectKind::Ordinary, None);
+    let getter = realm.intrinsic(Intrinsic::Object);
+    let prototype = realm
+        .heap
+        .find(&Local, &mut realm.budget, &b"prototype".map(u16::from))
+        .unwrap()
+        .unwrap();
+    realm.define(
+        ctor,
+        PropertyKey::String(prototype),
+        Kind::Accessor {
+            get: Some(getter),
+            set: None,
+        },
+    );
+    assert_eq!(
+        done(realm.op(Value::Null, Value::Object(ctor))),
+        returned(false)
+    );
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = realm.op(Value::Object(instance), Value::Object(ctor))
+    else {
+        panic!("expected getter");
+    };
+    assert_eq!(callee, getter);
+    assert_eq!(receiver, Value::Object(ctor));
+    assert!(args.as_ref().is_empty());
+    assert_eq!(done(realm.resume(resume, Ok(Value::Null))), TYPE_ERROR);
+    let proto = realm.intrinsic(Intrinsic::ObjectPrototype);
+    assert!(
+        realm
+            .heap
+            .set_prototype(&Local, &mut realm.budget, instance, Some(proto))
+            .unwrap()
+    );
+    assert_eq!(
+        done(realm.resume(resume, Ok(Value::Object(proto)))),
+        returned(true)
+    );
+}
+
+/// Prototype traversal must charge every edge, including the last one.
+#[test]
+fn bounded_chain() {
+    let mut realm = Realm::new();
+    let ctor = Value::Object(realm.intrinsic(Intrinsic::Object));
+    let mut instance = realm.intrinsic(Intrinsic::ObjectPrototype);
+    ready(realm.heap.reserve(&Local, &mut realm.budget, 1000, 0)).unwrap();
+    for _ in 0..1000 {
+        instance = realm.obj(ObjectKind::Ordinary, Some(instance));
+    }
+    let value = Value::Object(instance);
+    let before = realm.budget.used(Resource::Fuel);
+    assert_eq!(done(realm.op(value, ctor)), returned(true));
+    let needed = realm.budget.used(Resource::Fuel) - before;
+    assert!(needed >= 1000);
+    let mut policy = Policy::permissive();
+    for limit in [0, needed - 1, needed] {
+        policy.set(Resource::Fuel, Limit::Finite(limit));
+        let mut meter = Budget::new(&policy);
+        let result = instanceof::operator(&Local, &mut meter, &realm.heap, value, ctor);
+        if limit < needed {
+            assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+        } else {
+            assert_eq!(done(result.unwrap()), returned(true));
+        }
+    }
+}
