@@ -58,6 +58,7 @@ enum Next {
     Math(math_builtin::Resume),
     Object(object_builtin::Resume),
     Reflect(reflect_builtin::Resume),
+    RegExp(regexp_builtin::Resume),
     String(string_call::Resume),
     Symbol(symbol_builtin::Resume),
     Uri(uri_builtin::Resume),
@@ -171,6 +172,12 @@ where
             error_builtin::begin(host, budget, heap, method, call)
         );
     }
+    if let Builtin::RegExp(method) = builtin {
+        return invoke!(
+            RegExp,
+            regexp_builtin::begin(host, budget, heap, method, call)
+        );
+    }
     if let Builtin::String(method) = builtin {
         return invoke!(String, string_call::begin(host, budget, heap, method, call));
     }
@@ -267,6 +274,10 @@ where
             Error,
             error_builtin::resume(host, budget, heap, next, call, result)
         ),
+        Next::RegExp(next) => invoke!(
+            RegExp,
+            regexp_builtin::resume(host, budget, heap, next, result)
+        ),
         Next::String(next) => invoke!(
             String,
             string_call::resume(host, budget, heap, next, call, result)
@@ -354,9 +365,6 @@ where
     // IntoFuture temporaries would otherwise reserve stack space for every arm.
     if let Builtin::Intl(method) = builtin {
         return pin!(intl_builtin::call(host, budget, heap, method, call)).await;
-    }
-    if let Builtin::RegExp(method) = builtin {
-        return pin!(regexp_builtin::dispatch(host, budget, heap, method, call)).await;
     }
     if let Builtin::Json(method) = builtin {
         return pin!(json_builtin::call(host, budget, heap, method, call)).await;

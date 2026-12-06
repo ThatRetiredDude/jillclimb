@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
 
 /// Intrinsic hooks select and collect matches, preserve search state and
 /// apply substitutions and captured separators through real guest calls.
@@ -50,4 +52,130 @@ fn lazy_matches() {
         let program = run(compile(&Local, script, CompileOptions::default(), &policy)).unwrap();
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
     }
+}
+
+/// Pattern getters, source and flags conversions and a later compile
+/// observe guest code in order. Each creation keeps its own matcher.
+#[test]
+fn guest_constructor_and_compile() {
+    let script = r#"
+        let order = "";
+        const pattern = {};
+        Object.defineProperty(pattern, Symbol.match, {get: function () {
+            order += "M"; return true;
+        }});
+        Object.defineProperty(pattern, "source", {get: function () {
+            order += "S"; return {toString: function () { order += "s"; return "x"; }};
+        }});
+        Object.defineProperty(pattern, "flags", {get: function () {
+            order += "F"; return {toString: function () { order += "f"; return "i"; }};
+        }});
+        const re = new RegExp(pattern);
+        const old = re.test("X");
+        re.compile({toString: function () { order += "c"; return "y"; }});
+        order === "MSFsfc" && old && re.test("y") && !re.test("X")
+    "#;
+    let program = run(compile(
+        &Local,
+        script,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// A custom exec receives a converted string. A guest exception bypasses
+/// remaining operations, and a primitive match result raises a type error.
+#[test]
+fn guest_exec() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let script = r#"
+        let order = "";
+        const re = new RegExp("x");
+        const input = {toString: function () { order += "i"; return 234; }};
+        Object.defineProperty(re, "exec", {get: function () {
+            order += "e";
+            return function (v) {
+                order += "c";
+                if (v === "234") return {};
+                if (v === "throw") throw 77;
+                return false;
+            };
+        }});
+        const hit = re.test(input);
+        let thrown = false;
+        try { re.test("throw"); } catch (n) { thrown = n === 77; }
+        let rejected = false;
+        try { re.test(false); } catch (e) { rejected = e instanceof TypeError; }
+        hit && thrown && rejected && order === "iececec"
+    "#;
+    let program = run(compile(&Local, script, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// The intrinsic flags getter and stringifier must reflect overrides.
+#[test]
+fn guest_flag_and_source_getters() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let script = r#"
+        const re = new RegExp("a", "g");
+        let order = "";
+        Object.defineProperty(re, "global", {get: function () { order += "g"; return false; }});
+        Object.defineProperty(re, "unicodeSets", {get: function () { order += "v"; return true; }});
+        Object.defineProperty(re, "source", {get: function () { order += "s"; return 13; }});
+        const flags = re.flags;
+        const text = re.toString();
+        flags === "v" && text === "/13/v" && order === "gvsgv"
+    "#;
+    let program = run(compile(&Local, script, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Nested guest overrides share the metered frame stack. Exhaustion
+/// remains terminal inside guest catch, even from the permissive preset.
+#[test]
+fn nested_guest_exec() {
+    let script = r#"
+        const re = new RegExp("7");
+        let remaining = 48;
+        re.exec = function (s) {
+            if (remaining === 0) return RegExp.prototype.exec.call(re, s);
+            remaining -= 1;
+            if (re.test(s)) return {};
+            return null;
+        };
+        let hit = false;
+        try { hit = re.test(7); } catch (e) { hit = false; }
+        hit && remaining === 0
+    "#;
+    let program = run(compile(
+        &Local,
+        script,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            for mut policy in [Policy::default(), Policy::permissive()] {
+                let realm = Realm::new(&Local, &policy);
+                assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+                policy.set(Resource::Frames, Limit::Finite(20));
+                let realm = Realm::new(&Local, &policy);
+                assert!(matches!(
+                    run(realm.execute(&program)),
+                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+                ));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
