@@ -5,7 +5,7 @@
 
 use core::pin::pin;
 
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use coerce::{to_number, to_string};
 use heap::{Heap, HeapHost};
 use intrinsic::{Intrinsic, StringMethod};
@@ -15,7 +15,8 @@ use primitive::Hint;
 use to_object::Prototype;
 use value::{StringId, Value};
 
-const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
+const TYPE: WorkStep<Resume> =
+    WorkStep::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 
 /// The VM owns the original arguments. Only completed conversions and
 /// the pending operation are saved on the metered guest stack.
@@ -27,6 +28,7 @@ enum Pending {
     Primitive(State, primitive::Resume),
     Pattern(State, string_regexp::Resume),
     Prototype(Option<StringId>),
+    Replace(string_replace::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -128,12 +130,12 @@ impl State {
         Ok(())
     }
 
-    fn primitive(self, step: CallStep<primitive::Resume>) -> CallStep<Resume> {
-        step.map_resume(|pending| Resume(Pending::Primitive(self, pending)))
+    fn primitive(self, step: CallStep<primitive::Resume>) -> WorkStep<Resume> {
+        WorkStep::Run(step.map_resume(|pending| Resume(Pending::Primitive(self, pending))))
     }
 
-    fn pattern(self, step: CallStep<string_regexp::Resume>) -> CallStep<Resume> {
-        step.map_resume(|pending| Resume(Pending::Pattern(self, pending)))
+    fn pattern(self, step: CallStep<string_regexp::Resume>) -> WorkStep<Resume> {
+        WorkStep::Run(step.map_resume(|pending| Resume(Pending::Pattern(self, pending))))
     }
 }
 
@@ -231,6 +233,53 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
+    single(pin!(begin_work(host, budget, heap, method, call)).await?)
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    call: Call<'_>,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    single(
+        pin!(resume_work(
+            host,
+            budget,
+            heap,
+            call,
+            &mut [],
+            resume,
+            result
+        ))
+        .await?,
+    )
+}
+
+const fn single<E>(step: WorkStep<Resume>) -> Result<CallStep<Resume>, Fault<E>> {
+    match step {
+        WorkStep::Run(step) => Ok(step),
+        WorkStep::Prepare { .. } => Err(Fault::Unsupported),
+    }
+}
+
+/// Replacement methods can request one register window after observable
+/// symbol hooks and argument conversions have finished.
+pub async fn begin_work<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: StringMethod,
+    call: Call<'_>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     budget.check(host)?;
     if method != StringMethod::Constructor && call.new_target.is_some() {
         return Ok(TYPE);
@@ -268,14 +317,15 @@ where
     pin!(advance(host, budget, heap, state, call, None)).await
 }
 
-pub async fn resume<H>(
+pub async fn resume_work<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    resume: Resume,
     call: Call<'_>,
+    registers: &mut [Value],
+    resume: Resume,
     result: Result<Value, Value>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -283,14 +333,25 @@ where
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     let (state, converted) = match resume.0 {
+        Pending::Replace(pending) => {
+            let step = pin!(string_replace::resume(
+                host, budget, heap, call, registers, pending, result
+            ))
+            .await?;
+            return Ok(step.map_resume(|pending| Resume(Pending::Replace(pending))));
+        }
         Pending::Prototype(source) => {
             let value = match result {
-                Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
+                Err(thrown) => {
+                    return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(
+                        thrown,
+                    ))));
+                }
                 Ok(value) => value,
             };
             let prototype = to_object::prototype_value(heap, value, Intrinsic::StringPrototype)?;
             let wrapper = pin!(string_builtin::wrap(host, budget, heap, source, prototype)).await?;
-            return Ok(CallStep::Complete(wrapper));
+            return Ok(WorkStep::Run(CallStep::Complete(wrapper)));
         }
         Pending::Primitive(state, pending) => {
             let step = pin!(primitive::resume(host, budget, heap, pending, result)).await?;
@@ -325,7 +386,7 @@ async fn advance<H>(
     mut state: State,
     call: Call<'_>,
     mut converted: Option<Value>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -398,17 +459,17 @@ where
             Prototype::Ready(prototype) => {
                 let wrapper =
                     pin!(string_builtin::wrap(host, budget, heap, source, prototype)).await?;
-                Ok(CallStep::Complete(wrapper))
+                Ok(WorkStep::Run(CallStep::Complete(wrapper)))
             }
-            Prototype::Getter(callee) => Ok(CallStep::Call {
+            Prototype::Getter(callee) => Ok(WorkStep::Run(CallStep::Call {
                 callee,
                 receiver: Value::Object(target),
                 args: Arguments::None,
                 resume: Resume(Pending::Prototype(source)),
-            }),
+            })),
         };
     }
-    // TODO(anp) use frame scratch for arbitrary variadic guest conversions.
+    // Variadic built-ins have a separate path for guest conversions.
     let args = if matches!(state.plan, Plan::Native | Plan::Subject) || call.args.is_empty() {
         call.args
     } else {
@@ -419,10 +480,21 @@ where
         args,
         ..call
     };
+    if matches!(state.plan, Plan::Replace) {
+        let step = pin!(string_replace::begin(
+            host,
+            budget,
+            heap,
+            state.method,
+            call
+        ))
+        .await?;
+        return Ok(step.map_resume(|pending| Resume(Pending::Replace(pending))));
+    }
     let result = if state.method == StringMethod::Normalize {
         pin!(intl_builtin::normalize(host, budget, heap, call)).await?
     } else {
         pin!(string_builtin::call(host, budget, heap, state.method, call)).await?
     };
-    Ok(CallStep::Complete(result))
+    Ok(WorkStep::Run(CallStep::Complete(result)))
 }

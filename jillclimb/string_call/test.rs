@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
@@ -161,6 +161,25 @@ impl Realm {
         );
         resume
     }
+
+    fn work(
+        &mut self,
+        call: Call<'_>,
+        registers: &mut [Value],
+        resume: Resume,
+        result: Value,
+    ) -> WorkStep<Resume> {
+        ready(string_call::resume_work(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            call,
+            registers,
+            resume,
+            Ok(result),
+        ))
+        .unwrap()
+    }
 }
 
 fn invoke(receiver: Value, args: &[Value]) -> Call<'_> {
@@ -176,6 +195,13 @@ fn done(step: CallStep<Resume>) -> BuiltinStep {
         panic!("{step:?}")
     };
     outcome
+}
+
+fn run(step: WorkStep<Resume>) -> CallStep<Resume> {
+    let WorkStep::Run(step) = step else {
+        panic!("{step:?}")
+    };
+    step
 }
 
 /// Coercions proceed from the subject through both endpoints. An object
@@ -445,4 +471,49 @@ fn prototype_after_conversion() {
         done(realm.resume(pending, call, Err(text))),
         BuiltinStep::Throw(text)
     );
+}
+
+/// A missing replacement hook resumes subject and needle coercion before
+/// register preparation. Callback results are converted in order and literal.
+#[test]
+fn replacement_callbacks_follow_hook_and_argument_coercion() {
+    let mut realm = Realm::new();
+    let subject = realm.object();
+    let search = realm.object();
+    let result = realm.object();
+    let text = realm.text("abb");
+    let needle = realm.text("b");
+    let dollar = realm.text("$&");
+    realm.add_getter(search, WellKnownSymbol::Replace);
+    let args = [search, Value::Object(realm.convert)];
+    let call = invoke(subject, &args);
+    let step = ready(string_call::begin_work(
+        &Local,
+        &mut realm.budget,
+        &mut realm.heap,
+        StringMethod::ReplaceAll,
+        call,
+    ))
+    .unwrap();
+    let pending = realm.called(run(step), search, &[]);
+    let step = realm.work(call, &mut [], pending, Value::Undefined);
+    let pending = realm.pending(run(step), subject, "string");
+    let step = realm.work(call, &mut [], pending, text);
+    let pending = realm.pending(run(step), search, "string");
+    let WorkStep::Prepare { slots: 2, resume } = realm.work(call, &mut [], pending, needle) else {
+        panic!()
+    };
+    let mut registers = [Value::Undefined; 2];
+    let mut step = realm.work(call, &mut registers, resume, Value::Undefined);
+    for (offset, value) in [(1.0, dollar), (2.0, Value::Number(9.0))] {
+        let pending = realm.called(
+            run(step),
+            Value::Undefined,
+            &[needle, Value::Number(offset), text],
+        );
+        step = realm.work(call, &mut registers, pending, result);
+        let pending = realm.pending(run(step), result, "string");
+        step = realm.work(call, &mut registers, pending, value);
+    }
+    assert_eq!(done(run(step)), BuiltinStep::Return(realm.text("a$&9")));
 }

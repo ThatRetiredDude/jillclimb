@@ -15,6 +15,7 @@ interpreter_library(
         "//jillclimb/primitive",
         "//jillclimb/regexp/string_regexp",
         "//jillclimb/string_builtin",
+        "//jillclimb/string_replace",
         "//jillclimb/to_object",
         "//jillclimb/value",
     ],
