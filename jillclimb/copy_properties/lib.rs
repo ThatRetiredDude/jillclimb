@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use access_vm::Action;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use heap::{Heap, HeapHost, KeyBuilder, Keys, ObjectKind, snapshot_keys};
+use heap::{Heap, HeapHost, KeyBuilder, Keys, ObjectKind, PropertyRead, snapshot_keys};
 use intrinsic::ReflectMethod;
 use key_list::{Array, as_key, as_value};
 use key_scope::KeyScope;
@@ -49,21 +49,23 @@ impl Cursor {
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
-    ) -> Result<Option<PropertyKey>, Fault<H::Error>>
+    ) -> Result<Next, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        if self.intercept {
-            return self.keys.next(host, budget, heap);
-        }
         while let Some(key) = self.keys.next(host, budget, heap)? {
-            if let Some(desc) = heap.own(host, budget, self.source, key)?
-                && desc.enumerable
-            {
-                return Ok(Some(key));
+            if self.intercept {
+                return Ok(Next::Describe(key));
+            }
+            match heap.read_own(host, budget, self.source, key)? {
+                PropertyRead::Present(desc) if desc.enumerable => return Ok(Next::Read(key)),
+                PropertyRead::Uninitialized => {
+                    return Ok(Next::Done(BuiltinStep::Error(ErrorKind::Reference)));
+                }
+                PropertyRead::Absent | PropertyRead::Present(_) => {}
             }
         }
-        Ok(None)
+        Ok(Next::Done(BuiltinStep::Return(Value::Object(self.target))))
     }
 
     /// Extend the protected frame after its exclusion prefix. The guest
@@ -175,10 +177,15 @@ impl Cursor {
                     (target, key, Phase::Write, action)
                 }
                 None | Some((Phase::Write, CallStep::Complete(BuiltinStep::Return(_)))) => {
-                    let key = if let Some(key) = enumerable.take() {
-                        key
-                    } else if let Some(key) = self.next(host, budget, heap)? {
-                        if self.intercept {
+                    let next = if let Some(key) = enumerable.take() {
+                        Next::Read(key)
+                    } else {
+                        self.next(host, budget, heap)?
+                    };
+                    let key = match next {
+                        Next::Read(key) => key,
+                        Next::Done(outcome) => break outcome,
+                        Next::Describe(key) => {
                             return reflect(
                                 heap,
                                 ReflectMethod::GetOwnPropertyDescriptor,
@@ -189,9 +196,6 @@ impl Cursor {
                                 },
                             );
                         }
-                        key
-                    } else {
-                        break BuiltinStep::Return(target);
                     };
                     (
                         Value::Object(self.source),
@@ -216,6 +220,12 @@ impl Cursor {
         };
         Ok(CallStep::Complete(done))
     }
+}
+
+enum Next {
+    Describe(PropertyKey),
+    Read(PropertyKey),
+    Done(BuiltinStep),
 }
 
 #[derive(Clone, Copy, Debug)]
