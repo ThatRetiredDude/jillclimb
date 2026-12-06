@@ -8,8 +8,8 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb::{
-    CodeHost, EnvironmentHost, EnvironmentSlot, HeapHost, HeapSlot, Host, LowerFrame, LowerHost,
-    Node, ParseFrame, ParseHost, Runtime, Value,
+    CodeHost, Cursor, EnvironmentHost, EnvironmentSlot, Frame, FrameHost, HeapHost, HeapSlot, Host,
+    LowerFrame, LowerHost, Node, ParseFrame, ParseHost, Runtime, Value,
 };
 
 /// A host for bounded, deterministic tests. Its storage requests complete
@@ -79,7 +79,15 @@ impl EnvironmentHost for Local {
 
 impl Runtime for Local {
     type Lock<T> = Cell<Option<T>>;
+}
+
+impl FrameHost<Cursor> for Local {
     type Registers = Vec<Value>;
+    type Frames = Vec<Frame<Cursor>>;
+
+    async fn frames(&self, slots: usize) -> Result<Self::Frames, Self::Error> {
+        storage(slots)
+    }
 
     async fn registers(&self, slots: usize) -> Result<Self::Registers, Self::Error> {
         storage(slots)

@@ -9,11 +9,13 @@ use parser::ParseError;
 use policy::Budget;
 
 pub use bytecode::{CodeHost, CompileOptions, Goal, Program};
+pub use cursor::Cursor;
 pub use environment::{EnvironmentHost, EnvironmentSlot};
+pub use frames::{Frame, FrameHost};
 pub use heap::{HeapHost, HeapSlot};
 pub use lower::{LowerFrame, LowerHost};
 pub use parser::{Kind, Node, ParseFrame, ParseHost, Tree};
-pub use policy::{Fault, Host, Limit, Policy, Resource};
+pub use policy::{Capability, Fault, Host, Limit, Policy, Resource};
 pub use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 pub use vm::{ExecutionError, Lock, Realm, Runtime};
 
