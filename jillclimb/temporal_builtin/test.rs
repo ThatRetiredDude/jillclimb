@@ -118,3 +118,10 @@ fn zone_options() {
         check(&realm, script);
     }
 }
+
+/// Temporal continuations share storage with other VM activations.
+#[test]
+fn continuation_layout() {
+    assert!(align_of::<temporal_builtin::Resume>() <= align_of::<u64>());
+    assert!(size_of::<temporal_builtin::Resume>() <= 160);
+}

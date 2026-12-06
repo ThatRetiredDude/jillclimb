@@ -28,6 +28,7 @@ host_test(
     size = "small",
     src = "test.rs",
     deps = [
+        ":temporal_builtin",
         "//conformance/host",
         "//jillclimb",
         "//jillclimb/temporal_test",

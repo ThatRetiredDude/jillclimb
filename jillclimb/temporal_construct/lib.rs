@@ -14,7 +14,7 @@ use heap::HeapHost;
 use intrinsic::{Builtin, InstantMethod};
 use policy::{Fault, Resource};
 use primitive::Hint;
-use temporal::{Calendar, Date, DateTime, Instant, Slots, Time};
+use temporal::{Calendar, Date, DateTime, Instant, Slots, Temporal, Time};
 use temporal_object::{Class, Context, Error, Identifier, Instance, Integer};
 use value::Value;
 
@@ -26,7 +26,10 @@ pub struct Resume(After);
 #[derive(Clone, Copy, Debug)]
 enum After {
     Number(Input, primitive::Resume),
-    Prototype(Instance),
+    Prototype(Temporal),
+    // The derived i128 total would increase the alignment of every VM
+    // frame. Reconstruct it from the validated fields after the callback.
+    DurationPrototype([f64; 10]),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -178,7 +181,11 @@ where
             }
             Ok(step.map_resume(|next| Resume(After::Number(input, next))))
         }
-        After::Prototype(instance) => pin!(create(cx, instance, value)).await,
+        After::Prototype(t) => pin!(create(cx, Instance::Value(t), value)).await,
+        After::DurationPrototype(fields) => {
+            let duration = Duration::new(fields).ok_or(Fault::InvalidState)?;
+            pin!(create(cx, Instance::Duration(duration), value)).await
+        }
     }
 }
 
@@ -252,7 +259,10 @@ where
                     callee,
                     receiver: Value::Object(target),
                     args: Arguments::None,
-                    resume: Resume(After::Prototype(instance)),
+                    resume: Resume(match instance {
+                        Instance::Value(t) => After::Prototype(t),
+                        Instance::Duration(d) => After::DurationPrototype(d.fields()),
+                    }),
                 });
             }
         }
