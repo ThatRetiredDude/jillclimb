@@ -162,6 +162,68 @@ fn acquisition_errors() {
     );
 }
 
+/// Malformed step results and throwing result accessors close the other
+/// live inputs, preserve the error, and complete the helper permanently.
+#[test]
+fn abrupt_step_results() {
+    check(
+        r#"
+        let closed=0, errors=0;
+        for (const next of [()=>0, ()=>({get done(){throw 9}}), ()=>({get value(){throw 9}})]) {
+            const h=Iterator.zip([{next,return(){throw 8}},{return(){closed++;return false}}]);
+            try { h.next() } catch(e) { if (closed===1 ? e instanceof TypeError : e===9)errors++ }
+            if (!h.next().done) throw 7;
+        }
+        closed===3 && errors===3;
+    "#,
+    );
+}
+
+/// Separate captures of the same object can have different next methods.
+/// The first invalid return result wins over a later close exception.
+#[test]
+fn aliased_inputs() {
+    check(
+        r#"
+        let reads=0, log='';
+        const x={
+            get next(){const done=++reads===2; return ()=>({done})},
+            return(){log+='x'; throw 1}
+        };
+        const y={next(){return {}}, return(){log+='y'; return false}};
+        const h=Iterator.zip([x,y,x]);
+        let typed=false;
+        try {h.next()} catch(e){typed=e instanceof TypeError}
+        reads===2 && typed && log==='yx' && h.next().done;
+    "#,
+    );
+}
+
+/// Reject non-object iterators immediately, never close a failed
+/// acquisition and never inspect a completed padding result's value.
+#[test]
+fn incomplete_acquisition() {
+    check(
+        r#"
+        let closed=0, errors=0;
+        try { Iterator.zip([{[Symbol.iterator](){return false}}]) }
+        catch(e) { if (e instanceof TypeError)errors++ }
+        const item={[Symbol.iterator](){
+            return {get next(){throw 9}, return(){closed++;return {}}}
+        }};
+        try { Iterator.zipKeyed({item}) } catch(e) { if(e===9)errors++ }
+        const padding={
+            [Symbol.iterator](){return this},
+            next(){return {done:true, get value(){throw 7}}},
+            return(){closed++;return {}}
+        };
+        const h=Iterator.zip([[],[1]],{mode:'longest',padding});
+        const row=h.next().value;
+        errors===2 && closed===0 && row[0]===undefined && row[1]===1 && h.next().done;
+    "#,
+    );
+}
+
 /// Keyed zip snapshots all keys, rechecks enumerability after each
 /// effect, omits undefined entries and creates null-prototype rows.
 #[test]
