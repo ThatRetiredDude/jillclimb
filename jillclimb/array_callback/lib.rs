@@ -4,9 +4,8 @@
 
 use core::pin::pin;
 
-use access::Get;
 use array_visit::{Indices, Visit};
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::to_boolean;
 use heap::{Heap, HeapHost};
 use intrinsic::ArrayMethod;
@@ -27,8 +26,9 @@ pub struct Resume(Next);
 enum Next {
     Length(Start, array_length::Resume),
     Species(Items, Transform, array_species::Resume),
-    Element(Iteration, Length),
+    Element(Iteration, Length, array_read::Resume),
     Callback(Iteration, Length, Value),
+    Write(Iteration, array_write::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -81,7 +81,16 @@ struct Iteration {
 }
 
 impl Iteration {
-    fn element(mut self, index: Length, value: Value) -> Work {
+    fn element(mut self, index: Length, step: array_read::Step) -> Work {
+        let value = match step {
+            array_read::Step::Absent => return Work::Scan(self),
+            array_read::Step::Value(value) => value,
+            array_read::Step::Invoke(step) => {
+                return Work::Yield(
+                    step.map_resume(|next| Resume(Next::Element(self, index, next))),
+                );
+            }
+        };
         let visit = match self.method {
             Method::Visit(visit) => visit,
             Method::Collect(_) => Visit::ForEach,
@@ -263,47 +272,46 @@ impl Work {
                         return Ok(iteration.finish());
                     };
                     let object = iteration.items.indices.object();
-                    match pin!(array_like::element_get(
+                    // FindViaPredicate reads each position, including
+                    // missing ones, without consulting HasProperty.
+                    let mode = match iteration.method {
+                        Method::Visit(Visit::Find | Visit::FindIndex) => array_read::Mode::Dense,
+                        Method::Visit(
+                            Visit::ForEach | Visit::Some | Visit::Every | Visit::Reduce,
+                        )
+                        | Method::Collect(_) => array_read::Mode::Sparse,
+                    };
+                    let step = pin!(array_read::begin(
                         host,
                         budget,
                         heap,
                         object,
-                        index.get()
+                        index.get(),
+                        mode
                     ))
-                    .await?
-                    {
-                        Some(Get::Getter(callee)) => {
-                            return Ok(getter(callee, object, Next::Element(iteration, index)));
-                        }
-                        Some(Get::Value(value)) => iteration.element(index, value),
-                        None if matches!(
-                            iteration.method,
-                            Method::Visit(Visit::Find | Visit::FindIndex)
-                        ) =>
-                        {
-                            iteration.element(index, Value::Undefined)
-                        }
-                        None => Self::Scan(iteration),
-                    }
+                    .await?;
+                    iteration.element(index, step)
                 }
                 Self::Write(mut iteration, value) => {
                     let Method::Collect(output) = &mut iteration.method else {
                         return Err(Fault::InvalidState);
                     };
-                    if output.next >= Length::MAX.get()
-                        || !pin!(array_write::define(
-                            host,
-                            budget,
-                            heap,
-                            output.object,
-                            output.next,
-                            value
-                        ))
-                        .await?
-                    {
+                    if output.next >= Length::MAX.get() {
                         return Ok(TYPE_ERROR);
                     }
+                    let step = pin!(array_write::begin(
+                        host,
+                        budget,
+                        heap,
+                        output.object,
+                        output.next,
+                        array_write::Action::Define(value)
+                    ))
+                    .await?;
                     output.next = output.next.checked_add(1).ok_or(Fault::Overflow)?;
+                    if let Some(step) = step {
+                        return Ok(step.map_resume(|next| Resume(Next::Write(iteration, next))));
+                    }
                     Self::Scan(iteration)
                 }
             }
@@ -384,19 +392,20 @@ where
             let step = pin!(array_species::resume(host, budget, heap, next, Ok(value))).await?;
             items.species(kind, step)?
         }
-        Next::Element(iteration, index) => iteration.element(index, value),
+        Next::Element(iteration, index, next) => {
+            let object = iteration.items.indices.object();
+            let step = pin!(next.resume(host, budget, heap, object, index.get(), value)).await?;
+            iteration.element(index, step)
+        }
         Next::Callback(iteration, index, element) => {
             iteration.returned(heap, index, element, value)?
         }
+        Next::Write(iteration, next) => {
+            if !next.accepted(value)? {
+                return Ok(TYPE_ERROR);
+            }
+            Work::Scan(iteration)
+        }
     };
     pin!(work.run(host, budget, heap)).await
-}
-
-const fn getter(callee: ObjectId, object: ObjectId, next: Next) -> Step {
-    Step::Call {
-        callee,
-        receiver: Value::Object(object),
-        args: Arguments::None,
-        resume: Resume(next),
-    }
 }
