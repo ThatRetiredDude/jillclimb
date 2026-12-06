@@ -1,4 +1,4 @@
-//! Check declared Test262 prerequisites independently of the subject.
+//! Read Test262 declarations and probe prerequisites apart from the subject.
 #![forbid(unsafe_code)]
 
 use std::collections::TryReserveError;
@@ -230,3 +230,9 @@ impl Host for Probe {
 impl ExtensionHost for Probe {}
 
 host::implement_storage!(Probe);
+
+/// Borrow frontmatter lines without rewriting the source. The standard
+/// line iterator handles LF and CRLF. Split any remaining lone CR too.
+pub fn frontmatter_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().flat_map(|line| line.split('\r'))
+}

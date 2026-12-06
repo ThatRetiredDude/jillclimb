@@ -7,10 +7,9 @@ use std::env;
 use std::fs;
 use std::iter::Peekable;
 use std::path::Path;
-use std::str::Lines;
 
 use harness::{Ordered, Result};
-use support::Support;
+use support::{Support, frontmatter_lines};
 
 type Files = BTreeMap<String, Vec<u8>>;
 
@@ -35,7 +34,7 @@ impl<'a> Metadata<'a> {
             includes: Vec::new(),
             expected: "ok".into(),
         };
-        let mut lines = frontmatter.lines().peekable();
+        let mut lines = frontmatter_lines(frontmatter).peekable();
         while let Some(line) = lines.next() {
             if let Some(value) = line.strip_prefix("flags:") {
                 meta.flags = list(value, &mut lines)?;
@@ -83,7 +82,10 @@ impl<'a> Metadata<'a> {
     }
 }
 
-fn list<'a>(value: &'a str, lines: &mut Peekable<Lines<'a>>) -> Result<Vec<&'a str>> {
+fn list<'a>(
+    value: &'a str,
+    lines: &mut Peekable<impl Iterator<Item = &'a str>>,
+) -> Result<Vec<&'a str>> {
     let value = value.trim();
     if value.is_empty() {
         let mut entries = Vec::new();

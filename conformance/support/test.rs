@@ -7,7 +7,7 @@ use std::io;
 
 use host::{Local, run};
 use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
-use support::Support;
+use support::{Support, frontmatter_lines};
 
 /// Exact features, dotted clauses and prototype sections all reflect
 /// the same public observations. A similar prefix is not a requirement.
@@ -79,4 +79,24 @@ fn incomplete_report() {
         error.downcast_ref::<io::Error>().unwrap().kind(),
         io::ErrorKind::WriteZero
     );
+}
+
+/// Frontmatter fields must be visible with any YAML line break. A
+/// CRLF between phase and type must not introduce an extra blank line.
+#[test]
+fn line_breaks() {
+    let fields = [
+        "esid: sec-function.prototype.tostring",
+        "includes: [helper.js]",
+        "features:",
+        "  - test",
+        "negative:",
+        "  phase: runtime",
+        "  type: TypeError",
+    ];
+    for separator in ["\r", "\r\n", "\n"] {
+        let text = fields.join(separator);
+        assert!(frontmatter_lines(&text).eq(fields));
+    }
+    assert!(frontmatter_lines("a\rb\r\n\nc").eq(["a", "b", "", "c"]));
 }
