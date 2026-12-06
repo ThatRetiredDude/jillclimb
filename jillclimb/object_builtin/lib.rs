@@ -4,7 +4,6 @@
 
 use core::pin::pin;
 
-use access::Get;
 use call::BuiltinStep::Return;
 use call::CallStep::Complete;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
@@ -338,18 +337,15 @@ where
     H: HeapHost,
 {
     let name = b"toString".map(u16::from);
-    let Some(target) = pin!(access::named_v(host, budget, heap, receiver, &name)).await? else {
-        return Ok(Complete(TYPE_ERROR));
-    };
     // Invoke uses GetV, preserving the original receiver for both calls.
-    match target {
-        Get::Value(target) => invoke(heap, target, receiver),
-        Get::Getter(callee) => Ok(CallStep::Call {
-            callee,
-            receiver,
-            args: Arguments::None,
-            resume: Resume(Action::Value(Returned::InvokeToString)),
-        }),
+    let step = pin!(proxy_trap::read_named_v(
+        host, budget, heap, receiver, &name
+    ))
+    .await?;
+    if let Complete(Return(target)) = step {
+        invoke(heap, target, receiver)
+    } else {
+        Ok(step.map_resume(|()| Resume(Action::Value(Returned::InvokeToString))))
     }
 }
 

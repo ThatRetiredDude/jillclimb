@@ -1837,3 +1837,46 @@ fn primitive_descriptor_queries() {
     let value = r.key("value");
     assert_eq!(r.read(copy, value), text);
 }
+
+/// An inherited proxy and the method it returns must both see the
+/// primitive receiver. The temporary lookup object cannot escape.
+#[test]
+fn intercepted_locale_string() {
+    let mut r = Realm::new();
+    let proxy = r.proxy();
+    let Value::Object(id) = proxy else { panic!() };
+    let parent = r.heap.intrinsic(Intrinsic::NumberPrototype).unwrap();
+    let target = r.heap.intrinsic(Intrinsic::Object).unwrap();
+    let key = r.key("toString");
+    let name = r.text("toString");
+    assert!(r.heap.delete(&Local, &mut r.budget, parent, key).unwrap());
+    assert!(
+        r.heap
+            .set_prototype(&Local, &mut r.budget, parent, Some(id))
+            .unwrap()
+    );
+    let call = Call {
+        receiver: Value::Number(7.0),
+        new_target: None,
+        args: &[],
+    };
+    let slots = r.heap.slot_count().unwrap();
+    let step = r.begin(ObjectMethod::ToLocaleString, call);
+    let next = r.request(step, Intrinsic::ReflectGet, &[proxy, name, call.receiver]);
+    assert_eq!(slots, r.heap.slot_count().unwrap());
+    let CallStep::Call {
+        callee,
+        receiver,
+        resume,
+        args: Arguments::None,
+    } = r.resume(next, call, Ok(Value::Object(target)))
+    else {
+        panic!()
+    };
+    assert_eq!(callee, target);
+    assert_eq!(receiver, call.receiver);
+    assert!(matches!(
+        r.resume(resume, call, Err(Value::Null)),
+        CallStep::Complete(BuiltinStep::Throw(Value::Null))
+    ));
+}
