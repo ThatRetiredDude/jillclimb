@@ -290,10 +290,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
         frame.charge(host, Resource::Fuel, bytes.len())?;
         let heap = pin!(self.heap(&mut frame, &mut state.heap)).await?;
         let step = if let Ok(text) = str::from_utf8(bytes) {
-            heap.reserve(host, &mut frame, 1, text.len()).await?;
+            pin!(heap.reserve(host, &mut frame, 1, text.len())).await?;
             let input = Value::String(heap.intern_str(host, &mut frame, text)?);
             lease.dirty = true;
-            builtin::dispatch(
+            pin!(builtin::dispatch(
                 host,
                 &mut frame,
                 heap,
@@ -303,7 +303,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     new_target: None,
                     args: &[input],
                 },
-            )
+            ))
             .await?
         } else {
             BuiltinStep::Error(ErrorKind::Syntax)
@@ -312,7 +312,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             BuiltinStep::Return(value) => Ok(value),
             BuiltinStep::Throw(value) => Err(ExecutionError::Exception(value)),
             BuiltinStep::Error(kind) => {
-                let value = bootstrap::guest_error(host, &mut frame, heap, kind).await?;
+                let value = pin!(bootstrap::guest_error(host, &mut frame, heap, kind)).await?;
                 lease.dirty = true;
                 Err(ExecutionError::Exception(value))
             }
