@@ -203,7 +203,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         name: &str,
         binding: HostBinding,
     ) -> Result<ObjectId, ExecutionError<H::Error>> {
-        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let Some(mut lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
         let heap = pin!(self.heap(&mut state.budget, &mut state.heap)).await?;
         let object = pin!(extension::install(
@@ -333,7 +335,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// UTF-8 and invalid JSON both produce guest syntax errors. The input is
     /// data, never JavaScript source or a call to an overridable property.
     pub async fn parse_json(&self, bytes: &[u8]) -> Result<Value, ExecutionError<H::Error>> {
-        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let Some(mut lease) = Lease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
         let host = self.host;
         state.budget.check(host)?;
@@ -384,8 +388,6 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         B: AsRef<[u8]>,
     {
-        // Match the lease directly at each entry to drive. Intermediate
-        // results can duplicate the whole guest state on the poll stack.
         let Some(mut lease) = Lease::new(&self.state) else {
             return Err(ExecutionError::Busy);
         };
@@ -1322,6 +1324,8 @@ struct Lease<'a, T, L: Lock<Option<T>>> {
 }
 
 impl<'a, T, L: Lock<Option<T>>> Lease<'a, T, L> {
+    // Match the lease directly at each entry. Wrapping it in a Result
+    // can duplicate the whole guest state on the native stack.
     fn new(lock: &'a L) -> Option<Self> {
         Some(Self {
             owned: lock.acquire()?,
