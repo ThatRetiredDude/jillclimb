@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/environment:__pkg__",
         "//jillclimb/heap:__pkg__",
         "//jillclimb/regexp/regexp_exec:__pkg__",
+        "//jillclimb/string_raw:__pkg__",
     ],
     deps = ["//jillclimb/policy"],
 )

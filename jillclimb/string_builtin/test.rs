@@ -210,7 +210,7 @@ impl Host for Provider {
 
 impl HeapHost for Provider {
     type HeapSlots = Vec<HeapSlot>;
-    type StringUnits = Vec<u16>;
+    type StringUnits = Units;
 
     async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
         Local.heap_slots(count).await.map_err(io::Error::other)
@@ -232,9 +232,48 @@ impl HeapHost for Provider {
                 self.request.set(Request::Cancel);
                 return pending().await;
             }
-            Request::Ready | Request::Cancel => count,
+            Request::Ready | Request::Cancel | Request::Later { .. } => count,
         };
-        Local.string_units(count).await.map_err(io::Error::other)
+        let (read, write) = if let Request::Later { read, write } = request {
+            self.request.set(Request::Ready);
+            (
+                count.checked_add_signed(read).unwrap(),
+                count.checked_add_signed(write).unwrap(),
+            )
+        } else {
+            (count, count)
+        };
+        let data = Local
+            .string_units(count.max(read).max(write))
+            .await
+            .map_err(io::Error::other)?;
+        Ok(Units {
+            data,
+            initial: Some(count),
+            read,
+            write,
+        })
+    }
+}
+
+/// The first pair of views admits the buffer. Later views can expose
+/// a smaller or larger slice of the same backing storage.
+struct Units {
+    data: Vec<u16>,
+    initial: Option<usize>,
+    read: usize,
+    write: usize,
+}
+
+impl AsRef<[u16]> for Units {
+    fn as_ref(&self) -> &[u16] {
+        &self.data[..self.initial.unwrap_or(self.read)]
+    }
+}
+
+impl AsMut<[u16]> for Units {
+    fn as_mut(&mut self) -> &mut [u16] {
+        &mut self.data[..self.initial.take().unwrap_or(self.write)]
     }
 }
 
@@ -245,6 +284,10 @@ enum Request {
     Refuse,
     Short,
     Long,
+    Later {
+        read: isize,
+        write: isize,
+    },
     Pending,
     Cancel,
     CancelOnPoll,
@@ -561,7 +604,7 @@ fn raw_storage() {
                     Request::Refuse => assert!(
                         matches!(ready(future), Err(Fault::Host(error)) if error.kind() == io::ErrorKind::OutOfMemory)
                     ),
-                    Request::Short | Request::Long => {
+                    Request::Short | Request::Long | Request::Later { .. } => {
                         assert!(matches!(ready(future), Err(Fault::Capacity)))
                     }
                     Request::Pending => assert!(
@@ -592,6 +635,37 @@ fn raw_storage() {
                     );
                     assert_eq!(state.units(method, Value::Null, &args), &[120; 240]);
                 }
+            }
+        }
+    }
+}
+
+/// Scratch reads and writes must retain their admitted extent, even if
+/// the prefix in use would fit. Failed replacements must refund the
+/// original charge and permit a retry.
+#[test]
+fn raw_scratch_extents() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for phase in 0..3 {
+            for (read, write) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let mut state = State::new(&policy);
+                ready(state.heap.reserve(&state.host, &mut state.budget, 32, 128)).unwrap();
+                let part = state.input(&[120; 8]);
+                let raw = state.array(&[part; 3]);
+                let args = [Value::Object(state.object(None, &[("raw", raw)]))];
+                let slots = state.heap.slot_count().unwrap();
+                let memory = state.budget.used(Resource::MemoryBytes);
+                state.host.skip.set(phase);
+                state.host.request.set(Request::Later { read, write });
+                let method = StringMethod::Raw;
+                assert!(matches!(
+                    ready(state.start(method, Value::Null, &args)),
+                    Err(Fault::Capacity)
+                ));
+                assert_eq!(state.heap.slot_count().unwrap(), slots);
+                assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
+                assert_eq!(state.budget.used(Resource::HostOperations), 0);
+                assert_eq!(state.units(method, Value::Null, &args), &[120; 24]);
             }
         }
     }

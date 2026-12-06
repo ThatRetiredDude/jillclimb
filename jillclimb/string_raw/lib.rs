@@ -9,6 +9,7 @@ use access::Get;
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::{Text, to_number};
 use heap::{Heap, HeapHost};
+use heap_storage::Storage;
 use length::Length;
 use policy::{Budget, Fault, Reservation, Resource};
 use value::Value;
@@ -18,7 +19,7 @@ const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 /// No part of the result enters the heap until every read and conversion
 /// succeeds. The live memory guard outlasts both buffers during replacement.
 struct Output<'a, H: HeapHost> {
-    units: Option<H::StringUnits>,
+    units: Storage<H::StringUnits>,
     length: usize,
     memory: Reservation<'a>,
 }
@@ -29,26 +30,29 @@ impl<H: HeapHost> Output<'_, H> {
             return Ok(());
         }
         let end = self.length.checked_add(text.len()).ok_or(Fault::Overflow)?;
-        let old = self.units.as_ref().map_or(0, |buf| buf.as_ref().len());
+        let old = self.units.capacity();
         if old < end {
             let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
             let capacity = self.memory.growth::<u16, _>(old, end, bound)?;
-            let mut fresh = pin!(
+            let buffer = pin!(
                 self.memory
                     .extend_storage(host, capacity, || host.string_units(capacity))
             )
             .await?;
-            if let Some(units) = &self.units {
-                let previous = units.as_ref().get(..self.length).ok_or(Fault::Capacity)?;
-                heap::copy(host, &mut self.memory, previous, fresh.as_mut())?;
-            }
-            self.units = Some(fresh);
+            let mut fresh = Storage::accepted(buffer, capacity);
+            let previous = self
+                .units
+                .read()?
+                .get(..self.length)
+                .ok_or(Fault::Capacity)?;
+            heap::copy(host, &mut self.memory, previous, fresh.write()?)?;
+            self.units = fresh;
             let released = old.checked_mul(size_of::<u16>()).ok_or(Fault::Overflow)?;
             self.memory.shrink(released)?;
         }
-        let units = self.units.as_mut().ok_or(Fault::InvalidState)?;
-        let tail = units
-            .as_mut()
+        let tail = self
+            .units
+            .write()?
             .get_mut(self.length..end)
             .ok_or(Fault::Capacity)?;
         heap::copy(host, &mut self.memory, text, tail)?;
@@ -61,9 +65,12 @@ impl<H: HeapHost> Output<'_, H> {
         host: &H,
         heap: &mut Heap<H>,
     ) -> Result<BuiltinStep, Fault<H::Error>> {
+        let text = self
+            .units
+            .read()?
+            .get(..self.length)
+            .ok_or(Fault::Capacity)?;
         pin!(heap.reserve(host, &mut self.memory, 1, self.length)).await?;
-        let units: &[u16] = self.units.as_ref().map_or(&[], AsRef::as_ref);
-        let text = units.get(..self.length).ok_or(Fault::Capacity)?;
         let id = heap.intern(host, &mut self.memory, text)?;
         Ok(BuiltinStep::Return(Value::String(id)))
     }
@@ -95,7 +102,7 @@ where
     };
     let count = Length::from_number(length).get();
     let mut output = Output::<H> {
-        units: None,
+        units: Storage::empty(),
         length: 0,
         memory: budget.reserve(host, Resource::MemoryBytes, 0)?,
     };
