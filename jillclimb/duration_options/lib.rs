@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use bigint_store::BigIntHost;
 use call::ErrorKind;
 use duration::Unit;
@@ -150,9 +152,7 @@ where
 {
     let mut size = Size::default();
     size.record(fields(options))?;
-    cx.heap
-        .reserve(cx.host, cx.budget, size.slots, size.units)
-        .await?;
+    pin!(cx.heap.reserve(cx.host, cx.budget, size.slots, size.units)).await?;
     let mut batch = cx.heap.batch();
     let value = intl_record::record(cx.host, cx.budget, &mut batch, fields(options))?;
     cx.budget.check(cx.host)?;

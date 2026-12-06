@@ -262,7 +262,7 @@ where
             }
             Task::Read(..) => pin!(read(cx, &mut task)).await,
             Task::Construct(id, options) => {
-                cx.heap.reserve(cx.host, cx.budget, 1, 0).await?;
+                pin!(cx.heap.reserve(cx.host, cx.budget, 1, 0)).await?;
                 break construct(cx, id, options);
             }
             Task::Resolved(options) => break pin!(duration_options::resolved(cx, options)).await,
