@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "math",
+    src = "math.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+)
+
+host_test(
+    name = "math_test",
+    src = "math_test.rs",
+    deps = [":math"],
+)
