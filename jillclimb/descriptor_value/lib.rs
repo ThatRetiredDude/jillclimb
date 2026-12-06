@@ -145,7 +145,7 @@ where
         Read::Complete(descriptor) => Ok(Some(descriptor)),
         Read::Invalid => Ok(None),
         // TODO(anp) migrate direct callers to resumable descriptor conversion.
-        Read::Getter { .. } => Err(Fault::Unsupported),
+        Read::Getter { .. } | Read::Intercept(_) => Err(Fault::Unsupported),
     }
 }
 

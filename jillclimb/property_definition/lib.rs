@@ -200,6 +200,14 @@ where
 {
     match read {
         Read::Invalid => Ok(TYPE_ERROR),
+        Read::Intercept(next) => {
+            let step = pin!(next.intercept(host, budget, heap)).await?;
+            Ok(step.map_resume(|next| Resume {
+                object,
+                key,
+                phase: Phase::Attributes(next),
+            }))
+        }
         Read::Getter {
             callee,
             receiver,

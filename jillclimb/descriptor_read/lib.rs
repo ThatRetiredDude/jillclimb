@@ -1,10 +1,14 @@
-//! Resumable ECMAScript `ToPropertyDescriptor` for ordinary property lookup.
+//! Resumable ECMAScript `ToPropertyDescriptor`.
 #![no_std]
 #![forbid(unsafe_code)]
 
-use access::{Get, lookup_named};
+use core::pin::pin;
+
+use access::{Get, Selection, select_named};
+use call::{Arguments, CallStep};
 use coerce::to_boolean;
 use heap::{Heap, HeapHost};
+use intrinsic::ReflectMethod;
 use policy::{Budget, Fault};
 use property::{Change, Partial};
 use value::{ObjectId, Value};
@@ -13,6 +17,7 @@ use value::{ObjectId, Value};
 pub enum Read {
     Complete(Partial),
     Invalid,
+    Intercept(Resume),
     Getter {
         callee: ObjectId,
         receiver: ObjectId,
@@ -26,12 +31,13 @@ pub enum Read {
 pub struct Resume {
     object: ObjectId,
     field: Field,
+    phase: Phase,
     update: Partial,
     mixed: bool,
 }
 
 impl Resume {
-    /// Continue with a getter's normal return. The caller propagates a
+    /// Continue with a normal return. The caller propagates a
     /// throw without resuming the read or changing the target property.
     pub fn read<H>(
         self,
@@ -48,6 +54,44 @@ impl Resume {
         self.advance(host, budget, heap, Some(returned))
     }
 
+    /// A has trap can alter the chain before the subsequent Get. Both
+    /// operations must start at the original attributes object.
+    pub async fn intercept<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let method = match self.phase {
+            Phase::Ordinary => return Err(Fault::InvalidState),
+            Phase::Has => ReflectMethod::Has,
+            Phase::Get => ReflectMethod::Get,
+        };
+        let mut units = [0; "configurable".len()];
+        let name = self.field.name(&mut units).ok_or(Fault::InvalidState)?;
+        let request = |heap: &Heap<H>, key| {
+            proxy_trap::reflect(
+                heap,
+                method,
+                Arguments::Two([Value::Object(self.object), Value::String(key)]),
+                self,
+            )
+        };
+        if let Some(key) = heap.find(host, budget, name)? {
+            return request(heap, key);
+        }
+        pin!(heap.reserve(host, budget, 1, name.len())).await?;
+        let mut batch = heap.batch();
+        let key = batch.intern(host, budget, name)?;
+        let step = request(&batch, key)?;
+        budget.check(host)?;
+        batch.commit();
+        Ok(step)
+    }
+
     fn advance<H>(
         mut self,
         host: &H,
@@ -59,29 +103,38 @@ impl Resume {
         H: HeapHost,
     {
         loop {
-            let value = if let Some(value) = returned.take() {
-                Some(value)
-            } else {
-                let name: &[u16] = match self.field {
-                    Field::Enumerable => &b"enumerable".map(u16::from),
-                    Field::Configurable => &b"configurable".map(u16::from),
-                    Field::Value => &b"value".map(u16::from),
-                    Field::Writable => &b"writable".map(u16::from),
-                    Field::Get => &b"get".map(u16::from),
-                    Field::Set => &b"set".map(u16::from),
-                };
-                match lookup_named(host, budget, heap, self.object, name)? {
-                    None => None,
-                    Some(Get::Value(value)) => Some(value),
-                    Some(Get::Getter(callee)) => {
-                        return Ok(Read::Getter {
-                            callee,
-                            receiver: self.object,
-                            resume: self,
-                        });
+            let value = match (self.phase, returned.take()) {
+                (Phase::Has, Some(Value::Boolean(true))) => {
+                    self.phase = Phase::Get;
+                    return Ok(Read::Intercept(self));
+                }
+                (Phase::Has, Some(Value::Boolean(false))) => None,
+                (Phase::Has, _) | (Phase::Get, None) => return Err(Fault::InvalidState),
+                (Phase::Ordinary | Phase::Get, Some(value)) => Some(value),
+                (Phase::Ordinary, None) => {
+                    let mut units = [0; "configurable".len()];
+                    let name = self.field.name(&mut units).ok_or(Fault::InvalidState)?;
+                    match select_named(host, budget, heap, self.object, name)? {
+                        Selection::Absent => None,
+                        Selection::Indexed(..) => return Err(Fault::InvalidState),
+                        Selection::Proxy(_) => {
+                            self.phase = Phase::Has;
+                            return Ok(Read::Intercept(self));
+                        }
+                        Selection::Own(desc) => match Get::from_descriptor(desc) {
+                            Get::Value(value) => Some(value),
+                            Get::Getter(callee) => {
+                                return Ok(Read::Getter {
+                                    callee,
+                                    receiver: self.object,
+                                    resume: self,
+                                });
+                            }
+                        },
                     }
                 }
             };
+            self.phase = Phase::Ordinary;
             if let Some(value) = value {
                 match self.field {
                     Field::Enumerable => self.update.enumerable = Some(to_boolean(heap, value)?),
@@ -155,6 +208,13 @@ impl Resume {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Ordinary,
+    Has,
+    Get,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Field {
     Enumerable,
@@ -163,6 +223,24 @@ enum Field {
     Writable,
     Get,
     Set,
+}
+
+impl Field {
+    fn name(self, units: &mut [u16]) -> Option<&[u16]> {
+        let name = match self {
+            Self::Enumerable => "enumerable",
+            Self::Configurable => "configurable",
+            Self::Value => "value",
+            Self::Writable => "writable",
+            Self::Get => "get",
+            Self::Set => "set",
+        };
+        let dest = units.get_mut(..name.len())?;
+        for (unit, byte) in dest.iter_mut().zip(name.bytes()) {
+            *unit = u16::from(byte);
+        }
+        Some(dest)
+    }
 }
 
 pub fn read<H>(
@@ -179,6 +257,7 @@ where
     Resume {
         object,
         field: Field::Enumerable,
+        phase: Phase::Ordinary,
         update: Partial::default(),
         mixed: false,
     }

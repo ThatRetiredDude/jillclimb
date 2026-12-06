@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use call::ErrorKind;
+use call::{CallStep, ErrorKind};
 use descriptor_read::Read;
 use descriptor_value::{
     Definition, Exposure, SLOTS, UNITS, define, from_descriptor, normalize_length, publish,
     to_descriptor,
 };
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, ObjectMethod, ReflectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
 use value::{ObjectId, PropertyKey, Value};
@@ -232,6 +232,90 @@ fn sparse_descriptors() {
         ));
         assert_eq!(heap.slot_count().unwrap(), before);
     }
+}
+
+/// Intercepted fields use Has before Get in descriptor order. Get
+/// restarts on the original receiver even after its parent changes.
+#[test]
+fn intercepted_fields() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 8;
+    ready(heap.reserve(&Local, &mut budget, slots, 0)).unwrap();
+    heap.initialize_roots(&Local, &mut budget).unwrap();
+    for method in [ReflectMethod::Has, ReflectMethod::Get] {
+        let builtin = Builtin::Reflect(method);
+        let id = heap
+            .create_object(&Local, &mut budget, ObjectKind::Builtin(builtin), None)
+            .unwrap();
+        heap.install_intrinsic(builtin.original().unwrap(), id)
+            .unwrap();
+    }
+    let proxy = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: None,
+            },
+            None,
+        )
+        .unwrap();
+    let object = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(proxy))
+        .unwrap();
+    let mut read = descriptor_read::read(&Local, &mut budget, &heap, object).unwrap();
+    for (name, method, returned) in [
+        ("enumerable", ReflectMethod::Has, Value::Boolean(false)),
+        ("configurable", ReflectMethod::Has, Value::Boolean(false)),
+        ("value", ReflectMethod::Has, Value::Boolean(true)),
+        ("value", ReflectMethod::Get, Value::Undefined),
+    ] {
+        let Read::Intercept(next) = read else {
+            panic!("missing intercept")
+        };
+        let CallStep::Call {
+            callee,
+            args,
+            resume,
+            ..
+        } = ready(next.intercept(&Local, &mut budget, &mut heap)).unwrap()
+        else {
+            panic!("missing method call")
+        };
+        assert_eq!(
+            heap.kind(callee).unwrap(),
+            ObjectKind::Builtin(Builtin::Reflect(method))
+        );
+        let [Value::Object(receiver), Value::String(key)] = args.as_ref() else {
+            panic!("wrong arguments")
+        };
+        assert_eq!(*receiver, object);
+        assert_eq!(
+            heap.string(*key).unwrap(),
+            name.encode_utf16().collect::<Vec<_>>()
+        );
+        if name == "value" && method == ReflectMethod::Has {
+            assert!(
+                heap.set_prototype(&Local, &mut budget, object, None)
+                    .unwrap()
+            );
+        }
+        read = resume.read(&Local, &mut budget, &heap, returned).unwrap();
+    }
+    let Read::Complete(update) = read else {
+        panic!("unresolved descriptor")
+    };
+    assert_eq!(update.enumerable, None);
+    assert_eq!(update.configurable, None);
+    assert!(matches!(
+        update.change,
+        Change::Data {
+            value: Some(Value::Undefined),
+            writable: None
+        }
+    ));
 }
 
 /// Materializing an accessor descriptor preserves the function's identity

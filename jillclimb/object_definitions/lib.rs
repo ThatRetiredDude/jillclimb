@@ -93,6 +93,13 @@ impl Plan {
             match read {
                 Read::Complete(update) => self.keys.stage(host, budget, heap, update)?,
                 Read::Invalid => return Ok(TYPE_ERROR),
+                Read::Intercept(next) => {
+                    let step = pin!(next.intercept(host, budget, heap)).await?;
+                    return Ok(step.map_resume(|next| Resume {
+                        plan: self,
+                        phase: Phase::Read(next),
+                    }));
+                }
                 Read::Getter {
                     callee,
                     receiver,
