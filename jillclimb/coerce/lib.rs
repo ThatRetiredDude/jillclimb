@@ -51,6 +51,12 @@ impl Text {
         Ok(Some(Self(Spelling::Inline { units, len })))
     }
 
+    /// The observable conversion already completed. A Symbol here would
+    /// violate that precondition and cannot request a guest `TypeError`.
+    pub fn converted<E>(value: Value) -> Result<Self, Fault<E>> {
+        Self::new(value)?.ok_or(Fault::InvalidState)
+    }
+
     pub fn units<'a, E>(&'a self, strings: Strings<'a>) -> Result<&'a [u16], Fault<E>> {
         match &self.0 {
             Spelling::Stored(id) => strings.get(*id),

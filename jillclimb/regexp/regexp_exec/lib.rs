@@ -142,7 +142,7 @@ impl Search {
             let pattern = original.parse_original(host, &mut guard, slots.as_mut())?;
             let update = pattern.flags().global() || pattern.flags().sticky();
             let mut stack = MatchStack::empty();
-            let text = Text::new(input)?.ok_or(Fault::InvalidState)?;
+            let text = Text::converted(input)?;
             let result = pin!(stack.run(
                 host,
                 &mut guard,

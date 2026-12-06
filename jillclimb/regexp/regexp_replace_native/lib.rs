@@ -70,7 +70,7 @@ impl Cursor {
         let batch = {
             let (mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
             let pattern = original.parse_original(host, &mut live, slots.as_mut())?;
-            let text = Text::new(self.input)?.ok_or(Fault::InvalidState)?;
+            let text = Text::converted(self.input)?;
             let input = text.units(heap.strings()?)?;
             let mut stack = MatchStack::empty();
             // All exec calls precede the first replacer. Replay the final
