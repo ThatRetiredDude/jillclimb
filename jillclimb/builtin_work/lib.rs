@@ -84,6 +84,7 @@ pub enum Method {
     JointStep(IteratorMethod),
     Join(ArrayMethod),
     TypedJoin(TypedArrayMethod),
+    Locales(locale_array::Service),
     ListFormat(intrinsic::ListFormatMethod),
     TypedTransform(typed_transform::Method),
     Sum,
@@ -106,6 +107,7 @@ pub enum Resume {
     Joint(iterator_joint::Resume),
     JointStep(iterator_joint_step::Resume),
     Join(array_join::Resume),
+    Locales(locale_array::Resume),
     ListFormat(list_format_call::Resume),
     Sum(math_sum::Resume),
     RegExp(RegExpResume),
@@ -330,6 +332,9 @@ const fn resolve(builtin: Builtin) -> Option<Method> {
     {
         return Some(Method::Join(method));
     }
+    if let Some(service) = locale_array::Service::resolve(builtin) {
+        return Some(Method::Locales(service));
+    }
     if let Builtin::ListFormat(method) = builtin
         && !matches!(method, intrinsic::ListFormatMethod::SupportedLocalesOf)
     {
@@ -443,6 +448,11 @@ where
             output,
             Resume::Join,
             array_join::begin_typed(&mut context.views(budget, heap), method, call)
+        ),
+        Method::Locales(service) => invoke!(
+            output,
+            Resume::Locales,
+            service.begin(host, budget, heap, call)
         ),
         Method::ListFormat(method) => invoke!(
             output,
@@ -582,6 +592,11 @@ where
                 next,
                 result
             )
+        ),
+        Resume::Locales(next) => invoke!(
+            output,
+            Resume::Locales,
+            next.resume(host, budget, heap, call, registers, result)
         ),
         Resume::ListFormat(next) => invoke!(
             output,

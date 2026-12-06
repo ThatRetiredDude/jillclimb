@@ -32,13 +32,14 @@ pub enum Locales {
 }
 
 #[derive(Clone, Copy)]
-enum List {
+enum List<'a> {
     Empty,
     Single(StringId),
     Indexed { object: ObjectId, length: usize },
+    Prepared(&'a [Value]),
 }
 
-impl List {
+impl List<'_> {
     async fn open<H>(
         host: &H,
         budget: &mut Budget,
@@ -83,6 +84,7 @@ impl List {
             Self::Empty => 0,
             Self::Single(_) => 1,
             Self::Indexed { length, .. } => length,
+            Self::Prepared(tags) => tags.len(),
         }
     }
 
@@ -92,15 +94,21 @@ impl List {
         budget: &mut Budget,
         heap: &Heap<H>,
         index: usize,
-    ) -> Result<Result<Option<StringId>, ErrorKind>, Fault<H::Error>>
+    ) -> Result<Result<Option<Text>, ErrorKind>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
         let object = match self {
             Self::Empty => return Err(Fault::InvalidState),
-            Self::Single(tag) => return Ok(Ok(Some(tag))),
+            Self::Single(tag) => return Ok(Ok(Text::new(Value::String(tag))?)),
             Self::Indexed { object, .. } => object,
+            Self::Prepared(tags) => {
+                let value = *tags.get(index).ok_or(Fault::Capacity)?;
+                heap.check_value(value)?;
+                let text = Text::new(value)?.ok_or(Fault::InvalidState)?;
+                return Ok(Ok(Some(text)));
+            }
         };
         let mut digits = [0; 20];
         let text = index_units(index, &mut digits).ok_or(Fault::Overflow)?;
@@ -109,7 +117,7 @@ impl List {
         };
         let element = data(entry)?;
         if let Some(tag) = locale(heap, element)? {
-            return Ok(Ok(Some(tag)));
+            return Ok(Ok(Text::new(Value::String(tag))?));
         }
         // TODO(anp) resume object-valued locale coercion in a guest frame.
         if matches!(element, Value::Object(_)) {
@@ -137,7 +145,7 @@ impl List {
                 Ok(None) => continue,
                 Err(error) => return Ok(Err(error)),
             };
-            let text = heap.string(source)?;
+            let text = source.units(heap.strings()?)?;
             let Some(tag) = LanguageTag::parse(text, || budget.charge(host, Resource::Fuel, 1))?
             else {
                 return Ok(Err(ErrorKind::Range));
@@ -221,11 +229,11 @@ impl List {
         else {
             return Ok(None);
         };
-        let size = write_tag(host, budget, heap.string(source)?, None)?;
+        let size = write_tag(host, budget, source.units(heap.strings()?)?, None)?;
         // A filtered spelling must not occupy guest storage.
         let mut batch = heap.batch();
         let id = batch.create_string(host, budget, size, |strings, units, budget| {
-            let input = strings.get(source).ok_or(Fault::InvalidState)?;
+            let input = source.units(strings)?;
             let used = write_tag(host, budget, input, Some(units))?;
             if used != size {
                 return Err(Fault::InvalidState);
@@ -433,7 +441,7 @@ async fn prepare<H>(
     heap: &mut Heap<H>,
     locales: Value,
     goal: Goal,
-) -> Result<Result<List, ErrorKind>, Fault<H::Error>>
+) -> Result<Result<List<'static>, ErrorKind>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -450,6 +458,26 @@ where
     }
     heap.reserve(host, budget, size.slots, size.units).await?;
     Ok(Ok(list))
+}
+
+/// Build an ordered array from the already observed, validated primitive
+/// spellings retained by the VM. The original array-like object is never read again.
+pub async fn collected<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    tags: &[Value],
+) -> Result<Value, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let list = List::Prepared(tags);
+    let size = list
+        .measure(host, budget, heap, Goal::Array)?
+        .map_err(|_| Fault::InvalidState)?;
+    heap.reserve(host, budget, size.slots, size.units).await?;
+    let result = list.collect(host, budget, heap, None)?;
+    Ok(Value::Object(result))
 }
 
 /// Filter an ordered, canonical list against the service's available locales.
@@ -558,6 +586,10 @@ where
         return Ok(Ok(Matcher::BestFit));
     };
     budget.charge(host, Resource::Fuel, 1)?;
+    // A decimal integer cannot spell either matcher.
+    if matches!(value, Value::BigInt(_)) {
+        return Ok(Err(ErrorKind::Range));
+    }
     let Some(text) = Text::new(value)? else {
         return Ok(Err(ErrorKind::Type));
     };

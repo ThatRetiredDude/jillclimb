@@ -1,0 +1,43 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "locale_array",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intl_option",
+        "//jillclimb/intrinsic",
+        "//jillclimb/locale_list",
+        "//jillclimb/locale_request",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "locale_array_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
+
+host_test(
+    name = "collector_test",
+    size = "small",
+    src = "collector_test.rs",
+    deps = [
+        ":locale_array",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/locale_list",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
