@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use bytecode::{Condition, Constant, Instruction, Target};
 use host::{Local, run};
 use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 
@@ -117,4 +118,70 @@ fn array_rest() {
     ] {
         expect(&format!("{ITERATOR}{source}"), result);
     }
+}
+
+/// Returning from a suspended default closes live iterators from the
+/// inside out. A failing close must supersede the return exactly once.
+#[test]
+fn generator_return_in_nested_pattern() {
+    let source = "function* f(it) { try { const [[x = yield 3]] = it; } finally { yield 7; } }";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    let op = |i| program.instruction(Target(i)).unwrap();
+    let site = (0..program.layout().instructions)
+        .find(|&i| matches!(op(i), Instruction::Yield { .. }))
+        .unwrap();
+    let Instruction::Yield {
+        dst: pending,
+        returned,
+        ..
+    } = op(site)
+    else {
+        panic!("expected yield")
+    };
+    let Instruction::Jump { target: resumed } = op(site + 1) else {
+        panic!("expected normal resume")
+    };
+    let mut guards = Vec::new();
+    let mut closes = Vec::new();
+    for i in returned.0..resumed.0 {
+        match op(i) {
+            Instruction::Branch {
+                test,
+                when: Condition::Truthy,
+                target,
+            } => {
+                let Instruction::LoadConstant { dst, constant } = op(i + 1) else {
+                    panic!("missing done flag")
+                };
+                assert_eq!(dst, test);
+                assert_eq!(program.constant(constant), Some(Constant::Boolean(true)));
+                guards.push((i, target.0));
+            }
+            Instruction::Call {
+                dst,
+                callee,
+                count: 0,
+            } => {
+                let Instruction::Move { src: iterator, .. } = op(i - 1) else {
+                    panic!("missing receiver")
+                };
+                assert!(dst.0 > pending.0 && callee.0 > pending.0);
+                let (start, end) = guards.pop().unwrap();
+                assert!(start < i && i < end);
+                closes.push(iterator);
+            }
+            _ => {}
+        }
+    }
+    assert!(guards.is_empty());
+    let [inner, outer] = closes.as_slice() else {
+        panic!("missing close")
+    };
+    assert!(inner.0 > outer.0);
 }

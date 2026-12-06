@@ -15,6 +15,25 @@ use syntax::{Id, Kind, Node};
 #[derive(Clone, Copy)]
 pub struct Step(Stage);
 
+impl Step {
+    /// One array continuation stays on the stack throughout each element,
+    /// including its computed target, initializer and nested patterns.
+    pub fn close_on_return<H, F>(
+        self,
+        pass: &mut Pass<'_, H, F>,
+        pending: Register,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task>,
+    {
+        if let Stage::Array { elements, .. } = self.0 {
+            elements.close_on_return(pass, pending)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Stage {
     Array {

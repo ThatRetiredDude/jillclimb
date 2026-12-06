@@ -125,6 +125,25 @@ impl Elements {
         pass.patch(skip, pass.current())
     }
 
+    /// A generator can return from a yield in the middle of a pattern.
+    /// This close runs inside the protected region. Mark the iterator done
+    /// first so a throwing return method replaces the pending return once.
+    pub fn close_on_return<H, F>(
+        self,
+        pass: &mut Pass<'_, H, F>,
+        pending: Register,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task>,
+    {
+        let skip = self.if_done(pass)?;
+        pass.load(self.done, Constant::Boolean(true))?;
+        let callee = pass.after(pending)?;
+        Protocol::new(pass, self.iterator, callee)?.close()?;
+        pass.patch(skip, pass.current())
+    }
+
     // IteratorStep and IteratorStepValue mark the record done even if
     // next or a result getter throws. Only a successful step reopens it.
     fn advance<H, F>(

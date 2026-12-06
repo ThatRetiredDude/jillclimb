@@ -22,5 +22,6 @@ host_test(
     deps = [
         "//conformance/host",
         "//jillclimb",
+        "//jillclimb/bytecode",
     ],
 )

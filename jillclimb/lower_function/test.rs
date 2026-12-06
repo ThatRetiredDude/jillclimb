@@ -281,6 +281,54 @@ fn nested_parameter_expressions() {
     );
 }
 
+/// A sent value continues the expression. An injected return instead
+/// leaves the entire function through its active cleanup path.
+#[test]
+fn generator_return_edges() {
+    let program =
+        program("function* f() { yield; try { return 4 + (yield 3) } finally { yield 2 } }");
+    let bounds = program.bounds(Some(FunctionId(0))).unwrap();
+    let mut count = 0;
+    for pc in bounds.start.0..bounds.end.0 {
+        let Some(Instruction::Yield { dst, src, returned }) = program.instruction(Target(pc))
+        else {
+            continue;
+        };
+        count += 1;
+        assert_eq!(dst, src);
+        let Some(Instruction::Jump { target }) = program.instruction(Target(pc + 1)) else {
+            panic!("missing normal resume edge")
+        };
+        assert_eq!(returned, Target(pc + 2));
+        assert!(returned.0 < target.0);
+        if count == 1 {
+            let Some(Instruction::LoadConstant { constant, .. }) =
+                program.instruction(Target(pc - 1))
+            else {
+                panic!("missing bare yield value")
+            };
+            assert!(matches!(
+                program.constant(constant),
+                Some(Constant::Undefined)
+            ));
+        }
+        if count == 2 {
+            assert!(
+                matches!(program.instruction(returned),Some(Instruction::Move{src,..}) if src==dst)
+            );
+        }
+    }
+    assert_eq!(count, 3);
+}
+
+/// Await evaluates its operand before suspension in an async region.
+#[test]
+fn await_operand() {
+    let program = program("async function f(x) { return 1 + await x; }");
+    assert!(region(&program,Some(FunctionId(0))).windows(2).any(|ops|matches!(ops,
+        [Instruction::LoadName{dst:source,..},Instruction::Await{src,dst}] if src==source&&dst==source)));
+}
+
 /// A generator suspends only after its parameters and hoisted declarations
 /// are installed. Even a generator with an empty body must suspend.
 #[test]

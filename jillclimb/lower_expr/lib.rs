@@ -3,7 +3,7 @@
 #![no_std]
 
 use bytecode::{BinaryOp, CodeHost, Condition, Constant, Instruction, Register, Target, UnaryOp};
-use lower_core::{Pass, Slot, Task};
+use lower_core::{Exit, Pass, Slot, Task};
 use policy::Fault;
 use syntax::{Id, Kind, Node};
 
@@ -12,6 +12,7 @@ pub enum Step {
     ShortCircuit(Condition, Id),
     Consequent(Id, Id),
     Alternate(Target, Id),
+    Yield,
 }
 
 pub fn start<H, F>(
@@ -30,6 +31,18 @@ where
     }
     if node.kind == Kind::Sequence {
         return pass.push(dst, Task::Statements(first()?));
+    }
+    if node.kind == Kind::Await {
+        pass.push(dst, Task::Emit(Instruction::Await { dst, src: dst }))?;
+        return pass.push(dst, Task::Node(first()?));
+    }
+    if node.kind == Kind::Yield {
+        pass.push(dst, Step::Yield)?;
+        return if let Some(value) = node.first_child {
+            pass.push(dst, Task::Node(value))
+        } else {
+            pass.load(dst, Constant::Undefined)
+        };
     }
     if node.kind == Kind::Number {
         let value = if pass.sizing() {
@@ -153,6 +166,19 @@ where
 {
     let target = Target(u32::MAX);
     match step {
+        Step::Yield => {
+            // A normal resume skips the return path. An injected return
+            // unwinds all surrounding finally blocks and open iterators.
+            let suspend = pass.emit(Instruction::Yield {
+                dst,
+                src: dst,
+                returned: target,
+            })?;
+            let next = pass.emit(Instruction::Jump { target })?;
+            pass.patch(suspend, pass.current())?;
+            pass.push(dst, Task::Patch(next))?;
+            pass.push(dst, Task::Abrupt(Exit::Return))
+        }
         Step::ShortCircuit(when, id) => {
             let branch = pass.emit(Instruction::Branch {
                 test: dst,

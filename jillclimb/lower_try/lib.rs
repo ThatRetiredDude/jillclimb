@@ -159,7 +159,7 @@ pub fn unwind<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task> + Slot<Step>,
+    F: Slot<Task> + Slot<Step> + Slot<lower_pattern::Step>,
 {
     let start = match exit {
         Exit::Return => 0,
@@ -187,6 +187,12 @@ where
             }
             continue;
         }
+        if matches!(exit, Exit::Return)
+            && let Some((_, pattern)) = pass.frame::<lower_pattern::Step>(index)?
+        {
+            pattern.close_on_return(pass, dst)?;
+            continue;
+        }
         let Some((outer, step)) = pass.frame::<Step>(index)? else {
             continue;
         };
@@ -205,8 +211,14 @@ where
                 body,
                 exits,
             } => {
+                // A generator may return from an expression whose result
+                // register is above the statement completion register.
                 if outer != dst {
-                    return Err(Fault::InvalidState);
+                    pass.emit(Instruction::Move {
+                        dst: outer,
+                        src: dst,
+                    })?;
+                    dst = outer;
                 }
                 let tag = pass.after(dst)?;
                 let exits = Some(route(
