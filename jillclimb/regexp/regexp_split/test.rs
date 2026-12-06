@@ -64,16 +64,15 @@ impl Fixture {
         input: Value,
         limit: Value,
     ) -> Result<BuiltinStep, Fault<TryReserveError>> {
-        ready(regexp_split::call(
-            &Local,
-            &mut self.budget,
-            &mut self.heap,
-            Call {
-                receiver,
-                args: &[input, limit],
-                new_target: None,
-            },
-        ))
+        let args = [input, limit];
+        let call = Call {
+            receiver,
+            args: &args,
+            new_target: None,
+        };
+        let operation = regexp_split::call(&Local, &mut self.budget, &mut self.heap, call);
+        assert!(size_of_val(&operation) <= 8192);
+        ready(operation)
     }
 
     fn split(&mut self, id: ObjectId, input: &str, limit: Value) -> Vec<Option<Vec<u16>>> {
@@ -255,4 +254,44 @@ fn abrupt_order() {
             BuiltinStep::Error(ErrorKind::Syntax)
         );
     }
+}
+
+/// Full Unicode matching never retries a failed lookahead inside a pair.
+/// Case folding and lookbehind also apply to members of v-mode string sets.
+#[test]
+fn unicode_assertions_and_string_sets() {
+    let mut f = Fixture::new();
+    for flags in ["u", "v"] {
+        let id = f.instance("(?!.)", flags);
+        assert_eq!(f.split(id, "🐛", Value::Undefined), [Some(units("🐛"))]);
+    }
+    let id = f.instance(r"[\q{a}]", "iv");
+    assert_eq!(
+        f.split(id, "A", Value::Undefined),
+        [Some(units("")), Some(units(""))]
+    );
+    let id = f.instance(r"(?<=([\q{ab}]))c", "v");
+    assert_eq!(
+        f.split(id, "abc", Value::Undefined),
+        [Some(units("ab")), Some(units("ab")), Some(units("")),]
+    );
+}
+
+/// Pattern depth consumes host scratch independently of the native stack.
+/// Backtracking and staged split output must fit on a 64 KiB test thread.
+#[test]
+fn small_native_stack() {
+    let worker = std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let mut f = Fixture::new();
+            let source = format!("{}a|ab{}c", "(".repeat(4000), ")".repeat(4000));
+            let id = f.instance(&source, "u");
+            assert_eq!(
+                f.split(id, "!abc", Value::Number(2.0)),
+                [Some(units("!")), Some(units("ab"))]
+            );
+        })
+        .unwrap();
+    worker.join().unwrap();
 }

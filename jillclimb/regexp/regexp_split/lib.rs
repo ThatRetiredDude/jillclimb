@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use call::{BuiltinStep, Call, ErrorKind};
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{Batch, Heap, HeapHost, ObjectKind};
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
 use regexp_exec::{MatchHost, native_exec, run};
@@ -12,7 +12,7 @@ use regexp_index::advance;
 use regexp_instance::PatternSource;
 use regexp_result::List;
 use regexp_species::{Constructed, construct};
-use value::{StringId, Value};
+use value::{ObjectId, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
@@ -25,6 +25,32 @@ struct Split<'n> {
 }
 
 impl Split<'_> {
+    /// Retain reusable match frames during both inert passes. Publish only
+    /// once the frame buffer and the outer pattern storage have been freed.
+    async fn prepare<'h, H>(
+        &self,
+        host: &H,
+        guard: &mut Reservation<'_>,
+        heap: &'h mut Heap<H>,
+    ) -> Result<(Batch<'h, H>, ObjectId), Fault<H::Error>>
+    where
+        H: HeapHost + MatchHost,
+    {
+        let mut size = List::measure(self.input);
+        let mut stack = None;
+        self.collect(host, guard, heap, &mut stack, &mut size)
+            .await?;
+        size.reserve(host, guard, heap).await?;
+        let mut batch = heap.batch();
+        let (mut writer, array) = size.write(host, guard, &mut batch)?;
+        self.collect(host, guard, &mut batch, &mut stack, &mut writer)
+            .await?;
+        if writer.length() != size.length() {
+            return Err(Fault::InvalidState);
+        }
+        Ok((batch, array))
+    }
+
     async fn collect<H>(
         &self,
         host: &H,
@@ -116,8 +142,23 @@ where
         };
         binary::to_uint32(limit)
     };
-    let mut size = List::measure(input);
+    result(host, budget, heap, id, input, limit, modes.unicode).await
+}
+
+async fn result<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+    input: StringId,
+    limit: u32,
+    unicode: bool,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
     let (batch, array) = if limit == 0 {
+        let size = List::measure(input);
         size.reserve(host, budget, heap).await?;
         let mut batch = heap.batch();
         let (_, array) = size.write(host, budget, &mut batch)?;
@@ -135,7 +176,7 @@ where
         let pattern = text
             .parse(host, &mut guard, slots.as_mut())?
             .ok_or(Fault::InvalidState)?;
-        if !pattern.flags().sticky() || pattern.flags().full_unicode() != modes.unicode {
+        if !pattern.flags().sticky() || pattern.flags().full_unicode() != unicode {
             return Err(Fault::InvalidState);
         }
         let scan = Split {
@@ -143,18 +184,7 @@ where
             pattern,
             limit,
         };
-        let mut stack = None;
-        scan.collect(host, &mut guard, heap, &mut stack, &mut size)
-            .await?;
-        size.reserve(host, &mut guard, heap).await?;
-        let mut batch = heap.batch();
-        let (mut writer, array) = size.write(host, &mut guard, &mut batch)?;
-        scan.collect(host, &mut guard, &mut batch, &mut stack, &mut writer)
-            .await?;
-        if writer.length() != size.length() {
-            return Err(Fault::InvalidState);
-        }
-        (batch, array)
+        scan.prepare(host, &mut guard, heap).await?
     };
     // Host scratch destructors may request cancellation.
     budget.check(host)?;
