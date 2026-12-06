@@ -164,12 +164,9 @@ where
     let Some(index) = last.length(host, budget, heap)? else {
         return Ok(TYPE_ERROR);
     };
-    let original =
-        PatternSource::new(heap.string(source)?, heap.string(flags)?).ok_or(Fault::InvalidState)?;
+    let original = PatternSource::original(heap, source, flags)?;
     let (mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
-    let pattern = original
-        .parse(host, &mut guard, slots.as_mut())?
-        .ok_or(Fault::InvalidState)?;
+    let pattern = original.parse_original(host, &mut guard, slots.as_mut())?;
     let mut stack = MatchStack::empty();
     let matched = pin!(stack.run(host, &mut guard, heap.string(input)?, pattern, index,)).await?;
     let track = pattern.flags().global() || pattern.flags().sticky();

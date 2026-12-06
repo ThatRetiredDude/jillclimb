@@ -65,15 +65,11 @@ impl Cursor {
             .and_then(<[Value]>::first_chunk_mut::<3>)
             .ok_or(Fault::InvalidState)?;
         let sequence = &mut self.sequence;
-        let original =
-            PatternSource::new(heap.string(sequence.source)?, heap.string(sequence.flags)?)
-                .ok_or(Fault::InvalidState)?;
+        let original = PatternSource::original(heap, sequence.source, sequence.flags)?;
         let mut history = None;
         let batch = {
             let (mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
-            let pattern = original
-                .parse(host, &mut live, slots.as_mut())?
-                .ok_or(Fault::InvalidState)?;
+            let pattern = original.parse_original(host, &mut live, slots.as_mut())?;
             let text = Text::new(self.input)?.ok_or(Fault::InvalidState)?;
             let input = text.units(heap.strings()?)?;
             let mut stack = MatchStack::empty();
