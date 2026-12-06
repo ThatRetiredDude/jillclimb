@@ -14,7 +14,6 @@ use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::ReflectMethod;
 use own_properties::{Properties, own_properties};
 use policy::{Budget, Fault, Resource};
-use primitive::Hint;
 use value::{ObjectId, Value};
 
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
@@ -29,7 +28,7 @@ enum Phase {
     Key {
         target: ObjectId,
         property: Property,
-        next: primitive::Resume,
+        next: text_primitive::Resume,
     },
     Definition(property_definition::Resume),
 }
@@ -128,14 +127,7 @@ where
             receiver: call.args.get(3).copied().unwrap_or(Value::Object(target)),
         },
     };
-    let step = pin!(primitive::begin(
-        host,
-        budget,
-        heap,
-        call.arg(1),
-        Hint::String
-    ))
-    .await?;
+    let step = pin!(text_primitive::begin(host, budget, heap, call.arg(1))).await?;
     pin!(apply(host, budget, heap, target, property, step)).await
 }
 
@@ -164,7 +156,7 @@ where
             property,
             next,
         } => {
-            let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
+            let step = pin!(text_primitive::resume(host, budget, heap, next, Ok(value))).await?;
             pin!(apply(host, budget, heap, target, property, step)).await
         }
         Phase::Definition(next) => {
@@ -187,7 +179,7 @@ async fn apply<H>(
     heap: &mut Heap<H>,
     target: ObjectId,
     property: Property,
-    step: CallStep<primitive::Resume>,
+    step: CallStep<text_primitive::Resume>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,

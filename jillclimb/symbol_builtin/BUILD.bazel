@@ -20,7 +20,7 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
-        "//jillclimb/primitive",
+        "//jillclimb/text_primitive",
         "//jillclimb/value",
     ],
 )

@@ -11,7 +11,6 @@ use coerce::Text;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::SymbolMethod;
 use policy::{Budget, Fault, Resource};
-use primitive::Hint;
 use value::{StringId, SymbolId, Value};
 
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
@@ -19,7 +18,7 @@ const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     registered: bool,
-    next: primitive::Resume,
+    next: text_primitive::Resume,
 }
 
 /// Direct callers cannot execute guest code. The VM uses `begin`.
@@ -62,7 +61,7 @@ where
                 let id = heap.create_symbol(host, budget, None)?;
                 return Ok(Complete(Return(Value::Symbol(id))));
             }
-            let step = pin!(primitive::begin(host, budget, heap, argument, Hint::String)).await?;
+            let step = pin!(text_primitive::begin(host, budget, heap, argument)).await?;
             pin!(create(
                 host,
                 budget,
@@ -117,7 +116,14 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    let step = pin!(primitive::resume(host, budget, heap, resume.next, result)).await?;
+    let step = pin!(text_primitive::resume(
+        host,
+        budget,
+        heap,
+        resume.next,
+        result
+    ))
+    .await?;
     pin!(create(host, budget, heap, resume.registered, step)).await
 }
 
@@ -128,7 +134,7 @@ async fn create<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     registered: bool,
-    step: CallStep<primitive::Resume>,
+    step: CallStep<text_primitive::Resume>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,

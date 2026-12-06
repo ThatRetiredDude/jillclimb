@@ -29,6 +29,10 @@ fn property_effects() {
             "let o={}; !Reflect.setPrototypeOf(o, o) && Reflect.getPrototypeOf(o) === Object.prototype",
             "let o={ x: 9 }; Reflect.deleteProperty(o, 'x') && !Reflect.has(o, 'x')",
             "Reflect.getOwnPropertyDescriptor([9], '0').value === 9",
+            "let id=9007199254740993n; let o={};
+             BigInt.prototype.toString=function(){throw 7};
+             let k={toString(){return id}};
+             Reflect.set(o,k,99) && o['9007199254740993']===99 && Reflect.has(o,id)",
             "let log=0; let key={}; let val={}; let arr=[];
              key.toString=function(){ log=log*10+1; return 'length' };
              val.valueOf=function(){ log=log*10+3; return 2 };
