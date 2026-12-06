@@ -95,11 +95,12 @@ impl Eval {
             }
             Argument::Eval(value) => return Ok(Outcome::Value(self.destination, value)),
         };
+        let private = |budget: &mut Budget, name: &str| self.private(host, budget, heap, env, name);
         let Compiled {
             code,
             mut memory,
             entry,
-        } = match pin!(source.compile(host, budget)).await? {
+        } = match pin!(source.compile_in(host, budget, private)).await? {
             Ok(compiled) => compiled,
             Err(error) => return Ok(Outcome::Error(error)),
         };
@@ -155,6 +156,37 @@ impl Eval {
             ..Cursor::script()
         };
         Ok(Outcome::Enter(cursor, registers))
+    }
+
+    /// `EvalDeclarationInstantiation` checks free names against captured
+    /// classes before executing any guest instruction. Indirect eval has
+    /// a global scope and cannot inherit a private name.
+    fn private<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        env: &Environments<H>,
+        spelling: &str,
+    ) -> Result<bool, Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentHost,
+    {
+        if self.lexical == EnvironmentId::GLOBAL {
+            return Ok(false);
+        }
+        let key = env.resolve_private_by(host, budget, self.lexical, |budget, id| {
+            budget.charge(host, Resource::ParseWork, spelling.len())?;
+            let mut chars = char::decode_utf16(heap.string(id)?.iter().copied());
+            for expected in lexer::identifier_chars(spelling) {
+                budget.check(host)?;
+                if chars.next() != Some(Ok(expected)) {
+                    return Ok(false);
+                }
+            }
+            Ok(chars.next().is_none())
+        })?;
+        Ok(key.is_some())
     }
 
     /// Arrow functions and nested eval inherit the nearest this binding.

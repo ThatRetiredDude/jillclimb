@@ -16,7 +16,10 @@ struct Scopes<'a, H> {
 }
 
 impl<'a, H: Host> Scopes<'a, H> {
-    fn check(&mut self) -> Result<(), ParseError<H::Error>> {
+    fn check(
+        &mut self,
+        private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::Error>>,
+    ) -> Result<(), ParseError<H::Error>> {
         let root =
             Id::new(self.nodes.len().checked_sub(1).ok_or_else(invalid)?).ok_or_else(invalid)?;
         let module = self.node(root)?.kind == Kind::Module;
@@ -49,8 +52,10 @@ impl<'a, H: Host> Scopes<'a, H> {
                     self.check_var(id, scope, blocks)?;
                 } else if node.kind == Kind::PrivateIdentifier
                     && self.private_declaration(id, node)?.is_none()
+                    && let Some(name) = self.outer_private(node)?
+                    && !private(self.budget, name)?
                 {
-                    self.check_private(node)?;
+                    return Err(syntax(node));
                 }
             }
         }
@@ -242,7 +247,7 @@ impl<'a, H: Host> Scopes<'a, H> {
 
     // Only ClassBody introduces private names. The extends expression sees
     // enclosing class bodies, but cannot refer to its own declarations.
-    fn check_private(&mut self, key: Node) -> Result<(), ParseError<H::Error>> {
+    fn outer_private(&mut self, key: Node) -> Result<Option<&'a str>, ParseError<H::Error>> {
         let name = self.name(key)?;
         let mut parent = key.parent;
         while let Some(id) = parent {
@@ -250,11 +255,11 @@ impl<'a, H: Host> Scopes<'a, H> {
             if node.kind == Kind::ClassBody
                 && matches!(self.entry(id, name, None)?, Entry::Occupied(..))
             {
-                return Ok(());
+                return Ok(None);
             }
             parent = node.parent;
         }
-        Err(syntax(key))
+        Ok(Some(name))
     }
 
     fn declare(&mut self, id: Id, scope: Id, kind: Binding) -> Result<(), ParseError<H::Error>> {
@@ -561,6 +566,20 @@ pub fn check<H>(
 where
     H: Host,
 {
+    check_in(host, budget, source, nodes, |_, _| Ok(false))
+}
+
+/// Consult the caller of a direct eval only for free private names.
+pub fn check_in<H>(
+    host: &H,
+    budget: &mut Budget,
+    source: &str,
+    nodes: &mut [Node],
+    private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::Error>>,
+) -> Result<(), ParseError<H::Error>>
+where
+    H: Host,
+{
     budget.charge(host, Resource::ParseWork, nodes.len())?;
     let result = Scopes {
         host,
@@ -568,7 +587,7 @@ where
         source,
         nodes,
     }
-    .check();
+    .check(private);
     for node in nodes {
         node.scratch = None;
         if result.is_err() && (node.kind.is_function() || node.kind == Kind::Script) {

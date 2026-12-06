@@ -47,11 +47,25 @@ pub enum Source<'a> {
 impl Source<'_> {
     /// No fresh budget is created during guest execution. The returned
     /// reservation protects exactly the owned program until it is adopted.
-    pub async fn compile<'b, H>(
+    pub fn compile<'b, H>(
         self,
         host: &H,
         budget: &'b mut Budget,
-    ) -> Result<Result<Compiled<'b, H::BytecodeBuffer>, ErrorKind>, Fault<H::Error>>
+    ) -> impl Future<Output = Compilation<'b, H::BytecodeBuffer, H::Error>>
+    where
+        H: DynamicHost,
+    {
+        self.compile_in(host, budget, |_, _| Ok(false))
+    }
+
+    /// Eval may inherit a private environment. Only spellings enter
+    /// the compiler and bytecode. Execution resolves the actual identities.
+    pub async fn compile_in<'b, H>(
+        self,
+        host: &H,
+        budget: &'b mut Budget,
+        private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::Error>>,
+    ) -> Compilation<'b, H::BytecodeBuffer, H::Error>
     where
         H: DynamicHost,
     {
@@ -75,7 +89,16 @@ impl Source<'_> {
             Self::Script(_) | Self::Function { .. } => (false, EvalScope::Global),
         };
         let before = memory.used(Resource::MemoryBytes);
-        let parsed = pin!(parser::parse_eval(host, &mut memory, source, strict, scope)).await;
+        let eval = matches!(self, Self::Eval { .. });
+        let parsed = pin!(parser::parse_eval(
+            host,
+            &mut memory,
+            source,
+            strict,
+            scope,
+            |budget, name| Ok(eval && private(budget, name)?)
+        ))
+        .await;
         let tree = match parsed {
             Ok(tree) => tree,
             Err(ParseError::Syntax(_)) => {
@@ -204,6 +227,8 @@ pub struct Compiled<'b, B> {
     pub memory: Reservation<'b>,
     pub entry: Entry,
 }
+
+type Compilation<'b, B, E> = Result<Result<Compiled<'b, B>, ErrorKind>, Fault<E>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Entry {

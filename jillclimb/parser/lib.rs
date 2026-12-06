@@ -183,7 +183,15 @@ pub fn parse<H>(
 where
     H: ParseHost,
 {
-    parse_in(host, budget, source, module, strict, EvalScope::Global)
+    parse_in(
+        host,
+        budget,
+        source,
+        module,
+        strict,
+        EvalScope::Global,
+        |_, _| Ok(false),
+    )
 }
 
 /// Eval always parses a Script. Only direct eval inherits lexical context.
@@ -193,11 +201,12 @@ pub fn parse_eval<H>(
     source: &str,
     strict: bool,
     eval: EvalScope,
+    private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::Error>>,
 ) -> impl Future<Output = Result<Tree<H::ParseNodes>, ParseError<H::Error>>>
 where
     H: ParseHost,
 {
-    parse_in(host, budget, source, false, strict, eval)
+    parse_in(host, budget, source, false, strict, eval, private)
 }
 
 async fn parse_in<H>(
@@ -207,6 +216,7 @@ async fn parse_in<H>(
     module: bool,
     strict: bool,
     eval: EvalScope,
+    private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::Error>>,
 ) -> Result<Tree<H::ParseNodes>, ParseError<H::Error>>
 where
     H: ParseHost,
@@ -278,7 +288,7 @@ where
     parse_function::check(host, &mut memory, source, output)?;
     parse_module::check(host, &mut memory, source, output)?;
     parse_stmt::check(host, &mut memory, source, output)?;
-    parse_scope::check(host, &mut memory, source, output)?;
+    parse_scope::check_in(host, &mut memory, source, output, private)?;
     let tree = Tree {
         buffer: nodes.buffer,
         used,

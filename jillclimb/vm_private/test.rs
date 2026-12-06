@@ -94,6 +94,50 @@ fn nested_classes() {
     );
 }
 
+/// Direct eval inherits private names and its returned closures retain the
+/// particular class evaluation. Nested class declarations shadow by spelling.
+#[test]
+fn direct_eval_captures() {
+    check(
+        r#"function make(n) {
+             return class {
+                 #x=n;
+                 capture() { return eval('o=>#x in o ? ++o.#x : 0') }
+                 read() { return (()=>eval('this.#\\u0078'))() }
+                 inner() {
+                     return eval('new (class { #x=9; read(){return this.#x} })().read()')
+                 }
+             };
+         }
+         let A=make(3), B=make(5), a=new A, b=new B, add=a.capture();
+         add(a)===4 && add(b)===0 && a.read()===4 && b.read()===5 && a.inner()===9"#,
+    );
+}
+
+/// Invalid private names reject the entire eval before any effects. Indirect
+/// eval and dynamic functions have no access to the caller's private names.
+#[test]
+fn eval_private_boundary() {
+    check(
+        "let ran=0, rejected=0;
+         class C {
+             #x=1;
+             test() {
+                 try { eval('ran++; function unused(){return this.#absent}') }
+                 catch(e) { if(e instanceof SyntaxError) rejected++ }
+                 try { (0,eval)('ran++; this.#x') }
+                 catch(e) { if(e instanceof SyntaxError) rejected++ }
+                 try { eval?.('ran++; this.#x') }
+                 catch(e) { if(e instanceof SyntaxError) rejected++ }
+                 try { Function('return this.#x') }
+                 catch(e) { if(e instanceof SyntaxError) rejected++ }
+                 return eval('this.#x')===1;
+             }
+         }
+         new C().test() && rejected===4 && ran===0",
+    );
+}
+
 /// Structurally valid bytecode holding an undeclared private spelling
 /// cannot manufacture a private identity or treat it as a property key.
 #[test]

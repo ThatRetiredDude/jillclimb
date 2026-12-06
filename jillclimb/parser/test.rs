@@ -268,7 +268,14 @@ fn eval_lexical_context() {
         ("delete x", EvalScope::Function, true, false),
     ] {
         let mut budget = Budget::new(&Policy::default());
-        let result = run(parse_eval(&host, &mut budget, source, strict, scope));
+        let result = run(parse_eval(
+            &host,
+            &mut budget,
+            source,
+            strict,
+            scope,
+            |_, _| Ok(false),
+        ));
         if valid {
             let tree = result.unwrap_or_else(|e| panic!("{source}: {e}"));
             assert_eq!(budget.used(Resource::MemoryBytes), tree.storage_bytes());
@@ -276,6 +283,41 @@ fn eval_lexical_context() {
             assert!(matches!(result, Err(ParseError::Syntax(_))), "{source}");
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
         }
+    }
+}
+
+/// Direct eval checks only free private names. A lookup fault preserves
+/// its type, releases parser storage and leaves nonterminal errors retryable.
+#[test]
+fn captured_private_lookup() {
+    let host = Storage::default();
+    let source = "class D { #inner; read(o){return this.#inner + o.#outer} }";
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let failure = run(parse_eval(
+            &host,
+            &mut budget,
+            source,
+            true,
+            EvalScope::Method,
+            |_, name| {
+                assert_eq!(name, "#outer");
+                Err(Fault::Capacity)
+            },
+        ));
+        assert!(matches!(failure, Err(ParseError::Fault(Fault::Capacity))));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        let tree = run(parse_eval(
+            &host,
+            &mut budget,
+            source,
+            true,
+            EvalScope::Method,
+            |_, name| Ok(name == "#outer"),
+        ))
+        .unwrap();
+        assert_eq!(budget.used(Resource::MemoryBytes), tree.storage_bytes());
     }
 }
 

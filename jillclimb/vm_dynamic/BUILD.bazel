@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/functions",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/lexer",
         "//jillclimb/lexical",
         "//jillclimb/policy",
         "//jillclimb/programs",
