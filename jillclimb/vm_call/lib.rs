@@ -20,7 +20,7 @@ use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, FunctionMethod, GeneratorMethod, Intrinsic};
 use jobs::{JobHost, Jobs};
 use policy::{Budget, Fault, Resource};
-use programs::{CodeId, ProgramHost, Programs};
+use programs::{CodeId, Pending, ProgramHost, Programs};
 use value::{ObjectId, Value};
 use vm_dynamic::{Constructor, DynamicHost, Eval, FunctionCall, Outcome};
 
@@ -84,7 +84,7 @@ pub enum Resume {
     Name {
         typeof_name: bool,
     },
-    Dynamic(vm_dynamic::Conversion),
+    Dynamic(vm_dynamic::Resume),
 }
 
 /// A checked register window or inputs owned by a native continuation.
@@ -173,6 +173,7 @@ impl Dynamic {
         heap: &mut Heap<H>,
         environments: &mut Environments<H>,
         programs: &mut Programs<H>,
+        staged: &mut Pending<H>,
     ) -> Result<Flow, Fault<H::Error>>
     where
         H: FrameHost<Activation> + DynamicHost + HeapHost + ProgramHost + EnvironmentHost,
@@ -203,15 +204,7 @@ impl Dynamic {
                     pin!(stack.prepare(host, count)).await?;
                 }
                 let view = stack.top()?;
-                let step = pin!(function.advance(
-                    host,
-                    view.budget,
-                    heap,
-                    programs,
-                    view.arguments,
-                    view.registers
-                ))
-                .await?;
+                let step = pin!(function.advance(host, view, heap, programs, staged)).await?;
                 advance(host, stack, step.map_resume(Resume::Dynamic))?
             }
         })

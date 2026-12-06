@@ -5,17 +5,18 @@
 use core::pin::pin;
 
 use bytecode::{FunctionId, FunctionKind, Register};
-use call::{BuiltinStep, CallStep, ErrorKind};
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use cursor::Cursor;
 use dynamic::{Compiled, Entry, EvalScope, Source};
 use environment::{EnvironmentHost, EnvironmentId, Environments};
+use frames::View;
 use functions::Closure;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use lexical::Bindings;
 use policy::{Budget, Fault, Resource};
-use programs::{CodeId, ProgramHost, Programs};
-use to_object::get_prototype_from_constructor;
+use programs::{CodeId, Pending, PendingId, ProgramHost, Programs};
+use to_object::{Prototype, prototype, prototype_value};
 use value::{ObjectId, Value};
 
 pub use dynamic::{Constructor, DynamicHost, check};
@@ -182,37 +183,49 @@ pub enum Outcome {
 /// while getters and conversion methods run on the guest stack.
 pub enum FunctionCall {
     Start(Constructor, ObjectId),
-    Resume(Conversion, Result<Value, Value>),
+    Resume(Resume, Result<Value, Value>),
 }
 
 impl FunctionCall {
-    pub async fn advance<H>(
+    pub async fn advance<H, C>(
         self,
         host: &H,
-        budget: &mut Budget,
+        frame: View<'_, C>,
         heap: &mut Heap<H>,
         programs: &mut Programs<H>,
-        args: &[Value],
-        primitives: &mut [Value],
-    ) -> Result<CallStep<Conversion>, Fault<H::Error>>
+        staged: &mut Pending<H>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: DynamicHost + HeapHost + ProgramHost,
     {
+        let View {
+            budget,
+            arguments: args,
+            registers: primitives,
+            ..
+        } = frame;
         if args.len() != primitives.len() {
             return Err(Fault::InvalidState);
         }
         let (kind, target, mut index, mut pending) = match self {
             Self::Start(kind, target) => (kind, target, 0, None),
-            Self::Resume(next, result) => {
-                if next.index >= args.len() {
+            Self::Resume(Resume(Stage::Prototype(next)), result) => {
+                let request = Request::Prototype(next, result);
+                return pin!(construct(host, budget, heap, programs, staged, request)).await;
+            }
+            Self::Resume(
+                Resume(Stage::Argument {
+                    kind,
+                    target,
+                    index,
+                    step,
+                }),
+                result,
+            ) => {
+                if index >= args.len() {
                     return Err(Fault::InvalidState);
                 }
-                (
-                    next.kind,
-                    next.target,
-                    next.index,
-                    Some((next.step, result)),
-                )
+                (kind, target, index, Some((step, result)))
             }
         };
         while let Some(&value) = args.get(index) {
@@ -223,11 +236,13 @@ impl FunctionCall {
                 pin!(text_primitive::begin(host, budget, heap, value)).await?
             };
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|step| Conversion {
-                    kind,
-                    target,
-                    index,
-                    step,
+                return Ok(step.map_resume(|step| {
+                    Resume(Stage::Argument {
+                        kind,
+                        target,
+                        index,
+                        step,
+                    })
                 }));
             };
             // Symbols fail before any later argument can have effects.
@@ -239,20 +254,35 @@ impl FunctionCall {
         }
         // HostEnsureCanCompileStrings follows all observable conversions.
         // Only then may the compiler request source or bytecode storage.
-        let done = pin!(construct(
-            host, budget, heap, programs, kind, target, primitives
-        ))
-        .await?;
-        Ok(CallStep::Complete(done))
+        let request = Request::Compile(kind, target, primitives);
+        pin!(construct(host, budget, heap, programs, staged, request)).await
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Conversion {
-    kind: Constructor,
-    target: ObjectId,
-    index: usize,
-    step: text_primitive::Resume,
+pub struct Resume(Stage);
+
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    Argument {
+        kind: Constructor,
+        target: ObjectId,
+        index: usize,
+        step: text_primitive::Resume,
+    },
+    Prototype(AfterPrototype),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AfterPrototype {
+    image: PendingId,
+    function: FunctionId,
+    default: Intrinsic,
+}
+
+enum Request<'a> {
+    Compile(Constructor, ObjectId, &'a [Value]),
+    Prototype(AfterPrototype, Result<Value, Value>),
 }
 
 /// ECMA-262 §20.2.1.1.1. Create a closure in the global environment
@@ -262,37 +292,71 @@ async fn construct<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     programs: &mut Programs<H>,
-    kind: Constructor,
-    target: ObjectId,
-    args: &[Value],
-) -> Result<BuiltinStep, Fault<H::Error>>
+    staged: &mut Pending<H>,
+    request: Request<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: DynamicHost + HeapHost + ProgramHost,
 {
-    let default = match kind {
-        Constructor::Normal => Intrinsic::FunctionPrototype,
-        Constructor::Generator => Intrinsic::GeneratorFunctionPrototype,
-        // TODO(anp) Install AsyncFunction and AsyncGeneratorFunction intrinsic roots.
-        Constructor::Async | Constructor::AsyncGenerator => return Err(Fault::Unsupported),
-    };
-    let source = Source::Function {
-        kind,
-        strings: heap.strings()?,
-        args,
-    };
-    let Compiled {
-        code,
-        mut memory,
-        entry,
-    } = match pin!(source.compile(host, budget)).await? {
-        Ok(compiled) => compiled,
-        Err(error) => return Ok(BuiltinStep::Error(error)),
-    };
-    let Entry::Function(function) = entry else {
-        return Err(Fault::InvalidState);
+    let (code, mut memory, function, parent) = match request {
+        Request::Compile(kind, target, args) => {
+            let default = match kind {
+                Constructor::Normal => Intrinsic::FunctionPrototype,
+                Constructor::Generator => Intrinsic::GeneratorFunctionPrototype,
+                // TODO(anp) Install AsyncFunction and AsyncGeneratorFunction intrinsic roots.
+                Constructor::Async | Constructor::AsyncGenerator => return Err(Fault::Unsupported),
+            };
+            let source = Source::Function {
+                kind,
+                strings: heap.strings()?,
+                args,
+            };
+            let Compiled {
+                code,
+                mut memory,
+                entry,
+            } = match pin!(source.compile(host, budget)).await? {
+                Ok(compiled) => compiled,
+                Err(error) => return Ok(CallStep::Complete(BuiltinStep::Error(error))),
+            };
+            let Entry::Function(function) = entry else {
+                return Err(Fault::InvalidState);
+            };
+            match prototype(host, &mut memory, heap, target, default)? {
+                Prototype::Ready(parent) => (code, memory, function, parent),
+                Prototype::Getter(callee) => {
+                    let image = pin!(staged.push(host, code, memory)).await?;
+                    check(host, budget)?;
+                    return Ok(CallStep::Call {
+                        callee,
+                        receiver: Value::Object(target),
+                        args: Arguments::None,
+                        resume: Resume(Stage::Prototype(AfterPrototype {
+                            image,
+                            function,
+                            default,
+                        })),
+                    });
+                }
+            }
+        }
+        Request::Prototype(next, result) => {
+            let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
+            let code = staged.pop(host, &mut memory, next.image)?;
+            let value = match result {
+                Ok(value) => value,
+                Err(thrown) => {
+                    drop(code);
+                    check(host, &mut memory)?;
+                    return Ok(CallStep::Complete(BuiltinStep::Throw(thrown)));
+                }
+            };
+            check(host, &mut memory)?;
+            let parent = prototype_value(heap, value, next.default)?;
+            (code, memory, next.function, parent)
+        }
     };
     let meta = code.function(function).ok_or(Fault::InvalidState)?;
-    let parent = get_prototype_from_constructor(host, &mut memory, heap, target, default)?;
     let (slots, units) = Closure::capacity(meta)?;
     let slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
     let units = units
@@ -313,5 +377,7 @@ where
     }
     check(host, budget)?;
     batch.commit();
-    Ok(BuiltinStep::Return(Value::Object(object)))
+    Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
+        object,
+    ))))
 }

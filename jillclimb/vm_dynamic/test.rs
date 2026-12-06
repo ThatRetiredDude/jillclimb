@@ -253,6 +253,59 @@ fn generator_constructor() {
     assert_eq!(eval(&realm, "iter.next(17).value"), Value::Number(22.0));
 }
 
+/// The target's getter runs after conversion and syntax checking. A
+/// thrown value aborts creation and a primitive selects the intrinsic.
+#[test]
+fn dynamic_target_prototype() {
+    let source = r"
+        let t = (function(){}).bind(null);
+        let count = 0;
+        let body = { toString() { count++; return 'return 3' } };
+        Object.defineProperty(t, 'prototype', { get() {
+            if (this !== t) throw -1;
+            count += 10;
+            if (count === 11) throw 777;
+            return false;
+        } });
+        let first = false;
+        try { Reflect.construct(Function, ['return )'], t) }
+        catch(e) { first = e instanceof SyntaxError && count === 0 }
+        let second = false;
+        try { Reflect.construct(Function, [body], t) }
+        catch(e) { second = e === 777 && count === 11 }
+        let f = Reflect.construct(Function, [body], t);
+        first && second && count === 22 && f() === 3 &&
+            Object.getPrototypeOf(f) === Function.prototype
+    ";
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(eval(&realm, source), Value::Boolean(true));
+    }
+}
+
+/// Recursive prototype getters can construct and run more functions.
+/// Each caller receives its own verified image and original source.
+#[test]
+fn nested_dynamic_prototypes() {
+    let source = r"
+        let proto = {};
+        let count = 0;
+        function make(depth) {
+            let t = (function(){}).bind(null);
+            Object.defineProperty(t, 'prototype', {get() {
+                count++;
+                if (depth && make(depth-1)() !== depth-1) throw -1;
+                return proto;
+            }});
+            return Reflect.construct(Function, ['return ' + depth], t);
+        }
+        let f = make(12);
+        count === 13 && f() === 12 && Object.getPrototypeOf(f) === proto
+    ";
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(eval(&realm, source), Value::Boolean(true));
+}
+
 /// Only an executing host can grant string compilation. Non-string eval
 /// arguments are returned unchanged even with the capability disabled.
 #[test]

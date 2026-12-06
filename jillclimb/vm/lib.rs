@@ -27,7 +27,7 @@ use lexical::Bindings;
 use module_graph::{Evaluation, LinkError, ModuleKey, ModuleLoader, Plan};
 use modules::Instance;
 use policy::{Budget, Fault, Limit, Policy, Resource};
-use programs::{CodeId, ProgramHost, Programs};
+use programs::{CodeId, Pending, ProgramHost, Programs};
 use regexp_host::PatternHost;
 use snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use suspension::{SuspensionHost, Suspensions};
@@ -510,6 +510,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             json: work,
         };
         let mut stack = Stack::new(budget);
+        let mut staged = Pending::new();
         let mut flow = pin!(entry.start(host, &mut stack, &mut stores, dirty)).await?;
         loop {
             stack.budget().check(host)?;
@@ -533,8 +534,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Flow::Dynamic(call) => {
                     let heap = stores.heap.as_mut().ok_or(Fault::InvalidState)?;
                     *dirty = true;
-                    pin!(call.run(host, &mut stack, heap, stores.environments, stores.programs))
-                        .await?
+                    pin!(call.run(
+                        host,
+                        &mut stack,
+                        heap,
+                        stores.environments,
+                        stores.programs,
+                        &mut staged
+                    ))
+                    .await?
                 }
                 Flow::Error(kind) => {
                     let budget = stack.budget();
@@ -545,6 +553,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
                 Flow::Complete(dst, result) => {
                     if stack.is_empty() {
+                        if !staged.is_empty() {
+                            return Err(Fault::InvalidState.into());
+                        }
                         return result.map_err(ExecutionError::Exception);
                     }
                     let mut view = stack.top()?;
