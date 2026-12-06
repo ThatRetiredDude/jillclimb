@@ -256,9 +256,6 @@ where
     H: HeapHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
-    if !matches!(method, StringMethod::Replace | StringMethod::ReplaceAll) {
-        return Err(Fault::InvalidState);
-    }
     if call.new_target.is_some() || matches!(call.receiver, Value::Undefined | Value::Null) {
         return Ok(TYPE_ERROR);
     }
@@ -269,12 +266,40 @@ where
     let Some(input) = Text::new(call.receiver)? else {
         return Ok(TYPE_ERROR);
     };
+    pin!(replace(
+        host,
+        budget,
+        heap,
+        method,
+        input,
+        call.arg(0),
+        call.arg(1)
+    ))
+    .await
+}
+
+/// Apply a replacement after symbol dispatch and observable conversions.
+/// A callable replacement receives interned strings on a guest frame.
+pub async fn replace<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: StringMethod,
+    input: Text,
+    search: Value,
+    replacement: Value,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if !matches!(method, StringMethod::Replace | StringMethod::ReplaceAll) {
+        return Err(Fault::InvalidState);
+    }
     budget.charge(host, Resource::Fuel, 1)?;
-    let Some(needle) = Text::new(call.arg(0))? else {
+    let Some(needle) = Text::new(search)? else {
         return Ok(TYPE_ERROR);
     };
     budget.charge(host, Resource::Fuel, 1)?;
-    let replacement = call.arg(1);
     let template = if let Value::Object(id) = replacement
         && heap.kind(id)?.is_callable()
     {
@@ -294,9 +319,8 @@ where
         None,
     )?;
     let Some(first) = first else {
-        if !matches!(call.receiver, Value::String(_)) {
-            let len = input.units(strings)?.len();
-            pin!(heap.reserve(host, budget, 1, len)).await?;
+        if let Some(inline) = input.inline() {
+            pin!(heap.reserve(host, budget, 1, inline.len())).await?;
         }
         let mut batch = heap.batch();
         let string = input.intern(host, budget, &mut batch)?;
@@ -324,12 +348,10 @@ where
         }
         let mut slots = 0usize;
         let mut units = 0usize;
-        for (value, text) in [(call.receiver, &input), (call.arg(0), &needle)] {
-            if !matches!(value, Value::String(_)) {
+        for text in [&input, &needle] {
+            if let Some(inline) = text.inline() {
                 slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
-                units = units
-                    .checked_add(text.units(strings)?.len())
-                    .ok_or(Fault::Overflow)?;
+                units = units.checked_add(inline.len()).ok_or(Fault::Overflow)?;
             }
         }
         pin!(heap.reserve(host, budget, slots, units)).await?;

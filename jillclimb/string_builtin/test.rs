@@ -369,6 +369,76 @@ fn wrapper_publication() {
     }
 }
 
+/// Searching a temporary primitive spelling and rejecting invalid
+/// repeat counts must leave no intermediate strings in the heap.
+#[test]
+fn inline_subjects() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut state = State::new(&policy);
+        let slots = state.heap.slot_count().unwrap();
+        for n in 100..180 {
+            let subject = Value::Number(f64::from(n) + 0.123);
+            assert_eq!(
+                state.call(StringMethod::Repeat, subject, &[Value::Number(-1.)]),
+                RANGE
+            );
+            assert_eq!(
+                state.call(StringMethod::EndsWith, subject, &[Value::Number(123.)]),
+                BuiltinStep::Return(Value::Boolean(true))
+            );
+            assert_eq!(state.heap.slot_count().unwrap(), slots);
+        }
+    }
+}
+
+/// An iterator and its converted subject become visible together.
+/// The iterator must retain the subject after the call ends.
+#[test]
+fn inline_iterator() {
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut finished = false;
+        for fuel in 0..1024 {
+            policy.set(Resource::Fuel, Limit::Finite(10_000));
+            let mut state = State::new(&policy);
+            state.install(&[Intrinsic::StringIteratorPrototype]);
+            let count = state.heap.slot_count().unwrap();
+            let used = state.budget.used(Resource::Fuel);
+            state
+                .budget
+                .charge(&state.host, Resource::Fuel, 10_000 - used - fuel)
+                .unwrap();
+            let call = Call {
+                receiver: Value::Number(478.5),
+                args: &[],
+                new_target: None,
+            };
+            match ready(string_builtin::call(
+                &state.host,
+                &mut state.budget,
+                &mut state.heap,
+                StringMethod::Iterator,
+                call,
+            )) {
+                Err(Fault::Exhausted(Resource::Fuel)) => {
+                    assert_eq!(state.heap.slot_count().unwrap(), count)
+                }
+                Ok(BuiltinStep::Return(Value::Object(id))) => {
+                    let ObjectKind::StringIterator { string, index: 0 } =
+                        state.heap.kind(id).unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(state.heap.string(string).unwrap(), b"478.5".map(u16::from));
+                    finished = true;
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(finished);
+    }
+}
+
 /// Static constructors accept lone surrogates. Only code units use
 /// modular conversion. Code points require integral numbers in range.
 #[test]

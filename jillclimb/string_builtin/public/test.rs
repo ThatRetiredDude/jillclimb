@@ -113,6 +113,58 @@ fn inherited_constructor_prototype() {
     );
 }
 
+/// Numeric results of conversion preserve hint order and the early pad
+/// return. Explicit nullish results remain text after object conversion.
+#[test]
+fn inline_subjects_and_fillers() {
+    check(
+        r#"
+        var log = "", a = {}, b = {}, c = {};
+        a[Symbol.toPrimitive] = function(h) {log += h; return 32.5;};
+        b[Symbol.toPrimitive] = function(h) {log += h; return 7;};
+        c[Symbol.toPrimitive] = function(h) {log += h; return 12;};
+        var p = String.prototype;
+        var long = p.padEnd.call(a,b,c);
+        var short = p.padStart.call(a,3,c);
+        var none = {toString: function() {return undefined;}};
+        long === "32.5121" && short === "32.5" && log === "stringnumberstringstring" &&
+            p[Symbol.iterator].call(true).next().value === "t" &&
+            p.substring.call(156.5, 1, 3) === "56" &&
+            p.trim.call(none) === "undefined" && p.padStart.call(false,8,none) === "undfalse"
+        "#,
+    );
+}
+
+/// Defaults depend on the original argument. An object converting to
+/// undefined supplies actual text, even when a later getter runs.
+#[test]
+fn converted_nullish_operands() {
+    check(
+        r#"
+        var p = String.prototype, order = "";
+        var a = { toString() { order += "a"; return null; } };
+        var b = { toString() { order += "b"; return undefined; } };
+        var c = {
+            get [Symbol.match]() { order += "m"; return false; },
+            toString() { order += "c"; return null; }
+        };
+        var match = p.includes.call(a, c), effects = order;
+        var pieces = "xundefinedy".split(b);
+        var invalid = false;
+        try { p.normalize.call(a, b); }
+        catch (e) { invalid = e instanceof RangeError; }
+        match && effects === "amc" && invalid &&
+            p.normalize.call(b, undefined) === "undefined" &&
+            p.padEnd.call(a, 7, b) === "nullund" &&
+            p.padEnd.call(a, 7, undefined) === "null   " &&
+            p.split.call(b, undefined)[0] === "undefined" &&
+            pieces.length === 2 && pieces[0] === "x" && pieces[1] === "y" &&
+            p.replace.call(b, b, a) === "null" &&
+            p.replaceAll.call(a, c, function(s) { return s + "!"; }) === "null!"
+        "#,
+    );
+}
+
 /// A predicate converts its subject before reading the pattern's match
 /// property, then requests string and numeric hints in that order.
 #[test]

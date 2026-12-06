@@ -446,11 +446,26 @@ where
     let Some(input) = Text::new(call.receiver)? else {
         return Ok(TYPE_ERROR);
     };
-    let source = input.units(heap.strings()?)?;
     let arg = call.arg(0);
-    let form = if matches!(arg, Value::Undefined) {
-        Form::Nfc
-    } else {
+    let form = (!matches!(arg, Value::Undefined)).then_some(arg);
+    pin!(normalize_text(host, budget, heap, input, form)).await
+}
+
+/// Normalize a converted subject. Only an originally undefined form
+/// selects NFC. An object can instead supply the string "undefined".
+pub async fn normalize_text<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    input: Text,
+    form: Option<Value>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let source = input.units(heap.strings()?)?;
+    let form = if let Some(arg) = form {
         budget.charge(host, Resource::Fuel, 1)?;
         let Some(name) = Text::new(arg)? else {
             return Ok(TYPE_ERROR);
@@ -459,6 +474,8 @@ where
             return Ok(RANGE_ERROR);
         };
         form
+    } else {
+        Form::Nfc
     };
     let length = form
         .length(source, || budget.charge(host, Resource::Fuel, 1))

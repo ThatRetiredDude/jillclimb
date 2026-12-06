@@ -4,6 +4,7 @@
 #![no_std]
 
 use core::ops::Range;
+use core::pin::pin;
 
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::Text;
@@ -77,32 +78,49 @@ where
         return Ok(BuiltinStep::Error(ErrorKind::Type));
     }
     let separator = call.arg(0);
-    // TODO(anp) Resume Symbol.split calls before receiver coercion once
-    // the VM can invoke arbitrary guest methods.
+    // The resumable caller handles symbol dispatch and object coercion.
     if matches!(separator, Value::Object(_)) {
         return Err(Fault::Unsupported);
     }
     let Some(input) = Text::new(call.receiver)? else {
         return Ok(BuiltinStep::Error(ErrorKind::Type));
     };
-    let limit = if matches!(call.arg(1), Value::Undefined) {
+    let separator = (!matches!(separator, Value::Undefined)).then_some(separator);
+    pin!(split(host, budget, heap, input, separator, call.arg(1))).await
+}
+
+/// Split a converted subject. An originally undefined separator is
+/// absent even when an object converting to undefined would match.
+pub async fn split<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    input: Text,
+    separator: Option<Value>,
+    limit: Value,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let limit = if matches!(limit, Value::Undefined) {
         u32::MAX
     } else {
         budget.charge(host, Resource::Fuel, 1)?;
-        let Some(number) = coerce::to_number(host, budget, heap, call.arg(1))? else {
+        let Some(number) = coerce::to_number(host, budget, heap, limit)? else {
             return Ok(BuiltinStep::Error(ErrorKind::Type));
         };
         binary::to_uint32(number)
     };
     // ToString(separator) precedes even the zero-limit return.
-    let separator = if matches!(separator, Value::Undefined) {
-        None
-    } else {
+    let separator = if let Some(separator) = separator {
         budget.charge(host, Resource::Fuel, 1)?;
         let Some(text) = Text::new(separator)? else {
             return Ok(BuiltinStep::Error(ErrorKind::Type));
         };
         Some(text)
+    } else {
+        None
     };
 
     let mut split = Split {

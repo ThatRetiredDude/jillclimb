@@ -6,7 +6,7 @@
 use core::pin::pin;
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use coerce::{to_number, to_string};
+use coerce::{Text, to_number};
 use constructor_prototype::Step as Prototype;
 use heap::{Heap, HeapHost};
 use intrinsic::{Intrinsic, StringMethod};
@@ -82,11 +82,11 @@ impl State {
         match self.plan {
             Plan::Search | Plan::Guarded | Plan::Range => Ok(Stage::SecondNumber),
             Plan::Pad => {
-                let (Value::String(source), Value::Number(length)) = (self.receiver, self.args[0])
-                else {
+                let Value::Number(length) = self.args[0] else {
                     return Err(Fault::InvalidState);
                 };
-                if heap.string(source)?.len() < Length::from_number(length).get() {
+                let source = Text::new(self.receiver)?.ok_or(Fault::InvalidState)?;
+                if source.units(heap.strings()?)?.len() < Length::from_number(length).get() {
                     Ok(Stage::SecondString)
                 } else {
                     Ok(Stage::Finish)
@@ -431,10 +431,6 @@ where
             }
         }
         Conversion::Pattern(pending) => {
-            let call = Call {
-                receiver: state.receiver,
-                ..call
-            };
             if let Some(step) = pin!(string_regexp::resume(
                 host, budget, heap, pending, call, result
             ))
@@ -469,11 +465,8 @@ where
             Stage::SecondNumber => (state.args[1], Hint::Number),
             Stage::Hook | Stage::RejectRegExp => {
                 // Match, replace and split observe the original receiver.
-                // The three predicates have already converted their subject.
-                let call = Call {
-                    receiver: state.receiver,
-                    ..call
-                };
+                // The predicates check only the pattern here. Keep their
+                // converted subject separate from the original receiver.
                 state.stage = if matches!(state.stage, Stage::Hook) {
                     Stage::Subject
                 } else {
@@ -512,15 +505,12 @@ where
                 return Ok(TYPE);
             };
             Value::Number(number)
-        } else if call.new_target.is_some() {
-            // Wrapper prepares the spelling before the property read and
-            // only interns it once construction can complete.
-            value
+        } else if matches!(value, Value::Symbol(_)) {
+            return Ok(TYPE);
         } else {
-            let Some(id) = pin!(to_string(host, budget, heap, value)).await? else {
-                return Ok(TYPE);
-            };
-            Value::String(id)
+            // Preserve the immutable primitive across the remaining
+            // conversions. No intermediate spelling needs a heap slot.
+            value
         };
         state.apply(heap, value)?;
     }
@@ -563,32 +553,97 @@ where
             )),
         };
     }
-    // Variadic built-ins have a separate path for guest conversions.
-    let args = if matches!(state.plan, Plan::Native | Plan::Subject) || call.args.is_empty() {
-        call.args
-    } else {
-        &state.args
-    };
-    let call = Call {
-        receiver: state.receiver,
-        args,
-        ..call
-    };
-    if matches!(state.plan, Plan::Replace) {
-        let step = pin!(string_replace::begin(
+    if matches!(state.plan, Plan::Native | Plan::Constructor) {
+        let args = if matches!(state.plan, Plan::Constructor) && !call.args.is_empty() {
+            &state.args
+        } else {
+            call.args
+        };
+        let step = pin!(string_builtin::call(
             host,
             budget,
             heap,
             state.method,
-            call
+            Call { args, ..call }
         ))
         .await?;
-        return Ok(step.map_resume(|pending| Resume(Pending::Replace(pending))));
+        return Ok(WorkStep::Run(CallStep::Complete(step)));
     }
-    let result = if state.method == StringMethod::Normalize {
-        pin!(intl_builtin::normalize(host, budget, heap, call)).await?
-    } else {
-        pin!(string_builtin::call(host, budget, heap, state.method, call)).await?
+    if state.method == StringMethod::Concat {
+        let step = pin!(string_builtin::join(
+            host,
+            budget,
+            heap,
+            state.receiver,
+            call.args
+        ))
+        .await?;
+        return Ok(WorkStep::Run(CallStep::Complete(step)));
+    }
+    budget.charge(host, Resource::Fuel, 1)?;
+    heap.check_value(state.receiver)?;
+    let Some(source) = Text::new(state.receiver)? else {
+        return Ok(TYPE);
+    };
+    let [first, second] = state.args;
+    // Only an originally undefined argument selects a default. An
+    // object can convert to the text "undefined" in either position.
+    let optional_first = (!matches!(call.arg(0), Value::Undefined)).then_some(first);
+    let optional_second = (!matches!(call.arg(1), Value::Undefined)).then_some(second);
+    let result = match state.plan {
+        Plan::Replace => {
+            let step = pin!(string_replace::replace(
+                host,
+                budget,
+                heap,
+                state.method,
+                source,
+                first,
+                second
+            ))
+            .await?;
+            return Ok(step.map_resume(|pending| Resume(Pending::Replace(pending))));
+        }
+        Plan::Normalize => {
+            pin!(intl_builtin::normalize_text(
+                host,
+                budget,
+                heap,
+                source,
+                optional_first
+            ))
+            .await?
+        }
+        Plan::Split => {
+            pin!(string_split::split(
+                host,
+                budget,
+                heap,
+                source,
+                optional_first,
+                second
+            ))
+            .await?
+        }
+        Plan::Native | Plan::Constructor | Plan::RegExp => return Err(Fault::InvalidState),
+        Plan::Subject
+        | Plan::Number
+        | Plan::Range
+        | Plan::Pad
+        | Plan::Guarded
+        | Plan::Search
+        | Plan::Attribute => {
+            pin!(string_builtin::apply(
+                host,
+                budget,
+                heap,
+                state.method,
+                source,
+                first,
+                optional_second
+            ))
+            .await?
+        }
     };
     Ok(WorkStep::Run(CallStep::Complete(result)))
 }

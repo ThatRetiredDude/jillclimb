@@ -391,6 +391,58 @@ fn split_fallback_order() {
     ));
 }
 
+/// A later argument throw cannot retain the earlier numeric subject
+/// or needle. Only the guest-visible conversion hint may be interned.
+#[test]
+fn abrupt_numeric_arguments() {
+    let mut realm = Realm::new();
+    let argument = realm.object();
+    realm.text("number");
+    let before = realm.heap.slot_count().unwrap();
+    for n in 132..144 {
+        let base = f64::from(n);
+        let args = [Value::Number(base + 0.5), argument];
+        let call = invoke(Value::Number(base + 0.25), &args);
+        let step = realm.begin(StringMethod::IndexOf, call);
+        let resume = realm.pending(step, argument, "number");
+        assert_eq!(
+            done(realm.resume(resume, call, Err(argument))),
+            BuiltinStep::Throw(argument)
+        );
+        assert_eq!(realm.heap.slot_count().unwrap(), before);
+    }
+}
+
+/// Object conversion can return a nullish primitive in either text
+/// position. A later throwing conversion must leave both spellings inline.
+#[test]
+fn abrupt_nullish_results() {
+    let mut realm = Realm::new();
+    let subject = realm.object();
+    let needle = realm.object();
+    let position = realm.object();
+    realm.text("string");
+    realm.text("number");
+    let args = [needle, position];
+    let call = invoke(subject, &args);
+    let before = realm.heap.slot_count().unwrap();
+    for a in [Value::Undefined, Value::Null] {
+        for b in [Value::Undefined, Value::Null] {
+            let step = realm.begin(StringMethod::IndexOf, call);
+            let pending = realm.pending(step, subject, "string");
+            let step = realm.resume(pending, call, Ok(a));
+            let pending = realm.pending(step, needle, "string");
+            let step = realm.resume(pending, call, Ok(b));
+            let pending = realm.pending(step, position, "number");
+            assert_eq!(
+                done(realm.resume(pending, call, Err(position))),
+                BuiltinStep::Throw(position)
+            );
+            assert_eq!(realm.heap.slot_count().unwrap(), before);
+        }
+    }
+}
+
 /// A revoked new target cannot supply the fallback realm. A prototype
 /// object or an abrupt return from the trap does not require that lookup.
 #[test]

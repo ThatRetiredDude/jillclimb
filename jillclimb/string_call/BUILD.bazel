@@ -18,6 +18,7 @@ interpreter_library(
         "//jillclimb/string_builtin",
         "//jillclimb/string_case",
         "//jillclimb/string_replace",
+        "//jillclimb/string_split",
         "//jillclimb/text_primitive",
         "//jillclimb/value",
     ],

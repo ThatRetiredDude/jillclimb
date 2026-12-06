@@ -1,4 +1,4 @@
-//! Native String built-ins. Only immutable string handles survive heap growth.
+//! Native String built-ins over inline primitive spellings and immutable strings.
 
 #![forbid(unsafe_code)]
 #![no_std]
@@ -9,7 +9,7 @@ use core::slice::IterMut;
 
 use binary::{to_integer_saturating, to_uint16};
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
-use coerce::{to_number, to_number_in, to_string};
+use coerce::{Text as Spelling, to_number, to_number_in};
 use heap::{Heap, HeapHost, ObjectKind, Strings};
 use intrinsic::{Intrinsic, StringMethod};
 use length::{Length, array_length};
@@ -25,7 +25,7 @@ const RANGE: Action = Action::Error(ErrorKind::Range);
 /// The immutable result of converting a String constructor argument.
 /// An inline spelling stays with the guest frame during prototype lookup.
 #[derive(Clone, Copy, Debug)]
-pub struct Wrapper(Option<coerce::Text>);
+pub struct Wrapper(Option<Spelling>);
 
 impl Wrapper {
     /// An omitted argument means the empty string. A Symbol requests a
@@ -44,7 +44,7 @@ impl Wrapper {
             return Ok(Some(Self(None)));
         };
         heap.check_value(value)?;
-        let Some(text) = coerce::Text::new(value)? else {
+        let Some(text) = Spelling::new(value)? else {
             return Ok(None);
         };
         Ok(Some(Self(Some(text))))
@@ -214,14 +214,14 @@ impl<H: HeapHost> Context<'_, H> {
     }
 
     fn concat(&mut self, source: Value, args: &[Value]) -> Result<Action, Fault<H::Error>> {
-        let Some(first) = coerce::Text::new(source)? else {
+        let Some(first) = Spelling::new(source)? else {
             return Ok(TYPE);
         };
         let size = first.units(self.heap.strings()?)?.len();
         let mut length = size;
         for &arg in args {
             self.budget.charge(self.host, Resource::Fuel, 1)?;
-            let Some(part) = coerce::Text::new(arg)? else {
+            let Some(part) = Spelling::new(arg)? else {
                 return Ok(TYPE);
             };
             length = length
@@ -236,7 +236,7 @@ impl<H: HeapHost> Context<'_, H> {
 
     fn element(
         &mut self,
-        source: StringId,
+        source: Spelling,
         arg: Value,
         element: Element,
     ) -> Result<Action, Fault<H::Error>> {
@@ -244,7 +244,7 @@ impl<H: HeapHost> Context<'_, H> {
             return Ok(TYPE);
         };
         let index = to_integer_saturating(index);
-        let text = Text::new(self.heap.string(source)?);
+        let text = Text::new(source.units(self.heap.strings()?)?);
         let unit = match element {
             Element::At => text.at(index),
             Element::Char => text.char_at(index),
@@ -271,32 +271,32 @@ impl<H: HeapHost> Context<'_, H> {
 
     fn search(
         &mut self,
-        source: StringId,
-        call: Call<'_>,
+        source: Spelling,
+        args: Pair,
         mode: Search,
         boolean: bool,
     ) -> Result<Action, Fault<H::Error>> {
-        let value = call.arg(0);
+        let value = args.first;
         if boolean && matches!(value, Value::Object(_)) {
             // TODO(anp) suspend for IsRegExp before converting the search argument.
             return Err(Fault::Unsupported);
         }
         self.budget.charge(self.host, Resource::Fuel, 1)?;
-        let Some(needle) = coerce::Text::new(value)? else {
+        let Some(needle) = Spelling::new(value)? else {
             return Ok(TYPE);
         };
-        let arg = call.arg(1);
+        let arg = args.second.unwrap_or(Value::Undefined);
         let Some(number) = to_number(self.host, self.budget, self.heap, arg)? else {
             return Ok(TYPE);
         };
-        let position = if (mode == Search::EndsWith && matches!(arg, Value::Undefined))
+        let position = if (mode == Search::EndsWith && args.second.is_none())
             || (mode == Search::LastIndexOf && number.is_nan())
         {
             i64::MAX
         } else {
             to_integer_saturating(number)
         };
-        let text = Text::new(self.heap.string(source)?);
+        let text = Text::new(source.units(self.heap.strings()?)?);
         let offset = text.search(mode, needle.units(self.heap.strings()?)?, position, || {
             self.budget.charge(self.host, Resource::Fuel, 1)
         })?;
@@ -312,23 +312,23 @@ impl<H: HeapHost> Context<'_, H> {
 
     fn slice(
         &mut self,
-        source: StringId,
-        call: Call<'_>,
+        source: Spelling,
+        args: Pair,
         mode: Slice,
     ) -> Result<Action, Fault<H::Error>> {
-        let Some(start) = to_number(self.host, self.budget, self.heap, call.arg(0))? else {
+        let Some(start) = to_number(self.host, self.budget, self.heap, args.first)? else {
             return Ok(TYPE);
         };
         let start = to_integer_saturating(start);
-        let end = if matches!(call.arg(1), Value::Undefined) {
-            i64::MAX
-        } else {
-            let Some(end) = to_number(self.host, self.budget, self.heap, call.arg(1))? else {
+        let end = if let Some(arg) = args.second {
+            let Some(end) = to_number(self.host, self.budget, self.heap, arg)? else {
                 return Ok(TYPE);
             };
             to_integer_saturating(end)
+        } else {
+            i64::MAX
         };
-        let text = Text::new(self.heap.string(source)?);
+        let text = Text::new(source.units(self.heap.strings()?)?);
         let range = match mode {
             Slice::Relative => text.slice(start, end),
             Slice::Absolute => text.substring(start, end),
@@ -337,20 +337,20 @@ impl<H: HeapHost> Context<'_, H> {
         self.part(source, range)
     }
 
-    fn trim(&mut self, source: StringId, mode: Trim) -> Result<Action, Fault<H::Error>> {
-        let text = Text::new(self.heap.string(source)?);
+    fn trim(&mut self, source: Spelling, mode: Trim) -> Result<Action, Fault<H::Error>> {
+        let text = Text::new(source.units(self.heap.strings()?)?);
         let range = text.trim(mode, || self.budget.charge(self.host, Resource::Fuel, 1))?;
         self.part(source, range)
     }
 
-    fn part(&self, source: StringId, range: Range<usize>) -> Result<Action, Fault<H::Error>> {
-        if range.start == 0 && range.end == self.heap.string(source)?.len() {
-            return Ok(Action::Return(Value::String(source)));
+    fn part(&self, source: Spelling, range: Range<usize>) -> Result<Action, Fault<H::Error>> {
+        if range.start == 0 && range.end == source.units(self.heap.strings()?)?.len() {
+            return Ok(Action::Build(Product::Spelling(source)));
         }
         Ok(Action::make(range.len(), Contents::Part(source, range)))
     }
 
-    fn repeat(&mut self, source: StringId, arg: Value) -> Result<Action, Fault<H::Error>> {
+    fn repeat(&mut self, source: Spelling, arg: Value) -> Result<Action, Fault<H::Error>> {
         let Some(number) = to_number(self.host, self.budget, self.heap, arg)? else {
             return Ok(TYPE);
         };
@@ -358,9 +358,9 @@ impl<H: HeapHost> Context<'_, H> {
         if count < 0 || number.is_infinite() {
             return Ok(RANGE);
         }
-        let size = self.heap.string(source)?.len();
+        let size = source.units(self.heap.strings()?)?.len();
         if count == 1 || size == 0 {
-            return Ok(Action::Return(Value::String(source)));
+            return Ok(Action::Build(Product::Spelling(source)));
         }
         let count = usize::try_from(count).map_err(|_| Fault::Overflow)?;
         let Some(length) = count.checked_mul(size) else {
@@ -371,29 +371,28 @@ impl<H: HeapHost> Context<'_, H> {
 
     fn pad(
         &mut self,
-        source: StringId,
-        call: Call<'_>,
+        source: Spelling,
+        args: Pair,
         start: bool,
     ) -> Result<Action, Fault<H::Error>> {
-        let Some(number) = to_number(self.host, self.budget, self.heap, call.arg(0))? else {
+        let Some(number) = to_number(self.host, self.budget, self.heap, args.first)? else {
             return Ok(TYPE);
         };
         let length = Length::from_number(number).get();
-        if length <= self.heap.string(source)?.len() {
-            return Ok(Action::Return(Value::String(source)));
+        if length <= source.units(self.heap.strings()?)?.len() {
+            return Ok(Action::Build(Product::Spelling(source)));
         }
-        let arg = call.arg(1);
-        let filler = if matches!(arg, Value::Undefined) {
-            None
-        } else {
+        let filler = if let Some(arg) = args.second {
             self.budget.charge(self.host, Resource::Fuel, 1)?;
-            let Some(part) = coerce::Text::new(arg)? else {
+            let Some(part) = Spelling::new(arg)? else {
                 return Ok(TYPE);
             };
             if part.units(self.heap.strings()?)?.is_empty() {
-                return Ok(Action::Return(Value::String(source)));
+                return Ok(Action::Build(Product::Spelling(source)));
             }
             Some(part)
+        } else {
+            None
         };
         Ok(Action::make(
             length,
@@ -407,13 +406,13 @@ impl<H: HeapHost> Context<'_, H> {
 
     fn html(
         &mut self,
-        source: StringId,
+        source: Spelling,
         tag: &'static str,
         attribute: Option<(&'static str, Value)>,
     ) -> Result<Action, Fault<H::Error>> {
         let attribute = if let Some((name, arg)) = attribute {
             self.budget.charge(self.host, Resource::Fuel, 1)?;
-            let Some(part) = coerce::Text::new(arg)? else {
+            let Some(part) = Spelling::new(arg)? else {
                 return Ok(TYPE);
             };
             Some((name, part))
@@ -437,41 +436,41 @@ impl<H: HeapHost> Context<'_, H> {
     fn operation(
         &mut self,
         method: StringMethod,
-        source: StringId,
-        call: Call<'_>,
+        source: Spelling,
+        args: Pair,
     ) -> Result<Action, Fault<H::Error>> {
-        let arg = call.arg(0);
+        let arg = args.first;
         match method {
             StringMethod::At => self.element(source, arg, Element::At),
             StringMethod::CharAt => self.element(source, arg, Element::Char),
             StringMethod::CharCodeAt => self.element(source, arg, Element::Code),
             StringMethod::CodePointAt => self.element(source, arg, Element::Point),
-            StringMethod::EndsWith => self.search(source, call, Search::EndsWith, true),
-            StringMethod::StartsWith => self.search(source, call, Search::StartsWith, true),
-            StringMethod::IndexOf => self.search(source, call, Search::IndexOf, false),
-            StringMethod::LastIndexOf => self.search(source, call, Search::LastIndexOf, false),
-            StringMethod::Includes => self.search(source, call, Search::IndexOf, true),
-            StringMethod::Slice => self.slice(source, call, Slice::Relative),
-            StringMethod::Substring => self.slice(source, call, Slice::Absolute),
-            StringMethod::Substr => self.slice(source, call, Slice::Length),
+            StringMethod::EndsWith => self.search(source, args, Search::EndsWith, true),
+            StringMethod::StartsWith => self.search(source, args, Search::StartsWith, true),
+            StringMethod::IndexOf => self.search(source, args, Search::IndexOf, false),
+            StringMethod::LastIndexOf => self.search(source, args, Search::LastIndexOf, false),
+            StringMethod::Includes => self.search(source, args, Search::IndexOf, true),
+            StringMethod::Slice => self.slice(source, args, Slice::Relative),
+            StringMethod::Substring => self.slice(source, args, Slice::Absolute),
+            StringMethod::Substr => self.slice(source, args, Slice::Length),
             StringMethod::Trim => self.trim(source, Trim::Both),
             StringMethod::TrimStart => self.trim(source, Trim::Start),
             StringMethod::TrimEnd => self.trim(source, Trim::End),
             StringMethod::Repeat => self.repeat(source, arg),
-            StringMethod::PadStart => self.pad(source, call, true),
-            StringMethod::PadEnd => self.pad(source, call, false),
+            StringMethod::PadStart => self.pad(source, args, true),
+            StringMethod::PadEnd => self.pad(source, args, false),
             StringMethod::IsWellFormed => {
-                let text = Text::new(self.heap.string(source)?);
+                let text = Text::new(source.units(self.heap.strings()?)?);
                 let result =
                     text.is_well_formed(|| self.budget.charge(self.host, Resource::Fuel, 1))?;
                 Ok(Action::Return(Value::Boolean(result)))
             }
             StringMethod::ToWellFormed => {
-                let size = self.heap.string(source)?.len();
+                let size = source.units(self.heap.strings()?)?.len();
                 Ok(Action::make(size, Contents::WellFormed(source)))
             }
             StringMethod::Iterator => Ok(Action::Build(Product::Iterator(source))),
-            StringMethod::Constructor => Ok(Action::Return(Value::String(source))),
+            StringMethod::Constructor => Ok(Action::Build(Product::Spelling(source))),
             StringMethod::Anchor => self.html(source, "a", Some(("name", arg))),
             StringMethod::Big => self.html(source, "big", None),
             StringMethod::Blink => self.html(source, "blink", None),
@@ -530,14 +529,23 @@ impl<H: HeapHost> Context<'_, H> {
                 )?;
                 Ok(Value::String(id))
             }
-            Product::Iterator(string) => {
+            Product::Spelling(text) => Ok(Value::String(text.intern(
+                self.host,
+                self.budget,
+                self.heap,
+            )?)),
+            Product::Iterator(text) => {
                 let prototype = self.heap.intrinsic(Intrinsic::StringIteratorPrototype)?;
-                let object = self.heap.create_object(
+                let mut batch = self.heap.batch();
+                let string = text.intern(self.host, self.budget, &mut batch)?;
+                let object = batch.create_object(
                     self.host,
                     self.budget,
                     ObjectKind::StringIterator { string, index: 0 },
                     Some(prototype),
                 )?;
+                self.budget.check(self.host)?;
+                batch.commit();
                 Ok(Value::Object(object))
             }
             Product::Next {
@@ -572,6 +580,12 @@ impl<H: HeapHost> Context<'_, H> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Pair {
+    first: Value,
+    second: Option<Value>,
+}
+
 enum Input {
     Ready(Action),
     Convert(Value),
@@ -599,7 +613,8 @@ impl Action {
 
 enum Product {
     String(usize, Contents),
-    Iterator(StringId),
+    Spelling(Spelling),
+    Iterator(Spelling),
     Next {
         iterator: ObjectId,
         string: StringId,
@@ -609,10 +624,11 @@ enum Product {
 }
 
 impl Product {
-    const fn storage(&self) -> (usize, usize) {
+    fn storage(&self) -> (usize, usize) {
         match self {
             Self::String(length, _) => (1, *length),
-            Self::Iterator(_) => (1, 0),
+            Self::Spelling(text) => text.inline().map_or((0, 0), |units| (1, units.len())),
+            Self::Iterator(text) => text.inline().map_or((1, 0), |units| (2, units.len())),
             Self::Next { point: None, .. } => (iterator_result::SLOTS, iterator_result::UNITS),
             Self::Next {
                 point: Some(point), ..
@@ -660,21 +676,21 @@ enum Contents {
     Empty,
     Codes(Codes),
     Concat(Value),
-    Part(StringId, Range<usize>),
-    Repeat(StringId),
+    Part(Spelling, Range<usize>),
+    Repeat(Spelling),
     Pad {
-        source: StringId,
-        filler: Option<coerce::Text>,
+        source: Spelling,
+        filler: Option<Spelling>,
         start: bool,
     },
-    WellFormed(StringId),
+    WellFormed(Spelling),
     Html(Html),
 }
 
 struct Html {
-    source: StringId,
+    source: Spelling,
     tag: &'static str,
-    attribute: Option<(&'static str, coerce::Text)>,
+    attribute: Option<(&'static str, Spelling)>,
 }
 
 impl Html {
@@ -704,7 +720,7 @@ impl Html {
             write(&[0x22])?;
         }
         write(&[0x3e])?;
-        write(strings.get(self.source).ok_or(Fault::InvalidState)?)?;
+        write(self.source.units(strings)?)?;
         write(&[0x3c, 0x2f])?;
         for unit in self.tag.encode_utf16() {
             write(&[unit])?;
@@ -726,7 +742,6 @@ impl<H: HeapHost> Writer<'_, H> {
         contents: Contents,
         args: &[Value],
     ) -> Result<(), Fault<H::Error>> {
-        let get = |id| strings.get(id).ok_or(Fault::InvalidState);
         match contents {
             Contents::Empty => Ok(()),
             Contents::Html(html) => html.emit(strings, |units| self.extend(units.iter().copied())),
@@ -743,24 +758,32 @@ impl<H: HeapHost> Writer<'_, H> {
             Contents::Concat(source) => {
                 for arg in core::iter::once(source).chain(args.iter().copied()) {
                     self.budget.charge(self.host, Resource::Fuel, 1)?;
-                    let part = coerce::Text::new(arg)?.ok_or(Fault::InvalidState)?;
+                    let part = Spelling::new(arg)?.ok_or(Fault::InvalidState)?;
                     self.extend(part.units(strings)?.iter().copied())?;
                 }
                 Ok(())
             }
             Contents::Part(source, range) => {
-                let part = get(source)?.get(range).ok_or(Fault::InvalidState)?;
+                let part = source
+                    .units(strings)?
+                    .get(range)
+                    .ok_or(Fault::InvalidState)?;
                 self.extend(part.iter().copied())
             }
-            Contents::Repeat(source) => {
-                self.extend(get(source)?.iter().copied().cycle().take(self.units.len()))
-            }
+            Contents::Repeat(source) => self.extend(
+                source
+                    .units(strings)?
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(self.units.len()),
+            ),
             Contents::Pad {
                 source,
                 filler,
                 start,
             } => {
-                let text = get(source)?;
+                let text = source.units(strings)?;
                 let fill = if let Some(value) = &filler {
                     value.units(strings)?
                 } else {
@@ -782,7 +805,7 @@ impl<H: HeapHost> Writer<'_, H> {
             }
             Contents::WellFormed(source) => {
                 let mut pair = [0; 2];
-                for point in char::decode_utf16(get(source)?.iter().copied()) {
+                for point in char::decode_utf16(source.units(strings)?.iter().copied()) {
                     let scalar = point.unwrap_or(char::REPLACEMENT_CHARACTER);
                     self.extend(scalar.encode_utf16(&mut pair).iter().copied())?;
                 }
@@ -838,13 +861,41 @@ where
             Action::Return(Value::String(id))
         }
         Input::Convert(value) => {
-            let Some(source) = pin!(to_string(host, ctx.budget, ctx.heap, value)).await? else {
+            ctx.budget.charge(host, Resource::Fuel, 1)?;
+            ctx.heap.check_value(value)?;
+            let Some(source) = Spelling::new(value)? else {
                 return Ok(BuiltinStep::Error(ErrorKind::Type));
             };
-            ctx.operation(method, source, call)?
+            let second = call.arg(1);
+            let args = Pair {
+                first: call.arg(0),
+                second: (!matches!(second, Value::Undefined)).then_some(second),
+            };
+            ctx.operation(method, source, args)?
         }
     };
     pin!(finish(ctx, action, call.args)).await
+}
+
+/// Apply a fixed method after checking and converting the original
+/// receiver. An absent second operand selects the method's default.
+/// A present operand can itself be the result of an object conversion.
+pub async fn apply<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: StringMethod,
+    source: Spelling,
+    first: Value,
+    second: Option<Value>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let mut ctx = Context { host, budget, heap };
+    let action = ctx.operation(method, source, Pair { first, second })?;
+    pin!(finish(ctx, action, &[])).await
 }
 
 /// Join converted primitives without publishing intermediate spellings.
