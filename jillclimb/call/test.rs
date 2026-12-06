@@ -2,8 +2,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use call::Call;
-use value::Value;
+use call::{Arguments, BuiltinStep, Call, CallStep};
+use value::{ObjectId, Value};
 
 /// A missing argument reads as undefined but does not extend the argument list.
 #[test]
@@ -16,4 +16,46 @@ fn missing_argument() {
     assert_eq!(call.arg(0), Value::Undefined);
     assert_eq!(call.arg(usize::MAX), Value::Undefined);
     assert_eq!(call.args.len(), 1);
+}
+
+/// Widening a continuation preserves receiver, identity and argument order.
+#[test]
+fn callback_mapping() {
+    let target = ObjectId::new(13);
+    let values = [
+        Value::Null,
+        Value::Boolean(false),
+        Value::Undefined,
+        Value::Object(target),
+    ];
+    let step = CallStep::Call {
+        callee: target,
+        receiver: Value::Number(42.0),
+        args: Arguments::Four(values),
+        resume: 5u8,
+    };
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = step.map_resume(Some)
+    else {
+        panic!("lost callback")
+    };
+    assert_eq!(callee, target);
+    assert_eq!(receiver, Value::Number(42.0));
+    assert_eq!(args.as_ref(), values);
+    assert_eq!(resume, Some(5));
+}
+
+/// A completed guest throw does not register a continuation.
+#[test]
+fn no_callback_on_completion() {
+    let step: CallStep<()> = CallStep::Complete(BuiltinStep::Throw(Value::Null));
+    let mapped: CallStep<()> = step.map_resume(|()| panic!("unexpected continuation"));
+    assert!(matches!(
+        mapped,
+        CallStep::Complete(BuiltinStep::Throw(Value::Null))
+    ));
 }

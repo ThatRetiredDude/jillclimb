@@ -2,7 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::fmt;
+use core::{fmt, slice};
 
 use intrinsic::Intrinsic;
 use value::{ObjectId, Value};
@@ -19,6 +19,65 @@ impl Call<'_> {
     /// Arguments omitted by the caller have the value `undefined`.
     pub fn arg(self, index: usize) -> Value {
         self.args.get(index).copied().unwrap_or(Value::Undefined)
+    }
+}
+
+/// A built-in may suspend to call guest code. Save `resume` on the metered
+/// frame stack and resume it with a guest return or throw only.
+#[derive(Clone, Copy, Debug)]
+pub enum CallStep<R: Copy> {
+    Complete(BuiltinStep),
+    Call {
+        callee: ObjectId,
+        receiver: Value,
+        args: Arguments,
+        resume: R,
+    },
+}
+
+impl<R: Copy> CallStep<R> {
+    /// Embed a family-specific continuation in the interpreter's frame type.
+    pub fn map_resume<T>(self, convert: impl FnOnce(R) -> T) -> CallStep<T>
+    where
+        T: Copy,
+    {
+        match self {
+            Self::Complete(outcome) => CallStep::Complete(outcome),
+            Self::Call {
+                callee,
+                receiver,
+                args,
+                resume,
+            } => CallStep::Call {
+                callee,
+                receiver,
+                args,
+                resume: convert(resume),
+            },
+        }
+    }
+}
+
+/// Fixed argument lists for abstract operations such as invoking a getter,
+/// a Promise executor or an array reduction callback.
+#[derive(Clone, Copy, Debug)]
+pub enum Arguments {
+    None,
+    One(Value),
+    Two([Value; 2]),
+    Three([Value; 3]),
+    Four([Value; 4]),
+}
+
+impl AsRef<[Value]> for Arguments {
+    fn as_ref(&self) -> &[Value] {
+        match self {
+            Self::None => &[],
+            Self::One(value) => slice::from_ref(value),
+            Self::Two(values) => values,
+            Self::Three(values) => values,
+            Self::Four(values) => values,
+        }
     }
 }
 
