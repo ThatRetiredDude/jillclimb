@@ -62,6 +62,8 @@ struct Probe {
     trace: RefCell<Vec<(&'static str, usize)>>,
     target: usize,
     mode: Mode,
+    short_job_link: usize,
+    heap_read: Rc<Cell<usize>>,
 }
 
 impl Probe {
@@ -100,9 +102,13 @@ impl Probe {
             Vec::new()
         };
         self.live.set(self.live.get() + 1);
+        if name == "job_buffer" {
+            self.heap_read.set(self.short_job_link);
+        }
         let buffer = Buffer {
             live: Rc::clone(&self.live),
             cancelled: Rc::clone(&self.cancelled),
+            heap_read: (name == "heap_slots").then(|| Rc::clone(&self.heap_read)),
             mode,
             data,
             other,
@@ -185,6 +191,7 @@ impl Probe {
 struct Buffer<T> {
     live: Rc<Cell<usize>>,
     cancelled: Rc<Cell<bool>>,
+    heap_read: Option<Rc<Cell<usize>>>,
     data: Vec<T>,
     other: Vec<T>,
     mode: Mode,
@@ -200,6 +207,14 @@ impl<T> AsRef<[T]> for Buffer<T> {
     fn as_ref(&self) -> &[T] {
         if self.mode == Mode::CancelRead {
             self.cancelled.set(true);
+        }
+        if let Some(read) = &self.heap_read
+            && let Some(left) = read.get().checked_sub(1)
+        {
+            read.set(left);
+            if left == 0 {
+                return &self.data[..self.data.len() - 1];
+            }
         }
         &self.data
     }
@@ -476,6 +491,47 @@ fn queued_storage() {
                 Err(error) => panic!("{error:?}"),
             })
         });
+    }
+}
+
+/// A short heap view while linking a ready promise or its handler is a
+/// storage fault. Restore releases all staging and the checkpoint is reusable.
+#[test]
+fn restored_job_links() {
+    for (_, policy) in presets() {
+        let options = CompileOptions::default();
+        let setup = run(compile(
+            &Local,
+            "let done=0; Promise.resolve(1).then(x=>done=x);",
+            options,
+            &policy,
+        ))
+        .unwrap();
+        let read = run(compile(&Local, "done", options, &policy)).unwrap();
+        let owner = Probe::default();
+        let live = Realm::new(&owner, &policy);
+        run(live.execute(&setup)).unwrap();
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut out = Output::new(encoding);
+            let saved = live.snapshot(&mut out).unwrap();
+            let mut host = Probe::default();
+            for index in [1, 2] {
+                host.short_job_link = index;
+                let error = run(Realm::restore(&host, &policy, &saved, &mut out.input()))
+                    .err()
+                    .expect("short heap view");
+                assert!(
+                    matches!(error, SnapshotError::Fault(Fault::Capacity)),
+                    "{error:?}"
+                );
+                assert_eq!(host.live.get(), 0);
+            }
+            host.short_job_link = 0;
+            let copy = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
+            assert!(run(copy.run_next_job()).unwrap());
+            assert!(!run(copy.run_next_job()).unwrap());
+            assert_eq!(run(copy.execute(&read)).unwrap(), Value::Number(1.0));
+        }
     }
 }
 
