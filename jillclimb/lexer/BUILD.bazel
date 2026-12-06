@@ -4,6 +4,10 @@ interpreter_library(
     name = "lexer",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/character",
+        "//jillclimb/literal",
+    ],
 )
 
 host_test(

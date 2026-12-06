@@ -3,6 +3,9 @@
 #![forbid(unsafe_code)]
 
 use core::fmt;
+use core::str::Chars;
+
+use character::{is_identifier_part, is_identifier_start, is_line_terminator, is_white_space};
 
 /// Copying a lexer preserves its position for lookahead under a different lexical goal.
 #[derive(Clone, Copy, Debug)]
@@ -26,39 +29,65 @@ impl<'a> Lexer<'a> {
         self.len.saturating_sub(self.remaining.len())
     }
 
+    /// Scan one token in time linear in consumed bytes, including trivia.
+    /// The parser supplies the goal and checks context-sensitive early errors.
     pub fn scan(&mut self, goal: Goal) -> Result<Token<'a>, Error> {
         let newline = self.skip_trivia()?;
         let input = self.remaining;
         let start = self.position();
+        let mut escaped = false;
+        let mut legacy = false;
+        let mut cooked = Cooked::Defined;
         let kind = match input.chars().next() {
             None => Kind::Eof,
-            Some(ch) if ch.is_ascii_alphabetic() || matches!(ch, '$' | '_') => {
-                self.remaining = input.trim_start_matches(|ch: char| {
-                    ch.is_ascii_alphanumeric() || matches!(ch, '$' | '_')
-                });
-                Kind::Identifier
+            Some(ch) if matches!(ch, '#' | '\\') || is_identifier_start(ch) => {
+                let (kind, name) = if let Some(name) = input.strip_prefix('#') {
+                    (Kind::PrivateIdentifier, name)
+                } else {
+                    (Kind::Identifier, input)
+                };
+                (self.remaining, escaped) = identifier(name).ok_or(Error::Syntax(start))?;
+                kind
+            }
+            Some(ch)
+                if matches!(ch, '\'' | '"' | '`')
+                    || (ch == '}'
+                        && matches!(goal, Goal::TemplateTail | Goal::RegExpOrTemplateTail)) =>
+            {
+                let literal = literal::scan(input).map_err(|_| Error::Syntax(start))?;
+                self.remaining = input
+                    .get(literal.raw().len()..)
+                    .ok_or(Error::Syntax(start))?;
+                legacy = literal.legacy();
+                if literal.invalid() {
+                    cooked = Cooked::Undefined;
+                }
+                match literal.kind() {
+                    literal::Kind::String => Kind::String,
+                    literal::Kind::Template => Kind::Template,
+                    literal::Kind::TemplateHead => Kind::TemplateHead,
+                    literal::Kind::TemplateMiddle => Kind::TemplateMiddle,
+                    literal::Kind::TemplateTail => Kind::TemplateTail,
+                }
+            }
+            Some('/') if matches!(goal, Goal::RegExp | Goal::RegExpOrTemplateTail) => {
+                self.remaining = regexp(input).ok_or(Error::Syntax(start))?;
+                Kind::RegExp
             }
             Some(ch) if ch.is_ascii_digit() => {
                 self.remaining = input.trim_start_matches(|ch: char| ch.is_ascii_digit());
                 // TODO(anp) scan the remaining NumericLiteral productions.
                 if (input.starts_with('0') && self.position().saturating_sub(start) != 1)
-                    || self.remaining.starts_with(|ch: char| {
-                        ch.is_ascii_alphabetic() || matches!(ch, '.' | '_' | '$' | '\\')
-                    })
+                    || self
+                        .remaining
+                        .starts_with(|ch: char| is_identifier_start(ch) || matches!(ch, '.' | '\\'))
                 {
                     return Err(Error::Unsupported(start));
                 }
                 Kind::Number
             }
-            Some(ch) => {
-                // TODO(anp) integrate literal, RegExp and Unicode identifier scanners.
-                if !ch.is_ascii()
-                    || matches!(ch, '\'' | '"' | '`' | '#' | '\\')
-                    || (ch == '/' && matches!(goal, Goal::RegExp | Goal::RegExpOrTemplateTail))
-                    || (ch == '}'
-                        && matches!(goal, Goal::TemplateTail | Goal::RegExpOrTemplateTail))
-                    || matches!(input.as_bytes(), [b'.', b'0'..=b'9', ..])
-                {
+            Some(_) => {
+                if matches!(input.as_bytes(), [b'.', b'0'..=b'9', ..]) {
                     return Err(Error::Unsupported(start));
                 }
                 self.remaining = punctuator(input).ok_or(Error::Syntax(start))?;
@@ -75,8 +104,9 @@ impl<'a> Lexer<'a> {
             start,
             end,
             newline,
-            escaped: false,
-            legacy: false,
+            escaped,
+            legacy,
+            cooked,
         })
     }
 
@@ -92,7 +122,7 @@ impl<'a> Lexer<'a> {
                 let (comment, rest) = body
                     .split_once("*/")
                     .ok_or_else(|| Error::Syntax(self.position()))?;
-                newline |= comment.contains(line_terminator);
+                newline |= comment.contains(is_line_terminator);
                 self.remaining = rest;
             } else if input.starts_with("//")
                 || (!self.module
@@ -103,8 +133,8 @@ impl<'a> Lexer<'a> {
             } else {
                 let mut chars = input.chars();
                 match chars.next() {
-                    Some(ch) if line_terminator(ch) => newline = true,
-                    Some(' ' | '\t' | '\u{b}' | '\u{c}' | '\u{feff}') => {}
+                    Some(ch) if is_line_terminator(ch) => newline = true,
+                    Some(ch) if is_white_space(ch) => {}
                     _ => break,
                 }
                 self.remaining = chars.as_str();
@@ -114,7 +144,9 @@ impl<'a> Lexer<'a> {
     }
 
     fn skip_line(&mut self) {
-        self.remaining = self.remaining.trim_start_matches(|ch| !line_terminator(ch));
+        self.remaining = self
+            .remaining
+            .trim_start_matches(|ch| !is_line_terminator(ch));
     }
 }
 
@@ -138,6 +170,20 @@ pub struct Token<'a> {
     pub legacy: bool,
     /// An `IdentifierName` containing a `UnicodeEscapeSequence`.
     pub escaped: bool,
+    cooked: Cooked,
+}
+
+impl Token<'_> {
+    /// An escape makes the cooked template component undefined and requires a tag.
+    pub const fn invalid_template(&self) -> bool {
+        matches!(self.cooked, Cooked::Undefined)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cooked {
+    Defined,
+    Undefined,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -173,8 +219,62 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-const fn line_terminator(ch: char) -> bool {
-    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+/// Decode a previously scanned identifier, including the # of a private name.
+pub fn identifier_chars(raw: &str) -> impl Iterator<Item = char> + Clone {
+    let mut chars = raw.chars();
+    core::iter::from_fn(move || identifier_char(&mut chars))
+}
+
+fn identifier(input: &str) -> Option<(&str, bool)> {
+    let mut chars = input.chars();
+    let mut escaped = input.starts_with('\\');
+    if !is_identifier_start(identifier_char(&mut chars)?) {
+        return None;
+    }
+    loop {
+        let rest = chars.as_str().trim_start_matches(is_identifier_part);
+        if !rest.starts_with('\\') {
+            return Some((rest, escaped));
+        }
+        chars = rest.chars();
+        if !is_identifier_part(identifier_char(&mut chars)?) {
+            return None;
+        }
+        escaped = true;
+    }
+}
+
+fn identifier_char(chars: &mut Chars<'_>) -> Option<char> {
+    let ch = chars.next()?;
+    if ch != '\\' {
+        return Some(ch);
+    }
+    if chars.next()? != 'u' {
+        return None;
+    }
+    char::from_u32(literal::unicode_escape(chars)?)
+}
+
+// ECMA-262 §12.9.5 delimits a literal before the separate pattern grammar
+// checks its body and flags. Comments starting with // or /* were consumed.
+fn regexp(input: &str) -> Option<&str> {
+    let mut chars = input.strip_prefix('/')?.chars();
+    let mut in_class = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '/' if !in_class => return Some(chars.as_str().trim_start_matches(is_identifier_part)),
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '\\' => {
+                if is_line_terminator(chars.next()?) {
+                    return None;
+                }
+            }
+            ch if is_line_terminator(ch) => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 fn punctuator(input: &str) -> Option<&str> {
