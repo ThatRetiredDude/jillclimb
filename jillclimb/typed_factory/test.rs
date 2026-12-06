@@ -198,3 +198,54 @@ fn bounded_native_stack() {
         .join()
         .unwrap();
 }
+
+/// Static factories keep a custom alias live across length changes, even
+/// when a conversion revives an index after a mapper shrinks it away.
+#[test]
+fn alias_revives_during_conversion() {
+    check(
+        "let b=new ArrayBuffer(3,{maxByteLength: 5}), a=new Int8Array(b); \
+         function C(n){if(n!==3)throw 1;return a} \
+         let r=Uint8Array.from.call(C,[6,8,9],function(x,i){ \
+             if(i===1)b.resize(1);return {valueOf(){if(i===2)b.resize(4);return x}} \
+         });r===a && r.length===4 && r[0]===6 && r[1]===0 && r[2]===9",
+    );
+}
+
+/// A primitive iterator getter receives the raw primitive. The subsequent
+/// array-like length and indexed getters share a single boxed receiver.
+#[test]
+fn primitive_source_receivers() {
+    check(
+        "'use strict';let n=0,seen; \
+         Object.defineProperty(Number.prototype,Symbol.iterator,{get(){ \
+            if(this!==5)throw 1; n++;return null}}); \
+         Object.defineProperty(Number.prototype,'length',{get(){ \
+             if(typeof this!=='object')throw 2;seen=this;n++;return 1}}); \
+         Object.defineProperty(Number.prototype,'0',{get(){if(this!==seen)throw 3;n++;return 27}}); \
+         Uint8Array.from(5)[0]===27 && n===3",
+    );
+}
+
+/// Protected iterator and prototype lookups honor proxy effects. Failed
+/// iteration propagates before construction without invoking return.
+#[test]
+fn proxy_factory_paths() {
+    check(
+        "let trace='', target=new Uint8Array(2); \
+         let C=new Proxy(function(){},{construct(t,args,newTarget){ \
+             if(args.length!==1||args[0]!==2||newTarget!==C)throw 1; \
+             trace+='c';return target}}); \
+         let src=new Proxy({}, {get(t,k,r){if(r!==src)throw 2; \
+             if(k===Symbol.iterator){trace+='i'; return undefined} \
+             if(k==='length'){trace+='l';return 2};trace+=k;return k}}); \
+         Reflect.get=undefined; \
+         Uint8Array.from.call(C,src)===target && trace==='ilc01' && target[1]===1",
+    );
+    check(
+        "let n=0,src={};src[Symbol.iterator]=function(){return { \
+             next(){n++;return {get value(){throw 7}}},return(){throw 3}}}; \
+         let hit=false; try{Uint8Array.from.call(function(){throw 2},src)}catch(e){hit=e===7} \
+         hit && n===1",
+    );
+}
