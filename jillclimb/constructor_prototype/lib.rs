@@ -5,21 +5,17 @@
 use core::pin::pin;
 
 use call::{BuiltinStep, CallStep, ErrorKind};
-use heap::{Heap, HeapHost, ObjectKind, ProxyKind};
+use heap::{Heap, HeapHost};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
-use value::{ObjectId, RealmId, Value};
+use value::{ObjectId, Value};
+
+pub use function_realm::{RealmCheck, get as function_realm};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
     Ready(ObjectId),
     Invoke(CallStep<()>),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RealmCheck {
-    Always,
-    IfConstructor,
 }
 
 /// Read `target.prototype` once. The caller establishes constructability,
@@ -71,42 +67,4 @@ where
         return Ok(None);
     };
     Ok(Some(heap.intrinsic_in(realm, default)?))
-}
-
-/// Walk bound and proxy targets without recursion. `None` signals a
-/// revoked proxy. Array species selection can skip non-constructible
-/// proxies, which can never be a foreign intrinsic Array constructor.
-pub fn function_realm<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    mut target: ObjectId,
-    mut check: RealmCheck,
-) -> Result<Option<RealmId>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    loop {
-        budget.charge(host, Resource::Fuel, 1)?;
-        let kind = heap.kind(target)?;
-        let next = if let ObjectKind::BoundFunction { target, .. } = kind {
-            target
-        } else if let ObjectKind::Proxy { kind, slots } = kind {
-            if check == RealmCheck::IfConstructor && kind != ProxyKind::Constructor {
-                return Ok(Some(heap.realm()));
-            }
-            check = RealmCheck::Always;
-            let Some(slots) = slots else {
-                return Ok(None);
-            };
-            slots.target
-        } else {
-            return Ok(Some(heap.realm_of(target)?));
-        };
-        // Neither binding nor proxy creation can refer to a later object.
-        if next.index() >= target.index() {
-            return Err(Fault::InvalidState);
-        }
-        target = next;
-    }
 }

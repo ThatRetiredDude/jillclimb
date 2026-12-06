@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use array_like::{array_with_prototype, list_capacity};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind, Source};
-use constructor_prototype::RealmCheck;
+use function_realm::RealmCheck;
 use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
 use length::Length;
@@ -208,13 +208,7 @@ where
     H: HeapHost,
 {
     let species = if let Value::Object(id) = constructor {
-        let Some(realm) = constructor_prototype::function_realm(
-            host,
-            budget,
-            heap,
-            id,
-            RealmCheck::IfConstructor,
-        )?
+        let Some(realm) = function_realm::get(host, budget, heap, id, RealmCheck::IfConstructor)?
         else {
             return Ok(TYPE_ERROR);
         };
