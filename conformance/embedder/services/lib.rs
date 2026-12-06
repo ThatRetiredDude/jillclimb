@@ -6,7 +6,7 @@ use std::collections::TryReserveError;
 
 use jillclimb::{
     ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding, HostCall,
-    HostResult, Realm, Value,
+    HostResult, ObjectId, OwnValue, Realm, Value,
 };
 
 const PRINT: ExtensionId = ExtensionId::new(0);
@@ -28,7 +28,9 @@ pub struct Services {
 impl Services {
     /// Install the Test262 globals before evaluating any harness scripts.
     /// Unsupported realm and agent operations are terminal denials.
-    pub async fn install(realm: &Realm<'_, Self>) -> Result<(), ExecutionError<TryReserveError>> {
+    pub async fn install(
+        realm: &Realm<'_, Self>,
+    ) -> Result<ObjectId, ExecutionError<TryReserveError>> {
         realm
             .install(
                 None,
@@ -40,7 +42,7 @@ impl Services {
             )
             .await?;
         let object = realm.install(None, "$262", HostBinding::Object).await?;
-        realm
+        let global = realm
             .install(Some(object), "global", HostBinding::Global)
             .await?;
         realm
@@ -75,7 +77,7 @@ impl Services {
             let binding = HostBinding::Function { arity, service };
             realm.install(Some(parent), name, binding).await?;
         }
-        Ok(())
+        Ok(global)
     }
 
     pub fn signal(&self) -> Signal {
@@ -186,4 +188,70 @@ pub enum Signal {
     Pending,
     Complete,
     Failed,
+}
+
+/// Preserve the identities from the freshly evaluated prelude. A later
+/// replacement of the global binding cannot impersonate this constructor.
+pub struct HarnessError {
+    constructor: ObjectId,
+    prototype: ObjectId,
+}
+
+impl HarnessError {
+    pub fn capture(
+        realm: &Realm<'_, Services>,
+        global: ObjectId,
+    ) -> Result<Option<Self>, ExecutionError<TryReserveError>> {
+        let key = b"Test262Error".map(u16::from);
+        let Some(binding) = realm.inspect_ordinary(global, &key)? else {
+            return Ok(None);
+        };
+        let OwnValue::Data(Value::Object(constructor)) = binding.value() else {
+            return Ok(None);
+        };
+        let Some(object) = realm.inspect_ordinary(constructor, &b"prototype".map(u16::from))?
+        else {
+            return Ok(None);
+        };
+        if !object.is_function() {
+            return Ok(None);
+        }
+        let OwnValue::Data(Value::Object(prototype)) = object.value() else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            constructor,
+            prototype,
+        }))
+    }
+
+    pub fn matches(
+        &self,
+        realm: &Realm<'_, Services>,
+        object: ObjectId,
+    ) -> Result<bool, ExecutionError<TryReserveError>> {
+        let key = b"constructor".map(u16::from);
+        let Some(thrown) = realm.inspect_ordinary(object, &key)? else {
+            return Ok(false);
+        };
+        if thrown.is_function()
+            || thrown.value() != OwnValue::Absent
+            || thrown.prototype() != Some(self.prototype)
+        {
+            return Ok(false);
+        }
+        let Some(parent) = realm.inspect_ordinary(self.prototype, &key)? else {
+            return Ok(false);
+        };
+        if parent.value() != OwnValue::Data(Value::Object(self.constructor)) {
+            return Ok(false);
+        }
+        let Some(name) = realm.inspect_ordinary(self.constructor, &b"name".map(u16::from))? else {
+            return Ok(false);
+        };
+        let OwnValue::Data(Value::String(id)) = name.value() else {
+            return Ok(false);
+        };
+        realm.with_string(id, |units| units == b"Test262Error".map(u16::from))
+    }
 }

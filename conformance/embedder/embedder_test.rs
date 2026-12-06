@@ -94,6 +94,63 @@ fn test_phases() {
     assert_ne!(context("async-script", "1;", "2;"), "ok\n");
 }
 
+/// Only the prelude's own constructor and prototype identify its
+/// ordinary runtime errors. Forged names and getters cannot supply it.
+#[test]
+fn harness_constructor_identity() {
+    let helper = "function Test262Error(message) { this.message = message }";
+    let context = |mode, source, helper| {
+        request_parts(
+            mode,
+            &[source, "a.js", "default", "harness/helper.js", helper],
+        )
+    };
+    let subject = "throw new Test262Error('expected')";
+    for mode in ["script", "module"] {
+        assert_eq!(context(mode, subject, helper), "throw Test262Error\n");
+        assert_eq!(
+            context(mode, "throw new TypeError()", helper),
+            "throw TypeError\n"
+        );
+        assert_eq!(context(mode, "/*", helper), "parse SyntaxError\n");
+        assert_eq!(
+            context(
+                mode,
+                subject,
+                "function Test262Error(){}; throw new Test262Error()"
+            ),
+            "unsupported\n"
+        );
+    }
+    assert_eq!(
+        raw("function Test262Error(){}; throw new Test262Error()"),
+        "failure\n"
+    );
+    for source in [
+        "throw 'Test262Error'",
+        "throw { name: 'Test262Error' }",
+        "throw { constructor: Test262Error }",
+        "throw new (function Test262Error() {})()",
+        "Test262Error = function Test262Error(){}; throw new Test262Error()",
+        "Object.defineProperty(Test262Error, 'name', {value:'Other'}); throw new Test262Error()",
+        "Test262Error.prototype = { constructor: Test262Error }; throw new Test262Error()",
+        "Test262Error.prototype.constructor = Error; throw new Test262Error()",
+        "Object.defineProperty(Test262Error.prototype, 'constructor', {get(){return Test262Error}}); throw new Test262Error()",
+        "let o = new Test262Error(); Object.defineProperty(o, 'constructor', {get(){return Test262Error}}); throw o",
+        "throw new Proxy(new Test262Error(), {})",
+    ] {
+        assert_eq!(context("script", source, helper), "failure\n", "{source}");
+    }
+    assert_eq!(
+        context(
+            "async-script",
+            "print('Test262:AsyncTestFailure:x'); throw new Test262Error()",
+            helper
+        ),
+        "failure\n"
+    );
+}
+
 /// The module goal isolates declarations, inherits the global prelude
 /// and distinguishes parse errors, denied dependencies and guest throws.
 #[test]

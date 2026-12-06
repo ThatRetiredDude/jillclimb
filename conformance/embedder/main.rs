@@ -11,7 +11,7 @@ use jillclimb::{
     CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, ModuleError,
     Policy, Pristine, Program, Realm, Resource, Value, compile, parse,
 };
-use services::{Services, Signal};
+use services::{HarnessError, Services, Signal};
 
 /// Keep only verified code. Every helper still executes in the new realm.
 /// Helper options and compilation policy are fixed throughout a suite.
@@ -65,6 +65,7 @@ enum Reply {
     SyntaxError,
     Resolution(ErrorKind),
     Throw(ErrorKind),
+    HarnessError,
     Unsupported,
     Terminal(Fault<TryReserveError>),
     NoCompletion,
@@ -122,6 +123,7 @@ impl fmt::Display for Reply {
             Self::SyntaxError => f.write_str("parse SyntaxError"),
             Self::Resolution(kind) => write!(f, "resolution {kind}"),
             Self::Throw(kind) => write!(f, "throw {kind}"),
+            Self::HarnessError => f.write_str("throw Test262Error"),
             Self::Unsupported => f.write_str("unsupported"),
             Self::Terminal(_) | Self::NoCompletion | Self::Failure => f.write_str("failure"),
         }
@@ -365,9 +367,10 @@ fn test262(
         Ok(program) => program,
         Err(error) => return Ok(Reply::compilation(error)),
     };
-    if let Err(error) = run(Services::install(realm)) {
-        return Ok(Reply::execution(realm, Err(error)).setup());
-    }
+    let global = match run(Services::install(realm)) {
+        Ok(global) => global,
+        Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
+    };
     while let Some((path, bytes)) = files.file()? {
         if path.starts_with("harness/") {
             let helper = str::from_utf8(bytes).map_err(|_| invalid())?;
@@ -383,6 +386,10 @@ fn test262(
     if subject.asynchronous && services.signal() != Signal::Pending {
         return Ok(Reply::Failure);
     }
+    let harness_error = match HarnessError::capture(realm, global) {
+        Ok(class) => class,
+        Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
+    };
     let result = if subject.goal == Goal::Module {
         match modules.execute(realm, program, policy) {
             Ok(value) => Ok(value),
@@ -400,6 +407,15 @@ fn test262(
             && matches!(error, ExecutionError::Exception(_))
         {
             return Ok(Reply::Failure);
+        }
+        if let ExecutionError::Exception(Value::Object(id)) = error
+            && let Some(class) = harness_error
+        {
+            match class.matches(realm, id) {
+                Ok(true) => return Ok(Reply::HarnessError),
+                Ok(false) => {}
+                Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
+            }
         }
         return Ok(Reply::execution(realm, Err(error)));
     }
