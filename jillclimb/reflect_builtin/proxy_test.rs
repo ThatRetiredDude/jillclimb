@@ -1,0 +1,224 @@
+//! Observable Proxy effects and invariants through the public interpreter.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::thread;
+
+use host::{Local, run};
+use jillclimb::{
+    CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Pristine, Realm, Resource,
+    Value, compile,
+};
+
+fn check(scripts: &[&str], error: Option<ErrorKind>) {
+    let policy = Policy::default();
+    let template = run(Pristine::new(&Local, &policy)).unwrap();
+    for strict in [false, true] {
+        let options = CompileOptions {
+            strict,
+            ..CompileOptions::default()
+        };
+        for source in scripts {
+            let realm = Realm::from_template(&Local, &policy, &template);
+            let code = run(compile(&Local, source, options, &policy)).unwrap();
+            match (error, run(realm.execute(&code))) {
+                (None, Ok(value)) => assert_eq!(value, Value::Boolean(true), "{source}"),
+                (Some(expected), Err(ExecutionError::Exception(thrown))) => {
+                    assert_eq!(
+                        realm.error_kind(thrown).unwrap(),
+                        Some(expected),
+                        "{source}"
+                    );
+                }
+                (_, other) => panic!("{source} produced {other:?}"),
+            }
+        }
+    }
+}
+
+/// Inherited traps receive the original receiver. Forwarding uses the
+/// retained internal methods even if the guest replaces a Reflect property.
+#[test]
+fn receivers_and_forwarding() {
+    check(
+        &[
+            "let s = Symbol(), t = {}, h = {
+             get(a, k, r) { return this === h && a === t && k === s && r === 5 }
+         };
+         Reflect.get(Object.create(new Proxy(t, h)), s, 5)",
+            "let r = Proxy.revocable({}, {
+             get get() { r.revoke(); return function(t, k, recv) { return recv === r.proxy } }
+         });
+         Reflect.get(r.proxy, 'x')",
+            "let log = '', handler = new Proxy({}, {
+             get(t, k) { log += k; return function() {return 7} }
+         });
+         Reflect.get(new Proxy({}, handler), 'x') === 7 && log === 'get'",
+            "let r = new Proxy({}, { getOwnPropertyDescriptor() {throw 1} }), n = 0;
+         Reflect.set({set x(v) { if (this === r) n = v }}, 'x', 3, r) && n === 3",
+            "let log = '', r = new Proxy({}, {
+             getOwnPropertyDescriptor(t, k) {log += 'own'},
+             defineProperty(t, k, d) {
+                 log += 'def';
+                 return d.value === 17 && d.enumerable && d.writable && d.configurable
+             }
+         });
+         Reflect.set({}, 'x', 17, r) && log === 'owndef'",
+            "let t = { x: 1 }, h = { defineProperty(t, k, d) {
+             return k === 'x' && d.value === 42 && Reflect.ownKeys(d).length === 1
+         }};
+         Reflect.set(new Proxy(t, h), 'x', 42) && t.x === 1",
+            "let t = {}, p = new Proxy(t, {});
+         Reflect.setPrototypeOf(p, null) && Reflect.getPrototypeOf(t) === null &&
+         Reflect.isExtensible(p) && Reflect.preventExtensions(p) && !Reflect.isExtensible(t)",
+            "let t = { x: 1 }, p = new Proxy(t, {}), get = Reflect.get, del = Reflect.deleteProperty;
+         Reflect.get = () => 0; Reflect.deleteProperty = () => false;
+         get(p, 'x') === 1 && del(p, 'x') && !Reflect.has(p, 'x')",
+        ],
+        None,
+    );
+}
+
+/// Target metadata is captured after the trap but before converting its
+/// report. `HasProperty` and `Get` each start from the original descriptor.
+#[test]
+fn descriptor_observation_order() {
+    check(
+        &[
+            "let log = '', inner = new Proxy({}, {
+             getOwnPropertyDescriptor() { log += 'd' },
+             isExtensible() { log += 'e'; return true }
+         });
+         let outer = new Proxy(inner, { getOwnPropertyDescriptor() {
+             log += 't'; return {configurable:true, get value() { log += 'v'; return 1 }}
+         }});
+         Reflect.getOwnPropertyDescriptor(outer, 'x').value === 1 && log === 'tdev'",
+            "let inner = new Proxy({}, {isExtensible() {throw 3}});
+         let outer = new Proxy(inner, {getOwnPropertyDescriptor() {}});
+         Reflect.getOwnPropertyDescriptor(outer, 'x') === undefined",
+            "let t = {}, p = new Proxy(t, {getOwnPropertyDescriptor() {
+             return {configurable:true, get value() { Reflect.preventExtensions(t); return 42 }}
+         }});
+         Reflect.getOwnPropertyDescriptor(p, 'x').value === 42 && !Reflect.isExtensible(t)",
+            "let log = '', t = {}, d = new Proxy({}, {
+             has(t, k) { log += k + ' '; return k === 'value' },
+             get(t, k) { log += 'read '; return 42 }
+         });
+         Reflect.defineProperty(t, 'x', d) && t.x === 42 &&
+         log === 'enumerable configurable value read writable get set '",
+            "let d = Object.create(new Proxy({}, {
+             has(t, k) {
+                 if (k === 'value') { Reflect.setPrototypeOf(d, { value: 11 }); return true }
+                 return false
+             },
+             get() { throw 9 }
+         }));
+         let t = {}; Reflect.defineProperty(t, 'x', d) && t.x === 11",
+            "let t = {}, d = Object.create(null), p = new Proxy(t, {});
+         d.value = 3; Object.prototype.get = 1;
+         Reflect.defineProperty(p, 'x', d) && t.x === 3",
+            "let p = new Proxy({}, {defineProperty(t, k, d) {
+             let keys = Reflect.ownKeys(d);
+             return Reflect.getPrototypeOf(d) === Object.prototype && keys.length === 4 &&
+                 keys[0] === 'get' && keys[1] === 'set' &&
+                 keys[2] === 'enumerable' && keys[3] === 'configurable'
+         }});
+         Reflect.defineProperty(p, 'x', {configurable:true, enumerable:true, get(){}, set(v){}})",
+            "let r = Proxy.revocable({}, {}), log = ''; r.revoke();
+         try {
+             Reflect.defineProperty(r.proxy, {toString(){log += 'k'; return 'x'}},
+                                    {get value(){log += 'd'}})
+         } catch (e) { log += e.name }
+         log === 'kdTypeError'",
+        ],
+        None,
+    );
+}
+
+/// Proxy ownKeys reads the complete typed list before rejecting duplicates.
+/// The original order, including symbols, survives exact-set validation.
+#[test]
+fn key_list_effects() {
+    check(
+        &[
+            "let sentinel = {}, caught;
+         let p = new Proxy({}, {ownKeys() {
+             return {length:3, 0:'a', 1:'a', get 2() {throw sentinel}}
+         }});
+         try {Reflect.ownKeys(p)} catch(e) {caught=e}
+         caught === sentinel && Reflect.ownKeys({ z: 1 })[0] === 'z'",
+            "let s = Symbol(), t = { a: 1 }; t[s] = 2; Reflect.preventExtensions(t);
+         let keys = Reflect.ownKeys(new Proxy(t, {ownKeys(){return [s,'a']}}));
+         keys.length === 2 && keys[0] === s && keys[1] === 'a'",
+            "let log = '', list = new Proxy({}, {
+             get(t, k) {log += k; return k === 'length' ? 2 : k}
+         });
+         let keys = Reflect.ownKeys(new Proxy({}, {ownKeys(){return list}}));
+         keys.length === 2 && keys[1] === '1' && log === 'length01'",
+            "let log = '', t = new Proxy({ a: 1 }, {
+             isExtensible() {log += 'e'; return true},
+             ownKeys() {log += 'k'; return ['a']},
+             getOwnPropertyDescriptor() {log += 'd'; return { configurable: true }}
+         });
+         let p = new Proxy(t, {ownKeys() {log += 't'; return ['x']}});
+         Reflect.ownKeys(p)[0] === 'x' && log === 'tekd'",
+        ],
+        None,
+    );
+}
+
+/// A successful trap cannot hide or misrepresent non-configurable state,
+/// pretend to close an open target or change its completed request.
+#[test]
+fn rejected_traps() {
+    check(
+        &[
+            "Reflect.getPrototypeOf(new Proxy({}, {getPrototypeOf(){return 1}}))",
+            "let t={}; Reflect.preventExtensions(t);
+         Reflect.setPrototypeOf(new Proxy(t,{setPrototypeOf(){return true}}),null)",
+            "Reflect.isExtensible(new Proxy({}, {isExtensible(){return false}}))",
+            "Reflect.preventExtensions(new Proxy({}, {preventExtensions(){return 1}}))",
+            "Reflect.get(new Proxy({}, {get(t,k){Reflect.defineProperty(t,k,{ value: 1 }); return 2}}),'x')",
+            "Reflect.set(new Proxy({}, {set(t,k){Reflect.defineProperty(t,k,{ value: 0 }); return true}}),'x',-0)",
+            "let t={ x: 2 }; Reflect.preventExtensions(t); Reflect.has(new Proxy(t,{has(){return 0}}),'x')",
+            "Reflect.deleteProperty(new Proxy({}, {deleteProperty(t,k){Reflect.defineProperty(t,k,{});return true}}),'x')",
+            "Reflect.getOwnPropertyDescriptor(new Proxy({}, {getOwnPropertyDescriptor(){return {}}}),'x')",
+            "Reflect.getOwnPropertyDescriptor(new Proxy([], {getOwnPropertyDescriptor(){return { value: 0 }}}),'length')",
+            "Reflect.defineProperty(new Proxy([], {defineProperty(){return true}}),'length',{ writable: false })",
+            "let p = new Proxy({}, {defineProperty(t,k,d){d.configurable=true;return true}});
+         Reflect.defineProperty(p,'x',{ configurable: false })",
+            "Reflect.ownKeys(new Proxy([], {ownKeys(){return []}}))",
+            "Reflect.ownKeys(new Proxy({}, {ownKeys(){return [1]}}))",
+            "Reflect.ownKeys(new Proxy({}, {ownKeys(){return ['x','x']}}))",
+            "let r = Proxy.revocable({},{}); Reflect.get(r.proxy,{toString(){r.revoke();return 'x'}})",
+        ],
+        Some(ErrorKind::Type),
+    );
+}
+
+/// Deep forwarding is iterative. A frame quota terminates outside guest
+/// exception handling even when a missing trap forwards repeatedly.
+#[test]
+fn bounded_stack() {
+    thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let source = "let obj={ x: 1 }, i=0, answer;
+            while(i<256){obj=new Proxy(obj,{});i++}
+            try {answer=Reflect.get(obj,'x')} catch(e) {answer=2}
+            answer";
+            let mut policy = Policy::default();
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(1.0));
+            policy.set(Resource::Frames, Limit::Finite(8));
+            let limited = Realm::new(&Local, &policy);
+            assert!(matches!(
+                run(limited.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

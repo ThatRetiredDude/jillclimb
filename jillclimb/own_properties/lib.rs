@@ -30,6 +30,10 @@ pub enum Properties {
 }
 
 impl Properties {
+    const fn names_only(self) -> bool {
+        matches!(self, Self::Names | Self::Symbols | Self::AllKeys)
+    }
+
     const fn includes(self, key: PropertyKey, enumerable: bool) -> bool {
         match self {
             Self::AllKeys | Self::Descriptors => true,
@@ -211,10 +215,7 @@ impl Scan {
             if !self.selection.includes(key, true) {
                 continue;
             }
-            if matches!(
-                self.selection,
-                Properties::Names | Properties::Symbols | Properties::AllKeys
-            ) {
+            if self.selection.names_only() {
                 // These operations do not check whether the property exists.
                 self.stage(host, budget, heap, Descriptor::data(Value::Undefined))?;
                 continue;
@@ -435,9 +436,15 @@ where
     let mut result = Output::new(host, budget, &mut batch, selection)?;
     let mut cursor = batch.own_keys(host, budget, object)?;
     while let Some(key) = cursor.next(host, budget, &mut batch)? {
-        let descriptor = batch
-            .own(host, budget, object, key)?
-            .ok_or(Fault::InvalidState)?;
+        // A namespace lists export names even before their bindings are
+        // initialized. None of these three queries consults a descriptor.
+        let descriptor = if selection.names_only() {
+            Descriptor::data(Value::Undefined)
+        } else {
+            batch
+                .own(host, budget, object, key)?
+                .ok_or(Fault::InvalidState)?
+        };
         if !selection.includes(key, descriptor.enumerable) {
             continue;
         }

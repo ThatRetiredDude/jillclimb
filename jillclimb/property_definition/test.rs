@@ -4,11 +4,11 @@
 
 use call::BuiltinStep::{Error, Return, Throw};
 use call::{BuiltinStep, CallStep, ErrorKind};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
-use intrinsic::{Intrinsic, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, ReflectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
-use property::{Descriptor, Kind, Partial};
+use property::{Change, Descriptor, Kind, Partial};
 use property_definition::Resume;
 use value::{ObjectId, PropertyKey, Value};
 
@@ -302,4 +302,138 @@ fn exhausted_resume() {
         assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
     }
     assert_eq!(realm.length(), 7);
+}
+
+/// An assignment consults the receiver's own descriptor before defining it.
+/// A missing trap forwards a fresh, private descriptor to the original method.
+#[test]
+fn exotic_receiver() {
+    let mut r = Realm::new();
+    let proxy = r
+        .heap
+        .create_object(
+            &Local,
+            &mut r.budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: Some(ProxySlots {
+                    target: r.array,
+                    handler: r.argument,
+                }),
+            },
+            None,
+        )
+        .unwrap();
+    let symbol = r.heap.well_known(WellKnownSymbol::Iterator).unwrap();
+    let step =
+        property_definition::assign(&r.heap, proxy, PropertyKey::Symbol(symbol), Value::Null)
+            .unwrap();
+    let CallStep::Call {
+        callee,
+        resume,
+        args,
+        ..
+    } = step
+    else {
+        panic!("missing own lookup")
+    };
+    assert_eq!(
+        r.heap.kind(callee).unwrap(),
+        ObjectKind::Builtin(Builtin::Reflect(ReflectMethod::GetOwnPropertyDescriptor))
+    );
+    assert_eq!(args.as_ref(), [Value::Object(proxy), Value::Symbol(symbol)]);
+    let step = r.resume(resume, Ok(Value::Undefined));
+    let CallStep::Call {
+        callee,
+        resume,
+        args,
+        ..
+    } = step
+    else {
+        panic!("missing definition")
+    };
+    assert_eq!(
+        r.heap.kind(callee).unwrap(),
+        ObjectKind::Builtin(Builtin::Reflect(ReflectMethod::DefineProperty))
+    );
+    let [target, key, Value::Object(attributes)] = args.as_ref() else {
+        panic!("missing attributes")
+    };
+    assert_eq!(*target, Value::Object(r.array));
+    assert_eq!(*key, Value::Symbol(symbol));
+    assert_eq!(r.heap.prototype(*attributes).unwrap(), None);
+    assert_eq!(finish(r.resume(resume, Ok(Value::Boolean(true)))), TRUE);
+}
+
+/// An array's non-configurable length cannot be reported as read-only
+/// unless the trap changed the underlying property.
+#[test]
+fn irreversible_change() {
+    let mut r = Realm::new();
+    let trap = PropertyKey::String(
+        r.heap
+            .intern_str(&Local, &mut r.budget, "defineProperty")
+            .unwrap(),
+    );
+    assert!(
+        r.heap
+            .define(
+                &Local,
+                &mut r.budget,
+                r.argument,
+                trap,
+                Descriptor::data(Value::Object(r.function)).into()
+            )
+            .unwrap()
+    );
+    let proxy = r
+        .heap
+        .create_object(
+            &Local,
+            &mut r.budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Object,
+                slots: Some(ProxySlots {
+                    target: r.array,
+                    handler: r.argument,
+                }),
+            },
+            None,
+        )
+        .unwrap();
+    let update = Partial {
+        change: Change::Data {
+            value: None,
+            writable: Some(false),
+        },
+        ..Partial::default()
+    };
+    for changed in [false, true] {
+        let step = ready(property_definition::partial(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            proxy,
+            r.length,
+            update,
+        ))
+        .unwrap();
+        let CallStep::Call { callee, resume, .. } = step else {
+            panic!("missing trap")
+        };
+        assert_eq!(callee, r.function);
+        if changed {
+            assert!(
+                r.heap
+                    .define(&Local, &mut r.budget, r.array, r.length, update)
+                    .unwrap()
+            );
+        }
+        let expected = if changed {
+            TRUE
+        } else {
+            Error(ErrorKind::Type)
+        };
+        assert_eq!(finish(r.resume(resume, Ok(Value::Boolean(true)))), expected);
+    }
 }

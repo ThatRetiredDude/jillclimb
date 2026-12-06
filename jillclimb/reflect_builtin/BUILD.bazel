@@ -10,6 +10,16 @@ host_test(
     ],
 )
 
+host_test(
+    name = "proxy_test",
+    size = "small",
+    src = "proxy_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
+
 interpreter_library(
     name = "reflect_builtin",
     src = "lib.rs",
@@ -24,6 +34,9 @@ interpreter_library(
         "//jillclimb/own_properties",
         "//jillclimb/policy",
         "//jillclimb/property_definition",
+        "//jillclimb/proxy_descriptor",
+        "//jillclimb/proxy_keys",
+        "//jillclimb/proxy_method",
         "//jillclimb/text_primitive",
         "//jillclimb/value",
     ],

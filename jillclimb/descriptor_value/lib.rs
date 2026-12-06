@@ -4,10 +4,10 @@
 
 use core::pin::pin;
 
-use call::{Arguments, CallStep, ErrorKind};
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use coerce::to_number;
 use descriptor_read::Read;
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{Heap, HeapHost, ObjectKind, PropertyRead};
 use intrinsic::{Intrinsic, ReflectMethod};
 use length::array_length;
 use policy::{Budget, Fault};
@@ -41,7 +41,9 @@ pub enum Exposure {
 pub const fn requires_dispatch(kind: ObjectKind) -> bool {
     matches!(
         kind,
-        ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
+        ObjectKind::Proxy { .. }
+            | ObjectKind::TypedArray { .. }
+            | ObjectKind::ModuleNamespace { .. }
     )
 }
 
@@ -53,12 +55,14 @@ pub async fn get_own<H>(
     heap: &mut Heap<H>,
     object: ObjectId,
     key: PropertyKey,
-) -> Result<Value, Fault<H::Error>>
+) -> Result<BuiltinStep, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let Some(descriptor) = heap.own(host, budget, object, key)? else {
-        return Ok(Value::Undefined);
+    let descriptor = match heap.read_own(host, budget, object, key)? {
+        PropertyRead::Absent => return Ok(BuiltinStep::Return(Value::Undefined)),
+        PropertyRead::Uninitialized => return Ok(BuiltinStep::Error(ErrorKind::Reference)),
+        PropertyRead::Present(desc) => desc,
     };
     let id = pin!(publish(
         host,
@@ -68,7 +72,7 @@ where
         Exposure::Guest
     ))
     .await?;
-    Ok(Value::Object(id))
+    Ok(BuiltinStep::Return(Value::Object(id)))
 }
 
 /// Publish exactly the requested fields in `FromPropertyDescriptor` order.
@@ -159,6 +163,16 @@ where
     H: HeapHost,
 {
     budget.check(host)?;
+    // Namespace definitions inspect the live export *after* converting all
+    // requested fields. Even a generic descriptor can encounter the TDZ.
+    if matches!(heap.kind(object)?, ObjectKind::ModuleNamespace { .. })
+        && matches!(
+            heap.read_own(host, budget, object, key)?,
+            PropertyRead::Uninitialized
+        )
+    {
+        return Ok(Definition::Error(ErrorKind::Reference));
+    }
     if let Some(error) = normalize_length(host, budget, heap, object, key, &mut update)? {
         return Ok(Definition::Error(error));
     }

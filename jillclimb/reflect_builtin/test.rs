@@ -4,9 +4,9 @@
 
 use call::BuiltinStep::{Error, Return};
 use call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
-use heap::{Heap, ObjectKind};
+use heap::{Heap, NamespaceTarget, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
-use intrinsic::{Intrinsic, ReflectMethod, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, ReflectMethod, WellKnownSymbol};
 use policy::{Budget, Policy};
 use reflect_builtin::Resume;
 use value::Value;
@@ -84,6 +84,146 @@ impl Realm {
                 .intern_str(&Local, &mut self.budget, text)
                 .unwrap(),
         )
+    }
+}
+
+/// Namespace membership and key lists expose uninitialized names. Reading
+/// them throws, while direct and inherited writes always return false.
+#[test]
+fn live_namespace() {
+    let mut realm = Realm::new();
+    let ns = ready(realm.heap.create_namespace(&Local, &mut realm.budget, 0)).unwrap();
+    ready(realm.heap.reserve(&Local, &mut realm.budget, 5, 1)).unwrap();
+    let name = realm
+        .heap
+        .intern_str(&Local, &mut realm.budget, "x")
+        .unwrap();
+    let mut batch = realm.heap.batch();
+    let cell = batch
+        .create_export(&Local, &mut realm.budget, 1, None)
+        .unwrap();
+    batch.commit();
+    realm
+        .heap
+        .prepend_export(
+            &Local,
+            &mut realm.budget,
+            ns,
+            name,
+            NamespaceTarget::Cell(cell),
+        )
+        .unwrap();
+    let ns = Value::Object(ns);
+    let derived = realm.object(ObjectKind::Ordinary);
+    let attrs = realm.object(ObjectKind::Ordinary);
+    let key = Value::String(name);
+    let missing = realm.string("absent");
+    assert_eq!(
+        realm.call(ReflectMethod::SetPrototypeOf, &[derived, ns]),
+        TRUE
+    );
+    let Return(keys) = realm.call(ReflectMethod::OwnKeys, &[ns]) else {
+        panic!("missing names")
+    };
+    assert_eq!(
+        realm.call(ReflectMethod::Get, &[keys, Value::Number(0.0)]),
+        Return(key)
+    );
+    assert_eq!(realm.call(ReflectMethod::DeleteProperty, &[ns, key]), FALSE);
+    let uninitialized = Error(ErrorKind::Reference);
+    assert_eq!(
+        realm.call(ReflectMethod::GetOwnPropertyDescriptor, &[ns, key]),
+        uninitialized
+    );
+    assert_eq!(
+        realm.call(ReflectMethod::DefineProperty, &[ns, key, attrs]),
+        uninitialized
+    );
+    assert_eq!(
+        realm.call(ReflectMethod::DefineProperty, &[ns, key, Value::Null]),
+        TYPE_ERROR
+    );
+    for value in [None, Some(Value::Null), Some(Value::Number(42.0))] {
+        if let Some(value) = value {
+            realm
+                .heap
+                .set_export(&Local, &mut realm.budget, cell, value)
+                .unwrap();
+            assert_eq!(
+                realm.call(ReflectMethod::DefineProperty, &[ns, key, attrs]),
+                TRUE
+            );
+        }
+        for target in [ns, derived] {
+            assert_eq!(
+                realm.call(ReflectMethod::Get, &[target, key]),
+                value.map_or(uninitialized, Return)
+            );
+            assert_eq!(realm.call(ReflectMethod::Has, &[target, key]), TRUE);
+            assert_eq!(realm.call(ReflectMethod::Has, &[target, missing]), FALSE);
+            for name in [key, missing] {
+                assert_eq!(
+                    realm.call(ReflectMethod::Set, &[target, name, Value::Null, attrs]),
+                    FALSE
+                );
+            }
+        }
+    }
+}
+
+/// A proxy invariant check must observe a namespace target through an
+/// internal descriptor call so its guest errors can propagate.
+#[test]
+fn wrapped_namespace() {
+    let mut realm = Realm::new();
+    let target = ready(realm.heap.create_namespace(&Local, &mut realm.budget, 0)).unwrap();
+    let Value::Object(handler) = realm.object(ObjectKind::Ordinary) else {
+        panic!("missing handler")
+    };
+    let trap = realm.heap.intrinsic(Intrinsic::Object).unwrap();
+    let proxy = realm.object(ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(ProxySlots { target, handler }),
+    });
+    let key = realm.string("x");
+    for (name, method) in [
+        ("get", ReflectMethod::Get),
+        (
+            "getOwnPropertyDescriptor",
+            ReflectMethod::GetOwnPropertyDescriptor,
+        ),
+    ] {
+        let field = realm.string(name);
+        assert_eq!(
+            realm.call(
+                ReflectMethod::Set,
+                &[Value::Object(handler), field, Value::Object(trap)]
+            ),
+            TRUE
+        );
+        let CallStep::Call { callee, resume, .. } = realm.step(method, &[proxy, key]) else {
+            panic!("missing trap")
+        };
+        assert_eq!(callee, trap);
+        let CallStep::Call {
+            callee,
+            args,
+            resume,
+            ..
+        } = realm.resume(resume, Ok(Value::Undefined))
+        else {
+            panic!("missing own check")
+        };
+        assert_eq!(
+            realm.heap.kind(callee).unwrap(),
+            ObjectKind::Builtin(Builtin::Reflect(ReflectMethod::GetOwnPropertyDescriptor))
+        );
+        assert_eq!(args.as_ref(), [Value::Object(target), key]);
+        let sentinel = Value::Object(handler);
+        assert_eq!(
+            realm.finish(resume, Err(sentinel)),
+            BuiltinStep::Throw(sentinel)
+        );
     }
 }
 

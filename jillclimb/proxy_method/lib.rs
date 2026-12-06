@@ -54,17 +54,9 @@ impl Request {
         }
     }
 
-    fn invoke<H>(
-        self,
-        heap: &Heap<H>,
-        slots: ProxySlots,
-        trap: Value,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let target = Value::Object(slots.target);
-        let args = match self {
+    fn args(self, target: ObjectId) -> Arguments {
+        let target = Value::Object(target);
+        match self {
             Self::GetPrototypeOf | Self::IsExtensible | Self::PreventExtensions => {
                 Arguments::One(target)
             }
@@ -78,14 +70,39 @@ impl Request {
                 value,
                 receiver,
             } => Arguments::Four([target, as_value(key), value, receiver]),
-        };
+        }
+    }
+
+    /// Resume lookup on an intercepted object with the original receiver.
+    pub fn forward<H, R>(
+        self,
+        heap: &Heap<H>,
+        target: ObjectId,
+        next: R,
+    ) -> Result<CallStep<R>, Fault<H::Error>>
+    where
+        H: HeapHost,
+        R: Copy,
+    {
+        reflect(heap, self.method(), self.args(target), next)
+    }
+
+    fn invoke<H>(
+        self,
+        heap: &Heap<H>,
+        slots: ProxySlots,
+        trap: Value,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         match proxy_trap::method(heap, trap)? {
             Method::Invalid => Ok(TYPE_ERROR),
-            Method::Absent => reflect(heap, self.method(), args, Resume(Phase::Return)),
+            Method::Absent => self.forward(heap, slots.target, Resume(Phase::Return)),
             Method::Trap(callee) => Ok(CallStep::Call {
                 callee,
                 receiver: Value::Object(slots.handler),
-                args,
+                args: self.args(slots.target),
                 resume: Resume(Phase::Result(slots.target, self)),
             }),
         }
@@ -155,10 +172,7 @@ impl Request {
                 (key, Own::Set(value))
             }
         };
-        if matches!(
-            heap.kind(target)?,
-            ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
-        ) {
+        if descriptor_value::requires_dispatch(heap.kind(target)?) {
             return reflect(
                 heap,
                 ReflectMethod::GetOwnPropertyDescriptor,
