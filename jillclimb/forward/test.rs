@@ -3,7 +3,7 @@
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
 use forward::Resume;
-use heap::ObjectKind;
+use heap::{ObjectKind, ProxyKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{FunctionMethod, Intrinsic};
 use policy::{Budget, Fault, Limit, Policy, Resource};
@@ -122,7 +122,14 @@ fn observable_order() {
     );
 
     let mut window = [Value::Null; 3];
-    let step = forward::fill(&Local, &mut meter, &heap, list, &mut window).unwrap();
+    let step = ready(forward::fill(
+        &Local,
+        &mut meter,
+        &mut heap,
+        list,
+        &mut window,
+    ))
+    .unwrap();
     let resume = getter(step, callee, list);
     let key = PropertyKey::String(heap.intern_str(&Local, &mut meter, "2").unwrap());
     let changed = Value::Object(object);
@@ -136,22 +143,36 @@ fn observable_order() {
         )
         .unwrap()
     );
-    let step =
-        forward::resume(&Local, &mut meter, &heap, &mut window, resume, Err(changed)).unwrap();
+    let step = ready(forward::resume(
+        &Local,
+        &mut meter,
+        &mut heap,
+        &mut window,
+        resume,
+        Err(changed),
+    ))
+    .unwrap();
     assert_eq!(done(step), BuiltinStep::Throw(changed));
     assert_eq!(window, [Value::Null; 3]);
     assert!(matches!(
-        forward::resume(&Local, &mut meter, &heap, &mut [], resume, Ok(changed)),
+        ready(forward::resume(
+            &Local,
+            &mut meter,
+            &mut heap,
+            &mut [],
+            resume,
+            Ok(changed)
+        )),
         Err(Fault::Capacity)
     ));
-    let step = forward::resume(
+    let step = ready(forward::resume(
         &Local,
         &mut meter,
-        &heap,
+        &mut heap,
         &mut window,
         resume,
         Ok(Value::Number(42.0)),
-    )
+    ))
     .unwrap();
     assert_eq!(done(step), BuiltinStep::Return(Value::Undefined));
     assert_eq!(window, [Value::Number(42.0), Value::Undefined, changed]);
@@ -160,14 +181,79 @@ fn observable_order() {
     policy.set(Resource::Fuel, Limit::Finite(0));
     let mut limited = Budget::new(&policy);
     assert!(matches!(
-        forward::resume(
+        ready(forward::resume(
             &Local,
             &mut limited,
-            &heap,
+            &mut heap,
             &mut window,
             resume,
             Err(changed)
-        ),
+        )),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
+}
+
+/// Missing elements beyond a proxy in the prototype chain still request
+/// an internal read. A new own element added by that call takes precedence.
+#[test]
+fn inherited_proxy() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 4, 1)).unwrap();
+    let kind = ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: None,
+    };
+    let parent = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+    let list = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(parent))
+        .unwrap();
+    let mut window = [Value::Null; 2];
+    let step = ready(forward::fill(
+        &Local,
+        &mut budget,
+        &mut heap,
+        list,
+        &mut window,
+    ))
+    .unwrap();
+    let CallStep::Call {
+        callee,
+        args,
+        resume,
+        ..
+    } = step
+    else {
+        panic!("missing intercepted element")
+    };
+    let [owner, Value::String(name), receiver] = args.as_ref() else {
+        panic!("wrong Get arguments")
+    };
+    assert_eq!(callee, heap.intrinsic(Intrinsic::ReflectGet).unwrap());
+    assert_eq!(*owner, Value::Object(parent));
+    assert_eq!(*receiver, Value::Object(list));
+    assert_eq!(heap.string(*name).unwrap(), b"0".map(u16::from));
+    let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, "1").unwrap());
+    let value = Value::Object(list);
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            list,
+            key,
+            Descriptor::data(value).into()
+        )
+        .unwrap()
+    );
+    let step = ready(forward::resume(
+        &Local,
+        &mut budget,
+        &mut heap,
+        &mut window,
+        resume,
+        Ok(Value::Number(1.0)),
+    ))
+    .unwrap();
+    assert_eq!(done(step), BuiltinStep::Return(Value::Undefined));
+    assert_eq!(window, [Value::Number(1.0), value]);
 }

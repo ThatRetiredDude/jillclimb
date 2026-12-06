@@ -154,7 +154,15 @@ where
         }
         Resume::Element(next) => {
             let view = stack.top()?;
-            let step = forward::resume(host, view.budget, heap, view.registers, next, result)?;
+            let step = pin!(forward::resume(
+                host,
+                view.budget,
+                heap,
+                view.registers,
+                next,
+                result
+            ))
+            .await?;
             Ok(collected(target, step, view.registers.len()))
         }
         Resume::Forwarded => Ok(CallStep::Complete(match result {
@@ -166,7 +174,7 @@ where
 
 async fn length<H, C>(
     host: &H,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     stack: &mut Stack<'_, H, C>,
     target: Invocation,
     object: ObjectId,
@@ -181,7 +189,14 @@ where
         Step::Length(n) => {
             pin!(stack.prepare(host, n.get())).await?;
             let view = stack.top()?;
-            let step = forward::fill(host, view.budget, heap, object, view.registers)?;
+            let step = pin!(forward::fill(
+                host,
+                view.budget,
+                heap,
+                object,
+                view.registers
+            ))
+            .await?;
             Ok(collected(target, step, view.registers.len()))
         }
     }

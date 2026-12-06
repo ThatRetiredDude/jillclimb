@@ -3,7 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use access::Get;
+use core::pin::pin;
+
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
 use heap::{Heap, HeapHost};
 use intrinsic::FunctionMethod;
@@ -68,23 +69,23 @@ where
 
 /// The VM captures the length using `LengthOfArrayLike` and supplies an
 /// unpublished frame window of that size. A failed window must be discarded.
-pub fn fill<H>(
+pub async fn fill<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     object: ObjectId,
     window: &mut [Value],
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    elements(host, budget, heap, object, window, 0)
+    pin!(elements(host, budget, heap, object, window, 0)).await
 }
 
-pub fn resume<H>(
+pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     window: &mut [Value],
     resume: Resume,
     result: Result<Value, Value>,
@@ -106,13 +107,13 @@ where
     }
     *window.get_mut(resume.index).ok_or(Fault::Capacity)? = value;
     let next = resume.index.checked_add(1).ok_or(Fault::Overflow)?;
-    elements(host, budget, heap, resume.object, window, next)
+    pin!(elements(host, budget, heap, resume.object, window, next)).await
 }
 
-fn elements<H>(
+async fn elements<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     object: ObjectId,
     window: &mut [Value],
     first: usize,
@@ -125,20 +126,15 @@ where
         budget.charge(host, Resource::Fuel, 1)?;
         let mut digits = [0; 20];
         let name = heap::index_units(index, &mut digits).ok_or(Fault::Overflow)?;
-        match access::named(host, budget, heap, object, name)? {
-            Get::Value(value) => *window.get_mut(index).ok_or(Fault::Capacity)? = value,
-            Get::Getter(callee) => {
-                return Ok(CallStep::Call {
-                    callee,
-                    receiver: Value::Object(object),
-                    args: Arguments::None,
-                    resume: Resume {
-                        object,
-                        index,
-                        count,
-                    },
-                });
-            }
+        let step = pin!(proxy_trap::read_named(host, budget, heap, object, name)).await?;
+        if let CallStep::Complete(BuiltinStep::Return(value)) = step {
+            *window.get_mut(index).ok_or(Fault::Capacity)? = value;
+        } else {
+            return Ok(step.map_resume(|()| Resume {
+                object,
+                index,
+                count,
+            }));
         }
     }
     budget.check(host)?;
