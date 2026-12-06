@@ -8,7 +8,7 @@ use std::env;
 use std::fs;
 
 use collation::{capacity, compare};
-use collator_style::{CaseFirst, Sensitivity, Settings, Usage};
+use collator_style::{CaseFirst, Collation, Sensitivity, Settings, Usage};
 use policy::Fault;
 use utf16::CodePoint;
 
@@ -227,6 +227,102 @@ fn korean_and_symbol_search() {
     );
 }
 
+/// EOR resets can insert new distinctions within an earlier sequence.
+/// A digraph must sort between its anchor and the next previous variant.
+#[test]
+fn european_order() {
+    let settings = Settings {
+        usage: Usage::SortBy(Collation::Eor),
+        ..Settings::default()
+    };
+    for (a, b) in [
+        ("a", "ᴀ"),
+        ("ᴀ", "ⱥ"),
+        ("dʑ", "ʥ"),
+        ("ʥ", "dɀ"),
+        ("ʤ", "dǯ"),
+        ("ae", "ᴂ"),
+    ] {
+        check(settings, a, b, Ordering::Less);
+        check(
+            Settings {
+                sensitivity: Sensitivity::Base,
+                ..settings
+            },
+            a,
+            b,
+            Ordering::Equal,
+        );
+    }
+    check(settings, "ʔ", "", Ordering::Equal);
+    check(settings, "ǯ", "ʒ\u{30c}", Ordering::Equal);
+    check(settings, "й", "ҋ", Ordering::Less);
+    check(settings, "ⱥ", "Ⱥ", Ordering::Less);
+    check(
+        Settings {
+            sensitivity: Sensitivity::Accent,
+            ..settings
+        },
+        "ⱥ",
+        "Ⱥ",
+        Ordering::Equal,
+    );
+    check(
+        Settings {
+            sensitivity: Sensitivity::Case,
+            case_first: CaseFirst::Upper,
+            ..settings
+        },
+        "ⱥ",
+        "Ⱥ",
+        Ordering::Greater,
+    );
+}
+
+/// Emoji contractions match their longest complete prefix. Truncated
+/// sequences and variation selectors preserve all unconsumed input.
+#[test]
+fn emoji_order() {
+    let settings = Settings {
+        usage: Usage::Locale(Collation::Emoji),
+        ..Settings::default()
+    };
+    for (a, b) in [
+        ("😀", "🙂"),
+        ("🏳", "🏳️‍🌈"),
+        ("🆒", "🆙"),
+        ("0️⃣", "0"),
+        ("👍", "£"),
+        ("🧔🏻‍♂️", "🧔🏼‍♂️"),
+        ("👍🏻", "👍🏽"),
+    ] {
+        check(settings, a, b, Ordering::Less);
+    }
+    for (a, b) in [
+        ("🏳‍🌈", "🏳️‍🌈"),
+        ("🏳\u{fe0f}\u{200d}", "🏳"),
+        ("🏳‍🔥", "🏳🔥"),
+        ("#⃣", "#️⃣"),
+        ("👩🏻‍🤝‍👩🏻", "👭🏻"),
+    ] {
+        check(settings, a, b, Ordering::Equal);
+    }
+    let base = Settings {
+        sensitivity: Sensitivity::Base,
+        ..settings
+    };
+    check(base, "🧔🏻‍♂️", "🧔🏼‍♂️", Ordering::Equal);
+    check(
+        Settings {
+            numeric: true,
+            ..base
+        },
+        "0️⃣",
+        "0",
+        Ordering::Equal,
+    );
+}
+
 /// Numeric collation uses significant digits across scripts and astral
 /// code points, with no machine integer or arbitrary run-length limit.
 #[test]
@@ -246,6 +342,9 @@ fn numbers() {
         Ordering::Less,
     );
     check(Settings::default(), "file9", "file10", Ordering::Greater);
+    // Unicode 18 places the Omani rial just before the decimal digits.
+    check(settings, "\u{20c4}", "1", Ordering::Less);
+    check(Settings::default(), "\u{20c4}", "1", Ordering::Less);
 }
 
 /// Each visit to either input can be interrupted. Insufficient scratch
@@ -255,9 +354,10 @@ fn cancellation_and_capacity() {
     let settings = Settings {
         numeric: true,
         ignore_punctuation: true,
+        usage: Usage::SortBy(Collation::Emoji),
         ..Settings::default()
     };
-    let text = units("и\u{327}\u{306}0٢𝟛-ß각");
+    let text = units("и\u{327}\u{306}0٢𝟛-ß각🏳️‍🌈🏳\u{fe0f}\u{200d}");
     let size = capacity::<()>(&text, &text, || Ok(())).unwrap();
     let mut scratch = vec![0; size];
     assert_eq!(

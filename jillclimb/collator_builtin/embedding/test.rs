@@ -48,6 +48,29 @@ fn isolated_comparators() {
     }
 }
 
+/// A supported option replaces a different locale keyword. Identical
+/// and unsupported options preserve it. Search uses its own rules.
+#[test]
+fn specializations() {
+    let policy = Policy::default();
+    let source = r"
+        const tag = 'en-u-co-eor';
+        const emoji = Intl.Collator(tag, { collation: 'EMOJI' });
+        const europe = Intl.Collator(tag, { usage: 'sort', collation: 'EOR' });
+        const other = Intl.Collator(tag, { collation: 'phonebk' });
+        const search = Intl.Collator(tag, { usage: 'search', collation: 'emoji' });
+        emoji.resolvedOptions().locale === 'en' && emoji.resolvedOptions().collation === 'emoji' &&
+            emoji.compare('🏳‍🌈', '🏳️‍🌈') === 0 && emoji.compare('😀', '🙂') < 0 &&
+            europe.resolvedOptions().locale === tag && europe.compare('ʔ', '') === 0 &&
+            other.resolvedOptions().locale === tag && other.resolvedOptions().collation === 'eor' &&
+            search.resolvedOptions().collation === 'default' && search.resolvedOptions().locale === 'en' &&
+            search.compare('각','가ᄀ') === 0 && 'ʔ'.localeCompare('', tag) === 0;
+    ";
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
 /// Convert the two operands before reading locales or options. Each getter
 /// sees its original receiver and mutations are visible to subsequent reads.
 #[test]
@@ -173,9 +196,10 @@ fn restored_comparator() {
     let before = run(compile(
         &Local,
         r"
-            var c = Intl.Collator('en-u-kn-kf-upper', { ignorePunctuation: true });
+            var c = Intl.Collator('en-u-kn-kf-upper-co-emoji', { ignorePunctuation: true });
             var cmp = c.compare;
             var aliases = { collator: c, compare: cmp };
+            var other = Intl.Collator('en', { collation: 'eor' });
         ",
         CompileOptions::default(),
         &policy,
@@ -185,7 +209,9 @@ fn restored_comparator() {
         &Local,
         r"
             c === aliases.collator && cmp === c.compare && cmp === aliases.compare &&
-                c.resolvedOptions().locale === 'en-u-kf-upper-kn' &&
+                c.resolvedOptions().locale === 'en-u-co-emoji-kf-upper-kn' &&
+                other.resolvedOptions().locale === 'en' && other.compare('ʔ', '') === 0 &&
+                cmp('🏳️‍🌈', '🏳‍🌈') === 0 &&
                 cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
         ",
         CompileOptions::default(),

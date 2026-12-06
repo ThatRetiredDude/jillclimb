@@ -9,7 +9,7 @@ use core::pin::pin;
 
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::{Text, to_boolean};
-use collator_style::{CaseFirst, Options, Sensitivity, Usage};
+use collator_style::{CaseFirst, Collation, Options, Sensitivity, Usage};
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_option::Kind;
 use intl_record::{Data, Size};
@@ -262,6 +262,12 @@ impl<H: HeapHost> Context<'_, H> {
                 let tag = LanguageTag::parse(units.ok_or(Fault::InvalidState)?, &mut step)?
                     .ok_or(Fault::InvalidState)?;
                 let mut options = Options::default();
+                if let Some(order) = tag
+                    .keyword(Keyword::Collation, &mut step)?
+                    .and_then(Collation::parse)
+                {
+                    options.settings.usage = Usage::Locale(order);
+                }
                 if let Some(case) = tag
                     .keyword(Keyword::CaseFirst, &mut step)?
                     .and_then(CaseFirst::parse)
@@ -310,17 +316,23 @@ impl<H: HeapHost> Context<'_, H> {
                 let units = text.units(self.heap.strings()?)?;
                 match field {
                     Field::Usage => {
-                        let Some(usage) = Usage::parse(units) else {
+                        if units == b"search".map(u16::from) {
+                            settings.usage = Usage::Search;
+                        } else if units != b"sort".map(u16::from) {
                             return Ok(Err(ErrorKind::Range));
-                        };
-                        settings.usage = usage;
+                        }
                     }
                     Field::Collation => {
-                        // English currently offers only the default collation.
                         if !is_well_formed_type(units, || {
                             self.budget.charge(self.host, Resource::Fuel, 1)
                         })? {
                             return Ok(Err(ErrorKind::Range));
+                        }
+                        if let Some(order) = Collation::parse(units)
+                            && settings.usage != Usage::Search
+                            && settings.usage != Usage::Locale(order)
+                        {
+                            settings.usage = Usage::SortBy(order);
                         }
                     }
                     Field::CaseFirst => {
@@ -405,7 +417,7 @@ impl<H: HeapHost> Context<'_, H> {
                 "ignorePunctuation",
                 Data::Value(Value::Boolean(settings.ignore_punctuation)),
             ),
-            ("collation", Data::String("default")),
+            ("collation", Data::String(settings.usage.collation())),
             ("numeric", Data::Value(Value::Boolean(settings.numeric))),
             ("caseFirst", Data::String(settings.case_first.name())),
         ];

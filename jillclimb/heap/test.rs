@@ -1400,13 +1400,13 @@ fn restored_named_zone() {
 /// Reject invalid selectors and non-mutual cached function links before restore.
 #[test]
 fn restored_collator() {
-    use collator_style::{CaseFirst, Options, Sensitivity, Settings, Usage};
+    use collator_style::{CaseFirst, Collation, Options, Sensitivity, Settings, Usage};
     let options = Options {
         settings: Settings {
             case_first: CaseFirst::Upper,
             numeric: false,
             ignore_punctuation: true,
-            usage: Usage::Search,
+            usage: Usage::Locale(Collation::Emoji),
             sensitivity: Sensitivity::Case,
         },
         retain_case_first: true,
@@ -1414,7 +1414,7 @@ fn restored_collator() {
     };
     let mut locale = String::new();
     options.write_locale(&mut locale).unwrap();
-    assert_eq!(locale, "en-u-kf-upper-kn-false");
+    assert_eq!(locale, "en-u-co-emoji-kf-upper-kn-false");
     assert_eq!(locale.len(), Options::LOCALE_WIDTH);
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Provider::default();
@@ -1453,7 +1453,7 @@ fn restored_collator() {
         let target = saved.0.iter().position(|a| *a == Atom::U8(25)).unwrap();
         for (index, atom) in [
             (start + 2, Atom::U32(other.index())),
-            (start + 3, Atom::U8(2)),
+            (start + 3, Atom::U8(6)),
             (start + 4, Atom::U8(4)),
             (start + 5, Atom::U8(2)),
             (start + 6, Atom::U8(2)),

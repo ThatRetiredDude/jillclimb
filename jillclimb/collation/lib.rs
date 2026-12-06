@@ -5,7 +5,7 @@
 
 use core::cmp::Ordering;
 
-use collator_style::{CaseFirst, Sensitivity, Settings, Usage};
+use collator_style::{CaseFirst, Collation, Sensitivity, Settings, Usage};
 use normalize::{Form, combining_class};
 use policy::Fault;
 use utf16::CodePoint;
@@ -15,6 +15,8 @@ const ELEMENTS: &[[u8; 6]] = include_bytes!("elements.bin").as_chunks::<6>().0;
 const NUMERIC: u16 = u16::from_le_bytes(*include_bytes!("numeric.bin"));
 const ROOT: u16 = u16::MAX;
 const SEARCH: u16 = ROOT - 1;
+const EMOJI: u16 = ROOT - 2;
+const EOR: u16 = ROOT - 3;
 
 struct Weights<'a> {
     units: &'a [u16],
@@ -51,13 +53,8 @@ impl<'a> Weights<'a> {
                     }
                     if !self.shifted {
                         let secondary = u16::from_le_bytes([s, t]);
-                        let value = level.weight(
-                            settings.case_first,
-                            primary,
-                            secondary,
-                            tertiary,
-                            flags & 2 != 0,
-                        );
+                        let value =
+                            level.weight(settings.case_first, primary, secondary, tertiary, flags);
                         if value != 0 {
                             return Ok(Some(Weight(value, None)));
                         }
@@ -93,19 +90,12 @@ impl<'a> Weights<'a> {
                     self.pending = Pending::Trail(trail);
                 }
                 self.shifted = false;
-                let value = level.weight(settings.case_first, primary, 0x20, 2, false);
+                let value = level.weight(settings.case_first, primary, 0x20, 2, 0);
                 return Ok(Some(Weight(value, None)));
             };
-            while node.extends {
-                let Some(point) = CodePoint::at(self.units, 0) else {
-                    break;
-                };
-                step()?;
-                let Some(next) = Node::get(node.id, point) else {
-                    break;
-                };
+            while let Some((next, end)) = node.extend(self.units, 0, step)? {
                 node = next;
-                self.units = self.units.get(point.width()..).ok_or(Fault::InvalidState)?;
+                self.units = self.units.get(end..).ok_or(Fault::InvalidState)?;
             }
             let elements = ELEMENTS
                 .get(usize::from(node.id)..usize::from(node.end))
@@ -144,7 +134,7 @@ impl<'a> Weights<'a> {
             // conversion, run-length cap, or leading-zero tie breaker.
             return Ok(Weight(NUMERIC, Some(length)));
         }
-        Ok(Weight(level.weight(case, NUMERIC, 0x20, 2, false), None))
+        Ok(Weight(level.weight(case, NUMERIC, 0x20, 2, 0), None))
     }
 }
 
@@ -172,9 +162,11 @@ impl Level {
         primary: u16,
         secondary: u16,
         tertiary: u8,
-        upper: bool,
+        flags: u8,
     ) -> u16 {
-        let case = if upper == (first == CaseFirst::Upper) {
+        let case = if flags & 4 != 0 {
+            2
+        } else if (flags & 2 != 0) == (first == CaseFirst::Upper) {
             1
         } else {
             3
@@ -202,12 +194,38 @@ struct Node {
 
 impl Node {
     fn first(point: CodePoint, usage: Usage) -> Option<Self> {
-        if usage == Usage::Search
-            && let Some(node) = Self::get(SEARCH, point)
-        {
-            return Some(node);
+        let root = match usage {
+            Usage::Sort => return Self::get(ROOT, point),
+            Usage::Search => SEARCH,
+            Usage::SortBy(Collation::Emoji) | Usage::Locale(Collation::Emoji) => EMOJI,
+            Usage::SortBy(Collation::Eor) | Usage::Locale(Collation::Eor) => EOR,
+        };
+        Self::get(root, point).or_else(|| Self::get(ROOT, point))
+    }
+
+    /// An incomplete prefix consumes nothing until a mapped descendant
+    /// matches. This keeps the last complete match on a truncated sequence.
+    fn extend<E>(
+        mut self,
+        units: &[u16],
+        mut at: usize,
+        step: &mut impl FnMut() -> Result<(), Fault<E>>,
+    ) -> Result<Option<(Self, usize)>, Fault<E>> {
+        while self.extends {
+            let Some(point) = CodePoint::at(units, at) else {
+                break;
+            };
+            step()?;
+            let Some(next) = Self::get(self.id, point) else {
+                break;
+            };
+            at = at.checked_add(point.width()).ok_or(Fault::Overflow)?;
+            if next.id != next.end {
+                return Ok(Some((next, at)));
+            }
+            self = next;
         }
-        Self::get(ROOT, point)
+        Ok(None)
     }
 
     fn get(parent: u16, point: CodePoint) -> Option<Self> {
@@ -280,8 +298,8 @@ pub fn compare<E>(
 }
 
 /// UTS #10 S2.1. Bring each discontiguous contraction together in the
-/// normalized copy, leaving intervening marks in order. Every proper prefix
-/// has a mapping, so subsequent levels need only greedy contiguous lookups.
+/// normalized copy, leaving intervening marks in order. Subsequent levels
+/// only need to look for contiguous matches.
 fn contract<E>(
     mut units: &mut [u16],
     usage: Usage,
@@ -299,24 +317,25 @@ fn contract<E>(
             };
             step()?;
             let class = combining_class(point.value());
-            let next = cursor.checked_add(point.width()).ok_or(Fault::Overflow)?;
             if (cursor == end || class > blocked)
-                && let Some(child) = Node::get(parent.id, point)
+                && let Some((child, after)) = parent.extend(units, cursor, step)?
             {
+                let width = after.checked_sub(cursor).ok_or(Fault::InvalidState)?;
                 if cursor > end {
-                    // All skipped points have been metered. The range
-                    // includes the whole point, so the rotation fits.
-                    let span = units.get_mut(end..next).ok_or(Fault::InvalidState)?;
-                    span.rotate_right(point.width());
+                    // All skipped points have been metered. Since end is
+                    // before cursor the range includes the entire match.
+                    let span = units.get_mut(end..after).ok_or(Fault::InvalidState)?;
+                    span.rotate_right(width);
                 }
                 node = Some(child);
-                end = end.checked_add(point.width()).ok_or(Fault::Overflow)?;
+                end = end.checked_add(width).ok_or(Fault::Overflow)?;
+                cursor = after;
             } else if class == 0 {
                 break;
             } else {
                 blocked = class;
+                cursor = cursor.checked_add(point.width()).ok_or(Fault::Overflow)?;
             }
-            cursor = next;
         }
         units = units.get_mut(end..).ok_or(Fault::InvalidState)?;
     }

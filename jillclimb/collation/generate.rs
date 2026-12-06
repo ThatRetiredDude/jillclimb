@@ -1,4 +1,4 @@
-//! Compile the CLDR root order and search tailoring into sparse prefix tries.
+//! Compile the CLDR root order and English tailorings into sparse prefix tries.
 
 #![forbid(unsafe_code)]
 
@@ -7,13 +7,16 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use normalize::Form;
+use normalize::{Form, combining_class};
 
 const ROOT: u16 = u16::MAX;
 const SEARCH: u16 = ROOT - 1;
+const EMOJI: u16 = ROOT - 2;
+const EOR: u16 = ROOT - 3;
 const COMMON_SECONDARY: Rank = Rank(0x20, 0);
 const COMMON_TERTIARY: Rank = Rank(2, 0);
 
+#[derive(Default)]
 struct Table {
     entries: BTreeMap<Vec<u32>, Vec<Element>>,
 }
@@ -47,7 +50,11 @@ impl Table {
                     tertiary: Rank(tertiary, 0),
                     variable,
                     // UTS #35 "Case Parameters" for untailored mappings.
-                    upper: matches!(tertiary, 0x08..=0x0c | 0x0e | 0x11 | 0x12 | 0x1d),
+                    case: if matches!(tertiary, 0x08..=0x0c | 0x0e | 0x11 | 0x12 | 0x1d) {
+                        Case::Upper
+                    } else {
+                        Case::Lower
+                    },
                 });
             }
             assert!(!weights.is_empty() && entries.insert(key, weights).is_none());
@@ -55,15 +62,15 @@ impl Table {
         Self { entries }
     }
 
-    fn search(&self, xml: &str) -> Self {
-        let (_, xml) = xml.split_once("<collation type=\"search\">").unwrap();
+    fn tailor(&self, xml: &str, name: &str) -> Self {
+        let (_, xml) = xml.split_once(&format!("<collation type={name}")).unwrap();
         let (_, xml) = xml.split_once("<cr><![CDATA[").unwrap();
         let (rules, _) = xml.split_once("]]></cr>").unwrap();
-        let mut entries = BTreeMap::new();
+        let mut table = Self::default();
         let mut suppressed = BTreeSet::new();
         let mut weights = Vec::new();
         for line in rules.lines() {
-            let mut text = line.split('#').next().unwrap().trim();
+            let mut text = line.trim();
             if text == "[normalization on]" {
                 continue;
             }
@@ -71,31 +78,46 @@ impl Table {
                 suppress(&mut suppressed, set.strip_suffix("]]").unwrap());
                 continue;
             }
-            while !text.is_empty() {
+            while !text.is_empty() && !text.starts_with('#') {
                 let op = ["&", "<<<", "<<", "<", "="]
                     .into_iter()
                     .find(|op| text.starts_with(op))
                     .unwrap();
-                let rest = text.strip_prefix(op).unwrap().trim_start();
+                let rest = text.strip_prefix(op).unwrap();
+                let each = rest.starts_with('*');
+                let rest = rest.strip_prefix('*').unwrap_or(rest).trim_start();
                 let (value, rest) = if let Some(quoted) = rest.strip_prefix('\'') {
                     quoted.split_once('\'').unwrap()
                 } else {
-                    rest.split_at(rest.find(['<', '=']).unwrap_or(rest.len()))
+                    rest.split_at(rest.find(['<', '=', '#']).unwrap_or(rest.len()))
                 };
                 text = rest.trim_start();
                 let value = value.trim_end();
                 assert!(!value.is_empty());
                 if op == "&" {
-                    weights = self.anchor(value);
+                    weights = self.anchor(&table, value);
                     continue;
                 }
-                weights.last_mut().unwrap().advance(op);
-                assert!(entries.insert(nfd(value), weights.clone()).is_none());
+                let mut insert = |key: Vec<u32>| {
+                    weights.last_mut().unwrap().advance(op, &mut table);
+                    let mut tailored = weights.clone();
+                    self.assign_case(&key, &mut tailored);
+                    // A later rule can replace a previous mapping.
+                    table.entries.insert(key, tailored);
+                };
+                if each {
+                    for cp in value.chars() {
+                        insert(nfd(cp.encode_utf8(&mut [0; 4])));
+                    }
+                } else {
+                    insert(nfd(value));
+                }
             }
         }
 
         // Copy only affected first-point subtrees. This preserves untailored
         // contractions while admitting new ones on the same starting point.
+        let entries = &mut table.entries;
         let mut affected: BTreeSet<u32> = entries.keys().map(|key| key[0]).collect();
         let omit = |key: &[u32]| key.len() > 1 && key.iter().any(|cp| suppressed.contains(cp));
         for key in self.entries.keys() {
@@ -110,10 +132,28 @@ impl Table {
                     .or_insert_with(|| weights.clone());
             }
         }
-        Self { entries }
+        // Emoji contractions can have incomplete prefixes. These edges
+        // have no standalone mapping, and only arise at CCC-zero points.
+        let mut missing = BTreeSet::new();
+        for key in entries.keys() {
+            for end in 1..key.len() {
+                let prefix = &key[..end];
+                if !entries.contains_key(prefix) {
+                    assert!(end > 1 && combining_class(key[end - 1]) == 0);
+                    missing.insert(prefix.to_vec());
+                }
+            }
+        }
+        for prefix in missing {
+            entries.insert(prefix, Vec::new());
+        }
+        table
     }
 
-    fn anchor(&self, value: &str) -> Vec<Element> {
+    fn anchor(&self, tailored: &Self, value: &str) -> Vec<Element> {
+        if value == "[last tertiary ignorable]" {
+            return vec![Element::default()];
+        }
         if value == "[last primary ignorable]" {
             let last = self
                 .entries
@@ -124,16 +164,60 @@ impl Table {
                 .unwrap();
             return vec![*last];
         }
-        let key = nfd(value);
-        if let Some(weights) = self.entries.get(&key) {
-            return weights.clone();
+        if value == "[before 1]\u{fdd1}€" {
+            // FractionalUCA defines FDD1 20AC as the currency boundary
+            // immediately before U+00A4, the first currency primary.
+            let mut weights = self.entries[&[0xa4][..]].clone();
+            assert_eq!(weights.len(), 1);
+            assert_eq!(weights[0].primary, Rank(0x223e, 0));
+            weights[0].primary.0 -= 1;
+            return weights;
         }
-        // Multi-point Korean resets are expansions of individual jamos.
+        self.expand(tailored, &nfd(value))
+    }
+
+    fn expand(&self, tailored: &Self, mut key: &[u32]) -> Vec<Element> {
         let mut result = Vec::new();
-        for cp in key {
-            result.extend_from_slice(self.entries.get([cp].as_slice()).unwrap());
+        while !key.is_empty() {
+            let (end, weights) = (1..=key.len())
+                .rev()
+                .find_map(|end| {
+                    let prefix = &key[..end];
+                    let weights = tailored
+                        .entries
+                        .get(prefix)
+                        .or_else(|| self.entries.get(prefix))?;
+                    Some((end, weights))
+                })
+                .unwrap();
+            result.extend_from_slice(weights);
+            key = &key[end..];
         }
         result
+    }
+
+    fn assign_case(&self, key: &[u32], weights: &mut [Element]) {
+        // UTS #35 derives tailored case from the original primary CEs.
+        // When contracting unequal cases, the final CE is mixed-case.
+        let root = self.expand(self, key);
+        let mut cases = root
+            .iter()
+            .filter(|e| e.primary != Rank(0, 0))
+            .map(|e| e.case);
+        let mut last = None;
+        for e in weights {
+            if e.primary == Rank(0, 0) {
+                e.case = Case::Lower;
+            } else {
+                e.case = cases.next().unwrap_or_default();
+                last = Some(e);
+            }
+        }
+        if let Some(last) = last
+            && cases.any(|c| c != last.case)
+        {
+            last.case = Case::Mixed;
+        }
     }
 
     fn insert(
@@ -143,7 +227,6 @@ impl Table {
         elements: &mut Vec<Element>,
         digits: &BTreeMap<u32, u8>,
     ) {
-        // Every proper prefix of a contraction has weights of its own.
         // Each span start identifies a node, leaving the root sentinels free.
         let mut paths = BTreeMap::new();
         for (path, weights) in self.entries {
@@ -156,14 +239,19 @@ impl Table {
                 root
             } else {
                 let previous = edges.get_mut(paths.get(prefix).unwrap()).unwrap();
-                assert_eq!(previous.digit, u8::MAX);
+                assert!(previous.digit == u8::MAX || root == EMOJI);
                 previous.extends = true;
                 previous.id
             };
             let id = u16::try_from(elements.len()).unwrap();
             elements.extend(weights);
             let end = u16::try_from(elements.len()).unwrap();
-            assert!(end > id && end <= SEARCH);
+            if id == end {
+                assert!(root == EMOJI && !prefix.is_empty());
+                // Keep the empty span's id unique for outgoing edges.
+                elements.push(Element::default());
+            }
+            assert!(elements.len() <= usize::from(EOR));
             let node = Node {
                 id,
                 end,
@@ -177,17 +265,32 @@ impl Table {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Element {
     primary: Rank,
     secondary: Rank,
     tertiary: Rank,
     variable: bool,
-    upper: bool,
+    case: Case,
 }
 
 impl Element {
-    fn advance(&mut self, op: &str) {
+    fn advance(&mut self, op: &str, table: &mut Table) {
+        // A reset may insert inside an earlier chain. Move subsequent
+        // ranks at the same strength, including their uses in expansions.
+        for e in table.entries.values_mut().flatten() {
+            let (after, rank) = match op {
+                "<" => (self.primary, &mut e.primary),
+                "<<" if e.primary == self.primary => (self.secondary, &mut e.secondary),
+                "<<<" if (e.primary, e.secondary) == (self.primary, self.secondary) => {
+                    (self.tertiary, &mut e.tertiary)
+                }
+                _ => continue,
+            };
+            if rank.0 == after.0 && rank.1 > after.1 {
+                rank.1 += 1;
+            }
+        }
         match op {
             "<" => {
                 self.primary.1 += 1;
@@ -205,8 +308,16 @@ impl Element {
     }
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Case {
+    #[default]
+    Lower,
+    Mixed,
+    Upper,
+}
+
 /// A root weight and its position among inserted weights before the next.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 struct Rank(u16, u16);
 
 struct Node {
@@ -223,7 +334,9 @@ fn main() {
     let xml = fs::read_to_string(args.next().unwrap()).unwrap();
     let directory = PathBuf::from(args.next().unwrap());
     let table = Table::parse(&allkeys);
-    let search = table.search(&xml);
+    let search = table.tailor(&xml, "\"search\"");
+    let emoji = table.tailor(&xml, "'emoji'");
+    let eor = table.tailor(&xml, "\"eor\"");
 
     let mut digits = BTreeMap::new();
     for line in unicode.lines() {
@@ -244,6 +357,8 @@ fn main() {
     let mut elements = Vec::new();
     table.insert(ROOT, &mut edges, &mut elements, &digits);
     search.insert(SEARCH, &mut edges, &mut elements, &digits);
+    emoji.insert(EMOJI, &mut edges, &mut elements, &digits);
+    eor.insert(EOR, &mut edges, &mut elements, &digits);
     let mut nodes = Vec::new();
     for ((parent, point), node) in edges {
         nodes.extend(parent.to_le_bytes());
@@ -266,7 +381,12 @@ fn main() {
         data.extend(primaries[&element.primary].to_le_bytes());
         data.extend(secondaries[&element.secondary].to_le_bytes());
         data.push(u8::try_from(tertiaries[&element.tertiary]).unwrap());
-        data.push(u8::from(element.variable) | (u8::from(element.upper) << 1));
+        let case = match element.case {
+            Case::Lower => 0,
+            Case::Upper => 2,
+            Case::Mixed => 4,
+        };
+        data.push(u8::from(element.variable) | case);
     }
     fs::write(directory.join("numeric.bin"), numeric.to_le_bytes()).unwrap();
     fs::write(directory.join("elements.bin"), data).unwrap();
