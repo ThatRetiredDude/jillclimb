@@ -133,25 +133,25 @@ impl TypedResume {
         registers: &mut [Value],
         result: Result<Value, Value>,
         output: &mut Result<WorkStep<Resume>, Fault<H::Error>>,
-    ) where H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+    ) where
+        H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
     {
         match self {
-        Self::Transform(next) => invoke!(
-            *output,
-            |next| Resume::Typed(Self::Transform(next)),
-            next.resume(views, call, registers, result)
-        ),
-        Self::Sort(next) => invoke!(
-            *output,
-            |next| Resume::Typed(Self::Sort(next)),
-            typed_sort::resume(views, registers, next, result)
-        ),
-        Self::Factory(next) => invoke!(
-            *output,
-            |next| Resume::Typed(Self::Factory(next)),
-            next.resume(views, call, registers, result)
-        ),
-
+            Self::Transform(next) => invoke!(
+                *output,
+                |next| Resume::Typed(Self::Transform(next)),
+                next.resume(views, call, registers, result)
+            ),
+            Self::Sort(next) => invoke!(
+                *output,
+                |next| Resume::Typed(Self::Sort(next)),
+                typed_sort::resume(views, registers, next, result)
+            ),
+            Self::Factory(next) => invoke!(
+                *output,
+                |next| Resume::Typed(Self::Factory(next)),
+                next.resume(views, call, registers, result)
+            ),
         }
     }
 }
