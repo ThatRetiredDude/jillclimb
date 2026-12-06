@@ -420,6 +420,7 @@ fn reclaim_nested_storage() {
                 outer.reserve(&host, bytes, 4).unwrap().keep();
                 outer.reclaim_storage::<Infallible>(4).unwrap();
                 assert_eq!(outer.used(bytes), 10);
+                assert_eq!(outer.storage_bytes(), Some(7));
             }
             assert_eq!(parent.used(bytes), 3);
         }
@@ -440,6 +441,9 @@ fn reject_invalid_reclaims() {
         {
             let mut parent = budget.reserve(&host, bytes, 2).unwrap();
             let mut outer = parent.reserve(&host, resource, 1).unwrap();
+            if resource == Resource::Frames {
+                assert_eq!(outer.storage_bytes(), None);
+            }
             assert_eq!(
                 outer.reclaim_storage::<Infallible>(1),
                 Err(Fault::InvalidState)

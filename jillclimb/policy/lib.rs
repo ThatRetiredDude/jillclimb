@@ -374,6 +374,15 @@ pub struct Reservation<'a> {
 }
 
 impl Reservation<'_> {
+    /// Live bytes managed by this guard, excluding enclosing reservations.
+    pub const fn storage_bytes(&self) -> Option<usize> {
+        if matches!(self.resource, Resource::MemoryBytes) {
+            Some(self.amount)
+        } else {
+            None
+        }
+    }
+
     /// Add a purpose-specific buffer to this memory reservation. On failure
     /// or cancellation only the new request is rolled back.
     pub async fn extend_storage<H, F, T, B>(
