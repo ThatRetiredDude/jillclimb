@@ -244,6 +244,8 @@ fn lexical_functions() {
         "a: b: function f(){return 3} f()===3",
         "let r; {r=f(); label: function f(){return 5}} r===5 && typeof f==='undefined'",
         "let f=6; if(true) function f(){} f===6",
+        "function outer({f}) { {function f(){}} return f } outer({f:7})===7",
+        r"function outer([\u0066]) { {function f(){}} return f } outer([7])===7",
         "function outer(f){ {function f(){}} return f } outer(7)===7",
     ]);
 }
