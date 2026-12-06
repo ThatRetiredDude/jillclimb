@@ -633,3 +633,47 @@ fn restore_partial_aggregates_and_cleanup() {
         }
     }
 }
+
+/// A rejected callback for an already fulfilled element must not
+/// account for a different, still-pending element after a checkpoint.
+#[test]
+fn opposite_callback_never_completes_a_pending_element() {
+    let policy = Policy::default();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let original = Realm::new(&Local, &policy);
+        eval(
+            &original,
+            r#"
+            let yes,no,last,calls=0,result;
+            function C(e) { e(xs=>{calls++;result=xs},()=>{}); }
+            C.allSettled=Promise.allSettled;
+            C.resolve=n=>({then(a,b){if(n===0){yes=a;no=b;}else{last=b;}}});
+            C.allSettled([0,1]);
+            yes(1);
+        "#,
+        );
+        let mut output = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut output).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        for realm in [&original, &restored] {
+            assert_eq!(eval(realm, "no(2); calls;"), Value::Number(0.0));
+            assert_eq!(
+                eval(
+                    realm,
+                    r#"
+                last(3); no(4);
+                calls===1 && result[0].value===1 && result[1].reason===3;
+            "#
+                ),
+                Value::Boolean(true)
+            );
+            assert!(!run(realm.run_next_job()).unwrap());
+        }
+    }
+}
