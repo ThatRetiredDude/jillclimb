@@ -35,6 +35,8 @@ pub use object_kind::{
 };
 pub use private_element::{PrivateBinding, PrivateElement, PrivateSet};
 
+pub const INTL_FALLBACK: &str = "IntlLegacyConstructedSymbol";
+
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 
 /// Both views must expose the same stable, initialized storage. Only the
@@ -3620,6 +3622,8 @@ impl<H: HeapHost> Heap<H> {
                 matches!(kind, ObjectKind::Boolean(false))
             } else if name == Intrinsic::NumberPrototype {
                 matches!(kind,ObjectKind::Number(n) if n.to_bits()==0)
+            } else if name == Intrinsic::Intl {
+                matches!(kind, ObjectKind::Intl { .. })
             } else if let ObjectKind::Builtin(b) = kind {
                 b.original() == Some(name)
                     && (name != Intrinsic::ThrowTypeError || !self.extensible(id)?)
@@ -3821,6 +3825,27 @@ impl<H: HeapHost> Heap<H> {
             }
             ObjectKind::String(id) => {
                 self.string(id)?;
+            }
+            ObjectKind::Intl { fallback } => {
+                // Bootstrap creates one fresh symbol immediately before
+                // this realm's Intl object. A second root cannot reuse it.
+                if self.intrinsic(Intrinsic::Intl)? != ObjectId::new(index)
+                    || fallback.index().checked_add(1) != Some(index)
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+                let Entry::Symbol(Some(description)) = self.slot(fallback.index())? else {
+                    return Err(SnapshotError::Invalid);
+                };
+                input.work(INTL_FALLBACK.len())?;
+                if !self
+                    .string(description)?
+                    .iter()
+                    .copied()
+                    .eq(INTL_FALLBACK.encode_utf16())
+                {
+                    return Err(SnapshotError::Invalid);
+                }
             }
             ObjectKind::Locale(id) => return self.check_locale(input, id),
             ObjectKind::DateTimeFormat {

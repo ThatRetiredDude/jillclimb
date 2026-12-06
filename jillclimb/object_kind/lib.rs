@@ -110,6 +110,10 @@ pub enum ObjectKind {
         view: DataView,
     },
     DisplayNames(display_style::Settings),
+    /// Realm-local identity for optional date and number formatter chaining.
+    Intl {
+        fallback: SymbolId,
+    },
     Locale(StringId),
     DateTimeFormat {
         locale: StringId,

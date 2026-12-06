@@ -292,6 +292,7 @@ fn restored_originals() {
         Intrinsic::PromiseResolve,
         Intrinsic::Proxy,
         Intrinsic::ReflectGet,
+        Intrinsic::Intl,
     ] {
         let id = heap.intrinsic(name).unwrap();
         let original = heap.kind(id).unwrap();
@@ -346,6 +347,51 @@ fn restored_iterator_fields() {
         heap.check_realm(&mut input),
         Err(SnapshotError::Invalid)
     ));
+}
+
+/// A realm's fallback symbol has a single owner, an exact description,
+/// and no registry entry. Invalid links must release all staged storage.
+#[test]
+fn restored_intl_symbol() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (text, registered, extra, install) in [
+            (heap::INTL_FALLBACK, true, false, true),
+            ("IntlLegacyConstructedSymboL", false, false, true),
+            (heap::INTL_FALLBACK, false, true, true),
+            (heap::INTL_FALLBACK, false, false, false),
+        ] {
+            let host = Provider::default();
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+            finish(heap.reserve(&host, &mut budget, roots + 4, text.len())).unwrap();
+            heap.initialize_roots(&host, &mut budget).unwrap();
+            let name = heap.intern_str(&host, &mut budget, text).unwrap();
+            let fallback = if registered {
+                heap.registered_symbol(&host, &mut budget, name).unwrap()
+            } else {
+                heap.create_symbol(&host, &mut budget, Some(name)).unwrap()
+            };
+            if extra {
+                heap.create_symbol(&host, &mut budget, Some(name)).unwrap();
+            }
+            let kind = ObjectKind::Intl { fallback };
+            let object = heap.create_object(&host, &mut budget, kind, None).unwrap();
+            if install {
+                heap.install_intrinsic(Intrinsic::Intl, object).unwrap();
+            }
+            let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+            drop(heap);
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            assert!(matches!(
+                finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+                Err(SnapshotError::Invalid)
+            ));
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.get(), 0);
+        }
+    }
 }
 
 /// Ordinary heap paths must never skip traps. Revocation preserves

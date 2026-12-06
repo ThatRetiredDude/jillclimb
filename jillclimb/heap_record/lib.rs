@@ -489,6 +489,7 @@ where
             stack.write(out)
         }
         ObjectKind::String(id) => write_words(out, 7, [id.index()]),
+        ObjectKind::Intl { fallback } => write_words(out, 84, [fallback.index()]),
         ObjectKind::Locale(id) => write_words(out, 23, [id.index()]),
         ObjectKind::DisplayNames(settings) => {
             out.u8(73)?;
@@ -706,6 +707,9 @@ where
         73 => ObjectKind::DisplayNames(
             display_style::Settings::from_token(input.u8()?).ok_or(SnapshotError::Invalid)?,
         ),
+        84 => ObjectKind::Intl {
+            fallback: SymbolId::new(input.u32()?),
+        },
         23 => ObjectKind::Locale(StringId::new(input.u32()?)),
         24 => return read_formatter(input, Formatter::Date),
         52 => return read_collator(input),
