@@ -24,6 +24,27 @@ impl Segments {
         Self { position: 0, state }
     }
 
+    /// Reconstruct a cursor from a saved UTF-16 index, rejecting offsets
+    /// inside a segment. Charge the caller for every replayed boundary scan.
+    pub fn at_boundary<E>(
+        granularity: Granularity,
+        input: &[u16],
+        index: usize,
+        mut tick: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<Self>, E> {
+        tick()?;
+        if index > input.len() {
+            return Ok(None);
+        }
+        let mut cursor = Self::new(granularity);
+        while cursor.position < index {
+            if cursor.next_segment(input, &mut tick)?.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok((cursor.position == index).then_some(cursor))
+    }
+
     /// The UTF-16 code unit index of the next segment, or the length at end of input.
     pub const fn position(&self) -> usize {
         self.position
@@ -105,6 +126,21 @@ pub enum Granularity {
     Grapheme,
     Word,
     Sentence,
+}
+
+impl Granularity {
+    /// The case-sensitive option names accepted by `Intl.Segmenter`.
+    pub fn parse(units: &[u16]) -> Option<Self> {
+        if units == b"grapheme".map(u16::from) {
+            Some(Self::Grapheme)
+        } else if units == b"word".map(u16::from) {
+            Some(Self::Word)
+        } else if units == b"sentence".map(u16::from) {
+            Some(Self::Sentence)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

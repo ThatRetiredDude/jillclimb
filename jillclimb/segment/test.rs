@@ -147,3 +147,44 @@ fn cancellation_preserves_position() {
         }
     }
 }
+
+/// Restoring any actual boundary reproduces the complete cursor, including
+/// lookbehind context. Interior indices and out-of-range indices are invalid.
+#[test]
+fn restore() {
+    let input: Vec<_> = "🇦🇧🇨🇩a\u{301}1.2! Test.".encode_utf16().collect();
+    let step = || Ok::<_, ()>(());
+    for name in ["grapheme", "word", "sentence"] {
+        let name: Vec<_> = name.encode_utf16().collect();
+        let kind = Granularity::parse(&name).unwrap();
+        let mut cursor = Segments::new(kind);
+        for offset in 0..=input.len() {
+            let restored = Segments::at_boundary(kind, &input, offset, step).unwrap();
+            if cursor.position() == offset {
+                assert_eq!(restored, Some(cursor));
+                cursor.next_segment(&input, step).unwrap();
+            } else {
+                assert_eq!(restored, None);
+            }
+        }
+        assert_eq!(
+            Segments::at_boundary(kind, &[], 0, step).unwrap(),
+            Some(Segments::new(kind))
+        );
+        assert_eq!(
+            Segments::at_boundary(kind, &input, usize::MAX, step).unwrap(),
+            None
+        );
+        let mut remaining = 3;
+        let error = Segments::at_boundary(kind, &input, input.len(), || {
+            if remaining == 0 {
+                return Err("stop");
+            }
+            remaining -= 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error, "stop");
+    }
+    assert_eq!(Granularity::parse(&b"Word".map(u16::from)), None);
+}
