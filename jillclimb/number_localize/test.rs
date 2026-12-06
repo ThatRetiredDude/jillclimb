@@ -225,6 +225,7 @@ fn ratios() {
         ("foot-per-meter", UnitDisplay::Narrow, "2′/m"),
         ("hour-per-second", UnitDisplay::Short, "2 hr/s"),
         ("percent", UnitDisplay::Short, "2%"),
+        ("percent-per-second", UnitDisplay::Short, "2%/s"),
     ] {
         assert_eq!(format(2.0, unit_options(name, width)), expected);
     }

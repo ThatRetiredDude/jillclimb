@@ -71,18 +71,7 @@ impl<'a> Localized<'a> {
         mut emit: impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
         let style = self.options.style;
-        let zero = match self.amount {
-            Amount::Nan => true,
-            Amount::Infinity => false,
-            Amount::Finite(n) => n.digits == b"0",
-        };
-        let show_sign = match self.options.sign {
-            Sign::Auto => self.negative,
-            Sign::Always => true,
-            Sign::Negative => self.negative && !zero,
-            Sign::Never => false,
-            Sign::ExceptZero => !zero,
-        };
+        let show_sign = self.show_sign();
         let parentheses = show_sign
             && self.negative
             && matches!(
@@ -158,6 +147,33 @@ impl<'a> Localized<'a> {
             emit("literal", ")")?;
         }
         Ok(())
+    }
+
+    /// Range endpoints use identical options. Normalized digits, visible
+    /// precision, notation exponent and sign determine the displayed text.
+    pub fn same_display(&self, other: &Self) -> bool {
+        self.options == other.options
+            && self.amount == other.amount
+            && (self.negative == other.negative || (!self.show_sign() && !other.show_sign()))
+    }
+
+    pub const fn is_nan(&self) -> bool {
+        matches!(self.amount, Amount::Nan)
+    }
+
+    fn show_sign(&self) -> bool {
+        let zero = match self.amount {
+            Amount::Nan => true,
+            Amount::Infinity => false,
+            Amount::Finite(n) => n.digits == b"0",
+        };
+        match self.options.sign {
+            Sign::Auto => self.negative,
+            Sign::Always => true,
+            Sign::Negative => self.negative && !zero,
+            Sign::Never => false,
+            Sign::ExceptZero => !zero,
+        }
     }
 
     fn finite<E>(
@@ -238,7 +254,7 @@ impl<'a> Localized<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Amount<'a> {
     Nan,
     Infinity,

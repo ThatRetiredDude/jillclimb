@@ -1,0 +1,312 @@
+//! ECMA-402 number formatter construction, invocation, result objects and range labels.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use call::{BuiltinStep, Call, ErrorKind};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Intrinsic, NumberFormatMethod as Method, WellKnownSymbol};
+use policy::{Budget, Policy};
+use property::Descriptor;
+use value::{ObjectId, PropertyKey, Value};
+
+struct Realm {
+    budget: Budget,
+    heap: Heap<Local>,
+}
+
+impl Realm {
+    fn new() -> Self {
+        let mut budget = Budget::new(&Policy::default());
+        let heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        Self { budget, heap }
+    }
+
+    fn text(&mut self, text: &str) -> Value {
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, text.len())).unwrap();
+        Value::String(
+            self.heap
+                .intern_str(&Local, &mut self.budget, text)
+                .unwrap(),
+        )
+    }
+
+    fn get(&mut self, value: Value, name: &str) -> Value {
+        locale_list::get_option(
+            &Local,
+            &mut self.budget,
+            &self.heap,
+            id(value),
+            &name.encode_utf16().collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    fn set(&mut self, value: Value, name: &str, data: Value) {
+        ready(self.heap.reserve(&Local, &mut self.budget, 2, name.len())).unwrap();
+        let name = self
+            .heap
+            .intern_str(&Local, &mut self.budget, name)
+            .unwrap();
+        assert!(
+            self.heap
+                .define(
+                    &Local,
+                    &mut self.budget,
+                    id(value),
+                    PropertyKey::String(name),
+                    Descriptor::data(data).into(),
+                )
+                .unwrap()
+        );
+    }
+
+    fn fields(&mut self, object: Value) -> Vec<String> {
+        let mut cursor = self
+            .heap
+            .own_keys(&Local, &mut self.budget, id(object))
+            .unwrap();
+        let mut fields = vec![];
+        while let Some(PropertyKey::String(key)) = cursor
+            .next(&Local, &mut self.budget, &mut self.heap)
+            .unwrap()
+        {
+            fields.push(String::from_utf16(self.heap.string(key).unwrap()).unwrap());
+        }
+        fields
+    }
+
+    fn call(&mut self, method: Method, receiver: Value, args: &[Value]) -> BuiltinStep {
+        let call = Call {
+            receiver,
+            args,
+            new_target: None,
+        };
+        ready(number_format_builtin::call(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            method,
+            call,
+        ))
+        .unwrap()
+    }
+
+    fn formatter(&mut self, fields: &[(&str, &str)]) -> Value {
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, 0)).unwrap();
+        let options = Value::Object(
+            self.heap
+                .create_object(&Local, &mut self.budget, ObjectKind::Ordinary, None)
+                .unwrap(),
+        );
+        for &(name, text) in fields {
+            let text = self.text(text);
+            self.set(options, name, text);
+        }
+        output(self.call(
+            Method::Constructor,
+            Value::Null,
+            &[Value::Undefined, options],
+        ))
+    }
+
+    fn invoke(&mut self, formatter: Value, args: &[Value]) -> BuiltinStep {
+        let call = Call {
+            receiver: Value::Undefined,
+            args,
+            new_target: None,
+        };
+        ready(number_format_builtin::invoke(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            id(formatter),
+            call,
+        ))
+        .unwrap()
+    }
+}
+
+fn output(step: BuiltinStep) -> Value {
+    let BuiltinStep::Return(value) = step else {
+        panic!("{step:?}")
+    };
+    value
+}
+
+fn id(value: Value) -> ObjectId {
+    let Value::Object(id) = value else {
+        panic!("{value:?}")
+    };
+    id
+}
+
+/// The bound function is cached per instance and ignores its caller's
+/// receiver. Methods reject objects without the matching internal slot.
+#[test]
+fn identity() {
+    let mut js = Realm::new();
+    let formatter = js.formatter(&[]);
+    let prototype = js.heap.intrinsic(Intrinsic::NumberFormatPrototype).unwrap();
+    assert_eq!(js.heap.prototype(id(formatter)).unwrap(), Some(prototype));
+    let function = output(js.call(Method::Format, formatter, &[]));
+    assert_eq!(output(js.call(Method::Format, formatter, &[])), function);
+    assert_eq!(
+        js.heap.kind(id(function)).unwrap(),
+        ObjectKind::FormatFunction(id(formatter))
+    );
+    assert_eq!(
+        output(js.invoke(formatter, &[Value::Number(1234.5678)])),
+        js.text("1,234.568")
+    );
+    assert_eq!(output(js.invoke(formatter, &[])), js.text("NaN"));
+    for method in [
+        Method::Format,
+        Method::FormatToParts,
+        Method::FormatRange,
+        Method::FormatRangeToParts,
+        Method::ResolvedOptions,
+    ] {
+        assert_eq!(
+            js.call(method, Value::Object(prototype), &[]),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+    }
+}
+
+/// Resolved fields follow ECMA-402 property order and omit inactive slots.
+/// Changing a returned record has no effect on subsequent calls.
+#[test]
+fn resolved() {
+    let mut js = Realm::new();
+    let formatter = js.formatter(&[
+        ("style", "currency"),
+        ("currency", "gbp"),
+        ("notation", "compact"),
+    ]);
+    let record = output(js.call(Method::ResolvedOptions, formatter, &[]));
+    assert_eq!(
+        js.fields(record),
+        [
+            "locale",
+            "numberingSystem",
+            "style",
+            "currency",
+            "currencyDisplay",
+            "currencySign",
+            "minimumIntegerDigits",
+            "minimumFractionDigits",
+            "maximumFractionDigits",
+            "minimumSignificantDigits",
+            "maximumSignificantDigits",
+            "useGrouping",
+            "notation",
+            "compactDisplay",
+            "signDisplay",
+            "roundingIncrement",
+            "roundingMode",
+            "roundingPriority",
+            "trailingZeroDisplay",
+        ]
+    );
+    assert_eq!(js.get(record, "roundingPriority"), js.text("morePrecision"));
+    assert_eq!(js.get(record, "currency"), js.text("GBP"));
+    assert_eq!(
+        js.get(record, "maximumSignificantDigits"),
+        Value::Number(2.0)
+    );
+    js.set(record, "roundingMode", Value::Null);
+    let fresh = output(js.call(Method::ResolvedOptions, formatter, &[]));
+    assert_ne!(fresh, record);
+    assert_eq!(js.get(fresh, "roundingMode"), js.text("halfExpand"));
+    let units = js.formatter(&[
+        ("style", "unit"),
+        ("unit", "meter-per-second"),
+        ("maximumSignificantDigits", "10"),
+    ]);
+    let record = output(js.call(Method::ResolvedOptions, units, &[]));
+    assert_eq!(js.get(record, "unit"), js.text("meter-per-second"));
+    assert_eq!(js.get(record, "minimumFractionDigits"), Value::Undefined);
+}
+
+/// Range identity uses the rendered endpoints, even when rounding and
+/// a hidden sign make distinct numbers appear identical.
+#[test]
+fn range_parts() {
+    let mut js = Realm::new();
+    let formatter = js.formatter(&[("maximumFractionDigits", "0"), ("signDisplay", "never")]);
+    let approx = [Value::Number(-1.1), Value::Number(1.2)];
+    let text = output(js.call(Method::FormatRange, formatter, &approx));
+    assert_eq!(text, js.text("~1"));
+    let array = output(js.call(Method::FormatRangeToParts, formatter, &approx));
+    let first = js.get(array, "0");
+    assert_eq!(js.fields(first), ["type", "value", "source"]);
+    assert_eq!(js.get(first, "type"), js.text("approximatelySign"));
+    assert_eq!(js.get(first, "source"), js.text("shared"));
+    let second = js.get(array, "1");
+    assert_eq!(js.get(second, "source"), js.text("shared"));
+    let reversed = [Value::Number(4.0), Value::Number(2.0)];
+    let text = output(js.call(Method::FormatRange, formatter, &reversed));
+    assert_eq!(text, js.text("4–2"));
+    let array = output(js.call(Method::FormatRangeToParts, formatter, &reversed));
+    for (i, expected) in [("0", "startRange"), ("1", "shared"), ("2", "endRange")] {
+        let part = js.get(array, i);
+        assert_eq!(js.get(part, "source"), js.text(expected));
+    }
+    let array = output(js.call(Method::FormatToParts, formatter, &reversed));
+    let first = js.get(array, "0");
+    assert_eq!(js.fields(first), ["type", "value"]);
+}
+
+/// Both conversions happen before looking for NaN. Missing endpoints
+/// reject before either conversion.
+#[test]
+fn invalid_range() {
+    let mut js = Realm::new();
+    let formatter = js.formatter(&[]);
+    let nan = Value::Number(f64::NAN);
+    let symbol = Value::Symbol(js.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+    for method in [Method::FormatRange, Method::FormatRangeToParts] {
+        for args in [
+            [nan, symbol],
+            [formatter, Value::Undefined],
+            [Value::Undefined, formatter],
+        ] {
+            assert_eq!(
+                js.call(method, formatter, &args),
+                BuiltinStep::Error(ErrorKind::Type)
+            );
+        }
+        assert_eq!(
+            js.call(method, formatter, &[nan, Value::Null]),
+            BuiltinStep::Error(ErrorKind::Range)
+        );
+    }
+}
+
+/// Long fraction ranges and a bound getter execute without recursively
+/// growing the native call stack.
+#[test]
+fn small_native_stack() {
+    let mut js = Realm::new();
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let formatter = js.formatter(&[("minimumFractionDigits", "100")]);
+            let getter = output(js.call(Method::Format, formatter, &[]));
+            assert!(js.heap.kind(id(getter)).unwrap().is_callable());
+            let value = output(js.invoke(formatter, &[Value::Number(f64::MAX)]));
+            let Value::String(text) = value else {
+                panic!("missing text")
+            };
+            assert_eq!(js.heap.string(text).unwrap().len(), 512);
+            let record = output(js.call(Method::ResolvedOptions, formatter, &[]));
+            assert_eq!(
+                js.get(record, "minimumFractionDigits"),
+                Value::Number(100.0)
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
