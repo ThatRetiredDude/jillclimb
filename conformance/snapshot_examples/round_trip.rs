@@ -288,7 +288,7 @@ fn restore_on_small_stack() {
     let policy = Policy::default();
     let program = run(compile(
         &Local,
-        "'restored'",
+        "function f(n){return n+1;} Promise.resolve(1).then(f); 'restored'",
         CompileOptions::default(),
         &policy,
     ))
@@ -403,4 +403,134 @@ fn promise_reactions() {
             after.budget().used(Resource::Fuel)
         );
     }
+}
+
+/// A queued callback from one retained program updates a constructor's
+/// private binding from another. All aliases observe the restored binding.
+#[test]
+fn closure_jobs_across_programs() {
+    let policy = Policy::default();
+    let execute = |realm: &Realm<'_, Local>, text: &str| {
+        let program = run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+        run(realm.execute(&program)).unwrap()
+    };
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let original = Realm::new(&Local, &policy);
+        execute(
+            &original,
+            "function Counter(x){this.add=n=>x+=n;} const c=new Counter(40);",
+        );
+        execute(
+            &original,
+            "const step=c.add; let trace=0; Promise.resolve(1).then(step).then(n=>{trace=n;});",
+        );
+        let mut output = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut output).unwrap();
+        for resource in [
+            Resource::SourceBytes,
+            Resource::BytecodeBytes,
+            Resource::VerifyWork,
+        ] {
+            let mut stricter = Policy::permissive();
+            stricter.set(resource, Limit::Finite(0));
+            assert!(matches!(
+                run(Realm::restore(&Local,&stricter,&checkpoint,&mut output.input())),
+                Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource
+            ));
+        }
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        for realm in [&original, &restored] {
+            assert_eq!(execute(realm, "step === c.add"), Value::Boolean(true));
+            assert!(run(realm.run_next_job()).unwrap());
+            assert!(run(realm.run_next_job()).unwrap());
+            assert!(!run(realm.run_next_job()).unwrap());
+            assert_eq!(execute(realm, "trace"), Value::Number(41.0));
+            assert_eq!(execute(realm, "c.add(1)"), Value::Number(42.0));
+            assert_eq!(execute(realm, "step(1)"), Value::Number(43.0));
+        }
+        let mut before = Output::new(encoding);
+        let mut after = Output::new(encoding);
+        let a = original.snapshot(&mut before).unwrap();
+        let b = restored.snapshot(&mut after).unwrap();
+        assert_eq!(before.bytes, after.bytes);
+        for &resource in Resource::ALL {
+            assert_eq!(a.budget().used(resource), b.budget().used(resource));
+        }
+    }
+}
+
+/// All three links of a closure must resolve. An invalid scope,
+/// function or program is terminal before any restored code can run.
+#[test]
+fn invalid_closure_references() {
+    let policy = Policy::permissive();
+    let original = Realm::new(&Local, &policy);
+    let program = run(compile(
+        &Local,
+        "(n => n + 1)",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let Value::Object(id) = run(original.execute(&program)).unwrap() else {
+        panic!("expected closure")
+    };
+    let mut output = Output::new(Encoding::Fixed);
+    let checkpoint = original.snapshot(&mut output).unwrap();
+    let mut input = output.input();
+    let mut data = Vec::new();
+    while let Some(atom) = input.read().unwrap() {
+        data.push(atom);
+    }
+    let positions: Vec<_> = data
+        .windows(4)
+        .enumerate()
+        .filter_map(|(at, atoms)| {
+            matches!(
+                atoms,
+                [Atom::U8(12), Atom::U32(0), Atom::U32(0), Atom::U32(_)]
+            )
+            .then_some(at)
+        })
+        .collect();
+    let [at] = positions.as_slice() else {
+        panic!("expected one closure record")
+    };
+    for offset in 1..=3 {
+        let mut bad = Output::new(Encoding::Varint);
+        for (i, atom) in data.iter().enumerate() {
+            bad.write(if i == at + offset {
+                Atom::U32(u32::MAX)
+            } else {
+                *atom
+            })
+            .unwrap();
+        }
+        assert!(matches!(
+            run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut bad.input()
+            )),
+            Err(SnapshotError::Invalid)
+        ));
+    }
+    let valid = run(Realm::restore(
+        &Local,
+        &policy,
+        &checkpoint,
+        &mut output.input(),
+    ))
+    .unwrap();
+    assert_eq!(
+        run(valid.call(id, Value::Undefined, &[Value::Number(2.0)])).unwrap(),
+        Value::Number(3.0)
+    );
 }

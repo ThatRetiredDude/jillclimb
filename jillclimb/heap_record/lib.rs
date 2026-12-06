@@ -250,6 +250,16 @@ where
                 ArrayIteration::Entry => 2,
             })
         }
+        ObjectKind::Function {
+            program,
+            function,
+            environment,
+        } => {
+            out.u8(12)?;
+            out.u32(program)?;
+            out.u32(function)?;
+            out.u32(environment)
+        }
         ObjectKind::Promise(promise) => {
             out.u8(14)?;
             promise.write_snapshot(out)
@@ -279,10 +289,7 @@ where
         ObjectKind::RawJson => out.u8(21),
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
-        ObjectKind::Function { .. }
-        | ObjectKind::BigInt(_)
-        | ObjectKind::Arguments { .. }
-        | ObjectKind::RegExp { .. } => Err(Fault::Unsupported.into()),
+        ObjectKind::BigInt(_) | ObjectKind::Arguments { .. } | ObjectKind::RegExp { .. } => Err(Fault::Unsupported.into()),
     }
 }
 
@@ -331,6 +338,11 @@ where
             };
             ObjectKind::ArrayIterator { array, index, kind }
         }
+        12 => ObjectKind::Function {
+            program: input.u32()?,
+            function: input.u32()?,
+            environment: input.u32()?,
+        },
         14 => ObjectKind::Promise(jobs::Promise::read_snapshot(input)?),
         15 => ObjectKind::PromiseFunction(jobs::Function::read_snapshot(input)?),
         18 => ObjectKind::Segmenter {

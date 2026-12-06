@@ -9,7 +9,7 @@ use core::pin::pin;
 
 use bootstrap::Pristine;
 use builtin::BuiltinHost;
-use bytecode::{Goal, Instruction, Program};
+use bytecode::{FunctionId, FunctionKind, Goal, Instruction, Program};
 use call::{BuiltinStep, Call, ErrorKind};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
@@ -28,7 +28,7 @@ use vm_call::{Activation, Calls, Flow};
 use vm_flow::{Step, write};
 use vm_step::Action;
 
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
@@ -105,11 +105,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
             programs,
             jobs,
         } = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
-        // TODO(anp) Write and verify retained code when Programs supports snapshots.
-        if programs.get(CodeId(0)).is_some() {
-            return Err(Fault::Unsupported.into());
-        }
         let mut out = Encoder::new(self.host, writer, budget, SNAPSHOT_VERSION)?;
+        programs.write_snapshot(&mut out)?;
         out.flag(heap.is_some())?;
         if let Some(heap) = heap {
             heap.write_snapshot(&mut out)?;
@@ -591,16 +588,25 @@ impl<H: Runtime> State<H> {
     {
         let (mut input, budget) = Decoder::new(host, reader, checkpoint, policy, SNAPSHOT_VERSION)?;
         self.budget = budget;
+        self.programs = pin!(Programs::read_snapshot(host, &mut self.budget, &mut input)).await?;
+        let programs = &self.programs;
         if input.flag()? {
             let mut heap = pin!(Heap::stage_snapshot(
                 host,
                 &mut self.budget,
                 &mut input,
                 |kind| {
-                    matches!(
-                        kind,
-                        ObjectKind::Promise(_) | ObjectKind::PromiseFunction(_)
-                    )
+                    if let ObjectKind::Function {
+                        program, function, ..
+                    } = kind
+                    {
+                        programs.valid_function(program, function)
+                    } else {
+                        matches!(
+                            kind,
+                            ObjectKind::Promise(_) | ObjectKind::PromiseFunction(_)
+                        )
+                    }
                 }
             ))
             .await?;
@@ -623,10 +629,20 @@ impl<H: Runtime> State<H> {
             }
             Value::BigInt(_) => false,
         };
-        let is_constructor = |id| {
-            heap.is_some_and(
-                |h| matches!(h.kind(id), Ok(ObjectKind::Builtin(b)) if b.is_constructor()),
-            )
+        let is_constructor = |id| match heap.and_then(|h| h.kind(id).ok()) {
+            Some(ObjectKind::Builtin(b)) => b.is_constructor(),
+            Some(ObjectKind::Function {
+                program, function, ..
+            }) => {
+                let Some(code) = programs.get(CodeId(program)) else {
+                    return false;
+                };
+                let Some(meta) = code.function(FunctionId(function)) else {
+                    return false;
+                };
+                matches!(meta.kind, FunctionKind::Normal | FunctionKind::Class)
+            }
+            _ => false,
         };
         self.environments = pin!(Environments::read_snapshot(
             host,
@@ -636,6 +652,18 @@ impl<H: Runtime> State<H> {
             is_constructor,
         ))
         .await?;
+        // Captures can refer forward to bindings decoded after the heap.
+        // Check scope IDs only after both tables exist, before publication.
+        if let Some(heap) = heap {
+            for index in 0..heap.slot_count()? {
+                input.work(1)?;
+                if let Some(ObjectKind::Function { environment, .. }) = heap.object_at(index)? {
+                    self.environments
+                        .environment(environment)
+                        .map_err(|_| SnapshotError::Invalid)?;
+                }
+            }
+        }
         for &resource in Resource::ALL {
             if self.budget.used(resource) != checkpoint.budget().used(resource) {
                 return Err(SnapshotError::Invalid);

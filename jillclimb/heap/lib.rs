@@ -1613,15 +1613,14 @@ impl<H: HeapHost> Heap<H> {
                 Segments::at_boundary(kind, self.string(text)?, index, || input.work(1))?
                     .ok_or(SnapshotError::Invalid)?;
             }
-            ObjectKind::Promise(_) | ObjectKind::PromiseFunction(_) => {
+            ObjectKind::Function { .. }
+            | ObjectKind::Promise(_)
+            | ObjectKind::PromiseFunction(_) => {
                 if !external(object.kind) {
                     return Err(SnapshotError::Invalid);
                 }
             }
-            ObjectKind::Function { .. }
-            | ObjectKind::BigInt(_)
-            | ObjectKind::Arguments { .. }
-            | ObjectKind::RegExp { .. } => {
+            ObjectKind::BigInt(_) | ObjectKind::Arguments { .. } | ObjectKind::RegExp { .. } => {
                 return Err(SnapshotError::Invalid);
             }
         }

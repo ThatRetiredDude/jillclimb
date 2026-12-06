@@ -105,6 +105,10 @@
   Meter logical snapshot field widths and validation work independently of
   the chosen format. Discard partial output from failed exports. Bump the
   snapshot schema version when changing field order or interpretation.
+  Reverify retained bytecode, resolve all cross-store references and
+  reconstruct job links before exposing a restored realm. Structural
+  verification does not prove a guest snapshot came from the recorded
+  program. Authenticate the whole payload when provenance matters.
 
 ## Testing
 
