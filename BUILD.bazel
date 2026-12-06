@@ -1,1 +1,5 @@
+load("//build:inventory.bzl", "crate_inventory_test")
+
+crate_inventory_test(name = "crate_inventory_test")
+
 exports_files(["rustfmt.toml"])

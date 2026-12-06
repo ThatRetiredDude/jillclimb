@@ -1,3 +1,4 @@
+load("//build:inventory.bzl", "rust_inventory")
 load(":check_sysroot.bzl", "check_sysroot")
 load(":coverage.bzl", "coverage_tools", "profiler_metadata")
 load(":toolchains.bzl", "toolchains")
@@ -28,3 +29,5 @@ coverage_tools(
     tags = ["manual"],
     visibility = ["//visibility:public"],
 )
+
+rust_inventory()

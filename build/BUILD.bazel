@@ -1,4 +1,4 @@
-load(":rust.bzl", "host_test")
+load(":rust.bzl", "host_test", "lint_flags")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -16,6 +16,10 @@ platform(
 )
 
 exports_files(["check_layout.sh"])
+
+lint_flags("global")
+
+lint_flags("interpreter")
 
 exports_files(glob([
     "*/clippy.args",

@@ -5,6 +5,7 @@ load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "rust_common", "rustfmt_aspect", "rustfmt_test")
+load("//build:inventory.bzl", "check_invocations", "rust_inventory")
 load("//build/toolchains:coverage.bzl", "coverage_flags")
 
 _Interpreter = provider(doc = "A library built by interpreter_library.")
@@ -25,6 +26,8 @@ _core_only = transition(
 
 def _boundary_impl(ctx):
     lib = ctx.attr.lib[0]
+    checked_sysroot = ctx.attr._verify[0][DefaultInfo].files
+    check_invocations(lib, core_root = checked_sysroot.to_list()[0].root.path)
     groups = lib[OutputGroupInfo]
     return [
         _Interpreter(),
@@ -35,7 +38,7 @@ def _boundary_impl(ctx):
         OutputGroupInfo(
             clippy_checks = groups.clippy_checks,
             rustfmt_checks = groups.rustfmt_checks,
-            _validation = depset(transitive = [groups.clippy_checks, groups.rustfmt_checks, ctx.attr._verify[0][DefaultInfo].files]),
+            _validation = depset(transitive = [groups.clippy_checks, groups.rustfmt_checks, checked_sysroot]),
         ),
     ]
 
@@ -49,8 +52,30 @@ _boundary = rule(
     },
 )
 
+def lint_flags(profile):
+    """A response file may contain lint levels, never overrides or further inputs."""
+    native.genrule(
+        name = profile + "_flags",
+        srcs = [profile + "/clippy.args"],
+        outs = [profile + "/checked.args"],
+        cmd = """
+LC_ALL=C awk '
+    !/^-[ADFW][a-z_][a-z_0-9:]*$$/ { print "invalid lint option at line " NR; exit 1 }
+    /^-Funsafe_code$$/ { safe = 1 }
+    END { if (!safe) { print "missing -Funsafe_code"; exit 1 } }
+' $< >&2 && cp $< $@
+""",
+        tags = ["manual"],
+    )
+
 def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
-    flags = "//build:" + profile + "/clippy.args"
+    tree = native.package_name().split("/")[0]
+    if tree not in ["jillclimb", "build", "tests"] or (tree == "jillclimb") != (profile == "interpreter"):
+        fail("put interpreter libraries under jillclimb and host crates under tests or build")
+    if "/" in src or not src.endswith(".rs"):
+        fail("crate root must be a local Rust source file")
+    rust_inventory()
+    flags = "//build:" + profile + "_flags"
     layout = name + "_layout"
 
     # Keep the response file beside generated outputs. rules_rust expands
@@ -128,6 +153,10 @@ def interpreter_library(name, src, deps = [], visibility = None, compile_data = 
     _boundary(name = name, lib = ":" + inner, deps = deps, visibility = visibility)
 
 def _host(rule_fn, name, src, **kwargs):
+    kwargs["target_compatible_with"] = kwargs.get("target_compatible_with", []) + select({
+        "//build:core_only": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    })
     _crate(rule_fn, name, src, "global", crate_name = _crate_name(name, rule_fn == rust_library), **kwargs)
     rust_clippy_test(name = name + "_clippy", targets = [":" + name], size = "small")
     rustfmt_test(name = name + "_fmt", targets = [":" + name], size = "small")
