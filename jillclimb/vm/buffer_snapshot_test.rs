@@ -74,3 +74,83 @@ fn captured_buffer_aliases() {
         }
     }
 }
+
+/// A queued reaction captures arbitrary-precision values and aliased
+/// signed, unsigned and byte views. Restore preserves their shared bytes
+/// without granting extra jobs or fuel.
+#[test]
+fn queued_integer_view_updates() {
+    use jillclimb::{Fault, Limit, SnapshotError};
+    let limits = Policy::default();
+    let compile_script =
+        |text: &str| run(compile(&Local, text, CompileOptions::default(), &limits)).unwrap();
+    let setup = compile_script(
+        "
+        const buffer = new ArrayBuffer(16);
+        const signed = new BigInt64Array(buffer), alias = signed;
+        const unsigned = new BigUint64Array(buffer), bytes = new DataView(buffer);
+        const wide = 0x1_8000_0000_0000_0001n;
+        signed[0] = -1n;
+        const before = signed[0];
+        Promise.resolve(wide).then(function (x) {
+            bytes.setBigUint64(0, x, true);
+            alias[1] = before;
+        });
+    ",
+    );
+    let check = compile_script(
+        "
+        alias === signed && signed[0] === -9223372036854775807n &&
+        unsigned[0] === 9223372036854775809n && before === -1n &&
+        unsigned.at(-1) === 18446744073709551615n &&
+        bytes.getBigInt64(8, true) === before &&
+        wide === 27670116110564327425n
+    ",
+    );
+    for limits in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let live = Realm::new(&Local, &limits);
+            run(live.execute(&setup)).unwrap();
+            let mut stream = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut stream).unwrap();
+            let restore = |policy: &Policy| {
+                run(Realm::restore(
+                    &Local,
+                    policy,
+                    &checkpoint,
+                    &mut stream.input(),
+                ))
+            };
+            let mut reduced = Policy::permissive();
+            reduced.set(Resource::Jobs, Limit::Finite(0));
+            assert!(matches!(
+                restore(&reduced),
+                Err(SnapshotError::Fault(Fault::Exhausted(Resource::Jobs)))
+            ));
+            let mut reduced = Policy::permissive();
+            reduced.set(
+                Resource::Fuel,
+                Limit::Finite(checkpoint.budget().used(Resource::Fuel)),
+            );
+            let stopped = restore(&reduced).unwrap();
+            assert!(matches!(
+                run(stopped.run_next_job()),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
+            let restored = restore(&limits).unwrap();
+            for realm in [&live, &restored] {
+                assert!(run(realm.run_next_job()).unwrap());
+                assert!(!run(realm.run_next_job()).unwrap());
+                assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+            }
+            let mut a = Output::new(encoding);
+            let mut b = Output::new(encoding);
+            let original = live.snapshot(&mut a).unwrap();
+            let resumed = restored.snapshot(&mut b).unwrap();
+            assert_eq!(a.bytes(), b.bytes());
+            for &r in Resource::ALL {
+                assert_eq!(original.budget().used(r), resumed.budget().used(r));
+            }
+        }
+    }
+}
