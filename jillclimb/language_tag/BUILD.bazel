@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "language_tag",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+)
+
+host_test(
+    name = "language_tag_test",
+    src = "language_tag_test.rs",
+    deps = [":language_tag"],
+)
