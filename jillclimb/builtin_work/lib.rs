@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use bigint_store::{BigIntHost, BigInts};
+use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
 use call::{Call, WorkStep};
 use heap::Heap;
@@ -12,22 +13,35 @@ use intrinsic::{ArrayMethod, Builtin, MathMethod, StringMethod};
 use policy::{Budget, Fault};
 use programs::{ProgramHost, Programs};
 use value::{ObjectId, Value};
+use view_access::Views;
 
 /// Borrow the running realm's stores for a single native step.
 /// Guest continuations retain only handles, never these references.
 pub struct Context<'a, H>
 where
-    H: BigIntHost + ProgramHost,
+    H: BigIntHost + BufferHost + ProgramHost,
 {
     pub host: &'a H,
-    pub integers: &'a BigInts<H>,
+    pub integers: &'a mut BigInts<H>,
+    pub buffers: &'a mut Buffers<H>,
     pub programs: &'a Programs<H>,
 }
 
-impl<H> Context<'_, H>
+impl<'a, H> Context<'a, H>
 where
-    H: BuiltinHost + BigIntHost + ProgramHost,
+    H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
 {
+    /// Borrow live backing blocks and exact integers until this native step returns.
+    pub const fn views(self, budget: &'a mut Budget, heap: &'a mut Heap<H>) -> Views<'a, H> {
+        Views {
+            host: self.host,
+            budget,
+            heap,
+            integers: self.integers,
+            buffers: self.buffers,
+        }
+    }
+
     pub fn is_constructor(
         &self,
         budget: &mut Budget,
@@ -94,7 +108,7 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: BuiltinHost + BigIntHost + ProgramHost,
+    H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
 {
     let host = context.host;
     Ok(match method {
@@ -129,7 +143,7 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: BuiltinHost + BigIntHost + ProgramHost,
+    H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
 {
     let host = context.host;
     Ok(match next {

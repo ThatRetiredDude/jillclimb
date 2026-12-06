@@ -927,6 +927,7 @@ where
             let context = builtin_work::Context {
                 host,
                 integers: self.integers,
+                buffers: self.buffers,
                 programs: self.programs,
             };
             let step = match work {

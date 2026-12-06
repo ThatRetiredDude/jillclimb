@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/array_from",
         "//jillclimb/array_sort",
         "//jillclimb/bigint_store",
+        "//jillclimb/buffers",
         "//jillclimb/builtin",
         "//jillclimb/call",
         "//jillclimb/heap",
@@ -18,6 +19,7 @@ interpreter_library(
         "//jillclimb/string_arguments",
         "//jillclimb/string_call",
         "//jillclimb/value",
+        "//jillclimb/view_access",
         "//jillclimb/vm_forward",
     ],
 )
