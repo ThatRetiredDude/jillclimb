@@ -5,7 +5,6 @@ host_binary(
     testonly = True,
     src = "main.rs",
     visibility = ["//conformance:__pkg__"],
-    deps = ["//jillclimb"],
 )
 
 host_test(
