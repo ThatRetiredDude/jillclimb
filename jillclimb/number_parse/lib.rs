@@ -5,6 +5,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use character::{is_line_terminator, is_white_space};
+
 // Every positive binary64 rounding boundary has the form m * 2^e with
 // m < 2^54 and e >= -1075. For negative e its terminating decimal has at
 // most 768 significant digits (2^54 * 5^1075 < 10^768). For nonnegative e
@@ -48,6 +50,19 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
         u8::try_from(self.current?).ok()
     }
 
+    fn trim(&mut self) -> Result<(), E> {
+        while let Some(unit) = self.current {
+            let Some(c) = char::from_u32(u32::from(unit)) else {
+                break;
+            };
+            if !is_white_space(c) && !is_line_terminator(c) {
+                break;
+            }
+            self.advance()?;
+        }
+        Ok(())
+    }
+
     fn negative(&mut self) -> Result<bool, E> {
         if let Some(sign @ (b'+' | b'-')) = self.byte() {
             self.advance()?;
@@ -56,9 +71,25 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
         Ok(false)
     }
 
-    fn decimal(&mut self) -> Result<Option<f64>, E> {
+    fn string_decimal(&mut self, mode: DecimalMode) -> Result<Option<f64>, E> {
+        let negative = self.negative()?;
+        let magnitude = if self.byte() == Some(b'I') {
+            for &expected in b"Infinity" {
+                if self.byte() != Some(expected) {
+                    return Ok(None);
+                }
+                self.advance()?;
+            }
+            Some(f64::INFINITY)
+        } else {
+            self.decimal(mode)?
+        };
+        Ok(magnitude.map(|value| if negative { -value } else { value }))
+    }
+
+    fn decimal(&mut self, mode: DecimalMode) -> Result<Option<f64>, E> {
         let mut digits = Decimal::new();
-        let mut any_digit = false;
+        let mut any_digit = matches!(mode, DecimalMode::AfterZero);
         let mut fraction = false;
         while let Some(byte) = self.byte() {
             if byte.is_ascii_digit() {
@@ -74,8 +105,11 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
         if !any_digit {
             return Ok(None);
         }
-        let Some(exponent) = self.exponent()? else {
-            return Ok(None);
+        let exponent = match self.exponent()? {
+            Some(exponent) => exponent,
+            // An incomplete exponent is outside parseFloat's longest prefix.
+            None if matches!(mode, DecimalMode::Prefix) => 0,
+            None => return Ok(None),
         };
         Ok(digits.finish(exponent))
     }
@@ -136,6 +170,13 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
             rounded(&words)
         }))
     }
+}
+
+#[derive(Clone, Copy)]
+enum DecimalMode {
+    Whole,
+    AfterZero,
+    Prefix,
 }
 
 struct Decimal {
@@ -208,7 +249,7 @@ where
 {
     let mut cursor = Cursor::new(input, false, charge)?;
     let negative = cursor.negative()?;
-    let magnitude = cursor.decimal()?;
+    let magnitude = cursor.decimal(DecimalMode::Whole)?;
     if cursor.current.is_some() {
         return Ok(None);
     }
@@ -228,7 +269,7 @@ where
 {
     let mut cursor = Cursor::new(input, true, charge)?;
     let value = match radix {
-        10 => cursor.decimal()?,
+        10 => cursor.decimal(DecimalMode::Whole)?,
         2 | 8 | 16 => cursor.integer(radix)?,
         _ => return Ok(None),
     };
@@ -236,6 +277,82 @@ where
         return Ok(None);
     }
     Ok(value)
+}
+
+/// ECMA-262 `StringToNumber`. Nondecimal prefixes are exclusively unsigned.
+pub fn string_to_number<E>(input: &[u16], charge: impl FnMut() -> Result<(), E>) -> Result<f64, E> {
+    let mut cursor = Cursor::new(input, false, charge)?;
+    cursor.trim()?;
+    if cursor.current.is_none() {
+        return Ok(0.0);
+    }
+    let value = if cursor.byte() == Some(b'0') {
+        cursor.advance()?;
+        let radix = match cursor.byte() {
+            Some(b'x' | b'X') => Some(16),
+            Some(b'o' | b'O') => Some(8),
+            Some(b'b' | b'B') => Some(2),
+            _ => None,
+        };
+        if let Some(radix) = radix {
+            cursor.advance()?;
+            cursor.integer(radix)?
+        } else {
+            cursor.decimal(DecimalMode::AfterZero)?
+        }
+    } else {
+        cursor.string_decimal(DecimalMode::Whole)?
+    };
+    if let Some(value) = value {
+        cursor.trim()?;
+        if cursor.current.is_none() {
+            return Ok(value);
+        }
+    }
+    Ok(f64::NAN)
+}
+
+/// ECMA-262 `parseFloat` after `ToString`. Accept the longest decimal prefix.
+pub fn parse_float<E>(input: &[u16], charge: impl FnMut() -> Result<(), E>) -> Result<f64, E> {
+    let mut cursor = Cursor::new(input, false, charge)?;
+    cursor.trim()?;
+    Ok(cursor
+        .string_decimal(DecimalMode::Prefix)?
+        .unwrap_or(f64::NAN))
+}
+
+/// ECMA-262 `parseInt` after `ToString` and `ToInt32`, in that order. All
+/// radices use the exact integer value before rounding to binary64.
+pub fn parse_int<E>(
+    input: &[u16],
+    radix: i32,
+    charge: impl FnMut() -> Result<(), E>,
+) -> Result<f64, E> {
+    let Ok(mut radix @ (0 | 2..=36)) = u8::try_from(radix) else {
+        return Ok(f64::NAN);
+    };
+    let mut cursor = Cursor::new(input, false, charge)?;
+    cursor.trim()?;
+    let negative = cursor.negative()?;
+    let mut leading_zero = false;
+    if matches!(radix, 0 | 16) && cursor.byte() == Some(b'0') {
+        cursor.advance()?;
+        if matches!(cursor.byte(), Some(b'x' | b'X')) {
+            radix = 16;
+            cursor.advance()?;
+        } else {
+            leading_zero = true;
+        }
+    }
+    if radix == 0 {
+        radix = 10;
+    }
+    let value = match cursor.integer(radix)? {
+        Some(value) => value,
+        None if leading_zero => 0.0,
+        None => return Ok(f64::NAN),
+    };
+    Ok(if negative { -value } else { value })
 }
 
 /// Round a 1024-bit integer once, preserving the low bits for halfway cases.

@@ -2,7 +2,7 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use number_parse::{decimal, literal};
+use number_parse::{decimal, literal, parse_float, parse_int, string_to_number};
 
 const FREE: fn() -> Result<(), ()> = || Ok(());
 
@@ -104,6 +104,104 @@ fn cancellation() {
             assert_eq!(result, Ok(Some(100_050.0)));
         } else {
             assert_eq!(result, Err(limit));
+        }
+    }
+}
+
+/// Number accepts a complete string while `parseFloat` accepts a decimal
+/// prefix. Neither treats Unicode digits or unpaired surrogates as ASCII.
+#[test]
+fn numeric_strings() {
+    let nan = f64::NAN;
+    let inf = f64::INFINITY;
+    for (text, number, prefix) in [
+        ("", 0.0, nan),
+        ("\u{feff}\u{a0}\u{b}\u{2029}", 0.0, nan),
+        ("\u{85}3", nan, nan),
+        ("１２", nan, nan),
+        (" \r.125e1\t", 1.25, 1.25),
+        ("-0.", -0.0, -0.0),
+        ("0e+1", 0.0, 0.0),
+        ("00089", 89.0, 89.0),
+        ("0xFF", 255.0, 0.0),
+        ("0o20", 16.0, 0.0),
+        (" 0B101\u{2028}", 5.0, 0.0),
+        ("+0x10", nan, 0.0),
+        ("-0x10", nan, -0.0),
+        ("0o8", nan, 0.0),
+        ("0x", nan, 0.0),
+        ("0+1", nan, 0.0),
+        ("+Infinity", inf, inf),
+        ("-Infinityx", nan, -inf),
+        ("infinity", nan, nan),
+        ("2_3", nan, 2.0),
+        ("1e+2e-3", nan, 100.0),
+        ("-.1e+", nan, -0.1),
+        ("1n", nan, 1.0),
+        ("1 2", nan, 1.0),
+        ("--1", nan, nan),
+    ] {
+        let input: Vec<_> = text.encode_utf16().collect();
+        assert_eq!(
+            string_to_number(&input, FREE).unwrap().to_bits(),
+            number.to_bits(),
+            "{text}"
+        );
+        assert_eq!(
+            parse_float(&input, FREE).unwrap().to_bits(),
+            prefix.to_bits(),
+            "{text}"
+        );
+    }
+    let input = [0x0032, 0xd830];
+    assert!(string_to_number(&input, FREE).unwrap().is_nan());
+    assert_eq!(parse_float(&input, FREE), Ok(2.0));
+}
+
+/// `parseInt` strips an optional hexadecimal prefix only for radix 0 or
+/// 16. The first nondigit ends the input, without erasing a negative zero.
+#[test]
+fn integer_strings() {
+    for (text, radix, expected) in [
+        (" \u{feff}-0X80", 0, -128.0),
+        ("+0xAaE!", 16, 2734.0),
+        ("-0xf", 10, -0.0),
+        ("-0b1", 0, -0.0),
+        ("0b1", 16, 177.0),
+        ("0x", 36, 33.0),
+        ("0x", 0, f64::NAN),
+        ("0", 0, 0.0),
+        ("a", 10, f64::NAN),
+        ("0", 37, f64::NAN),
+        ("9", 1, f64::NAN),
+        ("9", -1, f64::NAN),
+        ("1e02", 10, 1.0),
+        ("102.", 3, 11.0),
+        ("ZZ", 36, 1295.0),
+    ] {
+        let input: Vec<_> = text.encode_utf16().collect();
+        assert_eq!(
+            parse_int(&input, radix, FREE).unwrap().to_bits(),
+            expected.to_bits(),
+            "{text}"
+        );
+    }
+}
+
+/// Whitespace, prefixes and incomplete exponents consume budget even
+/// when an uncharged suffix would yield an ordinary value or NaN.
+#[test]
+fn string_metering() {
+    for text in [" \t0xff ", "-Infinity", " .7e+"] {
+        let input: Vec<_> = text.encode_utf16().collect();
+        for limit in 0..input.len() {
+            let mut count = 0;
+            let result = string_to_number(&input, || {
+                count += 1;
+                if count > limit { Err(limit) } else { Ok(()) }
+            });
+            assert_eq!(result, Err(limit), "{text}");
+            assert_eq!(count, limit + 1);
         }
     }
 }
