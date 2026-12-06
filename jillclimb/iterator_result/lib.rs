@@ -5,16 +5,84 @@
 
 use core::pin::pin;
 
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, IteratorField};
 use policy::{Budget, Fault};
 use property::Descriptor;
-use value::{ObjectId, PropertyKey, StringId, Value};
+use value::{ObjectId, PropertyKey, RealmId, StringId, Value};
 
 /// Upper bound including the object, both properties and both names.
 pub const SLOTS: usize = 5;
 /// Upper bound for the UTF-16 spellings of "value" and "done".
 pub const UNITS: usize = 9;
+
+/// Realms of a built-in generator and its current `next` or `return` method.
+/// Validation and an initial return run in the method. Actual resumptions
+/// enter the generator body, including its protocol reads and errors.
+#[derive(Clone, Copy, Debug)]
+pub struct Resumption {
+    method: RealmId,
+    active: RealmId,
+}
+
+impl Resumption {
+    pub const fn new(method: RealmId) -> Self {
+        Self {
+            method,
+            active: method,
+        }
+    }
+
+    pub fn enter<H>(
+        &mut self,
+        heap: &mut Heap<H>,
+        iterator: ObjectId,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let active = heap.realm_of(iterator)?;
+        heap.enter_realm(active)?;
+        self.active = active;
+        Ok(())
+    }
+
+    /// Returning from a guest callback reactivates the native method.
+    /// Select the interrupted body before processing that callback's result.
+    pub fn activate<H>(self, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.enter_realm(self.active)
+    }
+
+    /// A yield constructs the result before returning to the method.
+    /// Completion constructs it after returning. Restore the method
+    /// before committing the result and the iterator state.
+    pub fn create<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        batch: &mut Batch<'_, H>,
+        value: Value,
+        done: bool,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if batch.realm() != self.active {
+            return Err(Fault::InvalidState);
+        }
+        if done {
+            batch.enter_realm(self.method)?;
+            create(host, budget, batch, value, true)
+        } else {
+            let result = create(host, budget, batch, value, false)?;
+            batch.enter_realm(self.method)?;
+            Ok(result)
+        }
+    }
+}
 
 struct Names {
     value: Option<StringId>,
@@ -115,17 +183,14 @@ where
     H: HeapHost,
 {
     let mut batch = heap.batch();
-    let result = if let Some(item) = item {
-        let caller = batch.realm();
-        let captured = batch.realm_of(iterator)?;
-        batch.enter_realm(captured)?;
-        let value = payload(host, budget, &mut batch, item)?;
-        let result = create(host, budget, &mut batch, value, false)?;
-        batch.enter_realm(caller)?;
-        result
+    let mut context = Resumption::new(batch.realm());
+    let (value, done) = if let Some(item) = item {
+        context.enter(&mut batch, iterator)?;
+        (payload(host, budget, &mut batch, item)?, false)
     } else {
-        create(host, budget, &mut batch, Value::Undefined, true)?
+        (Value::Undefined, true)
     };
+    let result = context.create(host, budget, &mut batch, value, done)?;
     batch.commit_kind(host, budget, iterator, state)?;
     Ok(result)
 }

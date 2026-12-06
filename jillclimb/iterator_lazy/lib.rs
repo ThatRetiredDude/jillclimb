@@ -9,6 +9,7 @@ use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, IteratorMethod};
 use iterator_record::{Progress, Protocol, Record};
+use iterator_result::Resumption;
 use iterator_state::{Cursor, Operation, State};
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -20,7 +21,10 @@ const UNDEFINED: BuiltinStep = BuiltinStep::Return(Value::Undefined);
 type Step = CallStep<Resume>;
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Next);
+pub struct Resume {
+    next: Next,
+    realms: Resumption,
+}
 
 impl Resume {
     pub async fn resume<H>(
@@ -34,8 +38,14 @@ impl Resume {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
-        let mut cx = Context { host, budget, heap };
-        let work = match self.0 {
+        self.realms.activate(heap)?;
+        let mut cx = Context {
+            host,
+            budget,
+            heap,
+            realms: self.realms,
+        };
+        let work = match self.next {
             Next::Limit(iterator, operation, next) => {
                 let step = pin!(primitive::resume(host, cx.budget, cx.heap, next, result)).await?;
                 cx.limit(iterator, operation, step)
@@ -102,7 +112,7 @@ impl Close {
 }
 
 enum Work {
-    Step(Step),
+    Step(CallStep<Next>),
     Create(Cursor),
     Yield(Visit, Value),
     Done(ObjectId),
@@ -115,6 +125,7 @@ where
     host: &'a H,
     budget: &'a mut Budget,
     heap: &'a mut Heap<H>,
+    realms: Resumption,
 }
 
 impl<H> Context<'_, H>
@@ -132,7 +143,7 @@ where
             CallStep::Complete(error) => return self.invalid(iterator, error),
             CallStep::Call { .. } | CallStep::Forward { .. } => {
                 return Ok(Work::Step(
-                    step.map_resume(|r| Resume(Next::Limit(iterator, op, r))),
+                    step.map_resume(|r| Next::Limit(iterator, op, r)),
                 ));
             }
         };
@@ -183,11 +194,11 @@ where
 
     fn helper(&mut self, helper: ObjectId, returning: bool) -> Result<Work, Fault<H::Error>> {
         let ObjectKind::IteratorHelper(state) = self.heap.kind(helper)? else {
-            return Ok(Work::Step(Step::Complete(TYPE_ERROR)));
+            return Ok(Work::Step(CallStep::Complete(TYPE_ERROR)));
         };
         let cursor = match state {
             State::Completed => return Ok(Work::Done(helper)),
-            State::Executing => return Ok(Work::Step(Step::Complete(TYPE_ERROR))),
+            State::Executing => return Ok(Work::Step(CallStep::Complete(TYPE_ERROR))),
             // Buffered helpers use metered frame registers while collecting a row.
             State::Buffered(_) => return Err(Fault::InvalidState),
             State::Suspended(cursor) => cursor,
@@ -198,6 +209,7 @@ where
         if returning && !cursor.yielded {
             self.set(helper, State::Completed)?;
         } else {
+            self.realms.enter(self.heap, helper)?;
             self.set(helper, State::Executing)?;
         }
         if returning {
@@ -243,11 +255,9 @@ where
                 return self.close(visit.outer(), error);
             }
             self.set(visit.helper, State::Completed)?;
-            return Ok(Work::Step(Step::Complete(error)));
+            return Ok(Work::Step(CallStep::Complete(error)));
         }
-        Ok(Work::Step(
-            step.map_resume(|r| Resume(Next::Read(visit, r))),
-        ))
+        Ok(Work::Step(step.map_resume(|r| Next::Read(visit, r))))
     }
 
     fn item(&mut self, mut visit: Visit, item: Progress) -> Result<Work, Fault<H::Error>> {
@@ -271,11 +281,11 @@ where
             Operation::Take => visit.cursor.count -= 1.0,
             Operation::Drop | Operation::Inner { .. } => (),
             Operation::Map(callee) | Operation::Filter(callee) | Operation::FlatMap(callee) => {
-                return Ok(Work::Step(Step::Call {
+                return Ok(Work::Step(CallStep::Call {
                     callee,
                     receiver: Value::Undefined,
                     args: Arguments::Two([value, Value::Number(visit.cursor.count)]),
-                    resume: Resume(Next::Callback(visit, value)),
+                    resume: Next::Callback(visit, value),
                 }));
             }
         }
@@ -330,9 +340,7 @@ where
                 self.read(visit)
             }
             Progress::Step(CallStep::Complete(error)) => self.close(visit.outer(), error),
-            Progress::Step(step) => Ok(Work::Step(
-                step.map_resume(|r| Resume(Next::Inner(visit, r))),
-            )),
+            Progress::Step(step) => Ok(Work::Step(step.map_resume(|r| Next::Inner(visit, r)))),
             Progress::Value(_) | Progress::Done => Err(Fault::InvalidState),
         }
     }
@@ -358,14 +366,17 @@ where
             }
             self.set(helper, State::Completed)?;
         }
-        Ok(Work::Step(
-            step.map_resume(|r| Resume(Next::Close(close, r))),
-        ))
+        Ok(Work::Step(step.map_resume(|r| Next::Close(close, r))))
     }
 
     async fn finish(&mut self, work: Work) -> Result<Step, Fault<H::Error>> {
         let (helper, state, value, done) = match work {
-            Work::Step(step) => return Ok(step),
+            Work::Step(step) => {
+                return Ok(step.map_resume(|next| Resume {
+                    next,
+                    realms: self.realms,
+                }));
+            }
             Work::Create(cursor) => {
                 let prototype = self.heap.intrinsic(Intrinsic::IteratorHelperPrototype)?;
                 pin!(self.heap.reserve(self.host, self.budget, 1, 0)).await?;
@@ -389,7 +400,9 @@ where
         ))
         .await?;
         let mut batch = self.heap.batch();
-        let result = iterator_result::create(self.host, self.budget, &mut batch, value, done)?;
+        let result = self
+            .realms
+            .create(self.host, self.budget, &mut batch, value, done)?;
         batch.commit_kind(
             self.host,
             self.budget,
@@ -416,7 +429,13 @@ where
     let Value::Object(iterator) = call.receiver else {
         return Ok(Step::Complete(TYPE_ERROR));
     };
-    let mut cx = Context { host, budget, heap };
+    let realms = Resumption::new(heap.realm());
+    let mut cx = Context {
+        host,
+        budget,
+        heap,
+        realms,
+    };
     let work = if matches!(
         method,
         IteratorMethod::HelperNext | IteratorMethod::HelperReturn
@@ -466,7 +485,7 @@ fn opened<E>(operation: Operation, count: f64, item: Progress) -> Result<Work, F
             yielded: false,
         })),
         Progress::Step(step) => Ok(Work::Step(
-            step.map_resume(|r| Resume(Next::Open(operation, count, r))),
+            step.map_resume(|r| Next::Open(operation, count, r)),
         )),
         Progress::Value(_) | Progress::Done => Err(Fault::InvalidState),
     }

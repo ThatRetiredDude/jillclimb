@@ -11,6 +11,7 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, IteratorMethod};
 use iterator_record::{Progress, Record};
+use iterator_result::Resumption;
 use iterator_state::{BufferKind, Buffered, State};
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, Value};
@@ -19,7 +20,10 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const DONE: BuiltinStep = BuiltinStep::Return(Value::Undefined);
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(Pending);
+pub struct Resume {
+    pending: Pending,
+    realms: Resumption,
+}
 
 impl Resume {
     pub async fn resume<H>(
@@ -35,9 +39,17 @@ impl Resume {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
-        let work = Context { host, budget, heap }.advance(self.0, call, registers, result)?;
+        self.realms.activate(heap)?;
+        let mut cx = Context {
+            host,
+            budget,
+            heap,
+            realms: self.realms,
+        };
+        let work = cx.advance(self.pending, call, registers, result)?;
+        let realms = cx.realms;
         let (helper, output) = match work {
-            Work::Step(step) => return Ok(step),
+            Work::Step(step) => return Ok(step.map_resume(|pending| Self { pending, realms })),
             Work::Create(buffer) => {
                 let prototype = heap.intrinsic(Intrinsic::IteratorHelperPrototype)?;
                 pin!(heap.reserve(host, budget, 1, 0)).await?;
@@ -56,7 +68,7 @@ impl Resume {
         } else {
             Value::Object(array_from_list(host, budget, &mut batch, registers)?)
         };
-        let result = iterator_result::create(host, budget, &mut batch, value, done)?;
+        let result = realms.create(host, budget, &mut batch, value, done)?;
         // A final partial row exhausts its source. Neither next nor
         // return may step or close that source again.
         let state = if let Output::Full(mut buffer) = output {
@@ -110,7 +122,7 @@ impl Visit {
         };
         Ok(Work::Step(WorkStep::Prepare {
             slots,
-            resume: Resume(Pending::Store(self, slots, value)),
+            resume: Pending::Store(self, slots, value),
         }))
     }
 
@@ -129,7 +141,7 @@ impl Visit {
 }
 
 enum Work {
-    Step(WorkStep<Resume>),
+    Step(WorkStep<Pending>),
     Create(Buffered),
     Report(ObjectId, Output),
 }
@@ -171,6 +183,7 @@ struct Context<'a, H: HeapHost> {
     host: &'a H,
     budget: &'a mut Budget,
     heap: &'a mut Heap<H>,
+    realms: Resumption,
 }
 
 impl<H: HeapHost> Context<'_, H> {
@@ -262,6 +275,7 @@ impl<H: HeapHost> Context<'_, H> {
         let state = if returning && !buffer.yielded() {
             State::Completed
         } else {
+            self.realms.enter(self.heap, helper)?;
             State::Executing
         };
         self.set(helper, state)?;
@@ -313,9 +327,9 @@ impl<H: HeapHost> Context<'_, H> {
                         Phase::Close(None) | Phase::Open(_) => (),
                     }
                 }
-                Ok(Work::Step(WorkStep::Run(step.map_resume(|pending| {
-                    Resume(Pending::Record(phase, pending))
-                }))))
+                Ok(Work::Step(WorkStep::Run(
+                    step.map_resume(|pending| Pending::Record(phase, pending)),
+                )))
             }
             (Phase::Open(mut buffer), Progress::Opened(record)) => {
                 buffer.next = record.next_method();
@@ -372,7 +386,11 @@ pub fn begin<H>(
 where
     H: HeapHost,
 {
-    Resume(Pending::Begin(method)).resume(host, budget, heap, call, &mut [], Ok(Value::Undefined))
+    Resume {
+        pending: Pending::Begin(method),
+        realms: Resumption::new(heap.realm()),
+    }
+    .resume(host, budget, heap, call, &mut [], Ok(Value::Undefined))
 }
 
 fn width(value: Value) -> Result<NonZeroU32, ErrorKind> {
