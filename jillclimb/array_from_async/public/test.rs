@@ -263,3 +263,61 @@ fn destination_errors() {
          !ok",
     );
 }
+
+/// Await uses intrinsic promises even when a guest replaces Promise.resolve.
+/// Thenables produced by the source, mapper and custom result resolve in order.
+#[test]
+fn intrinsic_thenables() {
+    check(
+        "var ok=false, trace=0, context={};
+         function mark(n){trace=trace*10+n}
+         Promise.resolve=function(){throw 9};
+         var items={length:1,0:{then(r){mark(2);r(4)}}};
+         function C(n){if(n===1)mark(1);return {then(r){
+             if(this.length===1&&this[0]===11)mark(5);r(9)
+         }}}
+         function map(v,k){if(this===context&&v===4&&k===0)mark(3);
+             return {then(r){mark(4);r(11)}}
+         }
+         var p=Array.fromAsync.call(C,items,map,context);
+         p.then(v=>{ok=v===9&&trace===12345});
+         trace===1",
+    );
+}
+
+/// Acquiring a non-callable next method still precedes construction.
+/// Failure occurs on the first call without closing the iterator.
+#[test]
+fn noncallable_next() {
+    for protocol in ["asyncIterator", "iterator"] {
+        check(&format!(
+            "var ok=false, trace=0, items={{}};
+             items[Symbol.{protocol}]=function(){{return {{
+               get next(){{trace=1;return null}},
+               get return(){{trace=7;throw 7}}
+             }}}};
+             function C(){{trace=trace*10+2}}
+             Array.fromAsync.call(C,items).then(undefined,e=>{{
+                 ok=e instanceof TypeError && trace===12
+             }});
+             trace===12",
+        ));
+    }
+}
+
+/// A nested factory returns a promise to its parent mapper. Each
+/// continuation retains the source, destination and original argument.
+#[test]
+fn nested_mapper() {
+    check(
+        "var ok=false, trace=0;
+         var nested=function(n,i) {
+             trace=trace*10+n;
+             return Array.fromAsync({0:n,length:1},v=>v+i)
+         };
+         Array.fromAsync({0:2,1:3,length:2},nested).then(a=>{
+             ok=a.length===2&&a[0][0]===2&&a[1][0]===4&&trace===23
+         });
+         trace===0",
+    );
+}
