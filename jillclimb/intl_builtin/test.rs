@@ -409,18 +409,11 @@ fn limited_result() {
 #[test]
 fn sparse_locales() {
     let mut js = Fixture::new(&Policy::default());
-    let en = js.text("en");
-    let list = js.object(&[("length", Value::Number(4096.0)), ("4000", en)]);
-    let first = ready(locale_list::first(
-        &js.host,
-        &mut js.budget,
-        &mut js.heap,
-        list,
-    ))
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    assert_eq!(Value::String(first), en);
+    let ja = js.text("ja");
+    let list = js.object(&[("length", Value::Number(4096.0)), ("4000", ja)]);
+    let segmenter = result(js.construct(&[list]));
+    let resolved = js.invoke(IntlMethod::ResolvedOptions, segmenter, &[]);
+    assert_eq!(js.get(resolved, "locale"), ja);
     assert!(
         js.heap
             .find(&js.host, &mut js.budget, &b"3999".map(u16::from))
@@ -570,26 +563,11 @@ fn locale_lists() {
         assert_eq!(js.get(supported, "0"), first);
         assert_eq!(js.get(supported, "1"), en);
     }
-    let original = ready(locale_list::first(
-        &js.host,
-        &mut js.budget,
-        &mut js.heap,
-        list,
-    ))
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    let matched = ready(locale_list::first_english(
-        &js.host,
-        &mut js.budget,
-        &mut js.heap,
-        list,
-    ))
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    assert_eq!(Value::String(original), hebrew);
-    assert_eq!(Value::String(matched), first);
+    let segmenter = result(js.construct(&[list]));
+    let resolved = js.invoke(IntlMethod::ResolvedOptions, segmenter, &[]);
+    assert_eq!(js.get(resolved, "locale"), en);
+    assert_eq!(js.get(list, "1"), old);
+    assert_eq!(js.get(list, "3"), legacy);
 }
 
 /// Locale errors win over invalid matcher options. An absent request
@@ -606,16 +584,7 @@ fn locale_filter_order() {
             .unwrap(),
         RANGE_ERROR
     );
-    assert_eq!(
-        ready(locale_list::first_english(
-            &js.host,
-            &mut js.budget,
-            &mut js.heap,
-            invalid
-        ))
-        .unwrap(),
-        Err(ErrorKind::Range)
-    );
+    assert_eq!(js.construct(&[invalid]), RANGE_ERROR);
     assert_eq!(
         js.method(method, Value::Null, &[Value::Undefined, Value::Null])
             .unwrap(),

@@ -22,7 +22,6 @@ const RANGE: ListStep = ListStep::Invoke(CallStep::Complete(BuiltinStep::Error(E
 pub enum Goal {
     Validate,
     First,
-    English,
     Available(locale_list::Available),
 }
 
@@ -70,7 +69,6 @@ impl Selection {
                     let matched = match self.goal {
                         Goal::Validate => false,
                         Goal::First => true,
-                        Goal::English => locale_list::Available::English.supports(language),
                         Goal::Available(service) => service.supports(language),
                     };
                     if matched && self.selected.is_none() {
