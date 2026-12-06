@@ -223,7 +223,7 @@ impl<H: EnvironmentHost> Environments<H> {
         while let Some(index) = next {
             work()?;
             let binding = self.binding(index)?;
-            if binding.name == name {
+            if binding.name == name && !binding.deleted() {
                 return Ok(Some(index));
             }
             next = binding.previous;
@@ -270,13 +270,70 @@ impl<H: EnvironmentHost> Environments<H> {
         &mut self,
         id: EnvironmentId,
     ) -> Result<Declarations<'_, H>, Fault<H::Error>> {
-        let head = self.scope(id)?.head;
         Ok(Declarations {
-            scope: id,
+            lexical: Chain {
+                scope: id,
+                head: self.scope(id)?.head,
+            },
+            variables: None,
             saved: self.len,
-            head,
             env: self,
         })
+    }
+
+    /// Eval always has a fresh lexical scope. Its variables can also
+    /// target an enclosing scope in the current activation.
+    pub fn eval_declarations(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        lexical: EnvironmentId,
+        variable: EnvironmentId,
+    ) -> Result<Declarations<'_, H>, Fault<H::Error>> {
+        let scope = self.scope(lexical)?;
+        if lexical == EnvironmentId::GLOBAL || scope.this.is_some() || scope.head.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        let mut id = lexical;
+        while id != variable {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let current = self.scope(id)?;
+            if current.this.is_some() {
+                return Err(Fault::InvalidState);
+            }
+            id = current.outer.ok_or(Fault::InvalidState)?;
+        }
+        let mut batch = self.declarations(lexical)?;
+        if variable != lexical {
+            batch.variables = Some(Chain {
+                scope: variable,
+                head: batch.env.scope(variable)?.head,
+            });
+        }
+        Ok(batch)
+    }
+
+    /// The declarative part of a global destination is lexical. A local
+    /// destination contains variables and is excluded from this search.
+    pub fn eval_conflict(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        mut from: EnvironmentId,
+        variable: EnvironmentId,
+        name: StringId,
+    ) -> Result<bool, Fault<H::Error>> {
+        while from != variable {
+            let current = self.scope(from)?;
+            if current.this.is_some() {
+                return Err(Fault::InvalidState);
+            }
+            if self.own(host, budget, from, name)?.is_some() {
+                return Ok(true);
+            }
+            from = current.outer.ok_or(Fault::InvalidState)?;
+        }
+        Ok(variable == EnvironmentId::GLOBAL && self.own(host, budget, variable, name)?.is_some())
     }
 
     /// Link the initialized parameters of a sloppy function to freshly
@@ -363,7 +420,7 @@ impl<H: EnvironmentHost> Environments<H> {
         budget.check(host)?;
         if binding.value.is_some()
             || binding.parameter.is_some()
-            || matches!(binding.kind, BindingKind::Import(_))
+            || matches!(binding.kind, BindingKind::Import(_) | BindingKind::EvalVar)
         {
             return Err(Fault::InvalidState);
         }
@@ -378,7 +435,7 @@ impl<H: EnvironmentHost> Environments<H> {
         if let BindingKind::Import(target) = binding.kind {
             binding = self.binding(target)?;
         }
-        if binding.parameter.is_some() {
+        if binding.parameter.is_some() || binding.deleted() {
             return Err(Fault::InvalidState);
         }
         Ok(binding.value)
@@ -394,7 +451,7 @@ impl<H: EnvironmentHost> Environments<H> {
     ) -> Result<Assignment, Fault<H::Error>> {
         let binding = self.binding_mut(id)?;
         budget.check(host)?;
-        if binding.parameter.is_some() {
+        if binding.parameter.is_some() || binding.deleted() {
             return Err(Fault::InvalidState);
         }
         // The indirect binding itself is initialized even when its target
@@ -403,7 +460,7 @@ impl<H: EnvironmentHost> Environments<H> {
             return Ok(Assignment::Uninitialized);
         }
         Ok(match binding.kind {
-            BindingKind::Mutable => {
+            BindingKind::Mutable | BindingKind::EvalVar => {
                 binding.value = Some(value);
                 Assignment::Done
             }
@@ -412,6 +469,23 @@ impl<H: EnvironmentHost> Environments<H> {
                 Assignment::Immutable
             }
         })
+    }
+
+    /// Only variables created by eval can be deleted. Retain their slot
+    /// for stable indices, releasing the value and hiding the old name.
+    pub fn delete(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: BindingId,
+    ) -> Result<bool, Fault<H::Error>> {
+        let binding = self.binding_mut(id)?;
+        budget.check(host)?;
+        if binding.kind != BindingKind::EvalVar {
+            return Ok(false);
+        }
+        binding.value = None;
+        Ok(true)
     }
 
     fn stage(&mut self, record: Record) -> Result<(NonZeroU32, usize), Fault<H::Error>> {
@@ -510,6 +584,7 @@ impl<H: EnvironmentHost> Environments<H> {
                         BindingKind::Immutable => 2,
                         BindingKind::FunctionName => 3,
                         BindingKind::Import(_) => 4,
+                        BindingKind::EvalVar => 5,
                     })?;
                     out.u32(binding.owner.index())?;
                     out.u32(binding.name.index())?;
@@ -595,6 +670,7 @@ impl<H: EnvironmentHost> Environments<H> {
                 4 => BindingKind::Import(BindingId(
                     NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
                 )),
+                5 => BindingKind::EvalVar,
                 _ => return Err(SnapshotError::Invalid),
             };
             let value = if input.flag()? {
@@ -627,12 +703,12 @@ impl<H: EnvironmentHost> Default for Environments<H> {
     }
 }
 
-/// Stage a scope's declarations before making any of them visible.
+/// Stage one prologue's declarations before making any of them visible.
 #[must_use]
 pub struct Declarations<'a, H: EnvironmentHost> {
-    scope: EnvironmentId,
+    lexical: Chain,
+    variables: Option<Chain>,
     saved: usize,
-    head: Option<BindingId>,
     env: &'a mut Environments<H>,
 }
 
@@ -645,8 +721,32 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
     ) -> Result<bool, Fault<H::Error>> {
         Ok(self
             .env
-            .find(self.head, name, || budget.charge(host, Resource::Fuel, 1))?
+            .find(self.lexical.head, name, || {
+                budget.charge(host, Resource::Fuel, 1)
+            })?
             .is_some())
+    }
+
+    /// A sloppy eval variable cannot pass a same-named lexical binding.
+    /// For a global destination its declarative part is also lexical.
+    pub fn variable_conflict(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        name: StringId,
+    ) -> Result<bool, Fault<H::Error>> {
+        if self.contains(host, budget, name)? {
+            return Ok(true);
+        }
+        let Some(vars) = self.variables else {
+            return Ok(false);
+        };
+        let outer = self
+            .env
+            .outer(self.lexical.scope)?
+            .ok_or(Fault::InvalidState)?;
+        self.env
+            .eval_conflict(host, budget, outer, vars.scope, name)
     }
 
     /// Return None on a duplicate. A staged ID may only be retained once
@@ -659,6 +759,9 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         kind: BindingKind,
         value: Option<Value>,
     ) -> Result<Option<BindingId>, Fault<H::Error>> {
+        if kind == BindingKind::EvalVar && value.is_none() {
+            return Err(Fault::InvalidState);
+        }
         self.create_with(name, kind, value, || budget.charge(host, Resource::Fuel, 1))
     }
 
@@ -672,17 +775,34 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
     where
         E: From<Fault<H::Error>>,
     {
-        if self.env.find(self.head, name, work)?.is_some() {
+        let chain = self.chain(kind);
+        if kind == BindingKind::EvalVar && chain.scope == EnvironmentId::GLOBAL {
+            return Err(Fault::InvalidState.into());
+        }
+        if self.env.find(chain.head, name, work)?.is_some() {
             return Ok(None);
         }
         if let BindingKind::Import(target) = kind
             && (value.is_some()
                 || self.env.parameter(target)?.is_some()
-                || matches!(self.env.binding(target)?.kind, BindingKind::Import(_)))
+                || matches!(
+                    self.env.binding(target)?.kind,
+                    BindingKind::Import(_) | BindingKind::EvalVar
+                ))
         {
             return Err(Fault::InvalidState.into());
         }
         Ok(Some(self.append(name, kind, value)?))
+    }
+
+    fn chain(&self, kind: BindingKind) -> Chain {
+        if kind == BindingKind::EvalVar
+            && let Some(vars) = self.variables
+        {
+            vars
+        } else {
+            self.lexical
+        }
     }
 
     fn append(
@@ -691,17 +811,23 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         kind: BindingKind,
         value: Option<Value>,
     ) -> Result<BindingId, Fault<H::Error>> {
+        let mut chain = self.chain(kind);
         let (index, len) = self.env.stage(Record::Binding(Binding {
-            owner: self.scope,
+            owner: chain.scope,
             parameter: None,
-            previous: self.head,
+            previous: chain.head,
             name,
             kind,
             value,
         }))?;
         self.env.len = len;
         let id = BindingId(index);
-        self.head = Some(id);
+        chain.head = Some(id);
+        if chain.scope == self.lexical.scope {
+            self.lexical = chain;
+        } else {
+            self.variables = Some(chain);
+        }
         Ok(id)
     }
 
@@ -717,7 +843,7 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
     ) -> Result<(), Fault<H::Error>> {
         let parent = self
             .env
-            .outer(self.scope)?
+            .outer(self.lexical.scope)?
             .filter(|id| *id != EnvironmentId::GLOBAL)
             .ok_or(Fault::InvalidState)?;
         let value = if let Some(id) = self.env.own(host, budget, parent, name)? {
@@ -743,16 +869,35 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         mut self,
         publish: impl FnOnce() -> Result<(), Fault<H::Error>>,
     ) -> Result<(), Fault<H::Error>> {
-        let scope = if self.scope == EnvironmentId::GLOBAL {
+        let scope = if self.lexical.scope == EnvironmentId::GLOBAL {
             &mut self.env.global
+        } else if let Some(vars) = self.variables
+            && vars.scope != EnvironmentId::GLOBAL
+        {
+            let a = self.env.position(self.lexical.scope.index())?;
+            let b = self.env.position(vars.scope.index())?;
+            let slots = self.env.slots.as_mut().ok_or(Fault::InvalidState)?;
+            let [left, right] = slots
+                .as_mut()
+                .get_disjoint_mut([a, b])
+                .map_err(|_| Fault::Capacity)?;
+            let (Record::Scope(lexical), Record::Scope(variable)) = (&mut left.0, &mut right.0)
+            else {
+                return Err(Fault::InvalidState);
+            };
+            publish()?;
+            lexical.head = self.lexical.head;
+            variable.head = vars.head;
+            self.saved = self.env.len;
+            return Ok(());
         } else {
-            let Record::Scope(scope) = self.env.record_mut(self.scope.index())? else {
+            let Record::Scope(scope) = self.env.record_mut(self.lexical.scope.index())? else {
                 return Err(Fault::InvalidState);
             };
             scope
         };
         publish()?;
-        scope.head = self.head;
+        scope.head = self.lexical.head;
         self.saved = self.env.len;
         Ok(())
     }
@@ -797,6 +942,8 @@ pub enum BindingKind {
     /// The inner name of a named function expression ignores sloppy writes.
     FunctionName,
     Import(BindingId),
+    /// Eval creates a deletable, immediately initialized variable.
+    EvalVar,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -833,4 +980,16 @@ struct Binding {
     name: StringId,
     kind: BindingKind,
     value: Option<Value>,
+}
+
+impl Binding {
+    fn deleted(&self) -> bool {
+        self.kind == BindingKind::EvalVar && self.value.is_none()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Chain {
+    scope: EnvironmentId,
+    head: Option<BindingId>,
 }

@@ -834,3 +834,121 @@ fn cancellation_at_publication() {
         }
     }
 }
+
+/// Eval can target an enclosing variable scope, but can't cross a
+/// function boundary. Cancellation publishes neither scope.
+#[test]
+fn grouped_eval_scopes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for cancel in [true, false] {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut budget, 6)).unwrap();
+            let caller = env.nest_function(GLOBAL, Value::Null, None).unwrap();
+            let block = env.nest(caller).unwrap();
+            let nested = env.nest(block).unwrap();
+            assert!(matches!(
+                env.eval_declarations(&host, &mut budget, nested, GLOBAL),
+                Err(Fault::InvalidState)
+            ));
+            env.create(&host, &mut budget, block, X, BindingKind::Immutable)
+                .unwrap();
+            let mut group = env
+                .eval_declarations(&host, &mut budget, nested, caller)
+                .unwrap();
+            assert!(group.variable_conflict(&host, &mut budget, X).unwrap());
+            assert!(!group.variable_conflict(&host, &mut budget, Y).unwrap());
+            group
+                .create(&host, &mut budget, X, BindingKind::Mutable, None)
+                .unwrap()
+                .unwrap();
+            group
+                .create(
+                    &host,
+                    &mut budget,
+                    Y,
+                    BindingKind::EvalVar,
+                    Some(Value::Undefined),
+                )
+                .unwrap()
+                .unwrap();
+            if cancel {
+                host.views.set(Some(1));
+                assert_eq!(group.commit(&host, &mut budget), Err(Fault::Cancelled));
+                host.views.set(None);
+            } else {
+                group.commit(&host, &mut budget).unwrap();
+            }
+            let mut probe = Budget::new(&policy);
+            assert_eq!(
+                env.own(&host, &mut probe, caller, Y).unwrap().is_none(),
+                cancel
+            );
+            assert_eq!(
+                env.own(&host, &mut probe, nested, X).unwrap().is_none(),
+                cancel
+            );
+            assert!(env.own(&host, &mut probe, nested, Y).unwrap().is_none());
+        }
+    }
+}
+
+/// Deleting and recreating a captured eval variable preserves all later
+/// IDs in a snapshot. Deleted cells cannot be aliased or revived.
+#[test]
+fn snapshot_of_deleted_eval_bindings() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 6)).unwrap();
+    let outer = env.nest_function(GLOBAL, Value::Null, None).unwrap();
+    let child = env.nest(outer).unwrap();
+    let create = |env: &mut Environments<TestHost>, meter: &mut Budget| {
+        let mut group = env.eval_declarations(&host, meter, child, outer).unwrap();
+        let id = group
+            .create(&host, meter, X, BindingKind::EvalVar, Some(Value::Null))
+            .unwrap()
+            .unwrap();
+        group.commit(&host, meter).unwrap();
+        id
+    };
+    let deleted = create(&mut env, &mut budget);
+    assert_eq!(
+        env.create(&host, &mut budget, child, Y, BindingKind::Import(deleted)),
+        Err(Fault::InvalidState)
+    );
+    assert!(env.delete(&host, &mut budget, deleted).unwrap());
+    assert_eq!(env.own(&host, &mut budget, outer, X), Ok(None));
+    let active = create(&mut env, &mut budget);
+    assert_ne!(active, deleted);
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    env.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (mut input, mut restored) =
+        Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+    let mut copy = done(Environments::read_snapshot(
+        &host,
+        &mut restored,
+        &mut input,
+        |_| true,
+        |_| false,
+    ))
+    .unwrap();
+    input.finish().unwrap();
+    assert_eq!(
+        copy.resolve(&host, &mut restored, child, X),
+        Ok(Some(active))
+    );
+    assert_eq!(copy.get(active), Ok(Some(Value::Null)));
+    assert!(copy.delete(&host, &mut restored, active).unwrap());
+    assert_eq!(copy.resolve(&host, &mut restored, child, X), Ok(None));
+    assert_eq!(
+        copy.initialize(&host, &mut restored, deleted, Value::Null),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(copy.get(deleted), Err(Fault::InvalidState));
+    assert_eq!(env.resolve(&host, &mut budget, child, X), Ok(Some(active)));
+}
