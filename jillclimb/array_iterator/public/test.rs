@@ -75,3 +75,44 @@ fn keys_ignore_values() {
          first===0 && it.next().value===1 && it.next().done",
     );
 }
+
+/// Proxy traps observe an unadvanced cursor on length failure and an
+/// advanced cursor on indexed access. Iteration never tests presence.
+#[test]
+fn intercepted_reads() {
+    check(
+        "var first=true, token={}, caught=0, second, it;
+         var src=new Proxy({}, {
+            has(){throw 7},
+            get(t,k,r){
+               if(r!==src)throw 6;
+               if(k==='length'){
+                   if(first){first=false;throw token}
+                   return 2
+               }
+               if(k==='0'){second=it.next().value;throw src}
+               if(k==='1')return 42;
+               throw 5
+            }
+         });
+         Reflect.get=function(){throw 4};
+         it=Array.prototype.entries.call(src);
+         try{it.next()}catch(e){if(e===token)caught++}
+         try{it.next()}catch(e){if(e===src)caught++}
+         caught===2 && second[0]===1 && second[1]===42 && it.next().done",
+    );
+}
+
+/// A plain receiver may inherit integer-indexed elements. Its own
+/// length is live and a missing inherited index yields undefined.
+#[test]
+fn inherited_typed_elements() {
+    check(
+        "var t=new Uint8Array(1);
+         var src={ length: 2 }; Object.setPrototypeOf(src,t);
+         var it=Array.prototype.values.call(src);
+         t[0]=42;
+         var a=it.next(),b=it.next();
+         !a.done && a.value===42 && !b.done && b.value===undefined && it.next().done",
+    );
+}

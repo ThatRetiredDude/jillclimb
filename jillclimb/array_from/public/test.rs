@@ -198,3 +198,68 @@ fn observable_box() {
             && first[1]===7 && second[1]===7",
     );
 }
+
+/// The original Get, `DefineProperty` and Set operations preserve guest
+/// order and receiver identity after public Reflect methods are replaced.
+#[test]
+fn proxy_factory() {
+    check(
+        "var log='', raw={}, src=new Proxy({}, {
+           has(){throw 1},
+           get(t,k,r){
+             if(r!==src)throw 2;
+             if(k===Symbol.iterator){log+='I';return null}
+             if(k==='length'){log+='L';return 1}
+             if(k==='0'){log+='G';return 42}
+             throw 3
+           }
+         });
+         var dest=new Proxy(raw,{
+           defineProperty(t,k,d){
+             if(k!=='0'||!d.writable||!d.configurable||!d.enumerable)throw 4;
+             log+='D';t[k]=d.value;return true
+           },
+           set(t,k,v,r){if(k!=='length'||r!==dest)throw 5;
+             log+='S';t[k]=v;return true}
+         });
+         function C(n){if(n!==1)throw 6;log+='C';return dest}
+         function fail(){throw 7}
+         Reflect.get=fail;Reflect.defineProperty=fail;Reflect.set=fail;
+         var a=Array.from.call(C,src); var from=raw[0];
+         var b=Array.of.call(C,20);
+         a===dest && b===dest && from===42 && raw[0]===20
+           && raw.length===1 && log==='ILCGDSCDS'",
+    );
+}
+
+/// A strict definition failure closes an active iterator. The close
+/// cannot replace either a thrown value or a rejected write error.
+#[test]
+fn proxy_definition_closes() {
+    check(
+        "var token={}, closed=0, s={
+           next(){return {value:1}},return(){closed++;throw 9}
+         }, bad=false;
+         s[Symbol.iterator]=function(){return this};
+         function C(){return new Proxy({},{
+           defineProperty(){if(bad)throw token;return false}
+         })}
+         var seen=0;
+         try{Array.from.call(C,s)}catch(e){if(e instanceof TypeError)seen++}
+         bad=true;
+         try{Array.from.call(C,s)}catch(e){if(e===token)seen++}
+         seen===2 && closed===2",
+    );
+}
+
+/// Typed destination elements perform numeric conversion before the
+/// final strict length write. Its rejection leaves earlier writes visible.
+#[test]
+fn typed_destination() {
+    check(
+        "var target=new Uint8Array(1), err=false;
+         function C(){return target}
+         try{Array.of.call(C,298)}catch(e){err=e instanceof TypeError}
+         err && target[0]===42",
+    );
+}
