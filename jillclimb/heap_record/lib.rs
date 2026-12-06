@@ -676,13 +676,17 @@ where
             out.u8(37)?;
             cursor.write_snapshot(out)
         }
+        ObjectKind::Generator(state) => {
+            let tag = generator_tag(state).ok_or(Fault::InvalidState)?;
+            out.u8(40)?;
+            out.u8(tag)
+        }
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
         ObjectKind::ModuleNamespace { .. }
         | ObjectKind::Arguments { .. }
         | ObjectKind::AsyncGenerator(_)
-        | ObjectKind::Await { .. }
-        | ObjectKind::Generator(_) => Err(Fault::Unsupported.into()),
+        | ObjectKind::Await { .. } => Err(Fault::Unsupported.into()),
     }
 }
 
@@ -869,6 +873,7 @@ where
         },
         36 => ObjectKind::Collection(CollectionId::read_snapshot(input)?),
         37 => ObjectKind::CollectionIterator(CollectionIterator::read_snapshot(input)?),
+        40 => ObjectKind::Generator(generator_state(input.u8()?).ok_or(SnapshotError::Invalid)?),
         _ => return Err(SnapshotError::Invalid),
     };
     Ok(kind)
@@ -893,6 +898,25 @@ where
     Ok(fields)
 }
 
+// Generators and joint iterators may be saved only at rest.
+const fn generator_tag(state: GeneratorState) -> Option<u8> {
+    match state {
+        GeneratorState::SuspendedStart => Some(0),
+        GeneratorState::SuspendedYield => Some(1),
+        GeneratorState::Completed => Some(2),
+        GeneratorState::Executing => None,
+    }
+}
+
+const fn generator_state(tag: u8) -> Option<GeneratorState> {
+    match tag {
+        0 => Some(GeneratorState::SuspendedStart),
+        1 => Some(GeneratorState::SuspendedYield),
+        2 => Some(GeneratorState::Completed),
+        _ => None,
+    }
+}
+
 fn write_joint<H, W>(
     out: &mut Encoder<'_, H, W>,
     joint: JointIterator,
@@ -901,12 +925,7 @@ where
     H: Host,
     W: Writer,
 {
-    out.u8(match joint.state {
-        GeneratorState::SuspendedStart => 0,
-        GeneratorState::SuspendedYield => 1,
-        GeneratorState::Completed => 2,
-        GeneratorState::Executing => return Err(Fault::InvalidState.into()),
-    })?;
+    out.u8(generator_tag(joint.state).ok_or(Fault::InvalidState)?)?;
     out.u32(joint.count)?;
     match joint.kind {
         JointKind::Concat(active) => {
@@ -940,12 +959,7 @@ where
     H: Host,
     R: Reader,
 {
-    let state = match input.u8()? {
-        0 => GeneratorState::SuspendedStart,
-        1 => GeneratorState::SuspendedYield,
-        2 => GeneratorState::Completed,
-        _ => return Err(SnapshotError::Invalid),
-    };
+    let state = generator_state(input.u8()?).ok_or(SnapshotError::Invalid)?;
     let count = input.u32()?;
     let kind = match input.u8()? {
         0 => {

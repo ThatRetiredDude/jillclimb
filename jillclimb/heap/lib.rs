@@ -3649,6 +3649,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Promise(_)
             | ObjectKind::Collection(_)
             | ObjectKind::CollectionIterator(_)
+            | ObjectKind::Generator(_)
             | ObjectKind::PromiseFunction(_)
             | ObjectKind::ArrayBuffer(_)
             | ObjectKind::TypedArray { .. }
@@ -3686,7 +3687,6 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::ModuleNamespace { .. }
             | ObjectKind::AsyncGenerator(_)
             | ObjectKind::Await { .. }
-            | ObjectKind::Generator(_)
             | ObjectKind::Arguments { .. } => {
                 return Err(SnapshotError::Invalid);
             }

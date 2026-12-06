@@ -1,0 +1,416 @@
+//! Resume suspended generators through both public snapshot encodings.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::convert::Infallible;
+
+use host::{Local, run};
+use jillclimb::{
+    Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
+    SnapshotReader, SnapshotWriter, Value, compile,
+};
+use snapshot_examples::{Encoding, Output};
+
+#[derive(Clone, Default)]
+struct Stream {
+    atoms: Vec<Atom>,
+    cursor: usize,
+}
+
+impl Stream {
+    fn frame(&self, value: Value) -> usize {
+        let Value::Object(owner) = value else {
+            panic!("expected a generator")
+        };
+        self.atoms.windows(4).rposition(|window| {
+            matches!(window, [Atom::U32(id),Atom::U64(_),Atom::U64(_),Atom::U8(0)] if *id==owner.index())
+        }).unwrap()
+    }
+    fn slots(&self, at: usize) -> Vec<usize> {
+        let (Atom::U64(args), Atom::U64(regs)) = (self.atoms[at + 1], self.atoms[at + 2]) else {
+            panic!("expected a parked window")
+        };
+        let mut slots = Vec::new();
+        let mut next = at + 10;
+        for _ in 0..args + regs {
+            slots.push(next);
+            let Atom::U8(tag) = self.atoms[next] else {
+                panic!("expected a value tag")
+            };
+            next += if tag < 4 { 1 } else { 2 };
+        }
+        slots
+    }
+}
+
+impl SnapshotWriter for Stream {
+    type Error = Infallible;
+    fn write(&mut self, atom: Atom) -> Result<(), Self::Error> {
+        self.atoms.push(atom);
+        Ok(())
+    }
+}
+
+impl SnapshotReader for Stream {
+    type Error = Infallible;
+    fn read(&mut self) -> Result<Option<Atom>, Self::Error> {
+        let value = self.atoms.get(self.cursor).copied();
+        self.cursor += 1;
+        Ok(value)
+    }
+}
+
+fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap_or_else(|error| panic!("compile {source} failed with {error}"));
+    run(realm.execute(&program))
+        .unwrap_or_else(|error| panic!("execute {source} failed with {error}"))
+}
+
+fn replay(init: &str, checks: &[&str]) {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let live = Realm::new(&Local, &policy);
+            assert_eq!(execute(&live, init), Value::Boolean(true));
+            for &source in checks {
+                let mut out = Output::new(encoding);
+                let checkpoint = live.snapshot(&mut out).unwrap();
+                let restored = run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &checkpoint,
+                    &mut out.input(),
+                ))
+                .unwrap();
+                let mut copy = Output::new(encoding);
+                let again = restored.snapshot(&mut copy).unwrap();
+                assert_eq!(out.bytes(), copy.bytes());
+                for &resource in Resource::ALL {
+                    assert_eq!(
+                        checkpoint.budget().used(resource),
+                        again.budget().used(resource)
+                    );
+                }
+                for realm in [&live, &restored] {
+                    assert_eq!(execute(realm, source), Value::Boolean(true), "{source}");
+                }
+                let mut original = Output::new(encoding);
+                let mut actual = Output::new(encoding);
+                let first = live.snapshot(&mut original).unwrap();
+                let second = restored.snapshot(&mut actual).unwrap();
+                assert_eq!(original.bytes(), actual.bytes());
+                for &resource in Resource::ALL {
+                    assert_eq!(
+                        first.budget().used(resource),
+                        second.budget().used(resource)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A yielded closure and all aliases share the same body bindings. Injected
+/// throws and returns find their original handlers, including a parked finally.
+#[test]
+fn start_yield_and_completion() {
+    replay(
+        "
+        let log='';
+        function* g(n=2) {
+            try { n += yield () => n; return n; }
+            catch(e) { log+=e; }
+            finally { yield n; log+='f'; }
+        }
+        let a=g(), b=g(7), alias=b, c=g();
+        let read=b.next().value;
+        c.return(0).done && read()===7",
+        &[
+            "a.next().value()===2 && b===alias && alias.next(5).value===12 && read()===12",
+            "b.next().value===12 && b.next().done && c.next().done && log==='f'",
+            "a.throw('t').value===2 && log==='ft'",
+            "a.next().done && log==='ftf'",
+            "a.return(3).value===3 && read()===12",
+        ],
+    );
+}
+
+/// Delegation and a spread list keep their private continuations while an
+/// enclosing enumeration holds an independent cursor across a yield.
+#[test]
+fn delegation_and_private_cursors() {
+    replay(
+        "
+        function* g(obj) {
+            for(let p in obj) {
+                let n=Math.max(...[3,5], yield p);
+                yield* [n, 42n];
+            }
+        }
+        let source={a:1,b:2}, a=g(source);
+        a.next().value==='a'",
+        &[
+            "a.next(9).value===9",
+            "a.next().value===42n",
+            "a.next().value==='b'",
+            "a.return(2).value===2 && a.next().done",
+        ],
+    );
+}
+
+/// An imported suspended frame retains its live charge and original fuel.
+#[test]
+fn stricter_limits() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        execute(&realm, "function* g(){yield 42} let a=g(), b=g(); b.next()");
+        let mut out = Output::new(Encoding::Fixed);
+        let checkpoint = realm.snapshot(&mut out).unwrap();
+        assert_eq!(checkpoint.budget().used(Resource::Frames), 2);
+        for limit in 0..=2 {
+            let mut ceiling = policy.clone();
+            ceiling.set(Resource::Frames, Limit::Finite(limit));
+            let result = run(Realm::restore(
+                &Local,
+                &ceiling,
+                &checkpoint,
+                &mut out.input(),
+            ));
+            if limit < 2 {
+                assert!(matches!(
+                    result,
+                    Err(SnapshotError::Fault(Fault::Exhausted(Resource::Frames)))
+                ));
+            } else {
+                let restored = result.unwrap();
+                let program = run(compile(
+                    &Local,
+                    "try {a.next()} catch(e) {}",
+                    CompileOptions::default(),
+                    &policy,
+                ))
+                .unwrap();
+                assert!(matches!(
+                    run(restored.execute(&program)),
+                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+                ));
+            }
+        }
+        let mut ceiling = policy.clone();
+        ceiling.set(
+            Resource::Fuel,
+            Limit::Finite(checkpoint.budget().used(Resource::Fuel)),
+        );
+        let restored = run(Realm::restore(
+            &Local,
+            &ceiling,
+            &checkpoint,
+            &mut out.input(),
+        ))
+        .unwrap();
+        let program = run(compile(
+            &Local,
+            "b.next()",
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        assert!(matches!(
+            run(restored.execute(&program)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+        ));
+    }
+}
+
+/// A callable, site, window, depth and owner form one activation. A valid
+/// individual index cannot substitute for the missing cross-store relation.
+#[test]
+fn malformed_frames() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let av = execute(
+            &realm,
+            "function* g(x){ { let y=x; yield y } } let a=g(1n), b=g(7n); a.next(); a",
+        );
+        let bv = execute(&realm, "b");
+        let mut stream = Stream::default();
+        let checkpoint = realm.snapshot(&mut stream).unwrap();
+        let a = stream.frame(av);
+        let b = stream.frame(bv);
+        let brand = stream
+            .atoms
+            .windows(2)
+            .rposition(|w| w == [Atom::U8(40), Atom::U8(1)])
+            .unwrap();
+        for (at, value) in [
+            (brand + 1, Atom::U8(2)),
+            (brand + 1, Atom::U8(3)),
+            (a, stream.atoms[b]),
+            (a, Atom::U32(u32::MAX)),
+            (a + 2, Atom::U64(u64::MAX)),
+            (a + 3, Atom::U8(255)),
+            (a + 4, stream.atoms[b + 4]),
+            (a + 4, Atom::U32(u32::MAX)),
+            (a + 5, stream.atoms[b]),
+            (a + 6, Atom::U32(0)),
+            (a + 7, stream.atoms[b + 7]),
+            (a + 8, stream.atoms[b + 8]),
+            (a + 9, Atom::U32(u32::MAX)),
+            (a + 11, Atom::U32(u32::MAX)),
+        ] {
+            let mut bad = stream.clone();
+            bad.atoms[at] = value;
+            assert!(
+                matches!(
+                    run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+                    Err(SnapshotError::Invalid)
+                ),
+                "index {at}"
+            );
+        }
+        // Both changes pass a length-only parent-chain check. The verified
+        // instruction must independently require the saved lexical depth.
+        assert_ne!(stream.atoms[a + 9], Atom::U32(0));
+        let mut bad = stream.clone();
+        bad.atoms[a + 7] = bad.atoms[a + 6];
+        bad.atoms[a + 9] = Atom::U32(0);
+        assert!(matches!(
+            run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+            Err(SnapshotError::Invalid)
+        ));
+        let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+        assert_eq!(
+            execute(&restored, "a.next().done && b.next().value===7n"),
+            Value::Boolean(true)
+        );
+    }
+}
+
+/// Private enumeration tokens cannot appear as arguments or public
+/// registers, be replaced by ordinary objects, or be shared by frames.
+#[test]
+fn private_owner_and_slots() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let av = execute(
+            &realm,
+            "
+            let obj={x:1,y:2};
+            function* g(v) { for(let k in v) yield v; }
+            let a=g(obj), b=g(obj); a.next(); b.next(); a
+        ",
+        );
+        let bv = execute(&realm, "b");
+        let mut stream = Stream::default();
+        let checkpoint = realm.snapshot(&mut stream).unwrap();
+        let a = stream.frame(av);
+        let b = stream.frame(bv);
+        let objects = |at| {
+            stream
+                .slots(at)
+                .into_iter()
+                .filter(|&i| stream.atoms[i] == Atom::U8(6))
+                .map(|i| i + 1)
+                .collect::<Vec<_>>()
+        };
+        let left = objects(a);
+        let right = objects(b);
+        let token = *left.last().unwrap();
+        assert_ne!(stream.atoms[token], stream.atoms[left[0]]);
+        for (dest, src) in [
+            (left[0], token),
+            (left[1], token),
+            (token, left[0]),
+            (token, *right.last().unwrap()),
+        ] {
+            let mut bad = stream.clone();
+            bad.atoms[dest] = stream.atoms[src];
+            assert!(matches!(
+                run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+                Err(SnapshotError::Invalid)
+            ));
+        }
+        // Both bases are valid calls of the same function, but the
+        // captured locals of two activations must remain distinct.
+        let mut bad = stream.clone();
+        bad.atoms[a + 6..a + 10].copy_from_slice(&stream.atoms[b + 6..b + 10]);
+        assert!(matches!(
+            run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+            Err(SnapshotError::Invalid)
+        ));
+        let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+        assert_eq!(
+            execute(
+                &restored,
+                "a.next().value===b.next().value && a.next().done && b.next().done"
+            ),
+            Value::Boolean(true)
+        );
+    }
+}
+
+/// Private saved references must use the name and a canonical scope
+/// index. They cannot redirect a resumed assignment to a different name.
+#[test]
+fn saved_name_reference() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let owner = execute(
+            &realm,
+            "let x=1,y=7;function* g(){ x=yield y; } let a=g();a.next();a",
+        );
+        let Value::String(y) = execute(&realm, "'y'") else {
+            panic!("expected name")
+        };
+        let mut stream = Stream::default();
+        let checkpoint = realm.snapshot(&mut stream).unwrap();
+        let slots = stream.slots(stream.frame(owner));
+        let name = *slots.last().unwrap();
+        let base = slots[slots.len() - 2];
+        assert_eq!(stream.atoms[name], Atom::U8(5));
+        assert_eq!(stream.atoms[base], Atom::U8(4));
+        for (at, word) in [
+            (name + 1, Atom::U32(y.index())),
+            (base + 1, Atom::U64((-0.0_f64).to_bits())),
+            (base + 1, Atom::U64(f64::from(u32::MAX).to_bits())),
+        ] {
+            let mut bad = stream.clone();
+            bad.atoms[at] = word;
+            assert!(matches!(
+                run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+                Err(SnapshotError::Invalid)
+            ));
+        }
+        let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+        assert_eq!(
+            execute(&restored, "a.next(9).done && x===9 && y===7"),
+            Value::Boolean(true)
+        );
+    }
+}
+
+/// Import must reject a parked brand with no saved table, even at zero frames.
+#[test]
+fn missing_frame_at_zero_usage() {
+    let policy = Policy::permissive();
+    let realm = Realm::new(&Local, &policy);
+    execute(&realm, "function* g(){} let a=g();a.next()");
+    let mut stream = Stream::default();
+    let checkpoint = realm.snapshot(&mut stream).unwrap();
+    assert_eq!(checkpoint.budget().used(Resource::Frames), 0);
+    let brand = stream
+        .atoms
+        .windows(2)
+        .rposition(|w| w == [Atom::U8(40), Atom::U8(2)])
+        .unwrap();
+    stream.atoms[brand + 1] = Atom::U8(0);
+    assert!(matches!(
+        run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)),
+        Err(SnapshotError::Invalid)
+    ));
+}

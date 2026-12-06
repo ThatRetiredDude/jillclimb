@@ -224,6 +224,12 @@ impl<H: EnvironmentHost> Environments<H> {
         Ok(id)
     }
 
+    /// Inspect only this scope when linking a saved activation. Following
+    /// parents here would accept a nested block as a function's base.
+    pub fn kind(&self, id: EnvironmentId) -> Result<ScopeKind, Fault<H::Error>> {
+        Ok(self.scope(id)?.kind)
+    }
+
     /// Arrows and blocks inherit both values. The global this is supplied
     /// by the realm when the entire chain is lexical.
     pub fn this(
@@ -1500,7 +1506,7 @@ impl Scope {
 }
 
 #[derive(Clone, Copy)]
-enum ScopeKind {
+pub enum ScopeKind {
     Lexical,
     Class(PrivateId),
     Function(FunctionBinding),

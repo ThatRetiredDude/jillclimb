@@ -37,7 +37,7 @@ use vm_dynamic::DynamicHost;
 use vm_flow::{Step, write};
 use vm_step::Action;
 
-const SNAPSHOT_VERSION: u32 = 8;
+const SNAPSHOT_VERSION: u32 = 9;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
@@ -129,11 +129,13 @@ impl<'h, H: Runtime> Realm<'h, H> {
             suspensions,
             collections,
         } = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
-        // TODO(anp) Verify parked generator sites and ownership during restore.
-        if suspensions.capacity() != 0 {
-            return Err(Fault::Unsupported.into());
-        }
-        let mut out = Encoder::new(self.host, writer, budget, SNAPSHOT_VERSION)?;
+        let mut out = Encoder::with_suspensions(
+            self.host,
+            writer,
+            budget,
+            SNAPSHOT_VERSION,
+            suspensions.len(),
+        )?;
         programs.write_snapshot(&mut out)?;
         integers.write_snapshot(&mut out)?;
         buffers.write_snapshot(&mut out)?;
@@ -146,6 +148,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
             return Err(Fault::InvalidState.into());
         }
         environments.write_snapshot(&mut out)?;
+        if !suspensions.is_empty() {
+            activation_snapshot::Links {
+                heap: heap.as_ref().ok_or(Fault::InvalidState)?,
+                programs,
+                environments,
+                integers,
+            }
+            .write(&mut out, suspensions)?;
+        }
         out.finish()
     }
 
@@ -877,6 +888,7 @@ impl<H: Runtime> State<H> {
                         matches!(
                             kind,
                             ObjectKind::Proxy { .. }
+                                | ObjectKind::Generator(_)
                                 | ObjectKind::Promise(_)
                                 | ObjectKind::PromiseFunction(_)
                                 | ObjectKind::RegExp { .. }
@@ -970,6 +982,7 @@ impl<H: Runtime> State<H> {
                 |id| matches!(heap.symbol_key(id), Ok(None)),
             )?;
             template::check_snapshot(input, heap, programs)?;
+            let mut unclaimed = input.expected(Resource::Frames);
             for index in 0..heap.slot_count()? {
                 input.work(1)?;
                 if let Some((name, element)) = heap.private_at(index)? {
@@ -983,6 +996,9 @@ impl<H: Runtime> State<H> {
                         .map_err(|_| SnapshotError::Invalid)?;
                 }
                 let kind = heap.object_at(index)?;
+                if kind.is_some_and(activation_snapshot::parked) {
+                    unclaimed = unclaimed.checked_sub(1).ok_or(SnapshotError::Invalid)?;
+                }
                 if let Some(ObjectKind::RegExp { source, flags }) = kind {
                     pin!(regexp_snapshot::check(
                         host,
@@ -1045,6 +1061,9 @@ impl<H: Runtime> State<H> {
                         .map_err(|_| SnapshotError::Invalid)?;
                 }
             }
+            if unclaimed != 0 {
+                return Err(SnapshotError::Invalid);
+            }
             heap.check_fields(input, |field, ordinal| {
                 let Some(code) = programs.get(CodeId(field.program)) else {
                     return false;
@@ -1056,6 +1075,15 @@ impl<H: Runtime> State<H> {
                     ordinal,
                 )
             })?;
+        }
+        if input.expected(Resource::Frames) != 0 {
+            let links = activation_snapshot::Links {
+                heap: heap.ok_or(SnapshotError::Invalid)?,
+                programs,
+                environments: &self.environments,
+                integers: &self.integers,
+            };
+            self.suspensions = pin!(links.read(host, &mut self.budget, input)).await?;
         }
         Ok(())
     }

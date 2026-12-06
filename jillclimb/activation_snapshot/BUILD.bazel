@@ -1,0 +1,33 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "activation_snapshot",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/activation_site",
+        "//jillclimb/bigint_store",
+        "//jillclimb/bytecode",
+        "//jillclimb/cursor",
+        "//jillclimb/environment",
+        "//jillclimb/heap",
+        "//jillclimb/parked_registers",
+        "//jillclimb/policy",
+        "//jillclimb/programs",
+        "//jillclimb/snapshot",
+        "//jillclimb/string_unit",
+        "//jillclimb/suspension",
+        "//jillclimb/value",
+        "//jillclimb/vm_call",
+    ],
+)
+
+host_test(
+    name = "snapshot_test",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
+        "//jillclimb",
+    ],
+)
