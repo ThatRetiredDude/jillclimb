@@ -1225,8 +1225,9 @@ fn validate_segment_iterator() {
         prototype: None,
         extensible: true,
     };
-    let units: Vec<_> = "graphemeena\u{301}x".encode_utf16().collect();
-    let image = |locale, granularity, segmenter, index, valid| {
+    let grapheme = "graphemeena\u{301}x";
+    let image = |text: &str, locale, granularity, segmenter, index, valid| {
+        let units: Vec<_> = text.encode_utf16().collect();
         let records = [
             Record::String { end: 8 },
             Record::String { end: 10 },
@@ -1247,12 +1248,19 @@ fn validate_segment_iterator() {
         check_image(&records, &units, valid);
     };
     for i in 0..=4 {
-        image(1, 0, 3, i, matches!(i, 0 | 2 | 3));
+        image(grapheme, 1, 0, 3, i, matches!(i, 0 | 2 | 3));
     }
-    image(1, 0, 3, usize::MAX, false);
-    image(1, 0, 4, 0, false);
-    image(0, 0, 3, 0, false);
-    image(1, 1, 3, 0, false);
+    image(grapheme, 1, 0, 3, usize::MAX, false);
+    image(grapheme, 1, 0, 4, 0, false);
+    image(grapheme, 0, 0, 3, 0, false);
+    image(grapheme, 1, 1, 3, 0, false);
+
+    // The same index belongs to the Greek profile only. A snapshot
+    // cannot request a language alias or an unsupported profile.
+    image("sentenceelΑ;α", 1, 0, 3, 2, true);
+    image("sentenceenΑ;α", 1, 0, 3, 2, false);
+    image("sentenceELΑ;α", 1, 0, 3, 0, false);
+    image("sentencezzΑ;α", 1, 0, 3, 0, false);
 }
 
 /// Nested bindings preserve object aliases, the exact receiver and private
