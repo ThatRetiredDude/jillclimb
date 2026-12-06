@@ -73,7 +73,12 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                 else {
                     return Err(Fault::InvalidState);
                 };
-                if vars != (kind == Declaration::Var) {
+                if vars
+                    != matches!(
+                        kind,
+                        Declaration::Var | Declaration::BodyVarCopy | Declaration::BodyVarShared
+                    )
+                {
                     continue;
                 }
                 let Some(Constant::String(text)) = program.constant(name) else {
@@ -83,6 +88,9 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                 let name = intern(self.host, self.budget, &mut properties, units)?;
                 if global {
                     if vars {
+                        if kind != Declaration::Var {
+                            return Err(Fault::InvalidState);
+                        }
                         if declarations.contains(self.host, self.budget, name)? {
                             return Ok(Err(ErrorKind::Syntax));
                         }
@@ -102,6 +110,15 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                 let mode = match kind {
                     Declaration::Var | Declaration::Let => BindingKind::Mutable,
                     Declaration::Const => BindingKind::Immutable,
+                    Declaration::BodyVarCopy | Declaration::BodyVarShared => {
+                        declarations.body_var(
+                            self.host,
+                            self.budget,
+                            name,
+                            kind == Declaration::BodyVarCopy,
+                        )?;
+                        continue;
+                    }
                     Declaration::FunctionName if !global => BindingKind::FunctionName,
                     Declaration::FunctionName => return Err(Fault::InvalidState),
                     _ => return Err(Fault::Unsupported),

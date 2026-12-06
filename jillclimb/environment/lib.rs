@@ -604,6 +604,33 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         Ok(id)
     }
 
+    /// ECMA-262 §10.2.11. When parameter expressions are present, a
+    /// new body variable starts with the overlapping parameter's value.
+    /// Otherwise it refers to the very same cell, including mapped arguments.
+    pub fn body_var(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        name: StringId,
+        copy: bool,
+    ) -> Result<(), Fault<H::Error>> {
+        let parent = self
+            .env
+            .outer(self.scope)?
+            .filter(|id| *id != EnvironmentId::GLOBAL)
+            .ok_or(Fault::InvalidState)?;
+        let value = if let Some(id) = self.env.own(host, budget, parent, name)? {
+            if !copy {
+                return Ok(());
+            }
+            self.env.get(id)?.ok_or(Fault::InvalidState)?
+        } else {
+            Value::Undefined
+        };
+        self.create(host, budget, name, BindingKind::Mutable, Some(value))?;
+        Ok(())
+    }
+
     /// Publishing the global head cannot fail, so the VM can publish its
     /// global object properties immediately before these lexical bindings.
     pub fn commit(mut self) -> Result<(), Fault<H::Error>> {

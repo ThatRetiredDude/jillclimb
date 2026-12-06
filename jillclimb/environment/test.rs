@@ -578,3 +578,40 @@ fn grouped_growth() {
         assert_eq!(env.outer(id), Ok(Some(GLOBAL)));
     }
 }
+
+/// A default-parameter closure observes its original cell even after
+/// an overlapping body variable changes. Simple parameters share that cell.
+#[test]
+fn body_parameter_overlap() {
+    let host = TestHost::default();
+    for copy in [true, false] {
+        let mut budget = Budget::new(&Policy::default());
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 5)).unwrap();
+        let params = env.nest_function(GLOBAL, Value::Null, None).unwrap();
+        let param = env
+            .create(&host, &mut budget, params, X, BindingKind::Mutable)
+            .unwrap();
+        env.initialize(param, Value::Number(1.0)).unwrap();
+        let body = env.nest(params).unwrap();
+        let mut batch = env.declarations(body).unwrap();
+        for name in [X, Y, X, Y] {
+            batch.body_var(&host, &mut budget, name, copy).unwrap();
+        }
+        batch.commit().unwrap();
+        let x = env.resolve(&host, &mut budget, body, X).unwrap().unwrap();
+        let y = env.resolve(&host, &mut budget, body, Y).unwrap().unwrap();
+        assert_eq!(env.get(y).unwrap(), Some(Value::Undefined));
+        assert_eq!(env.get(x).unwrap(), Some(Value::Number(1.0)));
+        assert_eq!(x == param, !copy);
+        assert_eq!(env.set(x, Value::Null, true), Ok(Assignment::Done));
+        assert_eq!(
+            env.get(param).unwrap(),
+            Some(if copy {
+                Value::Number(1.0)
+            } else {
+                Value::Null
+            })
+        );
+    }
+}
