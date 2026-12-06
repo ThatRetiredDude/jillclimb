@@ -598,7 +598,8 @@ fn malformed_snapshot_unwinds_every_block() {
     for (field, corrupt) in [
         (1, Atom::U64(u64::MAX)),
         (1, Atom::U64(1000)),
-        (8, Atom::U8(3)),
+        (8, Atom::U8(3)), // immutable with a maximum
+        (8, Atom::U8(4)), // unknown kind
         (9, Atom::U64(3)),
         (9, Atom::U64(u64::MAX)),
         (10, Atom::U8(2)),
@@ -839,6 +840,65 @@ fn bulk_update_quotas() {
                 }
                 host.check(&budget, SLOT + 4);
             }
+        }
+    }
+}
+
+/// Transfer seals a fixed copy after zeroing the tail. Neither a live
+/// nor a restored block exposes writable bytes, even via a bulk edit.
+#[test]
+fn immutable_storage_survives_restore() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut buffers = Buffers::new();
+        let source = Buffer::new(2, Some(3)).unwrap();
+        let old = finish(buffers.prepare(&host, &mut budget, source))
+            .unwrap()
+            .commit()
+            .unwrap();
+        buffers.get_mut(old).unwrap().1.copy_from_slice(&[9, 8]);
+        let shape = source.transferred(Some(4), Transfer::Immutable).unwrap();
+        assert_eq!(shape, Buffer::immutable(4).unwrap());
+        assert!(shape.is_immutable() && shape.is_fixed_length() && !shape.is_shared());
+        let id = finish(buffers.prepare(&host, &mut budget, shape))
+            .unwrap()
+            .commit_transfer(old, Transfer::Immutable)
+            .unwrap();
+        assert!(buffers.get(old).unwrap().0.is_detached());
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+        buffers.write_snapshot(&mut out).unwrap();
+        let saved = out.finish().unwrap();
+        let other = TestHost::default();
+        let (mut input, mut live) = Decoder::new(&other, &mut tape, &saved, &policy, 1).unwrap();
+        let mut restored = finish(Buffers::read_snapshot(&other, &mut live, &mut input)).unwrap();
+        input.finish().unwrap();
+        for (provider, meter, store) in [
+            (&host, &mut budget, &mut buffers),
+            (&other, &mut live, &mut restored),
+        ] {
+            assert_eq!(store.get_mut(id), Err(Fault::InvalidState));
+            assert_eq!(store.detach(provider, meter, id), Err(Fault::InvalidState));
+            assert_eq!(
+                finish(store.resize(provider, meter, id, source)),
+                Err(Fault::InvalidState)
+            );
+            let update = store.update(
+                provider,
+                meter,
+                id,
+                |_, _, _| -> Result<(), Fault<Refused>> { panic!("immutable destination") },
+            );
+            assert_eq!(finish(update), Err(Fault::InvalidState));
+            for mode in [Transfer::Fixed, Transfer::Preserve, Transfer::Immutable] {
+                let staged = finish(store.prepare(provider, meter, shape)).unwrap();
+                assert_eq!(staged.commit_transfer(id, mode), Err(Fault::InvalidState));
+                assert_eq!(store.count(), 2);
+            }
+            assert_eq!(store.get(id).unwrap().0, shape);
+            assert_eq!(store.get(id).unwrap().1, [9, 8, 0, 0]);
+            provider.check(meter, 2 * SLOT + 4);
         }
     }
 }

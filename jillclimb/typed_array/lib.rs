@@ -59,6 +59,18 @@ impl Buffer {
         })
     }
 
+    /// Immutable data is always ordinary, attached, and fixed length.
+    pub fn immutable(byte_length: usize) -> Result<Self, Error> {
+        Ok(Self {
+            kind: Kind::Immutable,
+            ..Self::new(byte_length, None)?
+        })
+    }
+
+    pub const fn is_immutable(self) -> bool {
+        matches!(self.kind, Kind::Immutable)
+    }
+
     pub const fn is_shared(self) -> bool {
         matches!(self.kind, Kind::Shared)
     }
@@ -108,15 +120,16 @@ impl Buffer {
 
     pub fn transferred(self, byte_length: Option<usize>, mode: Transfer) -> Result<Self, Error> {
         self.require_ordinary()?;
-        let maximum = match mode {
-            Transfer::Preserve => self.maximum,
-            Transfer::Fixed => None,
-        };
-        Self::new(byte_length.unwrap_or(self.length), maximum)
+        let length = byte_length.unwrap_or(self.length);
+        match mode {
+            Transfer::Preserve => Self::new(length, self.maximum),
+            Transfer::Fixed => Self::new(length, None),
+            Transfer::Immutable => Self::immutable(length),
+        }
     }
 
     pub const fn detached(self) -> Result<Self, Error> {
-        if self.is_shared() {
+        if self.is_shared() || self.is_immutable() {
             return Err(Error::WrongKind);
         }
         Ok(Self {
@@ -138,6 +151,7 @@ impl Buffer {
             Kind::Ordinary => 0,
             Kind::Shared => 1,
             Kind::Detached => 2,
+            Kind::Immutable => 3,
         })?;
         out.size(self.length)?;
         out.flag(self.maximum.is_some())?;
@@ -160,10 +174,14 @@ impl Buffer {
             0 => Kind::Ordinary,
             1 => Kind::Shared,
             2 => Kind::Detached,
+            3 => Kind::Immutable,
             _ => return Err(SnapshotError::Invalid),
         };
         let length = input.size()?;
         let maximum = if input.flag()? {
+            if kind == Kind::Immutable {
+                return Err(SnapshotError::Invalid);
+            }
             Some(input.size()?)
         } else {
             None
@@ -177,7 +195,7 @@ impl Buffer {
         match self.kind {
             Kind::Ordinary => Ok(()),
             Kind::Detached => Err(Error::Detached),
-            Kind::Shared => Err(Error::WrongKind),
+            Kind::Shared | Kind::Immutable => Err(Error::WrongKind),
         }
     }
 }
@@ -187,12 +205,14 @@ enum Kind {
     Ordinary,
     Shared,
     Detached,
+    Immutable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Transfer {
     Preserve,
     Fixed,
+    Immutable,
 }
 
 /// A typed view with an aligned offset and a fixed or tracking length.

@@ -127,7 +127,7 @@ impl<H: BufferHost> Buffers<H> {
         write: impl FnOnce(&Self, &mut [u8], &mut Budget) -> Result<T, Fault<H::Error>>,
     ) -> Result<T, Fault<H::Error>> {
         let original = self.get(id)?.0;
-        if original.is_detached() {
+        if original.is_detached() || original.is_immutable() {
             return Err(Fault::InvalidState);
         }
         budget.charge(host, Resource::Fuel, original.byte_length())?;
@@ -258,15 +258,21 @@ impl<H: BufferHost> Buffers<H> {
         })
     }
 
+    /// No mutable access to a published immutable block. Fresh buffers
+    /// and snapshot data are initialized in isolation before publication.
     fn entry_mut(&mut self, id: BufferId) -> Result<&mut Entry<H::BufferBytes>, Fault<H::Error>> {
         let index = id.slot(self.count)?;
         let slots = self.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
-        slots
+        let entry = slots
             .get_mut(index)
             .ok_or(Fault::Capacity)?
             .0
             .as_mut()
-            .ok_or(Fault::InvalidState)
+            .ok_or(Fault::InvalidState)?;
+        if entry.shape.is_immutable() {
+            return Err(Fault::InvalidState);
+        }
+        Ok(entry)
     }
 
     async fn allocate(
