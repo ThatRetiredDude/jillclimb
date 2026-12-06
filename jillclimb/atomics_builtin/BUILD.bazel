@@ -1,0 +1,37 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+_DEPS = [
+    "//jillclimb/bigint_store",
+    "//jillclimb/buffers",
+    "//jillclimb/call",
+    "//jillclimb/heap",
+    "//jillclimb/intrinsic",
+    "//jillclimb/policy",
+    "//jillclimb/property",
+    "//jillclimb/value",
+    "//jillclimb/view_access",
+]
+
+interpreter_library(
+    name = "atomics_builtin",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = _DEPS + [
+        "//jillclimb/atomics",
+        "//jillclimb/buffer_builtin",
+        "//jillclimb/primitive",
+    ],
+)
+
+host_test(
+    name = "atomics_builtin_test",
+    size = "small",
+    src = "test.rs",
+    deps = _DEPS + [
+        ":atomics_builtin",
+        "//jillclimb/binary",
+        "//jillclimb/bootstrap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/typed_array",
+    ],
+)
