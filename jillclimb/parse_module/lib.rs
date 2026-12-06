@@ -90,7 +90,11 @@ impl State {
             Stage::From => {
                 reader.expect("from")?;
                 string(reader)?;
-                self.stage = Stage::Attributes;
+                self.stage = if self.item == Kind::SourceImport {
+                    Stage::End
+                } else {
+                    Stage::Attributes
+                };
             }
             Stage::Attributes => {
                 if reader.eat("with")? {
@@ -124,12 +128,28 @@ impl State {
             self.stage = Stage::Attributes;
         } else if first.kind == TokenKind::Identifier {
             reader.bump()?;
-            binding(reader, first)?;
-            self.stage = if reader.eat(",")? {
-                Stage::Imports
+            let next = reader.peek()?;
+            // Both context words remain valid default bindings. In
+            // `import source from from "m"` the binding is named "from".
+            if first.raw == "source"
+                && next.kind == TokenKind::Identifier
+                && (next.raw != "from" || reader.lookahead()?.raw == "from")
+            {
+                self.item = Kind::SourceImport;
+                reader.bump()?;
+                binding(reader, next)?;
+                self.stage = Stage::From;
+            } else if first.raw == "defer" && next.raw == "*" {
+                self.item = Kind::DeferredImport;
+                self.stage = Stage::Imports;
             } else {
-                Stage::From
-            };
+                binding(reader, first)?;
+                self.stage = if reader.eat(",")? {
+                    Stage::Imports
+                } else {
+                    Stage::From
+                };
+            }
         } else {
             self.stage = Stage::Imports;
         }

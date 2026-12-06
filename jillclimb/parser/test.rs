@@ -995,6 +995,105 @@ fn import_entries() {
     );
 }
 
+/// Import phases have distinct syntax nodes. Context words by
+/// themselves are still ordinary names for default imports.
+#[test]
+fn import_phases() {
+    let host = Storage::default();
+    for (source, kind) in [
+        ("import source from 'm'", Kind::Import),
+        ("import source, { x } from 'm'", Kind::Import),
+        ("import defer, * as ns from 'm'", Kind::Import),
+        ("import source from from 'm'", Kind::SourceImport),
+        ("import source x from 'm'; export {x}", Kind::SourceImport),
+        (
+            "import defer * as x from 'm'; export {x}",
+            Kind::DeferredImport,
+        ),
+        ("import('m')", Kind::ImportCall),
+        ("import /*phase*/ . source ('m')", Kind::SourceImportCall),
+        ("import.defer('m', {},)", Kind::DeferredImportCall),
+        ("import.meta", Kind::ImportMeta),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let tree = run(parse(&host, &mut budget, source, true, false)).unwrap();
+        assert!(
+            tree.nodes().unwrap().iter().any(|node| node.kind == kind),
+            "{source}"
+        );
+    }
+    scope_cases(
+        true,
+        &[
+            (true, "import source source from 'm'"),
+            (
+                true,
+                "import defer * as defer from 'm' with { type: 'json' }",
+            ),
+            (true, "import source from 'a' with { type: 'json' }"),
+            (false, "import defer {x} from 'm'"),
+            (false, "import defer x from 'm'"),
+            (false, "import source * as x from 'm'"),
+            (false, "import source x, {y} from 'm'"),
+            (false, "import source x from 'm' with {}"),
+            (false, "import source await from 'm'"),
+            (false, "import defer * as eval from 'm'"),
+            (false, "import source x from 'm'; let x"),
+            (
+                false,
+                "import defer * as x from 'm'; import source x from 'n'",
+            ),
+            (
+                false,
+                "import defer * as x from 'm' with { a: '1', 'a': '2' }",
+            ),
+            (false, "{ import defer * as x from 'm' }"),
+        ],
+    );
+    scope_cases(
+        false,
+        &[
+            (false, "import source x from 'm'"),
+            (false, "import defer * as x from 'm'"),
+            (false, "import.meta"),
+        ],
+    );
+}
+
+/// Dynamic phase calls validate operands and suffixes in either goal
+/// and never become ordinary, constructible or assignable calls.
+#[test]
+fn phase_import_expressions() {
+    for module in [false, true] {
+        scope_cases(
+            module,
+            &[
+                (true, "async () => await import.source('m')"),
+                (true, "(() => import.defer('m',).then(f))()"),
+                (true, "import.source('m').p++"),
+                (true, "import.defer('m').p = 1"),
+                (true, "new (import.source('m'))"),
+                (true, "import.defer(('a', 'b'), {with:{type:'json'}},)"),
+                (false, "import.source('m',)"),
+                (false, "import.source('m', {})"),
+                (false, "import.source(...a)"),
+                (false, "import.defer('m', ...a)"),
+                (false, "import.defer('m', {}, {})"),
+                (false, "import.defer()"),
+                (false, "import.source()"),
+                (false, "typeof import.defer"),
+                (false, "import.source?.('m')"),
+                (false, "import.unknown('m')"),
+                (false, r"import.s\u006furce('m')"),
+                (false, "new import.defer('m').p"),
+                (false, "new import.source('m')"),
+                (false, "import.defer('m')++"),
+                (false, "import.source('m') = 1"),
+            ],
+        );
+    }
+}
+
 /// The surrounding grammar and line breaks determine which clauses and
 /// declarations form a module item. Static imports are top-level only.
 #[test]

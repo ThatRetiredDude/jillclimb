@@ -61,10 +61,17 @@ impl State {
             }
             Phase::Argument(args) => {
                 let comma = r.eat(",")?;
-                if comma && r.peek()?.raw != ")" {
+                // Source Phase Imports accepts exactly one expression
+                // without a trailing comma. Deferred calls permit options.
+                if comma && (matches!(args, Arguments::Source) || r.peek()?.raw != ")") {
                     let next = match args {
                         Arguments::Import => Arguments::ImportOptions,
-                        Arguments::ImportOptions => return Err(Error::Syntax(r.peek()?.start)),
+                        Arguments::Deferred => Arguments::DeferredOptions,
+                        Arguments::Source
+                        | Arguments::ImportOptions
+                        | Arguments::DeferredOptions => {
+                            return Err(Error::Syntax(r.peek()?.start));
+                        }
                         Arguments::New | Arguments::Optional | Arguments::Call => args,
                     };
                     self.argument(r, next)
@@ -115,16 +122,25 @@ impl State {
                 Ok(expression(17))
             }
             "import" => {
-                if r.context.module && r.eat(".")? {
-                    r.expect("meta")?;
-                    r.emit(Kind::ImportMeta, self.start, self.token)?;
-                    return Ok(Action::Done);
-                }
+                let args = if r.eat(".")? {
+                    let phase = r.bump()?;
+                    match phase.raw {
+                        "meta" if r.context.module => {
+                            r.emit(Kind::ImportMeta, self.start, self.token)?;
+                            return Ok(Action::Done);
+                        }
+                        "defer" => Arguments::Deferred,
+                        "source" => Arguments::Source,
+                        _ => return Err(Error::Syntax(phase.start)),
+                    }
+                } else {
+                    Arguments::Import
+                };
                 if !self.allow_call {
                     return Err(Error::Syntax(first.start));
                 }
                 r.expect("(")?;
-                self.argument(r, Arguments::Import)
+                self.argument(r, args)
             }
             "super" => {
                 let next = r.peek()?;
@@ -234,7 +250,7 @@ impl State {
     fn argument(&mut self, r: &mut Reader<'_, '_>, args: Arguments) -> Result<Action, Error> {
         let token = r.peek()?;
         if token.raw == "..." {
-            if matches!(args, Arguments::Import | Arguments::ImportOptions) {
+            if !matches!(args, Arguments::New | Arguments::Optional | Arguments::Call) {
                 return Err(Error::Syntax(token.start));
             }
             self.phase = Phase::Spread(args, r.mark()?, span(r.bump()?)?);
@@ -253,6 +269,8 @@ impl State {
         let kind = match args {
             Arguments::New => Kind::New,
             Arguments::Import | Arguments::ImportOptions => Kind::ImportCall,
+            Arguments::Source => Kind::SourceImportCall,
+            Arguments::Deferred | Arguments::DeferredOptions => Kind::DeferredImportCall,
             Arguments::Optional => Kind::OptionalCall,
             Arguments::Call => Kind::Call,
         };
@@ -307,6 +325,9 @@ enum Arguments {
     New,
     Import,
     ImportOptions,
+    Source,
+    Deferred,
+    DeferredOptions,
     Optional,
     Call,
 }

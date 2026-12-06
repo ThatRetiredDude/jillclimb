@@ -7,7 +7,7 @@ use bytecode::{
     Target,
 };
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, Program, compile};
+use jillclimb::{CompileError, CompileOptions, Fault, Goal, Policy, Program, compile};
 
 fn program(source: &str) -> Program<Vec<u8>> {
     run(compile(
@@ -17,6 +17,30 @@ fn program(source: &str) -> Program<Vec<u8>> {
         &Policy::default(),
     ))
     .unwrap_or_else(|error| panic!("failed to compile {source:?} with {error}"))
+}
+
+/// Valid phase requests cannot become ordinary loads or syntax errors
+/// while source and deferred execution are unavailable.
+#[test]
+fn phase_imports_require_backend_support() {
+    for (source, goal) in [
+        ("import.source('m')", Goal::Script),
+        ("import.defer('m', {})", Goal::Script),
+        ("import source x from 'm'", Goal::Module),
+        ("import defer * as x from 'm'", Goal::Module),
+    ] {
+        let options = CompileOptions {
+            goal,
+            ..CompileOptions::default()
+        };
+        assert!(
+            matches!(
+                run(compile(&Local, source, options, &Policy::default())),
+                Err(CompileError::Fault(Fault::Unsupported))
+            ),
+            "{source}"
+        );
+    }
 }
 
 /// Pattern declarations exclude computed keys and bind nested names

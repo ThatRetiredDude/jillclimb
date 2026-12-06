@@ -188,6 +188,10 @@ pub enum Kind {
     StarExport,
     ExportDeclaration,
     ExportDefault,
+    SourceImport,
+    DeferredImport,
+    SourceImportCall,
+    DeferredImportCall,
 }
 
 impl Kind {

@@ -128,7 +128,10 @@ impl<'a, H: Host> Scopes<'a, H> {
                 Kind::Let | Kind::Const | Kind::Using | Kind::AwaitUsing
             ) {
                 Binding::Lexical
-            } else if matches!(kind, Kind::Import | Kind::ClassDeclaration) {
+            } else if matches!(
+                kind,
+                Kind::Import | Kind::SourceImport | Kind::DeferredImport | Kind::ClassDeclaration
+            ) {
                 Binding::Unique
             } else if kind == Kind::Parameters {
                 Binding::Parameter(owner)

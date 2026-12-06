@@ -252,6 +252,17 @@ where
     if lower_function::is_declaration(node.kind) {
         return lower_binding::evaluate_function(pass, dst, node);
     }
+    // TODO(anp) Encode source and deferred requests when the module
+    // linker and dynamic loader implement their distinct semantics.
+    if matches!(
+        node.kind,
+        Kind::SourceImport
+            | Kind::DeferredImport
+            | Kind::SourceImportCall
+            | Kind::DeferredImportCall
+    ) {
+        return Err(Fault::Unsupported);
+    }
     if matches!(
         node.kind,
         Kind::Import
