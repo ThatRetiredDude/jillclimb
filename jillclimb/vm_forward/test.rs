@@ -176,3 +176,110 @@ fn deep_apply() {
         .join()
         .unwrap();
 }
+
+/// The innermost bound receiver wins. Every prefix precedes its caller's
+/// arguments. Object identities and the original length and name survive.
+#[test]
+fn bound_call() {
+    check(
+        r#"
+        const receiver = {};
+        function f(a, b, c, d) {
+            "use strict";
+            if (this !== receiver || d !== receiver) throw 1;
+            return a * 100 + b * 10 + c;
+        }
+        const g = f.bind(receiver, 1).bind({}, 2);
+        if (g.length !== 2 || g.name !== "bound bound f" || g.prototype !== undefined) throw 2;
+        g.call(7, 3, receiver);
+        "#,
+        Value::Number(123.0),
+    );
+}
+
+/// Construction retargets new.target at every matching bound wrapper.
+/// An explicit unrelated new.target and its prototype are retained.
+#[test]
+fn bound_construction() {
+    check(
+        r#"
+        function C(a, b, c) { this.nt = new.target; this.x = a * 100 + b * 10 + c; }
+        function D() {}
+        const receiver = {};
+        const inner = C.bind(receiver, 1);
+        const outer = inner.bind(receiver, 2);
+        const a = new outer(3);
+        const b = Reflect.construct(outer, [3], inner);
+        const c = Reflect.construct(outer, [3], D);
+        if (a.nt !== C || b.nt !== C || c.nt !== D) throw 1;
+        if (Reflect.getPrototypeOf(c) !== D.prototype || receiver.x !== undefined) throw 2;
+        if (!outer[Symbol.hasInstance](a) || outer[Symbol.hasInstance](c)) throw 3;
+        a.x + b.x + c.x;
+        "#,
+        Value::Number(369.0),
+    );
+}
+
+/// Binding captures the prototype before the length and name getters.
+/// A length getter can change the target without changing the new wrapper.
+#[test]
+fn bound_metadata() {
+    check(
+        r#"
+        let order = 0;
+        function f(x) { return x; }
+        const before = Reflect.getPrototypeOf(f);
+        Reflect.defineProperty(f, "length", {
+            get() { order = 1; Reflect.setPrototypeOf(f, null); return 3.8; }
+        });
+        Reflect.defineProperty(f, "name", {
+            get() { order = order * 10 + 2; return "\uD800"; }
+        });
+        const g = f.bind(null, 5);
+        if (Reflect.getPrototypeOf(g) !== before || Reflect.getPrototypeOf(f) !== null) throw 1;
+        if (g.length !== 2 || g.name !== "bound \uD800") throw 2;
+        order * 10 + g();
+        "#,
+        Value::Number(125.0),
+    );
+}
+
+/// Ordinary instance checks on a bound function delegate even primitive
+/// operands to the target's custom handler after resolving its getter.
+#[test]
+fn bound_instance_method() {
+    check(
+        r#"
+        function C() {}
+        const b = C.bind(null);
+        let order = 0;
+        Reflect.defineProperty(C, Symbol.hasInstance, {
+            get() {
+                if (this !== C) throw 1;
+                order = 1;
+                return function(x) { if (this !== C) throw 2; order = order * 10 + x; return 1; };
+            }
+        });
+        if (!b[Symbol.hasInstance](3)) throw 3;
+        order;
+        "#,
+        Value::Number(13.0),
+    );
+}
+
+/// Hundreds of nested bindings use just one forwarding frame and one
+/// target frame in addition to the script. The first receiver still wins.
+#[test]
+fn deep_bound_chain() {
+    let source = r#"
+        function f(n) { "use strict"; return this + n; }
+        let b = f.bind(3, 4);
+        for (let i = 0; i < 256; i++) b = b.bind(42);
+        b();
+    "#;
+    let mut policy = Policy::default();
+    policy.set(Resource::Frames, Limit::Finite(3));
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
+}
