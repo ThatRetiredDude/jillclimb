@@ -7,6 +7,7 @@ use core::pin::pin;
 
 use access::Get;
 use array_write::Set;
+use bigint_store::{BigIntHost, BigInts};
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use heap::{Heap, HeapHost};
 use intrinsic::ArrayMethod;
@@ -142,10 +143,11 @@ impl Work {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
+        integers: &BigInts<H>,
         registers: &mut [Value],
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost,
+        H: HeapHost + BigIntHost,
     {
         loop {
             budget.charge(host, Resource::Fuel, 1)?;
@@ -192,6 +194,7 @@ impl Work {
                         host,
                         budget,
                         heap,
+                        integers,
                         sort.input.comparator,
                         left,
                         right
@@ -329,12 +332,13 @@ pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    integers: &BigInts<H>,
     registers: &mut [Value],
     resume: Resume,
     result: Result<Value, Value>,
 ) -> Result<Step, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BigIntHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
     let size = stable_sort::slots(resume.0.length()).ok_or(Fault::Overflow)?;
@@ -369,12 +373,20 @@ where
             Work::Read(read)
         }
         Phase::Compare(sort, merge, next) => {
-            let step = pin!(array_compare::resume(host, budget, heap, next, Ok(value))).await?;
+            let step = pin!(array_compare::resume(
+                host,
+                budget,
+                heap,
+                integers,
+                next,
+                Ok(value)
+            ))
+            .await?;
             sort.compared(host, budget, registers, merge, step)?
         }
         Phase::Setter(write) => Work::Write(write),
     };
     Ok(Step::Run(
-        pin!(work.run(host, budget, heap, registers)).await?,
+        pin!(work.run(host, budget, heap, integers, registers)).await?,
     ))
 }

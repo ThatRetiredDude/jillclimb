@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/array_length",
         "//jillclimb/array_like",
         "//jillclimb/array_write",
+        "//jillclimb/bigint_store",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
@@ -26,6 +27,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":array_sort",
+        "//jillclimb/bigint_store",
         "//jillclimb/bootstrap",
         "//jillclimb/call",
         "//jillclimb/heap",

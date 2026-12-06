@@ -126,7 +126,13 @@ where
             math_sum::resume(host, budget, heap, registers, next, result)?.map_resume(Resume::Sum)
         }
         Resume::Sort(next) => pin!(array_sort::resume(
-            host, budget, heap, registers, next, result
+            host,
+            budget,
+            heap,
+            context.integers,
+            registers,
+            next,
+            result
         ))
         .await?
         .map_resume(Resume::Sort),

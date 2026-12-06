@@ -5,6 +5,7 @@
 use core::cmp::Ordering;
 use core::pin::pin;
 
+use bigint_store::{BigIntHost, BigInts};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use coerce::Text;
 use heap::{Heap, HeapHost};
@@ -39,12 +40,13 @@ pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    integers: &BigInts<H>,
     comparator: Option<ObjectId>,
     left: Value,
     right: Value,
 ) -> Result<Step, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BigIntHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
     heap.check_value(left)?;
@@ -69,18 +71,19 @@ where
         purpose: Purpose::Left(right),
         primitive: None,
     };
-    pin!(resume(host, budget, heap, state, Ok(left))).await
+    pin!(resume(host, budget, heap, integers, state, Ok(left))).await
 }
 
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    integers: &BigInts<H>,
     mut resume: Resume,
     result: Result<Value, Value>,
 ) -> Result<Step, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BigIntHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
     let mut value = match result {
@@ -127,22 +130,55 @@ where
                 value = right;
             }
             Purpose::Right(left) => {
-                // TODO(anp) use the BigInt store to format nonzero integers.
-                let Some(left) = Text::new(left)? else {
+                if matches!(converted, Value::Symbol(_)) {
                     return Ok(TYPE_ERROR);
-                };
-                let Some(right) = Text::new(converted)? else {
-                    return Ok(TYPE_ERROR);
-                };
-                let strings = heap.strings()?;
-                let order = coerce::compare_strings(
-                    host,
-                    budget,
-                    left.units(strings)?,
-                    right.units(strings)?,
-                )?;
+                }
+                let order = pin!(compare(host, budget, heap, integers, [left, converted])).await?;
                 return Ok(Step::Compared(order));
             }
         }
     }
+}
+
+/// Both string hints have completed. Stage any decimal `BigInt` spellings
+/// together and discard them after comparison, including on interruption.
+async fn compare<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &BigInts<H>,
+    mut values: [Value; 2],
+) -> Result<Ordering, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    let mut slots = 0_usize;
+    let mut units = 0_usize;
+    for value in values {
+        if let Value::BigInt(id) = value
+            && id.index() != 0
+        {
+            let count = bigint_format::capacity(integers.get(id)?, 10)?;
+            slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+            units = units.checked_add(count).ok_or(Fault::Overflow)?;
+        }
+    }
+    if slots != 0 {
+        pin!(heap.reserve(host, budget, slots, units)).await?;
+    }
+    let mut temporary = heap.batch();
+    for value in &mut values {
+        if let Value::BigInt(id) = *value
+            && id.index() != 0
+        {
+            let digits =
+                bigint_format::format_in(host, budget, &mut temporary, integers.get(id)?, 10)?;
+            *value = Value::String(digits);
+        }
+    }
+    let [left, right] = values;
+    let left = Text::new(left)?.ok_or(Fault::InvalidState)?;
+    let right = Text::new(right)?.ok_or(Fault::InvalidState)?;
+    let strings = temporary.strings()?;
+    coerce::compare_strings(host, budget, left.units(strings)?, right.units(strings)?)
 }

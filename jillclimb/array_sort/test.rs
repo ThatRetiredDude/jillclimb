@@ -2,6 +2,7 @@
 #![cfg(test)]
 
 use array_sort::{Resume, begin, resume};
+use bigint_store::BigInts;
 use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
@@ -15,6 +16,7 @@ type Step = CallStep<Resume>;
 
 struct Fixture {
     heap: Heap<Local>,
+    integers: BigInts<Local>,
     budget: Budget,
     registers: Vec<Value>,
     receiver: ObjectId,
@@ -40,6 +42,7 @@ impl Fixture {
             .unwrap();
         Self {
             heap,
+            integers: BigInts::new(),
             budget,
             registers: Vec::new(),
             receiver,
@@ -147,6 +150,7 @@ impl Fixture {
             &Local,
             &mut self.budget,
             &mut self.heap,
+            &self.integers,
             &mut self.registers,
             next,
             Ok(Value::Undefined),
@@ -168,6 +172,7 @@ impl Fixture {
             &Local,
             &mut self.budget,
             &mut self.heap,
+            &self.integers,
             &mut self.registers,
             next,
             result,
@@ -372,6 +377,7 @@ fn invalid_inputs() {
                 &Local,
                 &mut test.budget,
                 &mut test.heap,
+                &test.integers,
                 &mut values,
                 next,
                 Ok(Value::Undefined)
@@ -424,4 +430,41 @@ fn blocked_delete() {
     assert_eq!(test.own(src, 0), Some(Value::Null));
     assert_eq!(test.own(src, 1), None);
     assert_eq!(test.own(src, 2), Some(Value::Null));
+}
+
+/// Decimal spellings used for comparison do not become permanent
+/// strings, including when a primitive hook supplies a `BigInt`.
+#[test]
+fn bigint_spelling() {
+    let mut test = Fixture::new(2);
+    let src = test.receiver;
+    let a =
+        Value::BigInt(ready(test.integers.intern_i128(&Local, &mut test.budget, 99991)).unwrap());
+    let b = Value::BigInt(
+        ready(
+            test.integers
+                .intern_i128(&Local, &mut test.budget, i128::MAX),
+        )
+        .unwrap(),
+    );
+    let obj = test.primitive();
+    test.write(0, a);
+    test.write(1, obj);
+    let step = test.run(ArrayMethod::Sort, &[]);
+    let next = test.hint(step, obj, "string");
+    assert_eq!(
+        done(test.reply(next, Ok(b))),
+        BuiltinStep::Return(Value::Object(src))
+    );
+    assert_eq!(test.own(src, 0), Some(obj));
+    assert_eq!(test.own(src, 1), Some(a));
+    for text in ["99991".to_owned(), i128::MAX.to_string()] {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        assert!(
+            test.heap
+                .find(&Local, &mut test.budget, &units)
+                .unwrap()
+                .is_none()
+        );
+    }
 }
