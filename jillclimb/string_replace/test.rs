@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{Builtin, StringMethod};
+use intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
-use value::Value;
+use property::Descriptor;
+use value::{PropertyKey, Value};
 
 struct Realm {
     budget: Budget,
@@ -163,5 +164,295 @@ fn resource_bounds() {
                 ));
             }
         }
+    }
+}
+
+/// An empty search triggers one callback at each code-unit boundary.
+/// Returned strings are inserted literally, including dollar references.
+#[test]
+fn empty_search_callbacks() {
+    let mut r = Realm::new(&Policy::default());
+    let subject = r.string(&[0xd800, 0xdc00]);
+    let needle = r.string(&[]);
+    let literal = r.string(&[36, 38]);
+    ready(r.heap.reserve(&Local, &mut r.budget, 1, 0)).unwrap();
+    let method = StringMethod::ReplaceAll;
+    let callback = r
+        .heap
+        .create_object(
+            &Local,
+            &mut r.budget,
+            ObjectKind::Builtin(Builtin::String(method)),
+            None,
+        )
+        .unwrap();
+    let args = [needle, Value::Object(callback)];
+    let call = Call {
+        receiver: subject,
+        new_target: None,
+        args: &args,
+    };
+    let mut step = ready(string_replace::begin(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        method,
+        call,
+    ))
+    .unwrap();
+    let WorkStep::Prepare { slots: 3, resume } = step else {
+        panic!("{step:?}")
+    };
+    let mut registers = [Value::Undefined; 3];
+    step = ready(string_replace::resume(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        call,
+        &mut registers,
+        resume,
+        Ok(Value::Undefined),
+    ))
+    .unwrap();
+    for index in [0.0, 1.0, 2.0] {
+        let WorkStep::Run(CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        }) = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, callback);
+        assert_eq!(receiver, Value::Undefined);
+        assert_eq!(args.as_ref(), &[needle, Value::Number(index), subject]);
+        step = ready(string_replace::resume(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            call,
+            &mut registers,
+            resume,
+            Ok(literal),
+        ))
+        .unwrap();
+    }
+    let WorkStep::Run(CallStep::Complete(result)) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(r.text(result), [36, 38, 0xd800, 36, 38, 0xdc00, 36, 38]);
+}
+
+/// A returned object is converted with the string hint before proceeding.
+/// Throws and Symbol conversions terminate replacement at the first match.
+#[test]
+fn returned_object() {
+    let mut r = Realm::new(&Policy::default());
+    let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+    ready(r.heap.reserve(&Local, &mut r.budget, roots + 16, 128)).unwrap();
+    r.heap.initialize_roots(&Local, &mut r.budget).unwrap();
+    let symbol = r.heap.create_symbol(&Local, &mut r.budget, None).unwrap();
+    r.heap
+        .install_symbol(WellKnownSymbol::ToPrimitive, symbol)
+        .unwrap();
+    let method = StringMethod::Replace;
+    let f = r
+        .heap
+        .create_object(
+            &Local,
+            &mut r.budget,
+            ObjectKind::Builtin(Builtin::String(method)),
+            None,
+        )
+        .unwrap();
+    let obj = r
+        .heap
+        .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    assert!(
+        r.heap
+            .define(
+                &Local,
+                &mut r.budget,
+                obj,
+                PropertyKey::Symbol(symbol),
+                Descriptor::data(Value::Object(f)).into()
+            )
+            .unwrap()
+    );
+    let args = [Value::Number(1.0), Value::Object(f)];
+    let call = Call {
+        receiver: Value::Number(211.0),
+        new_target: None,
+        args: &args,
+    };
+    let WorkStep::Run(CallStep::Call { resume, args, .. }) = ready(string_replace::begin(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        method,
+        call,
+    ))
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        args.as_ref(),
+        &[r.string(&[49]), Value::Number(1.0), r.string(&[50, 49, 49])]
+    );
+    let next = ready(string_replace::resume(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        call,
+        &mut [],
+        resume,
+        Ok(Value::Object(obj)),
+    ))
+    .unwrap();
+    let WorkStep::Run(CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    }) = next
+    else {
+        panic!()
+    };
+    assert_eq!(callee, f);
+    assert_eq!(receiver, Value::Object(obj));
+    assert_eq!(args.as_ref(), &[r.string(&b"string".map(u16::from))]);
+    for (value, expected) in [
+        (
+            Ok(Value::Number(3.0)),
+            BuiltinStep::Return(r.string(&[50, 51, 49])),
+        ),
+        (
+            Ok(Value::Symbol(symbol)),
+            BuiltinStep::Error(ErrorKind::Type),
+        ),
+        (
+            Err(Value::Object(obj)),
+            BuiltinStep::Throw(Value::Object(obj)),
+        ),
+    ] {
+        let step = ready(string_replace::resume(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            call,
+            &mut [],
+            resume,
+            value,
+        ))
+        .unwrap();
+        let WorkStep::Run(CallStep::Complete(result)) = step else {
+            panic!("{step:?}")
+        };
+        assert_eq!(result, expected);
+    }
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let mut denied = Budget::new(&policy);
+    assert!(matches!(
+        ready(string_replace::resume(
+            &Local,
+            &mut denied,
+            &mut r.heap,
+            call,
+            &mut [],
+            resume,
+            Err(Value::Null)
+        )),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+}
+
+/// A later throw cannot leave a partially composed string behind.
+/// Undersized register windows fail before the first replacer call.
+#[test]
+fn late_throw() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::new(&policy);
+        let method = StringMethod::ReplaceAll;
+        let receiver = r.string(&b"abb".map(u16::from));
+        let needle = r.string(&[98]);
+        ready(r.heap.reserve(&Local, &mut r.budget, 1, 0)).unwrap();
+        let callee = r
+            .heap
+            .create_object(
+                &Local,
+                &mut r.budget,
+                ObjectKind::Builtin(Builtin::String(method)),
+                None,
+            )
+            .unwrap();
+        let args = [needle, Value::Object(callee)];
+        let call = Call {
+            receiver,
+            args: &args,
+            new_target: None,
+        };
+        let slots = r.heap.slot_count().unwrap();
+        let WorkStep::Prepare { slots: 2, resume } = ready(string_replace::begin(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            method,
+            call,
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            ready(string_replace::resume(
+                &Local,
+                &mut r.budget,
+                &mut r.heap,
+                call,
+                &mut [Value::Undefined],
+                resume,
+                Ok(Value::Undefined)
+            )),
+            Err(Fault::Capacity)
+        ));
+        let mut registers = [Value::Undefined; 2];
+        let mut step = ready(string_replace::resume(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            call,
+            &mut registers,
+            resume,
+            Ok(Value::Undefined),
+        ))
+        .unwrap();
+        for outcome in [Ok(Value::Number(5.0)), Err(Value::Null)] {
+            let WorkStep::Run(CallStep::Call { resume, .. }) = step else {
+                panic!("{step:?}")
+            };
+            step = ready(string_replace::resume(
+                &Local,
+                &mut r.budget,
+                &mut r.heap,
+                call,
+                &mut registers,
+                resume,
+                outcome,
+            ))
+            .unwrap();
+        }
+        assert!(matches!(
+            step,
+            WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(Value::Null)))
+        ));
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+        assert!(
+            r.heap
+                .find(&Local, &mut r.budget, &b"a5".map(u16::from))
+                .unwrap()
+                .is_none()
+        );
     }
 }
