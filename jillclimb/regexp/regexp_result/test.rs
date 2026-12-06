@@ -11,7 +11,7 @@ use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use regexp::{Flags, Slot, capacity, parse};
 use regexp_match::{Frame, Matcher, Outcome};
-use regexp_result::prepare;
+use regexp_result::{List, prepare};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 struct Cancelled;
@@ -306,4 +306,41 @@ fn cancellation_before_commit() {
             );
         }
     }
+}
+
+/// Two-pass lists preserve absent captures, empty and whole ranges, and
+/// reject out-of-bounds capture data before publication.
+#[test]
+fn substring_lists() {
+    let mut f = Fixture::new(&[0xd800, 0xdc00], &Policy::default());
+    let mut size = List::measure(f.input);
+    let ranges = [Some(0..2), None, Some(0..1), Some(1..1), Some(1..2)];
+    assert!(matches!(
+        size.push(&Local, &mut f.budget, &mut f.heap, Some(0..3)),
+        Err(Fault::InvalidState)
+    ));
+    for range in ranges.iter().cloned() {
+        size.push(&Local, &mut f.budget, &mut f.heap, range)
+            .unwrap();
+    }
+    ready(size.reserve(&Local, &mut f.budget, &mut f.heap)).unwrap();
+    let mut batch = f.heap.batch();
+    let (mut writer, id) = size.write(&Local, &mut f.budget, &mut batch).unwrap();
+    for range in ranges {
+        writer
+            .push(&Local, &mut f.budget, &mut batch, range)
+            .unwrap();
+    }
+    assert_eq!(writer.length(), size.length());
+    assert!(matches!(
+        writer.push(&Local, &mut f.budget, &mut batch, None),
+        Err(Fault::InvalidState)
+    ));
+    batch.commit();
+    f.array(id, 5);
+    assert_eq!(f.get(id, "0"), Value::String(f.input));
+    assert_eq!(f.get(id, "1"), Value::Undefined);
+    assert_eq!(f.text(id, "2"), &[0xd800]);
+    assert!(f.text(id, "3").is_empty());
+    assert_eq!(f.text(id, "4"), &[0xdc00]);
 }

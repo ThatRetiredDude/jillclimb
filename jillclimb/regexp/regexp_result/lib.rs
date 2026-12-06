@@ -40,6 +40,141 @@ where
     }
 }
 
+/// An array of matched substrings and non-participating captures for native
+/// symbol methods. The first pass sizes storage. The second runs inside the
+/// caller's batch and must repeat the same inert search.
+pub struct List {
+    input: StringId,
+    phase: Phase,
+}
+
+impl List {
+    pub const fn measure(input: StringId) -> Self {
+        Self {
+            input,
+            phase: Phase::Measure(Layout {
+                length: 0,
+                named: false,
+                slots: 1,
+                units: 0,
+            }),
+        }
+    }
+
+    pub const fn length(&self) -> u32 {
+        match &self.phase {
+            Phase::Measure(layout) => layout.length,
+            Phase::Write { length, .. } => *length,
+        }
+    }
+
+    pub async fn reserve<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Phase::Measure(layout) = &self.phase else {
+            return Err(Fault::InvalidState);
+        };
+        heap.reserve(host, budget, layout.slots, layout.units).await
+    }
+
+    /// Call after reservation, inside an unpublished heap batch. Before
+    /// committing, verify the returned writer reaches the measured length.
+    pub fn write<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<(Self, ObjectId), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Phase::Measure(layout) = &self.phase else {
+            return Err(Fault::InvalidState);
+        };
+        let prototype = heap.intrinsic(Intrinsic::ArrayPrototype)?;
+        let mut builder = Builder {
+            host,
+            budget,
+            heap,
+            prototype,
+        };
+        let array = builder.array(layout.length)?;
+        let writer = Self {
+            input: self.input,
+            phase: Phase::Write {
+                array,
+                prototype,
+                length: 0,
+                total: layout.length,
+            },
+        };
+        Ok((writer, array))
+    }
+
+    /// An absent range contributes an own array element with value undefined.
+    pub fn push<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        range: Option<Range<usize>>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let i = self.length();
+        let next = i.checked_add(1).ok_or(Fault::Overflow)?;
+        match &mut self.phase {
+            Phase::Measure(layout) => {
+                layout.element(i, range, heap.string(self.input)?.len())?;
+                layout.length = next;
+            }
+            Phase::Write {
+                array,
+                prototype,
+                length,
+                total,
+            } => {
+                if i >= *total {
+                    return Err(Fault::InvalidState);
+                }
+                let key = heap.intern_index(host, budget, i)?;
+                let mut builder = Builder {
+                    host,
+                    budget,
+                    heap,
+                    prototype: *prototype,
+                };
+                let value = if let Some(range) = range {
+                    Value::String(builder.substring(self.input, range)?)
+                } else {
+                    Value::Undefined
+                };
+                builder.define(*array, key, value)?;
+                *length = next;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Phase {
+    Measure(Layout),
+    Write {
+        array: ObjectId,
+        prototype: ObjectId,
+        length: u32,
+        total: u32,
+    },
+}
+
 /// Upper bound before heap interning. Each capture contributes an array key
 /// and property, even when it did not participate in the match.
 struct Layout {
@@ -80,21 +215,13 @@ impl Layout {
         }
         for i in 0..length {
             budget.charge(host, Resource::Fuel, 1)?;
-            let digits =
-                usize::try_from(i.checked_ilog10().unwrap_or(0)).map_err(|_| Fault::Overflow)?;
-            layout.add(if indices { 3 } else { 2 }, digits.saturating_add(1))?;
-            if let Some(range) = matched.capture(i) {
-                if range.start > range.end || range.end > input_len {
-                    return Err(Fault::InvalidState);
-                }
-                if range != (0..input_len) {
-                    layout.add(1, range.len())?;
-                }
-                if indices {
-                    // Pair array and two properties.
-                    layout.add(3, 0)?;
-                }
+            let range = matched.capture(i);
+            if indices {
+                // One element on the indices array. Present captures add a
+                // fresh pair array with two properties.
+                layout.add(if range.is_some() { 4 } else { 1 }, 0)?;
             }
+            layout.element(i, range, input_len)?;
             if let Some(id) = pattern.name(i) {
                 let letters = pattern.letters(id).ok_or(Fault::InvalidState)?;
                 layout.named = true;
@@ -107,9 +234,30 @@ impl Layout {
         Ok(layout)
     }
 
+    fn element<E>(
+        &mut self,
+        i: u32,
+        range: Option<Range<usize>>,
+        input_len: usize,
+    ) -> Result<(), Fault<E>> {
+        let digits =
+            usize::try_from(i.checked_ilog10().unwrap_or(0)).map_err(|_| Fault::Overflow)?;
+        let key = digits.saturating_add(1);
+        if let Some(range) = range {
+            if range.start > range.end || range.end > input_len {
+                return Err(Fault::InvalidState);
+            }
+            if range != (0..input_len) {
+                return self.add(3, key.checked_add(range.len()).ok_or(Fault::Overflow)?);
+            }
+        }
+        self.add(2, key)
+    }
+
     fn add<E>(&mut self, slots: usize, units: usize) -> Result<(), Fault<E>> {
-        self.slots = self.slots.checked_add(slots).ok_or(Fault::Overflow)?;
+        let slots = self.slots.checked_add(slots).ok_or(Fault::Overflow)?;
         self.units = self.units.checked_add(units).ok_or(Fault::Overflow)?;
+        self.slots = slots;
         Ok(())
     }
 }
