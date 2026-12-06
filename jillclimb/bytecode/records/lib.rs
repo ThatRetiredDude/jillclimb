@@ -199,8 +199,8 @@ records! {
     34 => DeleteProperty { dst: Register, object: Register, key: Register; strict: bool },
     35 => DeleteName { dst: Register, name: ConstantId },
     36 => ToString { dst: Register, src: Register },
-    37 => ForInStart { dst: Register, object: Register },
-    38 => ForInNext { dst: Register, enumerator: Register },
+    37 => ForInStart { dst: Cursor, object: Register },
+    38 => ForInNext { dst: Register, enumerator: Cursor },
     39 => DefineMethod { object: Register, key: Register, function: FunctionId; kind: MethodKind },
     40 => Arguments { dst: Register; mapped: bool },
     // Source followed by count excluded property keys. The result is a preallocated object.
@@ -236,6 +236,7 @@ impl Selector for bool {
 
 operators!(Declaration {
     Var = 0, Let = 1, Const = 2, FunctionName = 3, BodyVarCopy = 4, BodyVarShared = 5,
+    LegacyVar = 6, GlobalFunction = 7,
 });
 operators!(UnaryOp {
     Plus = 0, Minus = 1, Not = 2, BitNot = 3, Void = 4, Typeof = 5,
@@ -252,6 +253,24 @@ operators!(Condition { Truthy = 0, Falsy = 1, Nullish = 2, NotNullish = 3 });
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Register(pub u32);
+
+/// Private enumeration state, numbered backwards from the end of this frame.
+/// No ordinary register operand or argument window can address its slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cursor(pub u32);
+
+impl Cursor {
+    /// Pass the verified register count of the current function or script.
+    pub const fn register(self, registers: u32) -> Option<Register> {
+        let Some(last) = registers.checked_sub(1) else {
+            return None;
+        };
+        match last.checked_sub(self.0) {
+            Some(slot) => Some(Register(slot)),
+            None => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConstantId(pub u32);

@@ -7,7 +7,7 @@ use core::ops::Range;
 use module_rows::verify as verify_module;
 use policy::{Budget, Fault, Host, Resource};
 use records::{
-    CONSTANT_BYTES, Constant, ConstantId, Declaration, Encoding, FUNCTION_BYTES, Function,
+    CONSTANT_BYTES, Constant, ConstantId, Cursor, Declaration, Encoding, FUNCTION_BYTES, Function,
     FunctionId, FunctionKind, INSTRUCTION_BYTES, Instruction, MethodKind, Register, Target,
 };
 use sections::{CompileOptions, Goal, Image, Layout};
@@ -53,7 +53,11 @@ impl Verifier<'_> {
             return Err(Fault::InvalidState);
         }
         self.region = start..end;
-        self.layout.registers = registers;
+        let mut frame = RegisterUse {
+            count: registers,
+            private_start: registers,
+            ordinary_end: 0,
+        };
         self.var_prefix = 0;
         self.prologue = Prologue::Entry;
         self.generator_start = if self.kind.is_some_and(FunctionKind::is_generator) {
@@ -67,7 +71,12 @@ impl Verifier<'_> {
             if let Instruction::Template { first, count, .. } = instruction {
                 self.template(host, budget, first, count)?;
             }
-            if !self.valid(instruction, index, index.checked_add(1) == Some(end)) {
+            if !self.valid(
+                &mut frame,
+                instruction,
+                index,
+                index.checked_add(1) == Some(end),
+            ) {
                 return Err(Fault::InvalidState);
             }
         }
@@ -129,7 +138,13 @@ impl Verifier<'_> {
         Ok(())
     }
 
-    fn valid(&mut self, instruction: Instruction, index: u32, last: bool) -> bool {
+    fn valid(
+        &mut self,
+        frame: &mut RegisterUse,
+        instruction: Instruction,
+        index: u32,
+        last: bool,
+    ) -> bool {
         if last
             && !matches!(
                 instruction,
@@ -142,6 +157,13 @@ impl Verifier<'_> {
             if self.module
                 && self.kind.is_none()
                 && (self.prologue == Prologue::Entry || kind == Declaration::Var)
+            {
+                return false;
+            }
+            if matches!(kind, Declaration::LegacyVar | Declaration::GlobalFunction)
+                && (self.kind.is_some()
+                    || self.prologue != Prologue::Entry
+                    || (self.strict && kind == Declaration::LegacyVar))
             {
                 return false;
             }
@@ -166,17 +188,14 @@ impl Verifier<'_> {
         } else {
             self.prologue = Prologue::Done;
         }
-        let register = |id: Register| id.0 < self.layout.registers;
+        let mut register = |id: Register| frame.register(id);
         match instruction {
             Instruction::LoadConstant { dst, constant } => {
                 register(dst) && constant.0 < self.layout.constants
             }
+            Instruction::ForInStart { dst, object } => register(object) && frame.cursor(dst),
+            Instruction::ForInNext { dst, enumerator } => register(dst) && frame.cursor(enumerator),
             Instruction::Unary { dst, src, .. }
-            | Instruction::ForInStart { dst, object: src }
-            | Instruction::ForInNext {
-                dst,
-                enumerator: src,
-            }
             | Instruction::ToString { dst, src }
             | Instruction::Move { dst, src }
             | Instruction::ToPropertyKey { dst, src } => register(dst) && register(src),
@@ -332,6 +351,32 @@ impl Verifier<'_> {
             self.instruction(target.0),
             None | Some(Instruction::Declare { .. })
         )
+    }
+}
+
+/// Track the two ends in a single pass. Check either order of use, including
+/// unreachable instructions and the last slot of every contiguous window.
+struct RegisterUse {
+    count: u32,
+    private_start: u32,
+    ordinary_end: u32,
+}
+
+impl RegisterUse {
+    fn register(&mut self, id: Register) -> bool {
+        let Some(end) = id.0.checked_add(1) else {
+            return false;
+        };
+        self.ordinary_end = self.ordinary_end.max(end);
+        self.ordinary_end <= self.private_start
+    }
+
+    fn cursor(&mut self, id: Cursor) -> bool {
+        let Some(slot) = id.register(self.count) else {
+            return false;
+        };
+        self.private_start = self.private_start.min(slot.0);
+        self.ordinary_end <= self.private_start
     }
 }
 

@@ -7,9 +7,9 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Declaration,
-    Function, FunctionId, FunctionKind, Instruction, Layout, Limbs, MethodKind, Register, Sections,
-    Target, Text, UnaryOp,
+    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Cursor,
+    Declaration, Function, FunctionId, FunctionKind, Instruction, Layout, Limbs, MethodKind,
+    Register, Sections, Target, Text, UnaryOp,
 };
 use bytecode::{Goal, ModuleEntry, ModuleEntryId, Program};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -1116,5 +1116,156 @@ fn template_pairs() {
         if let Ok(program) = result {
             assert_eq!(program.verify_work(), 7);
         }
+    }
+}
+
+fn verify_regions(
+    options: CompileOptions,
+    script: &[Instruction],
+    function: &[Instruction],
+) -> Result<Program<Vec<u8>>, Fault<TryReserveError>> {
+    let layout = Layout {
+        registers: 4,
+        constants: 1,
+        instructions: u32::try_from(script.len() + function.len()).unwrap(),
+    };
+    let sections = Sections {
+        functions: u32::from(!function.is_empty()),
+        ..Sections::default()
+    };
+    let mut budget = Budget::new(&Policy::default());
+    let (mut code, mut guard) = ready(Builder::with_sections(
+        &Storage,
+        &mut budget,
+        "",
+        options,
+        layout,
+        sections,
+    ))?;
+    code.constant(Constant::String(Text { start: 0, len: 0 }))
+        .unwrap();
+    if !function.is_empty() {
+        code.function(Function {
+            kind: FunctionKind::Normal,
+            strict: options.strict || options.goal == Goal::Module,
+            entry: Target(u32::try_from(script.len()).unwrap()),
+            registers: 4,
+            length: 0,
+            name: None,
+            source_start: 0,
+            source_end: 0,
+        })
+        .unwrap();
+    }
+    for &op in script.iter().chain(function) {
+        code.emit(op).unwrap();
+    }
+    code.finish(&Storage, &mut guard)
+}
+
+/// Enumeration cursors cannot escape into ordinary operations, including
+/// contiguous windows, regardless of the order in which slots are used.
+#[test]
+fn private_cursors() {
+    let options = CompileOptions::default();
+    let src = Register(0);
+    let dst = Register(1);
+    let ret = Instruction::Return { src };
+    let start = |slot| Instruction::ForInStart {
+        dst: Cursor(slot),
+        object: src,
+    };
+    let next = Instruction::ForInNext {
+        dst,
+        enumerator: Cursor(1),
+    };
+    let last = Instruction::Return { src: Register(3) };
+    let valid = verify_regions(options, &[start(1), next, ret], &[last]).unwrap();
+    assert_eq!(valid.instruction(Target(1)), Some(next));
+    verify_regions(options, &[last], &[start(1), next, ret]).unwrap();
+    let call = |count| Instruction::Call {
+        dst,
+        callee: src,
+        count,
+    };
+    verify_regions(options, &[call(0), start(1), ret], &[]).unwrap();
+    for ops in [
+        [start(0), next, last],
+        [last, start(0), ret],
+        [start(3), next, ret],
+        [start(4), next, ret],
+        [start(u32::MAX), next, ret],
+        [call(1), start(1), ret],
+        [next, call(1), ret],
+        [
+            Instruction::CopyDataProperties { dst, src, count: 2 },
+            next,
+            ret,
+        ],
+        [
+            Instruction::Construct {
+                dst,
+                callee: src,
+                count: 2,
+            },
+            next,
+            ret,
+        ],
+        [
+            Instruction::CallEval {
+                dst,
+                callee: src,
+                count: 1,
+                strict: false,
+            },
+            next,
+            ret,
+        ],
+        [
+            next,
+            Instruction::Move {
+                dst,
+                src: Register(2),
+            },
+            ret,
+        ],
+        [Instruction::NewObject { dst: Register(2) }, next, ret],
+    ] {
+        assert!(
+            matches!(verify_regions(options, &ops, &[]), Err(Fault::InvalidState)),
+            "{ops:?}"
+        );
+    }
+    assert_eq!(Cursor(0).register(0), None);
+    assert_eq!(Cursor(u32::MAX).register(u32::MAX), None);
+    assert_eq!(Cursor(1).register(4), Some(Register(2)));
+}
+
+/// Only script entry may request global function or Annex B declarations.
+/// Only the latter require a sloppy context.
+#[test]
+fn global_declarations() {
+    let sloppy = CompileOptions::default();
+    let strict = CompileOptions {
+        strict: true,
+        ..sloppy
+    };
+    let module = CompileOptions {
+        goal: Goal::Module,
+        ..sloppy
+    };
+    let name = ConstantId(0);
+    let ret = Instruction::Return { src: Register(0) };
+    for kind in [Declaration::LegacyVar, Declaration::GlobalFunction] {
+        let declare = Instruction::Declare { name, kind };
+        let prologue = [declare, ret];
+        verify_regions(sloppy, &prologue, &[]).unwrap();
+        assert_eq!(
+            verify_regions(strict, &prologue, &[]).is_ok(),
+            kind == Declaration::GlobalFunction
+        );
+        assert!(verify_regions(module, &prologue, &[]).is_err());
+        assert!(verify_regions(sloppy, &[ret], &prologue).is_err());
+        assert!(verify_regions(sloppy, &[Instruction::EnterScope, declare, ret], &[]).is_err());
     }
 }
