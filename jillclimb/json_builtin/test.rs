@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::future::{Future, pending};
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
@@ -20,7 +21,8 @@ use value::{ObjectId, PropertyKey, StringId, Value};
 struct TestHost {
     request: Cell<Request>,
     skip: Cell<usize>,
-    cancelled: Cell<bool>,
+    cancelled: Rc<Cell<bool>>,
+    cancel_drop: Rc<Cell<bool>>,
 }
 
 impl Host for TestHost {
@@ -45,7 +47,7 @@ impl HeapHost for TestHost {
 }
 
 impl JsonHost for TestHost {
-    type JsonBuffer = Vec<JsonRecord>;
+    type JsonBuffer = Scratch;
 
     async fn json_buffer(&self, count: usize) -> Result<Self::JsonBuffer, Refusal> {
         let mode = if self.skip.get() > 0 {
@@ -65,7 +67,34 @@ impl JsonHost for TestHost {
                 count
             }
         };
-        Ok(vec![JsonRecord::default(); count])
+        Ok(Scratch {
+            records: vec![JsonRecord::default(); count],
+            cancelled: Rc::clone(&self.cancelled),
+            cancel_drop: Rc::clone(&self.cancel_drop),
+        })
+    }
+}
+
+struct Scratch {
+    records: Vec<JsonRecord>,
+    cancelled: Rc<Cell<bool>>,
+    cancel_drop: Rc<Cell<bool>>,
+}
+impl AsRef<[JsonRecord]> for Scratch {
+    fn as_ref(&self) -> &[JsonRecord] {
+        &self.records
+    }
+}
+impl AsMut<[JsonRecord]> for Scratch {
+    fn as_mut(&mut self) -> &mut [JsonRecord] {
+        &mut self.records
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.cancel_drop.replace(false) {
+            self.cancelled.set(true);
+        }
     }
 }
 
@@ -922,5 +951,216 @@ fn scoped_work() {
             assert!(budget.used(Resource::MemoryBytes) > memory);
         }
         assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
+    }
+}
+
+/// Refusing or dropping a scratch request after materialization and
+/// before the first reviver must not publish the parsed graph or its keys.
+#[test]
+fn first_reviver_stays_transactional() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut test = Fixture::new(&policy);
+        let params = [
+            Value::String(test.source(r#"{"unpublished":[0]}"#)),
+            Value::Object(test.callable()),
+        ];
+        ready(test.heap.reserve(&test.host, &mut test.budget, 32, 64)).unwrap();
+        let mut scope = json_builtin::WorkScope::new(&mut test.budget);
+        let (budget, work) = scope.split();
+        let memory = budget.used(Resource::MemoryBytes);
+        for skip in [1, 2] {
+            for request in [
+                Request::Refuse,
+                Request::Short,
+                Request::Long,
+                Request::Suspend,
+            ] {
+                test.host.skip.set(skip);
+                test.host.request.set(request);
+                {
+                    let future = json_builtin::begin(
+                        &test.host,
+                        budget,
+                        &mut test.heap,
+                        work,
+                        JsonMethod::Parse,
+                        arguments(&params),
+                    );
+                    let result = pin!(future).poll(&mut Context::from_waker(Waker::noop()));
+                    match request {
+                        Request::Refuse => {
+                            assert!(matches!(result, Poll::Ready(Err(Fault::Host(Refusal)))))
+                        }
+                        Request::Suspend => assert!(result.is_pending()),
+                        _ => assert!(matches!(result, Poll::Ready(Err(Fault::Capacity)))),
+                    }
+                }
+                assert_eq!(work.end(), 0);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+                assert_eq!(budget.used(Resource::MemoryBytes), memory);
+                assert!(
+                    test.heap
+                        .find(&test.host, budget, &b"unpublished".map(u16::from))
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        test.host.request.set(Request::Exact);
+        let step = ready(json_builtin::begin(
+            &test.host,
+            budget,
+            &mut test.heap,
+            work,
+            JsonMethod::Parse,
+            arguments(&params),
+        ))
+        .unwrap();
+        assert!(matches!(step, CallStep::Call { .. }));
+        drop(scope);
+        assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
+    }
+}
+
+/// Every reviver on a deep chain runs in postorder without growing
+/// the native stack, including callbacks on the ancestor containers.
+#[test]
+fn deep_postorder_callbacks() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let mut test = Fixture::new(&Policy::default());
+            let depth = 4096;
+            let input = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            let params = [
+                Value::String(test.source(&input)),
+                Value::Object(test.callable()),
+            ];
+            let mut scope = json_builtin::WorkScope::new(&mut test.budget);
+            let (budget, work) = scope.split();
+            let mut step = ready(json_builtin::begin(
+                &test.host,
+                budget,
+                &mut test.heap,
+                work,
+                JsonMethod::Parse,
+                arguments(&params),
+            ))
+            .unwrap();
+            for position in 0..=depth {
+                let CallStep::Call {
+                    args: call::Arguments::Three([_, value, _]),
+                    resume,
+                    ..
+                } = step
+                else {
+                    panic!("missing callback {position}")
+                };
+                if position == 0 {
+                    assert_eq!(value, Value::Number(0.0));
+                } else {
+                    assert!(matches!(value, Value::Object(_)));
+                }
+                step = ready(json_builtin::resume(
+                    &test.host,
+                    budget,
+                    &mut test.heap,
+                    work,
+                    resume,
+                    arguments(&params),
+                    Ok(value),
+                ))
+                .unwrap();
+            }
+            assert!(matches!(
+                step,
+                CallStep::Complete(BuiltinStep::Return(Value::Object(_)))
+            ));
+            assert_eq!(work.end(), 0);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Cancellation while releasing the root scratch buffer must override
+/// both a guest return and a guest throw under either policy preset.
+#[test]
+fn cancellation_during_final_reviver_cleanup() {
+    let mut missed = Vec::new();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for reply in [Ok(Value::Boolean(true)), Err(Value::Null)] {
+            let mut t = Fixture::new(&policy);
+            let params = [Value::String(t.source("true")), Value::Object(t.callable())];
+            ready(t.heap.reserve(&t.host, &mut t.budget, 32, 64)).unwrap();
+            let mut scope = json_builtin::WorkScope::new(&mut t.budget);
+            let (budget, work) = scope.split();
+            let before = budget.used(Resource::MemoryBytes);
+            let step = ready(json_builtin::begin(
+                &t.host,
+                budget,
+                &mut t.heap,
+                work,
+                JsonMethod::Parse,
+                arguments(&params),
+            ))
+            .unwrap();
+            let CallStep::Call { resume, .. } = step else {
+                panic!()
+            };
+            t.host.cancel_drop.set(true);
+            let result = ready(json_builtin::resume(
+                &t.host,
+                budget,
+                &mut t.heap,
+                work,
+                resume,
+                arguments(&params),
+                reply,
+            ));
+            assert_eq!(work.end(), 0);
+            assert_eq!(budget.used(Resource::MemoryBytes), before);
+            assert!(t.host.cancelled.replace(false));
+            if !matches!(result, Err(Fault::Cancelled))
+                || !matches!(budget.status::<Refusal>(), Err(Fault::Cancelled))
+            {
+                missed.push(result);
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+/// Destruction of parse or render storage can cancel the request.
+/// No new name or output string becomes visible in that case.
+#[test]
+fn cleanup_precedes_publication() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for method in [JsonMethod::Parse, JsonMethod::Stringify] {
+            let mut test = Fixture::new(&policy);
+            let (value, private) = if method == JsonMethod::Parse {
+                (Value::String(test.source(r#"{"fresh":1}"#)), "fresh")
+            } else {
+                (Value::Number(987_654.0), "987654")
+            };
+            ready(test.heap.reserve(&test.host, &mut test.budget, 32, 64)).unwrap();
+            let before = test.budget.used(Resource::MemoryBytes);
+            test.host.cancel_drop.set(true);
+            assert_eq!(test.invoke(method, &[value]), Err(Fault::Cancelled));
+            assert_eq!(test.budget.used(Resource::MemoryBytes), before);
+            assert!(test.host.cancelled.replace(false));
+            assert!(matches!(
+                test.budget.status::<Refusal>(),
+                Err(Fault::Cancelled)
+            ));
+            let key: Vec<_> = private.encode_utf16().collect();
+            let mut inspection = Budget::new(&policy);
+            assert!(
+                test.heap
+                    .find(&test.host, &mut inspection, &key)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }

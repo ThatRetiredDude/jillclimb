@@ -314,7 +314,8 @@ where
     }
     let len = render(host, budget, plan.parts()?, gap, |id| heap.string(id), None)?;
     heap.reserve(host, budget, 1, len).await?;
-    let result = heap.create_string(host, budget, len, |strings, output, budget| {
+    let mut batch = heap.batch();
+    let result = batch.create_string(host, budget, len, |strings, output, budget| {
         render(
             host,
             budget,
@@ -324,6 +325,9 @@ where
             Some(output),
         )
     })?;
+    plan.work.truncate(budget, plan.base)?;
+    budget.check(host)?;
+    batch.commit();
     Ok(BuiltinStep::Return(Value::String(result)))
 }
 

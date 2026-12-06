@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/json",
+        "//jillclimb/json_revive",
         "//jillclimb/json_stringify",
         "//jillclimb/json_work",
         "//jillclimb/number_parse",
@@ -27,6 +28,22 @@ host_test(
         ":json_builtin",
         "//jillclimb/call",
         "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "callbacks_test",
+    src = "callbacks.rs",
+    deps = [
+        ":json_builtin",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/property",

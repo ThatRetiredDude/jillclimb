@@ -4,6 +4,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::num::NonZeroUsize;
 use core::pin::pin;
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
@@ -18,11 +19,18 @@ use value::{PropertyKey, StringId, Value};
 
 pub use json_work::{JsonHost, JsonRecord, Work, WorkScope};
 
-/// Conversion of the first argument can invoke a getter or a guest function.
+/// Only the topmost active JSON call can resume using these records.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
-    method: JsonMethod,
-    input: primitive::Resume,
+    base: usize,
+    end: usize,
+    next: Next,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    Input(JsonMethod, primitive::Resume),
+    Revive(json_revive::Resume),
 }
 
 /// Reserve the upper bound before beginning the batch. Interned strings and
@@ -31,6 +39,7 @@ pub struct Resume {
 struct Layout {
     slots: usize,
     units: usize,
+    longest_token: usize,
 }
 
 impl Layout {
@@ -52,6 +61,9 @@ impl Layout {
         for slot in records {
             let record = slot.parsed().ok_or(Fault::InvalidState)?;
             budget.charge(host, Resource::Fuel, 1)?;
+            if !matches!(record.kind(), Kind::Array(_) | Kind::Object) {
+                layout.longest_token = layout.longest_token.max(record.span().len());
+            }
             match record.kind() {
                 Kind::Array(_) | Kind::Object => layout.add(1, 0)?,
                 Kind::String(text) => layout.add(1, text.units())?,
@@ -78,7 +90,7 @@ pub async fn call<H>(
 where
     H: JsonHost,
 {
-    let mut scope = WorkScope::new(budget);
+    let mut scope = WorkScope::direct(budget);
     let (budget, work) = scope.split();
     let step = pin!(begin(host, budget, heap, work, method, call)).await?;
     if let CallStep::Complete(outcome) = step {
@@ -105,7 +117,8 @@ where
     if call.new_target.is_some() {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
-    let mut guard = work.guard(budget, work.end())?;
+    let base = work.end();
+    let mut guard = work.guard(budget, base)?;
     let (budget, work) = guard.split();
     let value = call.arg(0);
     let step = match method {
@@ -122,6 +135,9 @@ where
             CallStep::Complete(result)
         }
         JsonMethod::Parse | JsonMethod::RawJson => {
+            if !work.callbacks() && matches!(value, Value::Object(_)) {
+                return Err(Fault::Unsupported);
+            }
             let input = pin!(primitive::begin(host, budget, heap, value, Hint::String)).await?;
             pin!(converted(
                 host,
@@ -135,11 +151,7 @@ where
             .await?
         }
     };
-    budget.check(host)?;
-    if !matches!(step, CallStep::Complete(_)) {
-        guard.suspend();
-    }
-    Ok(step)
+    finish(host, guard, base, step)
 }
 
 pub async fn resume<H>(
@@ -154,24 +166,52 @@ pub async fn resume<H>(
 where
     H: JsonHost,
 {
-    let mut guard = work.guard(budget, work.end())?;
-    let (budget, work) = guard.split();
-    let input = pin!(primitive::resume(host, budget, heap, resume.input, result)).await?;
-    let step = pin!(converted(
-        host,
-        budget,
-        heap,
-        work,
-        resume.method,
-        call.arg(1),
-        input
-    ))
-    .await?;
-    budget.check(host)?;
-    if !matches!(step, CallStep::Complete(_)) {
-        guard.suspend();
+    if work.end() != resume.end {
+        return Err(Fault::InvalidState);
     }
-    Ok(step)
+    let mut guard = work.guard(budget, resume.base)?;
+    let (budget, work) = guard.split();
+    let step = match resume.next {
+        Next::Input(method, next) => {
+            let input = pin!(primitive::resume(host, budget, heap, next, result)).await?;
+            pin!(converted(
+                host,
+                budget,
+                heap,
+                work,
+                method,
+                call.arg(1),
+                input
+            ))
+            .await?
+        }
+        Next::Revive(next) => pin!(json_revive::resume(host, budget, heap, work, next, result))
+            .await?
+            .map_resume(Next::Revive),
+    };
+    finish(host, guard, resume.base, step)
+}
+
+fn finish<H>(
+    host: &H,
+    mut guard: json_work::Guard<'_, H>,
+    base: usize,
+    step: CallStep<Next>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: JsonHost,
+{
+    let (budget, work) = guard.split();
+    if let CallStep::Complete(outcome) = step {
+        // The host can cancel when its buffer is destroyed.
+        work.truncate(budget, base)?;
+        budget.check(host)?;
+        return Ok(CallStep::Complete(outcome));
+    }
+    budget.check(host)?;
+    let end = work.end();
+    guard.suspend();
+    Ok(step.map_resume(|next| Resume { base, end, next }))
 }
 
 async fn converted<H>(
@@ -182,24 +222,25 @@ async fn converted<H>(
     method: JsonMethod,
     reviver: Value,
     step: CallStep<primitive::Resume>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<CallStep<Next>, Fault<H::Error>>
 where
     H: JsonHost,
 {
     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-        return Ok(step.map_resume(|input| Resume { method, input }));
+        return Ok(step.map_resume(|input| Next::Input(method, input)));
     };
     budget.charge(host, Resource::Fuel, 1)?;
     let Some(source) = Source::new(value)? else {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     };
-    let outcome = if method == JsonMethod::Parse {
-        pin!(parse(host, budget, heap, work, &source, reviver)).await?
+    let interned = matches!(value, Value::String(_));
+    if method == JsonMethod::Parse {
+        pin!(parse(host, budget, heap, work, &source, interned, reviver)).await
     } else {
-        let interned = matches!(value, Value::String(_));
-        pin!(raw(host, budget, heap, &source, interned)).await?
-    };
-    Ok(CallStep::Complete(outcome))
+        Ok(CallStep::Complete(
+            pin!(raw(host, budget, heap, &source, interned)).await?,
+        ))
+    }
 }
 
 async fn parse<H>(
@@ -208,8 +249,9 @@ async fn parse<H>(
     heap: &mut Heap<H>,
     work: &mut Work<H>,
     source: &Source,
+    interned: bool,
     reviver: Value,
-) -> Result<BuiltinStep, Fault<H::Error>>
+) -> Result<CallStep<Next>, Fault<H::Error>>
 where
     H: JsonHost,
 {
@@ -217,7 +259,7 @@ where
         budget.charge(host, Resource::Fuel, 1)
     }) {
         Ok(count) => count,
-        Err(error) => return parse_error(error),
+        Err(error) => return Ok(CallStep::Complete(parse_error(error)?)),
     };
     let range = pin!(work.extend(host, budget, count)).await?;
     let records = work.records_mut(host, budget, range.clone())?;
@@ -226,23 +268,43 @@ where
     }) {
         Ok(parsed) if parsed == count => {}
         Ok(_) => return Err(Fault::InvalidState),
-        Err(error) => return parse_error(error),
+        Err(error) => return Ok(CallStep::Complete(parse_error(error)?)),
     }
-    // TODO(anp) InternalizeJSONProperty needs resumable guest calls.
-    if let Value::Object(object) = reviver
+    let mut layout = Layout::measure(host, budget, records)?;
+    let callback = if let Value::Object(object) = reviver
         && heap.kind(object)?.is_callable()
     {
-        return Err(Fault::Unsupported);
-    }
-    let layout = Layout::measure(host, budget, records)?;
-    heap.reserve(host, budget, layout.slots, layout.units)
-        .await?;
+        if !work.callbacks() {
+            return Err(Fault::Unsupported);
+        }
+        let (slots, units) = json_revive::capacity(layout.longest_token).ok_or(Fault::Overflow)?;
+        layout.add(slots, units)?;
+        if !interned {
+            layout.add(1, source.units(heap.strings()?)?.len())?;
+        }
+        Some(object)
+    } else {
+        None
+    };
+    pin!(heap.reserve(host, budget, layout.slots, layout.units)).await?;
     let mut batch = heap.batch();
+    let base = range.start;
     let records = work.records_mut(host, budget, range)?;
     let value = materialize(host, budget, &mut batch, source, records)?;
+    let step = if let Some(reviver) = callback {
+        let text = source.intern(host, budget, &mut batch)?;
+        pin!(json_revive::begin(
+            host, budget, &mut batch, work, base, text, reviver
+        ))
+        .await?
+        .map_resume(Next::Revive)
+    } else {
+        work.truncate(budget, base)?;
+        CallStep::Complete(BuiltinStep::Return(value))
+    };
     budget.check(host)?;
     batch.commit();
-    Ok(BuiltinStep::Return(value))
+    Ok(step)
 }
 
 fn materialize<H>(
@@ -293,20 +355,30 @@ where
                 )?)
             }
         };
-        record.value = value;
+        record.value.initial = value;
         let (parent, key) = match record.member() {
             Member::Root => continue,
             Member::Property { parent, key } => (parent, decode(host, budget, heap, source, key)?),
             Member::Element { parent, index } => (parent, heap.intern_index(host, budget, index)?),
         };
-        let Value::Object(object) = records
-            .get(parent)
-            .and_then(JsonRecord::parsed)
-            .ok_or(Fault::InvalidState)?
-            .value
-        else {
+        record.value.name = Some(key);
+        if parent >= position {
+            return Err(Fault::InvalidState);
+        }
+        let parent = records
+            .get_mut(parent)
+            .and_then(Slot::parsed_mut)
+            .ok_or(Fault::InvalidState)?;
+        let Value::Object(object) = parent.value.initial else {
             return Err(Fault::InvalidState);
         };
+        let child = NonZeroUsize::new(position).ok_or(Fault::InvalidState)?;
+        let previous = parent.value.last.replace(child);
+        let record = records
+            .get_mut(position)
+            .and_then(Slot::parsed_mut)
+            .ok_or(Fault::InvalidState)?;
+        record.value.previous = previous;
         // Even "__proto__" denotes an own data property. Redefinition keeps
         // the first insertion position and replaces the value of a duplicate.
         if !heap.define(
@@ -323,7 +395,8 @@ where
         .first()
         .and_then(JsonRecord::parsed)
         .ok_or(Fault::InvalidState)?
-        .value)
+        .value
+        .initial)
 }
 
 fn decode<H>(
@@ -365,6 +438,7 @@ where
     let mut layout = Layout {
         slots: 3,
         units: name.len(),
+        longest_token: 0,
     };
     if !interned {
         layout.add(1, units.len())?;

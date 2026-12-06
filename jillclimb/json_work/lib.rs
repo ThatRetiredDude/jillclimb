@@ -5,12 +5,13 @@
 
 use core::convert::Infallible;
 use core::future::Future;
+use core::num::NonZeroUsize;
 use core::ops::Range;
 use core::pin::pin;
 
 use access::Get;
 use coerce::Text;
-use heap::{Heap, HeapHost, OwnKeys};
+use heap::{Heap, HeapHost, ObjectKind, OwnKeys};
 use json::{Record, Slot};
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, PropertyKey, StringId, Value};
@@ -40,8 +41,16 @@ impl<'a, H: JsonHost> WorkScope<'a, H> {
                 buffer: None,
                 capacity: 0,
                 used: 0,
+                callbacks: true,
             },
         }
+    }
+
+    /// A direct embedder call cannot transfer control to the guest VM.
+    pub const fn direct(budget: &'a mut Budget) -> Self {
+        let mut scope = Self::new(budget);
+        scope.work.callbacks = false;
+        scope
     }
 
     pub const fn split(&mut self) -> (&mut Budget, &mut Work<H>) {
@@ -62,9 +71,14 @@ pub struct Work<H: JsonHost> {
     buffer: Option<H::JsonBuffer>,
     capacity: usize,
     used: usize,
+    callbacks: bool,
 }
 
 impl<H: JsonHost> Work<H> {
+    pub const fn callbacks(&self) -> bool {
+        self.callbacks
+    }
+
     pub const fn end(&self) -> usize {
         self.used
     }
@@ -184,6 +198,41 @@ impl<H: JsonHost> Work<H> {
         Ok(position)
     }
 
+    /// Capture enumerable names before guest code can alter the object.
+    pub async fn names(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        object: ObjectId,
+    ) -> Result<Range<usize>, Fault<H::Error>> {
+        let base = self.used;
+        // A revived string wrapper can have virtual indexed properties.
+        if let ObjectKind::String(text) = heap.kind(object)? {
+            let slots = heap
+                .string(text)?
+                .len()
+                .checked_add(1)
+                .ok_or(Fault::Overflow)?;
+            let units = slots.checked_mul(10).ok_or(Fault::Overflow)?;
+            pin!(heap.reserve(host, budget, slots, units)).await?;
+        }
+        let mut batch = heap.batch();
+        let mut keys = batch.own_keys(host, budget, object)?;
+        while let Some(key) = keys.next(host, budget, &mut batch)? {
+            if let PropertyKey::String(name) = key
+                && batch
+                    .own(host, budget, object, key)?
+                    .is_some_and(|p| p.enumerable)
+            {
+                pin!(self.push(host, budget, Entry::Key(Key::Name(name)))).await?;
+            }
+        }
+        budget.check(host)?;
+        batch.commit();
+        Ok(base..self.used)
+    }
+
     pub fn truncate<E>(&mut self, budget: &mut Budget, end: usize) -> Result<(), Fault<E>> {
         if end > self.used {
             return Err(Fault::InvalidState);
@@ -235,7 +284,7 @@ impl JsonRecord {
         self.0
     }
 
-    pub const fn parsed(&self) -> Option<&Record<Value>> {
+    pub const fn parsed(&self) -> Option<&Record<Original>> {
         if let Entry::Parsed(ref record) = self.0 {
             Some(record)
         } else {
@@ -244,14 +293,14 @@ impl JsonRecord {
     }
 }
 
-impl From<Record<Value>> for JsonRecord {
-    fn from(value: Record<Value>) -> Self {
+impl From<Record<Original>> for JsonRecord {
+    fn from(value: Record<Original>) -> Self {
         Self(Entry::Parsed(value))
     }
 }
 
-impl Slot<Value> for JsonRecord {
-    fn parsed_mut(&mut self) -> Option<&mut Record<Value>> {
+impl Slot<Original> for JsonRecord {
+    fn parsed_mut(&mut self) -> Option<&mut Record<Original>> {
         if let Entry::Parsed(ref mut record) = self.0 {
             Some(record)
         } else {
@@ -264,9 +313,37 @@ impl Slot<Value> for JsonRecord {
 pub enum Entry {
     #[default]
     Empty,
-    Parsed(Record<Value>),
+    Parsed(Record<Original>),
     Key(Key),
     Part(Part),
+    Visit(Visit),
+}
+
+/// Children link back through their siblings in reverse source order.
+/// The first matching name is the last occurrence of a duplicate.
+#[derive(Clone, Copy, Default)]
+pub struct Original {
+    pub initial: Value,
+    pub name: Option<StringId>,
+    pub last: Option<NonZeroUsize>,
+    pub previous: Option<NonZeroUsize>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Visit {
+    pub holder: ObjectId,
+    pub name: StringId,
+    pub value: Value,
+    pub original: Option<usize>,
+    pub parent: Option<usize>,
+    pub children: Children,
+}
+
+#[derive(Clone, Copy)]
+pub enum Children {
+    None,
+    Array { next: u32, end: u32 },
+    Names { next: usize, end: usize },
 }
 
 /// A numeric replacer entry may name an inherited virtual string index
@@ -451,4 +528,30 @@ pub enum Cursor {
     Array { next: u32, end: u32 },
     Keys(OwnKeys),
     List(usize),
+}
+
+/// Both JSON algorithms use the original Object prototype and a fresh
+/// wrapper with one empty-name property. The caller reserves three slots.
+pub fn holder<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    value: Value,
+) -> Result<(ObjectId, StringId), Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let prototype = heap.intrinsic(intrinsic::Intrinsic::ObjectPrototype)?;
+    let object = heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
+    let key = heap.intern_str(host, budget, "")?;
+    if !heap.define(
+        host,
+        budget,
+        object,
+        PropertyKey::String(key),
+        property::Descriptor::data(value).into(),
+    )? {
+        return Err(Fault::InvalidState);
+    }
+    Ok((object, key))
 }
