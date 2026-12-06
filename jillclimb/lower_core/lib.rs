@@ -145,6 +145,14 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(target)
     }
 
+    /// Patch a branch to an already known instruction boundary.
+    pub fn patch(&mut self, from: Target, to: Target) -> Result<(), Fault<H::Error>> {
+        if let Some(builder) = &mut self.builder {
+            builder.patch(from, to).ok_or(Fault::InvalidState)?;
+        }
+        Ok(())
+    }
+
     pub fn constant(&mut self, value: Constant) -> Result<ConstantId, Fault<H::Error>> {
         let constant = ConstantId(self.layout.constants);
         self.layout.constants = self
@@ -171,4 +179,5 @@ pub enum Task {
     Node(Id),
     Statements(Id),
     Emit(Instruction),
+    Patch(Target),
 }

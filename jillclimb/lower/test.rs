@@ -6,7 +6,9 @@ use std::future::pending;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use bytecode::{CodeHost, CompileOptions, Constant, ConstantId};
+use bytecode::{
+    CodeHost, CompileOptions, Condition, Constant, ConstantId, Instruction, Register, Target,
+};
 use lower::{LowerFrame, LowerHost, lower};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use syntax::{Id, Kind, Node, Span};
@@ -204,4 +206,90 @@ fn numeric_spellings() {
             Some(Constant::Number(expected))
         );
     }
+}
+
+/// Both arms and a nested fallback must converge at the instruction following
+/// the conditional, leaving the selected value in the destination register.
+#[test]
+fn conditional_and_nullish() {
+    let source = "1 ? 2 : 3 ?? 4";
+    let number = |start, parent, next: Option<usize>| Node {
+        kind: Kind::Number,
+        token: Span {
+            start,
+            end: start + 1,
+        },
+        parent: Id::new(parent),
+        next: next.and_then(Id::new),
+        ..Node::default()
+    };
+    let mut nodes = [
+        number(0, 5, Some(1)),
+        number(4, 5, Some(4)),
+        number(8, 4, Some(3)),
+        number(13, 4, None),
+        Node {
+            kind: Kind::Binary,
+            parent: Id::new(5),
+            first_child: Id::new(2),
+            token: Span { start: 10, end: 12 },
+            subtree_start: 2,
+            ..Node::default()
+        },
+        Node {
+            kind: Kind::Conditional,
+            parent: Id::new(6),
+            first_child: Id::new(0),
+            ..Node::default()
+        },
+        Node {
+            kind: Kind::ExpressionStatement,
+            parent: Id::new(7),
+            first_child: Id::new(5),
+            ..Node::default()
+        },
+        Node {
+            kind: Kind::Script,
+            first_child: Id::new(6),
+            ..Node::default()
+        },
+    ];
+    for (index, node) in nodes.iter_mut().take(4).enumerate() {
+        node.subtree_start = u32::try_from(index).unwrap();
+    }
+    let mut budget = Budget::new(&Policy::default());
+    let Poll::Ready(Ok(program)) = poll(lower(
+        &Storage::default(),
+        &mut budget,
+        source,
+        CompileOptions::default(),
+        &nodes,
+    )) else {
+        panic!("lowering failed")
+    };
+    let test = Register(0);
+    assert_eq!(
+        program.instruction(Target(1)),
+        Some(Instruction::Branch {
+            test,
+            when: Condition::Falsy,
+            target: Target(4)
+        })
+    );
+    assert_eq!(
+        program.instruction(Target(3)),
+        Some(Instruction::Jump { target: Target(7) })
+    );
+    assert_eq!(
+        program.instruction(Target(5)),
+        Some(Instruction::Branch {
+            test,
+            when: Condition::NotNullish,
+            target: Target(7)
+        })
+    );
+    assert_eq!(
+        program.instruction(Target(7)),
+        Some(Instruction::Return { src: test })
+    );
 }

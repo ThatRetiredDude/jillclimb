@@ -3,12 +3,36 @@
 #![no_std]
 
 use bytecode::{
-    BinaryOp, Builder, CodeHost, CompileOptions, Constant, Goal, Instruction, Layout, Program,
-    Register, UnaryOp,
+    Builder, CodeHost, CompileOptions, Constant, Goal, Instruction, Layout, Program, Register,
 };
 use lower_core::{Pass, Slot, Task};
 use policy::{Budget, Fault};
 use syntax::{Kind, Node};
+
+/// Keep the host stack opaque while each lowering crate owns its steps.
+macro_rules! steps {
+    ($( $kind:ident($step:ty) ),+ $(,)?) => {
+        #[derive(Clone,Copy)]
+        enum Step {
+            $( $kind($step), )+
+        }
+
+        $(
+            impl Slot<$step> for LowerFrame {
+                fn make(dst:Register, step:$step) -> Self {
+                    Self {dst,step:Step::$kind(step)}
+                }
+                fn extract(self)->Option<(Register,$step)> {
+                    if let Step::$kind(step) = self.step {
+                        Some((self.dst,step))
+                    } else {
+                        None
+                    }
+                }
+            }
+        )+
+    };
+}
 
 const COMPLETION: Register = Register(0);
 
@@ -26,25 +50,18 @@ pub trait LowerHost: CodeHost {
 #[derive(Clone, Copy)]
 pub struct LowerFrame {
     dst: Register,
-    step: Task,
+    step: Step,
 }
 
 impl Default for LowerFrame {
     fn default() -> Self {
-        Self {
-            dst: COMPLETION,
-            step: Task::Finish,
-        }
+        Self::make(COMPLETION, Task::Finish)
     }
 }
 
-impl Slot<Task> for LowerFrame {
-    fn make(dst: Register, step: Task) -> Self {
-        Self { dst, step }
-    }
-    fn extract(self) -> Option<(Register, Task)> {
-        Some((self.dst, self.step))
-    }
+steps! {
+    Core(Task),
+    Expression(lower_expr::Step),
 }
 
 /// Lower the parser's postorder tree. The program retains no syntax nodes.
@@ -102,25 +119,29 @@ where
     }
     while let Some(LowerFrame { dst, step }) = pass.pop()? {
         match step {
-            Task::Finish => {
-                if root.kind == Kind::Module {
-                    pass.load(dst, Constant::Undefined)?;
+            Step::Expression(step) => lower_expr::resume(&mut pass, dst, step)?,
+            Step::Core(task) => match task {
+                Task::Finish => {
+                    if root.kind == Kind::Module {
+                        pass.load(dst, Constant::Undefined)?;
+                    }
+                    pass.emit(Instruction::Return { src: dst })?;
                 }
-                pass.emit(Instruction::Return { src: dst })?;
-            }
-            Task::Statements(id) => {
-                if let Some(next) = pass.node(id)?.next {
-                    pass.push(dst, Task::Statements(next))?;
+                Task::Statements(id) => {
+                    if let Some(next) = pass.node(id)?.next {
+                        pass.push(dst, Task::Statements(next))?;
+                    }
+                    pass.push(dst, Task::Node(id))?;
                 }
-                pass.push(dst, Task::Node(id))?;
-            }
-            Task::Node(id) => {
-                let node = pass.take(id)?;
-                visit(&mut pass, dst, node)?;
-            }
-            Task::Emit(instruction) => {
-                pass.emit(instruction)?;
-            }
+                Task::Node(id) => {
+                    let node = pass.take(id)?;
+                    visit(&mut pass, dst, node)?;
+                }
+                Task::Patch(branch) => pass.patch(branch, pass.current())?,
+                Task::Emit(instruction) => {
+                    pass.emit(instruction)?;
+                }
+            },
         }
     }
     pass.finish()
@@ -134,99 +155,21 @@ fn visit<H>(
 where
     H: LowerHost,
 {
-    let token = pass.token(node)?;
-    let first = || node.first_child.ok_or(Fault::InvalidState);
     if node.kind == Kind::Block {
         if let Some(id) = node.first_child {
             pass.push(dst, Task::Statements(id))?;
         }
         return Ok(());
     }
-    if node.kind == Kind::Empty {
+    if matches!(node.kind, Kind::Empty | Kind::Debugger) {
         return Ok(());
     }
-    if matches!(node.kind, Kind::ExpressionStatement | Kind::Group) {
-        return pass.push(dst, Task::Node(first()?));
-    }
-    if node.kind == Kind::Number {
-        let value = if pass.sizing() {
-            0.0
-        } else {
-            number(token.as_bytes(), || pass.charge(1))?
-        };
-        return pass.load(dst, Constant::Number(value));
-    }
-    if node.kind == Kind::Null {
-        return pass.load(dst, Constant::Null);
-    }
-    if node.kind == Kind::Boolean {
-        return match token {
-            "true" => pass.load(dst, Constant::Boolean(true)),
-            "false" => pass.load(dst, Constant::Boolean(false)),
-            _ => Err(Fault::InvalidState),
-        };
-    }
-    if node.kind == Kind::Unary {
-        let op = match token {
-            "+" => UnaryOp::Plus,
-            "-" => UnaryOp::Minus,
-            "!" => UnaryOp::Not,
-            "~" => UnaryOp::BitNot,
-            "void" => UnaryOp::Void,
-            _ => return Err(Fault::Unsupported),
-        };
-        pass.push(dst, Task::Emit(Instruction::Unary { dst, op, src: dst }))?;
-        return pass.push(dst, Task::Node(first()?));
-    }
-    if node.kind == Kind::Binary {
-        let op = match token {
-            "+" => BinaryOp::Add,
-            "-" => BinaryOp::Subtract,
-            "*" => BinaryOp::Multiply,
-            "/" => BinaryOp::Divide,
-            "%" => BinaryOp::Remainder,
-            _ => return Err(Fault::Unsupported),
-        };
-        let left = first()?;
-        let id = pass.node(left)?.next.ok_or(Fault::InvalidState)?;
-        let right = pass.after(dst)?;
-        pass.push(
-            dst,
-            Task::Emit(Instruction::Binary {
-                dst,
-                op,
-                left: dst,
-                right,
-            }),
-        )?;
-        pass.push(right, Task::Node(id))?;
-        return pass.push(dst, Task::Node(left));
-    }
-    // TODO(anp) lower additional syntax as its runtime operations land.
-    Err(Fault::Unsupported)
-}
-
-/// The scanner validates separators and excludes legacy numerals in strict code.
-fn number<E>(
-    token: &[u8],
-    mut charge: impl FnMut() -> Result<(), Fault<E>>,
-) -> Result<f64, Fault<E>> {
-    let (digits, radix) = match token {
-        [b'0', b'x' | b'X', digits @ ..] => (digits, 16),
-        [b'0', b'b' | b'B', digits @ ..] => (digits, 2),
-        [b'0', b'o' | b'O', digits @ ..] => (digits, 8),
-        [b'0', b'0'..=b'7', rest @ ..] => {
-            let mut radix = 8;
-            for digit in rest {
-                charge()?;
-                if !matches!(digit, b'0'..=b'7') {
-                    radix = 10;
-                    break;
-                }
-            }
-            (token, radix)
+    if matches!(node.kind, Kind::ExpressionStatement | Kind::Throw) {
+        let child = node.first_child.ok_or(Fault::InvalidState)?;
+        if node.kind == Kind::Throw {
+            pass.push(dst, Task::Emit(Instruction::Throw { src: dst }))?;
         }
-        _ => (token, 10),
-    };
-    number_parse::literal(digits, radix, charge)?.ok_or(Fault::InvalidState)
+        return pass.push(dst, Task::Node(child));
+    }
+    lower_expr::start(pass, dst, node)
 }
