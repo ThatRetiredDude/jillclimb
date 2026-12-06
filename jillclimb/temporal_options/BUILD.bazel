@@ -1,4 +1,4 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//build:rust.bzl", "host_test", "interpreter_library")
 
 interpreter_library(
     name = "temporal_options",
@@ -17,5 +17,17 @@ interpreter_library(
         "//jillclimb/temporal_read",
         "//jillclimb/temporal_relative",
         "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "temporal_options_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":temporal_options",
+        "//conformance/host",
+        "//jillclimb",
+        "//jillclimb/temporal_test",
     ],
 )
