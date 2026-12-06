@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "cursor",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bytecode",
+        "//jillclimb/environment",
+        "//jillclimb/policy",
+    ],
+)
+
+host_test(
+    name = "cursor_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":cursor",
+        "//jillclimb/environment",
+        "//jillclimb/policy",
+    ],
+)
