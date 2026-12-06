@@ -247,3 +247,48 @@ fn fuel_cutoffs() {
         }
     }
 }
+
+/// An unchanged string or a single UTF-16 unit needs no spare heap
+/// capacity. Even at the memory boundary every escape must be validated.
+#[test]
+fn full_heap() {
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for (method, input, output) in [
+            (UriMethod::EncodeUri, ";?:#", Some(";?:#")),
+            (UriMethod::EncodeUriComponent, "a-Z", Some("a-Z")),
+            (UriMethod::DecodeUri, "%2f%3F", Some("%2f%3F")),
+            (UriMethod::DecodeUriComponent, "é🌱", Some("é🌱")),
+            (UriMethod::Escape, "@./", Some("@./")),
+            (UriMethod::Unescape, "%u00gF", Some("%u00gF")),
+            (UriMethod::DecodeUri, "%C3%A9", Some("é")),
+            (UriMethod::DecodeUriComponent, "%2f", Some("/")),
+            (UriMethod::Unescape, "%uF900", Some("\u{f900}")),
+            (UriMethod::DecodeUri, "%2f%3F%", None),
+            (UriMethod::DecodeUriComponent, "%2f%ff", None),
+        ] {
+            let units: Vec<_> = input.encode_utf16().collect();
+            let bytes = size_of::<heap::HeapSlot>() + size_of_val(units.as_slice());
+            policy.set(Resource::MemoryBytes, Limit::Finite(bytes));
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            let arg = string(&mut heap, &mut budget, &units);
+            let result =
+                ready(call(&Local, &mut budget, &mut heap, method, frame(&[arg]))).unwrap();
+            if let Some(expected) = output {
+                let BuiltinStep::Return(Value::String(id)) = result else {
+                    panic!("unexpected {result:?}");
+                };
+                assert!(
+                    heap.string(id)
+                        .unwrap()
+                        .iter()
+                        .copied()
+                        .eq(expected.encode_utf16())
+                );
+            } else {
+                assert_eq!(result, BuiltinStep::Error(ErrorKind::Uri));
+            }
+            assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        }
+    }
+}

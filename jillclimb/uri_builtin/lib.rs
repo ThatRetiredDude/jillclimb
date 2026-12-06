@@ -102,15 +102,32 @@ where
         UriMethod::Escape => Operation::Escape,
         UriMethod::Unescape => Operation::Unescape,
     };
+    let units = text.units(heap.strings()?)?;
     let mut size = 0usize;
-    let mut input = op.transform(text.units(heap.strings()?)?);
+    let mut single = None;
+    let mut input = op.transform(units);
     loop {
         budget.charge(host, Resource::Fuel, 1)?;
         match input.next_chunk() {
-            Ok(Some(chunk)) => size = size.checked_add(chunk.len()).ok_or(Fault::Overflow)?,
+            Ok(Some(chunk)) => {
+                size = size.checked_add(chunk.len()).ok_or(Fault::Overflow)?;
+                if size == 1 {
+                    single = chunk.first().copied();
+                }
+            }
             Ok(None) => break,
             Err(_) => return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Uri))),
         }
+    }
+    // Every changed chunk strictly grows on encoding and shrinks on
+    // decoding. Equal total lengths after validation imply identical text.
+    if size == units.len() && matches!(value, Value::String(_)) {
+        return Ok(CallStep::Complete(BuiltinStep::Return(value)));
+    }
+    if size == 1 {
+        let unit = single.ok_or(Fault::InvalidState)?;
+        let id = heap.intern(host, budget, &[unit])?;
+        return Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))));
     }
     pin!(heap.reserve(host, budget, 1, size)).await?;
     let id = heap.create_string(host, budget, size, |strings, mut tail, budget| {
