@@ -181,7 +181,6 @@ where
     parse_literal::resolve(host, &mut memory, source, output)?;
     parse_context::check(host, &mut memory, source, output)?;
     parse_function::check(host, &mut memory, source, output)?;
-    parse_class::check(host, &mut memory, source, output)?;
     parse_module::check(host, &mut memory, source, output)?;
     parse_stmt::check(host, &mut memory, source, output)?;
     parse_scope::check(host, &mut memory, source, output)?;

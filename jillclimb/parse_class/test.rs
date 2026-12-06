@@ -1,22 +1,9 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::convert::Infallible;
-
-use parse_class::{State, check};
-use parse_core::{Action, Context, Cursor, Error, Form, ParseError, Reader, Rule};
-use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use parse_class::State;
+use parse_core::{Action, Context, Cursor, Error, Form, Reader, Rule};
 use syntax::{Kind, Node};
-
-struct TestHost;
-
-impl Host for TestHost {
-    type Error = Infallible;
-
-    fn cancelled(&self) -> bool {
-        false
-    }
-}
 
 // These field declarations require no calls into other grammar productions.
 fn fields(source: &str, form: Form) -> Result<Vec<Node>, Error> {
@@ -72,37 +59,11 @@ fn class_forms() {
     );
 }
 
-/// Duplicate private names share a namespace across static and instance elements.
+/// Decoding escapes must not conceal the forbidden #constructor name.
 #[test]
-fn private_names() {
-    let source = r"class C {#x; static #\u0078}";
-    let nodes = fields(source, Form::Declaration).unwrap();
-    let mut budget = Budget::new(&Policy::default());
-    assert_eq!(
-        check(&TestHost, &mut budget, source, &nodes),
-        Err(ParseError::Syntax(20))
-    );
+fn private_constructor() {
     assert_eq!(
         fields(r"class C {#\u0063onstructor}", Form::Declaration),
         Err(Error::Syntax(9))
-    );
-}
-
-/// Repeated declaration comparisons consume parse work even in the permissive preset.
-#[test]
-fn private_name_work() {
-    let source = "class {#aa; #ab; #ac}";
-    let nodes = fields(source, Form::Expression).unwrap();
-    let mut policy = Policy::permissive();
-    let mut budget = Budget::new(&policy);
-    check(&TestHost, &mut budget, source, &nodes).unwrap();
-    let work = budget.used(Resource::ParseWork);
-    assert!(work >= nodes.len() + 3 * 6);
-    policy.set(Resource::ParseWork, Limit::Finite(work));
-    check(&TestHost, &mut Budget::new(&policy), source, &nodes).unwrap();
-    policy.set(Resource::ParseWork, Limit::Finite(work - 1));
-    assert_eq!(
-        check(&TestHost, &mut Budget::new(&policy), source, &nodes),
-        Err(ParseError::Fault(Fault::Exhausted(Resource::ParseWork)))
     );
 }

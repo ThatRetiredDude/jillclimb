@@ -20,29 +20,33 @@ impl<'a, H: Host> Scopes<'a, H> {
         let root =
             Id::new(self.nodes.len().checked_sub(1).ok_or_else(invalid)?).ok_or_else(invalid)?;
         let module = self.node(root)?.kind == Kind::Module;
-        let mut has_var = false;
-        // Populate lexical scopes first. VarDeclaredNames includes declarations
-        // inside nested statements regardless of their order in the source.
+        let mut deferred = false;
+        // Var conflicts and private references both depend on declarations
+        // anywhere in the enclosing scope, including those later in the source.
         for i in 0..self.nodes.len() {
             let id = Id::new(i).ok_or_else(invalid)?;
-            if self.node(id)?.kind != Kind::BindingIdentifier {
+            let kind = self.node(id)?.kind;
+            if !matches!(kind, Kind::BindingIdentifier | Kind::PrivateIdentifier) {
                 continue;
             }
-            if let Some((scope, kind)) = self.declaration(id)? {
-                if kind == Binding::Var {
-                    has_var = true;
-                } else {
-                    self.declare(id, scope, kind)?;
-                }
+            match self.declaration(id)? {
+                Some((_, Binding::Var)) => deferred = true,
+                Some((scope, binding)) => self.declare(id, scope, binding)?,
+                None => deferred |= kind == Kind::PrivateIdentifier,
             }
         }
-        if has_var {
+        if deferred {
             for i in 0..self.nodes.len() {
                 let id = Id::new(i).ok_or_else(invalid)?;
-                if self.node(id)?.kind == Kind::BindingIdentifier
+                let node = self.node(id)?;
+                if node.kind == Kind::BindingIdentifier
                     && let Some((scope, Binding::Var)) = self.declaration(id)?
                 {
                     self.check_var(id, scope)?;
+                } else if node.kind == Kind::PrivateIdentifier
+                    && self.private_declaration(id, node)?.is_none()
+                {
+                    self.check_private(node)?;
                 }
             }
         }
@@ -94,7 +98,11 @@ impl<'a, H: Host> Scopes<'a, H> {
     /// `BindingIdentifier` leaves exclude property names, references and the
     /// assignment-target forms of destructuring patterns.
     fn declaration(&mut self, id: Id) -> Result<Option<(Id, Binding)>, ParseError<H::Error>> {
-        let mut current = self.node(id)?.parent;
+        let key = self.node(id)?;
+        if key.kind == Kind::PrivateIdentifier {
+            return self.private_declaration(id, key);
+        }
+        let mut current = key.parent;
         while let Some(owner) = current {
             let node = self.node(owner)?;
             let kind = node.kind;
@@ -173,13 +181,85 @@ impl<'a, H: Host> Scopes<'a, H> {
         Err(invalid())
     }
 
+    fn private_declaration(
+        &mut self,
+        id: Id,
+        key: Node,
+    ) -> Result<Option<(Id, Binding)>, ParseError<H::Error>> {
+        let node = self.node(key.parent.ok_or_else(invalid)?)?;
+        let first = node.first_child == Some(id);
+        if first
+            && matches!(
+                node.kind,
+                Kind::Method | Kind::Getter | Kind::Setter | Kind::Field
+            )
+        {
+            let mut scope = node.parent.ok_or_else(invalid)?;
+            let mut owner = self.node(scope)?;
+            let is_static = owner.kind == Kind::Static;
+            if is_static {
+                scope = owner.parent.ok_or_else(invalid)?;
+                owner = self.node(scope)?;
+            }
+            if owner.kind != Kind::ClassBody {
+                return Err(invalid());
+            }
+            let binding = if matches!(node.kind, Kind::Getter | Kind::Setter) {
+                Binding::Accessor {
+                    setter: node.kind == Kind::Setter,
+                    is_static,
+                }
+            } else {
+                Binding::Unique
+            };
+            return Ok(Some((scope, binding)));
+        }
+        let operator = node.token.text(self.source);
+        let membership = node.kind == Kind::Binary && first && operator == Some("in");
+        let access = matches!(node.kind, Kind::Member | Kind::OptionalMember)
+            && !first
+            && matches!(operator, Some("." | "?."));
+        if membership || access {
+            Ok(None)
+        } else {
+            Err(syntax(key))
+        }
+    }
+
+    // Only ClassBody introduces private names. The extends expression sees
+    // enclosing class bodies, but cannot refer to its own declarations.
+    fn check_private(&mut self, key: Node) -> Result<(), ParseError<H::Error>> {
+        let name = self.name(key)?;
+        let mut parent = key.parent;
+        while let Some(id) = parent {
+            let node = self.node(id)?;
+            if node.kind == Kind::ClassBody
+                && matches!(self.entry(id, name, None)?, Entry::Occupied(_))
+            {
+                return Ok(());
+            }
+            parent = node.parent;
+        }
+        Err(syntax(key))
+    }
+
     fn declare(&mut self, id: Id, scope: Id, kind: Binding) -> Result<(), ParseError<H::Error>> {
         let node = self.node(id)?;
         let name = self.name(node)?;
         if kind == Binding::Lexical && identifier_chars(name).eq("let".chars()) {
             return Err(syntax(node));
         }
-        match self.entry(scope, name)? {
+        // Keep both accessors in the probe chain. Skip only the matching
+        // complement on insertion so a third declaration always conflicts.
+        let complement = if let Binding::Accessor { setter, is_static } = kind {
+            Some(Binding::Accessor {
+                setter: !setter,
+                is_static,
+            })
+        } else {
+            None
+        };
+        match self.entry(scope, name, complement)? {
             Entry::Vacant(slot) => self.store(slot, id),
             Entry::Occupied(other) => {
                 if kind == other {
@@ -228,11 +308,12 @@ impl<'a, H: Host> Scopes<'a, H> {
         let name = self.name(node)?;
         loop {
             let container = self.node(scope)?.kind;
-            match self.entry(scope, name)? {
+            match self.entry(scope, name, None)? {
                 Entry::Occupied(Binding::Lexical | Binding::Unique | Binding::LegacyFunction) => {
                     return Err(syntax(node));
                 }
                 Entry::Occupied(Binding::Parameter(_) | Binding::SimpleCatch | Binding::Var) => {}
+                Entry::Occupied(Binding::Accessor { .. }) => return Err(invalid()),
                 Entry::Vacant(slot) => {
                     // Only a module's vars need storage, to resolve its exports.
                     if container == Kind::Module {
@@ -262,7 +343,7 @@ impl<'a, H: Host> Scopes<'a, H> {
             let node = self.node(id)?;
             if node.kind == Kind::NamedExport {
                 let name = self.name(node)?;
-                if matches!(self.entry(root, name)?, Entry::Vacant(_)) {
+                if matches!(self.entry(root, name, None)?, Entry::Vacant(_)) {
                     return Err(syntax(node));
                 }
             }
@@ -274,7 +355,12 @@ impl<'a, H: Host> Scopes<'a, H> {
     /// Open addressing over scratch slots. Only binding leaves are stored,
     /// so a valid tree always has spare slots. Collisions require exact
     /// scope and name equality and are individually charged.
-    fn entry(&mut self, scope: Id, name: &str) -> Result<Entry, ParseError<H::Error>> {
+    fn entry(
+        &mut self,
+        scope: Id,
+        name: &str,
+        complement: Option<Binding>,
+    ) -> Result<Entry, ParseError<H::Error>> {
         self.charge(name.len())?;
         let mut hash = scope.index();
         for ch in identifier_chars(name) {
@@ -301,7 +387,7 @@ impl<'a, H: Host> Scopes<'a, H> {
                 } else {
                     scope == bound
                 };
-                if same_scope {
+                if same_scope && Some(kind) != complement {
                     return Ok(Entry::Occupied(kind));
                 }
             }
@@ -355,6 +441,7 @@ enum Binding {
     Parameter(Id),
     SimpleCatch,
     Var,
+    Accessor { setter: bool, is_static: bool },
 }
 
 enum Entry {
