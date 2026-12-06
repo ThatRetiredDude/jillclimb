@@ -27,6 +27,7 @@ host_test(
     target_compatible_with = PLATFORMS,
     deps = [
         "//conformance/host",
+        "//conformance/snapshot_examples",
         "//jillclimb",
     ],
 )

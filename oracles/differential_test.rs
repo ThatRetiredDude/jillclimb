@@ -14,9 +14,11 @@ use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
 use jillclimb::{
-    CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding,
-    HostCall, HostResult, Policy, Realm, Runtime, StringId, Value, compile,
+    Capability, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault,
+    Host, HostBinding, HostCall, HostResult, ObjectId, Policy, Realm, Resource, Runtime, StringId,
+    Value, compile,
 };
+use snapshot_examples::{Encoding, Output};
 
 const ENGINES: [&str; 3] = ["NODE", "BUN", "QJS"];
 const PROBE: ExtensionId = ExtensionId::new(1);
@@ -82,6 +84,16 @@ struct Recorder {
 }
 
 impl Recorder {
+    fn realm(&self, policy: &Policy) -> (Realm<'_, Self>, ObjectId) {
+        let realm = Realm::new(self, policy);
+        let binding = HostBinding::Function {
+            arity: 2,
+            service: PROBE,
+        };
+        let id = run(realm.install(None, "probe", binding)).unwrap();
+        (realm, id)
+    }
+
     /// Each host call suspends once. All other services complete immediately.
     fn drive<F>(&self, future: F) -> F::Output
     where
@@ -97,6 +109,19 @@ impl Recorder {
             }
         }
         panic!("exceeded the bounded host schedule")
+    }
+
+    /// Preserve the boundaries between jobs, including jobs without calls.
+    fn drain(&self, realm: &Realm<'_, Self>) -> Result<Vec<u32>, String> {
+        let mut calls = Vec::new();
+        for _ in 0..16 {
+            match self.drive(realm.run_next_job()) {
+                Ok(true) => calls.push(self.calls.get()),
+                Ok(false) => return Ok(calls),
+                Err(error) => return Err(format!("job:{error:?}")),
+            }
+        }
+        Err("unexpected job count".to_owned())
     }
 }
 
@@ -369,22 +394,88 @@ fn observe(source: &str, strict: bool, grant_probe: bool) -> String {
         return completion(&realm, run(realm.execute(&program)));
     }
     let host = Recorder::default();
-    let realm = Realm::new(&host, &policy);
-    let binding = HostBinding::Function {
-        arity: 2,
-        service: PROBE,
-    };
-    run(realm.install(None, "probe", binding)).unwrap();
+    let (realm, _) = host.realm(&policy);
     let outcome = completion(&realm, host.drive(realm.execute(&program)));
     host.events.borrow_mut().push(outcome);
-    for _ in 0..16 {
-        match host.drive(realm.run_next_job()) {
-            Ok(true) => {}
-            Ok(false) => return host.events.borrow().join(" "),
-            Err(error) => return format!("job:{error:?}"),
+    if let Err(error) = host.drain(&realm) {
+        return error;
+    }
+    host.events.borrow().join(" ")
+}
+
+fn resume_jobs(
+    host: &Recorder,
+    realm: &Realm<'_, Recorder>,
+    probe: ObjectId,
+    source: &str,
+) -> Vec<u32> {
+    let calls = host.calls.get();
+    // Even a permissive destination must honor saved limits.
+    let ceiling = Policy::permissive();
+    let recorded = host.events.borrow().len();
+    let images = [Encoding::Fixed, Encoding::Varint].map(|format| {
+        let mut output = Output::new(format);
+        let checkpoint = realm.snapshot(&mut output).unwrap();
+        (checkpoint, output)
+    });
+
+    // Both sides incur the cost of the same explicit grant.
+    realm.bind_function(probe, Some(PROBE)).unwrap();
+    let jobs = host.drain(realm).unwrap();
+    let mut expected = Output::new(Encoding::Fixed);
+    let complete = realm.snapshot(&mut expected).unwrap();
+    for (checkpoint, output) in images {
+        let denied = Recorder::default();
+        let unbound = run(Realm::restore(
+            &denied,
+            &ceiling,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        let result = denied.drive(unbound.call(probe, Value::Undefined, &[]));
+        assert!(
+            matches!(
+                result,
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::Extension
+                )))
+            ),
+            "{source} {result:?}"
+        );
+        assert_eq!(denied.calls.get(), 0);
+        drop(unbound);
+
+        // Service identity and response position stay with the host.
+        let resumed = Recorder::default();
+        resumed.calls.set(calls);
+        let restored = run(Realm::restore(
+            &resumed,
+            &ceiling,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        restored.bind_function(probe, Some(PROBE)).unwrap();
+        assert_eq!(resumed.drain(&restored).unwrap(), jobs, "{source}");
+        assert_eq!(
+            resumed.events.borrow().as_slice(),
+            &host.events.borrow()[recorded..],
+            "{source}"
+        );
+        let mut recovered = Output::new(Encoding::Fixed);
+        let after = restored.snapshot(&mut recovered).unwrap();
+        assert!(recovered.bytes() == expected.bytes(), "{source}");
+        assert_eq!(after.budget().policy(), complete.budget().policy());
+        for &resource in Resource::ALL {
+            assert_eq!(
+                after.budget().used(resource),
+                complete.budget().used(resource),
+                "{source} {resource:?}"
+            );
         }
     }
-    "unexpected job count".to_owned()
+    jobs
 }
 
 fn completion<H>(realm: &Realm<'_, H>, outcome: Result<Value, ExecutionError<H::Error>>) -> String
@@ -461,6 +552,14 @@ fn oracle(engine: &str, sources: &[String], strict: bool) -> Vec<String> {
     results
 }
 
+fn seed() -> u32 {
+    match env::var("JILLCLIMB_DIFFERENTIAL_SEED") {
+        Ok(value) => value.parse().unwrap(),
+        Err(env::VarError::NotPresent) => 0x57a9_0b6d,
+        Err(error) => panic!("{error}"),
+    }
+}
+
 /// Observations preserve signed zero, NaN, lone surrogates and abrupt completion.
 #[test]
 fn oracle_controls() {
@@ -498,11 +597,7 @@ fn oracle_controls() {
 /// Replay a held-out run using `--test_env=JILLCLIMB_DIFFERENTIAL_SEED=<decimal u32>`.
 #[test]
 fn seeded_expressions() {
-    let seed = match env::var("JILLCLIMB_DIFFERENTIAL_SEED") {
-        Ok(value) => value.parse().unwrap(),
-        Err(env::VarError::NotPresent) => 0x57a9_0b6d,
-        Err(error) => panic!("{error}"),
-    };
+    let seed = seed();
     let mut sources = programs(seed);
     let first_with_probe = sources.len();
     sources.extend(host_programs(seed));
@@ -537,4 +632,48 @@ fn seeded_expressions() {
         fs::write(PathBuf::from(directory).join("expressions.tsv"), report).unwrap();
     }
     assert_eq!(mismatches, 0, "seed={seed}, {} modes", 2 * sources.len());
+}
+
+/// Checkpoint the host programs between jobs. Both formats must resume
+/// without repeating effects, granting services or replenishing budgets.
+#[test]
+fn seeded_restores() {
+    let seed = seed();
+    let policy = Policy::default();
+    let sources = host_programs(seed);
+    let mut schedule = Sequence(seed);
+    let mut report = String::from("seed\tstrict\tsource\tprefix_jobs\tcalls\tjob_calls\ttrace\n");
+    for strict in [false, true] {
+        let options = CompileOptions {
+            strict,
+            ..CompileOptions::default()
+        };
+        for source in &sources {
+            let host = Recorder::default();
+            let (realm, probe) = host.realm(&policy);
+            let program = run(compile(&Local, source, options, &policy)).unwrap();
+            let outcome = completion(&realm, host.drive(realm.execute(&program)));
+            host.events.borrow_mut().push(outcome);
+            drop(program);
+            let mut prefix = 0;
+            for _ in 0..schedule.draw() % 3 {
+                if !host.drive(realm.run_next_job()).unwrap() {
+                    break;
+                }
+                prefix += 1;
+            }
+            let calls = host.calls.get();
+            let jobs = resume_jobs(&host, &realm, probe, source);
+            let trace = host.events.borrow().join(" ");
+            assert_eq!(trace, observe(source, strict, true), "{source}");
+            writeln!(
+                report,
+                "{seed}\t{strict}\t{source}\t{prefix}\t{calls}\t{jobs:?}\t{trace}"
+            )
+            .unwrap();
+        }
+    }
+    if let Some(directory) = env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
+        fs::write(PathBuf::from(directory).join("restores.tsv"), report).unwrap();
+    }
 }
