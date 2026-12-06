@@ -10,7 +10,8 @@ use std::task::{Context, Poll, Waker};
 use host::{Local, run};
 use jillclimb::{
     BigIntId, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostResult, Policy, Realm, Value, compile,
+    HostBinding, HostCall, HostResult, Limit, Policy, Realm, Resource, Value, compile,
+    export_cache, import_cache,
 };
 
 const METHOD: HostBinding = HostBinding::Function {
@@ -117,42 +118,64 @@ fn realm_local_bindings() {
     ));
 }
 
-/// An owned program uses the running host and keeps the receiver of a
-/// method call. Revocation blocks effects even when the program is reused.
+/// Fresh and cached code have identical effects and throws on independent
+/// hosts. Neither carries a service grant or overrides the active limit.
 #[test]
 fn execute_across_services() {
-    let source = String::from("sensor.read(40);");
-    let policy = Policy::default();
-    let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
+    let text = "sensor.read(40);";
+    let opts = CompileOptions::default();
+    let source = String::from(text);
+    let compiled = run(compile(&Local, &source, opts, &Policy::default())).unwrap();
     drop(source);
-    for offset in [2, 7] {
-        let host = Services {
-            offset,
-            ..Services::default()
-        };
+    let cached = run(import_cache(
+        &Local,
+        text,
+        opts,
+        &Policy::permissive(),
+        &mut export_cache(&compiled),
+    ))
+    .unwrap();
+    for program in [&compiled, &cached] {
+        for (offset, policy) in [(2, Policy::default()), (7, Policy::permissive())] {
+            let host = Services {
+                offset,
+                ..Services::default()
+            };
+            let realm = Realm::new(&host, &policy);
+            let sensor = run(realm.install(None, "sensor", HostBinding::Object)).unwrap();
+            let method = run(realm.install(Some(sensor), "read", METHOD)).unwrap();
+            assert_eq!(
+                run(realm.execute(program)).unwrap(),
+                Value::Number(f64::from(40 + offset))
+            );
+            assert_eq!(host.receiver.get(), Some(Value::Object(sensor)));
+            realm
+                .bind_function(method, Some(ExtensionId::new(2)))
+                .unwrap();
+            assert!(matches!(
+                run(realm.execute(program)),
+                Err(ExecutionError::Exception(Value::Number(40.0)))
+            ));
+            realm.bind_function(method, None).unwrap();
+            assert!(matches!(
+                run(realm.execute(program)),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::Extension
+                )))
+            ));
+            assert_eq!(host.requests.get(), 2);
+        }
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Frames, Limit::Finite(1));
+        let host = Services::default();
         let realm = Realm::new(&host, &policy);
         let sensor = run(realm.install(None, "sensor", HostBinding::Object)).unwrap();
-        let method = run(realm.install(Some(sensor), "read", METHOD)).unwrap();
-        assert_eq!(
-            run(realm.execute(&program)).unwrap(),
-            Value::Number(f64::from(40 + offset))
-        );
-        assert_eq!(host.receiver.get(), Some(Value::Object(sensor)));
-        realm
-            .bind_function(method, Some(ExtensionId::new(2)))
-            .unwrap();
+        run(realm.install(Some(sensor), "read", METHOD)).unwrap();
         assert!(matches!(
-            run(realm.execute(&program)),
-            Err(ExecutionError::Exception(Value::Number(40.0)))
+            run(realm.execute(program)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
         ));
-        realm.bind_function(method, None).unwrap();
-        assert!(matches!(
-            run(realm.execute(&program)),
-            Err(ExecutionError::Fault(Fault::MissingCapability(
-                Capability::Extension
-            )))
-        ));
-        assert_eq!(host.requests.get(), 2);
+        assert_eq!(host.requests.get(), 0);
     }
 }
 
