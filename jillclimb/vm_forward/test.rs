@@ -350,6 +350,43 @@ fn construct_getter_completion() {
     );
 }
 
+/// A revoked new target can supply an object prototype from its active
+/// trap. Only a primitive result requires consulting the target's realm.
+#[test]
+fn revoked_new_target() {
+    check(
+        r#"
+        const proto = {}, log = [];
+        function C(x, y) {
+            log.push("body");
+            this.n = x + y;
+            this.target = new.target;
+        }
+        function alternate(value) {
+            const pair = Proxy.revocable(C, {
+                get(t, k) {
+                    if (k !== "prototype") throw 1;
+                    log.push(k);
+                    pair.revoke();
+                    return value;
+                }
+            });
+            return pair.proxy;
+        }
+        const bound = C.bind(null, 3);
+        const args = { length: 1, get 0() { log.push("arg"); return 5; } };
+        const target = alternate(proto);
+        const a = Reflect.construct(bound, args, target);
+        if (Object.getPrototypeOf(a) !== proto || a.n !== 8 || a.target !== target) throw 2;
+        let rejected = false;
+        try { Reflect.construct(bound, args, alternate(null)); }
+        catch (e) { rejected = e instanceof TypeError; }
+        rejected && log.join() === "arg,prototype,body,arg,prototype";
+        "#,
+        Value::Boolean(true),
+    );
+}
+
 /// Spread captures the callee before the arguments, caches next once,
 /// preserves the receiver and stops reading values when done is true.
 #[test]

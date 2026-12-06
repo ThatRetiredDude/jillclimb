@@ -27,8 +27,9 @@ use programs::{CodeId, Pending, ProgramHost, Programs};
 use value::{ObjectId, Value};
 use vm_dynamic::{Constructor, DynamicHost, Eval, FunctionCall, Outcome};
 
-// Each handler writes to the same slot. Returning unit from its poll
-// avoids a separate CallStep temporary per arm in unoptimized builds.
+// Each handler writes to the same slot. Borrow the successful step when
+// advancing and move only a fault out of the slot. Applying `?` to the
+// whole slot adds large temporaries to every poll in unoptimized builds.
 macro_rules! invoke {
     ($output:ident, $family:expr, $handler:expr) => {
         pin!(call::wrap(pin!($handler), $family, &mut $output)).await
@@ -460,7 +461,7 @@ impl Dynamic {
                 }
                 let view = stack.top()?;
                 let step = pin!(function.advance(host, view, heap, programs, staged)).await?;
-                advance(host, stack, &step.map_resume(Resume::Dynamic))?
+                advance(host, stack, &step, Resume::Dynamic)?
             }
         })
     }
@@ -594,7 +595,7 @@ where
                     constructor_prototype::Step::Invoke(step) => {
                         let frame = Activation::Native(Native::new(Some(target)));
                         pin!(stack.push(host, frame, 0, args)).await?;
-                        return advance(host, stack, &step.map_resume(|()| Resume::Prototype));
+                        return advance(host, stack, &step, |()| Resume::Prototype);
                     }
                 }
             } else {
@@ -664,7 +665,7 @@ where
         result: Result<Value, Value>,
     ) -> Result<Flow, Fault<H::Error>> {
         let step = fields.resume(self.host, stack.budget(), self.heap, result)?;
-        advance(self.host, stack, &step.map_resume(Resume::Fields))
+        advance(self.host, stack, &step, Resume::Fields)
     }
 
     /// Stage spread and reflection arguments only after the target checks.
@@ -693,7 +694,7 @@ where
                 pin!(vm_forward::begin(host, self.heap, stack, target, object)).await?
             }
         };
-        advance(host, stack, &step.map_resume(Resume::Forward))
+        advance(host, stack, &step, Resume::Forward)
     }
 
     async fn guest(
@@ -764,7 +765,7 @@ where
         pin!(stack.push(host, Activation::Native(Native::new(Some(target))), 0, args)).await?;
         if matches!(kind, ObjectKind::BoundFunction { .. }) {
             let step = pin!(vm_forward::bound(host, self.heap, stack, target)).await?;
-            return advance(host, stack, &step.map_resume(Resume::Forward));
+            return advance(host, stack, &step, Resume::Forward);
         }
         if let ObjectKind::Builtin(builtin) = kind
             && let Some(method) = builtin_work::resolve_for(builtin, self.heap, target.receiver)?
@@ -975,7 +976,10 @@ where
         } else {
             return Err(Fault::Unsupported);
         }
-        advance(host, stack, &output?)
+        match output {
+            Ok(ref step) => advance(host, stack, step, Into::into),
+            Err(error) => Err(error),
+        }
     }
 
     fn resume_await(
@@ -1025,11 +1029,9 @@ where
         ))
         .await?
         .ok_or(Fault::InvalidState)?;
-        advance(
-            self.host,
-            stack,
-            &step.map_resume(|next| Resume::Method(Method::Promise(next))),
-        )
+        advance(self.host, stack, &step, |next| {
+            Resume::Method(Method::Promise(next))
+        })
     }
 
     pub async fn resume(
@@ -1131,7 +1133,10 @@ where
                 operand::resume(host, view.budget, self.heap, self.integers, next, result)
             ),
         }
-        advance(host, stack, &output?)
+        match output {
+            Ok(ref step) => advance(host, stack, step, Into::into),
+            Err(error) => Err(error),
+        }
     }
 
     async fn async_array(
@@ -1159,11 +1164,9 @@ where
         ))
         .await?;
         match step {
-            array_from_async::Step::Run(step) => advance(
-                host,
-                stack,
-                &step.map_resume(|next| Resume::Method(Method::ArrayAsync(next))),
-            ),
+            array_from_async::Step::Run(step) => advance(host, stack, &step, |next| {
+                Resume::Method(Method::ArrayAsync(next))
+            }),
             array_from_async::Step::Await(value, resume) => {
                 native.resume = Some(Resume::Method(Method::ArrayAsync(resume)));
                 Ok(Flow::Async(Async::Value(value)))
@@ -1311,7 +1314,7 @@ where
             }
         }
         match output {
-            Ok(ref step) => advance(host, stack, step),
+            Ok(ref step) => advance(host, stack, step, Into::into),
             Err(error) => Err(error),
         }
     }
@@ -1367,11 +1370,7 @@ where
             };
             match step {
                 WorkStep::Run(step) => {
-                    return advance(
-                        host,
-                        stack,
-                        &step.map_resume(|next| Resume::Work { next, prepared }),
-                    );
+                    return advance(host, stack, &step, |next| Resume::Work { next, prepared });
                 }
                 WorkStep::Prepare { slots, resume } => {
                     if prepared {
@@ -1439,7 +1438,7 @@ where
         ..Native::new(None)
     };
     pin!(stack.push(host, Activation::Native(native), 0, Arguments::Values(&[]))).await?;
-    advance(host, stack, &step)
+    advance(host, stack, &step, Into::into)
 }
 
 /// Save a continuation in its metered frame before returning control to
@@ -1448,10 +1447,11 @@ fn advance<H, R>(
     host: &H,
     stack: &mut Stack<'_, H, Activation>,
     step: &CallStep<R>,
+    convert: impl FnOnce(R) -> Resume,
 ) -> Result<Flow, Fault<H::Error>>
 where
     H: FrameHost<Activation>,
-    R: Copy + Into<Resume>,
+    R: Copy,
 {
     let (target, input, resume) = match *step {
         CallStep::Complete(done) => return complete(host, stack, done),
@@ -1459,7 +1459,7 @@ where
             callee,
             receiver,
             args,
-            resume,
+            ref resume,
         } => (
             Invocation {
                 callee,
@@ -1475,7 +1475,7 @@ where
             receiver,
             new_target,
             args,
-            resume,
+            ref resume,
         } => (
             Invocation {
                 callee,
@@ -1493,7 +1493,7 @@ where
     };
     // Convert only the callback stored on the frame. A complete method
     // can pop without materializing a second, larger call step.
-    native.resume = Some(resume.into());
+    native.resume = Some(convert(*resume));
     Ok(Flow::Invoke(target, Input::Native(input)))
 }
 
