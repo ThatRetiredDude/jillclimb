@@ -2,7 +2,7 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use number_parse::{decimal, literal, parse_float, parse_int, string_to_number};
+use number_parse::{Intl, decimal, intl, literal, parse_float, parse_int, string_to_number};
 
 const FREE: fn() -> Result<(), ()> = || Ok(());
 
@@ -212,6 +212,171 @@ fn string_metering() {
             });
             assert_eq!(result, Err(limit), "{text}");
             assert_eq!(count, limit + 1);
+        }
+    }
+}
+
+/// Intl keeps the mathematical value of a numeric string, including digits
+/// beyond binary64 precision in decimal and unsigned radix input.
+#[test]
+fn exact_intl_values() {
+    let mut output = [0; 412];
+    for (text, expected, order, sign) in [
+        ("9007199254740993", "9007199254740993", 15, false),
+        (" 0x20000000000001 ", "9007199254740993", 15, false),
+        ("0O77", "63", 1, false),
+        ("0b100011", "35", 1, false),
+        ("\u{feff}-000.010012e5\n", "10012", 3, true),
+        ("00001.23000e-3", "123000", -3, false),
+        ("5e-324", "5", -324, false),
+        ("1.7976931348623158e308", "17976931348623158", 308, false),
+        ("+0.03", "3", -2, false),
+    ] {
+        let input: Vec<_> = text.encode_utf16().collect();
+        let Some(Intl::Exact {
+            digits,
+            exponent,
+            negative,
+            sticky,
+        }) = intl(&input, &mut output, FREE).unwrap()
+        else {
+            panic!("missing exact result for {text}");
+        };
+        assert_eq!(digits, expected.as_bytes(), "{text}");
+        assert_eq!(exponent, order, "{text}");
+        assert_eq!(negative, sign, "{text}");
+        assert!(!sticky, "{text}");
+    }
+}
+
+/// Signed zeros, infinity, invalid grammar and lone surrogates have the
+/// same special results as `StringToNumber` and require no output storage.
+#[test]
+fn intl_special_values() {
+    for text in [
+        "",
+        "  ",
+        "-0",
+        "0x000",
+        "-.0000",
+        "-2e-324",
+        "+Infinity",
+        "-Infinity",
+        "-1.7976931348623159e308",
+        "NaN",
+        "-0x1",
+        "0o8",
+        "2e",
+        "6_5",
+        "2n",
+    ] {
+        let input: Vec<_> = text.encode_utf16().collect();
+        let Some(Intl::Special(value)) = intl(&input, &mut [], FREE).unwrap() else {
+            panic!("missing special value {text}");
+        };
+        assert_eq!(
+            value.to_bits(),
+            string_to_number(&input, FREE).unwrap().to_bits(),
+            "{text}"
+        );
+    }
+    assert!(
+        matches!(intl(&[0xd800], &mut [], FREE).unwrap(), Some(Intl::Special(n)) if n.is_nan())
+    );
+    assert!(intl(&[49], &mut [], FREE).unwrap().is_none());
+    let huge: Vec<_> = format!("0x{}", "f".repeat(256)).encode_utf16().collect();
+    assert!(
+        matches!(intl(&huge, &mut [], FREE).unwrap(), Some(Intl::Special(n)) if n.is_infinite())
+    );
+}
+
+/// Discarding zero tails is exact. One nonzero digit after arbitrarily
+/// many zeros must still affect rounding. Charge refusal leaves output alone.
+#[test]
+fn intl_prefix_and_refusal() {
+    for tail in ["0", "1"] {
+        let input: Vec<_> = format!("1.{}{}", "0".repeat(10_000), tail)
+            .encode_utf16()
+            .collect();
+        let mut output = [0; 412];
+        let Some(Intl::Exact {
+            digits,
+            exponent,
+            sticky,
+            ..
+        }) = intl(&input, &mut output, FREE).unwrap()
+        else {
+            panic!("missing value");
+        };
+        assert_eq!(exponent, 0);
+        assert_eq!(digits.len(), 412);
+        assert_eq!(digits[0], b'1');
+        assert!(digits[1..].iter().all(|d| *d == b'0'));
+        assert_eq!(sticky, tail == "1");
+    }
+    for (text, nonzero) in [
+        ("0x2710", false),
+        ("0x2711", true),
+        ("10001", true),
+        ("10000", false),
+    ] {
+        let input: Vec<_> = text.encode_utf16().collect();
+        let mut output = [0; 3];
+        let Some(Intl::Exact {
+            digits,
+            exponent,
+            sticky,
+            ..
+        }) = intl(&input, &mut output, FREE).unwrap()
+        else {
+            panic!("missing value");
+        };
+        assert_eq!(digits, b"100");
+        assert_eq!(exponent, 4);
+        assert_eq!(sticky, nonzero);
+        for limit in 0..input.len() {
+            let mut count = 0;
+            let mut output = [91; 3];
+            let error = intl(&input, &mut output, || {
+                count += 1;
+                if count > limit { Err(limit) } else { Ok(()) }
+            })
+            .unwrap_err();
+            assert_eq!(error, limit);
+            assert_eq!(output, [91; 3]);
+        }
+    }
+}
+
+/// Reproducible multiword conversions agree with host integer spelling
+/// across all three unsigned radices, including crossings of a word boundary.
+#[test]
+fn intl_radices() {
+    let mut state = 0x33fd_c40b_9e81_c96a_00ff_0de2_a542_6a67u128;
+    let mut storage = [0; 39];
+    for _ in 0..128 {
+        state ^= state << 23;
+        state ^= state >> 17;
+        state ^= state << 26;
+        let expected = state.to_string();
+        for text in [
+            format!("0b{state:b}"),
+            format!("0o{state:o}"),
+            format!("0x{state:x}"),
+        ] {
+            let input: Vec<_> = text.encode_utf16().collect();
+            let Some(Intl::Exact {
+                digits,
+                exponent,
+                negative,
+                sticky,
+            }) = intl(&input, &mut storage, FREE).unwrap()
+            else {
+                panic!("missing integer");
+            };
+            assert_eq!(digits, expected.as_bytes());
+            assert_eq!(exponent, i32::try_from(expected.len()).unwrap() - 1);
+            assert!(!negative && !sticky);
         }
     }
 }
