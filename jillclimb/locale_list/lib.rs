@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use core::pin::pin;
+
 use access::Get;
 use array_like::{array_from_list, create_index, length_of, list_capacity};
 use call::{BuiltinStep, ErrorKind};
@@ -72,13 +74,13 @@ impl List<'_> {
         } else {
             // Strings were handled as singleton lists. Other primitive
             // wrappers can only inherit length and indexed data properties.
-            heap.reserve(host, budget, 1, 0).await?;
+            pin!(heap.reserve(host, budget, 1, 0)).await?;
             let mut scratch = heap.batch();
             let wrapper =
                 to_object_in(host, budget, &mut scratch, locales)?.ok_or(Fault::InvalidState)?;
             scratch.prototype(wrapper)?.ok_or(Fault::InvalidState)?
         };
-        let Some(length) = length_of(host, budget, heap, object).await? else {
+        let Some(length) = pin!(length_of(host, budget, heap, object)).await? else {
             return Ok(Err(ErrorKind::Type));
         };
         let length = length.get();
@@ -303,7 +305,7 @@ pub async fn validate<H>(
 where
     H: HeapHost,
 {
-    let list = match List::open(host, budget, heap, locales).await? {
+    let list = match pin!(List::open(host, budget, heap, locales)).await? {
         Ok(list) => list,
         Err(error) => return Ok(Err(error)),
     };
@@ -351,7 +353,7 @@ where
     H: HeapHost,
 {
     let goal = Goal::FirstEnglish;
-    let list = match prepare(host, budget, heap, locales, goal).await? {
+    let list = match pin!(prepare(host, budget, heap, locales, goal)).await? {
         Ok(list) => list,
         Err(error) => return Ok(Err(error)),
     };
@@ -380,7 +382,7 @@ where
     budget.check(host)?;
     let Some(id) = selected else { return Ok(None) };
     let len = write_tag(host, budget, heap.string(id)?, None)?;
-    heap.reserve(host, budget, 1, len).await?;
+    pin!(heap.reserve(host, budget, 1, len)).await?;
     let mut scratch = heap.batch();
     let tag = List::Single(id)
         .canonical(host, budget, &mut scratch, 0, None)?
@@ -419,13 +421,19 @@ pub async fn numbering_system<H>(
 where
     H: HeapHost,
 {
-    let system = with_selected(host, budget, heap, selected, |budget, tag| {
-        if Available::English.matches(tag) {
-            system_keyword(host, budget, tag)
-        } else {
-            Ok(None)
+    let system = pin!(with_selected(
+        host,
+        budget,
+        heap,
+        selected,
+        |budget, tag| {
+            if Available::English.matches(tag) {
+                system_keyword(host, budget, tag)
+            } else {
+                Ok(None)
+            }
         }
-    })
+    ))
     .await?;
     Ok(system.flatten())
 }
@@ -456,7 +464,8 @@ async fn select<H>(
 where
     H: HeapHost,
 {
-    match prepare(host, budget, heap, locales, goal).await? {
+    let prepared = pin!(prepare(host, budget, heap, locales, goal)).await?;
+    match prepared {
         Ok(list) => Ok(Ok(list.find(host, budget, heap, goal)?)),
         Err(error) => Ok(Err(error)),
     }
@@ -472,7 +481,7 @@ async fn prepare<H>(
 where
     H: HeapHost,
 {
-    let list = match List::open(host, budget, heap, locales).await? {
+    let list = match pin!(List::open(host, budget, heap, locales)).await? {
         Ok(list) => list,
         Err(error) => return Ok(Err(error)),
     };
@@ -483,7 +492,7 @@ where
     if size.slots == 0 {
         return Ok(Ok(List::Empty));
     }
-    heap.reserve(host, budget, size.slots, size.units).await?;
+    pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
     Ok(Ok(list))
 }
 
@@ -502,7 +511,7 @@ where
     let size = list
         .measure(host, budget, heap, Goal::Array)?
         .map_err(|_| Fault::InvalidState)?;
-    heap.reserve(host, budget, size.slots, size.units).await?;
+    pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
     let result = list.collect(host, budget, heap, None)?;
     Ok(Value::Object(result))
 }
@@ -538,7 +547,7 @@ pub async fn array<H>(
 where
     H: HeapHost,
 {
-    let list = match List::open(host, budget, heap, locales).await? {
+    let list = match pin!(List::open(host, budget, heap, locales)).await? {
         Ok(list) => list,
         Err(error) => return Ok(BuiltinStep::Error(error)),
     };
@@ -549,13 +558,13 @@ where
     if let Locales::Supported(_, options) = kind
         && !matches!(options, Value::Undefined)
     {
-        let Some(entry) = access::named_v(
+        let Some(entry) = pin!(access::named_v(
             host,
             budget,
             heap,
             options,
             &b"localeMatcher".map(u16::from),
-        )
+        ))
         .await?
         else {
             return Ok(BuiltinStep::Error(ErrorKind::Type));
@@ -566,7 +575,7 @@ where
             return Ok(BuiltinStep::Error(error));
         }
     }
-    heap.reserve(host, budget, size.slots, size.units).await?;
+    pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
     let available = match kind {
         Locales::Canonical => None,
         Locales::Supported(service, _) => Some(service),

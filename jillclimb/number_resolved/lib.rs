@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use core::iter::once;
+use core::pin::pin;
 
 use heap::{Heap, HeapHost};
 use intl_record::{Data, Size};
@@ -57,7 +58,7 @@ where
     };
     let mut size = Size::default();
     size.record(fields())?;
-    heap.reserve(host, budget, size.slots, size.units).await?;
+    pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
     let mut batch = heap.batch();
     let object = intl_record::record(host, budget, &mut batch, fields())?;
     budget.check(host)?;
@@ -100,7 +101,7 @@ where
         .map(|name| name.name());
     let mut size = Size::strings(host, budget, names.clone())?;
     size.record(fields(Value::Undefined))?;
-    heap.reserve(host, budget, size.slots, size.units).await?;
+    pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
     let mut batch = heap.batch();
     let categories = intl_record::strings(host, budget, &mut batch, names)?;
     let object = intl_record::record(host, budget, &mut batch, fields(categories))?;

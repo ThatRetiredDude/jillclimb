@@ -164,7 +164,7 @@ where
     H: HeapHost,
 {
     let len = resolved.locale_units().count();
-    heap.reserve(host, budget, 2, len).await?;
+    pin!(heap.reserve(host, budget, 2, len)).await?;
     let mut batch = heap.batch();
     let locale = batch.create_string(host, budget, len, |_, dest, budget| {
         let mut spelling = resolved.locale_units();
