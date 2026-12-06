@@ -8,6 +8,7 @@ use core::future::Future;
 use parse_core::{Action, Context, Cursor, Error, Reader, Rule};
 use policy::{Budget, Fault, Host, Reservation, Resource};
 
+pub use parse_context::EvalScope;
 pub use parse_core::ParseError;
 pub use parse_regexp::{PatternHost, PatternSlot};
 pub use syntax::{Id, Kind, Node, Span};
@@ -34,6 +35,11 @@ pub struct Tree<B> {
 impl<B: AsRef<[Node]>> Tree<B> {
     pub fn nodes(&self) -> Option<&[Node]> {
         self.buffer.as_ref().get(..self.used)
+    }
+
+    /// Live bytes charged to the caller, including unused capacity.
+    pub fn storage_bytes(&self) -> usize {
+        size_of_val(self.buffer.as_ref())
     }
 }
 
@@ -104,12 +110,40 @@ enum State {
 
 /// Charge source bytes and parser work even if grammar fails. Only storage
 /// for the resulting tree remains charged on success.
-pub async fn parse<H>(
+pub fn parse<H>(
     host: &H,
     budget: &mut Budget,
     source: &str,
     module: bool,
     strict: bool,
+) -> impl Future<Output = Result<Tree<H::ParseNodes>, ParseError<H::Error>>>
+where
+    H: ParseHost,
+{
+    parse_in(host, budget, source, module, strict, EvalScope::Global)
+}
+
+/// Eval always parses a Script. Only direct eval inherits lexical context.
+pub fn parse_eval<H>(
+    host: &H,
+    budget: &mut Budget,
+    source: &str,
+    strict: bool,
+    eval: EvalScope,
+) -> impl Future<Output = Result<Tree<H::ParseNodes>, ParseError<H::Error>>>
+where
+    H: ParseHost,
+{
+    parse_in(host, budget, source, false, strict, eval)
+}
+
+async fn parse_in<H>(
+    host: &H,
+    budget: &mut Budget,
+    source: &str,
+    module: bool,
+    strict: bool,
+    eval: EvalScope,
 ) -> Result<Tree<H::ParseNodes>, ParseError<H::Error>>
 where
     H: ParseHost,
@@ -179,7 +213,7 @@ where
     let output = nodes.as_mut().get_mut(..used).ok_or(Fault::Capacity)?;
     strictness(host, &mut memory, output)?;
     parse_literal::resolve(host, &mut memory, source, output)?;
-    parse_context::check(host, &mut memory, source, output)?;
+    parse_context::check(host, &mut memory, source, output, eval)?;
     parse_function::check(host, &mut memory, source, output)?;
     parse_module::check(host, &mut memory, source, output)?;
     parse_stmt::check(host, &mut memory, source, output)?;

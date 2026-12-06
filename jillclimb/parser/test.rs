@@ -8,7 +8,10 @@ use std::io;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use parser::{Kind, Node, ParseError, ParseFrame, ParseHost, PatternHost, PatternSlot, parse};
+use parser::{
+    EvalScope, Kind, Node, ParseError, ParseFrame, ParseHost, PatternHost, PatternSlot, parse,
+    parse_eval,
+};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 
 #[derive(Default)]
@@ -174,6 +177,50 @@ fn lexical_contexts() {
         let result = run(parse(&host, &mut budget, source, false, false));
         assert!(matches!(result, Err(ParseError::Syntax(_))), "{source}");
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Eval inherits only lexical permissions of the nearest this binding.
+/// Its grammar still excludes top-level return, await and module declarations.
+#[test]
+fn eval_lexical_context() {
+    let host = Storage::default();
+    for (source, scope, strict, valid) in [
+        ("new.target", EvalScope::Global, false, false),
+        ("()=>new.target", EvalScope::Function, true, true),
+        ("super.x", EvalScope::Function, false, false),
+        ("()=>super.x", EvalScope::Method, false, true),
+        ("super()", EvalScope::Method, true, false),
+        ("()=>super()", EvalScope::DerivedConstructor, true, true),
+        (
+            "(function(){super()})",
+            EvalScope::DerivedConstructor,
+            true,
+            false,
+        ),
+        ("super.x", EvalScope::Initializer, true, true),
+        ("()=>arguments", EvalScope::Initializer, true, false),
+        (
+            "function f(){arguments}",
+            EvalScope::Initializer,
+            true,
+            true,
+        ),
+        ("return 3", EvalScope::Function, false, false),
+        ("await 3", EvalScope::Method, false, false),
+        ("export {}", EvalScope::Function, true, false),
+        ("delete x", EvalScope::Function, false, true),
+        ("delete x", EvalScope::Function, true, false),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let result = run(parse_eval(&host, &mut budget, source, strict, scope));
+        if valid {
+            let tree = result.unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert_eq!(budget.used(Resource::MemoryBytes), tree.storage_bytes());
+        } else {
+            assert!(matches!(result, Err(ParseError::Syntax(_))), "{source}");
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
     }
 }
 

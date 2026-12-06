@@ -8,12 +8,24 @@ use parse_core::{Context, Error, FunctionKind, ParseError, reserved};
 use policy::{Budget, Host, Resource};
 use syntax::{Id, Kind, Node};
 
+/// The caller's lexical `this` environment for direct eval (§19.2.1.1).
+/// Other scripts always start in the global context.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvalScope {
+    Global,
+    Function,
+    Method,
+    DerivedConstructor,
+    Initializer,
+}
+
 struct Checker<'a, H> {
     host: &'a H,
     budget: &'a mut Budget,
     source: &'a str,
     nodes: &'a [Node],
     module: bool,
+    eval: EvalScope,
 }
 
 impl<H> Checker<'_, H>
@@ -144,6 +156,20 @@ where
     }
 
     fn allows(&self, node: &Node, usage: Usage, function: FunctionKind) -> Result<bool, Error> {
+        if node.kind == Kind::Script {
+            match usage {
+                Usage::Arguments => return Ok(self.eval != EvalScope::Initializer),
+                Usage::NewTarget => return Ok(self.eval != EvalScope::Global),
+                Usage::SuperCall => return Ok(self.eval == EvalScope::DerivedConstructor),
+                Usage::SuperProperty => {
+                    return Ok(matches!(
+                        self.eval,
+                        EvalScope::Method | EvalScope::DerivedConstructor | EvalScope::Initializer
+                    ));
+                }
+                Usage::Await | Usage::Yield | Usage::AwaitName | Usage::YieldName => {}
+            }
+        }
         let context = Context {
             function,
             module: self.module,
@@ -249,6 +275,7 @@ pub fn check<H>(
     budget: &mut Budget,
     source: &str,
     nodes: &[Node],
+    eval: EvalScope,
 ) -> Result<(), ParseError<H::Error>>
 where
     H: Host,
@@ -263,6 +290,7 @@ where
         source,
         nodes,
         module: root.kind == Kind::Module,
+        eval,
     };
     for (index, node) in nodes.iter().enumerate() {
         checker.budget.charge(host, Resource::ParseWork, 1)?;

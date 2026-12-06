@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 
-use parse_context::check;
+use parse_context::{EvalScope, check};
 use parse_core::ParseError;
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use syntax::{Id, Kind, Node, Span};
@@ -46,7 +46,13 @@ fn escaped_names() {
             ..Node::default()
         };
         let mut budget = Budget::new(&Policy::default());
-        let result = check(&TestHost, &mut budget, name, &[binding, root]);
+        let result = check(
+            &TestHost,
+            &mut budget,
+            name,
+            &[binding, root],
+            EvalScope::Global,
+        );
         assert_eq!(
             result,
             if valid {
@@ -81,10 +87,23 @@ fn ancestor_budget() {
     let mut policy = Policy::permissive();
     let cost = nodes.len() + 8193;
     policy.set(Resource::ParseWork, Limit::Finite(cost));
-    check(&TestHost, &mut Budget::new(&policy), "", &nodes).unwrap();
+    check(
+        &TestHost,
+        &mut Budget::new(&policy),
+        "",
+        &nodes,
+        EvalScope::Global,
+    )
+    .unwrap();
     policy.set(Resource::ParseWork, Limit::Finite(cost - 1));
     assert_eq!(
-        check(&TestHost, &mut Budget::new(&policy), "", &nodes),
+        check(
+            &TestHost,
+            &mut Budget::new(&policy),
+            "",
+            &nodes,
+            EvalScope::Global
+        ),
         Err(ParseError::Fault(Fault::Exhausted(Resource::ParseWork)))
     );
     nodes[8].parent = Id::new(8);
@@ -93,7 +112,8 @@ fn ancestor_budget() {
             &TestHost,
             &mut Budget::new(&Policy::permissive()),
             "",
-            &nodes
+            &nodes,
+            EvalScope::Global,
         ),
         Err(ParseError::Fault(Fault::InvalidState))
     );
