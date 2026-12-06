@@ -237,3 +237,45 @@ fn strict_writes() {
         CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
     ));
 }
+
+/// Creating the first "lastIndex" uses one commit for the key and data.
+/// Every smaller fuel allowance leaves no key and the same receiver can retry.
+#[test]
+fn absent_key_is_atomic() {
+    for kind in [
+        ObjectKind::Ordinary,
+        ObjectKind::Array {
+            length: 0,
+            writable: false,
+        },
+    ] {
+        let mut budget = Budget::new(&Policy::permissive());
+        let mut heap = Heap::new();
+        ready(heap.reserve(&Local, &mut budget, 3, 9)).unwrap();
+        let id = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+        let mut limit = Policy::permissive();
+        let write = Op::SetIndex(id, Value::Null);
+        for fuel in 0..64 {
+            limit.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut attempt = Budget::new(&limit);
+            match ready(begin(&Local, &mut attempt, &mut heap, write)) {
+                Ok(step) => {
+                    assert_eq!(returned(step), Value::Undefined);
+                    break;
+                }
+                Err(Fault::Exhausted(Resource::Fuel)) => {
+                    assert_eq!(heap.slot_count().unwrap(), 1);
+                    assert!(
+                        heap.find(&Local, &mut budget, &b"lastIndex".map(u16::from))
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(heap.slot_count().unwrap(), 3);
+        let read = ready(begin(&Local, &mut budget, &mut heap, Op::LastIndex(id))).unwrap();
+        assert_eq!(returned(read), Value::Null);
+    }
+}

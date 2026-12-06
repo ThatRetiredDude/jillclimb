@@ -12,6 +12,7 @@ use heap::{Heap, HeapHost, index_units};
 use length::Length;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
+use property::Descriptor;
 use value::{ObjectId, PropertyKey, Value};
 
 const LAST_INDEX: &[u8; 9] = b"lastIndex";
@@ -162,6 +163,7 @@ where
         Ok(value) => value,
         Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),
     };
+    heap.check_value(value)?;
     match resume.0 {
         After::Get(how) => pin!(how.begin(host, budget, heap, value)).await,
         After::Primitive(how, after) => {
@@ -183,15 +185,18 @@ where
     H: HeapHost,
 {
     let name = LAST_INDEX.map(u16::from);
-    let key = if let Some(key) = heap.find(host, budget, &name)? {
-        key
-    } else {
+    let Some(key) = heap.find(host, budget, &name)? else {
+        // No prototype can own this uninterned, non-virtual name. Publish
+        // the string with the first property so a late fault discards both.
         if !heap.extensible(id)? {
             budget.check(host)?;
             return Ok(CallStep::Complete(TYPE_ERROR));
         }
         pin!(heap.reserve(host, budget, 2, name.len())).await?;
-        heap.intern(host, budget, &name)?
+        let mut batch = heap.batch();
+        let key = PropertyKey::String(batch.intern(host, budget, &name)?);
+        let wrote = batch.commit_define(host, budget, id, key, Descriptor::data(value).into())?;
+        return Ok(written(wrote));
     };
     let key = PropertyKey::String(key);
     let receiver = Value::Object(id);
@@ -213,12 +218,15 @@ where
             if create {
                 pin!(heap.reserve(host, budget, 1, 0)).await?;
             }
-            let result = if heap.define(host, budget, object, key, descriptor)? {
-                BuiltinStep::Return(Value::Undefined)
-            } else {
-                TYPE_ERROR
-            };
-            Ok(CallStep::Complete(result))
+            Ok(written(heap.define(host, budget, object, key, descriptor)?))
         }
+    }
+}
+
+const fn written(wrote: bool) -> CallStep<Resume> {
+    if wrote {
+        CallStep::Complete(BuiltinStep::Return(Value::Undefined))
+    } else {
+        CallStep::Complete(TYPE_ERROR)
     }
 }
