@@ -7,9 +7,11 @@ interpreter_library(
     deps = [
         "//jillclimb/call",
         "//jillclimb/heap",
+        "//jillclimb/intl_builtin",
         "//jillclimb/intrinsic",
         "//jillclimb/json_builtin",
         "//jillclimb/policy",
+        "//jillclimb/regexp_builtin",
         "//jillclimb/value",
     ],
 )

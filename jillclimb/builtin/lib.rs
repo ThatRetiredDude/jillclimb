@@ -4,7 +4,9 @@
 
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::Heap;
-use intrinsic::{Builtin, FunctionMethod, IteratorMethod, Key, Role, WellKnownSymbol};
+use intrinsic::{
+    Builtin, FunctionMethod, IteratorMethod, Key, Role, StringMethod, WellKnownSymbol,
+};
 use policy::{Budget, Fault, Resource};
 use value::Value;
 
@@ -52,6 +54,15 @@ where
     }
     if let Builtin::Json(method) = builtin {
         return json_builtin::call(host, budget, heap, method, call).await;
+    }
+    if let Builtin::Intl(method) = builtin {
+        return intl_builtin::call(host, budget, heap, method, call).await;
+    }
+    if builtin == Builtin::String(StringMethod::Normalize) {
+        return intl_builtin::normalize(host, budget, heap, call).await;
+    }
+    if let Builtin::RegExp(method) = builtin {
+        return regexp_builtin::call(host, budget, heap, method, call).await;
     }
     // TODO(anp) route additional families as their call handlers become available.
     Err(Fault::Unsupported)

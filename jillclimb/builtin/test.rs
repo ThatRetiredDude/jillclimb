@@ -7,7 +7,7 @@ use builtin::dispatch;
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::ObjectKind;
 use heap_test_host::{Local, ready};
-use intrinsic::{ArrayMethod, Builtin, Intrinsic};
+use intrinsic::{ArrayMethod, Builtin, IntlMethod, Intrinsic, RegExpMethod, StringMethod};
 use policy::{Budget, Fault, Policy};
 use property::{Kind, Partial};
 use value::{ObjectId, PropertyKey, Value};
@@ -114,4 +114,73 @@ fn invalid_argument() {
         ready(dispatch(&Local, &mut budget, &mut heap, builtin, call)),
         Err(Fault::InvalidState)
     ));
+}
+
+/// Normalization, segmentation and regular expression dispatch use the current realm.
+#[test]
+fn unicode_methods() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 1, 2)).unwrap();
+    let text = heap.intern(&Local, &mut budget, &[0x41, 0x30a]).unwrap();
+    let string_call = Call {
+        receiver: Value::String(text),
+        new_target: None,
+        args: &[],
+    };
+    let normalized = ready(dispatch(
+        &Local,
+        &mut budget,
+        &mut heap,
+        Builtin::String(StringMethod::Normalize),
+        string_call,
+    ))
+    .unwrap();
+    let BuiltinStep::Return(Value::String(normalized)) = normalized else {
+        panic!("normalization failed")
+    };
+    assert_eq!(heap.string(normalized).unwrap(), [0xc5]);
+
+    let function = heap.intrinsic(Intrinsic::Segmenter).unwrap();
+    let construct = Call {
+        receiver: Value::Undefined,
+        new_target: Some(function),
+        args: &[],
+    };
+    let segmenter = ready(dispatch(
+        &Local,
+        &mut budget,
+        &mut heap,
+        Builtin::Intl(IntlMethod::Segmenter),
+        construct,
+    ))
+    .unwrap();
+    let BuiltinStep::Return(Value::Object(segmenter)) = segmenter else {
+        panic!("no segmenter")
+    };
+    assert_eq!(
+        heap.prototype(segmenter).unwrap(),
+        Some(heap.intrinsic(Intrinsic::SegmenterPrototype).unwrap())
+    );
+
+    let escape = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[Value::String(text)],
+    };
+    let escaped = ready(dispatch(
+        &Local,
+        &mut budget,
+        &mut heap,
+        Builtin::RegExp(RegExpMethod::Escape),
+        escape,
+    ))
+    .unwrap();
+    let BuiltinStep::Return(Value::String(escaped)) = escaped else {
+        panic!("escaping failed")
+    };
+    assert_eq!(
+        heap.string(escaped).unwrap(),
+        [0x5c, 0x78, 0x34, 0x31, 0x30a]
+    );
 }
