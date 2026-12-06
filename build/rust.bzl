@@ -8,14 +8,16 @@ load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "ru
 
 _Interpreter = provider(doc = "A library built by interpreter_library.")
 
-def _alloc_impl(_settings, _attr):
+def _core_only_impl(_settings, _attr):
     return {
         "//command_line_option:platforms": ["//build:interpreter"],
+        # "alloc" is the only enabled no_std mode in rules_rust. The
+        # interpreter platform separately excludes alloc from the sysroot.
         "@rules_rust//rust/settings:no_std": "alloc",
     }
 
-_alloc = transition(
-    implementation = _alloc_impl,
+_core_only = transition(
+    implementation = _core_only_impl,
     inputs = [],
     outputs = ["//command_line_option:platforms", "@rules_rust//rust/settings:no_std"],
 )
@@ -40,8 +42,8 @@ _boundary = rule(
     implementation = _boundary_impl,
     attrs = {
         "deps": attr.label_list(providers = [_Interpreter]),
-        "_verify": attr.label(cfg = _alloc, default = "//build/toolchains:verify"),
-        "lib": attr.label(cfg = _alloc, aspects = [rust_clippy_aspect, rustfmt_aspect]),
+        "_verify": attr.label(cfg = _core_only, default = "//build/toolchains:verify"),
+        "lib": attr.label(cfg = _core_only, aspects = [rust_clippy_aspect, rustfmt_aspect]),
         "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
     },
 )
@@ -78,7 +80,7 @@ def _check_library_name(name):
 
 def interpreter_library(name, src, deps = [], visibility = None):
     _check_library_name(name)
-    inner = name + "_alloc"
+    inner = name + "_core_only"
     _crate(
         rust_library,
         inner,
@@ -86,7 +88,7 @@ def interpreter_library(name, src, deps = [], visibility = None):
         "interpreter",
         deps = deps,
         crate_name = name,
-        target_compatible_with = ["//build:alloc"],
+        target_compatible_with = ["//build:core_only"],
         visibility = ["//visibility:private"],
         tags = ["manual"],
     )

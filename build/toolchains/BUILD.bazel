@@ -6,6 +6,6 @@ toolchains(version = "1.98.1")
 check_sysroot(
     name = "verify",
     tags = ["manual"],
-    target_compatible_with = ["//build:alloc"],
+    target_compatible_with = ["//build:core_only"],
     visibility = ["//visibility:public"],
 )

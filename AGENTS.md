@@ -28,6 +28,15 @@
   modern 64-bit processors. Design opcode handlers to allow future
   direct-threaded dispatch using guaranteed tail calls without growing the
   native stack. Avoid speculative optimizations.
+- Expose compilation and async execution as separate entry points. Use
+  typed instructions and operands. Make verified programs immutable and
+  reusable across runtimes. Verify imported bytecode before execution.
+- Use only core in the interpreter. Obtain storage through fallible runtime
+  operations specific to its purpose, such as providing a bytecode buffer or
+  allocating a JS object. Use host-defined buffers and handles. Do not expose
+  a general allocator. Apply the same rule to growth, scratch space, guest
+  stacks and snapshot restore. Check returned capacities and propagate host
+  errors without panicking or leaving partial guest state.
 - Make the interpreter generic over an embedder-supplied runtime trait. Use
   associated types for locks and other host services. Top-level evaluation
   and host extension points must support async/await. Suspend without blocking
@@ -36,9 +45,12 @@
   default. All I/O, clocks, entropy, module access, scheduling and other
   external or nondeterministic effects require explicit capabilities from
   the embedder. Prevent recursive host re-entry.
-- Bound execution, memory, guest call depth and jobs. Exhaustion must stop
-  execution and be uncatchable by guest code. Account for work and allocations
-  across parsing, compilation, evaluation, host suspension and job processing.
+- Make every resource quota configurable. Use finite defaults and offer a
+  permissive preset that disables optional quotas. Keep capability checks,
+  cancellation and fallible storage in both modes. Exhaustion must stop
+  execution and be uncatchable by guest code. Account for work, memory,
+  guest call depth and jobs across compilation, execution, suspension and
+  restore.
 - Use bounded explicit stacks. Eliminate recursion throughout the interpreter,
   including mutual calls, traversal and destruction.
 - Design for panic freedom. Allocate fallibly and reserve wrapping arithmetic

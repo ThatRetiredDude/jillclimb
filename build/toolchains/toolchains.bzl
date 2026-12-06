@@ -12,7 +12,7 @@ _TRIPLES = [
 
 def _filter_impl(ctx):
     files = []
-    for crate in ["alloc", "compiler_builtins", "core"]:
+    for crate in ["compiler_builtins", "core"]:
         selected = [
             f
             for f in ctx.files.std
@@ -42,7 +42,7 @@ def toolchains(version):
     native.alias(
         name = "sysroot",
         actual = select({
-            "//build:alloc": ":restricted",
+            "//build:core_only": ":restricted",
             "//conditions:default": ":full_rust_std",
         }),
     )

@@ -1,12 +1,32 @@
 #![forbid(unsafe_code)]
 
+use std::convert::Infallible;
 use std::env;
 use std::io::{self, BufRead, Read, Write};
+
+use jillclimb::Runtime;
+
+/// The greeting needs no guest storage. Keep transport buffers host-side.
+struct NoStorage;
+
+impl Runtime for NoStorage {
+    type BytecodeBuffer = [u8; 0];
+    type JsObject = Infallible;
+    type AllocationError = io::Error;
+
+    async fn bytecode_buffer(&self, _bytes: usize) -> io::Result<Self::BytecodeBuffer> {
+        Err(io::ErrorKind::OutOfMemory.into())
+    }
+
+    async fn allocate_js_object(&self) -> io::Result<Self::JsObject> {
+        Err(io::ErrorKind::OutOfMemory.into())
+    }
+}
 
 fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     match args.next() {
-        None => println!("{}", jillclimb::run(&[])),
+        None => println!("{}", jillclimb::run(&NoStorage, &[])),
         Some(arg) if arg == "--conformance" && args.next().is_none() => run_cases()?,
         Some(_) => return Err(io::Error::other("usage: embedder [--conformance]")),
     }
@@ -29,7 +49,7 @@ fn run_cases() -> io::Result<()> {
         payload.try_reserve(size).map_err(io::Error::other)?;
         payload.resize(size, 0);
         input.read_exact(&mut payload)?;
-        writeln!(output, "{}", jillclimb::run(&payload))?;
+        writeln!(output, "{}", jillclimb::run(&NoStorage, &payload))?;
         output.flush()?;
     }
     Ok(())

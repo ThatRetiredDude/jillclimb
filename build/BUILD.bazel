@@ -5,13 +5,13 @@ package(default_visibility = ["//visibility:public"])
 constraint_setting(name = "runtime")
 
 constraint_value(
-    name = "alloc",
+    name = "core_only",
     constraint_setting = ":runtime",
 )
 
 platform(
     name = "interpreter",
-    constraint_values = [":alloc"],
+    constraint_values = [":core_only"],
     parents = ["@platforms//host"],
 )
 

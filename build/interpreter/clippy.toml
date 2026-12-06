@@ -15,8 +15,6 @@ stack-size-threshold = 8192
 array-size-threshold = 8192
 future-size-threshold = 8193
 
-# #![no_std] alone cannot prevent a build from linking std explicitly.
-# The interpreter toolchain must also omit std from its target sysroot.
 disallowed-macros = [
     "core::assert", "core::assert_eq", "core::assert_ne",
     "core::debug_assert", "core::debug_assert_eq", "core::debug_assert_ne",
