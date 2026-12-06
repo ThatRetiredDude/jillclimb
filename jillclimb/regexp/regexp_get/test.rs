@@ -371,3 +371,47 @@ fn one_string_publication() {
         }
     }
 }
+
+/// Only the defining realm can evaluate a prototype's intrinsic
+/// getters inline. Direct native callers must defer foreign reads.
+#[test]
+fn foreign_getters_use_their_own_realm() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Realm::with_policy(&policy);
+        let owner = f.heap.realm();
+        f.id = f
+            .heap
+            .intrinsic(intrinsic::Intrinsic::RegExpPrototype)
+            .unwrap();
+        let (slots, units) = bootstrap::additional_capacity().unwrap();
+        ready(f.heap.reserve(&Local, &mut f.budget, slots, units)).unwrap();
+        let mut batch = f.heap.batch();
+        bootstrap::populate(&Local, &mut f.budget, &mut batch, std::num::NonZeroU32::MIN).unwrap();
+        batch.commit();
+        assert_ne!(f.heap.realm(), owner);
+        for (op, getter) in [
+            (RegExpMethod::Flags, RegExpMethod::HasIndices),
+            (RegExpMethod::ToString, RegExpMethod::Source),
+        ] {
+            let CallStep::Call {
+                callee, receiver, ..
+            } = f.start(op)
+            else {
+                panic!("expected a foreign getter");
+            };
+            assert_eq!(receiver, Value::Object(f.id));
+            assert_eq!(f.heap.realm_of(callee).unwrap(), owner);
+            assert_eq!(
+                f.heap.kind(callee).unwrap(),
+                ObjectKind::Builtin(Builtin::RegExp(getter))
+            );
+        }
+        assert!(matches!(
+            regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id),
+            Err(Fault::Unsupported)
+        ));
+        f.heap.enter_realm(owner).unwrap();
+        let step = f.start(RegExpMethod::ToString);
+        assert_eq!(f.string(step), "/(?:)/");
+    }
+}

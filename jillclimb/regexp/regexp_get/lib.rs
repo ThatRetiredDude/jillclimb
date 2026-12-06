@@ -140,7 +140,7 @@ impl Flags {
             let value = match get {
                 Get::Value(value) => value,
                 Get::Getter(callee) => {
-                    if let ObjectKind::Builtin(Builtin::RegExp(getter)) = heap.kind(callee)?
+                    if let Some(getter) = local_getter(heap, callee)?
                         && flag(getter).is_some()
                     {
                         let result = has_flag(heap, receiver, getter)?;
@@ -211,6 +211,23 @@ where
     Ok(TYPE_ERROR)
 }
 
+/// A borrowed getter recognizes its own realm's prototype and throws
+/// errors from that realm. Let the VM switch realms before calling it.
+fn local_getter<H>(
+    heap: &Heap<H>,
+    callee: ObjectId,
+) -> Result<Option<RegExpMethod>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let ObjectKind::Builtin(Builtin::RegExp(method)) = heap.kind(callee)?
+        && heap.realm_of(callee)? == heap.realm()
+    {
+        return Ok(Some(method));
+    }
+    Ok(None)
+}
+
 pub fn read<H>(
     host: &H,
     budget: &mut Budget,
@@ -243,7 +260,7 @@ where
     let raw = match lookup(host, budget, heap, id, &b"flags".map(u16::from))? {
         Get::Value(value) => value,
         Get::Getter(callee) => {
-            let ObjectKind::Builtin(Builtin::RegExp(method)) = heap.kind(callee)? else {
+            let Some(method) = local_getter(heap, callee)? else {
                 return Err(Fault::Unsupported);
             };
             if method == RegExpMethod::Flags {
@@ -384,9 +401,8 @@ where
                     args: Arguments::None,
                     ..
                 } = step
-                    && let ObjectKind::Builtin(Builtin::RegExp(getter)) = heap.kind(callee)?
                 {
-                    Some(getter)
+                    local_getter(heap, callee)?
                 } else {
                     None
                 };
