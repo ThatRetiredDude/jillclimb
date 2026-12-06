@@ -22,6 +22,14 @@ use policy::{Budget, Fault, Resource};
 use programs::{CodeId, ProgramHost, Programs};
 use value::{ObjectId, Value};
 
+// Each handler writes to the same slot. Returning unit from its poll
+// avoids a separate CallStep temporary per arm in unoptimized builds.
+macro_rules! invoke {
+    ($output:ident, $family:expr, $handler:expr) => {
+        pin!(call::wrap(pin!($handler), $family, &mut $output)).await
+    };
+}
+
 /// An opaque storage slot holds either a guest cursor or a native continuation.
 #[derive(Clone, Copy, Debug)]
 pub enum Activation {
@@ -59,7 +67,9 @@ pub enum Resume {
     BigInt(bigint_builtin::Resume),
     Operand(operand::Resume),
     Property(access_vm::Resume),
-    Name { typeof_name: bool },
+    Name {
+        typeof_name: bool,
+    },
 }
 
 /// A checked register window or inputs owned by a native continuation.
@@ -243,63 +253,45 @@ where
             new_target: target.new_target,
             args: view.arguments,
         };
-        let step = if let ObjectKind::Builtin(Builtin::Promise(method)) = kind {
-            pin!(promise_builtin::call(
-                host,
-                view.budget,
-                self.heap,
-                self.jobs,
-                method,
-                call,
-                constructor_check(self.host, self.programs)
-            ))
-            .await?
-            .map_resume(Resume::Promise)
+        let mut output = Err(Fault::InvalidState);
+        if let ObjectKind::Builtin(Builtin::Promise(method)) = kind {
+            invoke!(
+                output,
+                Resume::Promise,
+                promise_builtin::call(host, view.budget, self.heap, self.jobs, method, call, constructor_check(host, self.programs))
+            );
         } else if let ObjectKind::PromiseFunction(function) = kind {
-            pin!(promise_builtin::invoke(
-                host,
-                view.budget,
-                self.heap,
-                self.jobs,
-                function,
-                call,
-                constructor_check(self.host, self.programs)
-            ))
-            .await?
-            .map_resume(Resume::Promise)
+            invoke!(
+                output,
+                Resume::Promise,
+                promise_builtin::invoke(host, view.budget, self.heap, self.jobs, function, call, constructor_check(host, self.programs))
+            );
         } else if let ObjectKind::Builtin(Builtin::Function(FunctionMethod::ToString)) = kind {
-            CallStep::Complete(
-                pin!(function_source::to_string(
-                    host,
-                    view.budget,
-                    self.heap,
-                    self.programs,
-                    call.receiver,
-                ))
-                .await?,
-            )
-        } else if let ObjectKind::HostFunction(service) = kind {
-            CallStep::Complete(
-                pin!(extension::invoke(
-                    host,
-                    view.budget,
-                    self.heap,
-                    service,
-                    call
-                ))
-                .await?,
-            )
-        } else if let ObjectKind::Builtin(Builtin::BigInt(method)) = kind {
-            pin!(bigint_builtin::begin(
+            let done = pin!(function_source::to_string(
                 host,
                 view.budget,
                 self.heap,
-                self.integers,
-                method,
-                call,
+                self.programs,
+                call.receiver,
             ))
-            .await?
-            .map_resume(Resume::BigInt)
+            .await?;
+            output = Ok(CallStep::Complete(done));
+        } else if let ObjectKind::HostFunction(service) = kind {
+            let done = pin!(extension::invoke(
+                host,
+                view.budget,
+                self.heap,
+                service,
+                call
+            ))
+            .await?;
+            output = Ok(CallStep::Complete(done));
+        } else if let ObjectKind::Builtin(Builtin::BigInt(method)) = kind {
+            invoke!(
+                output,
+                Resume::BigInt,
+                bigint_builtin::begin(host, view.budget, self.heap, self.integers, method, call)
+            );
         } else if let ObjectKind::Builtin(
             method @ (Builtin::ArrayBuffer(_)
             | Builtin::SharedArrayBuffer(_)
@@ -307,15 +299,18 @@ where
             | Builtin::TypedArray(_)),
         ) = kind
         {
-            CallStep::Complete(pin!(self.buffer(view.budget, method, call)).await?)
+            let done = pin!(self.buffer(view.budget, method, call)).await?;
+            output = Ok(CallStep::Complete(done));
         } else if let ObjectKind::Builtin(builtin) = kind {
-            pin!(builtin::begin(host, view.budget, self.heap, builtin, call))
-                .await?
-                .map_resume(Resume::Builtin)
+            invoke!(
+                output,
+                Resume::Builtin,
+                builtin::begin(host, view.budget, self.heap, builtin, call)
+            );
         } else {
             return Err(Fault::Unsupported);
-        };
-        advance(self.host, stack, step)
+        }
+        advance(self.host, stack, output?)
     }
 
     pub async fn job(
@@ -349,7 +344,9 @@ where
         let Activation::Native(native) = view.context else {
             return Err(Fault::InvalidState);
         };
-        let step = match native.resume.take().ok_or(Fault::InvalidState)? {
+        let host = self.host;
+        let mut output = Err(Fault::InvalidState);
+        match native.resume.take().ok_or(Fault::InvalidState)? {
             Resume::Work { next, prepared } => {
                 return pin!(self.work(stack, Work::Resume(next, result), prepared)).await;
             }
@@ -360,94 +357,66 @@ where
                     new_target: target.new_target,
                     args: view.arguments,
                 };
-                pin!(builtin::resume(
-                    self.host,
-                    view.budget,
-                    self.heap,
-                    next,
-                    call,
-                    result
-                ))
-                .await?
-                .map_resume(Resume::Builtin)
+                invoke!(
+                    output,
+                    Resume::Builtin,
+                    builtin::resume(host, view.budget, self.heap, next, call, result)
+                );
             }
             Resume::Forward(next) => {
                 let target = native.target.ok_or(Fault::InvalidState)?;
-                pin!(vm_forward::resume(
-                    self.host, self.heap, stack, target, next, result
-                ))
-                .await?
-                .map_resume(Resume::Forward)
+                invoke!(
+                    output,
+                    Resume::Forward,
+                    vm_forward::resume(host, self.heap, stack, target, next, result)
+                );
             }
-            Resume::Copy(next) => pin!(copy_properties::resume(
-                self.host,
-                view.budget,
-                self.heap,
-                next,
-                result,
-            ))
-            .await?
-            .map_resume(Resume::Copy),
-            Resume::Promise(next) => pin!(promise_builtin::resume(
-                self.host,
-                view.budget,
-                self.heap,
-                self.jobs,
-                next,
-                result,
-                constructor_check(self.host, self.programs)
-            ))
-            .await?
-            .map_resume(Resume::Promise),
-            Resume::BigInt(next) => pin!(bigint_builtin::resume(
-                self.host,
-                view.budget,
-                self.heap,
-                self.integers,
-                next,
-                result,
-            ))
-            .await?
-            .map_resume(Resume::BigInt),
-            Resume::Property(next) => pin!(access_vm::resume(
-                self.host,
-                view.budget,
-                self.heap,
-                self.integers,
-                next,
-                result
-            ))
-            .await?
-            .map_resume(Resume::Property),
+            Resume::Copy(next) => invoke!(
+                output,
+                Resume::Copy,
+                copy_properties::resume(host, view.budget, self.heap, next, result)
+            ),
+            Resume::Promise(next) => invoke!(
+                output,
+                Resume::Promise,
+                promise_builtin::resume(host, view.budget, self.heap, self.jobs, next, result, constructor_check(host, self.programs))
+            ),
+            Resume::BigInt(next) => invoke!(
+                output,
+                Resume::BigInt,
+                bigint_builtin::resume(host, view.budget, self.heap, self.integers, next, result)
+            ),
+            Resume::Property(next) => invoke!(
+                output,
+                Resume::Property,
+                access_vm::resume(host, view.budget, self.heap, self.integers, next, result)
+            ),
             Resume::Name { typeof_name } => {
-                view.budget.charge(self.host, Resource::Fuel, 1)?;
+                view.budget.charge(host, Resource::Fuel, 1)?;
                 match result {
-                    Err(value) => CallStep::Complete(BuiltinStep::Throw(value)),
-                    Ok(value) if typeof_name => pin!(operand::begin_unary(
-                        self.host,
-                        view.budget,
-                        self.heap,
-                        self.integers,
-                        UnaryOp::Typeof,
-                        value
-                    ))
-                    .await?
-                    .map_resume(Resume::Operand),
-                    Ok(value) => CallStep::Complete(BuiltinStep::Return(value)),
+                    Err(value) => output = Ok(CallStep::Complete(BuiltinStep::Throw(value))),
+                    Ok(value) if typeof_name => invoke!(
+                        output,
+                        Resume::Operand,
+                        operand::begin_unary(
+                            host,
+                            view.budget,
+                            self.heap,
+                            self.integers,
+                            UnaryOp::Typeof,
+                            value
+                        )
+                    ),
+                    Ok(value) => output = Ok(CallStep::Complete(BuiltinStep::Return(value))),
                 }
             }
-            Resume::Operand(next) => pin!(operand::resume(
-                self.host,
-                view.budget,
-                self.heap,
-                self.integers,
-                next,
-                result,
-            ))
-            .await?
-            .map_resume(Resume::Operand),
-        };
-        advance(self.host, stack, step)
+            Resume::Operand(next) => invoke!(
+                output,
+                Resume::Operand,
+                operand::resume(host, view.budget, self.heap, self.integers, next, result)
+            ),
+        }
+        advance(host, stack, output?)
     }
 
     /// Only native frames may grow. A guest callback returns through
